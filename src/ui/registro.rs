@@ -28,8 +28,9 @@ const ANCHO_FECHA: u16 = 14;
 
 /// El tipo de una entrada tal como lo enseña la columna TIPO. Casi todos van
 /// tal cual; los cuatro de las sesiones persistentes (25 a 29 caracteres,
-/// que la columna de 22 cortaba) llevan una etiqueta corta. Solo es lo que se
-/// ve: el filtro por tipo, la exportación y el detalle usan el tipo real.
+/// que la columna de 22 cortaba) y los dos permisos de agente de 23 llevan una
+/// etiqueta corta. Solo es lo que se ve: el filtro por tipo, la exportación y
+/// el detalle usan el tipo real.
 #[must_use]
 pub fn etiqueta_de_tipo(tipo: &str) -> &str {
     match tipo {
@@ -37,6 +38,8 @@ pub fn etiqueta_de_tipo(tipo: &str) -> &str {
         crate::registro::SESION_PERSISTENTE_BORRADA => "persistente_borrada",
         crate::registro::SESION_PERSISTENTE_REABIERTA => "persistente_reabierta",
         crate::registro::SESION_PERSISTENTE_ENGANCHADA => "persistente_enganchada",
+        crate::registro::PERMISO_AGENTE_RENOVADO => "permiso_ag_renovado",
+        crate::registro::PERMISO_AGENTE_RETIRADO => "permiso_ag_retirado",
         otro => otro,
     }
 }
@@ -299,5 +302,61 @@ pub fn formatear_fecha_larga(fecha: &str) -> String {
     match chrono::DateTime::parse_from_rfc3339(fecha) {
         Ok(momento) => momento.format("%Y-%m-%d %H:%M:%S").to_string(),
         Err(_) => fecha.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod pruebas {
+    use super::*;
+    use crate::registro;
+
+    /// Ancho de la columna TIPO en el escritorio.
+    const ANCHO_TIPO_ESCRITORIO: usize = 22;
+
+    #[test]
+    fn los_tipos_de_agentes_caben_enteros_en_la_columna_del_tipo() {
+        for tipo in [
+            registro::AGENTE_CREADO,
+            registro::AGENTE_CLAVE_CAMBIADA,
+            registro::AGENTE_RETIRADO,
+            registro::PERMISO_AGENTE_DADO,
+            registro::PERMISO_AGENTE_RENOVADO,
+            registro::PERMISO_AGENTE_RETIRADO,
+            registro::AGENTES_CORTADOS,
+            registro::AGENTE_ACCION,
+            registro::AGENTE_CLAVE_RECHAZADA,
+        ] {
+            let etiqueta = etiqueta_de_tipo(tipo);
+            assert!(
+                etiqueta.chars().count() <= ANCHO_TIPO_ESCRITORIO,
+                "{tipo} se vería cortado: «{etiqueta}»"
+            );
+        }
+    }
+
+    #[test]
+    fn solo_los_dos_permisos_largos_llevan_etiqueta_corta() {
+        assert_eq!(
+            etiqueta_de_tipo(registro::PERMISO_AGENTE_RENOVADO),
+            "permiso_ag_renovado"
+        );
+        assert_eq!(
+            etiqueta_de_tipo(registro::PERMISO_AGENTE_RETIRADO),
+            "permiso_ag_retirado"
+        );
+        for tipo in [
+            registro::AGENTE_CREADO,
+            registro::AGENTE_CLAVE_CAMBIADA,
+            registro::AGENTE_RETIRADO,
+            registro::PERMISO_AGENTE_DADO,
+            registro::AGENTES_CORTADOS,
+            registro::AGENTE_ACCION,
+            registro::AGENTE_CLAVE_RECHAZADA,
+        ] {
+            assert_eq!(etiqueta_de_tipo(tipo), tipo);
+        }
+        // Un tipo desconocido sale tal cual, sin pánico.
+        assert_eq!(etiqueta_de_tipo("lo_que_sea"), "lo_que_sea");
+        assert_eq!(etiqueta_de_tipo(""), "");
     }
 }

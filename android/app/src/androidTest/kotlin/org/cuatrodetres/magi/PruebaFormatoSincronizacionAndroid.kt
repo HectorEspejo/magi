@@ -93,7 +93,7 @@ class PruebaFormatoSincronizacionAndroid {
         // fichero de esta prueba es del formato 3, que también se lee.
         val version = nucleo!!.version()
         assertEquals(4, version.formato.toInt())
-        assertEquals(11, version.userVersion.toInt())
+        assertEquals(12, version.userVersion.toInt())
 
         // Importa la fixture del formato 3 (lleva host y comprobación propia).
         nucleo!!.elegirCarpeta(CARPETA)

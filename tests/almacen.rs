@@ -49,6 +49,9 @@ fn migracion_desde_vacio_crea_todas_las_tablas() {
         "SINCRONIZACIONES_DIR",
         "COMPROBACIONES_SERVICIO",
         "SESIONES_PERSISTENTES",
+        "AGENTES",
+        "PERMISOS_AGENTE",
+        "PERMISO_DESTINOS",
     ] {
         assert!(nombres.contains(&tabla.to_string()), "falta {tabla}");
     }
@@ -132,9 +135,25 @@ fn migracion_diez_estrena_los_ajustes_de_terminal() {
     );
 }
 
-/// Deshace a mano la migración 11 (Fase 16): quita la tabla y la columna que
-/// añade y deja `user_version` en 10, como estaba una base de la 1.4.
+/// Deshace a mano la migración 12 (Fase 18): quita las tres tablas de agentes
+/// (en el orden de sus claves ajenas) y deja `user_version` en 11, como estaba
+/// una base de la 1.6.
+fn dejar_como_la_version_once(conexion: &rusqlite::Connection) {
+    conexion
+        .execute_batch(
+            "DROP TABLE PERMISO_DESTINOS;
+             DROP TABLE PERMISOS_AGENTE;
+             DROP TABLE AGENTES;",
+        )
+        .unwrap();
+    conexion.pragma_update(None, "user_version", 11).unwrap();
+}
+
+/// Deshace a mano las migraciones 12 y 11 (Fases 18 y 16): quita las tablas y
+/// la columna que añaden y deja `user_version` en 10, como estaba una base de
+/// la 1.4.
 fn dejar_como_la_version_diez(conexion: &rusqlite::Connection) {
+    dejar_como_la_version_once(conexion);
     conexion
         .execute_batch(
             "DROP TABLE SESIONES_PERSISTENTES;
@@ -144,9 +163,9 @@ fn dejar_como_la_version_diez(conexion: &rusqlite::Connection) {
     conexion.pragma_update(None, "user_version", 10).unwrap();
 }
 
-/// Una base de la 1.3 (user_version 9) recibe las migraciones 10 y 11 al
-/// abrir: las columnas de terminal nacen con 1, 0 y 0, y la marca de sesiones
-/// persistentes de la Fase 16, con 0. La base de la 1.3 se reconstruye de
+/// Una base de la 1.3 (user_version 9) recibe las migraciones 10, 11 y 12 al
+/// abrir: las columnas de terminal nacen con 1, 0 y 0, la marca de sesiones
+/// persistentes de la Fase 16, con 0, y las tablas de agentes, vacías. La base de la 1.3 se reconstruye de
 /// verdad: sin las columnas de la 10 ni la tabla y la columna de la 11.
 #[test]
 fn migracion_desde_la_uno_tres_recibe_los_ajustes_de_terminal() {
@@ -172,7 +191,8 @@ fn migracion_desde_la_uno_tres_recibe_los_ajustes_de_terminal() {
         .conexion()
         .query_row("PRAGMA user_version", [], |fila| fila.get(0))
         .unwrap();
-    assert_eq!(version, 11);
+    assert_eq!(version, 12);
+    assert_eq!(version, magi::almacen::migraciones::VERSION_BD);
     let leido = almacen.obtener_host(host).unwrap();
     assert!(leido.reconectar);
     assert!(!leido.tmux_persistente);
@@ -181,8 +201,8 @@ fn migracion_desde_la_uno_tres_recibe_los_ajustes_de_terminal() {
     assert!(almacen.listar_fichas().unwrap().is_empty());
 }
 
-/// Una base de la 1.4 (user_version 10) recibe la migración 11 al abrir: queda
-/// en 11 con la tabla SESIONES_PERSISTENTES y la columna
+/// Una base de la 1.4 (user_version 10) recibe la migración 11 (y la 12) al
+/// abrir: queda en la versión actual con la tabla SESIONES_PERSISTENTES y la columna
 /// `HOSTS.sesiones_persistentes` (0), y conserva sus hosts.
 #[test]
 fn migracion_once_crea_la_tabla_de_fichas_y_la_columna_del_host() {
@@ -208,7 +228,7 @@ fn migracion_once_crea_la_tabla_de_fichas_y_la_columna_del_host() {
         .conexion()
         .query_row("PRAGMA user_version", [], |fila| fila.get(0))
         .unwrap();
-    assert_eq!(version, 11);
+    assert_eq!(version, 12);
     assert_eq!(version, magi::almacen::migraciones::VERSION_BD);
     let columnas: Vec<String> = almacen
         .conexion()
@@ -242,6 +262,137 @@ fn migracion_once_crea_la_tabla_de_fichas_y_la_columna_del_host() {
     assert!(almacen.listar_fichas().unwrap().is_empty());
     assert_eq!(almacen.hosts_con_marca_migrada(), 0);
     assert_eq!(almacen.aviso_de_migracion(), None);
+}
+
+/// Nombres de las columnas de una tabla, en el orden del esquema.
+fn columnas_de(almacen: &Almacen, tabla: &str) -> Vec<String> {
+    almacen
+        .conexion()
+        .prepare(&format!("SELECT name FROM pragma_table_info('{tabla}')"))
+        .unwrap()
+        .query_map([], |fila| fila.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<String>>>()
+        .unwrap()
+}
+
+/// Nombres de los índices de una tabla.
+fn indices_de(almacen: &Almacen, tabla: &str) -> Vec<String> {
+    almacen
+        .conexion()
+        .prepare(&format!("SELECT name FROM pragma_index_list('{tabla}')"))
+        .unwrap()
+        .query_map([], |fila| fila.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<String>>>()
+        .unwrap()
+}
+
+/// Una base de la 1.6 (user_version 11) recibe la migración 12 al abrir: queda
+/// en 12 con las tres tablas de agentes, vacías, y conserva sus hosts. Las
+/// tablas son propias del equipo: sin `uuid`, `version` ni `vector`. La base de
+/// la 1.6 se reconstruye de verdad, sin las tablas de la 12.
+#[test]
+fn migracion_doce_crea_las_tablas_de_agentes_y_conserva_lo_anterior() {
+    let dir = tempfile::tempdir().unwrap();
+    let ruta = dir.path().join("magi.db");
+    let host;
+    {
+        let almacen = magi::almacen::abrir(&ruta).unwrap();
+        host = almacen.crear_host(&datos("viejo"), Origen::Manual).unwrap();
+        dejar_como_la_version_once(almacen.conexion());
+        let tablas: i64 = almacen
+            .conexion()
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master
+                  WHERE name IN ('AGENTES', 'PERMISOS_AGENTE', 'PERMISO_DESTINOS')",
+                [],
+                |fila| fila.get(0),
+            )
+            .unwrap();
+        assert_eq!(tablas, 0, "el escenario es una base sin la migración 12");
+        almacen.cerrar().unwrap();
+    }
+    let almacen = magi::almacen::abrir(&ruta).unwrap();
+    let version: i64 = almacen
+        .conexion()
+        .query_row("PRAGMA user_version", [], |fila| fila.get(0))
+        .unwrap();
+    assert_eq!(version, 12);
+    assert_eq!(version, magi::almacen::migraciones::VERSION_BD);
+
+    assert_eq!(
+        columnas_de(&almacen, "AGENTES"),
+        [
+            "id",
+            "nombre",
+            "nota",
+            "clave_hash",
+            "clave_prefijo",
+            "clave_cambiada_en",
+            "creado_en",
+            "retirado_en"
+        ]
+    );
+    assert_eq!(
+        columnas_de(&almacen, "PERMISOS_AGENTE"),
+        [
+            "id",
+            "agente_id",
+            "nivel",
+            "sensibles",
+            "creado_en",
+            "caduca_en",
+            "renovado_en",
+            "retirado_en",
+            "retirado_por"
+        ]
+    );
+    assert_eq!(
+        columnas_de(&almacen, "PERMISO_DESTINOS"),
+        ["id", "permiso_id", "host_id", "grupo_id", "etiqueta"]
+    );
+    for tabla in ["AGENTES", "PERMISOS_AGENTE", "PERMISO_DESTINOS"] {
+        let columnas = columnas_de(&almacen, tabla);
+        for columna in ["uuid", "version", "vector"] {
+            assert!(
+                !columnas.iter().any(|c| c == columna),
+                "{tabla} es propia del equipo y no lleva {columna}"
+            );
+        }
+    }
+    let indices = indices_de(&almacen, "PERMISO_DESTINOS");
+    for indice in [
+        "idx_permiso_destinos_host_unico",
+        "idx_permiso_destinos_grupo_unico",
+        "idx_permiso_destinos_etiqueta_unico",
+    ] {
+        assert!(indices.iter().any(|i| i == indice), "falta {indice}");
+    }
+    assert!(indices_de(&almacen, "PERMISOS_AGENTE")
+        .iter()
+        .any(|i| i == "idx_permisos_agente_agente"));
+    for tabla in ["AGENTES", "PERMISOS_AGENTE", "PERMISO_DESTINOS"] {
+        let filas: i64 = almacen
+            .conexion()
+            .query_row(&format!("SELECT COUNT(*) FROM {tabla}"), [], |fila| {
+                fila.get(0)
+            })
+            .unwrap();
+        assert_eq!(filas, 0, "{tabla} nace vacía");
+    }
+    assert_eq!(almacen.obtener_host(host).unwrap().nombre, "viejo");
+    assert!(almacen.listar_agentes().unwrap().is_empty());
+    assert_eq!(almacen.hosts_con_marca_migrada(), 0);
+
+    // La segunda apertura la encuentra aplicada y no cambia nada.
+    almacen.cerrar().unwrap();
+    let otra_vez = magi::almacen::abrir(&ruta).unwrap();
+    let version: i64 = otra_vez
+        .conexion()
+        .query_row("PRAGMA user_version", [], |fila| fila.get(0))
+        .unwrap();
+    assert_eq!(version, 12);
 }
 
 #[test]
@@ -1816,9 +1967,9 @@ fn una_base_de_datos_de_version_futura_no_se_abre_ni_se_toca() {
 }
 
 /// La base que escribiría la versión siguiente a la que conoce el binario (la
-/// 12, tras la 11 de las sesiones persistentes) no se abre ni se toca.
+/// 13, tras la 12 de los agentes de IA) no se abre ni se toca.
 #[test]
-fn una_base_de_datos_en_la_version_doce_no_se_abre_ni_se_toca() {
+fn una_base_de_datos_en_la_version_trece_no_se_abre_ni_se_toca() {
     let directorio = tempfile::tempdir().unwrap();
     let ruta = directorio.path().join("magi.db");
     {
@@ -1827,14 +1978,14 @@ fn una_base_de_datos_en_la_version_doce_no_se_abre_ni_se_toca() {
             .execute_batch(
                 "CREATE TABLE MARCA (valor TEXT); \
                  INSERT INTO MARCA VALUES ('intacta'); \
-                 PRAGMA user_version = 12;",
+                 PRAGMA user_version = 13;",
             )
             .unwrap();
     }
-    assert_eq!(magi::almacen::migraciones::VERSION_BD + 1, 12);
+    assert_eq!(magi::almacen::migraciones::VERSION_BD + 1, 13);
     let antes = std::fs::read(&ruta).unwrap();
     let error = match magi::almacen::abrir(&ruta) {
-        Ok(_) => panic!("la versión 12 no se abre"),
+        Ok(_) => panic!("la versión 13 no se abre"),
         Err(error) => error,
     };
     let mensaje = format!("{error:#}");
@@ -1852,7 +2003,7 @@ fn una_base_de_datos_en_la_version_doce_no_se_abre_ni_se_toca() {
     let version: i64 = conexion
         .query_row("PRAGMA user_version", [], |fila| fila.get(0))
         .unwrap();
-    assert_eq!(version, 12);
+    assert_eq!(version, 13);
 }
 
 /// Una magi.db de una versión futura con un WAL pendiente de recuperar tampoco

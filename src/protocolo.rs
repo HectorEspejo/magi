@@ -90,6 +90,10 @@ use crate::archivos::{Entrada, Propietario, TipoEntrada};
 /// normal.
 pub const VERSION_PROTOCOLO: u32 = 10;
 
+/// Los `peticion_id` de las peticiones de agente (Fase 18) viven desde 2^50,
+/// por encima de todo lo demás. Los asigna el servidor.
+pub const RANGO_AGENTES: u64 = 1 << 50;
+
 /// Los `peticion_id` del terminal (capturas, tmux y túneles temporales) viven
 /// desde 2^49, por encima de todo lo demás (Fase 15).
 pub const RANGO_TERMINAL: u64 = 1 << 49;

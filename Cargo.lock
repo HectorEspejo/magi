@@ -3299,6 +3299,7 @@ dependencies = [
  "nucleo-matcher",
  "qrcode",
  "ratatui",
+ "regex",
  "rmcp",
  "rusqlite",
  "russh",

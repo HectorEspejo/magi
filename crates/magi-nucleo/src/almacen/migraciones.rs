@@ -24,8 +24,9 @@ pub const MIGRACIONES: &[&str] = &[
 /// Versión de esquema que conoce este binario (las migraciones SQL de la lista,
 /// más la 7, que necesita Rust para rellenar uuid, versión y vector, la 8 de
 /// los escritorios remotos, la 9 de los servicios de la Fase 13, la 10 del
-/// terminal de la Fase 15 y la 11 de las sesiones persistentes de la Fase 16).
-pub const VERSION_BD: i64 = MIGRACIONES.len() as i64 + 5;
+/// terminal de la Fase 15, la 11 de las sesiones persistentes de la Fase 16 y
+/// la 12 de los agentes de IA de la Fase 18).
+pub const VERSION_BD: i64 = MIGRACIONES.len() as i64 + 6;
 
 /// Rechaza una base de datos creada por una versión más nueva de MAGI: las
 /// migraciones solo van hacia delante y el fichero no se toca. Se llama antes
@@ -495,6 +496,60 @@ CREATE INDEX idx_sesiones_persistentes_host ON SESIONES_PERSISTENTES(host_id);
 CREATE UNIQUE INDEX idx_sesiones_persistentes_uuid ON SESIONES_PERSISTENTES(uuid);
 "#;
 
+/// Fase 18: agentes de IA. Tres tablas propias del equipo: no viajan con la
+/// sincronización, no llevan `uuid`, `version` ni `vector` y solo las escribe el
+/// cliente (el servidor las lee, validando cada fila). La clave de un agente no
+/// se guarda en ningún sitio: solo su SHA-256 y su prefijo.
+///
+/// Las fichas de agente no se borran (baja lógica con `retirado_en`), así que
+/// `PERMISOS_AGENTE.agente_id` no lleva cascada. Los destinos de un permiso son
+/// exactamente uno de tres (host, grupo o etiqueta por su nombre), validado en
+/// código como los de SNIPPET_DESTINOS; los índices únicos parciales impiden
+/// repetir un destino. Sin `CHECK` sobre `nivel` ni `retirado_por`: se validan
+/// en código.
+const MIGRACION_12_AGENTES: &str = r#"
+CREATE TABLE AGENTES (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    nombre            TEXT    NOT NULL UNIQUE,
+    nota              TEXT    NOT NULL DEFAULT '',
+    clave_hash        TEXT    NOT NULL,
+    clave_prefijo     TEXT    NOT NULL,
+    clave_cambiada_en TEXT    NOT NULL,
+    creado_en         TEXT    NOT NULL,
+    retirado_en       TEXT
+);
+
+CREATE TABLE PERMISOS_AGENTE (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    agente_id    INTEGER NOT NULL REFERENCES AGENTES(id),
+    nivel        TEXT    NOT NULL,
+    sensibles    INTEGER NOT NULL DEFAULT 0,
+    creado_en    TEXT    NOT NULL,
+    caduca_en    TEXT    NOT NULL,
+    renovado_en  TEXT,
+    retirado_en  TEXT,
+    retirado_por TEXT
+);
+
+CREATE INDEX idx_permisos_agente_agente ON PERMISOS_AGENTE(agente_id);
+
+CREATE TABLE PERMISO_DESTINOS (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    permiso_id INTEGER NOT NULL REFERENCES PERMISOS_AGENTE(id) ON DELETE CASCADE,
+    host_id    INTEGER REFERENCES HOSTS(id) ON DELETE CASCADE,
+    grupo_id   INTEGER REFERENCES GRUPOS(id) ON DELETE CASCADE,
+    etiqueta   TEXT
+);
+
+CREATE INDEX idx_permiso_destinos_host ON PERMISO_DESTINOS(host_id);
+CREATE UNIQUE INDEX idx_permiso_destinos_host_unico
+    ON PERMISO_DESTINOS(permiso_id, host_id) WHERE host_id IS NOT NULL;
+CREATE UNIQUE INDEX idx_permiso_destinos_grupo_unico
+    ON PERMISO_DESTINOS(permiso_id, grupo_id) WHERE grupo_id IS NOT NULL;
+CREATE UNIQUE INDEX idx_permiso_destinos_etiqueta_unico
+    ON PERMISO_DESTINOS(permiso_id, etiqueta) WHERE etiqueta IS NOT NULL;
+"#;
+
 /// Rellena la migración 7: crea la fila de este equipo y da uuid, versión y
 /// vector a todo lo que ya existía. En las identidades el uuid es UUIDv5 de la
 /// huella; en el resto, un v4 nuevo. Se ejecuta dentro de la transacción de
@@ -653,6 +708,12 @@ pub fn aplicar(
         transaccion.execute_batch(MIGRACION_11_SESIONES)?;
         resultado.hosts_con_marca_migrada = migracion_11_marca(&transaccion)?;
         transaccion.pragma_update(None, "user_version", 11)?;
+        transaccion.commit()?;
+    }
+    if version < 12 {
+        let transaccion = conexion.transaction()?;
+        transaccion.execute_batch(MIGRACION_12_AGENTES)?;
+        transaccion.pragma_update(None, "user_version", 12)?;
         transaccion.commit()?;
     }
     Ok(resultado)

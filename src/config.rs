@@ -294,6 +294,119 @@ impl SeccionTerminal {
     }
 }
 
+/// Cuándo sale el aviso del escritorio por una petición de agente (Fase 18).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AvisoEscritorioAgentes {
+    /// Solo si no hay ninguna ventana de MAGI abierta (lo normal).
+    #[default]
+    SinVentana,
+    /// Siempre, aunque haya ventana.
+    Siempre,
+    /// Nunca.
+    Nunca,
+}
+
+/// Sección `[agentes]` de `config.toml`: la puerta para agentes de IA
+/// (Fase 18, informe §5.6).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SeccionAgentes {
+    /// Duración por defecto al dar o renovar un permiso (1-168 h).
+    pub permiso_horas: u64,
+    /// Cuánto espera una petición pendiente antes de caducar (1-60 min).
+    pub espera_aprobacion_min: u64,
+    /// Cuándo sale el aviso del escritorio.
+    pub aviso_escritorio: AvisoEscritorioAgentes,
+    /// Operaciones a la vez por agente (1-8).
+    pub simultaneas: u64,
+    /// Plazo por defecto de `ejecutar` (5-600 s).
+    pub plazo_orden_seg: u64,
+    /// Tope de cada salida: 16 KiB del principio y el resto del final
+    /// (16-1024 KiB).
+    pub tope_salida_kib: u64,
+    /// Tope por llamada de `leer_fichero` (16-1024 KiB).
+    pub tope_lectura_kib: u64,
+}
+
+impl Default for SeccionAgentes {
+    fn default() -> Self {
+        Self {
+            permiso_horas: 8,
+            espera_aprobacion_min: 10,
+            aviso_escritorio: AvisoEscritorioAgentes::SinVentana,
+            simultaneas: 4,
+            plazo_orden_seg: 60,
+            tope_salida_kib: 64,
+            tope_lectura_kib: 256,
+        }
+    }
+}
+
+impl SeccionAgentes {
+    /// Avisos por valores fuera de rango: no impiden arrancar, se acotan donde
+    /// se usan y MAGI lo dice al arrancar.
+    #[must_use]
+    pub fn validar(&self) -> Vec<String> {
+        let mut avisos = Vec::new();
+        if !(1..=168).contains(&self.permiso_horas) {
+            avisos.push("[agentes] permiso_horas debe estar entre 1 y 168".to_string());
+        }
+        if !(1..=60).contains(&self.espera_aprobacion_min) {
+            avisos.push("[agentes] espera_aprobacion_min debe estar entre 1 y 60".to_string());
+        }
+        if !(1..=8).contains(&self.simultaneas) {
+            avisos.push("[agentes] simultaneas debe estar entre 1 y 8".to_string());
+        }
+        if !(5..=600).contains(&self.plazo_orden_seg) {
+            avisos.push("[agentes] plazo_orden_seg debe estar entre 5 y 600".to_string());
+        }
+        if !(16..=1024).contains(&self.tope_salida_kib) {
+            avisos.push("[agentes] tope_salida_kib debe estar entre 16 y 1024".to_string());
+        }
+        if !(16..=1024).contains(&self.tope_lectura_kib) {
+            avisos.push("[agentes] tope_lectura_kib debe estar entre 16 y 1024".to_string());
+        }
+        avisos
+    }
+
+    /// Horas por defecto de un permiso, acotadas a su rango.
+    #[must_use]
+    pub fn permiso_horas_efectivo(&self) -> u64 {
+        self.permiso_horas.clamp(1, 168)
+    }
+
+    /// Minutos que espera una petición pendiente, acotados a su rango.
+    #[must_use]
+    pub fn espera_aprobacion_efectiva(&self) -> Duration {
+        Duration::from_secs(self.espera_aprobacion_min.clamp(1, 60) * 60)
+    }
+
+    /// Operaciones simultáneas por agente, acotadas a su rango.
+    #[must_use]
+    pub fn simultaneas_efectivo(&self) -> usize {
+        self.simultaneas.clamp(1, 8) as usize
+    }
+
+    /// Plazo por defecto de `ejecutar`, acotado a su rango.
+    #[must_use]
+    pub fn plazo_orden_efectivo(&self) -> Duration {
+        Duration::from_secs(self.plazo_orden_seg.clamp(5, 600))
+    }
+
+    /// Tope de cada salida en KiB, acotado a su rango.
+    #[must_use]
+    pub fn tope_salida_kib_efectivo(&self) -> usize {
+        self.tope_salida_kib.clamp(16, 1024) as usize
+    }
+
+    /// Tope por llamada de `leer_fichero` en KiB, acotado a su rango.
+    #[must_use]
+    pub fn tope_lectura_kib_efectivo(&self) -> usize {
+        self.tope_lectura_kib.clamp(16, 1024) as usize
+    }
+}
+
 /// Sección `[persistentes]` de `config.toml`: el vigilante y la lista de
 /// sesiones persistentes (Fase 16, §5.3).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -671,6 +784,9 @@ pub struct Config {
     /// Sesiones persistentes: `[persistentes]` vigilante, refresco, «antigua»
     /// y vista previa (Fase 16).
     pub persistentes: SeccionPersistentes,
+    /// Puerta para agentes de IA: `[agentes]` permisos, esperas y topes
+    /// (Fase 18).
+    pub agentes: SeccionAgentes,
     /// Termux: `[termux]` wake lock, avisos de Android, plazo de las órdenes y
     /// sondeo de la carpeta de sincronización (Fase 17). Fuera de Termux se
     /// ignora sin avisar y, si es la de siempre, ni se escribe.
@@ -694,6 +810,7 @@ impl Default for Config {
             escritorio: SeccionEscritorio::default(),
             servicios: SeccionServicios::default(),
             persistentes: SeccionPersistentes::default(),
+            agentes: SeccionAgentes::default(),
             termux: SeccionTermux::default(),
         }
     }
@@ -799,6 +916,7 @@ impl Config {
                     let mut avisos = config.servicios.validar();
                     avisos.extend(config.terminal.validar());
                     avisos.extend(config.persistentes.validar());
+                    avisos.extend(config.agentes.validar());
                     avisos.extend(config.termux.validar());
                     let aviso = (!avisos.is_empty()).then(|| avisos.join(" · "));
                     (config, aviso)
@@ -1116,6 +1234,172 @@ vista_previa_lineas = 99999
             creada.persistentes.refresco_seg
         );
         assert_eq!(leida.persistentes.vista_previa_lineas, 20);
+    }
+
+    /// `[agentes]` (Fase 18, §5.6): valores por defecto, rangos, acotado donde
+    /// se usa y aviso de lo que está fuera de rango; un config.toml anterior no
+    /// trae la sección y sigue valiendo.
+    #[test]
+    fn las_claves_de_agentes_de_la_fase_18_se_leen_se_acotan_y_se_avisa() {
+        let anterior: Config = toml::from_str("[archivos]\npager = \"less\"\n").unwrap();
+        assert_eq!(anterior.agentes.permiso_horas, 8);
+        assert_eq!(anterior.agentes.espera_aprobacion_min, 10);
+        assert_eq!(
+            anterior.agentes.aviso_escritorio,
+            AvisoEscritorioAgentes::SinVentana
+        );
+        assert_eq!(anterior.agentes.simultaneas, 4);
+        assert_eq!(anterior.agentes.plazo_orden_seg, 60);
+        assert_eq!(anterior.agentes.tope_salida_kib, 64);
+        assert_eq!(anterior.agentes.tope_lectura_kib, 256);
+        assert!(anterior.agentes.validar().is_empty());
+        assert_eq!(
+            anterior.agentes.espera_aprobacion_efectiva(),
+            Duration::from_secs(600)
+        );
+        assert_eq!(
+            anterior.agentes.plazo_orden_efectivo(),
+            Duration::from_secs(60)
+        );
+        assert_eq!(anterior.agentes.tope_salida_kib_efectivo(), 64);
+
+        let limites: Config = toml::from_str(
+            r#"
+[agentes]
+permiso_horas = 168
+espera_aprobacion_min = 1
+aviso_escritorio = "nunca"
+simultaneas = 8
+plazo_orden_seg = 5
+tope_salida_kib = 1024
+tope_lectura_kib = 16
+"#,
+        )
+        .unwrap();
+        assert!(limites.agentes.validar().is_empty(), "los límites valen");
+        assert_eq!(
+            limites.agentes.aviso_escritorio,
+            AvisoEscritorioAgentes::Nunca
+        );
+        assert_eq!(limites.agentes.simultaneas_efectivo(), 8);
+        assert_eq!(limites.agentes.tope_lectura_kib_efectivo(), 16);
+
+        let siempre: Config =
+            toml::from_str("[agentes]\naviso_escritorio = \"siempre\"\n").unwrap();
+        assert_eq!(
+            siempre.agentes.aviso_escritorio,
+            AvisoEscritorioAgentes::Siempre
+        );
+        assert_eq!(
+            siempre.agentes.permiso_horas, 8,
+            "lo que falta, por defecto"
+        );
+
+        let bajo: Config = toml::from_str(
+            r#"
+[agentes]
+permiso_horas = 0
+espera_aprobacion_min = 0
+simultaneas = 0
+plazo_orden_seg = 1
+tope_salida_kib = 1
+tope_lectura_kib = 1
+"#,
+        )
+        .unwrap();
+        let avisos = bajo.agentes.validar();
+        for clave in [
+            "permiso_horas",
+            "espera_aprobacion_min",
+            "simultaneas",
+            "plazo_orden_seg",
+            "tope_salida_kib",
+            "tope_lectura_kib",
+        ] {
+            assert!(
+                avisos.iter().any(|aviso| aviso.contains(clave)),
+                "falta el aviso de {clave}: {avisos:?}"
+            );
+        }
+        assert_eq!(avisos.len(), 6, "{avisos:?}");
+        assert_eq!(bajo.agentes.permiso_horas_efectivo(), 1);
+        assert_eq!(bajo.agentes.simultaneas_efectivo(), 1);
+        assert_eq!(bajo.agentes.plazo_orden_efectivo(), Duration::from_secs(5));
+        assert_eq!(bajo.agentes.tope_salida_kib_efectivo(), 16);
+
+        let alto: Config = toml::from_str(
+            r#"
+[agentes]
+permiso_horas = 99999
+espera_aprobacion_min = 99999
+simultaneas = 99999
+plazo_orden_seg = 99999
+tope_salida_kib = 99999
+tope_lectura_kib = 99999
+"#,
+        )
+        .unwrap();
+        assert_eq!(alto.agentes.validar().len(), 6);
+        assert_eq!(alto.agentes.permiso_horas_efectivo(), 168);
+        assert_eq!(
+            alto.agentes.espera_aprobacion_efectiva(),
+            Duration::from_secs(3600)
+        );
+        assert_eq!(alto.agentes.simultaneas_efectivo(), 8);
+        assert_eq!(
+            alto.agentes.plazo_orden_efectivo(),
+            Duration::from_secs(600)
+        );
+        assert_eq!(alto.agentes.tope_salida_kib_efectivo(), 1024);
+        assert_eq!(alto.agentes.tope_lectura_kib_efectivo(), 1024);
+
+        let invalido = toml::from_str::<Config>("[agentes]\naviso_escritorio = \"a_veces\"\n");
+        assert!(
+            invalido.is_err(),
+            "un valor de enumeración desconocido no se acepta"
+        );
+    }
+
+    /// Un valor fuera de rango de [agentes] no impide cargar la configuración:
+    /// se devuelve entera, con el aviso de arranque.
+    #[test]
+    fn cargar_con_agentes_fuera_de_rango_avisa_y_no_impide_arrancar() {
+        let directorio = tempfile::tempdir().unwrap();
+        let ruta = directorio.path().join("config.toml");
+        std::fs::write(&ruta, "[agentes]\nsimultaneas = 99\npermiso_horas = 12\n").unwrap();
+        let (config, aviso) = Config::cargar(&ruta);
+        assert_eq!(config.agentes.permiso_horas, 12, "lo válido se respeta");
+        assert_eq!(config.agentes.simultaneas_efectivo(), 8);
+        let aviso = aviso.expect("avisa del valor fuera de rango");
+        assert!(aviso.contains("[agentes] simultaneas"), "{aviso}");
+        assert!(!aviso.contains("permiso_horas"), "{aviso}");
+    }
+
+    /// La sección nueva se escribe en un config.toml recién creado y se vuelve
+    /// a leer igual, sin avisos.
+    #[test]
+    fn el_config_toml_nuevo_lleva_la_seccion_agentes_y_se_relee_sin_avisos() {
+        let directorio = tempfile::tempdir().unwrap();
+        let ruta = directorio.path().join("config.toml");
+        let (creada, aviso) = Config::cargar(&ruta);
+        assert_eq!(aviso, None);
+        let texto = std::fs::read_to_string(&ruta).unwrap();
+        assert!(texto.contains("[agentes]"), "{texto}");
+        assert!(texto.contains("permiso_horas = 8"), "{texto}");
+        assert!(
+            texto.contains("aviso_escritorio = \"sin_ventana\""),
+            "{texto}"
+        );
+        let (leida, aviso) = Config::cargar(&ruta);
+        assert_eq!(aviso, None);
+        assert_eq!(
+            leida.agentes.tope_lectura_kib,
+            creada.agentes.tope_lectura_kib
+        );
+        assert_eq!(
+            leida.agentes.aviso_escritorio,
+            AvisoEscritorioAgentes::SinVentana
+        );
     }
 
     /// `[terminal] abrir_enlaces` por defecto (Fase 17, §5.3): `termux-open-url`

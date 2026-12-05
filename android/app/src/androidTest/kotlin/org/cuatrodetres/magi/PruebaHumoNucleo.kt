@@ -101,7 +101,7 @@ class PruebaHumoNucleo {
         // y la migración, la 11 (F16); la fixture es del formato 1, que también se lee.
         val version = nucleo!!.version()
         assertEquals(4, version.formato.toInt())
-        assertEquals(11, version.userVersion.toInt())
+        assertEquals(12, version.userVersion.toInt())
         assertTrue(version.nucleo.isNotBlank())
 
         // Elegir la carpeta de prueba (la fixture) y unir con su clave.

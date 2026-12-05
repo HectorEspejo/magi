@@ -388,6 +388,126 @@ impl Almacen {
         hosts::fijar_sesiones_persistentes(&self.conexion, id, marcado)
     }
 
+    // Agentes de IA (Fase 18) -------------------------------------------------
+
+    /// Crea la ficha de un agente. `clave_hash` y `clave_prefijo` salen de la
+    /// clave recién generada, que no se guarda. El nombre de una ficha retirada
+    /// no se reutiliza.
+    pub fn crear_agente(
+        &self,
+        nombre: &str,
+        nota: &str,
+        clave_hash: &str,
+        clave_prefijo: &str,
+    ) -> Result<i64> {
+        agentes::crear_agente(
+            &self.conexion,
+            nombre,
+            nota,
+            clave_hash,
+            clave_prefijo,
+            &crate::modelo::fecha_ahora(),
+        )
+    }
+
+    /// Todas las fichas de agente, retiradas incluidas, por id.
+    pub fn listar_agentes(&self) -> Result<Vec<agentes::Agente>> {
+        agentes::listar_agentes(&self.conexion)
+    }
+
+    pub fn obtener_agente(&self, id: i64) -> Result<Option<agentes::Agente>> {
+        agentes::obtener_agente(&self.conexion, id)
+    }
+
+    pub fn agente_por_nombre(&self, nombre: &str) -> Result<Option<agentes::Agente>> {
+        agentes::agente_por_nombre(&self.conexion, nombre)
+    }
+
+    /// Rehace la clave de una ficha: `false` si está retirada o no existe.
+    pub fn cambiar_clave_agente(
+        &self,
+        id: i64,
+        clave_hash: &str,
+        clave_prefijo: &str,
+    ) -> Result<bool> {
+        agentes::cambiar_clave(
+            &self.conexion,
+            id,
+            clave_hash,
+            clave_prefijo,
+            &crate::modelo::fecha_ahora(),
+        )
+    }
+
+    /// Retira la ficha de un agente (final): `false` si ya estaba retirada.
+    pub fn retirar_agente(&self, id: i64) -> Result<bool> {
+        agentes::retirar_agente(&self.conexion, id, &crate::modelo::fecha_ahora())
+    }
+
+    /// Da un permiso a un agente por 1 a 168 horas y devuelve su id.
+    pub fn dar_permiso_agente(
+        &self,
+        agente_id: i64,
+        nivel: agentes::NivelAgente,
+        sensibles: bool,
+        destinos: &[agentes::DestinoPermiso],
+        duracion_horas: u32,
+    ) -> Result<i64> {
+        agentes::dar_permiso(
+            &self.conexion,
+            agente_id,
+            nivel,
+            sensibles,
+            destinos,
+            duracion_horas,
+            &crate::modelo::fecha_ahora(),
+        )
+    }
+
+    /// Renueva un permiso (también uno caducado): `false` si está retirado.
+    pub fn renovar_permiso_agente(&self, permiso_id: i64, duracion_horas: u32) -> Result<bool> {
+        agentes::renovar_permiso(
+            &self.conexion,
+            permiso_id,
+            duracion_horas,
+            &crate::modelo::fecha_ahora(),
+        )
+    }
+
+    /// Retira un permiso con `x` (final): `false` si ya estaba retirado.
+    pub fn retirar_permiso_agente(&self, permiso_id: i64) -> Result<bool> {
+        agentes::retirar_permiso(
+            &self.conexion,
+            permiso_id,
+            agentes::RETIRADO_POR_USUARIO,
+            &crate::modelo::fecha_ahora(),
+        )
+    }
+
+    /// Corta todos los permisos vigentes (`X` o `magi agentes cortar`) y
+    /// devuelve cuántos retiró.
+    pub fn cortar_permisos_agentes(&self) -> Result<usize> {
+        agentes::cortar_permisos(&self.conexion, &crate::modelo::fecha_ahora())
+    }
+
+    /// Todos los permisos de un agente con sus destinos: vigentes, caducados y
+    /// retirados.
+    pub fn listar_permisos_agente(&self, agente_id: i64) -> Result<Vec<agentes::PermisoAgente>> {
+        agentes::listar_permisos(&self.conexion, agente_id)
+    }
+
+    pub fn obtener_permiso_agente(
+        &self,
+        permiso_id: i64,
+    ) -> Result<Option<agentes::PermisoAgente>> {
+        agentes::obtener_permiso(&self.conexion, permiso_id)
+    }
+
+    /// Los permisos de un agente que autorizan algo ahora mismo.
+    pub fn permisos_vigentes_agente(&self, agente_id: i64) -> Result<Vec<agentes::PermisoAgente>> {
+        agentes::permisos_vigentes(&self.conexion, agente_id, &crate::modelo::fecha_ahora())
+    }
+
     // Verificaciones previas y deliberaciones -----------------------------
 
     pub fn verificaciones_de_host(

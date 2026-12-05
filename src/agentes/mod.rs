@@ -10,6 +10,7 @@
 //! añaden en las pistas siguientes.
 
 pub mod ordenes_lectura;
+pub mod protocolo;
 pub mod rutas;
 pub mod salida;
 pub mod tapar;
