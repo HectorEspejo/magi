@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use rusqlite::Connection;
 
+pub mod agentes;
 pub mod comprobaciones_servicio;
 pub mod conflictos;
 pub mod deliberaciones;

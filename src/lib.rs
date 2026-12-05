@@ -1,3 +1,4 @@
+pub mod agentes;
 pub mod almacen;
 pub mod app;
 pub mod archivos;
