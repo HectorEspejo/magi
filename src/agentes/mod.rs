@@ -9,7 +9,13 @@
 //! Los que faltan (`claves`, `permisos`, `protocolo`, `mcp`, `cli`...) se
 //! añaden en las pistas siguientes.
 
+pub mod claves;
+pub mod cli;
+pub mod cliente_puerta;
+pub mod herramientas;
+pub mod mcp;
 pub mod ordenes_lectura;
+pub mod permisos;
 pub mod protocolo;
 pub mod rutas;
 pub mod salida;

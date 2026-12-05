@@ -12,6 +12,8 @@ pub mod ejecuciones;
 pub mod escritorios;
 pub mod escritura_varios;
 pub mod historial;
+pub mod puerta;
+pub mod puerta_herramientas;
 pub mod servicios;
 pub mod sesiones;
 pub mod sesiones_persistentes;
@@ -177,6 +179,14 @@ pub struct EstadoServidor {
     /// que se le dice a la barra del cliente. `None` fuera de Termux: el
     /// servidor del escritorio no cambia en nada.
     pub termux: Option<Arc<android::TermuxServidor>>,
+    /// Conexiones a la puerta para agentes de IA (Fase 18). Su id sale del
+    /// mismo contador que el de las ventanas (`siguiente_cliente_id`), pero no
+    /// están en `clientes`: no cuentan como ventana, no reciben difusiones y no
+    /// mantienen vivo al servidor.
+    pub puertas: HashMap<u32, puerta::ConexionPuerta>,
+    /// Cuándo se anotó el último `agente_clave_rechazada` (como mucho uno por
+    /// minuto en todo el servidor).
+    pub puerta_ultimo_rechazo: Option<std::time::Instant>,
 }
 
 impl EstadoServidor {
@@ -382,7 +392,13 @@ pub async fn arrancar_con(
         difusion_sesiones: difusion::DifusionSesiones::default(),
         persistentes: sesiones_persistentes::Persistentes::default(),
         termux: termux.clone(),
+        puertas: HashMap::new(),
+        puerta_ultimo_rechazo: None,
     }));
+
+    // La puerta para agentes (Fase 18): su socket propio, después del de
+    // siempre. Si no puede crearse, el servidor sigue sin ella.
+    let listener_puerta = puerta::preparar(&rutas);
 
     let (tx_cola, rx_cola) = mpsc::unbounded_channel::<()>();
     estado.lock().await.tx_cola = Some(tx_cola);
@@ -437,6 +453,12 @@ pub async fn arrancar_con(
                 }
                 Err(error) => warn!("error aceptando un cliente: {error}"),
             },
+            aceptado = puerta::aceptar(&listener_puerta) => match aceptado {
+                Ok((stream, _)) => {
+                    tokio::spawn(puerta::tarea_conexion(stream, estado.clone()));
+                }
+                Err(error) => warn!("error aceptando una conexión de la puerta: {error}"),
+            },
         }
     }
 
@@ -451,6 +473,9 @@ pub async fn arrancar_con(
         termux.barra.quitar();
     }
     let _ = std::fs::remove_file(&ruta_socket);
+    // La puerta de los agentes: sus conexiones, su socket y su directorio, con
+    // el lock todavía en la mano (un servidor nuevo no puede haberlos creado).
+    puerta::cerrar(&estado, &rutas).await;
     let _ = std::fs::remove_file(ruta_lock(&rutas));
     let detalle = "servidor detenido";
     if let Err(error) = anotar(&estado, crate::registro::SERVIDOR_DETENIDO, detalle).await {
@@ -823,6 +848,9 @@ async fn apagar_limpio(estado: &Arc<tokio::sync::Mutex<EstadoServidor>>) {
         escritorios::difundir_lista(&mut estado_bloqueado);
         estado_bloqueado.clientes.clear();
         estado_bloqueado.servicios_tx.clear();
+        // Las conexiones de la puerta (Fase 18): se cancelan sus peticiones en
+        // vuelo y se cierran, como las de las ventanas.
+        puerta::cerrar_conexiones(&mut estado_bloqueado);
         (
             estado_bloqueado.pool.vaciar(),
             estado_bloqueado.rutas.clone(),

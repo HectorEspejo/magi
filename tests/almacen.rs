@@ -363,6 +363,7 @@ fn migracion_doce_crea_las_tablas_de_agentes_y_conserva_lo_anterior() {
     }
     let indices = indices_de(&almacen, "PERMISO_DESTINOS");
     for indice in [
+        "idx_permiso_destinos_permiso",
         "idx_permiso_destinos_host_unico",
         "idx_permiso_destinos_grupo_unico",
         "idx_permiso_destinos_etiqueta_unico",

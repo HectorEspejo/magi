@@ -390,9 +390,11 @@ impl Almacen {
 
     // Agentes de IA (Fase 18) -------------------------------------------------
 
-    /// Crea la ficha de un agente. `clave_hash` y `clave_prefijo` salen de la
-    /// clave recién generada, que no se guarda. El nombre de una ficha retirada
-    /// no se reutiliza.
+    /// Crea la ficha de un agente. `clave_hash` (SHA-256 en hexadecimal
+    /// minúscula, 64 caracteres) y `clave_prefijo` (12 caracteres que empiezan
+    /// por `magi_ag_`) salen de la clave recién generada, que no se guarda; lo
+    /// que no tenga esa forma se rechaza. El nombre de una ficha retirada no se
+    /// reutiliza.
     pub fn crear_agente(
         &self,
         nombre: &str,
@@ -439,12 +441,14 @@ impl Almacen {
         )
     }
 
-    /// Retira la ficha de un agente (final): `false` si ya estaba retirada.
+    /// Retira la ficha de un agente (final) y, en la misma transacción, sus
+    /// permisos vigentes: `false` si ya estaba retirada.
     pub fn retirar_agente(&self, id: i64) -> Result<bool> {
         agentes::retirar_agente(&self.conexion, id, &crate::modelo::fecha_ahora())
     }
 
-    /// Da un permiso a un agente por 1 a 168 horas y devuelve su id.
+    /// Da un permiso a un agente por 1 a 168 horas y devuelve su id. Los hosts
+    /// destino son `ssh` y la etiqueta `sin-agentes` no vale como destino.
     pub fn dar_permiso_agente(
         &self,
         agente_id: i64,

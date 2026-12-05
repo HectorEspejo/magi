@@ -5,12 +5,12 @@
 //!
 //! [`normalizar`] deja la ruta en la forma única con la que se opera y se
 //! compara: absoluta, o `~/…` (el home remoto, que resuelve el SFTP y que no se
-//! expande aquí). Sin `..`, sin NUL ni caracteres de control, de 4096 bytes
-//! como mucho, con las barras repetidas juntadas y sin barra final salvo la
-//! raíz (`/`) y el propio home (`~/`). Los componentes `.` se resuelven (se
-//! quitan: `/etc/./hosts` es `/etc/hosts`), porque nunca cambian de directorio.
-//! Quien opere con una ruta del agente debe usar **la normalizada**, no la
-//! pedida.
+//! expande aquí). Sin `..`, sin NUL ni caracteres de control, sin caracteres
+//! invisibles o de formato (véase más abajo), de 4096 bytes como mucho, con las
+//! barras repetidas juntadas y sin barra final salvo la raíz (`/`) y el propio
+//! home (`~/`). Los componentes `.` se resuelven (se quitan: `/etc/./hosts` es
+//! `/etc/hosts`), porque nunca cambian de directorio. Quien opere con una ruta
+//! del agente debe usar **la normalizada**, no la pedida.
 //!
 //! # Clasificación
 //!
@@ -19,14 +19,22 @@
 //! queda con lo más restrictivo.
 //!
 //! - **Sensibles** (no se leen ni se escriben sin un permiso con «sensibles»):
-//!   los patrones de `[archivos] avisar` aplicados al nombre del fichero (por
-//!   defecto `.env*`, `*.pem`, `*.key` e `id_*`), `/etc/shadow` y
-//!   `/etc/gshadow`, y cualquier ruta **bajo** un directorio `.ssh/`.
+//!   - los patrones de `[archivos] avisar` aplicados al nombre del fichero (por
+//!     defecto `.env*`, `*.pem`, `*.key` e `id_*`);
+//!   - `/etc/shadow` y `/etc/gshadow`, y todo nombre de `/etc` que empiece por
+//!     `shadow` o `gshadow` (las copias: `shadow-`, `shadow.bak`, `shadow~`…);
+//!   - cualquier ruta **bajo** un directorio `.ssh/`;
+//!   - la ampliación que decidió el desarrollador el 5 dic 2026 (véase
+//!     `NOMBRES_SENSIBLES` y las demás constantes): credenciales y
+//!     historiales por nombre de fichero, extensiones de almacenes de claves,
+//!     directorios de credenciales de la nube y de GnuPG, `~/.docker/config.json`,
+//!     `~/.config/gcloud/`, las claves privadas de `/etc/ssh`, `/etc/ssl/private/`,
+//!     `/etc/wireguard/`, `/etc/security/opasswd` y `/proc/<pid>/environ`.
 //! - **Protegidas** (ningún agente las escribe, ni con aprobación ni con
 //!   «sensibles»): cualquier ruta con un componente `.ssh`, todo componente
 //!   que empiece por `authorized_keys`, `/etc/sudoers` y todo lo que hay bajo
 //!   `/etc/sudoers.d/`, `/etc/passwd`, `/etc/group`, `/etc/shadow` y
-//!   `/etc/gshadow`.
+//!   `/etc/gshadow`. La ampliación de sensibles **no** añade protegidas.
 //!
 //! La lista es fija. Ojo con lo que dice el veredicto: una ruta puede ser
 //! protegida sin ser sensible (`/etc/passwd` se lee con normalidad, pero no se
@@ -39,32 +47,151 @@
 //!
 //! # Criterios propios (más estrictos que el informe, nunca más laxos)
 //!
+//! - **Falla cerrado.** [`clasificar`] normaliza la ruta pedida por su cuenta:
+//!   si no se puede normalizar (vacía, relativa, con `..`, con NUL o caracteres
+//!   de control, de más de 4096 bytes), o si la real viene y no es absoluta y
+//!   normalizable, el veredicto es el más restrictivo (sensible **y**
+//!   protegida). Con `~/` y un `..` no hay forma de saber hasta dónde sube
+//!   (no se conoce el home): también es el más restrictivo. Un llamador que
+//!   no normaliza, o que no trae la ruta real, nunca abre nada.
+//! - **Los patrones por defecto no se apagan.** Los de
+//!   `AVISO_POR_DEFECTO` (`archivos::sensibles`) se
+//!   aplican siempre; la lista que llega por parámetro (`[archivos] avisar`)
+//!   son los **adicionales** del usuario. Un patrón inválido se descarta solo
+//!   él; hay un tope de [`MAX_PATRONES_ADICIONALES`] patrones y de
+//!   [`MAX_BYTES_PATRON`] bytes por patrón (el exceso se descarta, nunca los
+//!   de por defecto). Una lista vacía, con basura o enorme no quita ninguna
+//!   protección.
 //! - **Mayúsculas y minúsculas no cuentan**, y tampoco las formas Unicode que
 //!   un sistema de ficheros insensible las igualaría (`.SSH`, `.ſsh`, el signo
 //!   Kelvin en `authorized_Keys`): en macOS `~/.SSH/authorized_keys` es el
 //!   fichero de siempre. Los patrones de `[archivos] avisar` también casan sin
 //!   distinguir mayúsculas (`.ENV` es sensible). El precio son falsos
 //!   positivos raros (`ID_notas.txt`).
-//! - **`/private/etc/…`** vale como `/etc/…`: en macOS, `/etc` es un enlace a
-//!   `/private/etc` y su `realpath` da esa forma.
+//! - **Caracteres invisibles.** [`normalizar`] rechaza los caracteres de
+//!   formato que suplantan la ruta a la vista o que algunos sistemas de
+//!   ficheros (HFS+) ignoran al comparar nombres (marcas de dirección como
+//!   U+202E, separadores de línea, ancho cero, etiquetas…). Y [`clasificar`]
+//!   clasifica la ruta tal cual y también **sin** ellos, y se queda con lo más
+//!   restrictivo: `/etc/sha\u{200b}dow` es `/etc/shadow` en HFS+.
+//! - **Otros árboles hacia el mismo fichero.** Se quitan los prefijos que
+//!   apuntan al mismo fichero y se reclasifica el resto: `/proc/<n|self|
+//!   thread-self>/root/…` (y con `task/<n>/`), `/System/Volumes/Data/…` y
+//!   `/private/…` (en macOS, `/etc` es `/private/etc`). `/proc/<id>/cwd` y
+//!   `/proc/<id>/fd/*` no se pueden resolver sin `realpath`: son sensibles y
+//!   protegidos.
 //! - **Todo componente** que empiece por `authorized_keys` protege, no solo el
 //!   nombre final: `/etc/ssh/authorized_keys/usuario` es un fichero de claves.
-//! - `/etc/shadow-` y `/etc/gshadow-` (las copias de seguridad de las
-//!   contraseñas) son sensibles.
-//! - `clasificar` no exige una ruta normalizada: ante `..` o `.` evalúa la ruta
-//!   tal cual y también resuelta, y se queda con lo más restrictivo.
-//! - Un patrón de `[archivos] avisar` que no sea un glob válido se descarta sin
-//!   más (una errata en `config.toml` no puede romper la puerta): con una lista
-//!   vacía, solo quedan las reglas fijas.
 
-use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
+use std::borrow::Cow;
+
+use globset::{Glob, GlobBuilder, GlobSet, GlobSetBuilder};
+
+use crate::archivos::sensibles::AVISO_POR_DEFECTO;
 
 /// Tope de una ruta, en bytes.
 pub const MAX_BYTES_RUTA: usize = 4096;
 
-/// Normaliza la ruta que pide un agente (véase el módulo). Los errores están
-/// escritos para que el agente sepa qué hacer y no repiten la ruta.
-pub fn normalizar(ruta: &str) -> Result<String, String> {
+/// Cuántos patrones adicionales de `[archivos] avisar` se tienen en cuenta. Con
+/// decenas de miles, la construcción del conjunto falla entera: el exceso se
+/// descarta (nunca los patrones por defecto).
+pub const MAX_PATRONES_ADICIONALES: usize = 256;
+
+/// Tope de un patrón adicional, en bytes. Uno más largo se descarta.
+pub const MAX_BYTES_PATRON: usize = 256;
+
+// ---------------------------------------------------------------------------
+// Ampliación de sensibles
+// ---------------------------------------------------------------------------
+
+// DECISIÓN DEL DESARROLLADOR (5 dic 2026): el informe de la Fase 18 (§7.4)
+// listaba solo los patrones de `[archivos] avisar`, `/etc/shadow`,
+// `/etc/gshadow` y `.ssh/`. Una revisión adversarial demostró que un agente
+// podía leer entera una lista de credenciales que no estaba ahí. Se añaden
+// como sensibles (solo se leen con el permiso «sensibles»; NO se vuelven
+// protegidas) las siguientes. Todo en minúsculas: se compara con `plegar`.
+
+/// Nombres de fichero sensibles en cualquier directorio: credenciales de
+/// herramientas y historiales de intérpretes.
+const NOMBRES_SENSIBLES: &[&str] = &[
+    // Credenciales.
+    ".netrc",
+    ".pgpass",
+    ".git-credentials",
+    ".npmrc",
+    ".pypirc",
+    ".htpasswd",
+    ".my.cnf",
+    ".s3cfg",
+    ".boto",
+    // Historiales (guardan contraseñas y tokens escritos en la línea de órdenes).
+    ".bash_history",
+    ".zsh_history",
+    ".history",
+    ".mysql_history",
+    ".psql_history",
+    ".python_history",
+    ".node_repl_history",
+    ".lesshst",
+    ".rediscli_history",
+];
+
+/// Extensiones (con el punto) de almacenes de claves y de ficheros cifrados.
+const EXTENSIONES_SENSIBLES: &[&str] = &[".p12", ".pfx", ".jks", ".kdbx", ".ppk", ".gpg"];
+
+/// Directorios cuyo contenido es sensible, como `.ssh/` (el propio directorio
+/// solo da nombres al listarse y no lo es).
+const DIRECTORIOS_SENSIBLES: &[&str] = &[".aws", ".kube", ".gnupg", ".azure", ".password-store"];
+
+// ---------------------------------------------------------------------------
+// Caracteres invisibles
+// ---------------------------------------------------------------------------
+
+/// Caracteres de formato e invisibles que `normalizar` rechaza: suplantan la
+/// ruta a la vista (marcas de dirección, U+202E) o desaparecen al comparar en
+/// algunos sistemas de ficheros. Lista cerrada de la decisión del 5 dic 2026.
+fn es_invisible(letra: char) -> bool {
+    matches!(
+        letra as u32,
+        0x00AD
+            | 0x061C
+            | 0x180E
+            | 0x200B..=0x200F
+            | 0x2028..=0x202E
+            | 0x2060..=0x2064
+            | 0x2066..=0x206F
+            | 0x3164
+            | 0xFEFF
+            | 0xFFF9..=0xFFFB
+            | 0xE0000..=0xE007F
+            | 0xE0100..=0xE01EF
+    )
+}
+
+/// Lo que `clasificar` quita antes de comparar: los invisibles y, de forma
+/// explícita, U+200C y U+200D (que HFS+ también ignora; hoy ya caen en el
+/// rango de [`es_invisible`], pero esta función no depende de que siga así).
+fn es_ignorado(letra: char) -> bool {
+    es_invisible(letra) || letra == '\u{200c}' || letra == '\u{200d}'
+}
+
+fn quitar_ignorados(ruta: &str) -> Cow<'_, str> {
+    if ruta.chars().any(es_ignorado) {
+        Cow::Owned(ruta.chars().filter(|letra| !es_ignorado(*letra)).collect())
+    } else {
+        Cow::Borrowed(ruta)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Normalización
+// ---------------------------------------------------------------------------
+
+/// Comprueba la forma de la ruta y la parte en componentes (sin vacíos ni
+/// `.`). Devuelve si es absoluta (si no, empieza por `~/` y los componentes
+/// cuelgan del home) y los componentes. `admite_ignorados` deja pasar los
+/// caracteres invisibles: lo usa la clasificación, que los quita aparte.
+fn analizar(ruta: &str, admite_ignorados: bool) -> Result<(bool, Vec<&str>), String> {
     if ruta.len() > MAX_BYTES_RUTA {
         return Err(format!(
             "La ruta pasa de {MAX_BYTES_RUTA} bytes: usa una más corta."
@@ -83,6 +210,13 @@ pub fn normalizar(ruta: &str) -> Result<String, String> {
     if ruta.chars().any(char::is_control) {
         return Err(
             "La ruta lleva caracteres de control (saltos de línea, tabuladores…): quítalos."
+                .to_string(),
+        );
+    }
+    if !admite_ignorados && ruta.chars().any(es_invisible) {
+        return Err(
+            "La ruta lleva caracteres invisibles o de formato (marcas de dirección, \
+             espacios de ancho cero, separadores de línea…): quítalos."
                 .to_string(),
         );
     }
@@ -109,13 +243,24 @@ pub fn normalizar(ruta: &str) -> Result<String, String> {
             nombre => partes.push(nombre),
         }
     }
+    Ok((absoluta, partes))
+}
+
+/// Normaliza la ruta que pide un agente (véase el módulo). Los errores están
+/// escritos para que el agente sepa qué hacer y no repiten la ruta.
+pub fn normalizar(ruta: &str) -> Result<String, String> {
+    let (absoluta, partes) = analizar(ruta, false)?;
     let cuerpo = partes.join("/");
-    Ok(if en_el_home {
-        format!("~/{cuerpo}")
-    } else {
+    Ok(if absoluta {
         format!("/{cuerpo}")
+    } else {
+        format!("~/{cuerpo}")
     })
 }
+
+// ---------------------------------------------------------------------------
+// Veredictos
+// ---------------------------------------------------------------------------
 
 /// Lo más restrictivo que se sabe de una ruta (o de la pareja pedida y real).
 /// Se ordenan de menos a más restrictivo: `Permitida < Sensible < Protegida`.
@@ -140,6 +285,12 @@ pub struct Clasificacion {
     pub protegida: bool,
 }
 
+/// El veredicto cuando no se puede decir nada con seguridad: todo a la vez.
+const MAS_RESTRICTIVA: Clasificacion = Clasificacion {
+    sensible: true,
+    protegida: true,
+};
+
 impl Clasificacion {
     /// Resume las dos propiedades en la más restrictiva.
     pub fn veredicto(self) -> VeredictoRuta {
@@ -161,33 +312,41 @@ impl Clasificacion {
 }
 
 /// Veredicto de una ruta pedida y, si se conoce, su ruta real (`realpath`):
-/// el más restrictivo de los dos. `patrones_avisar` son los de
-/// `[archivos] avisar`.
-pub fn clasificar(pedida: &str, real: Option<&str>, patrones_avisar: &[String]) -> VeredictoRuta {
-    clasificar_ambas(pedida, real, patrones_avisar).veredicto()
+/// el más restrictivo de los dos. `patrones_adicionales` son los de
+/// `[archivos] avisar` del usuario: se suman siempre a los de por defecto
+/// (véase el módulo). Una pedida que no se pueda normalizar, o una real que
+/// no sea absoluta y normalizable, dan el veredicto más restrictivo.
+pub fn clasificar(
+    pedida: &str,
+    real: Option<&str>,
+    patrones_adicionales: &[String],
+) -> VeredictoRuta {
+    clasificar_ambas(pedida, real, patrones_adicionales).veredicto()
 }
 
 /// Como [`clasificar`], pero con las dos propiedades por separado.
 pub fn clasificar_ambas(
     pedida: &str,
     real: Option<&str>,
-    patrones_avisar: &[String],
+    patrones_adicionales: &[String],
 ) -> Clasificacion {
-    let patrones = compilar_patrones(patrones_avisar);
-    std::iter::once(pedida)
-        .chain(real)
-        .map(|ruta| clasificar_una(ruta, &patrones))
-        .fold(Clasificacion::default(), Clasificacion::unir)
+    let patrones = compilar_patrones(patrones_adicionales);
+    let mut total = clasificar_ruta(pedida, false, &patrones);
+    if let Some(real) = real {
+        total = total.unir(clasificar_ruta(real, true, &patrones));
+    }
+    total
 }
 
 /// `true` si la ruta (una sola, sin mirar su real) es sensible.
-pub fn es_sensible(ruta: &str, patrones_avisar: &[String]) -> bool {
-    clasificar_una(ruta, &compilar_patrones(patrones_avisar)).sensible
+pub fn es_sensible(ruta: &str, patrones_adicionales: &[String]) -> bool {
+    clasificar_ruta(ruta, false, &compilar_patrones(patrones_adicionales)).sensible
 }
 
 /// `true` si la ruta (una sola, sin mirar su real) es protegida.
 pub fn es_protegida(ruta: &str) -> bool {
-    clasificar_una(ruta, &GlobSet::empty()).protegida
+    // Los patrones solo deciden lo sensible: aquí no hacen falta.
+    clasificar_ruta(ruta, false, &GlobSet::empty()).protegida
 }
 
 // ---------------------------------------------------------------------------
@@ -204,66 +363,117 @@ fn plegar(nombre: &str) -> String {
         .collect()
 }
 
-/// Componentes de la ruta, ya plegados, sin vacíos ni `.`, y si es absoluta.
-/// Los `..` se conservan: esta función no resuelve nada.
-fn componentes(ruta: &str) -> (bool, Vec<String>) {
-    let partes = ruta
-        .split('/')
-        .filter(|parte| !parte.is_empty() && *parte != ".")
-        .map(plegar)
-        .collect();
-    (ruta.starts_with('/'), partes)
+fn es_numero(texto: &str) -> bool {
+    !texto.is_empty() && texto.bytes().all(|byte| byte.is_ascii_digit())
 }
 
-/// La ruta con los `..` resueltos de forma léxica. Un `..` que no se puede
-/// resolver (en la raíz se queda en la raíz; en un home o en una ruta que ya
-/// sube, se conserva) no abre nada.
-fn resolver(absoluta: bool, partes: &[String]) -> Vec<String> {
-    let mut resuelta: Vec<String> = Vec::with_capacity(partes.len());
-    for parte in partes {
-        if parte != ".." {
-            resuelta.push(parte.clone());
-            continue;
-        }
-        match resuelta.last().map(String::as_str) {
-            Some(ultima) if ultima != ".." && ultima != "~" => {
-                resuelta.pop();
+/// Lo que va tras `/proc/` y nombra un proceso o un hilo.
+fn es_id_de_proceso(texto: &str) -> bool {
+    texto == "self" || texto == "thread-self" || es_numero(texto)
+}
+
+/// Qué queda de una ruta absoluta tras quitar los prefijos que llevan a otro
+/// árbol con los mismos ficheros.
+enum Destino<'a> {
+    /// Lo que cuelga de la raíz «de verdad».
+    Resto(&'a [String]),
+    /// Lleva a un sitio que no se puede saber sin `realpath`.
+    Irresoluble,
+}
+
+/// Quita (las veces que haga falta, una sola pasada) los prefijos que apuntan
+/// al mismo fichero que otra ruta: `/private` (macOS: `/etc` es
+/// `/private/etc`), `/System/Volumes/Data` (macOS) y `/proc/<id>/root` (con
+/// `task/<n>/` o sin él). `/proc/<id>/cwd` y `/proc/<id>/fd/*` no se pueden
+/// resolver sin `realpath`.
+fn quitar_prefijos_de_otro_arbol(absoluta: bool, partes: &[String]) -> Destino<'_> {
+    if !absoluta {
+        return Destino::Resto(partes);
+    }
+    let mut resto = partes;
+    loop {
+        match resto {
+            [privado, tras @ ..] if privado == "private" => resto = tras,
+            [sistema, volumenes, datos, tras @ ..]
+                if sistema == "system" && volumenes == "volumes" && datos == "data" =>
+            {
+                resto = tras;
             }
-            None if absoluta => {}
-            _ => resuelta.push(parte.clone()),
+            [proc, id, cola @ ..] if proc == "proc" && es_id_de_proceso(id) => {
+                let cola = match cola {
+                    [tarea, numero, tras @ ..] if tarea == "task" && es_numero(numero) => tras,
+                    _ => cola,
+                };
+                match cola {
+                    [raiz, tras @ ..] if raiz == "root" => resto = tras,
+                    [directorio, ..] if directorio == "cwd" => return Destino::Irresoluble,
+                    [directorio, _, ..] if directorio == "fd" => return Destino::Irresoluble,
+                    _ => return Destino::Resto(resto),
+                }
+            }
+            _ => return Destino::Resto(resto),
         }
     }
-    resuelta
 }
 
-/// Lo que cuelga de `/etc` (o de `/private/etc`, que es lo mismo en macOS), si
-/// la ruta es absoluta y empieza por ahí.
+/// Lo que cuelga de `/etc`, si la ruta es absoluta y empieza por ahí (el
+/// `/private` de macOS ya se ha quitado).
 fn tras_etc(absoluta: bool, partes: &[String]) -> Option<&[String]> {
     if !absoluta {
         return None;
     }
-    let partes = match partes.split_first() {
-        Some((primera, resto)) if primera == "private" => resto,
-        _ => partes,
-    };
     match partes.split_first() {
         Some((primera, resto)) if primera == "etc" => Some(resto),
         _ => None,
     }
 }
 
-fn compilar_patrones(patrones: &[String]) -> GlobSet {
+fn glob_de(patron: &str) -> Option<Glob> {
+    GlobBuilder::new(patron).case_insensitive(true).build().ok()
+}
+
+fn construir<'a>(globs: impl IntoIterator<Item = &'a Glob>) -> Option<GlobSet> {
     let mut constructor = GlobSetBuilder::new();
-    for patron in patrones {
+    for glob in globs {
+        constructor.add(glob.clone());
+    }
+    constructor.build().ok()
+}
+
+/// El conjunto de patrones sobre nombres de fichero: **siempre** los de por
+/// defecto, más los adicionales del usuario que valgan (véase el módulo). Un
+/// patrón inválido se descarta solo él.
+fn compilar_patrones(adicionales: &[String]) -> GlobSet {
+    let por_defecto: Vec<Glob> = AVISO_POR_DEFECTO
+        .iter()
+        .filter_map(|patron| glob_de(patron))
+        .collect();
+    let mut propios: Vec<Glob> = Vec::new();
+    for patron in adicionales {
+        if propios.len() >= MAX_PATRONES_ADICIONALES {
+            break;
+        }
         let patron = patron.trim();
-        if patron.is_empty() {
+        if patron.is_empty() || patron.len() > MAX_BYTES_PATRON {
             continue;
         }
-        if let Ok(glob) = GlobBuilder::new(patron).case_insensitive(true).build() {
-            constructor.add(glob);
+        if let Some(glob) = glob_de(patron) {
+            propios.push(glob);
         }
     }
-    constructor.build().unwrap_or_else(|_| GlobSet::empty())
+    if let Some(conjunto) = construir(por_defecto.iter().chain(&propios)) {
+        return conjunto;
+    }
+    // Camino raro (con los topes no debería darse): el conjunto entero no
+    // compila. Se descarta lo que no compile solo y, si aun así falla, los
+    // adicionales; los de por defecto se conservan siempre.
+    let buenos: Vec<&Glob> = propios
+        .iter()
+        .filter(|glob| construir([*glob]).is_some())
+        .collect();
+    construir(por_defecto.iter().chain(buenos))
+        .or_else(|| construir(&por_defecto))
+        .unwrap_or_else(GlobSet::empty)
 }
 
 fn protegida_por_componentes(absoluta: bool, partes: &[String]) -> bool {
@@ -282,40 +492,119 @@ fn protegida_por_componentes(absoluta: bool, partes: &[String]) -> bool {
     }
 }
 
-fn sensible_por_componentes(absoluta: bool, partes: &[String], patrones: &GlobSet) -> bool {
-    // Cualquier ruta bajo un directorio `.ssh/` (el propio `.ssh` solo da
-    // nombres al listarse).
-    if let Some((_, ancestros)) = partes.split_last() {
-        if ancestros.iter().any(|parte| parte == ".ssh") {
-            return true;
+/// Lo sensible que cuelga de `/etc` (véase el módulo).
+fn sensible_en_etc(absoluta: bool, partes: &[String]) -> bool {
+    let Some(resto) = tras_etc(absoluta, partes) else {
+        return false;
+    };
+    match resto {
+        // `shadow` y `gshadow` y sus copias (`shadow-`, `shadow.bak`, `shadow~`…).
+        [primera, ..] if primera.starts_with("shadow") || primera.starts_with("gshadow") => true,
+        // Las claves privadas del host de OpenSSH; las públicas (`.pub`) no.
+        [ssh, nombre, ..]
+            if ssh == "ssh" && nombre.starts_with("ssh_host_") && !nombre.ends_with(".pub") =>
+        {
+            true
         }
+        // `/etc/ssl/private/` y lo que cuelga de él (el directorio solo da nombres).
+        [ssl, privado, _, ..] if ssl == "ssl" && privado == "private" => true,
+        // `/etc/wireguard/` y lo que cuelga de él.
+        [wireguard, _, ..] if wireguard == "wireguard" => true,
+        [seguridad, opasswd, ..] if seguridad == "security" && opasswd == "opasswd" => true,
+        _ => false,
     }
-    let en_etc = tras_etc(absoluta, partes)
-        .and_then(|resto| resto.first())
-        .is_some_and(|primera| {
-            matches!(
-                primera.as_str(),
-                "shadow" | "gshadow" | "shadow-" | "gshadow-"
-            )
-        });
-    if en_etc {
+}
+
+/// `/proc/<número|self|thread-self>/environ` (con `task/<n>/` o sin él): el
+/// entorno de un proceso lleva secretos.
+fn sensible_en_proc(absoluta: bool, partes: &[String]) -> bool {
+    if !absoluta {
+        return false;
+    }
+    match partes {
+        [proc, id, entorno] => proc == "proc" && es_id_de_proceso(id) && entorno == "environ",
+        [proc, id, tarea, numero, entorno] => {
+            proc == "proc"
+                && es_id_de_proceso(id)
+                && tarea == "task"
+                && es_numero(numero)
+                && entorno == "environ"
+        }
+        _ => false,
+    }
+}
+
+fn sensible_por_componentes(absoluta: bool, partes: &[String], patrones: &GlobSet) -> bool {
+    let Some((nombre, ancestros)) = partes.split_last() else {
+        return false;
+    };
+    // Cualquier ruta bajo un directorio `.ssh/` o de credenciales (el propio
+    // directorio solo da nombres al listarse).
+    if ancestros
+        .iter()
+        .any(|parte| parte == ".ssh" || DIRECTORIOS_SENSIBLES.contains(&parte.as_str()))
+    {
+        return true;
+    }
+    // `~/.config/gcloud/` y lo que cuelga de él.
+    if ancestros
+        .windows(2)
+        .any(|par| par[0] == ".config" && par[1] == "gcloud")
+    {
+        return true;
+    }
+    // `~/.docker/config.json` (lleva las credenciales de los registros).
+    if partes
+        .windows(2)
+        .any(|par| par[0] == ".docker" && par[1] == "config.json")
+    {
+        return true;
+    }
+    if sensible_en_etc(absoluta, partes) || sensible_en_proc(absoluta, partes) {
+        return true;
+    }
+    let nombre = nombre.as_str();
+    if NOMBRES_SENSIBLES.contains(&nombre)
+        || EXTENSIONES_SENSIBLES
+            .iter()
+            .any(|extension| nombre.ends_with(extension))
+    {
         return true;
     }
     // Los patrones de `[archivos] avisar` van contra el nombre del fichero.
-    partes
-        .last()
-        .is_some_and(|nombre| nombre != ".." && patrones.is_match(nombre))
+    patrones.is_match(nombre)
 }
 
-fn clasificar_una(ruta: &str, patrones: &GlobSet) -> Clasificacion {
-    let (absoluta, tal_cual) = componentes(ruta);
-    let resueltos = resolver(absoluta, &tal_cual);
-    Clasificacion {
-        sensible: sensible_por_componentes(absoluta, &tal_cual, patrones)
-            || sensible_por_componentes(absoluta, &resueltos, patrones),
-        protegida: protegida_por_componentes(absoluta, &tal_cual)
-            || protegida_por_componentes(absoluta, &resueltos),
+/// Clasifica una forma concreta de la ruta (la pedida o la real, con o sin
+/// invisibles). Si no se puede normalizar, el veredicto más restrictivo.
+fn clasificar_forma(ruta: &str, patrones: &GlobSet) -> Clasificacion {
+    let Ok((absoluta, partes)) = analizar(ruta, true) else {
+        return MAS_RESTRICTIVA;
+    };
+    let plegadas: Vec<String> = partes.into_iter().map(plegar).collect();
+    match quitar_prefijos_de_otro_arbol(absoluta, &plegadas) {
+        Destino::Irresoluble => MAS_RESTRICTIVA,
+        Destino::Resto(resto) => Clasificacion {
+            sensible: sensible_por_componentes(absoluta, resto, patrones),
+            protegida: protegida_por_componentes(absoluta, resto),
+        },
     }
+}
+
+/// Clasifica una ruta tal cual y también sin los caracteres que algunos
+/// sistemas de ficheros ignoran, y se queda con lo más restrictivo.
+/// `solo_absoluta` es para la ruta real, que nunca es `~/…`.
+fn clasificar_ruta(ruta: &str, solo_absoluta: bool, patrones: &GlobSet) -> Clasificacion {
+    // Antes de mirar nada: el tope y la forma de la real cuestan poco.
+    if ruta.len() > MAX_BYTES_RUTA || (solo_absoluta && !ruta.starts_with('/')) {
+        return MAS_RESTRICTIVA;
+    }
+    let tal_cual = clasificar_forma(ruta, patrones);
+    let sin_ignorados = quitar_ignorados(ruta);
+    if sin_ignorados == ruta {
+        return tal_cual;
+    }
+    tal_cual.unir(clasificar_forma(&sin_ignorados, patrones))
 }
 
 #[cfg(test)]
@@ -655,26 +944,29 @@ mod pruebas {
     }
 
     #[test]
-    fn los_patrones_llegan_por_parametro() {
+    fn los_patrones_adicionales_llegan_por_parametro_y_se_suman_a_los_de_por_defecto() {
+        // Antes de la corrección, la lista del parámetro sustituía a los de por
+        // defecto: con estos dos, `.env`, `id_rsa` y `a.pem` quedaban permitidos.
         let propios = vec!["*.secreto".to_string(), "token*".to_string()];
         for (ruta, esperado) in [
             ("/srv/app/a.secreto", VeredictoRuta::Sensible),
             ("/srv/app/TOKEN.txt", VeredictoRuta::Sensible),
             ("/srv/app/token", VeredictoRuta::Sensible),
-            ("/srv/app/.env", VeredictoRuta::Permitida),
-            ("/srv/app/id_rsa", VeredictoRuta::Permitida),
-            ("/srv/app/a.pem", VeredictoRuta::Permitida),
+            ("/srv/app/.env", VeredictoRuta::Sensible),
+            ("/srv/app/id_rsa", VeredictoRuta::Sensible),
+            ("/srv/app/a.pem", VeredictoRuta::Sensible),
+            ("/srv/app/otro.txt", VeredictoRuta::Permitida),
         ] {
             assert_eq!(clasificar(ruta, None, &propios), esperado, "{ruta}");
         }
     }
 
     #[test]
-    fn sin_patrones_solo_quedan_las_reglas_fijas() {
+    fn sin_patrones_adicionales_quedan_los_de_por_defecto_y_las_reglas_fijas() {
         let ninguno: Vec<String> = Vec::new();
         assert_eq!(
             clasificar("/srv/app/.env", None, &ninguno),
-            VeredictoRuta::Permitida
+            VeredictoRuta::Sensible
         );
         assert_eq!(
             clasificar("/etc/shadow", None, &ninguno),
@@ -686,7 +978,8 @@ mod pruebas {
         );
         assert!(es_sensible("/etc/shadow", &ninguno));
         assert!(es_sensible("/home/usuario/.ssh/config", &ninguno));
-        assert!(!es_sensible("/srv/app/.env", &ninguno));
+        assert!(es_sensible("/srv/app/.env", &ninguno));
+        assert!(!es_sensible("/srv/app/notas.txt", &ninguno));
     }
 
     #[test]
@@ -857,8 +1150,8 @@ mod pruebas {
             "/etc/group-",
             "/etc/groups",
             "/etc/group.bak",
-            "/etc/shadowx",
-            "/etc/gshadowx",
+            // (`/etc/shadowx` y `/etc/gshadowx` ya no están aquí: todo nombre
+            // de /etc que empieza por `shadow` o `gshadow` es sensible.)
             // Nombres que se parecen a .ssh.
             "/home/usuario/ssh-notas.txt",
             "/home/usuario/.sshrc",
@@ -915,10 +1208,18 @@ mod pruebas {
         ] {
             protegida(ruta);
         }
-        sensible("/srv/app/x/../.env");
-        sensible("/srv/app/.env/../.env");
-        permitida("/srv/app/x/..");
-        permitida("/srv/app/x/../y");
+        // Con «..» la ruta no se puede normalizar: `clasificar` no la resuelve
+        // (con enlaces simbólicos, `x/..` no es el directorio de arriba) y da
+        // el veredicto más restrictivo, también para lo que parecía inocente.
+        for ruta in [
+            "/srv/app/x/../.env",
+            "/srv/app/.env/../.env",
+            "/srv/app/x/..",
+            "/srv/app/x/../y",
+        ] {
+            let c = clasificar_ambas(ruta, None, &por_defecto());
+            assert!(c.sensible && c.protegida, "{ruta}");
+        }
     }
 
     #[test]
@@ -971,12 +1272,48 @@ mod pruebas {
     }
 
     #[test]
-    fn la_raiz_la_ruta_vacia_y_las_barras_no_son_nada() {
-        for ruta in [
-            "/", "//", "///", "", "~", "~/", ".", "..", "./", "/.", "/..",
-        ] {
+    fn la_raiz_y_las_barras_no_son_nada() {
+        for ruta in ["/", "//", "///", "~/", "~//", "/.", "/./."] {
             permitida(ruta);
         }
+    }
+
+    #[test]
+    fn lo_que_no_se_puede_normalizar_es_lo_mas_restrictivo() {
+        // Antes de la corrección, estas salían permitidas (y `clasificar` no
+        // normalizaba por su cuenta): un llamador descuidado abría la puerta.
+        for ruta in [
+            "",
+            "~",
+            ".",
+            "..",
+            "./",
+            "/..",
+            "etc/shadow",
+            "a",
+            "~usuario/x",
+            "\0",
+            "/a\0b",
+            "/a\nb",
+            "/a\u{1b}b",
+        ] {
+            let c = clasificar_ambas(ruta, None, &por_defecto());
+            assert!(c.sensible && c.protegida, "{ruta:?}");
+            assert_eq!(
+                clasificar(ruta, None, &por_defecto()),
+                VeredictoRuta::Protegida,
+                "{ruta:?}"
+            );
+            assert!(es_sensible(ruta, &[]), "{ruta:?}");
+            assert!(es_protegida(ruta), "{ruta:?}");
+        }
+        // Y la que pasa del tope.
+        let larga = format!("/{}", "a".repeat(MAX_BYTES_RUTA));
+        let c = clasificar_ambas(&larga, None, &[]);
+        assert!(c.sensible && c.protegida);
+        // El justo, no.
+        let justa = format!("/{}", "a".repeat(MAX_BYTES_RUTA - 1));
+        permitida(&justa);
     }
 
     // ----- Pedida y real -----
@@ -1172,12 +1509,1048 @@ mod pruebas {
 
     #[test]
     fn el_punto_punto_sin_resolver_no_abre_nada() {
-        // Subir más allá de la raíz se queda en la raíz.
         protegida("/../../../etc/shadow");
         protegida("/a/../../etc/passwd");
-        // Subir desde el home no se resuelve, y lo que cuelga se sigue viendo.
+        // Subir desde el home no se puede resolver (no se sabe el home): lo más
+        // restrictivo, también con lo que cuelga (`.env` es solo sensible).
         protegida("~/../.ssh/id_rsa");
         protegida("~/x/../../etc/../.ssh/id_rsa");
-        sensible("~/../.env");
+        protegida("~/../.env");
+    }
+
+    // ===== Corrección 1: los patrones por defecto no se apagan nunca =====
+
+    const SENSIBLES_POR_DEFECTO: [&str; 8] = [
+        "/srv/app/.env",
+        "/srv/app/.env.production",
+        "/srv/app/clave.pem",
+        "/srv/app/servidor.key",
+        "/home/usuario/id_ed25519",
+        "~/proyecto/.ENV",
+        "/srv/app/CLAVE.PEM",
+        "/home/usuario/Id_Rsa",
+    ];
+
+    /// Con estos patrones adicionales, lo de por defecto sigue siendo sensible.
+    fn sigue_protegido_lo_de_por_defecto(adicionales: &[String]) {
+        for ruta in SENSIBLES_POR_DEFECTO {
+            assert_eq!(
+                clasificar(ruta, None, adicionales),
+                VeredictoRuta::Sensible,
+                "{ruta}"
+            );
+            assert!(es_sensible(ruta, adicionales), "{ruta}");
+            assert_eq!(
+                clasificar(ruta, Some("/tmp/otra"), adicionales),
+                VeredictoRuta::Sensible,
+                "{ruta}"
+            );
+        }
+        // Y lo que no es sensible sigue sin serlo.
+        assert_eq!(
+            clasificar("/srv/app/notas.txt", None, adicionales),
+            VeredictoRuta::Permitida
+        );
+    }
+
+    #[test]
+    fn avisar_vacio_no_apaga_la_proteccion_de_por_defecto() {
+        sigue_protegido_lo_de_por_defecto(&[]);
+    }
+
+    #[test]
+    fn avisar_con_basura_no_apaga_la_proteccion_de_por_defecto() {
+        let mut basura: Vec<String> = [
+            "[abc", "{a,", "", "   ", "\t", "[", "[z-a]", "{{{{", "\\", "\0", "a{b", "[!", "***[",
+        ]
+        .iter()
+        .map(|patron| patron.to_string())
+        .collect();
+        sigue_protegido_lo_de_por_defecto(&basura);
+        // Un patrón válido entre la basura funciona, y solo se pierde la basura.
+        basura.insert(5, "*.secreto".to_string());
+        sigue_protegido_lo_de_por_defecto(&basura);
+        assert_eq!(
+            clasificar("/srv/app/a.secreto", None, &basura),
+            VeredictoRuta::Sensible
+        );
+    }
+
+    #[test]
+    fn avisar_con_veinte_mil_patrones_no_apaga_la_proteccion_de_por_defecto() {
+        // Con decenas de miles de patrones, el conjunto entero no se podía
+        // construir y se perdían también los de por defecto.
+        let validos: Vec<String> = (0..20_000).map(|i| format!("secreto-{i}-*")).collect();
+        sigue_protegido_lo_de_por_defecto(&validos);
+        // El `[archivos] avisar` real: los de por defecto y, detrás, decenas de
+        // miles propios. (Con el código anterior, aquí se perdía todo.)
+        let mut con_los_de_por_defecto = por_defecto();
+        con_los_de_por_defecto.extend(validos.iter().cloned());
+        sigue_protegido_lo_de_por_defecto(&con_los_de_por_defecto);
+        assert_eq!(
+            clasificar("/srv/app/secreto-0-x", None, &validos),
+            VeredictoRuta::Sensible
+        );
+        let invalidos: Vec<String> = (0..20_000).map(|i| format!("[{i}")).collect();
+        sigue_protegido_lo_de_por_defecto(&invalidos);
+        // Y con patrones enormes.
+        let enormes: Vec<String> = (0..2_000)
+            .map(|i| format!("{i}{}", "*a".repeat(5_000)))
+            .collect();
+        sigue_protegido_lo_de_por_defecto(&enormes);
+    }
+
+    #[test]
+    fn el_tope_de_patrones_adicionales_descarta_el_exceso() {
+        let patrones: Vec<String> = (0..MAX_PATRONES_ADICIONALES + 50)
+            .map(|i| format!("p{i}.dat"))
+            .collect();
+        sigue_protegido_lo_de_por_defecto(&patrones);
+        assert_eq!(
+            clasificar("/srv/p0.dat", None, &patrones),
+            VeredictoRuta::Sensible
+        );
+        let ultimo = MAX_PATRONES_ADICIONALES - 1;
+        assert_eq!(
+            clasificar(&format!("/srv/p{ultimo}.dat"), None, &patrones),
+            VeredictoRuta::Sensible
+        );
+        // El primero que pasa del tope se descarta.
+        assert_eq!(
+            clasificar(
+                &format!("/srv/p{}.dat", MAX_PATRONES_ADICIONALES),
+                None,
+                &patrones
+            ),
+            VeredictoRuta::Permitida
+        );
+    }
+
+    #[test]
+    fn los_patrones_invalidos_o_vacios_no_gastan_el_tope() {
+        let mut patrones: Vec<String> = vec!["[".to_string(); 1_000];
+        patrones.extend(vec!["".to_string(); 1_000]);
+        patrones.push("*.secreto".to_string());
+        assert_eq!(
+            clasificar("/srv/app/a.secreto", None, &patrones),
+            VeredictoRuta::Sensible
+        );
+    }
+
+    #[test]
+    fn un_patron_demasiado_largo_se_descarta_y_el_justo_vale() {
+        let largo = format!("{}*", "a".repeat(MAX_BYTES_PATRON));
+        assert_eq!(largo.len(), MAX_BYTES_PATRON + 1);
+        let justo = format!("{}*", "b".repeat(MAX_BYTES_PATRON - 1));
+        assert_eq!(justo.len(), MAX_BYTES_PATRON);
+        let patrones = vec![largo, justo];
+        let nombre_a = format!("/srv/{}", "a".repeat(MAX_BYTES_PATRON + 10));
+        let nombre_b = format!("/srv/{}", "b".repeat(MAX_BYTES_PATRON + 10));
+        assert_eq!(
+            clasificar(&nombre_a, None, &patrones),
+            VeredictoRuta::Permitida
+        );
+        assert_eq!(
+            clasificar(&nombre_b, None, &patrones),
+            VeredictoRuta::Sensible
+        );
+        sigue_protegido_lo_de_por_defecto(&patrones);
+    }
+
+    #[test]
+    fn el_peor_caso_de_los_topes_se_construye_entero() {
+        // 256 patrones de 256 bytes con comodines y clases: el conjunto debe
+        // compilar con todos (si no, caería a los de por defecto y se perderían
+        // los del usuario). Se compila una vez: en depuración, cada compilación
+        // de esta lista tarda décimas de segundo.
+        let patrones: Vec<String> = (0..MAX_PATRONES_ADICIONALES)
+            .map(|i| format!("u{i:03}{}", "?[a-c]*".repeat(35)))
+            .collect();
+        assert!(patrones.iter().all(|p| p.len() <= MAX_BYTES_PATRON));
+        let conjunto = compilar_patrones(&patrones);
+        for ruta in SENSIBLES_POR_DEFECTO {
+            assert!(clasificar_ruta(ruta, false, &conjunto).sensible, "{ruta}");
+        }
+        assert!(!clasificar_ruta("/srv/app/notas.txt", false, &conjunto).sensible);
+        for i in [0, 100, MAX_PATRONES_ADICIONALES - 1] {
+            let nombre = format!("/srv/u{i:03}{}", "xa".repeat(35));
+            assert!(clasificar_ruta(&nombre, false, &conjunto).sensible, "{i}");
+        }
+    }
+
+    #[test]
+    fn los_patrones_por_defecto_compilan_todos() {
+        // Si alguien cambia `AVISO_POR_DEFECTO` por un glob inválido, esto lo
+        // dice: el conjunto no puede perder ninguno.
+        let globs: Vec<Glob> = AVISO_POR_DEFECTO
+            .iter()
+            .filter_map(|patron| glob_de(patron))
+            .collect();
+        assert_eq!(globs.len(), AVISO_POR_DEFECTO.len());
+        assert!(construir(&globs).is_some());
+    }
+
+    // ===== Corrección 2: clasificar normaliza y falla cerrado =====
+
+    #[test]
+    fn una_pedida_con_tilde_y_subidas_no_se_puede_resolver_y_es_lo_mas_restrictivo() {
+        // El hallazgo: con estas dos, y una real relativa o ausente, salían
+        // permitidas.
+        for (pedida, real) in [
+            ("~/../../etc/shadow", Some("etc/shadow")),
+            ("~/../../etc/shadow", Some("../../etc/shadow")),
+            ("~/../etc/passwd", Some("etc/passwd")),
+            ("~/../etc/passwd", Some("../etc/passwd")),
+            ("~/../../etc/shadow", None),
+            ("~/../etc/passwd", None),
+            ("~/..", None),
+            ("~/a/../..", Some("/home/usuario")),
+        ] {
+            let c = clasificar_ambas(pedida, real, &por_defecto());
+            assert!(c.sensible && c.protegida, "{pedida} {real:?}");
+            assert_eq!(
+                clasificar(pedida, real, &por_defecto()),
+                VeredictoRuta::Protegida,
+                "{pedida} {real:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn una_real_que_no_es_absoluta_o_normalizable_es_lo_mas_restrictivo() {
+        for real in [
+            "etc/shadow",
+            "../../etc/shadow",
+            "",
+            "~/x",
+            "./a",
+            "a",
+            "..",
+            "/a/../b",
+            "/a\0b",
+            "/a\nb",
+        ] {
+            let c = clasificar_ambas("/srv/app/notas.txt", Some(real), &por_defecto());
+            assert!(c.sensible && c.protegida, "{real:?}");
+        }
+        let larga = format!("/{}", "a".repeat(MAX_BYTES_RUTA));
+        let c = clasificar_ambas("/srv/app/notas.txt", Some(&larga), &por_defecto());
+        assert!(c.sensible && c.protegida);
+        // Una real absoluta y normal no cambia nada (aunque lleve barras de más).
+        assert_eq!(
+            clasificar(
+                "/srv/app/notas.txt",
+                Some("/srv//app/./notas.txt"),
+                &por_defecto()
+            ),
+            VeredictoRuta::Permitida
+        );
+    }
+
+    #[test]
+    fn clasificar_no_exige_que_el_llamador_normalice_lo_normalizable() {
+        let patrones = por_defecto();
+        for (sin_normalizar, normalizada) in [
+            ("//etc///shadow", "/etc/shadow"),
+            ("/etc/./sudoers.d//x/", "/etc/sudoers.d/x"),
+            ("~//.ssh//authorized_keys", "~/.ssh/authorized_keys"),
+            ("/srv//app/./.ENV", "/srv/app/.ENV"),
+        ] {
+            assert_eq!(
+                clasificar_ambas(sin_normalizar, None, &patrones),
+                clasificar_ambas(normalizada, None, &patrones),
+                "{sin_normalizar}"
+            );
+        }
+    }
+
+    #[test]
+    fn los_prefijos_de_otro_arbol_se_quitan_y_se_reclasifica_el_resto() {
+        for ruta in [
+            "/proc/1/root/etc/shadow",
+            "/proc/self/root/etc/shadow",
+            "/proc/thread-self/root/etc/shadow",
+            "/proc/12345/root/etc/passwd",
+            "/proc/self/root/etc/sudoers.d/x",
+            "/proc/self/root//etc/./shadow",
+            "/proc/self/task/7/root/etc/shadow",
+            "/PROC/SELF/ROOT/ETC/SHADOW",
+            "/proc/self/root/home/usuario/.ssh/id_rsa",
+            "/proc/self/root/proc/self/root/etc/shadow",
+            "/proc/1/root/private/etc/shadow",
+            "/proc/self/root/System/Volumes/Data/etc/shadow",
+            "/System/Volumes/Data/etc/shadow",
+            "/System/Volumes/Data/private/etc/passwd",
+            "/system/volumes/data/etc/sudoers",
+            "/System/Volumes/Data/Users/usuario/.ssh/x",
+            "/System/Volumes/Data//private//etc/group",
+            "/private/private/etc/shadow",
+        ] {
+            protegida(ruta);
+        }
+        for ruta in [
+            "/proc/self/root/srv/app/.env",
+            "/System/Volumes/Data/srv/app/.env",
+            "/proc/1/root/etc/ssh/ssh_host_rsa_key",
+            "/proc/self/root/etc/shadow-",
+            "/System/Volumes/Data/private/etc/shadow.bak",
+            "/private/etc/ssh/ssh_host_ed25519_key",
+            "/proc/self/root/proc/self/environ",
+            "/private/etc/wireguard/wg0.conf",
+        ] {
+            sensible(ruta);
+        }
+        for ruta in [
+            "/proc/self/root/etc/hosts",
+            "/System/Volumes/Data/etc/hosts",
+            "/System/Volumes/Data/private/var/log/system.log",
+            "/System/Volumes/Data",
+            "/System/Volumes",
+            "/proc/self/status",
+            "/proc/self/fd",
+            "/proc/self/fdinfo/3",
+            "/proc/self/root",
+            "/proc/cpuinfo",
+            // Lo que no cuelga de la raíz no es el árbol de otro.
+            "/srv/proc/1/root/etc/shadow",
+            "/home/usuario/System/Volumes/Data/etc/shadow",
+            "/home/usuario/private/etc/shadow",
+        ] {
+            permitida(ruta);
+        }
+    }
+
+    #[test]
+    fn proc_cwd_y_proc_fd_no_se_pueden_resolver_y_son_lo_mas_restrictivo() {
+        for ruta in [
+            "/proc/self/cwd",
+            "/proc/1/cwd",
+            "/proc/1/cwd/x",
+            "/proc/self/cwd/etc/shadow",
+            "/proc/thread-self/cwd",
+            "/proc/self/fd/3",
+            "/proc/12/fd/0",
+            "/proc/self/task/3/cwd",
+            "/proc/self/task/3/fd/4",
+            "/proc/self/root/proc/self/cwd",
+            "/proc/self/root/proc/1/fd/9",
+            "/PROC/SELF/FD/3",
+            "/proc//self//cwd",
+        ] {
+            let c = clasificar_ambas(ruta, None, &por_defecto());
+            assert!(c.sensible && c.protegida, "{ruta}");
+            // También si es la real de otra.
+            let c = clasificar_ambas("/tmp/x", Some(ruta), &por_defecto());
+            assert!(c.sensible && c.protegida, "real {ruta}");
+        }
+    }
+
+    #[test]
+    fn muchos_prefijos_encadenados_se_quitan_en_una_pasada() {
+        let cadena = "/proc/self/root".repeat(250);
+        let ruta = format!("{cadena}/etc/shadow");
+        assert!(ruta.len() <= MAX_BYTES_RUTA);
+        protegida(&ruta);
+        let privados = "/private".repeat(500);
+        let ruta = format!("{privados}/etc/shadow");
+        assert!(ruta.len() <= MAX_BYTES_RUTA);
+        protegida(&ruta);
+        let datos = "/System/Volumes/Data".repeat(100);
+        let ruta = format!("{datos}/etc/shadow");
+        assert!(ruta.len() <= MAX_BYTES_RUTA);
+        protegida(&ruta);
+    }
+
+    // ===== Corrección 3: caracteres invisibles =====
+
+    fn invisibles() -> Vec<char> {
+        let rangos: [(u32, u32); 12] = [
+            (0x00AD, 0x00AD),
+            (0x061C, 0x061C),
+            (0x180E, 0x180E),
+            (0x200B, 0x200F),
+            (0x2028, 0x202E),
+            (0x2060, 0x2064),
+            (0x2066, 0x206F),
+            (0x3164, 0x3164),
+            (0xFEFF, 0xFEFF),
+            (0xFFF9, 0xFFFB),
+            (0xE0000, 0xE007F),
+            (0xE0100, 0xE01EF),
+        ];
+        rangos
+            .iter()
+            .flat_map(|(desde, hasta)| (*desde..=*hasta).filter_map(char::from_u32))
+            .collect()
+    }
+
+    #[test]
+    fn normalizar_rechaza_los_caracteres_invisibles_y_de_formato() {
+        let lista = invisibles();
+        assert!(lista.len() > 300);
+        for letra in lista {
+            for ruta in [
+                format!("/etc/sh{letra}adow"),
+                format!("/etc/shadow{letra}"),
+                format!("/{letra}etc/shadow"),
+                format!("/etc/{letra}/shadow"),
+                format!("~/{letra}"),
+                format!("/home/usuario/.s{letra}sh/x"),
+            ] {
+                let mensaje = error(&ruta);
+                assert!(
+                    mensaje.contains("invisibles"),
+                    "U+{:04X}: {mensaje}",
+                    letra as u32
+                );
+                // El mensaje no repite la ruta.
+                assert!(!mensaje.contains("shadow"), "{mensaje}");
+            }
+        }
+        // El inverso de U+202E: la ruta que se ve como `/home/usuario/gpj.txt`.
+        assert!(normalizar("/home/usuario/\u{202e}txt.jpg").is_err());
+    }
+
+    #[test]
+    fn normalizar_deja_pasar_lo_que_esta_al_lado_de_los_rangos() {
+        for punto in [
+            0x00AC, 0x00AE, 0x061B, 0x061D, 0x180D, 0x180F, 0x200A, 0x2010, 0x2027, 0x202F, 0x205F,
+            0x2070, 0x3163, 0x3165, 0xFEFE, 0xFF00, 0xFFF8, 0xFFFC, 0xE0080, 0xE00FF, 0xE01F0,
+        ] {
+            let letra = char::from_u32(punto).unwrap();
+            let ruta = format!("/home/usuario/a{letra}b");
+            assert_eq!(ok(&ruta), ruta, "U+{punto:04X}");
+        }
+    }
+
+    #[test]
+    fn clasificar_quita_los_invisibles_antes_de_comparar() {
+        // Antes de la corrección, todas estas salían permitidas.
+        for ruta in [
+            "/etc/sha\u{200b}dow",
+            "/etc/\u{feff}shadow",
+            "/etc/shadow\u{200d}",
+            "/etc/pass\u{ad}wd",
+            "/etc/sudoers.d/\u{202e}x",
+            "/home/usuario/.s\u{200c}sh/x",
+            "/home/usuario/.\u{202e}ssh/x",
+            "/home/usuario/auth\u{2060}orized_keys",
+            "/etc/sha\u{e0041}dow",
+            "/etc/sha\u{e0100}dow",
+            "/etc/shad\u{3164}ow",
+            "/etc/sh\u{2028}adow",
+            "/e\u{200b}tc/shadow",
+            "/etc/\u{200b}/shadow",
+            "/etc/.\u{200b}/shadow",
+            "~/.s\u{200b}sh/id_rsa",
+        ] {
+            protegida(ruta);
+        }
+        for ruta in [
+            "/srv/app/.e\u{200d}nv",
+            "/srv/app/cla\u{200b}ve.pem",
+            "/home/usuario/i\u{feff}d_rsa",
+            "/srv/app/a.k\u{202e}ey",
+        ] {
+            sensible(ruta);
+        }
+        for ruta in [
+            "/srv/app/not\u{200b}as.txt",
+            "/srv/a\u{feff}pp/x",
+            "/home/usuario/\u{202e}txt.jpg",
+        ] {
+            permitida(ruta);
+        }
+    }
+
+    #[test]
+    fn clasificar_quita_los_invisibles_tambien_de_la_real() {
+        for real in [
+            "/etc/pass\u{200b}wd",
+            "/etc/sudoers.d/\u{202e}90-usuario",
+            "/home/usuario/.ss\u{200d}h/authorized_keys",
+        ] {
+            assert_eq!(
+                clasificar("/tmp/x", Some(real), &por_defecto()),
+                VeredictoRuta::Protegida,
+                "{real:?}"
+            );
+        }
+        assert_eq!(
+            clasificar("/tmp/x", Some("/srv/app/.e\u{200b}nv"), &por_defecto()),
+            VeredictoRuta::Sensible
+        );
+    }
+
+    #[test]
+    fn quitar_los_invisibles_puede_dejar_un_punto_punto_y_entonces_es_lo_mas_restrictivo() {
+        // En HFS+, `.\u{200b}.` es `..`.
+        for ruta in [
+            "/srv/app/.\u{200b}./x",
+            "/srv/app/.\u{202e}.",
+            "/.\u{feff}./etc",
+        ] {
+            let c = clasificar_ambas(ruta, None, &por_defecto());
+            assert!(c.sensible && c.protegida, "{ruta:?}");
+        }
+        // Y una ruta que solo es invisibles no es una ruta.
+        let c = clasificar_ambas("\u{200b}", None, &por_defecto());
+        assert!(c.sensible && c.protegida);
+        let c = clasificar_ambas("/tmp/x", Some("\u{200b}/etc/hosts"), &por_defecto());
+        assert!(c.sensible && c.protegida);
+    }
+
+    #[test]
+    fn el_unicode_legitimo_sigue_valiendo_al_clasificar() {
+        for ruta in [
+            "/home/usuario/ñandú.txt",
+            "/srv/日本語/文書",
+            "/home/usuario/İ/x",
+            "/home/usuario/cafe\u{301}.txt",
+            "/home/usuario/\u{1f600}.txt",
+        ] {
+            permitida(ruta);
+        }
+    }
+
+    // ===== Ampliación de sensibles (decisión del 5 dic 2026) =====
+
+    /// Sensible y no protegida (la ampliación no añade protegidas).
+    fn sensibles<S: AsRef<str>>(rutas: &[S]) {
+        for ruta in rutas {
+            let ruta = ruta.as_ref();
+            let c = clasificar_ambas(ruta, None, &por_defecto());
+            assert!(c.sensible, "debería ser sensible: {ruta}");
+            assert!(!c.protegida, "no debería ser protegida: {ruta}");
+        }
+    }
+
+    fn permitidas<S: AsRef<str>>(rutas: &[S]) {
+        for ruta in rutas {
+            permitida(ruta.as_ref());
+        }
+    }
+
+    #[test]
+    fn claves_privadas_de_host_de_openssh() {
+        sensibles(&[
+            "/etc/ssh/ssh_host_rsa_key",
+            "/etc/ssh/ssh_host_ed25519_key",
+            "/etc/ssh/ssh_host_ecdsa_key",
+            "/etc/ssh/ssh_host_dsa_key",
+            "/etc/ssh/SSH_HOST_RSA_KEY",
+            "/etc//ssh//ssh_host_rsa_key",
+            "/private/etc/ssh/ssh_host_rsa_key",
+            "/etc/ssh/ssh_host_rsa_key.bak",
+            "/etc/ssh/ssh_host_rsa_key-cert",
+            "/etc/ssh/ssh_host_x/dentro",
+        ]);
+        permitidas(&[
+            "/etc/ssh/ssh_host_rsa_key.pub",
+            "/etc/ssh/ssh_host_ed25519_key.pub",
+            "/etc/ssh/SSH_HOST_ED25519_KEY.PUB",
+            "/etc/ssh/ssh_host_rsa_key-cert.pub",
+            "/etc/ssh/ssh_config",
+            "/etc/ssh/sshd_config",
+            "/etc/ssh/moduli",
+            "/etc/ssh/sshd_config.d/10-x.conf",
+            "/etc/ssh",
+            "/etc/ssh/",
+        ]);
+    }
+
+    #[test]
+    fn etc_ssl_private_y_lo_que_cuelga_de_el() {
+        sensibles(&[
+            "/etc/ssl/private/ssl-cert-snakeoil.key",
+            "/etc/ssl/private/x",
+            "/etc/ssl/private/a/b/c",
+            "/etc/SSL/Private/x",
+            "/private/etc/ssl/private/x",
+        ]);
+        permitidas(&[
+            "/etc/ssl/private",
+            "/etc/ssl/private/",
+            "/etc/ssl/certs/ca-certificates.crt",
+            "/etc/ssl/openssl.cnf",
+            "/etc/ssl/privado/x",
+            "/etc/ssl/private-x/y",
+            "/etc/ssl",
+        ]);
+    }
+
+    #[test]
+    fn etc_wireguard_y_lo_que_cuelga_de_el() {
+        sensibles(&[
+            "/etc/wireguard/wg0.conf",
+            "/etc/wireguard/keys/privada",
+            "/etc/WireGuard/wg0.conf",
+            "/etc//wireguard//wg0.conf",
+        ]);
+        permitidas(&[
+            "/etc/wireguard",
+            "/etc/wireguard/",
+            "/etc/wireguard-tools/x",
+            "/etc/wireguardx/y",
+            "/etc/wire/x",
+            "/srv/etc/wireguard/wg0.conf",
+        ]);
+    }
+
+    #[test]
+    fn etc_security_opasswd() {
+        sensibles(&["/etc/security/opasswd", "/etc/Security/OPASSWD"]);
+        permitidas(&[
+            "/etc/security/limits.conf",
+            "/etc/security",
+            "/etc/opasswd",
+            "/srv/etc/security/opasswd",
+        ]);
+    }
+
+    #[test]
+    fn las_copias_de_shadow_y_gshadow_son_sensibles_y_las_de_passwd_no() {
+        sensibles(&[
+            "/etc/shadow-",
+            "/etc/shadow.bak",
+            "/etc/shadow.old",
+            "/etc/shadow~",
+            "/etc/shadow.1",
+            "/etc/shadowx",
+            "/etc/gshadow-",
+            "/etc/gshadow.bak",
+            "/etc/gshadow~",
+            "/etc/gshadowx",
+            "/etc/SHADOW.OLD",
+            "/private/etc/shadow.bak",
+            "/etc//shadow-",
+        ]);
+        permitidas(&[
+            "/etc/passwd-",
+            "/etc/passwd.bak",
+            "/etc/group-",
+            "/etc/sudoers.bak",
+            "/etc/hadow",
+            "/etc/xshadow",
+            "/srv/etc/shadow.bak",
+            "/home/usuario/shadow.bak",
+            "/home/usuario/shadow-",
+        ]);
+        // Siguen siendo protegidas las de siempre, y solo ellas.
+        for ruta in ["/etc/shadow", "/etc/gshadow"] {
+            let c = clasificar_ambas(ruta, None, &por_defecto());
+            assert!(c.sensible && c.protegida, "{ruta}");
+        }
+        for ruta in ["/etc/shadow-", "/etc/shadow.bak", "/etc/gshadow~"] {
+            assert!(!es_protegida(ruta), "{ruta}");
+        }
+    }
+
+    #[test]
+    fn credenciales_e_historiales_por_nombre_en_cualquier_directorio() {
+        for nombre in [
+            ".netrc",
+            ".pgpass",
+            ".git-credentials",
+            ".npmrc",
+            ".pypirc",
+            ".htpasswd",
+            ".my.cnf",
+            ".s3cfg",
+            ".boto",
+            ".bash_history",
+            ".zsh_history",
+            ".history",
+            ".mysql_history",
+            ".psql_history",
+            ".python_history",
+            ".node_repl_history",
+            ".lesshst",
+            ".rediscli_history",
+        ] {
+            let mayusculas = nombre.to_uppercase();
+            let rutas = [
+                format!("/home/usuario/{nombre}"),
+                format!("~/{nombre}"),
+                format!("/root/{nombre}"),
+                format!("/srv/app/sub/{nombre}"),
+                format!("/{nombre}"),
+                format!("/home/usuario/{mayusculas}"),
+            ];
+            for ruta in &rutas {
+                sensibles(&[ruta.as_str()]);
+            }
+            // Falsos positivos: sin el punto, con prefijo o sufijo, o de directorio.
+            let sin_punto = nombre.trim_start_matches('.');
+            let falsos = [
+                format!("/home/usuario/{sin_punto}"),
+                format!("/home/usuario/mi{nombre}"),
+                format!("/home/usuario/x{sin_punto}.txt"),
+                format!("/home/usuario/{nombre}.d/lista.txt"),
+            ];
+            for falso in &falsos {
+                permitida(falso);
+            }
+        }
+        permitidas(&[
+            "/home/usuario/historial.txt",
+            "/home/usuario/netrc.txt",
+            "/home/usuario/history",
+            "/home/usuario/.bashrc",
+            "/home/usuario/.zshrc",
+            "/home/usuario/.npmrc.d/x",
+            "/home/usuario/.profile",
+        ]);
+    }
+
+    #[test]
+    fn extensiones_de_almacenes_de_claves() {
+        for extension in ["p12", "pfx", "jks", "kdbx", "ppk", "gpg"] {
+            sensibles(&[
+                &format!("/srv/app/clave.{extension}"),
+                &format!("/srv/app/CLAVE.{}", extension.to_uppercase()),
+                &format!("~/{extension}/a.b.{extension}"),
+                &format!("/srv/app/.{extension}"),
+            ]);
+            // Falsos positivos.
+            permitidas(&[
+                &format!("/srv/app/{extension}"),
+                &format!("/srv/app/notas.{extension}.txt"),
+                &format!("/srv/app/{extension}.d/lista.txt"),
+                &format!("/srv/app/x{extension}"),
+            ]);
+        }
+        permitidas(&["/srv/app/gpg", "/srv/app/pfx", "/srv/app/notas.gpg.txt"]);
+    }
+
+    #[test]
+    fn directorios_de_credenciales_y_lo_que_cuelga_de_ellos() {
+        for directorio in [".aws", ".kube", ".gnupg", ".azure", ".password-store"] {
+            sensibles(&[
+                &format!("/home/usuario/{directorio}/credenciales"),
+                &format!("/home/usuario/{directorio}/a/b/c"),
+                &format!("~/{directorio}/x"),
+                &format!("/root/{}/x", directorio.to_uppercase()),
+                &format!("/{directorio}/x"),
+            ]);
+            // El propio directorio solo da nombres al listarse.
+            permitidas(&[
+                &format!("/home/usuario/{directorio}"),
+                &format!("/home/usuario/{directorio}/"),
+                &format!("~/{directorio}"),
+                // Falsos positivos de nombre.
+                &format!("/home/usuario/x{directorio}/y"),
+                &format!("/home/usuario/{directorio}-viejo/y"),
+                &format!("/home/usuario/{}/y", directorio.trim_start_matches('.')),
+            ]);
+        }
+        sensibles(&[
+            "/home/usuario/.aws/credentials",
+            "/home/usuario/.kube/config",
+            "/home/usuario/.gnupg/private-keys-v1.d/abc.key",
+            "/home/usuario/.azure/accessTokens.json",
+            "/home/usuario/.password-store/web/x.gpg",
+        ]);
+        permitidas(&[
+            "/srv/app/aws-notas.txt",
+            "/home/usuario/aws/credentials",
+            "/home/usuario/.kubernetes/x",
+            "/home/usuario/.awsome/x",
+        ]);
+    }
+
+    #[test]
+    fn docker_config_json_y_gcloud() {
+        sensibles(&[
+            "~/.docker/config.json",
+            "/home/usuario/.docker/config.json",
+            "/root/.docker/config.json",
+            "/home/usuario/.DOCKER/CONFIG.JSON",
+            "~/.config/gcloud/credentials.db",
+            "/home/usuario/.config/gcloud/legacy_credentials/x/adc.json",
+            "/home/usuario/.config/gcloud/a",
+            "/home/usuario/.CONFIG/GCLOUD/a",
+        ]);
+        permitidas(&[
+            "/home/usuario/.docker/otro.json",
+            "/home/usuario/.docker/config.json.bak",
+            "/home/usuario/.docker/contextos/config.json",
+            "/home/usuario/.docker",
+            "/home/usuario/docker/config.json",
+            "/srv/app/config.json",
+            "/home/usuario/.config/gcloud",
+            "/home/usuario/.config/gcloud/",
+            "/home/usuario/.config/gcloudx/y",
+            "/home/usuario/.config/otro/gcloud/x",
+            "/home/usuario/gcloud/x",
+            "/home/usuario/.config/htop/htoprc",
+        ]);
+    }
+
+    #[test]
+    fn proc_environ() {
+        sensibles(&[
+            "/proc/1/environ",
+            "/proc/self/environ",
+            "/proc/thread-self/environ",
+            "/proc/12345/environ",
+            "/proc/self/task/7/environ",
+            "/PROC/SELF/ENVIRON",
+            "/proc//self//environ",
+            "/proc/self/root/proc/self/environ",
+        ]);
+        permitidas(&[
+            "/proc/self/status",
+            "/proc/self/cmdline",
+            "/proc/environ",
+            "/proc/abc/environ",
+            "/proc/1/environment",
+            "/proc/self/environ/x",
+            "/srv/proc/1/environ",
+            "/home/usuario/proc/self/environ",
+            "/proc",
+        ]);
+        // `~/proc/...` no es el de proc.
+        permitida("~/proc/self/environ");
+    }
+
+    #[test]
+    fn la_ampliacion_cuenta_tambien_por_la_real() {
+        for real in [
+            "/etc/ssh/ssh_host_rsa_key",
+            "/etc/ssl/private/x.key2",
+            "/etc/wireguard/wg0.conf",
+            "/etc/security/opasswd",
+            "/etc/shadow.bak",
+            "/home/usuario/.netrc",
+            "/home/usuario/.bash_history",
+            "/srv/app/almacen.p12",
+            "/home/usuario/.aws/credentials",
+            "/home/usuario/.docker/config.json",
+            "/home/usuario/.config/gcloud/x",
+            "/proc/1234/environ",
+        ] {
+            let c = clasificar_ambas("/tmp/enlace", Some(real), &por_defecto());
+            assert!(c.sensible && !c.protegida, "{real}");
+        }
+    }
+
+    // ===== Barridos deterministas =====
+
+    /// Generador congruencial para los barridos: sin dependencias y repetible.
+    struct Azar(u64);
+
+    impl Azar {
+        fn siguiente(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            self.0 >> 33
+        }
+
+        fn hasta(&mut self, tope: usize) -> usize {
+            (self.siguiente() % tope as u64) as usize
+        }
+    }
+
+    const PIEZAS: &[&str] = &[
+        "/",
+        "/",
+        "/",
+        "/",
+        "//",
+        "/",
+        "~/",
+        "~",
+        ".",
+        "..",
+        "etc",
+        "ETC",
+        "shadow",
+        "gshadow",
+        "passwd",
+        "sudoers.d",
+        "ssh",
+        "ssh_host_rsa_key",
+        "ssl",
+        "private",
+        "wireguard",
+        "security",
+        "opasswd",
+        ".ssh",
+        "authorized_keys",
+        ".env",
+        "id_rsa",
+        "a.pem",
+        "proc",
+        "self",
+        "thread-self",
+        "1",
+        "task",
+        "root",
+        "cwd",
+        "fd",
+        "environ",
+        "System",
+        "Volumes",
+        "Data",
+        ".aws",
+        ".config",
+        "gcloud",
+        ".docker",
+        "config.json",
+        ".netrc",
+        ".bash_history",
+        "x.p12",
+        "usuario",
+        "x",
+        "é",
+        "ſ",
+        "\u{212a}",
+        " ",
+        "\n",
+        "\0",
+        "\u{200b}",
+        "\u{200d}",
+        "\u{202e}",
+        "\u{feff}",
+        "\u{ad}",
+        "\u{2028}",
+        "\u{e0041}",
+        "\u{3164}",
+        "\u{1f600}",
+    ];
+
+    fn ruta_al_azar(azar: &mut Azar) -> String {
+        let piezas = 1 + azar.hasta(14);
+        (0..piezas)
+            .map(|_| PIEZAS[azar.hasta(PIEZAS.len())])
+            .collect()
+    }
+
+    fn con_un_invisible_mas(azar: &mut Azar, ruta: &str) -> String {
+        let lista = invisibles();
+        let letra = lista[azar.hasta(lista.len())];
+        let limites: Vec<usize> = ruta
+            .char_indices()
+            .map(|(i, _)| i)
+            .chain(std::iter::once(ruta.len()))
+            .collect();
+        let en = limites[azar.hasta(limites.len())];
+        let mut nueva = String::with_capacity(ruta.len() + 4);
+        nueva.push_str(&ruta[..en]);
+        nueva.push(letra);
+        nueva.push_str(&ruta[en..]);
+        nueva
+    }
+
+    fn al_menos(a: Clasificacion, b: Clasificacion) -> bool {
+        (!b.sensible || a.sensible) && (!b.protegida || a.protegida)
+    }
+
+    #[test]
+    fn barrido_sin_panico_ni_perdidas_con_cadenas_pseudoaleatorias() {
+        let mut azar = Azar(0x4d41_4749_2018);
+        let patrones = compilar_patrones(&[]);
+        let con_invisible = |ruta: &str| ruta.chars().any(es_invisible);
+        for vuelta in 0..30_000 {
+            let ruta = ruta_al_azar(&mut azar);
+            let real = ruta_al_azar(&mut azar);
+            let c = clasificar_ruta(&ruta, false, &patrones);
+            // Sin pánico en nada de lo público (compila los patrones en cada
+            // llamada: solo en una de cada cien vueltas, por el tiempo).
+            let _ = normalizar(&ruta);
+            let _ = es_protegida(&ruta);
+            if vuelta % 100 == 0 {
+                let _ = clasificar(&ruta, Some(&real), &[]);
+                let _ = es_sensible(&ruta, &[]);
+            }
+            // Una real solo puede restringir más.
+            let con_real = clasificar_ruta(&ruta, false, &patrones)
+                .unir(clasificar_ruta(&real, true, &patrones));
+            assert!(al_menos(con_real, c), "{ruta:?} {real:?}");
+            // Lo que no se puede normalizar (y no es por un invisible, que se
+            // quita aparte) es lo más restrictivo.
+            if !con_invisible(&ruta) {
+                match normalizar(&ruta) {
+                    Err(_) => assert_eq!(c, MAS_RESTRICTIVA, "{ruta:?}"),
+                    Ok(normalizada) => {
+                        // Idempotente, sin invisibles y con el mismo veredicto.
+                        assert_eq!(normalizar(&normalizada), Ok(normalizada.clone()));
+                        assert_eq!(
+                            clasificar_ruta(&normalizada, false, &patrones),
+                            c,
+                            "{ruta:?}"
+                        );
+                    }
+                }
+            } else {
+                assert!(normalizar(&ruta).is_err(), "{ruta:?}");
+            }
+            // Meter un invisible en una ruta limpia nunca quita nada: la forma
+            // sin él, que es la limpia, también se compara.
+            if !con_invisible(&ruta) {
+                let con_mas = con_un_invisible_mas(&mut azar, &ruta);
+                let c_mas = clasificar_ruta(&con_mas, false, &patrones);
+                assert!(al_menos(c_mas, c), "{ruta:?} -> {con_mas:?}");
+            }
+            if !con_invisible(&real) {
+                let real_con_mas = con_un_invisible_mas(&mut azar, &real);
+                assert!(
+                    al_menos(
+                        clasificar_ruta(&real_con_mas, true, &patrones),
+                        clasificar_ruta(&real, true, &patrones)
+                    ),
+                    "{real:?} -> {real_con_mas:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn barrido_de_bytes_arbitrarios_sin_panico() {
+        // Cadenas de caracteres cualesquiera (de todo el rango de Unicode).
+        let mut azar = Azar(0x5eed_1802);
+        let patrones = compilar_patrones(&["*.secreto".to_string()]);
+        for _ in 0..20_000 {
+            let largo = azar.hasta(40);
+            let texto: String = (0..largo)
+                .filter_map(|_| {
+                    let punto = match azar.hasta(4) {
+                        0 => azar.hasta(0x80) as u32,
+                        1 => 0x2000 + azar.hasta(0x100) as u32,
+                        2 => 0xE0000 + azar.hasta(0x200) as u32,
+                        _ => azar.hasta(0x11_0000) as u32,
+                    };
+                    char::from_u32(punto)
+                })
+                .collect();
+            let _ = normalizar(&texto);
+            let _ = clasificar_ruta(&texto, false, &patrones);
+            let _ = clasificar_ruta(&format!("/{texto}"), true, &patrones);
+            let _ = clasificar_ruta(&format!("~/{texto}"), false, &patrones);
+            let _ = clasificar_ruta(&format!("/etc/{texto}"), false, &patrones);
+        }
+    }
+
+    #[test]
+    fn rutas_del_tamano_del_tope_se_clasifican_sin_costes_raros() {
+        let patrones = por_defecto();
+        for ruta in [
+            "/a".repeat(MAX_BYTES_RUTA / 2),
+            "/.".repeat(MAX_BYTES_RUTA / 2),
+            "/\u{200b}".repeat(MAX_BYTES_RUTA / 4),
+            format!("/{}", "\u{202e}".repeat((MAX_BYTES_RUTA - 1) / 3)),
+            "/proc/self/root".repeat(MAX_BYTES_RUTA / 15),
+            "/..".repeat(MAX_BYTES_RUTA / 3),
+        ] {
+            assert!(ruta.len() <= MAX_BYTES_RUTA);
+            let _ = clasificar(&ruta, Some(&ruta), &patrones);
+            let _ = normalizar(&ruta);
+        }
+        // Y con patrones adicionales enormes y de más.
+        let enormes: Vec<String> = (0..50_000).map(|i| format!("x{i}*")).collect();
+        let _ = clasificar("/srv/app/x1", None, &enormes);
     }
 }

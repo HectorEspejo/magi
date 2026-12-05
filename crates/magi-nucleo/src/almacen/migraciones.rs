@@ -505,10 +505,16 @@ CREATE UNIQUE INDEX idx_sesiones_persistentes_uuid ON SESIONES_PERSISTENTES(uuid
 /// `PERMISOS_AGENTE.agente_id` no lleva cascada. Los destinos de un permiso son
 /// exactamente uno de tres (host, grupo o etiqueta por su nombre), validado en
 /// código como los de SNIPPET_DESTINOS; los índices únicos parciales impiden
-/// repetir un destino. Sin `CHECK` sobre `nivel` ni `retirado_por`: se validan
-/// en código.
+/// repetir un destino, y `idx_permiso_destinos_permiso` sirve a la lectura de los
+/// destinos de un permiso (los únicos son parciales y no la cubren). Sin `CHECK`
+/// sobre `nivel` ni `retirado_por`: se validan en código.
+///
+/// Es idempotente (`IF NOT EXISTS`) y `aplicar` la ejecuta dentro de una
+/// transacción `IMMEDIATE` que vuelve a leer `user_version`: dos procesos que
+/// abren a la vez una base de la 1.6 (la ventana y el servidor, tras actualizar)
+/// no se pisan.
 const MIGRACION_12_AGENTES: &str = r#"
-CREATE TABLE AGENTES (
+CREATE TABLE IF NOT EXISTS AGENTES (
     id                INTEGER PRIMARY KEY AUTOINCREMENT,
     nombre            TEXT    NOT NULL UNIQUE,
     nota              TEXT    NOT NULL DEFAULT '',
@@ -519,7 +525,7 @@ CREATE TABLE AGENTES (
     retirado_en       TEXT
 );
 
-CREATE TABLE PERMISOS_AGENTE (
+CREATE TABLE IF NOT EXISTS PERMISOS_AGENTE (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
     agente_id    INTEGER NOT NULL REFERENCES AGENTES(id),
     nivel        TEXT    NOT NULL,
@@ -531,9 +537,9 @@ CREATE TABLE PERMISOS_AGENTE (
     retirado_por TEXT
 );
 
-CREATE INDEX idx_permisos_agente_agente ON PERMISOS_AGENTE(agente_id);
+CREATE INDEX IF NOT EXISTS idx_permisos_agente_agente ON PERMISOS_AGENTE(agente_id);
 
-CREATE TABLE PERMISO_DESTINOS (
+CREATE TABLE IF NOT EXISTS PERMISO_DESTINOS (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     permiso_id INTEGER NOT NULL REFERENCES PERMISOS_AGENTE(id) ON DELETE CASCADE,
     host_id    INTEGER REFERENCES HOSTS(id) ON DELETE CASCADE,
@@ -541,12 +547,13 @@ CREATE TABLE PERMISO_DESTINOS (
     etiqueta   TEXT
 );
 
-CREATE INDEX idx_permiso_destinos_host ON PERMISO_DESTINOS(host_id);
-CREATE UNIQUE INDEX idx_permiso_destinos_host_unico
+CREATE INDEX IF NOT EXISTS idx_permiso_destinos_permiso ON PERMISO_DESTINOS(permiso_id);
+CREATE INDEX IF NOT EXISTS idx_permiso_destinos_host ON PERMISO_DESTINOS(host_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_permiso_destinos_host_unico
     ON PERMISO_DESTINOS(permiso_id, host_id) WHERE host_id IS NOT NULL;
-CREATE UNIQUE INDEX idx_permiso_destinos_grupo_unico
+CREATE UNIQUE INDEX IF NOT EXISTS idx_permiso_destinos_grupo_unico
     ON PERMISO_DESTINOS(permiso_id, grupo_id) WHERE grupo_id IS NOT NULL;
-CREATE UNIQUE INDEX idx_permiso_destinos_etiqueta_unico
+CREATE UNIQUE INDEX IF NOT EXISTS idx_permiso_destinos_etiqueta_unico
     ON PERMISO_DESTINOS(permiso_id, etiqueta) WHERE etiqueta IS NOT NULL;
 "#;
 
@@ -711,9 +718,16 @@ pub fn aplicar(
         transaccion.commit()?;
     }
     if version < 12 {
-        let transaccion = conexion.transaction()?;
-        transaccion.execute_batch(MIGRACION_12_AGENTES)?;
-        transaccion.pragma_update(None, "user_version", 12)?;
+        // `IMMEDIATE` toma el bloqueo de escritura antes de mirar nada: si otro
+        // proceso ya migró mientras esperábamos, `user_version` lo dice aquí
+        // dentro (la lectura de arriba es de antes de esperar) y no se repite.
+        let transaccion =
+            conexion.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let actual: i64 = transaccion.query_row("PRAGMA user_version", [], |fila| fila.get(0))?;
+        if actual < 12 {
+            transaccion.execute_batch(MIGRACION_12_AGENTES)?;
+            transaccion.pragma_update(None, "user_version", 12)?;
+        }
         transaccion.commit()?;
     }
     Ok(resultado)

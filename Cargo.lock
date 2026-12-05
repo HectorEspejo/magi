@@ -3310,6 +3310,7 @@ dependencies = [
  "sha2 0.11.0",
  "shell-escape",
  "ssh-key",
+ "subtle",
  "tempfile",
  "thiserror 2.0.20",
  "tokio",

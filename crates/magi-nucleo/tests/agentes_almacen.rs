@@ -8,12 +8,14 @@
 //! del log); no se abre ninguna conexión de red. Los datos son de ejemplo:
 //! hosts `web-01` y `demo-*`, direcciones `192.0.2.x` y el usuario `usuario`.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Barrier, Mutex};
+use std::time::Instant;
 
 use magi_nucleo::almacen::agentes::{
     self, DestinoPermiso, NivelAgente, PermisoAgente, DURACION_MAX_HORAS, NOTA_MAX_CARACTERES,
 };
 use magi_nucleo::almacen::Almacen;
+use magi_nucleo::escritorio::TipoHost;
 use magi_nucleo::modelo::{DatosHost, Origen};
 use magi_nucleo::registro::{self, ResultadoRegistro};
 use magi_nucleo::rutas::Equipo;
@@ -1743,4 +1745,1053 @@ fn el_modulo_del_almacen_no_escribe_en_el_registro() {
         0,
         "lo anotan el cliente y el servidor, cuando el efecto ya se ha producido"
     );
+}
+
+// ===================================================================================
+// Revisión adversarial de la Fase 18: una prueba de regresión por hallazgo.
+// ===================================================================================
+
+fn equipo() -> Equipo {
+    Equipo::nuevo("pruebas", "linux")
+}
+
+/// Una base en un fichero temporal, abierta por el camino real.
+fn base_en_fichero() -> (tempfile::TempDir, std::path::PathBuf, Almacen) {
+    let directorio = tempfile::tempdir().unwrap();
+    let ruta = directorio.path().join("magi.db");
+    let almacen = Almacen::abrir(&ruta, &equipo(), "0.0.0").unwrap();
+    (directorio, ruta, almacen)
+}
+
+/// Otra conexión a la misma base (otro proceso, a efectos de bloqueos).
+fn otra_conexion(ruta: &std::path::Path) -> Almacen {
+    Almacen::abrir(ruta, &equipo(), "0.0.0").unwrap()
+}
+
+fn sql(almacen: &Almacen, orden: &str) {
+    almacen
+        .conexion()
+        .execute_batch(orden)
+        .unwrap_or_else(|error| panic!("{orden}: {error}"));
+}
+
+/// Un host de otro tipo que `ssh` (escritorio remoto).
+fn crear_host_de_tipo(almacen: &Almacen, nombre: &str, tipo: TipoHost, salto: Option<i64>) -> i64 {
+    almacen
+        .crear_host(
+            &DatosHost {
+                nombre: nombre.to_string(),
+                direccion: "192.0.2.30".to_string(),
+                puerto: match tipo {
+                    TipoHost::Rdp => 3389,
+                    TipoHost::Vnc => 5900,
+                    _ => 8080,
+                },
+                usuario: (tipo == TipoHost::Rdp).then(|| "usuario".to_string()),
+                tipo,
+                salto_host_id: salto,
+                ..DatosHost::default()
+            },
+            Origen::Manual,
+        )
+        .unwrap_or_else(|error| panic!("host {tipo:?}: {error:#}"))
+}
+
+// ------------------------------------------------ 1. migración con dos aperturas
+
+#[test]
+fn abrir_a_la_vez_una_base_de_la_version_once_migra_una_sola_vez() {
+    for ronda in 0..40 {
+        let directorio = tempfile::tempdir().unwrap();
+        let ruta = directorio.path().join("magi.db");
+        {
+            let almacen = Almacen::abrir(&ruta, &equipo(), "0.0.0").unwrap();
+            // Una base de la 1.6: sin las tablas de la migración 12.
+            sql(
+                &almacen,
+                "DROP TABLE PERMISO_DESTINOS; DROP TABLE PERMISOS_AGENTE; DROP TABLE AGENTES;",
+            );
+            almacen
+                .conexion()
+                .pragma_update(None, "user_version", 11)
+                .unwrap();
+            almacen.cerrar().unwrap();
+        }
+        let barrera = Arc::new(Barrier::new(4));
+        let hilos: Vec<_> = (0..4)
+            .map(|_| {
+                let ruta = ruta.clone();
+                let barrera = Arc::clone(&barrera);
+                std::thread::spawn(move || {
+                    barrera.wait();
+                    Almacen::abrir(&ruta, &equipo(), "0.0.0").map(|almacen| almacen.cerrar())
+                })
+            })
+            .collect();
+        for hilo in hilos {
+            hilo.join()
+                .unwrap()
+                .unwrap_or_else(|error| panic!("ronda {ronda}: una apertura falló: {error:#}"))
+                .unwrap();
+        }
+        let almacen = Almacen::abrir(&ruta, &equipo(), "0.0.0").unwrap();
+        let version: i64 = almacen
+            .conexion()
+            .query_row("PRAGMA user_version", [], |fila| fila.get(0))
+            .unwrap();
+        assert_eq!(version, 12, "ronda {ronda}");
+        for (nombre, tipo) in [
+            ("AGENTES", "table"),
+            ("PERMISOS_AGENTE", "table"),
+            ("PERMISO_DESTINOS", "table"),
+            ("idx_permiso_destinos_permiso", "index"),
+        ] {
+            let cuantas: i64 = almacen
+                .conexion()
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE name = ?1 AND type = ?2",
+                    [nombre, tipo],
+                    |fila| fila.get(0),
+                )
+                .unwrap();
+            assert_eq!(cuantas, 1, "ronda {ronda}: {nombre} una sola vez");
+        }
+    }
+}
+
+// ------------------------------------------------ 2. texto inválido en una fila
+
+/// Los valores de una fila buena de AGENTES, como literales SQL.
+const AGENTE_BUENO: [(&str, &str); 7] = [
+    ("nombre", "'roto'"),
+    ("nota", "''"),
+    (
+        "clave_hash",
+        "'1111111111111111111111111111111111111111111111111111111111111111'",
+    ),
+    ("clave_prefijo", "'magi_ag_AbCd'"),
+    ("clave_cambiada_en", "'2026-12-05T10:00:00+01:00'"),
+    ("creado_en", "'2026-12-05T10:00:00+01:00'"),
+    ("retirado_en", "NULL"),
+];
+
+/// Una fila de AGENTES con una columna estropeada (con el literal SQL dado).
+fn agente_estropeado(almacen: &Almacen, numero: usize, columna: &str, valor: &str) -> i64 {
+    let valores: Vec<String> = AGENTE_BUENO
+        .iter()
+        .map(|(nombre, bueno)| {
+            if *nombre == columna {
+                valor.to_string()
+            } else if *nombre == "nombre" {
+                format!("'roto-{numero}'")
+            } else {
+                (*bueno).to_string()
+            }
+        })
+        .collect();
+    sql(
+        almacen,
+        &format!(
+            "INSERT INTO AGENTES (nombre, nota, clave_hash, clave_prefijo, clave_cambiada_en, \
+             creado_en, retirado_en) VALUES ({})",
+            valores.join(", ")
+        ),
+    );
+    almacen.conexion().last_insert_rowid()
+}
+
+const PERMISO_BUENO: [(&str, &str); 8] = [
+    ("nivel", "'mirar'"),
+    ("sensibles", "0"),
+    ("creado_en", "'2026-12-05T10:00:00+01:00'"),
+    ("caduca_en", "'2026-12-05T18:00:00+01:00'"),
+    ("renovado_en", "NULL"),
+    ("retirado_en", "NULL"),
+    ("retirado_por", "NULL"),
+    ("agente_id", "?"),
+];
+
+fn permiso_estropeado(almacen: &Almacen, agente_id: i64, columna: &str, valor: &str) -> i64 {
+    let (nombres, valores): (Vec<&str>, Vec<String>) = PERMISO_BUENO
+        .iter()
+        .map(|(nombre, bueno)| {
+            let valor = if *nombre == columna {
+                valor.to_string()
+            } else if *nombre == "agente_id" {
+                agente_id.to_string()
+            } else {
+                (*bueno).to_string()
+            };
+            (*nombre, valor)
+        })
+        .unzip();
+    sql(
+        almacen,
+        &format!(
+            "INSERT INTO PERMISOS_AGENTE ({}) VALUES ({})",
+            nombres.join(", "),
+            valores.join(", ")
+        ),
+    );
+    almacen.conexion().last_insert_rowid()
+}
+
+/// Los dos modos de estropear un texto con el SQL: UTF-8 inválido y un BLOB.
+const TEXTOS_ROTOS: [&str; 2] = ["CAST(x'ff61' AS TEXT)", "x'00ff'"];
+
+#[test]
+fn un_texto_invalido_en_una_ficha_rota_no_tira_las_lecturas() {
+    let almacen = almacen();
+    let buena = agente(&almacen, "buena");
+    let mut rotas = Vec::new();
+    let mut numero = 0;
+    for columna in [
+        "nombre",
+        "nota",
+        "clave_hash",
+        "clave_prefijo",
+        "clave_cambiada_en",
+        "creado_en",
+        "retirado_en",
+    ] {
+        for roto in TEXTOS_ROTOS {
+            numero += 1;
+            // El nombre roto no puede ser único por su número: va tal cual y se
+            // repite como mucho una vez por forma de romperlo.
+            let id = if columna == "nombre" {
+                sql(
+                    &almacen,
+                    &format!(
+                        "INSERT INTO AGENTES (nombre, nota, clave_hash, clave_prefijo, \
+                         clave_cambiada_en, creado_en) VALUES ({roto}, '', 'a', 'magi_ag_AbCd', \
+                         '{AHORA}', '{AHORA}')"
+                    ),
+                );
+                almacen.conexion().last_insert_rowid()
+            } else {
+                agente_estropeado(&almacen, numero, columna, roto)
+            };
+            rotas.push((columna, roto, id));
+        }
+    }
+
+    let lista = agentes::listar_agentes(almacen.conexion())
+        .expect("una fila rota no puede hacer fallar el listado entero");
+    assert_eq!(
+        lista.iter().map(|ficha| ficha.id).collect::<Vec<_>>(),
+        vec![buena],
+        "solo queda la buena"
+    );
+    for (columna, roto, id) in rotas {
+        assert!(
+            agentes::obtener_agente(almacen.conexion(), id)
+                .unwrap_or_else(|error| panic!("{columna} {roto}: {error:#}"))
+                .is_none(),
+            "{columna} {roto}: la ficha {id} es ilegible"
+        );
+    }
+    assert!(agentes::agente_por_nombre(almacen.conexion(), "buena")
+        .unwrap()
+        .is_some());
+}
+
+#[test]
+fn un_texto_invalido_en_un_permiso_roto_no_tira_las_lecturas() {
+    let almacen = almacen();
+    let host = crear_host(&almacen, "web-01");
+    let id = agente(&almacen, "claude");
+    let bueno = permiso_a_host(&almacen, id, host, 8, AHORA);
+    let mut rotos = Vec::new();
+    for columna in [
+        "nivel",
+        "creado_en",
+        "caduca_en",
+        "renovado_en",
+        "retirado_en",
+        "retirado_por",
+    ] {
+        for roto in TEXTOS_ROTOS {
+            rotos.push((
+                columna,
+                roto,
+                permiso_estropeado(&almacen, id, columna, roto),
+            ));
+        }
+    }
+
+    let todos = agentes::listar_permisos(almacen.conexion(), id)
+        .expect("una fila rota no puede hacer fallar el listado entero");
+    assert_eq!(todos.iter().map(|p| p.id).collect::<Vec<_>>(), vec![bueno]);
+    let vigentes = agentes::permisos_vigentes(almacen.conexion(), id, AHORA)
+        .expect("ni las vigentes: es lo que lee el servidor en cada petición");
+    assert_eq!(
+        vigentes.iter().map(|p| p.id).collect::<Vec<_>>(),
+        vec![bueno]
+    );
+    for (columna, roto, permiso_id) in rotos {
+        assert!(
+            agentes::obtener_permiso(almacen.conexion(), permiso_id)
+                .unwrap_or_else(|error| panic!("{columna} {roto}: {error:#}"))
+                .is_none(),
+            "{columna} {roto}: el permiso {permiso_id} es ilegible"
+        );
+    }
+    // El corte tampoco se cae por ellas.
+    assert!(agentes::cortar_permisos(almacen.conexion(), AHORA).is_ok());
+}
+
+#[test]
+fn un_texto_invalido_en_un_destino_se_salta_y_el_permiso_conserva_los_buenos() {
+    let almacen = almacen();
+    let host = crear_host(&almacen, "web-01");
+    let id = agente(&almacen, "claude");
+    let permiso_id = permiso_a_host(&almacen, id, host, 8, AHORA);
+    for roto in TEXTOS_ROTOS {
+        sql(
+            &almacen,
+            &format!(
+                "INSERT INTO PERMISO_DESTINOS (permiso_id, etiqueta) VALUES ({permiso_id}, {roto})"
+            ),
+        );
+    }
+    let leido = agentes::obtener_permiso(almacen.conexion(), permiso_id)
+        .expect("un destino roto no hace fallar la lectura")
+        .expect("el permiso se lee");
+    assert_eq!(leido.destinos, vec![DestinoPermiso::Host(host)]);
+    assert_eq!(
+        agentes::permisos_vigentes(almacen.conexion(), id, AHORA)
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn un_null_donde_no_se_espera_se_salta_y_no_tira_las_lecturas() {
+    // Una base que otro proceso dejó sin los NOT NULL del esquema.
+    let almacen = almacen();
+    sql(
+        &almacen,
+        "PRAGMA foreign_keys = OFF;
+         DROP TABLE PERMISO_DESTINOS; DROP TABLE PERMISOS_AGENTE; DROP TABLE AGENTES;
+         CREATE TABLE AGENTES (id INTEGER PRIMARY KEY AUTOINCREMENT, nombre TEXT, nota TEXT,
+             clave_hash TEXT, clave_prefijo TEXT, clave_cambiada_en TEXT, creado_en TEXT,
+             retirado_en TEXT);
+         CREATE TABLE PERMISOS_AGENTE (id INTEGER PRIMARY KEY AUTOINCREMENT, agente_id INTEGER,
+             nivel TEXT, sensibles INTEGER, creado_en TEXT, caduca_en TEXT, renovado_en TEXT,
+             retirado_en TEXT, retirado_por TEXT);
+         CREATE TABLE PERMISO_DESTINOS (id INTEGER PRIMARY KEY AUTOINCREMENT, permiso_id INTEGER,
+             host_id INTEGER, grupo_id INTEGER, etiqueta TEXT);",
+    );
+    let buena = agente(&almacen, "buena");
+    for (numero, columna) in [
+        "nombre",
+        "nota",
+        "clave_hash",
+        "clave_prefijo",
+        "clave_cambiada_en",
+        "creado_en",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        agente_estropeado(&almacen, numero, columna, "NULL");
+    }
+    let host = crear_host(&almacen, "web-01");
+    let bueno = permiso_a_host(&almacen, buena, host, 8, AHORA);
+    for columna in ["nivel", "sensibles", "creado_en", "caduca_en"] {
+        permiso_estropeado(&almacen, buena, columna, "NULL");
+    }
+    sql(
+        &almacen,
+        &format!("INSERT INTO PERMISO_DESTINOS (permiso_id) VALUES ({bueno})"),
+    );
+
+    assert_eq!(
+        agentes::listar_agentes(almacen.conexion())
+            .unwrap()
+            .iter()
+            .map(|ficha| ficha.id)
+            .collect::<Vec<_>>(),
+        vec![buena]
+    );
+    assert_eq!(
+        agentes::listar_permisos(almacen.conexion(), buena)
+            .unwrap()
+            .iter()
+            .map(|p| p.id)
+            .collect::<Vec<_>>(),
+        vec![bueno]
+    );
+    assert_eq!(
+        agentes::permisos_vigentes(almacen.conexion(), buena, AHORA)
+            .unwrap()
+            .iter()
+            .map(|p| p.id)
+            .collect::<Vec<_>>(),
+        vec![bueno]
+    );
+    assert_eq!(
+        permiso(&almacen, bueno).destinos,
+        vec![DestinoPermiso::Host(host)]
+    );
+}
+
+// ---------------------------------------------------- 3. la nota y sus caracteres
+
+#[test]
+fn la_nota_con_caracteres_de_control_o_de_formato_peligrosos_se_rechaza() {
+    let almacen = almacen();
+    for mala in [
+        "\x1b[2J",
+        "borra la pantalla \x1b[2J y sigue",
+        "\x1b]52;c;SGVsbG8=\x07",
+        "\x1b]52;c;SGVsbG8=\x1b\\",
+        "dos\nlíneas",
+        "dos\r\nlíneas",
+        "con\ttabulador",
+        "con\0nulo",
+        "campana\x07",
+        "borrado\x7f",
+        "c1\u{85}siguiente",
+        "csi de 8 bits\u{9b}2J",
+        "derecha a izquierda \u{202e}gpj.exe",
+        "aislado \u{2066}x\u{2069}",
+        "marca \u{200e}ltr",
+        "separador \u{2028}de línea",
+        "separador \u{2029}de párrafo",
+        "ancho cero\u{200b}escondido",
+        "unión\u{2060}invisible",
+        "orden de bytes\u{feff}",
+        "etiqueta \u{e0041}\u{e0042}",
+    ] {
+        let error =
+            agentes::crear_agente(almacen.conexion(), "con-nota", mala, HASH, PREFIJO, AHORA)
+                .expect_err(&format!("{mala:?} no debería valer"));
+        assert!(
+            error.to_string().contains("nota"),
+            "el error habla de la nota: {error}"
+        );
+        assert!(agentes::validar_nota(mala).is_err(), "{mala:?}");
+    }
+    assert_eq!(contar(&almacen, "AGENTES"), 0);
+    // Lo que sí vale: texto corriente con acentos, eñes, comillas y emojis.
+    for buena in [
+        "",
+        "revisar los logs de web-01",
+        "Niño con ñ, acentos áéíóú y «comillas» — raya",
+        "日本語 y 🙂",
+        "con (paréntesis) [corchetes] {llaves} y 100%",
+    ] {
+        assert!(agentes::validar_nota(buena).is_ok(), "{buena:?}");
+    }
+    agentes::crear_agente(
+        almacen.conexion(),
+        "con-nota",
+        "Niño con ñ y 🙂",
+        HASH,
+        PREFIJO,
+        AHORA,
+    )
+    .unwrap();
+}
+
+#[test]
+fn una_nota_con_secuencias_de_escape_en_la_base_se_lee_sin_ellas() {
+    let almacen = almacen();
+    let sucia = "a\x1b[2Jb\x1b]52;c;SGVsbG8=\x07c\u{202e}d\u{200b}e\nf\0g";
+    let id = agente_crudo(
+        &almacen,
+        "sucia",
+        sucia,
+        HASH,
+        PREFIJO,
+        (AHORA, AHORA),
+        None,
+    );
+    let ficha = agentes::obtener_agente(almacen.conexion(), id)
+        .unwrap()
+        .expect("la ficha se lee: la nota es decorativa");
+    assert!(
+        agentes::validar_nota(&ficha.nota).is_ok(),
+        "lo leído ya no lleva nada peligroso: {:?}",
+        ficha.nota
+    );
+    assert!(
+        !ficha.nota.chars().any(|c| c.is_control()),
+        "{:?}",
+        ficha.nota
+    );
+    assert!(ficha.nota.contains('a') && ficha.nota.contains('g'));
+    assert_eq!(
+        agentes::listar_agentes(almacen.conexion()).unwrap()[0].nota,
+        ficha.nota
+    );
+}
+
+// ------------------------------------ 4. retirar la ficha retira sus permisos
+
+#[test]
+fn retirar_una_ficha_retira_sus_permisos_vigentes_y_solo_esos() {
+    let almacen = almacen();
+    let host = crear_host(&almacen, "web-01");
+    let a = agente(&almacen, "alfa");
+    let b = agente(&almacen, "beta");
+    let vigente_1 = permiso_a_host(&almacen, a, host, 8, AHORA);
+    let vigente_2 = permiso_a_host(&almacen, a, host, 24, AHORA);
+    // Ya caducó a las 08:00: no se toca.
+    let caducado = permiso_a_host(&almacen, a, host, 1, "2026-12-05T07:00:00+01:00");
+    // Lo cortó antes un corte: conserva quién y cuándo.
+    let cortado = permiso_a_host(&almacen, a, host, 8, AHORA);
+    let corte = "2026-12-05T09:45:00+01:00";
+    agentes::retirar_permiso(almacen.conexion(), cortado, "corte", corte).unwrap();
+    // De otro agente: no se toca.
+    let de_b = permiso_a_host(&almacen, b, host, 8, AHORA);
+
+    let retirada = "2026-12-05T10:30:00+01:00";
+    assert!(agentes::retirar_agente(almacen.conexion(), a, retirada).unwrap());
+
+    for id in [vigente_1, vigente_2] {
+        let retirado = permiso(&almacen, id);
+        assert_eq!(retirado.retirado_en.as_deref(), Some(retirada));
+        assert_eq!(retirado.retirado_por.as_deref(), Some("usuario"));
+        assert!(!retirado.vigente(AHORA));
+    }
+    assert!(
+        agentes::permisos_vigentes(almacen.conexion(), a, AHORA)
+            .unwrap()
+            .is_empty(),
+        "una ficha retirada no deja permisos vigentes colgando"
+    );
+    let intacto = permiso(&almacen, caducado);
+    assert_eq!((intacto.retirado_en, intacto.retirado_por), (None, None));
+    let del_corte = permiso(&almacen, cortado);
+    assert_eq!(del_corte.retirado_en.as_deref(), Some(corte));
+    assert_eq!(del_corte.retirado_por.as_deref(), Some("corte"));
+    assert!(permiso(&almacen, de_b).vigente(AHORA));
+    assert_eq!(
+        agentes::permisos_vigentes(almacen.conexion(), b, AHORA)
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Retirarla otra vez no cambia nada (ni la fecha de los permisos).
+    assert!(!agentes::retirar_agente(almacen.conexion(), a, "2026-12-09T00:00:00+01:00").unwrap());
+    assert_eq!(
+        permiso(&almacen, vigente_1).retirado_en.as_deref(),
+        Some(retirada)
+    );
+    // Un reloj roto ni retira la ficha ni toca sus permisos.
+    let c = agente(&almacen, "gamma");
+    let de_c = permiso_a_host(&almacen, c, host, 8, AHORA);
+    assert!(agentes::retirar_agente(almacen.conexion(), c, "cuando sea").is_err());
+    assert!(!agentes::obtener_agente(almacen.conexion(), c)
+        .unwrap()
+        .unwrap()
+        .esta_retirada());
+    assert!(permiso(&almacen, de_c).vigente(AHORA));
+}
+
+#[test]
+fn dar_un_permiso_y_retirar_la_ficha_a_la_vez_no_deja_un_permiso_vigente_colgando() {
+    let (_directorio, ruta, almacen) = base_en_fichero();
+    let host = crear_host(&almacen, "web-01");
+    for ronda in 0..25 {
+        let id = agente(&almacen, &format!("agente-{ronda}"));
+        let otra = otra_conexion(&ruta);
+        let barrera = Arc::new(Barrier::new(2));
+        let hilo = {
+            let barrera = Arc::clone(&barrera);
+            std::thread::spawn(move || {
+                barrera.wait();
+                // Da permisos hasta que la ficha se retira (entonces falla).
+                let mut dados = 0;
+                for _ in 0..500 {
+                    let dado = agentes::dar_permiso(
+                        otra.conexion(),
+                        id,
+                        NivelAgente::Mirar,
+                        false,
+                        &[DestinoPermiso::Host(host)],
+                        8,
+                        AHORA,
+                    );
+                    match dado {
+                        Ok(_) => dados += 1,
+                        Err(error) => {
+                            assert!(error.to_string().contains("retirada"), "{error:#}");
+                            break;
+                        }
+                    }
+                }
+                dados
+            })
+        };
+        barrera.wait();
+        assert!(agentes::retirar_agente(almacen.conexion(), id, AHORA).unwrap());
+        hilo.join().unwrap();
+        let colgando: i64 = almacen
+            .conexion()
+            .query_row(
+                "SELECT COUNT(*) FROM PERMISOS_AGENTE WHERE agente_id = ?1 AND retirado_en IS NULL",
+                [id],
+                |fila| fila.get(0),
+            )
+            .unwrap();
+        assert_eq!(colgando, 0, "ronda {ronda}: quedó un permiso sin retirar");
+        assert!(agentes::permisos_vigentes(almacen.conexion(), id, AHORA)
+            .unwrap()
+            .is_empty());
+    }
+}
+
+// ----------------------------------------------------- 5. rendimiento con caducados
+
+/// Mete `cuantos` permisos caducados, con dos destinos cada uno, de golpe.
+fn muchos_caducados(almacen: &Almacen, agente_id: i64, host: i64, cuantos: usize) {
+    let transaccion = almacen.conexion().unchecked_transaction().unwrap();
+    for numero in 0..cuantos {
+        transaccion
+            .execute(
+                "INSERT INTO PERMISOS_AGENTE (agente_id, nivel, sensibles, creado_en, caduca_en) \
+                 VALUES (?1, 'mirar', 0, '2026-11-01T10:00:00+01:00', '2026-11-01T18:00:00+01:00')",
+                [agente_id],
+            )
+            .unwrap();
+        let permiso_id = transaccion.last_insert_rowid();
+        transaccion
+            .execute(
+                "INSERT INTO PERMISO_DESTINOS (permiso_id, host_id) VALUES (?1, ?2)",
+                [permiso_id, host],
+            )
+            .unwrap();
+        transaccion
+            .execute(
+                "INSERT INTO PERMISO_DESTINOS (permiso_id, etiqueta) VALUES (?1, ?2)",
+                rusqlite::params![permiso_id, format!("etiqueta-{numero}")],
+            )
+            .unwrap();
+    }
+    transaccion.commit().unwrap();
+}
+
+#[test]
+fn las_vigentes_no_cargan_los_destinos_de_miles_de_permisos_caducados() {
+    let almacen = almacen();
+    let host = crear_host(&almacen, "web-01");
+    let id = agente(&almacen, "claude");
+    muchos_caducados(&almacen, id, host, 3_000);
+    let vigente = permiso_a_host(&almacen, id, host, 8, AHORA);
+
+    let desde = Instant::now();
+    let vigentes = agentes::permisos_vigentes(almacen.conexion(), id, AHORA).unwrap();
+    let tardo = desde.elapsed();
+    assert_eq!(
+        vigentes.iter().map(|p| p.id).collect::<Vec<_>>(),
+        vec![vigente]
+    );
+    assert_eq!(vigentes[0].destinos, vec![DestinoPermiso::Host(host)]);
+    assert!(
+        tardo.as_millis() < 500,
+        "una petición de agente no puede tardar {tardo:?} con 3000 caducados"
+    );
+
+    // Listarlos todos (la vista) con sus destinos tampoco es un barrido por permiso.
+    let desde = Instant::now();
+    let todos = agentes::listar_permisos(almacen.conexion(), id).unwrap();
+    let tardo = desde.elapsed();
+    assert_eq!(todos.len(), 3_001);
+    assert!(todos.iter().all(|p| !p.destinos.is_empty()));
+    assert!(tardo.as_millis() < 1_000, "listar tardó {tardo:?}");
+}
+
+#[test]
+fn los_destinos_de_un_permiso_se_buscan_por_indice() {
+    let almacen = almacen();
+    let plan: Vec<String> = almacen
+        .conexion()
+        .prepare(
+            "EXPLAIN QUERY PLAN SELECT id, host_id, grupo_id, etiqueta FROM PERMISO_DESTINOS \
+             WHERE permiso_id = 1 ORDER BY id",
+        )
+        .unwrap()
+        .query_map([], |fila| fila.get::<_, String>(3))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    let plan = plan.join(" | ");
+    assert!(
+        plan.contains("idx_permiso_destinos_permiso") && !plan.contains("SCAN"),
+        "la búsqueda por permiso usa su índice: {plan}"
+    );
+}
+
+// ------------------------------------------------ 6. Debug no imprime la huella
+
+#[test]
+fn el_debug_de_una_ficha_no_imprime_la_huella_de_la_clave() {
+    let almacen = almacen();
+    let id = agente(&almacen, "claude");
+    let ficha = agentes::obtener_agente(almacen.conexion(), id)
+        .unwrap()
+        .unwrap();
+    for texto in [format!("{ficha:?}"), format!("{ficha:#?}")] {
+        assert!(!texto.contains(HASH), "la huella sale en el Debug: {texto}");
+        assert!(texto.contains("claude"));
+        assert!(texto.contains(PREFIJO), "el prefijo sí puede: {texto}");
+    }
+    // Dentro de otro tipo con `Debug` derivado tampoco.
+    let en_una_lista = format!("{:?}", vec![Some(ficha)]);
+    assert!(!en_una_lista.contains(HASH), "{en_una_lista}");
+}
+
+// ----------------------------------------------- 7. huella y prefijo de la clave
+
+#[test]
+fn solo_se_guarda_una_huella_sha256_y_un_prefijo_de_doce_caracteres() {
+    let almacen = almacen();
+    let clave_entera = format!("magi_ag_{}", "A".repeat(43));
+    let hash_en_mayusculas = "ABCDEF".repeat(10) + "ABCD";
+    let malos_hash = [
+        String::new(),
+        "   ".to_string(),
+        "1".repeat(63),
+        "1".repeat(65),
+        format!("{} ", "1".repeat(63)),
+        format!(" {}", "1".repeat(63)),
+        format!("{}g", "1".repeat(63)),
+        format!("{}\n", "1".repeat(63)),
+        hash_en_mayusculas,
+        clave_entera.clone(),
+        "ñ".repeat(64),
+    ];
+    for malo in &malos_hash {
+        assert!(
+            agentes::crear_agente(almacen.conexion(), "claude", "", malo, PREFIJO, AHORA).is_err(),
+            "hash {malo:?}"
+        );
+    }
+    let malos_prefijo = [
+        String::new(),
+        "magi_ag_".to_string(),
+        "magi_ag_AbC".to_string(),
+        "magi_ag_AbCde".to_string(),
+        "otro_ag_AbCd".to_string(),
+        "MAGI_AG_AbCd".to_string(),
+        " magi_ag_AbC".to_string(),
+        "magi_ag_AbC\n".to_string(),
+        "magi_ag_Ab\x1b[".to_string(),
+        "magi_ag_ñññ".to_string(),
+        clave_entera,
+    ];
+    for malo in &malos_prefijo {
+        assert!(
+            agentes::crear_agente(almacen.conexion(), "claude", "", HASH, malo, AHORA).is_err(),
+            "prefijo {malo:?}"
+        );
+    }
+    assert_eq!(contar(&almacen, "AGENTES"), 0, "no se guardó nada");
+
+    // Lo mismo al rehacer la clave: la ficha queda como estaba.
+    let id = agente(&almacen, "claude");
+    for malo in &malos_hash {
+        assert!(
+            agentes::cambiar_clave(almacen.conexion(), id, malo, PREFIJO_OTRO, AHORA).is_err(),
+            "hash {malo:?}"
+        );
+    }
+    for malo in &malos_prefijo {
+        assert!(
+            agentes::cambiar_clave(almacen.conexion(), id, HASH_OTRO, malo, AHORA).is_err(),
+            "prefijo {malo:?}"
+        );
+    }
+    let ficha = agentes::obtener_agente(almacen.conexion(), id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (ficha.clave_hash.as_str(), ficha.clave_prefijo.as_str()),
+        (HASH, PREFIJO)
+    );
+
+    // Lo que vale: 64 hexadecimales en minúscula y el prefijo con su alfabeto.
+    let hash_real = "0123456789abcdef".repeat(4);
+    assert!(
+        agentes::cambiar_clave(almacen.conexion(), id, &hash_real, "magi_ag_a-_9", AHORA).unwrap()
+    );
+    // Una ficha que no existe sigue siendo `false`, no un error.
+    assert!(
+        !agentes::cambiar_clave(almacen.conexion(), id + 9, &hash_real, PREFIJO, AHORA).unwrap()
+    );
+}
+
+// ----------------------------------------- 8. un solo aviso cuando son demasiadas
+
+/// Mete `cuantos` permisos con un nivel desconocido.
+fn permisos_rotos(almacen: &Almacen, agente_id: i64, cuantos: usize) {
+    let transaccion = almacen.conexion().unchecked_transaction().unwrap();
+    for _ in 0..cuantos {
+        transaccion
+            .execute(
+                "INSERT INTO PERMISOS_AGENTE (agente_id, nivel, sensibles, creado_en, caduca_en) \
+                 VALUES (?1, 'nivel-raro', 0, ?2, '2026-12-05T18:00:00+01:00')",
+                rusqlite::params![agente_id, AHORA],
+            )
+            .unwrap();
+    }
+    transaccion.commit().unwrap();
+}
+
+#[test]
+fn con_demasiadas_filas_ilegibles_hay_un_solo_aviso_por_lectura() {
+    let (_directorio, _ruta, almacen) = base_en_fichero();
+    let id = agente(&almacen, "claude");
+    permisos_rotos(&almacen, id, 600);
+
+    let (leidos, primera) =
+        con_avisos(|| agentes::listar_permisos(almacen.conexion(), id).unwrap());
+    assert!(leidos.is_empty());
+    assert!(
+        primera.len() <= 300,
+        "600 filas rotas no son 600 avisos: {}",
+        primera.len()
+    );
+    let (_, segunda) = con_avisos(|| agentes::listar_permisos(almacen.conexion(), id).unwrap());
+    assert_eq!(
+        segunda.len(),
+        1,
+        "pasado el tope, un aviso por lectura con el recuento: {segunda:?}"
+    );
+    assert!(segunda[0].contains("PERMISOS_AGENTE"), "{}", segunda[0]);
+    let (_, tercera) =
+        con_avisos(|| agentes::permisos_vigentes(almacen.conexion(), id, AHORA).unwrap());
+    assert_eq!(tercera.len(), 1, "{tercera:?}");
+}
+
+#[test]
+fn en_una_base_en_memoria_las_filas_rotas_tampoco_inundan_el_log() {
+    let almacen = almacen();
+    let id = agente(&almacen, "claude");
+    permisos_rotos(&almacen, id, 600);
+    for _ in 0..2 {
+        let (_, avisos) = con_avisos(|| agentes::listar_permisos(almacen.conexion(), id).unwrap());
+        assert!(avisos.len() <= 300, "{} avisos", avisos.len());
+        assert!(!avisos.is_empty());
+    }
+}
+
+// ------------------------------- 9. destinos que no pueden cubrir ningún host
+
+#[test]
+fn un_destino_host_que_no_es_ssh_se_rechaza() {
+    let almacen = almacen();
+    let id = agente(&almacen, "claude");
+    let ssh = crear_host(&almacen, "web-01");
+    let rdp = crear_host_de_tipo(&almacen, "win-01", TipoHost::Rdp, None);
+    let vnc = crear_host_de_tipo(&almacen, "vnc-01", TipoHost::Vnc, None);
+    let voxl = crear_host_de_tipo(&almacen, "voxl-01", TipoHost::Voxl, Some(ssh));
+    for (nombre, escritorio) in [("rdp", rdp), ("vnc", vnc), ("voxl", voxl)] {
+        for destinos in [
+            vec![DestinoPermiso::Host(escritorio)],
+            // Con uno bueno al lado, el permiso entero se rechaza.
+            vec![DestinoPermiso::Host(ssh), DestinoPermiso::Host(escritorio)],
+        ] {
+            let error = agentes::dar_permiso(
+                almacen.conexion(),
+                id,
+                NivelAgente::Mirar,
+                false,
+                &destinos,
+                1,
+                AHORA,
+            )
+            .expect_err(nombre);
+            assert!(error.to_string().contains("ssh"), "{nombre}: {error}");
+        }
+    }
+    assert_eq!(contar(&almacen, "PERMISOS_AGENTE"), 0);
+    assert_eq!(contar(&almacen, "PERMISO_DESTINOS"), 0);
+    // El ssh sí; y un grupo con un escritorio dentro también (no cubrirá ese host,
+    // pero el permiso es del grupo).
+    permiso_a_host(&almacen, id, ssh, 1, AHORA);
+    let grupo = almacen.crear_grupo("mezcla").unwrap();
+    agentes::dar_permiso(
+        almacen.conexion(),
+        id,
+        NivelAgente::Mirar,
+        false,
+        &[DestinoPermiso::Grupo(grupo)],
+        1,
+        AHORA,
+    )
+    .unwrap();
+}
+
+#[test]
+fn la_etiqueta_sin_agentes_no_puede_ser_un_destino() {
+    let almacen = almacen();
+    let id = agente(&almacen, "claude");
+    let host = crear_host(&almacen, "web-01");
+    for etiqueta in ["sin-agentes", "SIN-AGENTES", " Sin-Agentes \t"] {
+        for destinos in [
+            vec![DestinoPermiso::Etiqueta(etiqueta.to_string())],
+            vec![
+                DestinoPermiso::Host(host),
+                DestinoPermiso::Etiqueta(etiqueta.to_string()),
+            ],
+        ] {
+            let error = agentes::dar_permiso(
+                almacen.conexion(),
+                id,
+                NivelAgente::Mirar,
+                false,
+                &destinos,
+                1,
+                AHORA,
+            )
+            .expect_err(etiqueta);
+            assert!(
+                error
+                    .to_string()
+                    .contains("saca a los hosts de todo permiso"),
+                "{etiqueta:?}: {error}"
+            );
+        }
+    }
+    assert_eq!(contar(&almacen, "PERMISOS_AGENTE"), 0);
+    // Parecidas, sí.
+    for parecida in ["sin-agente", "sinagentes", "sin-agentes-no", "con-agentes"] {
+        agentes::dar_permiso(
+            almacen.conexion(),
+            id,
+            NivelAgente::Mirar,
+            false,
+            &[DestinoPermiso::Etiqueta(parecida.to_string())],
+            1,
+            AHORA,
+        )
+        .unwrap_or_else(|error| panic!("{parecida}: {error:#}"));
+    }
+}
+
+#[test]
+fn una_etiqueta_del_inventario_de_hasta_255_caracteres_vale_como_destino() {
+    let almacen = almacen();
+    let id = agente(&almacen, "claude");
+    // El inventario no pone tope a sus etiquetas: un permiso tiene que poder
+    // apuntar a cualquiera de ellas.
+    for etiqueta in ["e".repeat(255), "Ñ".repeat(255)] {
+        let permiso_id = agentes::dar_permiso(
+            almacen.conexion(),
+            id,
+            NivelAgente::Mirar,
+            false,
+            &[DestinoPermiso::Etiqueta(etiqueta.clone())],
+            1,
+            AHORA,
+        )
+        .unwrap_or_else(|error| panic!("{} caracteres: {error:#}", etiqueta.chars().count()));
+        assert_eq!(
+            permiso(&almacen, permiso_id).destinos,
+            vec![DestinoPermiso::Etiqueta(etiqueta.to_lowercase())]
+        );
+    }
+    for pasada in ["e".repeat(256), "Ñ".repeat(256)] {
+        assert!(agentes::dar_permiso(
+            almacen.conexion(),
+            id,
+            NivelAgente::Mirar,
+            false,
+            &[DestinoPermiso::Etiqueta(pasada)],
+            1,
+            AHORA,
+        )
+        .is_err());
+    }
+    assert_eq!(agentes::ETIQUETA_MAX_CARACTERES, 255);
+}
+
+// --------------------------------------------- 10. concurrencia entre conexiones
+
+#[test]
+fn crear_a_la_vez_el_mismo_nombre_solo_lo_consigue_una_conexion() {
+    let (_directorio, ruta, _almacen) = base_en_fichero();
+    for ronda in 0..15 {
+        let nombre = format!("agente-{ronda}");
+        let conexiones: Vec<Almacen> = (0..4).map(|_| otra_conexion(&ruta)).collect();
+        let barrera = Arc::new(Barrier::new(conexiones.len()));
+        let hilos: Vec<_> = conexiones
+            .into_iter()
+            .map(|conexion| {
+                let barrera = Arc::clone(&barrera);
+                let nombre = nombre.clone();
+                std::thread::spawn(move || {
+                    barrera.wait();
+                    agentes::crear_agente(conexion.conexion(), &nombre, "", HASH, PREFIJO, AHORA)
+                })
+            })
+            .collect();
+        let resultados: Vec<_> = hilos.into_iter().map(|hilo| hilo.join().unwrap()).collect();
+        assert_eq!(
+            resultados.iter().filter(|r| r.is_ok()).count(),
+            1,
+            "ronda {ronda}: una sola gana: {resultados:?}"
+        );
+        for perdedor in resultados.iter().filter_map(|r| r.as_ref().err()) {
+            assert!(
+                perdedor.to_string().contains("ya existe un agente"),
+                "{perdedor:#}"
+            );
+        }
+    }
+    let lectura = otra_conexion(&ruta);
+    assert_eq!(contar(&lectura, "AGENTES"), 15);
+}
+
+#[test]
+fn renovar_y_retirar_a_la_vez_un_permiso_no_deja_estados_imposibles() {
+    let (_directorio, ruta, almacen) = base_en_fichero();
+    let host = crear_host(&almacen, "web-01");
+    let id = agente(&almacen, "claude");
+    for ronda in 0..40 {
+        let permiso_id = permiso_a_host(&almacen, id, host, 1, AHORA);
+        let (para_renovar, para_retirar) = (otra_conexion(&ruta), otra_conexion(&ruta));
+        let barrera = Arc::new(Barrier::new(2));
+        let renovador = {
+            let barrera = Arc::clone(&barrera);
+            std::thread::spawn(move || {
+                barrera.wait();
+                agentes::renovar_permiso(para_renovar.conexion(), permiso_id, 8, AHORA).unwrap()
+            })
+        };
+        let retirador = {
+            let barrera = Arc::clone(&barrera);
+            std::thread::spawn(move || {
+                barrera.wait();
+                agentes::retirar_permiso(
+                    para_retirar.conexion(),
+                    permiso_id,
+                    "usuario",
+                    "2026-12-05T10:00:01+01:00",
+                )
+                .unwrap()
+            })
+        };
+        let (renovado, retirado) = (renovador.join().unwrap(), retirador.join().unwrap());
+        assert!(retirado, "ronda {ronda}: retirar siempre gana al final");
+        let leido = permiso(&almacen, permiso_id);
+        assert!(
+            leido.esta_retirado(),
+            "ronda {ronda}: un retirado no vuelve"
+        );
+        assert_eq!(leido.retirado_por.as_deref(), Some("usuario"));
+        assert_eq!(
+            leido.renovado_en.is_some(),
+            renovado,
+            "ronda {ronda}: se anota la renovación si y solo si se hizo"
+        );
+        assert!(!leido.vigente(AHORA), "ronda {ronda}");
+        assert!(!agentes::renovar_permiso(almacen.conexion(), permiso_id, 8, AHORA).unwrap());
+    }
 }

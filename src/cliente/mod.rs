@@ -656,6 +656,10 @@ pub fn lanzar_servidor(rutas: &Rutas) {
     let mut comando = Command::new(ejecutable);
     comando
         .arg("--servidor")
+        // Lo lanza a veces `magi mcp` o `magi agente`, que llevan la clave del
+        // agente en el entorno: el servidor es de la persona, no del agente,
+        // y no debe heredarla (informe de la Fase 18, §4.2).
+        .env_remove("MAGI_AGENTE_CLAVE")
         .stdin(Stdio::null())
         .stdout(Stdio::from(salida_log));
     if let Ok(errores) = log_errores {
