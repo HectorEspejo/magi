@@ -46,6 +46,7 @@ fn version_incompatible_tiene_una_forma_json_estable() {
         version_app: Some("1.0.0".to_string()),
         clientes: Some(2),
         trabajo: Some(TrabajoServidor {
+            agentes: 0,
             sesiones: 1,
             transferencias: 2,
             tuneles: 3,
@@ -70,7 +71,8 @@ fn version_incompatible_tiene_una_forma_json_estable() {
                 "ejecuciones": 4,
                 "escritorios": 0,
                 "acciones_servicio": 5,
-                "tuneles_temporales": 0
+                "tuneles_temporales": 0,
+                "agentes": 0
             }
         })
     );
@@ -103,6 +105,7 @@ async fn el_rechazo_de_un_servidor_v6_se_lee_entero() {
     assert_eq!(
         rechazo.trabajo,
         Some(TrabajoServidor {
+            agentes: 1,
             sesiones: 2,
             transferencias: 0,
             tuneles: 1,
@@ -126,6 +129,7 @@ async fn un_trabajo_incompleto_vale_como_lleno() {
     assert_eq!(
         rechazo.trabajo,
         Some(TrabajoServidor {
+            agentes: 1,
             sesiones: 0,
             transferencias: 1,
             tuneles: 1,
@@ -148,6 +152,7 @@ async fn un_trabajo_con_campos_desconocidos_vale_como_lleno() {
     assert_eq!(
         rechazo.trabajo,
         Some(TrabajoServidor {
+            agentes: 1,
             sesiones: 1,
             transferencias: 1,
             tuneles: 1,

@@ -180,7 +180,13 @@ fn peticion_de_respuesta(mensaje: &MensajeServidor) -> Option<u64> {
         MensajeServidor::Ejecutado { peticion_id, .. }
         | MensajeServidor::SinSesion { peticion_id, .. }
         | MensajeServidor::Hecho { peticion_id, .. }
-        | MensajeServidor::DirListado { peticion_id, .. } => *peticion_id,
+        | MensajeServidor::DirListado { peticion_id, .. }
+        // Fase 18: las respuestas de las peticiones de agente que pide la
+        // ventana (detalle, resolución, salida y corte).
+        | MensajeServidor::DetallePeticion { peticion_id, .. }
+        | MensajeServidor::PeticionAgenteResuelta { peticion_id, .. }
+        | MensajeServidor::SalidaAgente { peticion_id, .. }
+        | MensajeServidor::AgentesCortados { peticion_id, .. } => *peticion_id,
         MensajeServidor::Error {
             peticion_id: Some(peticion_id),
             ..
@@ -488,6 +494,7 @@ fn leer_rechazo(valor: &serde_json::Value, pid_par: Option<u32>) -> RechazoVersi
                 escritorios: 1,
                 acciones_servicio: 1,
                 tuneles_temporales: 1,
+                agentes: 1,
             },
         )
     });

@@ -12,6 +12,7 @@ pub mod herramientas;
 pub mod mcp;
 pub mod ordenes_lectura;
 pub mod permisos;
+pub mod peticiones;
 pub mod protocolo;
 pub mod rutas;
 pub mod salida;

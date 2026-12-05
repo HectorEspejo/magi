@@ -401,6 +401,19 @@ pub(super) async fn ejecutar_lectura(
             "Esa orden no es de las de lectura que MAGI deja ejecutar sin aprobación.",
         ));
     }
+    ejecutar_texto(estado, peticion, orden, plazo).await
+}
+
+/// Ejecuta una orden en texto, SIN comprobar que sea de lectura: lo usa
+/// `ejecutar_lectura` (que sí lo comprueba) y las órdenes libres ya aprobadas
+/// por la persona (`puerta_orden`). Mismo script, mismo plazo en el host, mismos
+/// topes y mismo tratamiento de la salida.
+pub(super) async fn ejecutar_texto(
+    estado: &Estado,
+    peticion: &PeticionRemota,
+    orden: &str,
+    plazo: Duration,
+) -> Resultado {
     let segundos = plazo_en_segundos(plazo);
     let argumentos = argumentos_de_script("ejecutar", &[segundos.to_string(), orden.to_string()]);
     let tomada = tomar_conexion(estado, peticion, UsoCanal::Subsistema).await?;

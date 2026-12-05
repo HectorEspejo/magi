@@ -13,8 +13,12 @@ pub mod escritorios;
 pub mod escritura_varios;
 pub mod historial;
 pub mod puerta;
+pub mod puerta_acciones;
+pub mod puerta_escritura;
 pub mod puerta_exec;
 pub mod puerta_herramientas;
+pub mod puerta_orden;
+pub mod puerta_servicio;
 pub mod puerta_sftp;
 pub mod servicios;
 pub mod sesiones;
@@ -263,6 +267,8 @@ impl EstadoServidor {
             escritorios: self.escritorios.cuenta(),
             acciones_servicio: self.servicios.cuantas_acciones(),
             tuneles_temporales: tuneles_temporales::cuenta(self),
+            // CONTRATO-S2-SERVIDOR: peticiones de agente pendientes o en curso.
+            agentes: 0,
         }
     }
 }
@@ -1089,6 +1095,8 @@ fn enviar_bienvenida(estado_bloqueado: &mut EstadoServidor, cliente_id: u32) {
         ejecuciones: estado_bloqueado.ejecuciones.info(),
         acciones_servicio: estado_bloqueado.servicios.acciones(),
         tuneles_temporales: tuneles_temporales::lista(estado_bloqueado),
+        // CONTRATO-S2-SERVIDOR: la lista real de peticiones pendientes.
+        peticiones_agente: Vec::new(),
     };
     difusion::enviar(cliente, mensaje);
     // La lista de escritorios va detrás de la Bienvenida cuando hay alguna
@@ -1741,6 +1749,25 @@ async fn manejar_mensaje(
             posicion,
         } => {
             sesiones::mover(estado, sesion_id, posicion).await;
+        }
+        // ------------------------------------------------- agentes de IA (v11)
+        // CONTRATO-S2-SERVIDOR: las completa la pista del ciclo de vida de las
+        // peticiones (`puerta_peticiones`). Hasta entonces contestan «sin
+        // implementar» para que una ventana nunca se quede esperando.
+        MensajeCliente::PedirDetallePeticion { peticion_id, .. }
+        | MensajeCliente::ResolverPeticionAgente { peticion_id, .. }
+        | MensajeCliente::PedirSalidaAgente { peticion_id, .. }
+        | MensajeCliente::CortarAgentes { peticion_id } => {
+            let estado_bloqueado = estado.lock().await;
+            if let Some(cliente) = estado_bloqueado.clientes.get(&cliente_id) {
+                difusion::enviar(
+                    cliente,
+                    MensajeServidor::Error {
+                        mensaje: "las peticiones de agente aún no están disponibles".to_string(),
+                        peticion_id: Some(peticion_id),
+                    },
+                );
+            }
         }
         // El saludo ya se consumió en `tarea_conexion`.
         MensajeCliente::Hola { .. } => {
@@ -3406,9 +3433,11 @@ pub async fn estado_cli(rutas: &Rutas) -> Result<i32> {
             tuneles_temporales,
             ejecuciones,
             acciones_servicio,
+            peticiones_agente,
             ..
         } => {
             let trabajo = crate::protocolo::TrabajoServidor {
+                agentes: peticiones_agente.len() as u32,
                 sesiones: sesiones.len() as u32,
                 transferencias: transferencias
                     .iter()

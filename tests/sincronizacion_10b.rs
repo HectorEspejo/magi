@@ -556,6 +556,7 @@ fn servidor_falso(rutas: &Rutas, comportamiento: Falso) -> tokio::task::JoinHand
         let mut saludo = String::new();
         let _ = lector.read_line(&mut saludo).await;
         let bienvenida = |version_app: &str| MensajeServidor::Bienvenida {
+            peticiones_agente: Vec::new(),
             version: VERSION_PROTOCOLO,
             version_app: version_app.to_string(),
             pid: 4242,

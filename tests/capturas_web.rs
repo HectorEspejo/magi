@@ -447,6 +447,7 @@ fn vista_flota() -> Prueba {
 /// La `Bienvenida` del servidor con estas sesiones abiertas.
 fn bienvenida(sesiones: Vec<InfoSesion>) -> MensajeServidor {
     MensajeServidor::Bienvenida {
+        peticiones_agente: Vec::new(),
         version: magi::protocolo::VERSION_PROTOCOLO,
         version_app: VERSION_APP.to_string(),
         pid: 4242,

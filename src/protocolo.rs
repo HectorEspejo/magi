@@ -88,7 +88,15 @@ use crate::archivos::{Entrada, Propietario, TipoEntrada};
 /// `sin_carpeta`, `conexion` u `otra`) y no deja pestaña; así el cliente puede
 /// ofrecer engancharse a la existente, cambiar el nombre o abrir una pestaña
 /// normal.
-pub const VERSION_PROTOCOLO: u32 = 10;
+///
+/// v11 (Fase 18): agentes de IA. `PeticionesAgente{lista}` y
+/// `ActividadAgentes{lista}` (difusión de listas completas, T27),
+/// `PedirDetallePeticion` → `DetallePeticion`, `ResolverPeticionAgente` →
+/// `PeticionAgenteResuelta`, `PedirSalidaAgente` → `SalidaAgente` y
+/// `CortarAgentes` → `AgentesCortados`. `Bienvenida` gana `peticiones_agente`
+/// y `TrabajoServidor`, `agentes`. La puerta de los agentes habla otro
+/// protocolo, el suyo (`agentes::protocolo`, `VERSION_PUERTA`).
+pub const VERSION_PROTOCOLO: u32 = 11;
 
 /// Los `peticion_id` de las peticiones de agente (Fase 18) viven desde 2^50,
 /// por encima de todo lo demás. Los asigna el servidor.
@@ -174,6 +182,13 @@ impl<'de> Deserialize<'de> for Secreto {
         Ok(Self(Zeroizing::new(String::deserialize(d)?)))
     }
 }
+
+// ---------------------------------------------------------------- agentes (v11)
+
+pub use crate::agentes::peticiones::{
+    DecisionAgente, DetallePeticionAgente, InfoActividadAgente, InfoPeticionAgente, NecesidadSudo,
+    PlanDeliberacionAgente, ResolucionAgente,
+};
 
 // ---------------------------------------------------------------- escritorios
 
@@ -1176,6 +1191,40 @@ pub enum MensajeCliente {
         host_id: i64,
         contrasena: Secreto,
     },
+    /// Pide el detalle de una petición de agente pendiente (la orden entera, el
+    /// diff, la unidad y la acción...). Contesta `DetallePeticion` con el mismo
+    /// `peticion_id`; `peticion` es el id de la petición de agente (rango 2^50).
+    PedirDetallePeticion {
+        peticion_id: u64,
+        peticion: u64,
+    },
+    /// Aprueba o rechaza una petición de agente. El servidor recomprueba ficha,
+    /// permiso, nivel y que siga pendiente, y contesta `PeticionAgenteResuelta`.
+    /// `sudo` va en `Zeroizing` y solo si hace falta; nunca llega al agente.
+    ResolverPeticionAgente {
+        peticion_id: u64,
+        peticion: u64,
+        decision: DecisionAgente,
+        /// El motivo del rechazo, opcional; llega tal cual al agente.
+        #[serde(default)]
+        motivo: Option<String>,
+        #[serde(default)]
+        sudo: Option<Secreto>,
+        /// La deliberación MAGI, si la petición delibera.
+        #[serde(default)]
+        deliberacion: Option<DeliberacionLanzada>,
+    },
+    /// Pide lo que vio el agente en una petición terminada (en memoria, ya
+    /// tapado). Contesta `SalidaAgente`.
+    PedirSalidaAgente {
+        peticion_id: u64,
+        peticion: u64,
+    },
+    /// El freno de emergencia: corta las peticiones pendientes y lo que corre.
+    /// Contesta `AgentesCortados`. Retirar los permisos es cosa del cliente.
+    CortarAgentes {
+        peticion_id: u64,
+    },
     /// Ejecuta una acción sobre un servicio, un timer, un contenedor o un
     /// proyecto. Contesta `AccionServicioHecha` con el mismo `peticion_id`.
     AccionServicio {
@@ -1389,6 +1438,10 @@ pub struct TrabajoServidor {
     /// servidor que los custodia no se sustituye sin preguntar (T67).
     #[serde(default = "uno")]
     pub tuneles_temporales: u32,
+    /// Peticiones de agentes pendientes o en curso (Fase 18): un servidor que
+    /// custodia trabajo de agentes no se sustituye sin preguntar (T67).
+    #[serde(default = "uno")]
+    pub agentes: u32,
 }
 
 fn uno() -> u32 {
@@ -1396,7 +1449,7 @@ fn uno() -> u32 {
 }
 
 impl TrabajoServidor {
-    pub const CAMPOS: [&'static str; 7] = [
+    pub const CAMPOS: [&'static str; 8] = [
         "sesiones",
         "transferencias",
         "tuneles",
@@ -1404,6 +1457,7 @@ impl TrabajoServidor {
         "escritorios",
         "acciones_servicio",
         "tuneles_temporales",
+        "agentes",
     ];
 
     /// No custodia nada de lo que hoy conoce MAGI.
@@ -1415,6 +1469,7 @@ impl TrabajoServidor {
             && self.escritorios == 0
             && self.acciones_servicio == 0
             && self.tuneles_temporales == 0
+            && self.agentes == 0
     }
 
     /// Suma de todo lo que custodia (para decidir y para el resumen).
@@ -1426,6 +1481,7 @@ impl TrabajoServidor {
             + u64::from(self.escritorios)
             + u64::from(self.acciones_servicio)
             + u64::from(self.tuneles_temporales)
+            + u64::from(self.agentes)
     }
 }
 
@@ -1457,6 +1513,10 @@ pub enum MensajeServidor {
         /// Túneles temporales abiertos, para que una ventana nueva los vea.
         #[serde(default)]
         tuneles_temporales: Vec<InfoTunelTemporal>,
+        /// Peticiones de agentes pendientes o en curso (Fase 18), para que una
+        /// ventana nueva las vea al entrar (T27).
+        #[serde(default)]
+        peticiones_agente: Vec<InfoPeticionAgente>,
     },
     /// Rechazo del saludo porque el servidor habla otra versión de
     /// protocolo. **Contrato estable** (Fase 9): no se quitan ni renombran
@@ -1798,6 +1858,42 @@ pub enum MensajeServidor {
     PortapapelesPedido {
         sesion_id: u32,
         bytes: u64,
+    },
+    /// Difusión de las peticiones de agente pendientes y en curso, como lista
+    /// completa en cada cambio (T27).
+    PeticionesAgente {
+        lista: Vec<InfoPeticionAgente>,
+    },
+    /// Difusión de la actividad de los agentes: las peticiones en curso y las
+    /// 200 últimas terminadas, sin su salida.
+    ActividadAgentes {
+        lista: Vec<InfoActividadAgente>,
+    },
+    /// Resultado de `PedirDetallePeticion`; `None` si la petición ya no existe.
+    DetallePeticion {
+        peticion_id: u64,
+        detalle: Option<DetallePeticionAgente>,
+    },
+    /// Resultado de `ResolverPeticionAgente`.
+    PeticionAgenteResuelta {
+        peticion_id: u64,
+        peticion: u64,
+        resolucion: ResolucionAgente,
+    },
+    /// Resultado de `PedirSalidaAgente`: lo que vio el agente, de la actividad
+    /// en memoria; `None` si ya no está.
+    SalidaAgente {
+        peticion_id: u64,
+        peticion: u64,
+        texto: Option<String>,
+        truncado: bool,
+        tapados: u64,
+    },
+    /// Resultado de `CortarAgentes`.
+    AgentesCortados {
+        peticion_id: u64,
+        pendientes: u32,
+        en_curso: u32,
     },
     Error {
         mensaje: String,
@@ -2215,7 +2311,7 @@ mod pruebas {
 
     #[test]
     fn la_version_del_protocolo_es_la_diez() {
-        assert_eq!(VERSION_PROTOCOLO, 10);
+        assert_eq!(VERSION_PROTOCOLO, 11);
     }
 
     /// Un servidor anterior a la v4 no manda su pid: se lee como ninguno.
@@ -2278,6 +2374,7 @@ mod pruebas {
             lista: vec![tunel.clone()],
         });
         ida_y_vuelta_servidor(MensajeServidor::Bienvenida {
+            peticiones_agente: Vec::new(),
             version: VERSION_PROTOCOLO,
             version_app: "1.0.0".to_string(),
             pid: 100,
@@ -2554,6 +2651,7 @@ mod pruebas {
             motivo: MotivoFinLog::Cerrado,
         });
         ida_y_vuelta_servidor(MensajeServidor::Bienvenida {
+            peticiones_agente: Vec::new(),
             version: VERSION_PROTOCOLO,
             version_app: "1.3.0".to_string(),
             pid: 100,
@@ -2586,6 +2684,7 @@ mod pruebas {
     #[test]
     fn el_trabajo_cuenta_las_acciones_de_servicio() {
         let trabajo = TrabajoServidor {
+            agentes: 0,
             sesiones: 0,
             transferencias: 0,
             tuneles: 0,
@@ -2597,7 +2696,8 @@ mod pruebas {
         assert!(!trabajo.vacio());
         assert_eq!(trabajo.total(), 1);
         assert!(TrabajoServidor::CAMPOS.contains(&"acciones_servicio"));
-        assert_eq!(TrabajoServidor::CAMPOS.len(), 7);
+        assert!(TrabajoServidor::CAMPOS.contains(&"agentes"));
+        assert_eq!(TrabajoServidor::CAMPOS.len(), 8);
         // Un servidor que no manda el campo vale 1 («puede haber trabajo»).
         let linea = r#"{"tipo":"VersionIncompatible","version":8,"trabajo":{"sesiones":0,"transferencias":0,"tuneles":0,"ejecuciones":0,"escritorios":0}}"#;
         match decodificar::<MensajeServidor>(linea).unwrap() {
@@ -2645,6 +2745,7 @@ mod pruebas {
             escritura_varios: false,
         }];
         ida_y_vuelta_servidor(MensajeServidor::Bienvenida {
+            peticiones_agente: Vec::new(),
             version: 1,
             version_app: "0.9.0".to_string(),
             pid: 100,
@@ -2663,6 +2764,7 @@ mod pruebas {
             version_app: Some("2.0.0".to_string()),
             clientes: Some(2),
             trabajo: Some(TrabajoServidor {
+                agentes: 0,
                 sesiones: 2,
                 transferencias: 0,
                 tuneles: 1,
@@ -3226,6 +3328,7 @@ mod pruebas {
             lista: vec![sesion.clone()],
         });
         ida_y_vuelta_servidor(MensajeServidor::Bienvenida {
+            peticiones_agente: Vec::new(),
             version: VERSION_PROTOCOLO,
             version_app: "1.4.0".to_string(),
             pid: 100,
@@ -3302,12 +3405,11 @@ mod pruebas {
         }
     }
 
-    /// Los `peticion_id` del terminal viven desde 2^49 y el protocolo es el 9,
-    /// por encima de los rangos de las fases anteriores.
+    /// Los `peticion_id` del terminal viven desde 2^49, por encima de los
+    /// rangos de las fases anteriores.
     #[test]
-    fn el_terminal_estrena_el_rango_y_la_version() {
+    fn el_terminal_estrena_el_rango() {
         assert_eq!(RANGO_TERMINAL, 1 << 49);
-        assert_eq!(VERSION_PROTOCOLO, 10);
         // Por debajo quedan los rangos de las fases anteriores.
         const {
             assert!(RANGO_TERMINAL > 1 << 48);
@@ -3315,5 +3417,146 @@ mod pruebas {
             assert!(RANGO_TERMINAL > RANGO_ESCRITORIOS);
             assert!(RANGO_TERMINAL > RANGO_ESCRITORIOS_SERVIDOR);
         }
+    }
+    /// Los `peticion_id` que genera el cliente para esperar una respuesta.
+    const ESPERAS: u64 = 1 << 48;
+
+    /// v11 (Fase 18): los agentes estrenan el rango 2^50 y el protocolo 11.
+    #[test]
+    fn los_agentes_estrenan_su_rango_y_la_version_11() {
+        assert_eq!(RANGO_AGENTES, 1 << 50);
+        assert_eq!(VERSION_PROTOCOLO, 11);
+        const {
+            assert!(RANGO_AGENTES > RANGO_TERMINAL);
+        }
+    }
+
+    /// Un servidor con peticiones de agentes pendientes no se sustituye sin
+    /// preguntar (T67); uno anterior que no manda el campo vale «puede haber».
+    #[test]
+    fn el_trabajo_cuenta_las_peticiones_de_agentes() {
+        let trabajo = TrabajoServidor {
+            sesiones: 0,
+            transferencias: 0,
+            tuneles: 0,
+            ejecuciones: 0,
+            escritorios: 0,
+            acciones_servicio: 0,
+            tuneles_temporales: 0,
+            agentes: 2,
+        };
+        assert!(!trabajo.vacio());
+        assert_eq!(trabajo.total(), 2);
+        let linea = r#"{"tipo":"VersionIncompatible","version":10,"trabajo":{"sesiones":0,"transferencias":0,"tuneles":0,"ejecuciones":0,"escritorios":0,"acciones_servicio":0,"tuneles_temporales":0}}"#;
+        match decodificar::<MensajeServidor>(linea).unwrap() {
+            MensajeServidor::VersionIncompatible {
+                trabajo: Some(trabajo),
+                ..
+            } => assert_eq!(trabajo.agentes, 1),
+            otro => panic!("{otro:?}"),
+        }
+        // Una Bienvenida anterior no trae la lista y se lee vacía.
+        let linea = r#"{"tipo":"Bienvenida","version":10,"pid":1,"cliente_id":1,"clientes":1,"sesiones":[],"transferencias":[],"tuneles":[]}"#;
+        match decodificar::<MensajeServidor>(linea).unwrap() {
+            MensajeServidor::Bienvenida {
+                peticiones_agente, ..
+            } => assert!(peticiones_agente.is_empty()),
+            otro => panic!("{otro:?}"),
+        }
+    }
+
+    fn info_peticion_de_prueba() -> InfoPeticionAgente {
+        InfoPeticionAgente {
+            id: RANGO_AGENTES + 1,
+            agente: "claude".into(),
+            host_id: 7,
+            host: "web-01".into(),
+            herramienta: "ejecutar".into(),
+            nivel: "shell".into(),
+            resumen: "systemctl restart nginx".into(),
+            creada_epoca: 1_700_000_000,
+            caduca_epoca: 1_700_000_600,
+            delibera: true,
+            sudo: NecesidadSudo::ConClave,
+            estado: crate::agentes::protocolo::EstadoPeticion::Pendiente,
+        }
+    }
+
+    #[test]
+    fn los_mensajes_de_agentes_hacen_ida_y_vuelta() {
+        use crate::agentes::protocolo::{CodigoError, EstadoPeticion};
+        ida_y_vuelta_cliente(MensajeCliente::PedirDetallePeticion {
+            peticion_id: ESPERAS + 1,
+            peticion: RANGO_AGENTES + 1,
+        });
+        ida_y_vuelta_cliente(MensajeCliente::ResolverPeticionAgente {
+            peticion_id: ESPERAS + 2,
+            peticion: RANGO_AGENTES + 1,
+            decision: DecisionAgente::Aprobar,
+            motivo: None,
+            sudo: Some(Secreto::nuevo("secreta")),
+            deliberacion: Some(DeliberacionLanzada {
+                id: 9,
+                forzada: false,
+                motivo: None,
+            }),
+        });
+        ida_y_vuelta_cliente(MensajeCliente::ResolverPeticionAgente {
+            peticion_id: ESPERAS + 3,
+            peticion: RANGO_AGENTES + 1,
+            decision: DecisionAgente::Rechazar,
+            motivo: Some("usa reload".into()),
+            sudo: None,
+            deliberacion: None,
+        });
+        ida_y_vuelta_cliente(MensajeCliente::PedirSalidaAgente {
+            peticion_id: ESPERAS + 4,
+            peticion: RANGO_AGENTES + 1,
+        });
+        ida_y_vuelta_cliente(MensajeCliente::CortarAgentes {
+            peticion_id: ESPERAS + 5,
+        });
+        let info = info_peticion_de_prueba();
+        ida_y_vuelta_servidor(MensajeServidor::PeticionesAgente {
+            lista: vec![info.clone()],
+        });
+        ida_y_vuelta_servidor(MensajeServidor::ActividadAgentes {
+            lista: vec![InfoActividadAgente {
+                id: RANGO_AGENTES + 2,
+                epoca: 1_700_000_100,
+                agente: "claude".into(),
+                host: "web-01".into(),
+                herramienta: "leer_fichero".into(),
+                objetivo: "/etc/nginx/nginx.conf".into(),
+                estado: EstadoPeticion::Hecha,
+                duracion_ms: Some(120),
+                resumen: "3,1 KiB".into(),
+            }],
+        });
+        ida_y_vuelta_servidor(MensajeServidor::DetallePeticion {
+            peticion_id: ESPERAS + 1,
+            detalle: None,
+        });
+        ida_y_vuelta_servidor(MensajeServidor::PeticionAgenteResuelta {
+            peticion_id: ESPERAS + 2,
+            peticion: RANGO_AGENTES + 1,
+            resolucion: ResolucionAgente {
+                estado: EstadoPeticion::Denegada,
+                codigo: Some(CodigoError::SinPermiso),
+                mensaje: Some("el permiso se retiró".into()),
+            },
+        });
+        ida_y_vuelta_servidor(MensajeServidor::SalidaAgente {
+            peticion_id: ESPERAS + 4,
+            peticion: RANGO_AGENTES + 1,
+            texto: Some("salida".into()),
+            truncado: false,
+            tapados: 1,
+        });
+        ida_y_vuelta_servidor(MensajeServidor::AgentesCortados {
+            peticion_id: ESPERAS + 5,
+            pendientes: 2,
+            en_curso: 1,
+        });
     }
 }

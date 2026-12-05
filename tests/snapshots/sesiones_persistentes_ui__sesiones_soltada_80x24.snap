@@ -21,7 +21,7 @@ source: tests/sesiones_persistentes_ui/pestana.rs
 
 ────────────────────────────────────────────────────────────────────────────────
   refactor · soltada: la usa portátil
-  servidor pid 4242 · protocolo 10 · desde hace NN s
+  servidor pid 4242 · protocolo 11 · desde hace NN s
 
 
  ↵ entrar  n nueva  r reconectar  x cerrar  S apagar  Ctrl+] l pestañas  ? más

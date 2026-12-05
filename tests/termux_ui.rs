@@ -375,6 +375,7 @@ fn sesion(id: u32, host: &str, host_id: i64) -> InfoSesion {
 
 fn bienvenida(sesiones: Vec<InfoSesion>) -> MensajeServidor {
     MensajeServidor::Bienvenida {
+        peticiones_agente: Vec::new(),
         version: VERSION_PROTOCOLO,
         version_app: "1.6.0".to_string(),
         pid: 4242,

@@ -5186,6 +5186,14 @@ impl App {
             | protocolo::MensajeServidor::TmuxTerminada { .. }
             | protocolo::MensajeServidor::Portapapeles { .. }
             | protocolo::MensajeServidor::PortapapelesPedido { .. } => {}
+            // CONTRATO-S2-UI: las completa la pista de la vista Agentes
+            // (`evento_agentes`); hasta entonces las ventanas las ignoran.
+            protocolo::MensajeServidor::PeticionesAgente { .. }
+            | protocolo::MensajeServidor::ActividadAgentes { .. }
+            | protocolo::MensajeServidor::DetallePeticion { .. }
+            | protocolo::MensajeServidor::PeticionAgenteResuelta { .. }
+            | protocolo::MensajeServidor::SalidaAgente { .. }
+            | protocolo::MensajeServidor::AgentesCortados { .. } => {}
         }
     }
 
