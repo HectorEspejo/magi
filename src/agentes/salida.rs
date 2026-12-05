@@ -86,6 +86,13 @@ pub enum Origen {
     Servicio,
     /// Salida de un snippet.
     Snippet,
+    /// Lo que MAGI cuenta de su inventario (la lista de hosts y la de
+    /// snippets): son nombres y descripciones que escribió una persona.
+    Inventario,
+    /// Listado de un directorio del host (solo nombres y metadatos).
+    Directorio,
+    /// Estado del host (carga, memoria, disco y servicios vigilados).
+    Estado,
 }
 
 impl Origen {
@@ -97,6 +104,9 @@ impl Origen {
             Origen::Log => "líneas del log",
             Origen::Servicio => "estado de los servicios",
             Origen::Snippet => "salida del snippet",
+            Origen::Inventario => "inventario de MAGI",
+            Origen::Directorio => "listado del directorio",
+            Origen::Estado => "estado del host",
         }
     }
 }

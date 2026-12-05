@@ -1,8 +1,5 @@
 //! Tipos compartidos entre el núcleo de la puerta (`servidor/puerta.rs`) y las
 //! herramientas que tocan un host (`servidor/puerta_herramientas.rs`).
-//!
-//! CONTRATO-S1-PUERTA: lo fija el coordinador antes de lanzar las pistas; las
-//! pistas completan lo que lo usa, no cambian estas firmas sin avisar.
 
 use std::collections::HashMap;
 

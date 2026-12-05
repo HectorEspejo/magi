@@ -175,6 +175,12 @@ impl Servicios {
         self.privilegios.get(&host_id).copied()
     }
 
+    /// Apunta el privilegio averiguado de un host (la puerta de los agentes lo
+    /// averigua con la misma suborden `privilegio` y lo comparte).
+    pub(super) fn recordar_privilegio(&mut self, host_id: i64, privilegio: Privilegio) {
+        self.privilegios.insert(host_id, privilegio);
+    }
+
     /// El motor de contenedores del último listado de ese host.
     pub fn motor(&self, host_id: i64) -> Option<nucleo::MotorNombre> {
         self.motores.get(&host_id).copied()
@@ -655,16 +661,17 @@ fn lanzar_canal(
     rx
 }
 
-/// Salida acumulada de una suborden del script, acotada.
+/// Salida acumulada de una suborden del script, acotada. La puerta de los
+/// agentes (`puerta_exec`) lee de ella el texto, el código y si se cortó.
 #[derive(Default)]
-struct SalidaCanal {
+pub(super) struct SalidaCanal {
     stdout: Vec<u8>,
     stderr: Vec<u8>,
-    codigo: Option<i32>,
+    pub(super) codigo: Option<i32>,
     senal: Option<String>,
     fallo: Option<String>,
     tiempo: bool,
-    truncada: bool,
+    pub(super) truncada: bool,
 }
 
 impl SalidaCanal {
@@ -688,7 +695,7 @@ impl SalidaCanal {
         }
     }
 
-    fn texto(&self) -> String {
+    pub(super) fn texto(&self) -> String {
         String::from_utf8_lossy(&self.stdout).into_owned()
     }
 
@@ -716,55 +723,67 @@ async fn ejecutar_suborden(
     tope: usize,
 ) -> Result<SalidaCanal, String> {
     let tomada = tomar_conexion(estado, cliente_id, host).await?;
-    // El plazo de la operación empieza cuando la conexión ya está tomada (los
-    // diálogos de conexión no cuentan).
-    let resultado = async {
-        let privilegio = estado.lock().await.servicios.privilegio(host.id);
-        let comando = nucleo::orden::comando(suborden, privilegio);
-        let restante = plazo.max(Duration::from_millis(500));
-        let mut eventos = lanzar_canal(
-            tomada.handle.clone(),
-            comando,
-            contrasena.cloned(),
-            Some(restante),
-            None,
-            true,
-        );
-        let limite = tokio::time::Instant::now() + restante;
-        let mut salida = SalidaCanal::default();
-        loop {
-            match tokio::time::timeout_at(limite, eventos.recv()).await {
-                Err(_) => {
-                    salida.tiempo = true;
-                    break;
-                }
-                Ok(None) => {
-                    salida.tiempo = true;
-                    break;
-                }
-                Ok(Some(EventoCanal::Stdout(datos))) => salida.anadir(&datos, true, tope),
-                Ok(Some(EventoCanal::Stderr(datos))) => salida.anadir(&datos, false, tope),
-                Ok(Some(EventoCanal::Fin(desenlace))) => {
-                    salida.aplicar_fin(desenlace);
-                    break;
-                }
-            }
-        }
-        if salida.tiempo {
-            return Err(format!(
-                "«{}» no respondió en {} s",
-                host.nombre,
-                plazo.as_secs()
-            ));
-        }
-        if let Some(fallo) = &salida.fallo {
-            return Err(fallo.clone());
-        }
-        Ok(salida)
-    }
-    .await;
+    let resultado =
+        ejecutar_suborden_en(&tomada, estado, host, suborden, contrasena, plazo, tope).await;
     tomada.soltar().await;
     resultado
+}
+
+/// Lo mismo sobre una conexión que ya tiene quien llama (la puerta de los
+/// agentes la toma sin diálogos, con su propia política, y la suelta ella).
+/// El plazo de la operación empieza ya con la conexión tomada (los diálogos de
+/// conexión no cuentan). No suelta la conexión.
+pub(super) async fn ejecutar_suborden_en(
+    tomada: &ConexionTomada,
+    estado: &Arc<Mutex<EstadoServidor>>,
+    host: &Host,
+    suborden: &nucleo::orden::Suborden,
+    contrasena: Option<&Secreto>,
+    plazo: Duration,
+    tope: usize,
+) -> Result<SalidaCanal, String> {
+    let privilegio = estado.lock().await.servicios.privilegio(host.id);
+    let comando = nucleo::orden::comando(suborden, privilegio);
+    let restante = plazo.max(Duration::from_millis(500));
+    let mut eventos = lanzar_canal(
+        tomada.handle.clone(),
+        comando,
+        contrasena.cloned(),
+        Some(restante),
+        None,
+        true,
+    );
+    let limite = tokio::time::Instant::now() + restante;
+    let mut salida = SalidaCanal::default();
+    loop {
+        match tokio::time::timeout_at(limite, eventos.recv()).await {
+            Err(_) => {
+                salida.tiempo = true;
+                break;
+            }
+            Ok(None) => {
+                salida.tiempo = true;
+                break;
+            }
+            Ok(Some(EventoCanal::Stdout(datos))) => salida.anadir(&datos, true, tope),
+            Ok(Some(EventoCanal::Stderr(datos))) => salida.anadir(&datos, false, tope),
+            Ok(Some(EventoCanal::Fin(desenlace))) => {
+                salida.aplicar_fin(desenlace);
+                break;
+            }
+        }
+    }
+    if salida.tiempo {
+        return Err(format!(
+            "«{}» no respondió en {} s",
+            host.nombre,
+            plazo.as_secs()
+        ));
+    }
+    if let Some(fallo) = &salida.fallo {
+        return Err(fallo.clone());
+    }
+    Ok(salida)
 }
 
 /// El privilegio real del host: la primera vez se averigua con la suborden

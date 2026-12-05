@@ -364,7 +364,7 @@ fn filas(escenario: &Escenario, tipo: &str) -> Vec<String> {
 async fn escenario_basico(hosts: usize) -> Escenario {
     escenario(OpcionesEscenario {
         hosts,
-        sftp: false,
+        sftp: true,
         ..OpcionesEscenario::default()
     })
     .await

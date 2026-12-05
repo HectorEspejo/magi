@@ -181,6 +181,14 @@ impl Renombrador {
         self.raw.is_some()
     }
 
+    /// El canal raw, para quien necesite el protocolo de bajo nivel que
+    /// `SftpSession` no expone: la puerta de agentes lista un directorio por
+    /// tramos con él (`opendir` y `readdir`) para no cargar en memoria uno de
+    /// un millón de entradas. Solo existe si el host anuncia la extensión.
+    pub(super) fn canal_raw(&self) -> Option<&RawSftpSession> {
+        self.raw.as_ref()
+    }
+
     /// Cierra el canal raw. No espera a la red: solo corta el flujo, así que
     /// no necesita plazo.
     pub fn cerrar(&self) {

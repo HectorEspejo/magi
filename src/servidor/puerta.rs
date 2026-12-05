@@ -51,9 +51,8 @@
 //!   por `agente_clave_rechazada`, con el mismo límite de una por minuto).
 //! - **Marcas de datos** de `hosts` y `snippets`: lo que va a `texto` pasa por
 //!   `salida_para_agente` (saneado, tapado, topes y marcas) con
-//!   `Origen::Servicio` y `Origen::Snippet`, que son los que más se parecen.
-//!   Los nombres, grupos, etiquetas y descripciones del inventario son datos,
-//!   no instrucciones. (Propuesta: un `Origen::Inventario` propio.)
+//!   `Origen::Inventario`. Los nombres, grupos, etiquetas y descripciones del
+//!   inventario son datos, no instrucciones.
 //! - **`tope` de `leer_fichero`** fuera de 1..=`tope_lectura_kib` es
 //!   `demasiado_grande` (§5.2), no se acota en silencio.
 //! - **`plazo_seg` de `ejecutar`** va de 1 a 600 (§7.14); por defecto,
@@ -1334,8 +1333,12 @@ fn evaluar(
         }
         MensajePuertaCliente::LeerFichero { ruta, tope, .. } => {
             let normalizada = rutas_agentes::normalizar(ruta).map_err(invalida_en_host)?;
-            let clasificacion =
-                rutas_agentes::clasificar_ambas(ruta, Some(&normalizada), patrones_sensibles);
+            // La «real» solo se pasa si ya es absoluta: una `~/...` aún no tiene
+            // ruta real hasta que la herramienta resuelva el `realpath`, y
+            // `clasificar_ambas` trata una real no absoluta como lo más
+            // restrictivo (daría `fichero_sensible` a toda lectura con `~/`).
+            let real = normalizada.starts_with('/').then_some(normalizada.as_str());
+            let clasificacion = rutas_agentes::clasificar_ambas(ruta, real, patrones_sensibles);
             if clasificacion.sensible && !cobertura.sensibles {
                 return Err(en_host(Denegacion::nueva(ErrorPuerta::nuevo(
                     CodigoError::FicheroSensible,
@@ -1368,8 +1371,12 @@ fn evaluar(
             ruta, contenido, ..
         } => {
             let normalizada = rutas_agentes::normalizar(ruta).map_err(invalida_en_host)?;
-            let clasificacion =
-                rutas_agentes::clasificar_ambas(ruta, Some(&normalizada), patrones_sensibles);
+            // La «real» solo se pasa si ya es absoluta: una `~/...` aún no tiene
+            // ruta real hasta que la herramienta resuelva el `realpath`, y
+            // `clasificar_ambas` trata una real no absoluta como lo más
+            // restrictivo (daría `fichero_sensible` a toda lectura con `~/`).
+            let real = normalizada.starts_with('/').then_some(normalizada.as_str());
+            let clasificacion = rutas_agentes::clasificar_ambas(ruta, real, patrones_sensibles);
             if clasificacion.protegida {
                 return Err(en_host(Denegacion::nueva(ErrorPuerta::nuevo(
                     CodigoError::RutaProtegida,
@@ -1568,7 +1575,12 @@ fn respuesta_hosts(lectura: &Lectura, ahora: &str, tope_kib: usize) -> Respuesta
             lineas.join("\n")
         )
     };
-    let salida = salida_para_agente("inventario", Origen::Servicio, cuerpo.as_bytes(), tope_kib);
+    let salida = salida_para_agente(
+        "inventario",
+        Origen::Inventario,
+        cuerpo.as_bytes(),
+        tope_kib,
+    );
     RespuestaHerramienta {
         datos: json!({ "hosts": datos, "total": visibles.len() }),
         bytes_devueltos: salida.texto.len(),
@@ -1657,7 +1669,7 @@ fn respuesta_snippets(lectura: &Lectura, ahora: &str, tope_kib: usize) -> Respue
     } else {
         lineas.join("\n")
     };
-    let salida = salida_para_agente("snippets", Origen::Snippet, cuerpo.as_bytes(), tope_kib);
+    let salida = salida_para_agente("snippets", Origen::Inventario, cuerpo.as_bytes(), tope_kib);
     RespuestaHerramienta {
         datos: json!({ "snippets": datos, "total": datos.len() }),
         bytes_devueltos: salida.texto.len(),
