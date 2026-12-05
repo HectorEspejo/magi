@@ -34,6 +34,8 @@ use ratatui::backend::Backend;
 use ratatui::layout::Rect;
 use ratatui::Terminal;
 
+pub mod agentes;
+pub mod agentes_aprobacion;
 pub mod dialogo_magi;
 pub mod edicion;
 pub mod enlaces;
@@ -2360,6 +2362,8 @@ pub enum EntradaTextoAccion {
 }
 
 pub enum Dialogo {
+    /// Aprobación de una petición de agente (Fase 18, §6.4 y §6.5).
+    Aprobacion(Box<agentes_aprobacion::DialogoAprobacion>),
     /// Diálogos de las sesiones persistentes (Fase 16): nueva, ficha,
     /// renombrar, terminar, borrar y limpiar.
     Persistentes(DialogoPersistentes),
@@ -2576,6 +2580,7 @@ impl Dialogo {
                 true
             }
             Dialogo::Persistentes(dialogo) => dialogo.pegar_texto(texto),
+            Dialogo::Aprobacion(dialogo) => dialogo.pegar_texto(texto),
             Dialogo::Llavero(dialogo) => dialogo.pegar_texto(texto),
             Dialogo::ExportarRegistro { estado } => {
                 estado.campo.insertar_texto(texto);
@@ -3046,6 +3051,8 @@ pub struct App {
     /// Sesiones persistentes (Fase 16): lista del servidor, bloque, vista
     /// previa y creaciones pendientes.
     pub persistentes: EstadoPersistentes,
+    /// Los agentes de IA: sus listas y la vista (Fase 18).
+    pub agentes: agentes::EstadoAgentes,
     /// Peticiones del terminal en vuelo, por peticion_id (desde 2^49).
     pub peticiones_terminal: HashMap<u64, PeticionTerminal>,
     siguiente_peticion_terminal: u64,
@@ -3277,6 +3284,7 @@ impl App {
             escritura_varios: escritura_varios::EscrituraVarios::default(),
             portapapeles_remoto: portapapeles::EstadoPortapapelesRemoto::default(),
             persistentes: EstadoPersistentes::default(),
+            agentes: agentes::EstadoAgentes::default(),
             peticiones_terminal: HashMap::new(),
             siguiente_peticion_terminal: RANGO_TERMINAL,
             foco_exterior: true,
@@ -9479,6 +9487,7 @@ impl App {
             return;
         };
         match dialogo {
+            Dialogo::Aprobacion(dialogo) => self.tecla_dialogo_aprobacion(dialogo, tecla),
             Dialogo::Persistentes(dialogo) => self.tecla_dialogo_persistentes(dialogo, tecla),
             Dialogo::Llavero(dialogo) => self.tecla_dialogo_llavero(dialogo, tecla),
             Dialogo::TeclasTermux(dialogo) => self.tecla_dialogo_de_teclas(dialogo, tecla),

@@ -289,6 +289,9 @@ pub fn dibujar(
         Dialogo::Ejecutar(dialogo) => {
             crate::ui::ejecutar::dibujar_con_disposicion(marco, area, app, dialogo, disp);
         }
+        Dialogo::Aprobacion(dialogo) => {
+            crate::ui::agentes_aprobacion::dibujar(marco, area, app, dialogo, disp);
+        }
         Dialogo::Persistentes(dialogo) => {
             crate::ui::persistentes::dibujar(marco, area, app, dialogo, disp);
         }
