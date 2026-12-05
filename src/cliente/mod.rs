@@ -631,9 +631,104 @@ pub fn servidor_que_no_cede(ruta_lock: &std::path::Path) -> ! {
     }
 }
 
+/// Quién lanza el servidor: la TUI (el entorno de la persona) o un cliente de
+/// agente (`magi mcp`, `magi agente`), cuyo entorno controla el agente.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LanzadoPor {
+    Persona,
+    Agente,
+}
+
+/// ¿Pasa esta variable al servidor que lanza un cliente de agente? El servidor
+/// es de la persona, no del agente: solo hereda lo que necesita para correr en
+/// su sesión (hogar, usuario, `PATH`, idioma y zona horaria, directorios XDG y
+/// de temporales, el bus de D-Bus y el agente SSH) y lo propio de MAGI. Nada de
+/// `LD_*` ni de lo que el agente haya puesto, y nunca su clave.
+fn variable_para_servidor_de_agente(nombre: &str) -> bool {
+    if nombre == "MAGI_AGENTE_CLAVE" {
+        return false;
+    }
+    const EXACTAS: [&str; 10] = [
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "PATH",
+        "LANG",
+        "TZ",
+        "TMPDIR",
+        "PREFIX",
+        "DBUS_SESSION_BUS_ADDRESS",
+        "SSH_AUTH_SOCK",
+    ];
+    EXACTAS.contains(&nombre)
+        || ["LC_", "XDG_", "MAGI_"]
+            .iter()
+            .any(|prefijo| nombre.starts_with(prefijo))
+}
+
+/// Marca como «cerrar al ejecutar» todo descriptor desde el 3: el servidor no
+/// hereda tuberías ni ficheros abiertos del cliente que lo lanza (una tubería
+/// del anfitrión mantenida abierta durante días, por ejemplo).
+///
+/// Va en el `pre_exec`, así que solo usa llamadas seguras ante señales. Se
+/// marca con `CLOEXEC` y no se cierra: la tubería con la que la biblioteca
+/// estándar cuenta al padre si falló el `exec` ya es `CLOEXEC` y tiene que
+/// seguir abierta hasta el `exec`. Con `close_range` (Linux 5.11 o posterior) es
+/// una sola llamada; sin él, un bucle hasta el límite de descriptores.
+fn cerrar_descriptores_heredados() {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        const CLOSE_RANGE_CLOEXEC: nix::libc::c_uint = 1 << 2;
+        // SAFETY: una llamada al sistema sin punteros.
+        let resultado = unsafe {
+            nix::libc::syscall(
+                nix::libc::SYS_close_range,
+                3 as nix::libc::c_uint,
+                nix::libc::c_uint::MAX,
+                CLOSE_RANGE_CLOEXEC,
+            )
+        };
+        if resultado == 0 {
+            return;
+        }
+    }
+    let mut limite = nix::libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `limite` es un `rlimit` válido y de nuestra propiedad.
+    let leido = unsafe { nix::libc::getrlimit(nix::libc::RLIMIT_NOFILE, &mut limite) };
+    let tope: i32 = if leido == 0 {
+        i32::try_from(limite.rlim_cur.min(65_536)).unwrap_or(65_536)
+    } else {
+        1024
+    };
+    for descriptor in 3..tope {
+        // SAFETY: `fcntl` con un descriptor cualquiera; si no existe, falla.
+        unsafe {
+            nix::libc::fcntl(descriptor, nix::libc::F_SETFD, nix::libc::FD_CLOEXEC);
+        }
+    }
+}
+
 /// Lanza `magi --servidor` desacoplado: sesión propia (`setsid`), stdio al
 /// log del servidor del día. Devuelve aunque el servidor tarde en arrancar.
+///
+/// Es el de la TUI: hereda el entorno de la persona (menos la clave de agente,
+/// por si el proceso que la lanza la lleva) y ningún descriptor más allá del 2.
 pub fn lanzar_servidor(rutas: &Rutas) {
+    lanzar_servidor_como(rutas, LanzadoPor::Persona);
+}
+
+/// Como [`lanzar_servidor`], para los clientes de agente (`magi mcp` y `magi
+/// agente`): el servidor no hereda el entorno del agente, solo la lista de
+/// `variable_para_servidor_de_agente`. Si el agente fija `HOME`, `XDG_*` o
+/// `LD_PRELOAD` a su gusto, el servidor de la persona no se entera.
+pub fn lanzar_servidor_para_agente(rutas: &Rutas) {
+    lanzar_servidor_como(rutas, LanzadoPor::Agente);
+}
+
+fn lanzar_servidor_como(rutas: &Rutas, quien: LanzadoPor) {
     let Ok(ejecutable) = std::env::current_exe() else {
         warn!("no se pudo determinar el ejecutable para lanzar el servidor");
         return;
@@ -654,8 +749,20 @@ pub fn lanzar_servidor(rutas: &Rutas) {
     };
     let log_errores = salida_log.try_clone();
     let mut comando = Command::new(ejecutable);
+    comando.arg("--servidor");
+    if quien == LanzadoPor::Agente {
+        // El entorno del agente no es el de la persona: se parte de cero.
+        comando.env_clear();
+        for (nombre, valor) in std::env::vars_os() {
+            if nombre
+                .to_str()
+                .is_some_and(variable_para_servidor_de_agente)
+            {
+                comando.env(nombre, valor);
+            }
+        }
+    }
     comando
-        .arg("--servidor")
         // Lo lanza a veces `magi mcp` o `magi agente`, que llevan la clave del
         // agente en el entorno: el servidor es de la persona, no del agente,
         // y no debe heredarla (informe de la Fase 18, §4.2).
@@ -667,17 +774,30 @@ pub fn lanzar_servidor(rutas: &Rutas) {
     } else {
         comando.stderr(Stdio::null());
     }
-    // setsid: sesión propia para sobrevivir a la ventana que lo lanzó.
+    // setsid: sesión propia para sobrevivir a la ventana que lo lanzó. Y nada
+    // de descriptores heredados más allá de la entrada, la salida y el error.
     unsafe {
         comando.pre_exec(|| {
             nix::unistd::setsid()
                 .map_err(|error| std::io::Error::from_raw_os_error(error as i32))?;
+            cerrar_descriptores_heredados();
             Ok(())
         });
     }
     match comando.spawn() {
-        Ok(hijo) => {
-            let _ = hijo.id(); // el pid del servidor lo sabrá el saludo
+        Ok(mut hijo) => {
+            // Un hijo que sale (perdió el lock, no pudo arrancar) no se queda
+            // como zombi mientras viva este proceso: un hilo lo recoge. Con el
+            // servidor sano, el hilo espera lo que dure y muere con el
+            // proceso.
+            let recogido = std::thread::Builder::new()
+                .name("magi-recoger-servidor".to_string())
+                .spawn(move || {
+                    let _ = hijo.wait();
+                });
+            if recogido.is_err() {
+                warn!("no se pudo crear el hilo que recoge al servidor lanzado");
+            }
             info!("servidor lanzado desacoplado");
         }
         Err(error) => warn!("no se pudo lanzar el servidor: {error}"),
@@ -797,5 +917,48 @@ mod pruebas {
             .map(HashMap::len)
             .unwrap_or_default();
         assert_eq!(pendientes, 0);
+    }
+
+    /// El servidor que lanza un cliente de agente solo hereda lo que necesita
+    /// para correr en la sesión de la persona (no `LD_*`, ni lo que el agente
+    /// haya puesto, ni su clave).
+    #[test]
+    fn el_servidor_de_un_agente_solo_hereda_la_lista_blanca() {
+        for hereda in [
+            "HOME",
+            "USER",
+            "LOGNAME",
+            "PATH",
+            "LANG",
+            "LC_ALL",
+            "LC_MESSAGES",
+            "TZ",
+            "TMPDIR",
+            "PREFIX",
+            "XDG_RUNTIME_DIR",
+            "XDG_DATA_HOME",
+            "DBUS_SESSION_BUS_ADDRESS",
+            "SSH_AUTH_SOCK",
+            "MAGI_PLATAFORMA",
+        ] {
+            assert!(variable_para_servidor_de_agente(hereda), "{hereda}");
+        }
+        for no_hereda in [
+            "MAGI_AGENTE_CLAVE",
+            "LD_PRELOAD",
+            "LD_LIBRARY_PATH",
+            "LD_AUDIT",
+            "BASH_ENV",
+            "ENV",
+            "SHELL",
+            "EDITOR",
+            "http_proxy",
+            "RUST_LOG",
+            "ARBITRARIA",
+            "HOMEX",
+            "",
+        ] {
+            assert!(!variable_para_servidor_de_agente(no_hereda), "{no_hereda}");
+        }
     }
 }

@@ -196,6 +196,8 @@ const NPROC_AUSENTE: &str = "#!/bin/sh\necho 'nproc: orden no encontrada' >&2\ne
 struct OpcionesBanco {
     huella_conocida: bool,
     identidad: Option<IdentidadRef>,
+    /// `[agentes] tope_salida_kib` del servidor (`None`: el de siempre).
+    tope_salida_kib: Option<u64>,
 }
 
 impl Default for OpcionesBanco {
@@ -203,6 +205,7 @@ impl Default for OpcionesBanco {
         Self {
             huella_conocida: true,
             identidad: None,
+            tope_salida_kib: None,
         }
     }
 }
@@ -231,12 +234,19 @@ impl Banco {
             &JOURNALCTL_FALSO.replace("@DIR@", &binarios.estado().to_string_lossy()),
         );
         instalar(&binarios.ruta().join("nproc"), NPROC_AUSENTE);
+        let config = opciones.tope_salida_kib.map(|tope| {
+            let mut config = magi::config::Config::default();
+            config.servidor.gracia_apagado_seg = 1;
+            config.agentes.tope_salida_kib = tope;
+            config
+        });
         let escenario = escenario(OpcionesEscenario {
             hosts: 1,
             sftp: false,
             huella_conocida: opciones.huella_conocida,
             identidad: opciones.identidad,
             binarios: Some(binarios.ruta().to_path_buf()),
+            config,
             ..OpcionesEscenario::default()
         })
         .await;
@@ -537,6 +547,42 @@ async fn el_plazo_vencido_da_plazo_agotado_y_el_proceso_remoto_desaparece() {
         "el proceso {pid} del host sigue vivo tras el plazo"
     );
     // Y el canal volvió: la conexión sigue sirviendo.
+    let (_, _, codigo) = como_resultado(banco.ejecutar("uname -s").await);
+    assert_eq!(codigo, Some(0));
+}
+
+#[tokio::test]
+async fn en_un_host_con_un_timeout_que_no_sirve_el_plazo_vencido_tambien_para_el_proceso() {
+    let mut banco = Banco::nuevo().await;
+    // El host trae un `timeout` que no admite `-k` ni la forma `N orden`: el
+    // script no puede fiarse de él y usa su vigilante.
+    instalar(
+        &banco.binarios.ruta().join("timeout"),
+        "#!/bin/sh\necho 'timeout: opción desconocida' >&2\nexit 125\n",
+    );
+    banco.binarios.escribir("journal_cuelga", "si");
+    let inicio = Instant::now();
+    let (codigo, mensaje) = como_error(
+        banco
+            .ejecutar_con_plazo("journalctl --no-pager", Some(1))
+            .await,
+    );
+    assert_eq!(codigo, CodigoError::PlazoAgotado, "{mensaje}");
+    assert!(
+        inicio.elapsed() < Duration::from_secs(15),
+        "el plazo de 1 s tardó {:?}",
+        inicio.elapsed()
+    );
+    let pid = esperar_fichero(
+        &banco.binarios.estado().join("pid_journalctl"),
+        Duration::from_secs(5),
+    )
+    .await;
+    assert!(
+        esperar_muerte(&pid, Duration::from_secs(10)).await,
+        "el proceso {pid} del host sigue vivo tras el plazo"
+    );
+    // Y la conexión sigue sirviendo.
     let (_, _, codigo) = como_resultado(banco.ejecutar("uname -s").await);
     assert_eq!(codigo, Some(0));
 }
@@ -1136,12 +1182,14 @@ fn sin_rastro_en_los_logs(rutas: &Rutas, texto: &str) {
 
 #[tokio::test]
 async fn sin_contrasena_en_el_llavero_da_sin_credenciales() {
-    let mut banco = Banco::con(OpcionesBanco {
-        identidad: Some(IdentidadRef::ContrasenaLlavero),
-        ..OpcionesBanco::default()
-    })
-    .await;
     for herramienta in ["ejecutar", "servicios", "logs", "estado_host"] {
+        // Un banco por herramienta: un host sin credenciales se recuerda 30 s
+        // (la segunda herramienta daría el mismo error sin volver a preguntar).
+        let mut banco = Banco::con(OpcionesBanco {
+            identidad: Some(IdentidadRef::ContrasenaLlavero),
+            ..OpcionesBanco::default()
+        })
+        .await;
         let id = banco.id();
         let mensaje = match herramienta {
             "ejecutar" => MensajePuertaCliente::Ejecutar {
@@ -1358,6 +1406,250 @@ async fn al_cerrarse_la_conexion_del_agente_a_media_orden_el_canal_y_la_conexion
         0
     );
     drop(binarios);
+}
+
+// ------------------------------------- respuestas que no caben en un mensaje
+
+/// Un `journalctl` falso que escribe 4 MiB de saltos de línea por stdout y otros
+/// 4 MiB por stderr: lo máximo que MAGI guarda de cada flujo, y lo que más
+/// pesa al escapar el JSON (cada salto ocupa el doble).
+const JOURNALCTL_DE_SALTOS: &str = r#"#!/bin/sh
+case "$*" in
+  *"-n 0"*) exit 0 ;;
+esac
+head -c 4194304 /dev/zero | tr '\0' '\n'
+head -c 4194304 /dev/zero | tr '\0' '\n' >&2
+exit 0
+"#;
+
+/// Lo que ocupa en el mensaje de la puerta un texto y sus datos.
+fn tamano_del_mensaje(texto: &str, datos: &Value) -> usize {
+    serde_json::to_string(texto).expect("texto").len() + datos.to_string().len()
+}
+
+#[tokio::test]
+async fn con_el_tope_maximo_una_salida_de_4_mb_por_flujo_cabe_en_un_mensaje() {
+    let mut banco = Banco::con(OpcionesBanco {
+        tope_salida_kib: Some(1024),
+        ..OpcionesBanco::default()
+    })
+    .await;
+    instalar(
+        &banco.binarios.ruta().join("journalctl"),
+        JOURNALCTL_DE_SALTOS,
+    );
+    banco.binarios.unidad("app.service", &[]);
+
+    // `ejecutar`: los dos flujos van dos veces cada uno y el escapado duplica
+    // los saltos de línea: con 1 MiB por flujo pasaba de los 4 MiB del mensaje y
+    // la puerta contestaba `demasiado_grande`, perdiendo un resultado válido.
+    let (texto, datos, codigo) = como_resultado(banco.ejecutar("journalctl --no-pager").await);
+    assert_eq!(codigo, Some(0), "{}", &texto[..texto.len().min(300)]);
+    assert_eq!(datos["truncado"], true);
+    let tamano = tamano_del_mensaje(&texto, &datos);
+    assert!(tamano < 4 * 1024 * 1024, "{tamano} bytes");
+    // El agente recibe lo máximo que cabe, no un trozo ridículo.
+    assert!(tamano > 512 * 1024, "{tamano} bytes");
+    assert!(
+        datos["salida_error"]
+            .as_str()
+            .unwrap()
+            .contains("⟦datos de prueba-1"),
+        "la salida de error también llega"
+    );
+
+    // `logs`: una sola salida, pero también va dos veces y escapada.
+    let (texto, datos) = como_lineas_de_log(banco.logs("app.service", Some(500), None).await);
+    assert_eq!(datos["tipo"], "unidad");
+    let tamano = tamano_del_mensaje(&texto, &datos);
+    assert!(tamano < 4 * 1024 * 1024, "{tamano} bytes");
+}
+
+#[tokio::test]
+async fn con_un_tope_normal_la_respuesta_no_se_toca() {
+    let mut banco = Banco::nuevo().await;
+    let (texto, datos, codigo) = como_resultado(banco.ejecutar("uname -s").await);
+    assert_eq!(codigo, Some(0));
+    assert!(texto.contains("la orden terminó con código 0"), "{texto}");
+    assert_eq!(datos["truncado"], false);
+}
+
+// ------------------------------------------ el motor de contenedores caído
+
+/// Un `docker` falso cuya `inspect` se porta según `docker_modo`: `caido` (sin
+/// demonio), `sin_socket`, `permiso` (solo con sudo lo deja pasar), `otro`
+/// (un error cualquiera) o `cuelga`. Sin modo, el contenedor existe.
+const DOCKER_QUE_FALLA: &str = r#"#!/bin/sh
+ESTADO="@DIR@"
+echo "docker $*" >> "$ESTADO/llamadas"
+if [ "$1" = inspect ]; then
+  case "$(cat "$ESTADO/docker_modo" 2>/dev/null)" in
+    caido)
+      echo "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?" >&2
+      exit 1 ;;
+    sin_socket)
+      echo "failed to connect: dial unix /var/run/docker.sock: connect: no such file or directory" >&2
+      exit 1 ;;
+    permiso)
+      if [ "$MAGI_SUDO_FAKE" != si ]; then
+        echo "permission denied while trying to connect to the Docker daemon socket at unix:///var/run/docker.sock: dial unix /var/run/docker.sock: connect: permission denied" >&2
+        exit 1
+      fi ;;
+    otro)
+      echo "Error response from daemon: algo que no se esperaba" >&2
+      exit 1 ;;
+    cuelga)
+      exec sleep 60 ;;
+  esac
+  echo abcdef012345
+  exit 0
+fi
+if [ "$1" = logs ]; then
+  echo "2026-12-05T10:00:00Z linea del contenedor"
+fi
+exit 0
+"#;
+
+async fn banco_con_docker_que_falla(modo: &str, sudo: &str) -> Banco {
+    let banco = Banco::nuevo().await;
+    instalar(
+        &banco.binarios.ruta().join("docker"),
+        &DOCKER_QUE_FALLA.replace("@DIR@", &banco.binarios.estado().to_string_lossy()),
+    );
+    banco.binarios.escribir("docker_modo", modo);
+    banco.binarios.escribir("sudo_modo", sudo);
+    banco
+}
+
+#[tokio::test]
+async fn con_el_demonio_caido_o_sin_socket_los_logs_dan_fallo_remoto_y_no_piden_permisos() {
+    for modo in ["caido", "sin_socket"] {
+        // Con sudo que pide contraseña y sin sudo: nunca `necesita_sudo` ni
+        // `sin_permiso_en_host`, que mandarían a la persona a lo que no es.
+        for sudo in ["con_clave", "sin_sudo"] {
+            let mut banco = banco_con_docker_que_falla(modo, sudo).await;
+            let (codigo, mensaje) = como_error(banco.logs("web-contenedor", Some(10), None).await);
+            assert_eq!(codigo, CodigoError::FalloRemoto, "{modo}/{sudo}: {mensaje}");
+            assert!(
+                mensaje.contains("motor de contenedores no responde"),
+                "{modo}/{sudo}: {mensaje}"
+            );
+            let llamadas = banco.llamadas();
+            assert!(
+                !llamadas.contains("sudo"),
+                "{modo}/{sudo}: no es un problema de permisos: {llamadas}"
+            );
+            assert!(!llamadas.contains("docker logs"), "{llamadas}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn un_error_raro_del_motor_es_fallo_remoto_y_no_un_contenedor_que_no_existe() {
+    let mut banco = banco_con_docker_que_falla("otro", "con_clave").await;
+    let (codigo, mensaje) = como_error(banco.logs("web-contenedor", Some(10), None).await);
+    assert_eq!(codigo, CodigoError::FalloRemoto, "{mensaje}");
+    assert!(mensaje.contains("fallo al leer los logs"), "{mensaje}");
+}
+
+#[tokio::test]
+async fn el_permiso_denegado_del_motor_sigue_dando_sudo_o_sin_permiso() {
+    // Pide contraseña: `necesita_sudo`, con una sola prueba de `sudo -n`.
+    let mut banco = banco_con_docker_que_falla("permiso", "con_clave").await;
+    let (codigo, mensaje) = como_error(banco.logs("web-contenedor", Some(10), None).await);
+    assert_eq!(codigo, CodigoError::NecesitaSudo, "{mensaje}");
+    assert_eq!(
+        banco
+            .llamadas()
+            .matches("sudo -n -- docker inspect")
+            .count(),
+        1,
+        "{}",
+        banco.llamadas()
+    );
+    // Sin sudo: `sin_permiso_en_host`.
+    let mut banco = banco_con_docker_que_falla("permiso", "sin_sudo").await;
+    assert_eq!(
+        codigo_de_error(banco.logs("web-contenedor", Some(10), None).await),
+        CodigoError::SinPermisoEnHost
+    );
+    // Con sudo sin contraseña: los lee con `sudo -n`.
+    let mut banco = banco_con_docker_que_falla("permiso", "sin_clave").await;
+    let (texto, _) = como_lineas_de_log(banco.logs("web-contenedor", Some(10), None).await);
+    assert!(texto.contains("linea del contenedor"), "{texto}");
+    assert!(
+        banco
+            .llamadas()
+            .contains("sudo -n -- docker logs --tail 10 --timestamps web-contenedor"),
+        "{}",
+        banco.llamadas()
+    );
+}
+
+#[tokio::test]
+async fn un_motor_que_no_contesta_a_tiempo_es_plazo_agotado_y_no_necesita_sudo() {
+    // La comprobación previa lleva 10 s de plazo en el host.
+    let mut banco = banco_con_docker_que_falla("cuelga", "con_clave").await;
+    let inicio = Instant::now();
+    let (codigo, mensaje) = como_error(banco.logs("web-contenedor", Some(10), None).await);
+    assert_eq!(codigo, CodigoError::PlazoAgotado, "{mensaje}");
+    assert!(
+        inicio.elapsed() < Duration::from_secs(30),
+        "{:?}",
+        inicio.elapsed()
+    );
+    assert!(!banco.llamadas().contains("sudo"), "{}", banco.llamadas());
+}
+
+// ---------------------------------------- un host que no contesta, sin insistir
+
+#[tokio::test]
+async fn un_host_que_acaba_de_fallar_no_se_vuelve_a_intentar_hasta_pasado_un_rato() {
+    // Los fallos recordados duran 1 s en esta prueba (30 s en el servidor).
+    magi::servidor::puerta_herramientas::fijar_ttl_fallo_para_pruebas(Duration::from_secs(1));
+    let mut banco = Banco::con(OpcionesBanco {
+        huella_conocida: false,
+        ..OpcionesBanco::default()
+    })
+    .await;
+    let (codigo, _) = como_error(banco.ejecutar("uname -a").await);
+    assert_eq!(codigo, CodigoError::HuellaPendiente);
+    let tras_el_primero = banco.escenario.observado.conexiones();
+    assert!(tras_el_primero >= 1, "el primer intento sí conecta");
+
+    // Las demás herramientas, enseguida: el mismo error al instante y sin
+    // volver a conectar (antes cada intento ocupaba el cerrojo del host).
+    let inicio = Instant::now();
+    for respuesta in [
+        banco.ejecutar("uname -a").await,
+        banco.estado_host().await,
+        banco.servicios().await,
+        banco.logs("app.service", Some(10), None).await,
+    ] {
+        let (codigo, mensaje) = como_error(respuesta.clone());
+        assert_eq!(codigo, CodigoError::HuellaPendiente, "{mensaje}");
+        banco.sin_datos_del_inventario(&respuesta);
+    }
+    assert!(
+        inicio.elapsed() < Duration::from_millis(900),
+        "tardó {:?}: no debía intentar conectar",
+        inicio.elapsed()
+    );
+    assert_eq!(
+        banco.escenario.observado.conexiones(),
+        tras_el_primero,
+        "el host se volvió a intentar"
+    );
+
+    // Pasado el plazo, vuelve a intentarlo.
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let (codigo, _) = como_error(banco.ejecutar("uname -a").await);
+    assert_eq!(codigo, CodigoError::HuellaPendiente);
+    assert!(
+        banco.escenario.observado.conexiones() > tras_el_primero,
+        "pasado el plazo debía volver a conectar"
+    );
+    magi::servidor::puerta_herramientas::fijar_ttl_fallo_para_pruebas(Duration::from_secs(30));
 }
 
 // ---------------------------------------------- pruebas de caja de agentes.sh
@@ -1670,4 +1962,179 @@ fn agentes_sh_sin_journalctl_ni_motor_sale_con_78() {
         &path,
     );
     assert_eq!(salida.codigo, 78, "{}", salida.stderr);
+}
+
+// -------------------------------------- el plazo en un host sin `timeout` útil
+
+/// Los PID de los procesos (distintos del de esta prueba) que tienen `marca`
+/// como uno de sus argumentos **enteros** (`sleep 45.7` tiene el argumento
+/// `31341`; un `sh -c` con una orden larga que la menciona, no). Solo en Linux
+/// (`/proc`).
+fn procesos_con(marca: &str) -> Vec<String> {
+    let propio = std::process::id().to_string();
+    let Ok(entradas) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    entradas
+        .flatten()
+        .filter_map(|entrada| {
+            let pid = entrada.file_name().to_string_lossy().to_string();
+            if !pid.bytes().all(|byte| byte.is_ascii_digit()) || pid == propio {
+                return None;
+            }
+            let linea = std::fs::read(entrada.path().join("cmdline")).ok()?;
+            linea
+                .split(|byte| *byte == 0)
+                .any(|argumento| argumento == marca.as_bytes())
+                .then_some(pid)
+        })
+        .collect()
+}
+
+/// Espera (con plazo) a que no quede ningún proceso con `marca` como argumento.
+fn esperar_sin_procesos_con(marca: &str, plazo: Duration) -> Vec<String> {
+    let fin = Instant::now() + plazo;
+    loop {
+        let vivos = procesos_con(marca);
+        if vivos.is_empty() || Instant::now() >= fin {
+            return vivos;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Un directorio con enlaces a lo que `ejecutar` necesita y **sin `timeout`**:
+/// un host que no lo trae. Con `timeout_falso`, un `timeout` que no admite ni
+/// `-k` ni la forma `N orden` (sale con 125, como una opción desconocida).
+fn host_sin_timeout(timeout_falso: bool) -> (tempfile::TempDir, String) {
+    let temporal = tempfile::tempdir().expect("temporal");
+    for programa in [
+        "sh", "cat", "true", "sleep", "ps", "mktemp", "rm", "tr", "head",
+    ] {
+        for directorio in ["/usr/bin", "/bin"] {
+            let origen = Path::new(directorio).join(programa);
+            if origen.exists() {
+                let _ = std::os::unix::fs::symlink(&origen, temporal.path().join(programa));
+                break;
+            }
+        }
+    }
+    if timeout_falso {
+        instalar(
+            &temporal.path().join("timeout"),
+            "#!/bin/sh\necho 'timeout: opción desconocida' >&2\nexit 125\n",
+        );
+    }
+    let path = temporal.path().display().to_string();
+    (temporal, path)
+}
+
+fn hay_ps() -> bool {
+    Command::new("ps")
+        .args(["-A", "-o", "pid=", "-o", "ppid="])
+        .output()
+        .is_ok_and(|salida| salida.status.success())
+}
+
+#[test]
+fn sin_timeout_o_con_uno_que_no_sirve_el_plazo_se_aplica_en_el_host_y_no_quedan_procesos() {
+    if !Path::new("/proc/self").exists() || !hay_ps() {
+        eprintln!("[AVISO] sin /proc o sin ps: se salta la prueba del vigilante");
+        return;
+    }
+    for (que, timeout_falso) in [
+        ("sin timeout", false),
+        ("con un timeout que no sirve", true),
+    ] {
+        let (_temporal, path) = host_sin_timeout(timeout_falso);
+        // Una orden silenciosa y larga (como `du -s /`): sin vigilante seguiría
+        // en el host tras cerrar el canal.
+        let inicio = Instant::now();
+        let salida = script(
+            &["ejecutar", "1", "sleep 45.7; echo nunca"],
+            SCRIPT_AGENTES,
+            &path,
+        );
+        assert_eq!(salida.codigo, 124, "{que}: {}", salida.stderr);
+        assert!(
+            inicio.elapsed() < Duration::from_secs(8),
+            "{que}: el plazo de 1 s tardó {:?}",
+            inicio.elapsed()
+        );
+        assert!(!salida.stdout.contains("nunca"), "{que}: {}", salida.stdout);
+        let vivos = esperar_sin_procesos_con("45.7", Duration::from_secs(5));
+        assert!(vivos.is_empty(), "{que}: quedan procesos {vivos:?}");
+    }
+}
+
+#[test]
+fn el_vigilante_mata_tambien_a_los_descendientes_y_usa_kill_si_ignoran_term() {
+    if !Path::new("/proc/self").exists() || !hay_ps() {
+        eprintln!("[AVISO] sin /proc o sin ps: se salta la prueba del vigilante");
+        return;
+    }
+    let (_temporal, path) = host_sin_timeout(false);
+    // Una tubería: el `sh -c` tiene hijos (`sleep` y `cat`).
+    let salida = script(
+        &["ejecutar", "1", "sleep 45.8 | cat; echo nunca"],
+        SCRIPT_AGENTES,
+        &path,
+    );
+    assert_eq!(salida.codigo, 124, "{}", salida.stderr);
+    let vivos = esperar_sin_procesos_con("45.8", Duration::from_secs(5));
+    assert!(vivos.is_empty(), "quedan procesos {vivos:?}");
+
+    // Una orden que ignora TERM: hace falta KILL (código 137, como `timeout -k`).
+    let inicio = Instant::now();
+    let salida = script(
+        &[
+            "ejecutar",
+            "1",
+            "trap '' TERM; sleep 45.9 | cat; echo nunca",
+        ],
+        SCRIPT_AGENTES,
+        &path,
+    );
+    assert_eq!(salida.codigo, 137, "{}", salida.stderr);
+    assert!(
+        inicio.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        inicio.elapsed()
+    );
+    assert!(!salida.stdout.contains("nunca"));
+    let vivos = esperar_sin_procesos_con("45.9", Duration::from_secs(5));
+    assert!(vivos.is_empty(), "quedan procesos {vivos:?}");
+}
+
+#[test]
+fn el_vigilante_no_cambia_el_resultado_de_una_orden_que_acaba_a_tiempo() {
+    if !Path::new("/proc/self").exists() || !hay_ps() {
+        eprintln!("[AVISO] sin /proc o sin ps: se salta la prueba del vigilante");
+        return;
+    }
+    let (_temporal, path) = host_sin_timeout(false);
+    // El código real, y la salida y los errores tal cual.
+    let salida = script(&["ejecutar", "598", "exit 3"], SCRIPT_AGENTES, &path);
+    assert_eq!(salida.codigo, 3, "{}", salida.stderr);
+    let salida = script(
+        &["ejecutar", "598", "printf hola; printf error >&2"],
+        SCRIPT_AGENTES,
+        &path,
+    );
+    assert_eq!(salida.codigo, 0);
+    assert_eq!(salida.stdout, "hola");
+    assert_eq!(salida.stderr, "error");
+    let salida = script(
+        &["ejecutar", "598", "orden-que-no-existe-xyz"],
+        SCRIPT_AGENTES,
+        &path,
+    );
+    assert_eq!(salida.codigo, 127, "{}", salida.stderr);
+    // La orden ve la entrada estándar cerrada.
+    let salida = script(&["ejecutar", "598", "cat; echo fin"], SCRIPT_AGENTES, &path);
+    assert_eq!(salida.codigo, 0);
+    assert_eq!(salida.stdout, "fin\n");
+    // Y el vigilante (su `sleep 598`) no se queda esperando el plazo entero.
+    let vivos = esperar_sin_procesos_con("598", Duration::from_secs(2));
+    assert!(vivos.is_empty(), "quedan procesos {vivos:?}");
 }

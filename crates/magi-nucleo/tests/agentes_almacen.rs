@@ -59,8 +59,21 @@ fn crear_host_con(
         .expect("host ssh")
 }
 
+/// Una huella de ejemplo distinta por número (dos fichas no pueden compartirla).
+fn huella_numero(numero: usize) -> String {
+    format!("{:02x}", 0x30 + numero % 0x40).repeat(32)
+}
+
+/// Crea una ficha. La primera lleva `HASH`; las siguientes, cada una la suya
+/// (la huella de una clave no se comparte entre fichas).
 fn agente(almacen: &Almacen, nombre: &str) -> i64 {
-    agentes::crear_agente(almacen.conexion(), nombre, "", HASH, PREFIJO, AHORA).expect("agente")
+    let existentes = usize::try_from(contar(almacen, "AGENTES")).unwrap();
+    let hash = if existentes == 0 {
+        HASH.to_string()
+    } else {
+        huella_numero(existentes)
+    };
+    agentes::crear_agente(almacen.conexion(), nombre, "", &hash, PREFIJO, AHORA).expect("agente")
 }
 
 fn contar(almacen: &Almacen, tabla: &str) -> i64 {
@@ -240,9 +253,19 @@ fn un_nombre_invalido_no_crea_ficha_y_no_hay_pánico() {
     }
     assert_eq!(contar(&almacen, "AGENTES"), 0);
     // Los límites que sí valen.
-    for bueno in ["a", "0", "claude-code", "a-", &"b".repeat(32)] {
-        agentes::crear_agente(almacen.conexion(), bueno, "", HASH, PREFIJO, AHORA)
-            .unwrap_or_else(|error| panic!("{bueno}: {error:#}"));
+    for (numero, bueno) in ["a", "0", "claude-code", "a-", &"b".repeat(32)]
+        .into_iter()
+        .enumerate()
+    {
+        agentes::crear_agente(
+            almacen.conexion(),
+            bueno,
+            "",
+            &huella_numero(numero),
+            PREFIJO,
+            AHORA,
+        )
+        .unwrap_or_else(|error| panic!("{bueno}: {error:#}"));
     }
     assert_eq!(contar(&almacen, "AGENTES"), 5);
 }
@@ -269,7 +292,7 @@ fn la_nota_admite_hasta_200_caracteres_y_se_recorta() {
         almacen.conexion(),
         "limite",
         &en_el_limite,
-        HASH,
+        HASH_OTRO,
         PREFIJO,
         AHORA,
     )
@@ -2728,7 +2751,14 @@ fn crear_a_la_vez_el_mismo_nombre_solo_lo_consigue_una_conexion() {
                 let nombre = nombre.clone();
                 std::thread::spawn(move || {
                     barrera.wait();
-                    agentes::crear_agente(conexion.conexion(), &nombre, "", HASH, PREFIJO, AHORA)
+                    agentes::crear_agente(
+                        conexion.conexion(),
+                        &nombre,
+                        "",
+                        &huella_numero(ronda),
+                        PREFIJO,
+                        AHORA,
+                    )
                 })
             })
             .collect();
@@ -2793,5 +2823,153 @@ fn renovar_y_retirar_a_la_vez_un_permiso_no_deja_estados_imposibles() {
         );
         assert!(!leido.vigente(AHORA), "ronda {ronda}");
         assert!(!agentes::renovar_permiso(almacen.conexion(), permiso_id, 8, AHORA).unwrap());
+    }
+}
+
+// ------------------------------- 11. una huella no se comparte entre fichas
+
+/// `AGENTES.clave_hash` no es `UNIQUE` (sin migración nueva): lo exigen
+/// `crear_agente` y `cambiar_clave`, porque la puerta busca la ficha por huella
+/// y dos fichas con la misma confundirían sus identidades.
+#[test]
+fn dos_fichas_no_pueden_tener_la_misma_huella() {
+    let almacen = almacen();
+    let primera = agente(&almacen, "claude");
+    let error = agentes::crear_agente(almacen.conexion(), "otro", "", HASH, PREFIJO_OTRO, AHORA)
+        .expect_err("la huella ya es de claude");
+    let mensaje = format!("{error:#}");
+    assert!(
+        mensaje.contains("ya es de otra ficha"),
+        "error claro en castellano: {mensaje}"
+    );
+    assert!(
+        !mensaje.contains(HASH),
+        "el error no imprime la huella: {mensaje}"
+    );
+    // No se creó nada y la ficha original sigue como estaba.
+    assert_eq!(contar(&almacen, "AGENTES"), 1);
+    assert!(agentes::agente_por_nombre(almacen.conexion(), "otro")
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        agentes::obtener_agente(almacen.conexion(), primera)
+            .unwrap()
+            .unwrap()
+            .clave_hash,
+        HASH
+    );
+    // Con otra huella sí.
+    agentes::crear_agente(
+        almacen.conexion(),
+        "otro",
+        "",
+        HASH_OTRO,
+        PREFIJO_OTRO,
+        AHORA,
+    )
+    .unwrap();
+}
+
+#[test]
+fn rehacer_una_clave_con_la_huella_de_otra_ficha_se_rechaza_sin_tocar_nada() {
+    let almacen = almacen();
+    let claude = agente(&almacen, "claude");
+    let otro = agente(&almacen, "otro");
+    let huella_de_otro = agentes::obtener_agente(almacen.conexion(), otro)
+        .unwrap()
+        .unwrap()
+        .clave_hash;
+
+    let error = agentes::cambiar_clave(
+        almacen.conexion(),
+        claude,
+        &huella_de_otro,
+        PREFIJO_OTRO,
+        AHORA,
+    )
+    .expect_err("esa huella ya es de otra ficha");
+    let mensaje = format!("{error:#}");
+    assert!(mensaje.contains("ya es de otra ficha"), "{mensaje}");
+    assert!(!mensaje.contains(&huella_de_otro), "{mensaje}");
+    // Ninguna de las dos fichas cambió.
+    let leida = |id| {
+        agentes::obtener_agente(almacen.conexion(), id)
+            .unwrap()
+            .unwrap()
+    };
+    assert_eq!(leida(claude).clave_hash, HASH);
+    assert_eq!(leida(claude).clave_prefijo, PREFIJO);
+    assert_eq!(leida(otro).clave_hash, huella_de_otro);
+
+    // La suya de siempre (rehacer con la misma huella) y una nueva sí valen.
+    assert!(agentes::cambiar_clave(almacen.conexion(), claude, HASH, PREFIJO, AHORA).unwrap());
+    assert!(
+        agentes::cambiar_clave(almacen.conexion(), claude, HASH_OTRO, PREFIJO_OTRO, AHORA).unwrap()
+    );
+    assert_eq!(leida(claude).clave_hash, HASH_OTRO);
+}
+
+#[test]
+fn la_huella_de_una_ficha_retirada_tampoco_se_reutiliza() {
+    // Si la retirada y la activa compartieran huella, la puerta (que busca la
+    // primera) daría `agente_retirado` a la activa.
+    let almacen = almacen();
+    let vieja = agente(&almacen, "vieja");
+    assert!(agentes::retirar_agente(almacen.conexion(), vieja, AHORA).unwrap());
+    assert!(
+        agentes::crear_agente(almacen.conexion(), "nueva", "", HASH, PREFIJO_OTRO, AHORA).is_err()
+    );
+    let activa = agentes::crear_agente(
+        almacen.conexion(),
+        "nueva",
+        "",
+        HASH_OTRO,
+        PREFIJO_OTRO,
+        AHORA,
+    )
+    .unwrap();
+    let error = agentes::cambiar_clave(almacen.conexion(), activa, HASH, PREFIJO, AHORA)
+        .expect_err("la huella es de una ficha retirada");
+    assert!(format!("{error:#}").contains("ya es de otra ficha"));
+    // Por el almacén (lo que usa la TUI), igual.
+    assert!(almacen.crear_agente("tercera", "", HASH, PREFIJO).is_err());
+    assert!(almacen.cambiar_clave_agente(activa, HASH, PREFIJO).is_err());
+    // Una ficha que no existe sigue siendo `false`, no un error, aunque la huella
+    // sea ya de otra.
+    assert!(
+        !agentes::cambiar_clave(almacen.conexion(), activa + 99, HASH, PREFIJO, AHORA).unwrap()
+    );
+}
+
+#[test]
+fn crear_a_la_vez_dos_fichas_con_la_misma_huella_solo_lo_consigue_una() {
+    let (_directorio, ruta, _almacen) = base_en_fichero();
+    for ronda in 0..10 {
+        let conexiones: Vec<Almacen> = (0..4).map(|_| otra_conexion(&ruta)).collect();
+        let barrera = Arc::new(Barrier::new(conexiones.len()));
+        let hilos: Vec<_> = conexiones
+            .into_iter()
+            .enumerate()
+            .map(|(numero, conexion)| {
+                let barrera = Arc::clone(&barrera);
+                std::thread::spawn(move || {
+                    barrera.wait();
+                    agentes::crear_agente(
+                        conexion.conexion(),
+                        &format!("agente-{ronda}-{numero}"),
+                        "",
+                        &huella_numero(100 + ronda),
+                        PREFIJO,
+                        AHORA,
+                    )
+                })
+            })
+            .collect();
+        let resultados: Vec<_> = hilos.into_iter().map(|hilo| hilo.join().unwrap()).collect();
+        assert_eq!(
+            resultados.iter().filter(|r| r.is_ok()).count(),
+            1,
+            "ronda {ronda}: una sola gana: {resultados:?}"
+        );
     }
 }

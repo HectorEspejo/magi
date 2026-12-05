@@ -15,7 +15,8 @@
 //!   entrada estándar y con el arranque de `terminal::tmux::ARRANQUE`: en la
 //!   línea de órdenes del host solo van el arranque y los argumentos
 //!   escapados. El plazo de `ejecutar` también para el proceso EN EL HOST
-//!   (`timeout -k 2`): lo que vence sale con 124.
+//!   (`timeout -k 2`, o, en un host sin un `timeout` que sirva, un vigilante de
+//!   `sh` dentro de `agentes.sh`): lo que vence sale con 124.
 //! - **`servicios`** usa `servicios.sh` y la lógica de la Fase 13 (órdenes,
 //!   lectura y límites del núcleo) con la conexión de la puerta, sin sudo con
 //!   contraseña (en *mirar* nunca se pide: la contraseña es siempre `None`).
@@ -28,6 +29,12 @@
 //! que vuelve lleva direcciones, usuarios, puertos, identidades ni rutas del
 //! inventario: los fallos se traducen a mensajes constantes. Ni la salida, ni
 //! los logs, ni los servicios van al log o a REGISTRO (lo anota `puerta.rs`).
+//!
+//! Una respuesta nunca pasa del mensaje máximo de la puerta (4 MiB): como el
+//! contenido del host va dos veces (texto y datos) y el escapado duplica los
+//! saltos de línea, con un `tope_salida_kib` alto la respuesta se rehace con un
+//! tope menor hasta que cabe (`puerta_herramientas::acotar_respuesta`), en vez
+//! de dar `demasiado_grande` y perder un resultado válido.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -51,8 +58,8 @@ use crate::modelo::{servicios_de, Host, Sondeo};
 
 use super::conexiones::{ConexionTomada, UsoCanal};
 use super::puerta_herramientas::{
-    clasificar_error_conexion, tomar_conexion, Estado, Resultado, MENSAJE_FALLO_CONEXION,
-    MENSAJE_INALCANZABLE,
+    acotar_respuesta, clasificar_error_conexion, tomar_conexion, Estado, Resultado,
+    MENSAJE_FALLO_CONEXION, MENSAJE_INALCANZABLE,
 };
 use super::servicios::{ejecutar_suborden_en, SalidaCanal};
 use super::tmux::lanzar_exec_con_entrada;
@@ -107,6 +114,8 @@ const SALIDA_NO_EXISTE: i32 = 66;
 const SALIDA_SIN_PERMISO: i32 = 69;
 const SALIDA_NECESITA_SUDO: i32 = 77;
 const SALIDA_SIN_HERRAMIENTA: i32 = 78;
+/// El motor de contenedores no contesta (demonio parado o sin socket).
+const SALIDA_MOTOR_CAIDO: i32 = 79;
 /// Lo que da `timeout` al vencer el plazo, y al tener que matar con KILL.
 const SALIDA_PLAZO: i32 = 124;
 const SALIDA_PLAZO_KILL: i32 = 137;
@@ -430,14 +439,27 @@ pub(super) async fn ejecutar_lectura(
 
 /// La respuesta de `ejecutar`: texto legible con los dos flujos y el JSON
 /// `{salida, salida_error, codigo, duracion_ms, truncado, tapados,
-/// neutralizados}`.
+/// neutralizados}`. Si con el `tope_salida_kib` del permiso no cabe en un
+/// mensaje de la puerta (cada flujo va dos veces y el escapado duplica los
+/// saltos de línea), se rehace con un tope menor hasta que quepa.
 fn respuesta_de_orden(
     peticion: &PeticionRemota,
     captura: &Captura,
     codigo: Option<i32>,
     duracion: Duration,
 ) -> RespuestaHerramienta {
-    let tope = peticion.config.tope_salida_kib_efectivo();
+    acotar_respuesta(peticion.config.tope_salida_kib_efectivo(), |tope| {
+        armar_respuesta_de_orden(peticion, captura, codigo, duracion, tope)
+    })
+}
+
+fn armar_respuesta_de_orden(
+    peticion: &PeticionRemota,
+    captura: &Captura,
+    codigo: Option<i32>,
+    duracion: Duration,
+    tope: usize,
+) -> RespuestaHerramienta {
     let nombre = &peticion.host.nombre;
     let salida = salida_para_agente(nombre, Origen::Orden, &captura.stdout, tope);
     let hay_errores = !captura.stderr.is_empty() || captura.descartados_stderr > 0;
@@ -623,6 +645,11 @@ fn error_de_logs(codigo: i32, objetivo: &ObjetivoLog) -> ErrorPuerta {
             CodigoError::FalloRemoto,
             "El host no tiene journalctl (o ni Docker ni Podman) para leer esos logs.",
         ),
+        SALIDA_MOTOR_CAIDO => ErrorPuerta::nuevo(
+            CodigoError::FalloRemoto,
+            "El motor de contenedores no responde: el demonio del host está parado o no hay \
+             socket. Avisa a la persona.",
+        ),
         SALIDA_SIN_SCRIPT => ErrorPuerta::nuevo(CodigoError::FalloRemoto, MENSAJE_SIN_SCRIPT),
         SALIDA_PLAZO | SALIDA_PLAZO_KILL => ErrorPuerta::nuevo(
             CodigoError::PlazoAgotado,
@@ -717,7 +744,19 @@ fn respuesta_de_logs(
     desde: Option<&str>,
     captura: &Captura,
 ) -> RespuestaHerramienta {
-    let tope = peticion.config.tope_salida_kib_efectivo();
+    acotar_respuesta(peticion.config.tope_salida_kib_efectivo(), |tope| {
+        armar_respuesta_de_logs(peticion, objetivo, lineas_pedidas, desde, captura, tope)
+    })
+}
+
+fn armar_respuesta_de_logs(
+    peticion: &PeticionRemota,
+    objetivo: &ObjetivoLog,
+    lineas_pedidas: u32,
+    desde: Option<&str>,
+    captura: &Captura,
+    tope: usize,
+) -> RespuestaHerramienta {
     let salida = salida_para_agente(&peticion.host.nombre, Origen::Log, &captura.stdout, tope);
     let truncado = salida.truncado || captura.descartados() > 0;
     let lineas = contar_lineas(&captura.stdout);
@@ -881,6 +920,19 @@ fn respuesta_de_estado(
     culpables: &[String],
     duracion_ms: u64,
 ) -> RespuestaHerramienta {
+    acotar_respuesta(peticion.config.tope_salida_kib_efectivo(), |tope| {
+        armar_respuesta_de_estado(peticion, sondeo, estado, culpables, duracion_ms, tope)
+    })
+}
+
+fn armar_respuesta_de_estado(
+    peticion: &PeticionRemota,
+    sondeo: &Sondeo,
+    estado: EstadoFlota,
+    culpables: &[String],
+    duracion_ms: u64,
+    tope: usize,
+) -> RespuestaHerramienta {
     let mut lineas = vec![format!("estado: {}", palabra_de_estado(estado))];
     lineas.push(if culpables.is_empty() {
         "culpables: ninguno".to_string()
@@ -948,7 +1000,6 @@ fn respuesta_de_estado(
     }
     lineas.push(format!("sondeo hecho en {duracion_ms} ms"));
     let cuerpo = lineas.join("\n");
-    let tope = peticion.config.tope_salida_kib_efectivo();
     let salida = salida_para_agente(
         &peticion.host.nombre,
         Origen::Estado,
@@ -1178,6 +1229,16 @@ fn respuesta_de_servicios(
     peticion: &PeticionRemota,
     listado: &nucleo::Listado,
 ) -> RespuestaHerramienta {
+    acotar_respuesta(peticion.config.tope_salida_kib_efectivo(), |tope| {
+        armar_respuesta_de_servicios(peticion, listado, tope)
+    })
+}
+
+fn armar_respuesta_de_servicios(
+    peticion: &PeticionRemota,
+    listado: &nucleo::Listado,
+    tope: usize,
+) -> RespuestaHerramienta {
     let mut lineas = vec![
         format!(
             "systemd: {}",
@@ -1277,7 +1338,6 @@ fn respuesta_de_servicios(
         lineas.push(format!("aviso del host: {aviso}"));
     }
     let cuerpo = lineas.join("\n");
-    let tope = peticion.config.tope_salida_kib_efectivo();
     let salida = salida_para_agente(
         &peticion.host.nombre,
         Origen::Servicio,
@@ -1539,6 +1599,7 @@ mod pruebas {
             (69, CodigoError::SinPermisoEnHost),
             (77, CodigoError::NecesitaSudo),
             (78, CodigoError::FalloRemoto),
+            (79, CodigoError::FalloRemoto),
             (70, CodigoError::FalloRemoto),
             (124, CodigoError::PlazoAgotado),
             (137, CodigoError::PlazoAgotado),

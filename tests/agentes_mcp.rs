@@ -14,7 +14,7 @@ mod puerta_falsa;
 
 use std::collections::BTreeSet;
 use std::io::{BufRead as _, BufReader, Write as _};
-use std::process::{Child, ChildStdin, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -26,8 +26,8 @@ use magi::agentes::protocolo::{
 };
 
 use puerta_falsa::{
-    bienvenida, error, id_de, mudo, rechazo, resultado, Entorno, Manejador, PuertaFalsa, Reaccion,
-    CLAVE,
+    bienvenida, error, id_de, mudo, rechazo, resultado, Disposicion, Entorno, Manejador,
+    PuertaFalsa, Reaccion, CLAVE,
 };
 
 const ESPERA: Duration = Duration::from_secs(15);
@@ -64,8 +64,28 @@ impl ProcesoMcp {
     }
 
     fn sin_saludo(entorno: &Entorno, clave: Option<&str>) -> Self {
-        let mut hijo = entorno
-            .comando(&["mcp"], clave)
+        Self::lanzar_comando(entorno.comando(&["mcp"], clave), clave)
+    }
+
+    /// Como [`Self::arrancar`], con un comando ya preparado (otro `PATH`, el
+    /// arranque del servidor permitido...).
+    fn arrancar_con_comando(comando: Command, clave: Option<&str>) -> Self {
+        let mut proceso = Self::lanzar_comando(comando, clave);
+        let inicio = proceso.peticion(
+            "initialize",
+            json!({
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": {"name": "prueba", "version": "0"}
+            }),
+        );
+        assert_eq!(inicio["serverInfo"]["name"], "magi", "{inicio}");
+        proceso.notificar("notifications/initialized");
+        proceso
+    }
+
+    fn lanzar_comando(mut comando: Command, clave: Option<&str>) -> Self {
+        let mut hijo = comando
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -298,32 +318,104 @@ fn tools_list_devuelve_exactamente_las_trece_con_los_parametros_de_la_tabla() {
     mcp.terminar();
 }
 
+/// Lo que `magi mcp` dice y hace sin clave de agente (checklist de la Fase 18:
+/// «sin MAGI_AGENTE_CLAVE, cuando arranca, entonces sale con 1 y un mensaje que
+/// dice cómo configurarlo»): no arranca el servidor MCP ni toca el socket.
 #[test]
-fn sin_clave_tools_list_funciona_y_las_llamadas_dan_sin_clave() {
-    let entorno = Entorno::nuevo();
-    let puerta = PuertaFalsa::arrancar(&entorno, bienvenida(), mudo());
-    let mut mcp = ProcesoMcp::arrancar(&entorno, None);
-    assert_eq!(nombres(&mcp.peticion("tools/list", json!({}))).len(), 13);
-    let llamada = mcp.herramienta("hosts", json!({}));
-    assert_eq!(llamada["isError"], true, "{llamada}");
-    assert_eq!(llamada["structuredContent"]["codigo"], "sin_clave");
-    assert!(texto(&llamada).starts_with("sin_clave: "), "{llamada}");
-    assert!(texto(&llamada).contains("MAGI_AGENTE_CLAVE"));
-    // Ni siquiera se conectó.
-    assert_eq!(puerta.conexiones(), 0);
-    mcp.terminar();
+fn sin_clave_sale_con_1_y_dice_como_configurarlo_sin_tocar_el_socket() {
+    use std::io::Read as _;
+    for clave in [None, Some(""), Some("   ")] {
+        let entorno = Entorno::nuevo();
+        let puerta = PuertaFalsa::arrancar(&entorno, bienvenida(), mudo());
+        let mut hijo = entorno
+            .comando(&["mcp"], clave)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("arrancando magi mcp");
+        // Con la entrada abierta: sale solo, sin esperar a que se cierre.
+        let _entrada = hijo.stdin.take();
+        let limite = Instant::now() + Duration::from_secs(10);
+        let estado = loop {
+            if let Some(estado) = hijo.try_wait().unwrap() {
+                break estado;
+            }
+            if Instant::now() > limite {
+                let _ = hijo.kill();
+                panic!("magi mcp sin clave ({clave:?}) no salió");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let mut salida = String::new();
+        hijo.stdout
+            .take()
+            .unwrap()
+            .read_to_string(&mut salida)
+            .unwrap();
+        let mut errores = String::new();
+        hijo.stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut errores)
+            .unwrap();
+        assert_eq!(estado.code(), Some(1), "{clave:?}: {errores}");
+        assert_eq!(salida, "", "stdout es solo JSON-RPC: nada sin servidor MCP");
+        assert!(errores.contains("MAGI_AGENTE_CLAVE"), "{errores}");
+        assert!(errores.contains("magi agentes config"), "{errores}");
+        assert_eq!(puerta.conexiones(), 0, "no tocó el socket");
+    }
 }
 
+/// Una puerta en la que no se confía no recibe ni la clave ni una sola
+/// respuesta: aunque le pida al llavero la contraseña de cualquier host.
 #[test]
-fn con_la_clave_vacia_tambien_es_sin_clave() {
-    let entorno = Entorno::nuevo();
-    let mut mcp = ProcesoMcp::arrancar(&entorno, Some("   "));
-    let llamada = mcp.herramienta("hosts", json!({}));
-    assert_eq!(
-        llamada["structuredContent"]["codigo"], "sin_clave",
-        "{llamada}"
-    );
-    mcp.terminar();
+fn no_se_habla_con_una_puerta_que_no_es_de_confianza() {
+    for disposicion in [
+        Disposicion::CarpetaAbierta,
+        Disposicion::CarpetaEnlazada,
+        Disposicion::SocketAbierto,
+        Disposicion::SocketEnlazado,
+    ] {
+        let entorno = Entorno::nuevo();
+        // Una puerta que, si se la creyeran, pediría contraseñas del llavero.
+        let manejador: Manejador = Arc::new(|mensaje| match id_de(mensaje) {
+            Some(id) => vec![
+                Reaccion::Enviar(MensajePuertaServidor::PideLlavero {
+                    peticion: 1 << 50,
+                    host: "prod-db".into(),
+                    usuario: "root".into(),
+                }),
+                Reaccion::Enviar(MensajePuertaServidor::ListaHosts {
+                    id,
+                    texto: "hosts".into(),
+                    datos: Value::Null,
+                }),
+            ],
+            None => Vec::new(),
+        });
+        let puerta = PuertaFalsa::arrancar_con(&entorno, bienvenida(), manejador, disposicion);
+        let mut mcp = ProcesoMcp::arrancar(&entorno, Some(CLAVE));
+        let llamada = mcp.herramienta("hosts", json!({}));
+        assert_eq!(llamada["isError"], true, "{disposicion:?}: {llamada}");
+        assert_eq!(
+            llamada["structuredContent"]["codigo"], "servidor_no_disponible",
+            "{disposicion:?}: {llamada}"
+        );
+        let mensaje = texto(&llamada);
+        assert!(
+            mensaje.contains("el socket de la puerta no es de confianza (propietario o permisos)"),
+            "{disposicion:?}: {mensaje}"
+        );
+        assert!(
+            puerta.saludos().is_empty(),
+            "{disposicion:?}: se mandó el Hola con la clave"
+        );
+        assert!(puerta.peticiones().is_empty(), "{disposicion:?}");
+        assert_eq!(puerta.conexiones(), 0, "{disposicion:?}: ni se conectó");
+        // `terminar` comprueba que la clave no salió ni por stdout ni por stderr.
+        mcp.terminar();
+    }
 }
 
 #[test]
@@ -798,5 +890,306 @@ fn stdout_es_solo_json_rpc_incluso_con_errores_y_basura_en_la_entrada() {
     assert_eq!(sin_servidor["isError"], true);
     // `terminar` comprueba que cada línea de stdout es JSON-RPC 2.0 y que la
     // clave no salió por ninguna parte.
+    mcp.terminar();
+}
+
+// --------------------------------------------- argumentos y esquemas
+
+#[test]
+fn los_trece_esquemas_son_cerrados_y_llevan_sus_rangos() {
+    let entorno = Entorno::nuevo();
+    let mut mcp = ProcesoMcp::arrancar(&entorno, Some(CLAVE));
+    let lista = mcp.peticion("tools/list", json!({}));
+    let herramientas = lista["tools"].as_array().unwrap();
+    assert_eq!(herramientas.len(), 13);
+    for herramienta in herramientas {
+        assert_eq!(
+            herramienta["inputSchema"]["additionalProperties"], false,
+            "{}: admite campos que no tiene",
+            herramienta["name"]
+        );
+    }
+    let esquema = |nombre: &str| -> &Value {
+        &herramientas.iter().find(|h| h["name"] == nombre).unwrap()["inputSchema"]
+    };
+    assert_eq!(esquema("ejecutar")["properties"]["plazo_seg"]["minimum"], 1);
+    assert_eq!(
+        esquema("ejecutar")["properties"]["plazo_seg"]["maximum"],
+        600
+    );
+    assert_eq!(esquema("logs")["properties"]["lineas"]["minimum"], 1);
+    assert_eq!(esquema("logs")["properties"]["lineas"]["maximum"], 500);
+    mcp.terminar();
+}
+
+#[test]
+fn los_argumentos_malos_dan_peticion_invalida_en_castellano_y_no_llegan_a_la_puerta() {
+    let entorno = Entorno::nuevo();
+    let puerta = PuertaFalsa::arrancar(&entorno, bienvenida(), mudo());
+    let mut mcp = ProcesoMcp::arrancar(&entorno, Some(CLAVE));
+    for (herramienta, argumentos) in [
+        // De tipo equivocado.
+        ("estado_host", json!({"host": 5})),
+        ("esperar", json!({"peticion": "7"})),
+        ("ejecutar", json!({"host": "web-01", "argv": "ls"})),
+        // De más y de menos.
+        ("estado_host", json!({"host": "web-01", "extra": {"x": 1}})),
+        ("estado_host", json!({})),
+        ("hosts", json!({"x": 1})),
+        // Fuera de rango.
+        (
+            "ejecutar",
+            json!({"host": "web-01", "orden": "ls", "plazo_seg": 0}),
+        ),
+        (
+            "ejecutar",
+            json!({"host": "web-01", "orden": "ls", "plazo_seg": 601}),
+        ),
+        (
+            "logs",
+            json!({"host": "web-01", "objetivo": "nginx", "lineas": 501}),
+        ),
+        ("esperar", json!({"peticion": -1})),
+        // Orden y lista a la vez, o ninguna.
+        (
+            "ejecutar",
+            json!({"host": "web-01", "orden": "ls", "argv": ["ls"]}),
+        ),
+        ("ejecutar", json!({"host": "web-01"})),
+    ] {
+        let llamada = mcp.herramienta(herramienta, argumentos.clone());
+        assert!(
+            llamada.get("code").is_none(),
+            "error de protocolo: {llamada}"
+        );
+        assert_eq!(
+            llamada["isError"], true,
+            "{herramienta} {argumentos}: {llamada}"
+        );
+        assert_eq!(
+            llamada["structuredContent"]["codigo"], "peticion_invalida",
+            "{herramienta} {argumentos}: {llamada}"
+        );
+        let mensaje = texto(&llamada);
+        assert!(mensaje.starts_with("peticion_invalida: "), "{mensaje}");
+        for ingles in [
+            "failed",
+            "expected",
+            "invalid type",
+            "invalid value",
+            "missing field",
+            "unknown field",
+        ] {
+            assert!(!mensaje.contains(ingles), "en inglés ({ingles}): {mensaje}");
+        }
+    }
+    assert_eq!(puerta.conexiones(), 0, "nada de eso llegó a la puerta");
+    mcp.terminar();
+}
+
+// ------------------------------------------- una orden cortada no es un éxito
+
+#[test]
+fn una_orden_cortada_por_magi_es_un_error_con_fallo_remoto() {
+    let entorno = Entorno::nuevo();
+    let manejador: Manejador = Arc::new(|mensaje| match mensaje {
+        MensajePuertaCliente::Ejecutar { id, .. } => vec![resultado(
+            *id,
+            3,
+            EstadoPeticion::Hecha,
+            "la orden no terminó: MAGI cortó la lectura a los 800 ms",
+            None,
+        )],
+        _ => Vec::new(),
+    });
+    let _puerta = PuertaFalsa::arrancar(&entorno, bienvenida(), manejador);
+    let mut mcp = ProcesoMcp::arrancar(&entorno, Some(CLAVE));
+    let llamada = mcp.herramienta("ejecutar", json!({"host": "web-01", "orden": "yes"}));
+    assert_eq!(llamada["isError"], true, "{llamada}");
+    assert_eq!(llamada["structuredContent"]["codigo"], "fallo_remoto");
+    assert_eq!(
+        texto(&llamada),
+        "fallo_remoto: la orden no terminó: MAGI cortó la lectura a los 800 ms"
+    );
+    mcp.terminar();
+}
+
+// ------------------------------------ PideLlavero acotado (llavero falso)
+
+/// Un `secret-tool` de mentira: apunta cuántos hay vivos a la vez y qué
+/// entorno tuvo, y tarda un segundo.
+#[cfg(target_os = "linux")]
+fn secret_tool_falso(carpeta: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let ruta = carpeta.join("secret-tool");
+    std::fs::write(
+        &ruta,
+        "#!/bin/sh\n\
+         d=$(dirname \"$0\")\n\
+         : > \"$d/vivo.$$\"\n\
+         n=$(ls \"$d\" | grep -c '^vivo[.]')\n\
+         echo \"$n\" >> \"$d/conteo\"\n\
+         env > \"$d/entorno.$$\"\n\
+         sleep 1\n\
+         rm -f \"$d/vivo.$$\"\n\
+         exit 1\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&ruta, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn tres_mil_peticiones_de_llavero_no_dejan_mas_de_dos_procesos_y_no_heredan_la_clave() {
+    let entorno = Entorno::nuevo();
+    let falsos = tempfile::Builder::new().prefix("mst").tempdir().unwrap();
+    secret_tool_falso(falsos.path());
+    let manejador: Manejador = Arc::new(|mensaje| match mensaje {
+        MensajePuertaCliente::Hosts { id } => {
+            let mut reacciones: Vec<Reaccion> = (0..3000u64)
+                .map(|i| {
+                    Reaccion::Enviar(MensajePuertaServidor::PideLlavero {
+                        peticion: i,
+                        host: format!("h{i}"),
+                        usuario: "u".into(),
+                    })
+                })
+                .collect();
+            reacciones.push(Reaccion::Enviar(MensajePuertaServidor::ListaHosts {
+                id: *id,
+                texto: "hosts".into(),
+                datos: Value::Null,
+            }));
+            reacciones
+        }
+        _ => Vec::new(),
+    });
+    let puerta = PuertaFalsa::arrancar(&entorno, bienvenida(), manejador);
+    let mut comando = entorno.comando(&["mcp"], Some(CLAVE));
+    comando.env("PATH", format!("{}:/usr/bin:/bin", falsos.path().display()));
+    let mut mcp = ProcesoMcp::arrancar_con_comando(comando, Some(CLAVE));
+    let llamada = mcp.herramienta("hosts", json!({}));
+    assert_eq!(llamada["isError"], false, "{llamada}");
+
+    // Las 3000 se contestaron (casi todas «sin contraseña»).
+    let limite = Instant::now() + Duration::from_secs(15);
+    let contestadas = || {
+        puerta
+            .peticiones()
+            .iter()
+            .filter(|m| matches!(m, MensajePuertaCliente::Llavero { .. }))
+            .count()
+    };
+    while contestadas() < 3000 {
+        assert!(
+            Instant::now() < limite,
+            "solo {} contestadas",
+            contestadas()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // Y se espera a que acaben los procesos que hubiera.
+    let vivos = || {
+        std::fs::read_dir(falsos.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("vivo."))
+            .count()
+    };
+    while vivos() > 0 {
+        assert!(Instant::now() < limite, "siguen {} procesos", vivos());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let conteo = std::fs::read_to_string(falsos.path().join("conteo")).unwrap_or_default();
+    let simultaneos: Vec<usize> = conteo
+        .lines()
+        .filter_map(|l| l.trim().parse().ok())
+        .collect();
+    assert!(!simultaneos.is_empty(), "ni una búsqueda en el llavero");
+    assert!(
+        simultaneos.iter().all(|n| *n <= 2),
+        "más de dos a la vez: {simultaneos:?}"
+    );
+    assert!(
+        simultaneos.len() <= 30,
+        "{} procesos en total",
+        simultaneos.len()
+    );
+
+    // Ningún proceso del llavero heredó la clave del agente.
+    let mut revisados = 0;
+    for entrada in std::fs::read_dir(falsos.path()).unwrap().flatten() {
+        if entrada
+            .file_name()
+            .to_string_lossy()
+            .starts_with("entorno.")
+        {
+            let entorno_del_hijo = std::fs::read_to_string(entrada.path()).unwrap();
+            assert!(
+                !entorno_del_hijo.contains("MAGI_AGENTE_CLAVE"),
+                "el llavero heredó la clave"
+            );
+            assert!(!entorno_del_hijo.contains(CLAVE));
+            revisados += 1;
+        }
+    }
+    assert!(revisados >= 1);
+    mcp.terminar();
+}
+
+// --------------------------------- el servidor que se lanza y su limpieza
+
+/// Los hijos de un proceso que ya terminaron y nadie ha recogido (`Z`).
+#[cfg(target_os = "linux")]
+fn zombis_de(padre: u32) -> Vec<String> {
+    let mut zombis = Vec::new();
+    for entrada in std::fs::read_dir("/proc").unwrap().flatten() {
+        let nombre = entrada.file_name().to_string_lossy().into_owned();
+        if !nombre.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(estado) = std::fs::read_to_string(entrada.path().join("stat")) else {
+            continue;
+        };
+        // `pid (comm) estado ppid ...`: tras el último paréntesis.
+        let Some((_, resto)) = estado.rsplit_once(')') else {
+            continue;
+        };
+        let mut campos = resto.split_whitespace();
+        let (Some(situacion), Some(ppid)) = (campos.next(), campos.next()) else {
+            continue;
+        };
+        if situacion == "Z" && ppid == padre.to_string() {
+            zombis.push(nombre);
+        }
+    }
+    zombis
+}
+
+/// Un servidor que se lanza y sale enseguida (aquí, porque no puede abrir sus
+/// datos) no se queda como zombi mientras viva `magi mcp`.
+#[cfg(target_os = "linux")]
+#[test]
+fn el_servidor_que_se_lanza_y_sale_no_deja_zombis() {
+    let entorno = Entorno::nuevo();
+    // Un fichero donde debería haber una carpeta de datos: el servidor no
+    // arranca y sale con error.
+    let datos = entorno.raiz.join("archivo");
+    std::fs::write(&datos, b"no soy una carpeta").unwrap();
+    let mut comando = entorno.comando_con_arranque(&["mcp"], Some(CLAVE));
+    comando.env("XDG_DATA_HOME", &datos);
+    let mut mcp = ProcesoMcp::arrancar_con_comando(comando, Some(CLAVE));
+    let llamada = mcp.herramienta("hosts", json!({}));
+    assert_eq!(llamada["isError"], true, "{llamada}");
+    assert_eq!(
+        llamada["structuredContent"]["codigo"],
+        "servidor_no_disponible"
+    );
+    assert!(
+        entorno.hay_log_de_servidor(),
+        "se intentó lanzar el servidor"
+    );
+    let zombis = zombis_de(mcp.hijo.id());
+    assert!(zombis.is_empty(), "hijos sin recoger: {zombis:?}");
     mcp.terminar();
 }

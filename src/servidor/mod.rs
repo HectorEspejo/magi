@@ -186,9 +186,23 @@ pub struct EstadoServidor {
     /// están en `clientes`: no cuentan como ventana, no reciben difusiones y no
     /// mantienen vivo al servidor.
     pub puertas: HashMap<u32, puerta::ConexionPuerta>,
-    /// Cuándo se anotó el último `agente_clave_rechazada` (como mucho uno por
-    /// minuto en todo el servidor).
-    pub puerta_ultimo_rechazo: Option<std::time::Instant>,
+    /// Lo que la puerta lleva cuenta de todo el servidor (Fase 18): las
+    /// conexiones que aún no saludaron, el ritmo de las filas de REGISTRO de
+    /// las denegaciones de cada agente y el de los rechazos de clave (una
+    /// ranura por motivo). Sustituye al antiguo instante del último rechazo.
+    pub puerta_control: Arc<puerta::ControlPuerta>,
+    /// El último fallo de conexión de la puerta por host (id de host, cuándo
+    /// y qué error vio el agente): para no reintentar durante unos segundos un
+    /// host que acaba de fallar y no dejar a un agente que insista ocupando el
+    /// cerrojo de conexión del host (30 s por intento). Lo usa
+    /// `puerta_herramientas::tomar_conexion`.
+    pub puerta_fallos: HashMap<
+        i64,
+        (
+            std::time::Instant,
+            crate::agentes::herramientas::ErrorPuerta,
+        ),
+    >,
 }
 
 impl EstadoServidor {
@@ -395,7 +409,8 @@ pub async fn arrancar_con(
         persistentes: sesiones_persistentes::Persistentes::default(),
         termux: termux.clone(),
         puertas: HashMap::new(),
-        puerta_ultimo_rechazo: None,
+        puerta_control: Arc::new(puerta::ControlPuerta::default()),
+        puerta_fallos: HashMap::new(),
     }));
 
     // La puerta para agentes (Fase 18): su socket propio, después del de
@@ -453,7 +468,12 @@ pub async fn arrancar_con(
                     let estado_tarea = estado.clone();
                     tokio::spawn(tarea_conexion(stream, estado_tarea));
                 }
-                Err(error) => warn!("error aceptando un cliente: {error}"),
+                Err(error) => {
+                    warn!("error aceptando un cliente: {error}");
+                    // Sin descriptores (EMFILE) `accept` falla al instante y
+                    // sin esta espera el bucle giraría en caliente.
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
             },
             aceptado = puerta::aceptar(&listener_puerta) => match aceptado {
                 Ok((stream, _)) => {

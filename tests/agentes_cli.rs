@@ -12,6 +12,7 @@ mod puerta_falsa;
 use std::io::Write as _;
 use std::process::{Output, Stdio};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use serde_json::{json, Value};
 
@@ -20,8 +21,8 @@ use magi::agentes::protocolo::{
 };
 
 use puerta_falsa::{
-    bienvenida, error, id_de, mudo, rechazo, resultado, Entorno, Manejador, PuertaFalsa, Reaccion,
-    CLAVE,
+    bienvenida, error, id_de, mudo, rechazo, resultado, Disposicion, Entorno, Manejador,
+    PuertaFalsa, Reaccion, CLAVE,
 };
 
 /// Lo que dejó una ejecución de `magi agente`.
@@ -677,12 +678,16 @@ fn un_rechazo_en_el_saludo_sale_con_su_codigo() {
     }
 }
 
-/// El servidor se arranca si hace falta (informe de la Fase 18, §4.2 y §7.15)
-/// y NO hereda la clave del agente: arranca un servidor de verdad en el entorno
-/// aislado, mira el entorno de su proceso y lo para al terminar.
+/// El servidor se arranca si hace falta (informe de la Fase 18, §4.2 y §7.15),
+/// y es el de la persona, no el del agente: no hereda la clave, ni descriptores
+/// abiertos, ni las variables que el agente haya puesto; solo la lista de las
+/// que necesita para correr en su sesión. Arranca un servidor de verdad en el
+/// entorno aislado, mira sus descriptores y su entorno y lo para al terminar.
 #[cfg(target_os = "linux")]
 #[test]
-fn arranca_el_servidor_si_hace_falta_y_este_no_hereda_la_clave() {
+fn arranca_el_servidor_si_hace_falta_y_este_no_hereda_ni_la_clave_ni_el_entorno_ni_descriptores() {
+    use std::os::fd::AsRawFd as _;
+
     struct Parar<'a>(&'a Entorno);
     impl Drop for Parar<'_> {
         fn drop(&mut self) {
@@ -697,8 +702,29 @@ fn arranca_el_servidor_si_hace_falta_y_este_no_hereda_la_clave() {
     let _parar = Parar(&entorno);
     let clave = format!("magi_ag_{}", "A".repeat(43));
 
+    // Dos tuberías heredables (sin CLOEXEC) que el agente deja abiertas, y la
+    // identidad de cada una (`pipe:[inodo]`) para buscarla en el servidor.
+    let (tuberia_a, tuberia_b) = nix::unistd::pipe().expect("tubería");
+    let mut identidades = Vec::new();
+    for descriptor in [tuberia_a.as_raw_fd(), tuberia_b.as_raw_fd()] {
+        nix::fcntl::fcntl(
+            descriptor,
+            nix::fcntl::FcntlArg::F_SETFD(nix::fcntl::FdFlag::empty()),
+        )
+        .expect("quitando CLOEXEC");
+        let destino = std::fs::read_link(format!("/proc/self/fd/{descriptor}")).unwrap();
+        identidades.push(destino.to_string_lossy().into_owned());
+    }
+
     let salida = entorno
         .comando_con_arranque(&["agente", "hosts", "--json"], Some(&clave))
+        // Lo que el agente pone a su gusto: no es del servidor...
+        .env("LD_PRUEBA_DEL_AGENTE", "1")
+        .env("ARBITRARIA_DEL_AGENTE", "valor")
+        // ... y lo que sí necesita para correr en la sesión de la persona.
+        .env("SSH_AUTH_SOCK", "/tmp/falso-agente-ssh")
+        .env("LC_MESSAGES", "C")
+        .env("MAGI_DE_PRUEBA", "1")
         .output()
         .expect("arrancando magi agente");
     let texto = format!(
@@ -712,7 +738,7 @@ fn arranca_el_servidor_si_hace_falta_y_este_no_hereda_la_clave() {
     assert!(!texto.contains("servidor_no_disponible"), "{texto}");
     assert!(!texto.contains(&clave), "la clave no sale nunca: {texto}");
 
-    // El pid del servidor que se arrancó y su entorno: sin la clave.
+    // El pid del servidor que se arrancó y su entorno.
     let estado = entorno
         .comando(&["servidor", "estado"], None)
         .output()
@@ -724,18 +750,127 @@ fn arranca_el_servidor_si_hace_falta_y_este_no_hereda_la_clave() {
         .and_then(|resto| resto.split_whitespace().next())
         .and_then(|numero| numero.parse().ok())
         .unwrap_or_else(|| panic!("no hay pid en: {estado}"));
-    let entorno_del_servidor =
+    let crudo =
         std::fs::read(format!("/proc/{pid}/environ")).expect("leyendo el entorno del servidor");
-    let entorno_del_servidor = String::from_utf8_lossy(&entorno_del_servidor);
+    let variables: Vec<String> = crudo
+        .split(|byte| *byte == 0)
+        .filter(|trozo| !trozo.is_empty())
+        .map(|trozo| String::from_utf8_lossy(trozo).into_owned())
+        .collect();
+    let nombres: Vec<&str> = variables
+        .iter()
+        .map(|v| v.split('=').next().unwrap_or(""))
+        .collect();
     assert!(
-        entorno_del_servidor.contains("XDG_RUNTIME_DIR"),
-        "se leyó el entorno del proceso correcto: {entorno_del_servidor}"
+        nombres.contains(&"XDG_RUNTIME_DIR"),
+        "se leyó el entorno del proceso correcto: {variables:?}"
+    );
+    for debe_estar in [
+        "HOME",
+        "SSH_AUTH_SOCK",
+        "LC_MESSAGES",
+        "MAGI_DE_PRUEBA",
+        "TZ",
+    ] {
+        assert!(
+            nombres.contains(&debe_estar),
+            "falta {debe_estar} en el entorno del servidor: {nombres:?}"
+        );
+    }
+    for no_debe_estar in [
+        "MAGI_AGENTE_CLAVE",
+        "LD_PRUEBA_DEL_AGENTE",
+        "ARBITRARIA_DEL_AGENTE",
+    ] {
+        assert!(
+            !nombres.contains(&no_debe_estar),
+            "el servidor heredó {no_debe_estar} del agente: {nombres:?}"
+        );
+    }
+    assert!(!variables.iter().any(|v| v.contains(&clave)));
+
+    // Y ninguna de las tuberías del agente.
+    let mut abiertos = Vec::new();
+    for entrada in std::fs::read_dir(format!("/proc/{pid}/fd"))
+        .unwrap()
+        .flatten()
+    {
+        if let Ok(destino) = std::fs::read_link(entrada.path()) {
+            abiertos.push(destino.to_string_lossy().into_owned());
+        }
+    }
+    for identidad in &identidades {
+        assert!(
+            !abiertos.contains(identidad),
+            "el servidor heredó la tubería {identidad}: {abiertos:?}"
+        );
+    }
+}
+
+/// Con un servidor de verdad en marcha (tiene el lock) que no ofrece la puerta
+/// de agentes, `magi agente` no lanza otro: lo dice. Antes, cada llamada
+/// lanzaba un servidor que perdía el lock y salía, y esperaba 5 s.
+#[cfg(target_os = "linux")]
+#[test]
+fn con_un_servidor_vivo_sin_puerta_no_se_lanza_otro_y_lo_dice() {
+    let entorno = Entorno::nuevo();
+    let fichero = std::fs::File::create(entorno.ruta_lock()).unwrap();
+    let _guardia = nix::fcntl::Flock::lock(fichero, nix::fcntl::FlockArg::LockExclusiveNonblock)
+        .unwrap_or_else(|(_, error)| panic!("lock de prueba: {error}"));
+    let inicio = std::time::Instant::now();
+    let salida = entorno
+        .comando_con_arranque(&["agente", "hosts"], Some(CLAVE))
+        .output()
+        .expect("arrancando magi agente");
+    let errores = String::from_utf8_lossy(&salida.stderr).into_owned();
+    assert_eq!(salida.status.code(), Some(1), "{errores}");
+    assert!(
+        errores.contains("hay un servidor de MAGI sin puerta para agentes"),
+        "{errores}"
+    );
+    assert!(errores.contains("servidor_no_disponible"), "{errores}");
+    assert!(
+        !entorno.hay_log_de_servidor(),
+        "se lanzó otro servidor: dejó su log"
     );
     assert!(
-        !entorno_del_servidor.contains("MAGI_AGENTE_CLAVE"),
-        "el servidor no hereda la clave del agente"
+        inicio.elapsed() < Duration::from_secs(4),
+        "esperó como si lanzara un servidor: {:?}",
+        inicio.elapsed()
     );
-    assert!(!entorno_del_servidor.contains(&clave));
+}
+
+#[test]
+fn no_se_habla_con_una_puerta_que_no_es_de_confianza() {
+    for disposicion in [
+        Disposicion::CarpetaAbierta,
+        Disposicion::CarpetaEnlazada,
+        Disposicion::SocketAbierto,
+        Disposicion::SocketEnlazado,
+    ] {
+        let entorno = Entorno::nuevo();
+        let puerta =
+            PuertaFalsa::arrancar_con(&entorno, bienvenida(), manejador_amable(), disposicion);
+        let ejecucion = orden(&entorno, &["hosts", "--json"]);
+        assert_eq!(
+            ejecucion.codigo, 1,
+            "{disposicion:?}: {}",
+            ejecucion.errores
+        );
+        assert!(
+            ejecucion
+                .errores
+                .contains("el socket de la puerta no es de confianza (propietario o permisos)"),
+            "{disposicion:?}: {}",
+            ejecucion.errores
+        );
+        assert_eq!(ejecucion.json()["codigo"], "servidor_no_disponible");
+        assert!(
+            puerta.saludos().is_empty(),
+            "{disposicion:?}: se mandó el Hola con la clave"
+        );
+        assert_eq!(puerta.conexiones(), 0, "{disposicion:?}");
+    }
 }
 
 #[test]
@@ -870,4 +1005,156 @@ fn la_salida_larga_llega_entera() {
     let ejecucion = orden(&entorno, &["ejecutar", "web-01", "--", "cat", "grande"]);
     assert_eq!(ejecucion.codigo, 0);
     assert_eq!(ejecucion.salida, grande);
+}
+
+// --------------------------------------------------- escribir: la entrada
+
+#[test]
+fn escribir_rechaza_un_contenido_vacio_salvo_con_vacio() {
+    let entorno = Entorno::nuevo();
+    let puerta = arrancar_amable(&entorno);
+    let ejecucion = correr(
+        &entorno,
+        &["escribir", "web-01", "/etc/ejemplo.conf"],
+        Some(CLAVE),
+        b"",
+    );
+    assert_eq!(ejecucion.codigo, 1, "{}", ejecucion.errores);
+    assert!(
+        ejecucion.errores.contains("peticion_invalida"),
+        "{}",
+        ejecucion.errores
+    );
+    assert!(
+        ejecucion.errores.contains("--vacio"),
+        "{}",
+        ejecucion.errores
+    );
+    assert!(
+        puerta.peticiones().is_empty(),
+        "no se mandó un contenido vacío"
+    );
+    assert_eq!(puerta.conexiones(), 0, "ni se conectó");
+
+    let ejecucion = correr(
+        &entorno,
+        &["escribir", "web-01", "/etc/ejemplo.conf", "--vacio"],
+        Some(CLAVE),
+        b"",
+    );
+    assert_eq!(ejecucion.codigo, 0, "{}", ejecucion.errores);
+    assert!(matches!(
+        &puerta.peticiones()[0],
+        MensajePuertaCliente::EscribirFichero { contenido, .. } if contenido.is_empty()
+    ));
+}
+
+/// Una entrada abierta que nunca se cierra (un arnés que no cierra su
+/// tubería) no deja `magi agente escribir` esperando para siempre: pasado el
+/// plazo sin datos, sale con 1 y no manda nada. (El plazo es de 30 s; en las
+/// compilaciones de depuración `MAGI_AGENTE_PLAZO_ENTRADA_MS` lo acorta.)
+#[test]
+fn escribir_con_la_entrada_abierta_y_sin_fin_sale_con_1_pasado_el_plazo() {
+    let entorno = Entorno::nuevo();
+    let puerta = arrancar_amable(&entorno);
+    let mut hijo = entorno
+        .comando(
+            &["agente", "escribir", "web-01", "/etc/ejemplo.conf"],
+            Some(CLAVE),
+        )
+        .env("MAGI_AGENTE_PLAZO_ENTRADA_MS", "400")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("arrancando magi agente");
+    // Unos datos y la entrada sigue abierta: `entrada` vive hasta el final.
+    let mut entrada = hijo.stdin.take().unwrap();
+    entrada.write_all(b"hola\n").unwrap();
+    entrada.flush().unwrap();
+    let limite = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let estado = loop {
+        if let Some(estado) = hijo.try_wait().unwrap() {
+            break estado;
+        }
+        if std::time::Instant::now() > limite {
+            let _ = hijo.kill();
+            panic!("magi agente escribir se quedó esperando una entrada que no acaba");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    drop(entrada);
+    let Output { stderr, .. } = hijo.wait_with_output().unwrap();
+    let errores = String::from_utf8_lossy(&stderr).into_owned();
+    assert_eq!(estado.code(), Some(1), "{errores}");
+    assert!(errores.contains("plazo de espera"), "{errores}");
+    assert!(
+        puerta.peticiones().is_empty(),
+        "no se mandó medio contenido"
+    );
+}
+
+// ---------------------------------------------- 75 y 77, y órdenes cortadas
+
+#[test]
+fn un_codigo_remoto_75_o_77_se_aclara_en_la_salida_de_error() {
+    let entorno = Entorno::nuevo();
+    let manejador: Manejador = Arc::new(|mensaje| match mensaje {
+        MensajePuertaCliente::Ejecutar { id, orden, .. } => {
+            let codigo = match orden.as_deref() {
+                Some("exit 75") => 75,
+                Some("exit 77") => 77,
+                _ => 3,
+            };
+            vec![resultado(
+                *id,
+                9,
+                EstadoPeticion::Hecha,
+                "salida remota",
+                Some(codigo),
+            )]
+        }
+        _ => Vec::new(),
+    });
+    let _puerta = PuertaFalsa::arrancar(&entorno, bienvenida(), manejador);
+    for (orden_remota, esperado) in [("exit 75", 75), ("exit 77", 77)] {
+        let ejecucion = orden(&entorno, &["ejecutar", "web-01", "--", orden_remota]);
+        assert_eq!(ejecucion.codigo, esperado);
+        assert_eq!(ejecucion.salida, "salida remota\n");
+        assert_eq!(
+            ejecucion.errores, "(código de salida de la orden remota)\n",
+            "{orden_remota}"
+        );
+    }
+    // Otro código no lleva la aclaración.
+    let ejecucion = orden(&entorno, &["ejecutar", "web-01", "--", "exit 3"]);
+    assert_eq!(ejecucion.codigo, 3);
+    assert_eq!(ejecucion.errores, "");
+}
+
+#[test]
+fn una_orden_cortada_por_magi_sale_con_1_y_fallo_remoto() {
+    let entorno = Entorno::nuevo();
+    let manejador: Manejador = Arc::new(|mensaje| match mensaje {
+        MensajePuertaCliente::Ejecutar { id, .. } => vec![resultado(
+            *id,
+            3,
+            EstadoPeticion::Hecha,
+            "la orden no terminó: MAGI cortó la lectura a los 800 ms",
+            None,
+        )],
+        _ => Vec::new(),
+    });
+    let _puerta = PuertaFalsa::arrancar(&entorno, bienvenida(), manejador);
+    let ejecucion = orden(&entorno, &["ejecutar", "web-01", "--", "yes"]);
+    assert_eq!(ejecucion.codigo, 1, "{}", ejecucion.errores);
+    assert_eq!(ejecucion.salida, "");
+    assert_eq!(
+        ejecucion.errores,
+        "error (fallo_remoto): la orden no terminó: MAGI cortó la lectura a los 800 ms\n"
+    );
+    let json = orden(&entorno, &["ejecutar", "web-01", "--json", "--", "yes"]);
+    assert_eq!(json.codigo, 1);
+    assert_eq!(json.json()["estado"], "fallida");
+    assert_eq!(json.json()["codigo"], "fallo_remoto");
 }

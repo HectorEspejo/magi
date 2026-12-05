@@ -12,7 +12,10 @@
 //! desconocida de 192.0.2.10 en known_hosts»), así que aquí se traducen a
 //! mensajes constantes y nunca se reenvía el texto original.
 
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use tokio::sync::Mutex;
 
@@ -43,11 +46,19 @@ pub(super) const MENSAJE_FALLO_CONEXION: &str =
 /// solicitante: solo el diálogo del llavero llega al cliente de la puerta, y
 /// huella, frase y contraseña se descartan). Quien la toma la suelta con
 /// `soltar().await` en TODAS las ramas, por identidad.
+///
+/// Un host que acaba de fallar de una forma que no cambia sola (no responde,
+/// huella o frase sin aceptar, sin credenciales) no se vuelve a intentar durante
+/// [`TTL_FALLO`]: se devuelve el mismo error al instante (ver
+/// [`fallo_reciente`]).
 pub(super) async fn tomar_conexion(
     estado: &Estado,
     peticion: &PeticionRemota,
     uso: UsoCanal,
 ) -> Result<ConexionTomada, ErrorPuerta> {
+    if let Some(error) = fallo_reciente(estado, peticion.host.id).await {
+        return Err(error);
+    }
     let (rutas, id_solicitud) = {
         let mut bloqueado = estado.lock().await;
         let id = bloqueado.siguiente_sesion_id;
@@ -58,7 +69,7 @@ pub(super) async fn tomar_conexion(
         solicitante: Some(peticion.puerta_id),
         id_solicitud,
     };
-    conexion_para_canal(
+    let resultado = conexion_para_canal(
         estado,
         &peticion.host,
         &peticion.hosts,
@@ -67,7 +78,168 @@ pub(super) async fn tomar_conexion(
         uso,
     )
     .await
-    .map_err(|motivo| clasificar_error_conexion(&motivo))
+    .map_err(|motivo| clasificar_error_conexion(&motivo));
+    match &resultado {
+        Ok(_) => olvidar_fallo(estado, peticion.host.id).await,
+        Err(error) => recordar_fallo(estado, peticion.host.id, error).await,
+    }
+    resultado
+}
+
+// ------------------------------------------------- caché de fallos de conexión
+
+/// Cuánto vale un fallo de conexión recordado: 30 s. Es lo que tarda un intento
+/// contra un host que no contesta (el plazo de la conexión no interactiva) y
+/// mantiene tomado el cerrojo de conexión del host: un agente que reintente sin
+/// pausa tendría la cola ocupada para siempre y las conexiones de la persona al
+/// mismo host esperarían detrás.
+pub const TTL_FALLO: Duration = Duration::from_secs(30);
+
+/// Lo que dura un fallo recordado, en milisegundos. Es [`TTL_FALLO`] salvo que
+/// una prueba lo acorte con [`fijar_ttl_fallo_para_pruebas`].
+static TTL_FALLO_MS: AtomicU64 = AtomicU64::new(30_000);
+
+/// Para pruebas: cuánto duran los fallos recordados (en este proceso). No hay
+/// otro uso: el servidor no lo toca.
+#[doc(hidden)]
+pub fn fijar_ttl_fallo_para_pruebas(ttl: Duration) {
+    let milisegundos = u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX);
+    TTL_FALLO_MS.store(milisegundos, Ordering::SeqCst);
+}
+
+fn ttl_fallo() -> Duration {
+    Duration::from_millis(TTL_FALLO_MS.load(Ordering::SeqCst))
+}
+
+/// ¿Es un fallo de los que no cambian solos en unos segundos? Solo esos se
+/// recuerdan: un plazo del cerrojo o un fallo raro de la conexión sí pueden ser
+/// pasajeros.
+fn es_fallo_estable(codigo: CodigoError) -> bool {
+    matches!(
+        codigo,
+        CodigoError::HostInalcanzable
+            | CodigoError::HuellaPendiente
+            | CodigoError::FrasePendiente
+            | CodigoError::SinCredenciales
+    )
+}
+
+/// El fallo de `host_id` anotado en `fallos` que sigue valiendo en `ahora`. Los
+/// anotados hace `ttl` o más ya no valen y se quitan.
+fn fallo_vigente(
+    fallos: &mut HashMap<i64, (Instant, ErrorPuerta)>,
+    host_id: i64,
+    ahora: Instant,
+    ttl: Duration,
+) -> Option<ErrorPuerta> {
+    let (cuando, error) = fallos.get(&host_id)?;
+    if ahora.saturating_duration_since(*cuando) < ttl {
+        return Some(error.clone());
+    }
+    fallos.remove(&host_id);
+    None
+}
+
+/// Anota un fallo de conexión de `host_id` (si es de los estables). Con más de
+/// 256 anotados se tiran los vencidos: hay una por host del inventario y esto
+/// solo acota lo que un inventario enorme podría acumular.
+fn anotar_fallo(
+    fallos: &mut HashMap<i64, (Instant, ErrorPuerta)>,
+    host_id: i64,
+    error: &ErrorPuerta,
+    ahora: Instant,
+    ttl: Duration,
+) {
+    if !es_fallo_estable(error.codigo) {
+        return;
+    }
+    if fallos.len() >= 256 {
+        fallos.retain(|_, (cuando, _)| ahora.saturating_duration_since(*cuando) < ttl);
+    }
+    fallos.insert(host_id, (ahora, error.clone()));
+}
+
+/// El último fallo de conexión de la puerta con el host, si es de hace menos de
+/// [`TTL_FALLO`] y de los que no cambian solos. Si el host tiene una entrada en
+/// el pool (alguien consiguió conectar con él, quizá la persona desde una
+/// ventana), no vale: se intenta de nuevo.
+pub(super) async fn fallo_reciente(estado: &Estado, host_id: i64) -> Option<ErrorPuerta> {
+    let mut bloqueado = estado.lock().await;
+    if bloqueado.pool.tiene(host_id) {
+        bloqueado.puerta_fallos.remove(&host_id);
+        return None;
+    }
+    fallo_vigente(
+        &mut bloqueado.puerta_fallos,
+        host_id,
+        Instant::now(),
+        ttl_fallo(),
+    )
+}
+
+/// Recuerda que la conexión con el host acaba de fallar así.
+pub(super) async fn recordar_fallo(estado: &Estado, host_id: i64, error: &ErrorPuerta) {
+    let mut bloqueado = estado.lock().await;
+    anotar_fallo(
+        &mut bloqueado.puerta_fallos,
+        host_id,
+        error,
+        Instant::now(),
+        ttl_fallo(),
+    );
+}
+
+/// Se consiguió una conexión con el host: el fallo recordado ya no vale.
+pub(super) async fn olvidar_fallo(estado: &Estado, host_id: i64) {
+    estado.lock().await.puerta_fallos.remove(&host_id);
+}
+
+// ------------------------------------------------------ tamaño de las respuestas
+
+/// Presupuesto de JSON de una respuesta (texto y datos juntos, ya escapados): el
+/// mensaje entero no puede pasar de `LINEA_MAXIMA` (4 MiB), y el contenido de un
+/// host va dos veces, en el texto y en los datos. Con el escapado (cada salto de
+/// línea o comilla ocupa el doble) un `tope_salida_kib` alto puede pasarse.
+pub(super) const PRESUPUESTO_JSON: usize = 3 * 1024 * 1024;
+
+/// Lo que ocupa una cadena en JSON.
+pub(super) fn largo_json(texto: &str) -> usize {
+    serde_json::to_string(texto).map_or(usize::MAX, |json| json.len())
+}
+
+/// Lo que ocupa en el mensaje de la puerta una respuesta: su texto y sus datos.
+fn tamano_del_mensaje(respuesta: &RespuestaHerramienta) -> usize {
+    let datos = serde_json::to_string(&respuesta.datos).map_or(usize::MAX, |json| json.len());
+    largo_json(&respuesta.texto).saturating_add(datos)
+}
+
+/// Veces que se rehace una respuesta que no cabe, como mucho.
+const MAX_INTENTOS_DE_ACOTADO: usize = 12;
+
+/// Arma una respuesta y, si pasa de [`PRESUPUESTO_JSON`], la vuelve a armar con
+/// un tope de salida menor hasta que quepa (`salida_para_agente` vuelve a
+/// recortar lo que el host dio con el tope nuevo). `construir` recibe el tope en
+/// KiB con el que armar la respuesta. Así `ejecutar`, `logs`, `servicios` y
+/// `estado_host` nunca devuelven `demasiado_grande` por culpa de un
+/// `tope_salida_kib` alto: el agente recibe menos, no un error.
+pub(super) fn acotar_respuesta(
+    tope_kib: usize,
+    mut construir: impl FnMut(usize) -> RespuestaHerramienta,
+) -> RespuestaHerramienta {
+    let mut tope = tope_kib.max(1);
+    let mut respuesta = construir(tope);
+    for _ in 0..MAX_INTENTOS_DE_ACOTADO {
+        let tamano = tamano_del_mensaje(&respuesta);
+        if tamano <= PRESUPUESTO_JSON || tope == 1 {
+            break;
+        }
+        // Proporcional al exceso (con un 10 % de holgura), y como poco, un KiB
+        // menos: converge en dos o tres vueltas.
+        let proporcional = tope.saturating_mul(PRESUPUESTO_JSON) / tamano;
+        tope = (proporcional - proporcional / 10).clamp(1, tope - 1);
+        respuesta = construir(tope);
+    }
+    respuesta
 }
 
 /// Traduce el texto de un fallo de conexión al código estable de la puerta,
@@ -158,6 +330,7 @@ pub(super) fn clasificar_error_remoto(motivo: &str) -> ErrorPuerta {
 #[cfg(test)]
 mod pruebas {
     use super::*;
+    use serde_json::{json, Value};
 
     /// Ningún mensaje que ve el agente lleva direcciones, usuarios ni rutas.
     fn limpio(error: &ErrorPuerta) {
@@ -272,5 +445,157 @@ mod pruebas {
             limpio(&error);
             assert!(!error.mensaje.contains("/etc/shadow"), "{}", error.mensaje);
         }
+    }
+
+    // ---- caché de fallos de conexión
+
+    fn error_de(codigo: CodigoError) -> ErrorPuerta {
+        ErrorPuerta::nuevo(codigo, "mensaje constante")
+    }
+
+    #[test]
+    fn un_fallo_estable_se_devuelve_durante_el_ttl_y_despues_se_vuelve_a_intentar() {
+        let mut fallos = HashMap::new();
+        let inicio = Instant::now();
+        let error = error_de(CodigoError::HostInalcanzable);
+        anotar_fallo(&mut fallos, 7, &error, inicio, TTL_FALLO);
+        // La segunda llamada, justo después: el mismo error, sin conectar.
+        let casi = inicio + TTL_FALLO - Duration::from_millis(1);
+        assert_eq!(fallo_vigente(&mut fallos, 7, casi, TTL_FALLO), Some(error));
+        // Otro host no se ve afectado.
+        assert_eq!(fallo_vigente(&mut fallos, 8, casi, TTL_FALLO), None);
+        // A los 30 s ya no vale (se vuelve a intentar) y se quita.
+        let pasado = inicio + TTL_FALLO;
+        assert_eq!(fallo_vigente(&mut fallos, 7, pasado, TTL_FALLO), None);
+        assert!(fallos.is_empty());
+    }
+
+    #[test]
+    fn solo_los_fallos_que_no_cambian_solos_se_recuerdan() {
+        let ahora = Instant::now();
+        for codigo in [
+            CodigoError::HostInalcanzable,
+            CodigoError::HuellaPendiente,
+            CodigoError::FrasePendiente,
+            CodigoError::SinCredenciales,
+        ] {
+            let mut fallos = HashMap::new();
+            anotar_fallo(&mut fallos, 1, &error_de(codigo), ahora, TTL_FALLO);
+            assert_eq!(fallos.len(), 1, "{codigo:?}");
+        }
+        for codigo in [
+            CodigoError::FalloRemoto,
+            CodigoError::PlazoAgotado,
+            CodigoError::NoExiste,
+            CodigoError::SinPermisoEnHost,
+        ] {
+            let mut fallos = HashMap::new();
+            anotar_fallo(&mut fallos, 1, &error_de(codigo), ahora, TTL_FALLO);
+            assert!(fallos.is_empty(), "{codigo:?} no es estable");
+        }
+    }
+
+    #[test]
+    fn un_fallo_nuevo_sustituye_al_anterior_y_la_caché_no_crece_sin_tope() {
+        let mut fallos = HashMap::new();
+        let inicio = Instant::now();
+        anotar_fallo(
+            &mut fallos,
+            1,
+            &error_de(CodigoError::HuellaPendiente),
+            inicio,
+            TTL_FALLO,
+        );
+        anotar_fallo(
+            &mut fallos,
+            1,
+            &error_de(CodigoError::SinCredenciales),
+            inicio,
+            TTL_FALLO,
+        );
+        assert_eq!(fallos[&1].1.codigo, CodigoError::SinCredenciales);
+        // Con muchos hosts vencidos, al llegar a 256 se tiran los vencidos.
+        for host in 100..400 {
+            anotar_fallo(
+                &mut fallos,
+                host,
+                &error_de(CodigoError::HostInalcanzable),
+                inicio,
+                TTL_FALLO,
+            );
+        }
+        let mucho_despues = inicio + TTL_FALLO * 2;
+        anotar_fallo(
+            &mut fallos,
+            999,
+            &error_de(CodigoError::HostInalcanzable),
+            mucho_despues,
+            TTL_FALLO,
+        );
+        assert_eq!(fallos.len(), 1, "solo queda el nuevo: {}", fallos.len());
+    }
+
+    // ---- tamaño de las respuestas
+
+    fn respuesta_con(texto: String, datos: Value) -> RespuestaHerramienta {
+        RespuestaHerramienta {
+            bytes_devueltos: texto.len(),
+            texto,
+            datos,
+            codigo_salida: None,
+            tapados: 0,
+        }
+    }
+
+    #[test]
+    fn una_respuesta_que_cabe_se_arma_una_sola_vez_con_el_tope_de_siempre() {
+        let mut vueltas = 0;
+        let respuesta = acotar_respuesta(64, |tope| {
+            vueltas += 1;
+            assert_eq!(tope, 64);
+            respuesta_con("hola".to_string(), json!({ "salida": "hola" }))
+        });
+        assert_eq!(vueltas, 1);
+        assert_eq!(respuesta.texto, "hola");
+    }
+
+    #[test]
+    fn una_respuesta_que_pasa_del_presupuesto_se_rehace_con_menos_tope_hasta_que_cabe() {
+        // Cada KiB de tope da 4 KiB de mensaje (los saltos de línea se
+        // duplican al escapar y el contenido va en el texto y en los datos).
+        let mut topes = Vec::new();
+        let respuesta = acotar_respuesta(1024, |tope| {
+            topes.push(tope);
+            let contenido = "\n".repeat(tope * 1024);
+            respuesta_con(contenido.clone(), json!({ "salida": contenido }))
+        });
+        assert!(topes.len() >= 2 && topes.len() <= 5, "{topes:?}");
+        assert!(topes.windows(2).all(|par| par[1] < par[0]), "{topes:?}");
+        assert!(
+            tamano_del_mensaje(&respuesta) <= PRESUPUESTO_JSON,
+            "{} bytes",
+            tamano_del_mensaje(&respuesta)
+        );
+        // Y no se pasó de rosca: el agente recibe lo máximo que cabe, no un KiB.
+        assert!(*topes.last().unwrap() > 256, "{topes:?}");
+    }
+
+    #[test]
+    fn el_acotado_termina_aunque_nada_quepa() {
+        let mut vueltas = 0;
+        let respuesta = acotar_respuesta(1024, |_| {
+            vueltas += 1;
+            let contenido = "x".repeat(PRESUPUESTO_JSON);
+            respuesta_con(contenido.clone(), json!({ "salida": contenido }))
+        });
+        assert!(vueltas <= MAX_INTENTOS_DE_ACOTADO + 1, "{vueltas}");
+        assert!(!respuesta.texto.is_empty());
+        // Con tope 1 no se vuelve a rehacer.
+        let mut vueltas = 0;
+        let _ = acotar_respuesta(1, |_| {
+            vueltas += 1;
+            respuesta_con("x".repeat(PRESUPUESTO_JSON * 2), json!({}))
+        });
+        assert_eq!(vueltas, 1);
     }
 }

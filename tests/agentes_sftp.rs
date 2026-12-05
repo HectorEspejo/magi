@@ -748,24 +748,32 @@ async fn leer_un_fichero_sin_permiso_es_sin_permiso_en_host() {
 }
 
 #[tokio::test]
-async fn un_fichero_binario_no_vuelve_como_bytes_crudos() {
+async fn un_fichero_binario_solo_da_su_tamano_y_sus_metadatos() {
     let Some(mut m) = montar().await else { return };
     let mut bytes: Vec<u8> = (0..=255u8).cycle().take(4096).collect();
     bytes[0] = 0;
     m.escribir("datos.bin", &bytes);
     let respuesta = bien(m.puerta.leer_fichero(&m.ruta("datos.bin"), 0, None).await);
     assert_eq!(respuesta.datos["binario"], true);
+    // Solo el tamaño y los metadatos: nada del contenido, ni en el JSON ni en
+    // el texto, y ninguna marca de datos del host (no hay datos que marcar).
+    assert_eq!(respuesta.datos["tamano_total"], 4096);
+    assert_eq!(respuesta.datos["desde"], 0);
+    assert_eq!(respuesta.datos["bytes_devueltos"], 0);
+    assert_eq!(respuesta.datos["contenido"], "");
+    assert_eq!(
+        respuesta.datos["truncado"], false,
+        "un binario no se pagina"
+    );
     assert!(!respuesta.texto.contains('\0'));
-    assert!(!respuesta.datos["contenido"]
-        .as_str()
-        .unwrap()
-        .contains('\0'));
-    assert!(respuesta
-        .texto
-        .chars()
-        .all(|c| !c.is_control() || c == '\n' || c == '\t'));
     assert!(
-        respuesta.texto.contains("binario: sí"),
+        respuesta.texto.starts_with("binario:") && respuesta.texto.contains("4096 bytes"),
+        "{}",
+        respuesta.texto
+    );
+    assert!(!respuesta.texto.contains("continúa"), "{}", respuesta.texto);
+    assert!(
+        !respuesta.texto.contains("⟦datos de"),
         "{}",
         respuesta.texto
     );
@@ -776,7 +784,35 @@ async fn un_fichero_binario_no_vuelve_como_bytes_crudos() {
     m.escribir("casi.txt", &texto);
     let respuesta = bien(m.puerta.leer_fichero(&m.ruta("casi.txt"), 0, None).await);
     assert_eq!(respuesta.datos["binario"], true);
-    assert!(!respuesta.texto.contains('\0'));
+    assert_eq!(respuesta.datos["bytes_devueltos"], 0);
+    assert_eq!(respuesta.datos["contenido"], "");
+    assert_eq!(respuesta.datos["tamano_total"], texto.len());
+    assert!(
+        !respuesta.texto.contains("una línea de texto"),
+        "{}",
+        respuesta.texto
+    );
+
+    // Un binario que empieza más allá de los primeros KiB: el tramo de texto de
+    // antes se lee normal; el que tiene el binario, solo da el tamaño.
+    let mut mixto = "texto de verdad\n".repeat(400).into_bytes();
+    let corte = mixto.len();
+    mixto.extend(std::iter::repeat_n(0u8, 2048));
+    m.escribir("mixto.dat", &mixto);
+    let primero = bien(
+        m.puerta
+            .leer_fichero(&m.ruta("mixto.dat"), 0, Some(1))
+            .await,
+    );
+    assert_eq!(primero.datos["binario"], false);
+    assert_eq!(primero.datos["bytes_devueltos"], 1024);
+    let del_binario = bien(
+        m.puerta
+            .leer_fichero(&m.ruta("mixto.dat"), corte as u64, Some(1))
+            .await,
+    );
+    assert_eq!(del_binario.datos["binario"], true);
+    assert_eq!(del_binario.datos["bytes_devueltos"], 0);
 }
 
 #[tokio::test]
@@ -790,7 +826,11 @@ async fn un_fichero_enorme_y_disperso_se_lee_por_un_tramo_sin_traerlo_entero() {
         let mut fichero = std::fs::File::create(&camino).unwrap();
         fichero.set_len(total).unwrap();
         fichero.seek(SeekFrom::Start(tres_gib)).unwrap();
-        fichero.write_all(b"MARCA-EN-LOS-3-GIB\n").unwrap();
+        // Texto suficiente para el tramo y su contexto: lo que sigue en el
+        // fichero disperso son ceros, y un tramo con ceros es binario.
+        fichero
+            .write_all("MARCA-EN-LOS-3-GIB\n".repeat(200).as_bytes())
+            .unwrap();
     }
     let inicio = Instant::now();
     let respuesta = bien(
@@ -833,6 +873,42 @@ async fn un_fichero_de_tamano_cero_con_contenido_se_lee_hasta_el_tope() {
         respuesta.texto
     );
     assert!(respuesta.datos["bytes_devueltos"].as_u64().unwrap() > 0);
+}
+
+#[tokio::test]
+async fn un_fichero_de_sys_con_stat_de_4096_y_pocos_bytes_no_manda_pedir_mas_para_siempre() {
+    // `/sys/class/net/lo/address` tiene 18 bytes de contenido y dice 4096 de
+    // tamaño: la lectura acaba en EOF mucho antes.
+    let virtual_ = "/sys/class/net/lo/address";
+    let Ok(contenido_real) = std::fs::read(virtual_) else {
+        eprintln!("[AVISO] sin {virtual_}: se salta la prueba de ficheros de /sys");
+        return;
+    };
+    let Some(mut m) = montar().await else { return };
+    let respuesta = bien(m.puerta.leer_fichero(virtual_, 0, Some(1)).await);
+    assert_eq!(
+        respuesta.datos["bytes_devueltos"].as_u64().unwrap(),
+        contenido_real.len() as u64
+    );
+    assert_eq!(respuesta.datos["truncado"], false, "{}", respuesta.texto);
+    assert_eq!(
+        respuesta.datos["tamano_total"].as_u64().unwrap(),
+        contenido_real.len() as u64,
+        "el final es lo que se leyó, no el stat"
+    );
+    assert!(!respuesta.texto.contains("continúa"), "{}", respuesta.texto);
+    // Pedir desde el final real da un tramo vacío y sin «continúa».
+    let desde = contenido_real.len() as u64;
+    for desde in [desde, desde + 100] {
+        let respuesta = bien(m.puerta.leer_fichero(virtual_, desde, Some(1)).await);
+        assert_eq!(respuesta.datos["bytes_devueltos"], 0, "desde {desde}");
+        assert_eq!(respuesta.datos["truncado"], false, "desde {desde}");
+        assert!(
+            !respuesta.texto.contains("continúa"),
+            "desde {desde}: {}",
+            respuesta.texto
+        );
+    }
 }
 
 #[tokio::test]
@@ -1174,6 +1250,56 @@ async fn una_huella_sin_aceptar_es_huella_pendiente_sin_dialogos() {
         )),
         "{vistos:?}"
     );
+}
+
+#[tokio::test]
+async fn un_host_que_acaba_de_fallar_no_se_vuelve_a_intentar_hasta_pasado_un_rato() {
+    // Los fallos recordados duran 1 s en esta prueba (30 s en el servidor).
+    magi::servidor::puerta_herramientas::fijar_ttl_fallo_para_pruebas(Duration::from_secs(1));
+    let Some(mut m) = montar_con(
+        OpcionesEscenario {
+            huella_conocida: false,
+            ..OpcionesEscenario::default()
+        },
+        NivelAgente::Mirar,
+        false,
+    )
+    .await
+    else {
+        return;
+    };
+    let (codigo, _) = mal(m.puerta.listar(&m.dir()).await);
+    assert_eq!(codigo, CodigoError::HuellaPendiente);
+    let tras_el_primero = m.escenario.observado.conexiones();
+    assert!(tras_el_primero >= 1, "el primer intento sí conecta");
+
+    // Dos más, enseguida, de las dos herramientas: el mismo error y ninguna
+    // conexión nueva (antes cada intento ocupaba el cerrojo del host).
+    let inicio = Instant::now();
+    let (codigo, mensaje) = mal(m.puerta.listar(&m.dir()).await);
+    assert_eq!(codigo, CodigoError::HuellaPendiente, "{mensaje}");
+    let (codigo, _) = mal(m.puerta.leer_fichero(&m.ruta("a.txt"), 0, None).await);
+    assert_eq!(codigo, CodigoError::HuellaPendiente);
+    assert!(
+        inicio.elapsed() < Duration::from_millis(900),
+        "tardó {:?}: no debía intentar conectar",
+        inicio.elapsed()
+    );
+    assert_eq!(
+        m.escenario.observado.conexiones(),
+        tras_el_primero,
+        "el host se volvió a intentar"
+    );
+
+    // Pasado el plazo, se vuelve a intentar.
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let (codigo, _) = mal(m.puerta.listar(&m.dir()).await);
+    assert_eq!(codigo, CodigoError::HuellaPendiente);
+    assert!(
+        m.escenario.observado.conexiones() > tras_el_primero,
+        "pasado el plazo debía volver a conectar"
+    );
+    magi::servidor::puerta_herramientas::fijar_ttl_fallo_para_pruebas(Duration::from_secs(30));
 }
 
 #[tokio::test]

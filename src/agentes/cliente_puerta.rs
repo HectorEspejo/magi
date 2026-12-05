@@ -13,6 +13,13 @@
 //!   `Hola` con la clave de `MAGI_AGENTE_CLAVE`; sin ella, `sin_clave` sin
 //!   tocar el socket. El servidor no se arranca desde aquí (ver
 //!   `Puerta::con_arranque`).
+//! - **Antes de hablar, se comprueba que el socket es de quien dice serlo**: ni
+//!   la carpeta de la puerta ni el socket son enlaces simbólicos, ambos son del
+//!   uid efectivo y sin permisos para grupo ni otros (700 y 600), y tras
+//!   conectar, el uid del otro extremo (`peer_cred`) es el nuestro. Si algo
+//!   falla no se manda el `Hola` (lleva la clave) ni se contesta nada: sin eso,
+//!   cualquiera que escuche en la ruta recibiría la clave y podría pedir al
+//!   llavero la contraseña de cualquier host.
 //! - Cada petición lleva un `id` propio y creciente; **un solo lector** reparte
 //!   las respuestas por `id` a quien espera, así que varias peticiones pueden
 //!   estar en vuelo y sus respuestas pueden llegar en cualquier orden.
@@ -33,19 +40,20 @@
 //! `servidor_no_disponible`). `Desenlace` resume cómo acabó, y de él salen el
 //! `is_error` de MCP y los códigos de salida de `magi agente`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
 use std::io;
-use std::path::PathBuf;
+use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as MutexStd, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
 use tokio::io::AsyncWriteExt as _;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::UnixStream;
-use tokio::sync::{oneshot, Mutex};
+use tokio::sync::{oneshot, Mutex, OwnedSemaphorePermit, Semaphore};
 use tokio_stream::StreamExt as _;
 use tokio_util::codec::{FramedRead, LinesCodec};
 use zeroize::Zeroizing;
@@ -71,6 +79,18 @@ pub const CODIGO_SERVIDOR_NO_DISPONIBLE: &str = "servidor_no_disponible";
 /// Tope del contenido de `escribir_fichero` (informe §5.1 y §7.14).
 pub const TOPE_CONTENIDO: usize = 1024 * 1024;
 
+/// Cuántas búsquedas en el llavero puede haber a la vez (un proceso hijo de
+/// `secret-tool` o `security` por cada una). Lo que pasa de ahí se contesta
+/// «sin contraseña».
+pub const LLAVERO_CONCURRENTES: usize = 2;
+
+/// Cuántas peticiones de llavero se atienden como mucho por minuto y por
+/// proceso: una puerta que insiste no puede usar el llavero como oráculo.
+pub const LLAVERO_POR_MINUTO: usize = 30;
+
+/// Largo máximo (en bytes) del host y del usuario de una petición de llavero.
+const MAX_CAMPO_LLAVERO: usize = 255;
+
 /// Plazos del cliente. Los de producción son los de `Default`; las pruebas los
 /// acortan.
 #[derive(Debug, Clone, Copy)]
@@ -85,6 +105,10 @@ pub struct Plazos {
     pub llavero: Duration,
     /// Esperar el socket tras arrancar el servidor (solo con arranque).
     pub arranque: Duration,
+    /// Esperar el socket de la puerta cuando el servidor ya está en marcha
+    /// (tiene el lock) pero todavía no la ha abierto: pasado el plazo, se dice
+    /// que es un servidor sin puerta y no se lanza otro.
+    pub servidor_ocupado: Duration,
 }
 
 impl Default for Plazos {
@@ -95,6 +119,7 @@ impl Default for Plazos {
             respuesta: Duration::from_secs(TRAMO_ESPERA_SEG + 15),
             llavero: Duration::from_secs(20),
             arranque: Duration::from_secs(5),
+            servidor_ocupado: Duration::from_secs(1),
         }
     }
 }
@@ -102,6 +127,11 @@ impl Default for Plazos {
 /// Qué hacer cuando no hay servidor: lo arranca. Sin esto, `Puerta` no lo
 /// arranca nunca (`Puerta::con_arranque`).
 pub type Arranque = Arc<dyn Fn() + Send + Sync>;
+
+/// ¿Hay ya un servidor de MAGI en marcha (con el lock tomado)? Con él, `Puerta`
+/// no arranca otro aunque no encuentre el socket de la puerta
+/// (`Puerta::con_servidor_vivo`).
+pub type ServidorVivo = Arc<dyn Fn() -> bool + Send + Sync>;
 
 // ------------------------------------------------------------------ errores
 
@@ -239,8 +269,33 @@ fn conexion_perdida() -> ErrorCliente {
 }
 
 fn sin_respuesta() -> ErrorCliente {
+    // La petición ya salió: el servidor puede estar ejecutándola o esperando
+    // la aprobación de la persona. Decir «repite» llevaría a hacerla dos veces.
     ErrorCliente::SinServidor(
-        "el servidor de MAGI no respondió a tiempo; repite la petición más tarde.".to_string(),
+        "el servidor de MAGI no respondió a tiempo; la petición pudo llegar a ejecutarse: \
+         comprueba el host antes de repetirla."
+            .to_string(),
+    )
+}
+
+/// El socket (o su carpeta) no es del usuario que corre este proceso, o lo
+/// puede tocar otro: no se le manda ni la clave.
+fn socket_no_confiable() -> ErrorCliente {
+    ErrorCliente::SinServidor(
+        "el socket de la puerta no es de confianza (propietario o permisos); no se envió la \
+         clave ni nada más. Pide a la persona que revise la carpeta de la puerta de MAGI y \
+         reinicie el servidor."
+            .to_string(),
+    )
+}
+
+/// Hay un servidor en marcha (tiene el lock) que no ofrece la puerta de
+/// agentes: de otra versión, o la puerta no pudo abrirse.
+fn servidor_sin_puerta() -> ErrorCliente {
+    ErrorCliente::SinServidor(
+        "hay un servidor de MAGI sin puerta para agentes (¿de otra versión?): ábrelo y \
+         actualízalo."
+            .to_string(),
     )
 }
 
@@ -393,6 +448,33 @@ impl Respuesta {
             objeto.insert("datos".into(), self.datos.clone());
         }
         Value::Object(objeto)
+    }
+
+    /// ¿Tiene la forma de lo que devuelve una orden remota (`ejecutar`, un
+    /// snippet)? El servidor las responde con `salida`, `codigo` y
+    /// `duracion_ms` en los datos, también cuando no hubo código de salida.
+    fn parece_de_orden(&self) -> bool {
+        self.datos.as_object().is_some_and(|datos| {
+            ["salida", "codigo", "duracion_ms"]
+                .iter()
+                .all(|clave| datos.contains_key(*clave))
+        })
+    }
+
+    /// Una orden remota que MAGI da por «hecha» pero sin código de salida: la
+    /// salida pasó de lo que MAGI lee y cortó el canal, así que no se sabe
+    /// cómo acabó ni si sigue corriendo en el host. No es un éxito: la
+    /// respuesta pasa a `fallida` (código `fallo_remoto`, con el texto del
+    /// servidor). `de_orden` dice que la petición era `ejecutar` o
+    /// `lanzar_snippet`; en `esperar` (que ya no sabe de qué era la petición)
+    /// se reconoce por la forma de los datos.
+    fn marcar_si_orden_cortada(&mut self, de_orden: bool) {
+        if self.estado == EstadoPeticion::Hecha
+            && self.codigo_salida.is_none()
+            && (de_orden || self.parece_de_orden())
+        {
+            self.estado = EstadoPeticion::Fallida;
+        }
     }
 
     /// El texto de una respuesta que salió bien: el del servidor o, si viene
@@ -639,17 +721,33 @@ impl Peticion {
         matches!(self, Self::Cancelar { .. })
     }
 
+    /// ¿Lanza una orden remota (`ejecutar` o un snippet)? Su respuesta «hecha»
+    /// siempre trae el código de salida: sin él, no terminó bien.
+    #[must_use]
+    pub fn lanza_orden(&self) -> bool {
+        matches!(self, Self::Ejecutar { .. } | Self::LanzarSnippet { .. })
+    }
+
     /// Lo único que se comprueba de este lado: los tamaños que protegen el
-    /// transporte. Todo lo demás (rangos, rutas, permisos) lo decide el
+    /// transporte y que `ejecutar` lleve la orden como texto o como lista,
+    /// una sola. Todo lo demás (rangos, rutas, permisos) lo decide el
     /// servidor, que es quien lo sabe.
     pub fn validar(&self) -> Result<(), ErrorCliente> {
-        if let Self::EscribirFichero { contenido, .. } = self {
-            if contenido.len() > TOPE_CONTENIDO {
+        match self {
+            Self::EscribirFichero { contenido, .. } if contenido.len() > TOPE_CONTENIDO => {
                 return Err(demasiado_grande(format!(
                     "el contenido pesa {} bytes y el máximo por escritura es 1 MiB; trocéalo.",
                     contenido.len()
                 )));
             }
+            Self::Ejecutar { orden, argv, .. } if orden.is_some() == argv.is_some() => {
+                return Err(ErrorCliente::puerta(
+                    CodigoError::PeticionInvalida,
+                    "«ejecutar» lleva la orden como texto (`orden`) o como lista de argumentos \
+                     (`argv`): una de las dos, no las dos ni ninguna.",
+                ));
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -678,6 +776,12 @@ struct Conexion {
 
 /// Retira una petición de las pendientes al soltarse (también si la llamada se
 /// cancela a medias), para que no quede una entrada huérfana.
+///
+/// TODO-S2: hoy la petición sigue viva en el servidor (y aprobable en MAGI)
+/// aunque la llamada se cancele (una cancelación MCP, un `magi agente` que se
+/// interrumpe): el cliente no conoce el id de la petición del servidor hasta
+/// que llega la respuesta. Con el acuse inmediato con su id (sprint 2), este
+/// `Drop` mandará `Cancelar` por él.
 struct GuardiaPendiente<'a> {
     conexion: &'a Conexion,
     id: u64,
@@ -694,10 +798,50 @@ impl Drop for GuardiaPendiente<'_> {
 }
 
 enum FalloLlamada {
-    /// El mensaje no llegó a salir: se puede repetir en otra conexión sin
-    /// riesgo (una línea a medias no la procesa nadie).
+    /// Ni un solo byte del mensaje salió hacia el servidor: se puede repetir en
+    /// otra conexión sin riesgo.
+    ///
+    /// Una línea escrita a medias **no** es lo mismo: el servidor lee con
+    /// `LinesCodec`, que al llegar el fin del flujo da por buena la última
+    /// línea aunque le falte el salto, así que ese mensaje pudo ejecutarse y no
+    /// se repite nunca.
     NoEnviado,
     Error(ErrorCliente),
+}
+
+/// Cómo falló el envío de una línea.
+enum FalloEnvio {
+    /// No salió ni un byte (o la conexión ya estaba cerrada antes de escribir).
+    NoSalio,
+    /// Pudo salir algo: la línea puede haber llegado entera o a medias.
+    PudoSalir,
+}
+
+/// La línea y su salto de línea juntos, para escribirlos de una vez. En
+/// `Zeroizing`: puede llevar la clave del agente o una contraseña del llavero.
+fn con_salto(linea: &str) -> Zeroizing<Vec<u8>> {
+    let mut cuerpo = Zeroizing::new(Vec::with_capacity(linea.len() + 1));
+    cuerpo.extend_from_slice(linea.as_bytes());
+    cuerpo.push(b'\n');
+    cuerpo
+}
+
+/// Como `write_all` y `flush`, pero contando cuántos bytes han salido, para
+/// saber después si la línea llegó a empezar a salir (`escritos` vive fuera:
+/// no se pierde si el plazo corta la escritura).
+async fn escribir_todo(
+    escritor: &mut OwnedWriteHalf,
+    cuerpo: &[u8],
+    escritos: &mut usize,
+) -> io::Result<()> {
+    while *escritos < cuerpo.len() {
+        let salieron = escritor.write(&cuerpo[*escritos..]).await?;
+        if salieron == 0 {
+            return Err(io::Error::from(io::ErrorKind::WriteZero));
+        }
+        *escritos += salieron;
+    }
+    escritor.flush().await
 }
 
 impl Conexion {
@@ -738,6 +882,15 @@ impl Conexion {
         }
     }
 
+    /// ¿Hay alguna petición propia esperando respuesta?
+    fn hay_peticiones_en_vuelo(&self) -> bool {
+        !self
+            .pendientes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty()
+    }
+
     fn entregar(&self, id: u64, mensaje: MensajePuertaServidor) {
         let emisor = self
             .pendientes
@@ -751,22 +904,35 @@ impl Conexion {
         // respuesta tardía se descarta.
     }
 
-    /// Escribe una línea (más el `\n`) con plazo. Si falla o se agota, la
-    /// conexión puede haber quedado a medias: quien llama la da por perdida.
-    async fn enviar(&self, linea: &str) -> io::Result<()> {
-        let escribir = async {
-            let mut escritor = self.escritor.lock().await;
-            escritor.write_all(linea.as_bytes()).await?;
-            escritor.write_all(b"\n").await?;
-            escritor.flush().await
-        };
-        match tokio::time::timeout(self.plazo_escritura, escribir).await {
-            Ok(resultado) => resultado,
-            Err(_) => Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "el servidor no lee lo que se le envía",
-            )),
+    /// Escribe una línea y su salto en una sola escritura, con plazo, bajo el
+    /// cerrojo del escritor (dos líneas nunca se mezclan).
+    ///
+    /// Si falla o se agota el plazo, la conexión queda cerrada de inmediato y
+    /// sin soltar el cerrojo: nadie escribe detrás de una línea a medias. El
+    /// fallo dice si no salió ni un byte (`NoSalio`: repetir en otra conexión
+    /// es seguro) o si pudo salir algo (`PudoSalir`: nunca se repite).
+    async fn enviar(&self, linea: &str) -> Result<(), FalloEnvio> {
+        let cuerpo = con_salto(linea);
+        let mut escritor = self.escritor.lock().await;
+        if self.cerrada() {
+            return Err(FalloEnvio::NoSalio);
         }
+        let mut escritos = 0usize;
+        let resultado = tokio::time::timeout(
+            self.plazo_escritura,
+            escribir_todo(&mut escritor, &cuerpo, &mut escritos),
+        )
+        .await;
+        if matches!(resultado, Ok(Ok(()))) {
+            return Ok(());
+        }
+        self.cerrada.store(true, Ordering::SeqCst);
+        let _ = tokio::time::timeout(Duration::from_secs(1), escritor.shutdown()).await;
+        Err(if escritos == 0 {
+            FalloEnvio::NoSalio
+        } else {
+            FalloEnvio::PudoSalir
+        })
     }
 
     /// Da la conexión por perdida y cierra su escritura (con plazo): el
@@ -812,9 +978,16 @@ impl Conexion {
         if self.cerrada() {
             return Err(FalloLlamada::NoEnviado);
         }
-        if self.enviar(&linea).await.is_err() {
-            self.cerrar_escritura().await;
-            return Err(FalloLlamada::NoEnviado);
+        match self.enviar(&linea).await {
+            Ok(()) => {}
+            Err(FalloEnvio::NoSalio) => return Err(FalloLlamada::NoEnviado),
+            // Puede haber salido entera o a medias: el servidor pudo
+            // ejecutarla, así que no se repite.
+            Err(FalloEnvio::PudoSalir) => {
+                return Err(FalloLlamada::Error(
+                    self.motivo().unwrap_or_else(conexion_perdida),
+                ));
+            }
         }
         match tokio::time::timeout(plazo, receptor).await {
             Ok(Ok(Ok(mensaje))) => Ok(mensaje),
@@ -827,13 +1000,74 @@ impl Conexion {
     }
 }
 
+// ----------------------------------------------------------------- llavero
+
+/// Lo que limita las búsquedas en el llavero de este proceso, compartido por
+/// todas sus conexiones: cuántas pueden estar vivas a la vez (cada una es un
+/// proceso hijo, y un servidor que insiste no puede agotar procesos ni hilos)
+/// y cuántas se atienden por minuto (ni puede usar el llavero de oráculo).
+struct ControlLlavero {
+    simultaneas: Arc<Semaphore>,
+    ventana: MutexStd<VecDeque<Instant>>,
+    por_minuto: usize,
+}
+
+impl ControlLlavero {
+    fn nuevo(simultaneas: usize, por_minuto: usize) -> Self {
+        Self {
+            simultaneas: Arc::new(Semaphore::new(simultaneas)),
+            ventana: MutexStd::new(VecDeque::new()),
+            por_minuto,
+        }
+    }
+
+    /// ¿Se atiende ahora una petición de llavero? Con permiso (que se suelta
+    /// al acabar la búsqueda, no al vencer su plazo) o sin él, si ya hay
+    /// demasiadas.
+    fn admitir(&self) -> Option<OwnedSemaphorePermit> {
+        let ahora = Instant::now();
+        let mut ventana = self.ventana.lock().unwrap_or_else(PoisonError::into_inner);
+        while ventana
+            .front()
+            .is_some_and(|antes| ahora.duration_since(*antes) >= Duration::from_secs(60))
+        {
+            ventana.pop_front();
+        }
+        if ventana.len() >= self.por_minuto {
+            return None;
+        }
+        let permiso = Arc::clone(&self.simultaneas).try_acquire_owned().ok()?;
+        ventana.push_back(ahora);
+        Some(permiso)
+    }
+}
+
+/// ¿Son el host y el usuario de una petición de llavero algo que se pueda
+/// buscar? Acotados y sin caracteres de control: van como argumentos de
+/// `secret-tool` o `security`, y los manda un servidor al que solo se le ha
+/// comprobado el socket. Tampoco pueden empezar por `-` (los tomaría por una
+/// opción).
+fn campos_de_llavero_validos(host: &str, usuario: &str) -> bool {
+    [host, usuario].iter().all(|campo| {
+        !campo.is_empty()
+            && campo.len() <= MAX_CAMPO_LLAVERO
+            && !campo.starts_with('-')
+            && !campo.chars().any(char::is_control)
+    })
+}
+
 /// El único lector de la conexión: reparte cada respuesta a quien la espera y
 /// contesta a `PideLlavero`. Al terminar (cierre, línea ilegible o demasiado
 /// grande) da la conexión por perdida y avisa a las peticiones en vuelo.
+///
+/// `PideLlavero` solo se atiende si hay una petición propia en vuelo, con host
+/// y usuario válidos y dentro de los topes de `ControlLlavero`; si no, se
+/// contesta «sin contraseña» (el servidor lo refleja como `sin_credenciales`).
 async fn bucle_lectura(
     conexion: Arc<Conexion>,
     mut lector: FramedRead<OwnedReadHalf, LinesCodec>,
     llavero: Option<Arc<dyn LlaveroHost>>,
+    control: Arc<ControlLlavero>,
     plazo_llavero: Duration,
 ) {
     let defecto = loop {
@@ -864,11 +1098,27 @@ async fn bucle_lectura(
                 host,
                 usuario,
             } => {
+                // Solo con llavero (no la línea de órdenes), con una petición
+                // propia en vuelo y con campos que se puedan buscar; después,
+                // los topes. Todo lo demás se contesta «sin contraseña».
+                let permiso = if llavero.is_some()
+                    && conexion.hay_peticiones_en_vuelo()
+                    && campos_de_llavero_validos(&host, &usuario)
+                {
+                    control.admitir()
+                } else {
+                    None
+                };
                 let conexion = Arc::clone(&conexion);
                 let llavero = llavero.clone();
                 tokio::spawn(async move {
-                    let contrasena =
-                        resolver_contrasena(llavero, host, usuario, plazo_llavero).await;
+                    let contrasena = match permiso {
+                        Some(permiso) => {
+                            buscar_en_llavero(llavero, host, usuario, plazo_llavero, Some(permiso))
+                                .await
+                        }
+                        None => None,
+                    };
                     let respuesta = MensajePuertaCliente::Llavero {
                         peticion,
                         contrasena,
@@ -927,19 +1177,42 @@ fn id_de(mensaje: &MensajePuertaServidor) -> Option<u64> {
 }
 
 /// Busca la contraseña de un host en el llavero para contestar a
-/// `PideLlavero`. Sin llavero, sin entrada, con un fallo o pasado el plazo,
-/// `None`: el servidor lo refleja como `sin_credenciales`. La búsqueda va en un
-/// hilo aparte (`secret-tool` y el Llavero de macOS bloquean) y el resultado
-/// nunca se escribe en un log.
+/// `PideLlavero`. Sin llavero, con host o usuario que no se puedan buscar, sin
+/// entrada, con un fallo o pasado el plazo, `None`: el servidor lo refleja como
+/// `sin_credenciales`. La búsqueda va en un hilo aparte (`secret-tool` y el
+/// Llavero de macOS bloquean) y el resultado nunca se escribe en un log.
+///
+/// Esta función no aplica los topes de `ControlLlavero` (a la vez y por
+/// minuto): son de la conexión, y los aplica quien lee el socket.
 pub async fn resolver_contrasena(
     llavero: Option<Arc<dyn LlaveroHost>>,
     host: String,
     usuario: String,
     plazo: Duration,
 ) -> Option<Secreto> {
+    if !campos_de_llavero_validos(&host, &usuario) {
+        tracing::debug!("llavero: host o usuario que no se pueden buscar");
+        return None;
+    }
+    buscar_en_llavero(llavero, host, usuario, plazo, None).await
+}
+
+/// La búsqueda en sí. El `permiso` (si lo hay) se suelta cuando termina el
+/// hilo de la búsqueda, no cuando vence el plazo: un llavero colgado sigue
+/// contando como búsqueda viva y no deja que se acumulen otras.
+async fn buscar_en_llavero(
+    llavero: Option<Arc<dyn LlaveroHost>>,
+    host: String,
+    usuario: String,
+    plazo: Duration,
+    permiso: Option<OwnedSemaphorePermit>,
+) -> Option<Secreto> {
     let llavero = llavero?;
-    let busqueda =
-        tokio::task::spawn_blocking(move || llavero.recuperar_contrasena(&host, &usuario));
+    let busqueda = tokio::task::spawn_blocking(move || {
+        let resultado = llavero.recuperar_contrasena(&host, &usuario);
+        drop(permiso);
+        resultado
+    });
     match tokio::time::timeout(plazo, busqueda).await {
         Ok(Ok(Ok(Some(contrasena)))) => Some(Secreto(contrasena)),
         Ok(Ok(Ok(None))) => {
@@ -972,7 +1245,9 @@ pub struct Puerta {
     clave: Option<Secreto>,
     cliente: ClientePuerta,
     llavero: Option<Arc<dyn LlaveroHost>>,
+    control_llavero: Arc<ControlLlavero>,
     arranque: Option<Arranque>,
+    servidor_vivo: Option<ServidorVivo>,
     plazos: Plazos,
     conexion: Mutex<Option<Arc<Conexion>>>,
 }
@@ -991,6 +1266,47 @@ impl fmt::Debug for Puerta {
     }
 }
 
+/// Por qué no se pudo abrir el socket de la puerta.
+enum ErrorSocket {
+    /// El sistema lo dijo (no existe, rechaza la conexión, sin permiso...).
+    Io(io::Error),
+    /// El socket, su carpeta o quien lo escucha no son de este usuario: no se
+    /// ha hablado con él.
+    NoConfiable,
+}
+
+/// ¿Es la carpeta de la puerta de confianza? Una carpeta de verdad (no un
+/// enlace: se mira sin seguirlos), de este usuario y sin permisos para grupo ni
+/// otros.
+fn carpeta_de_confianza(meta: &std::fs::Metadata, euid: u32) -> bool {
+    meta.file_type().is_dir() && meta.uid() == euid && meta.mode() & 0o077 == 0
+}
+
+/// ¿Es el socket de confianza? Un socket de verdad (no un enlace ni otro tipo
+/// de fichero), de este usuario y sin permisos para grupo ni otros.
+fn socket_de_confianza(meta: &std::fs::Metadata, euid: u32) -> bool {
+    meta.file_type().is_socket() && meta.uid() == euid && meta.mode() & 0o077 == 0
+}
+
+/// Lo que se comprueba antes de conectar: propietario, permisos y que no haya
+/// enlaces simbólicos en la carpeta ni en el socket. Lo que no existe no es un
+/// fallo de confianza, es un servidor parado (`Io`).
+fn comprobar_propiedad_previa(ruta: &Path, euid: u32) -> Result<(), ErrorSocket> {
+    let Some(carpeta) = ruta.parent() else {
+        return Err(ErrorSocket::NoConfiable);
+    };
+    let meta_carpeta = std::fs::symlink_metadata(carpeta).map_err(ErrorSocket::Io)?;
+    if !carpeta_de_confianza(&meta_carpeta, euid) {
+        return Err(ErrorSocket::NoConfiable);
+    }
+    let meta_socket = std::fs::symlink_metadata(ruta).map_err(ErrorSocket::Io)?;
+    if socket_de_confianza(&meta_socket, euid) {
+        Ok(())
+    } else {
+        Err(ErrorSocket::NoConfiable)
+    }
+}
+
 impl Puerta {
     /// Un cliente hacia `ruta` (el socket de la puerta) con la clave dada.
     /// Sin clave, toda petición da `sin_clave` sin tocar el socket.
@@ -1001,7 +1317,12 @@ impl Puerta {
             clave,
             cliente,
             llavero: None,
+            control_llavero: Arc::new(ControlLlavero::nuevo(
+                LLAVERO_CONCURRENTES,
+                LLAVERO_POR_MINUTO,
+            )),
             arranque: None,
+            servidor_vivo: None,
             plazos: Plazos::default(),
             conexion: Mutex::new(None),
         }
@@ -1009,11 +1330,16 @@ impl Puerta {
 
     /// El cliente de este equipo: el socket de `servidor::puerta::ruta_puerta`
     /// y la clave de `MAGI_AGENTE_CLAVE`.
+    ///
+    /// **Toma** la clave: la lee y la quita del entorno del proceso, para que
+    /// ningún proceso hijo (el llavero, el servidor que se arranca) la herede.
+    /// Llámala una sola vez y antes de crear hilos (`remove_var` no es seguro
+    /// con otros hilos leyendo el entorno).
     #[must_use]
     pub fn desde_entorno(rutas: &Rutas, cliente: ClientePuerta) -> Self {
         let puerta = Self::nueva(
             crate::servidor::puerta::ruta_puerta(rutas),
-            clave_de_entorno(),
+            tomar_clave_del_entorno(),
             cliente,
         );
         if arranque_desactivado() {
@@ -1021,11 +1347,16 @@ impl Puerta {
         }
         // Sin servidor, se arranca (informe §4.2 y §7.15): la persona no tiene
         // que haber abierto MAGI antes de que el agente pida algo. El servidor
-        // no hereda `MAGI_AGENTE_CLAVE` (`cliente::lanzar_servidor`).
-        let rutas = rutas.clone();
-        puerta.con_arranque(Arc::new(move || {
-            crate::cliente::lanzar_servidor(&rutas);
-        }))
+        // no hereda la clave ni el entorno del agente
+        // (`cliente::lanzar_servidor_para_agente`) y, si ya hay uno en marcha
+        // (tiene el lock), nunca se lanza otro.
+        let rutas_arranque = rutas.clone();
+        let ruta_lock = crate::servidor::ruta_lock(rutas);
+        puerta
+            .con_arranque(Arc::new(move || {
+                crate::cliente::lanzar_servidor_para_agente(&rutas_arranque);
+            }))
+            .con_servidor_vivo(Arc::new(move || !crate::cliente::lock_libre(&ruta_lock)))
     }
 
     /// El llavero con el que se contesta a `PideLlavero` (solo `magi mcp`; la
@@ -1036,12 +1367,31 @@ impl Puerta {
         self
     }
 
+    /// Cambia los topes de las búsquedas en el llavero (a la vez y por
+    /// minuto). Solo para las pruebas.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn con_topes_de_llavero(mut self, simultaneas: usize, por_minuto: usize) -> Self {
+        self.control_llavero = Arc::new(ControlLlavero::nuevo(simultaneas, por_minuto));
+        self
+    }
+
     /// Lo que se hace cuando no hay servidor al que hablar: arrancarlo
     /// (informe de la Fase 18, §4.2 y §7.15). `desde_entorno` lo enchufa con
-    /// `cliente::lanzar_servidor`, que no le pasa `MAGI_AGENTE_CLAVE`.
+    /// `cliente::lanzar_servidor_para_agente`, que no le pasa
+    /// `MAGI_AGENTE_CLAVE` ni el entorno del agente.
     #[must_use]
     pub fn con_arranque(mut self, arranque: Arranque) -> Self {
         self.arranque = Some(arranque);
+        self
+    }
+
+    /// Cómo saber si ya hay un servidor en marcha (su lock tomado). Con
+    /// arranque y servidor vivo, un socket de puerta que falta no lanza otro
+    /// servidor: dice que es un servidor sin puerta.
+    #[must_use]
+    pub fn con_servidor_vivo(mut self, servidor_vivo: ServidorVivo) -> Self {
+        self.servidor_vivo = Some(servidor_vivo);
         self
     }
 
@@ -1058,9 +1408,9 @@ impl Puerta {
     }
 
     /// Una petición: conecta si hace falta, la envía y espera su respuesta.
-    /// Si la conexión estaba caída y el mensaje no llegó a salir, se repite
-    /// una vez en una conexión nueva; una petición que sí salió nunca se
-    /// repite (podría hacerse dos veces).
+    /// Si la conexión estaba caída y **no salió ni un byte** del mensaje, se
+    /// repite una vez en una conexión nueva; una petición que salió, aunque
+    /// fuera a medias, nunca se repite (podría hacerse dos veces).
     pub async fn pedir(&self, peticion: Peticion) -> Result<Respuesta, ErrorCliente> {
         peticion.validar()?;
         let construir = |id: u64| peticion.mensaje(id);
@@ -1068,7 +1418,11 @@ impl Puerta {
         loop {
             let conexion = self.obtener().await?;
             match conexion.llamar(&construir, self.plazos.respuesta).await {
-                Ok(mensaje) => return interpretar(mensaje),
+                Ok(mensaje) => {
+                    let mut respuesta = interpretar(mensaje)?;
+                    respuesta.marcar_si_orden_cortada(peticion.lanza_orden());
+                    return Ok(respuesta);
+                }
                 Err(FalloLlamada::Error(error)) => return Err(error),
                 Err(FalloLlamada::NoEnviado) => {
                     self.descartar(&conexion).await;
@@ -1115,6 +1469,7 @@ impl Puerta {
     /// Abre el socket, saluda y deja la tarea lectora en marcha.
     async fn conectar(&self) -> Result<Arc<Conexion>, ErrorCliente> {
         let clave = self.clave.as_ref().ok_or_else(sin_clave)?;
+        // Comprobado el socket y su otro extremo: solo entonces sale el `Hola`.
         let flujo = self.abrir_socket().await?;
         let (lectura, mut escritura) = flujo.into_split();
         let mut lector = FramedRead::new(lectura, codec());
@@ -1133,11 +1488,9 @@ impl Puerta {
                 "no se pudo preparar el saludo.",
             )
         })?;
-        let saludo = async {
-            escritura.write_all(linea.as_bytes()).await?;
-            escritura.write_all(b"\n").await?;
-            escritura.flush().await
-        };
+        let cuerpo = con_salto(&linea);
+        let mut escritos = 0usize;
+        let saludo = escribir_todo(&mut escritura, &cuerpo, &mut escritos);
         match tokio::time::timeout(self.plazos.saludo, saludo).await {
             Ok(Ok(())) => {}
             Ok(Err(_)) | Err(_) => return Err(conexion_perdida()),
@@ -1193,17 +1546,21 @@ impl Puerta {
             Arc::clone(&conexion),
             lector,
             self.llavero.clone(),
+            Arc::clone(&self.control_llavero),
             self.plazos.llavero,
         ));
         Ok(conexion)
     }
 
     /// Abre el socket de la puerta; sin servidor y con arranque, lo arranca y
-    /// espera su socket.
+    /// espera su socket. Con un servidor ya en marcha (su lock tomado) que no
+    /// ofrece la puerta, no lanza otro: espera un momento por si está
+    /// arrancando y, si no aparece, lo dice.
     async fn abrir_socket(&self) -> Result<UnixStream, ErrorCliente> {
         let primero = match self.intentar_socket().await {
             Ok(flujo) => return Ok(flujo),
-            Err(error) => error,
+            Err(ErrorSocket::NoConfiable) => return Err(socket_no_confiable()),
+            Err(ErrorSocket::Io(error)) => error,
         };
         let parado = matches!(
             primero.kind(),
@@ -1212,29 +1569,73 @@ impl Puerta {
         let (true, Some(arranque)) = (parado, self.arranque.as_ref()) else {
             return Err(error_de_socket(&primero));
         };
+        let hay_servidor = self
+            .servidor_vivo
+            .as_ref()
+            .is_some_and(|servidor_vivo| servidor_vivo());
+        if hay_servidor {
+            // Un servidor vivo: no se lanza otro (perdería el lock y saldría,
+            // dejando un proceso y 5 s de espera por llamada).
+            return self
+                .esperar_socket(self.plazos.servidor_ocupado, servidor_sin_puerta)
+                .await;
+        }
         arranque();
-        let limite = tokio::time::Instant::now() + self.plazos.arranque;
+        self.esperar_socket(self.plazos.arranque, || error_de_socket(&primero))
+            .await
+    }
+
+    /// Sondea el socket cada 100 ms hasta el plazo. Un fallo que no sea «no
+    /// está» corta la espera; pasado el plazo, el error es el de `agotado`.
+    async fn esperar_socket(
+        &self,
+        plazo: Duration,
+        agotado: impl FnOnce() -> ErrorCliente,
+    ) -> Result<UnixStream, ErrorCliente> {
+        let limite = tokio::time::Instant::now() + plazo;
         loop {
             tokio::time::sleep(Duration::from_millis(100)).await;
             match self.intentar_socket().await {
                 Ok(flujo) => return Ok(flujo),
-                Err(error) => {
+                Err(ErrorSocket::NoConfiable) => return Err(socket_no_confiable()),
+                Err(ErrorSocket::Io(error)) => {
                     let sigue_parado = matches!(
                         error.kind(),
                         io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
                     );
-                    if !sigue_parado || tokio::time::Instant::now() >= limite {
+                    if !sigue_parado {
                         return Err(error_de_socket(&error));
+                    }
+                    if tokio::time::Instant::now() >= limite {
+                        return Err(agotado());
                     }
                 }
             }
         }
     }
 
-    async fn intentar_socket(&self) -> io::Result<UnixStream> {
-        match tokio::time::timeout(self.plazos.conexion, UnixStream::connect(&self.ruta)).await {
-            Ok(resultado) => resultado,
-            Err(_) => Err(io::Error::new(io::ErrorKind::TimedOut, "plazo agotado")),
+    /// Un intento de abrir el socket, con las comprobaciones de propiedad
+    /// antes de conectar y del uid del otro extremo después.
+    async fn intentar_socket(&self) -> Result<UnixStream, ErrorSocket> {
+        let euid = nix::unistd::geteuid().as_raw();
+        comprobar_propiedad_previa(&self.ruta, euid)?;
+        let flujo =
+            match tokio::time::timeout(self.plazos.conexion, UnixStream::connect(&self.ruta)).await
+            {
+                Ok(Ok(flujo)) => flujo,
+                Ok(Err(error)) => return Err(ErrorSocket::Io(error)),
+                Err(_) => {
+                    return Err(ErrorSocket::Io(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "plazo agotado",
+                    )))
+                }
+            };
+        // Lo comprobado antes podía cambiar entre medias (el socket se
+        // sustituye): quien está al otro lado tiene que ser este usuario.
+        match flujo.peer_cred() {
+            Ok(credenciales) if credenciales.uid() == euid => Ok(flujo),
+            _ => Err(ErrorSocket::NoConfiable),
         }
     }
 }
@@ -1254,6 +1655,7 @@ fn arranque_desactivado() -> bool {
 }
 
 /// La clave de `MAGI_AGENTE_CLAVE`: sin espacios alrededor y sin valor vacío.
+/// Solo la lee; ver `tomar_clave_del_entorno` para quitarla del entorno.
 #[must_use]
 pub fn clave_de_entorno() -> Option<Secreto> {
     let crudo = Zeroizing::new(std::env::var_os(VARIABLE_CLAVE)?.into_string().ok()?);
@@ -1265,6 +1667,15 @@ pub fn clave_de_entorno() -> Option<Secreto> {
     }
 }
 
+/// Lee la clave y la quita del entorno del proceso: ningún proceso hijo (la
+/// búsqueda en el llavero, el servidor que se arranca) la hereda, tenga el
+/// entorno que tenga. Antes de crear hilos.
+fn tomar_clave_del_entorno() -> Option<Secreto> {
+    let clave = clave_de_entorno();
+    std::env::remove_var(VARIABLE_CLAVE);
+    clave
+}
+
 // ----------------------------------------------------------------- pruebas
 
 /// Un servidor de la puerta falso para las pruebas unitarias del cliente, del
@@ -1273,6 +1684,7 @@ pub fn clave_de_entorno() -> Option<Secreto> {
 #[cfg(test)]
 pub(crate) mod servidor_falso {
     use super::*;
+    use std::os::unix::fs::PermissionsExt as _;
     use std::sync::atomic::AtomicUsize;
     use tokio::io::AsyncBufReadExt as _;
     use tokio::net::UnixListener;
@@ -1328,10 +1740,15 @@ pub(crate) mod servidor_falso {
 
     /// Un directorio corto para el socket (el límite es ~108 bytes).
     pub(crate) fn directorio_corto() -> tempfile::TempDir {
-        tempfile::Builder::new()
+        let dir = tempfile::Builder::new()
             .prefix("mpf")
             .tempdir()
-            .expect("directorio temporal")
+            .expect("directorio temporal");
+        // Como la carpeta de la puerta de verdad: 700 (el cliente no habla con
+        // un socket en una carpeta que otros pueden tocar).
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("permisos de la carpeta de prueba");
+        dir
     }
 
     /// Arranca un servidor falso. `saludo` es lo que contesta al `Hola`
@@ -1369,6 +1786,10 @@ pub(crate) mod servidor_falso {
         manejador: Manejador,
     ) {
         let listener = UnixListener::bind(ruta).expect("socket de prueba");
+        // Como el de la puerta de verdad: 600 (el cliente no habla con un
+        // socket que otros pueden tocar).
+        std::fs::set_permissions(ruta, std::fs::Permissions::from_mode(0o600))
+            .expect("permisos del socket de prueba");
         tokio::spawn(async move {
             loop {
                 let Ok((flujo, _)) = listener.accept().await else {
@@ -1443,6 +1864,7 @@ pub(crate) mod servidor_falso {
             respuesta: Duration::from_secs(3),
             llavero: Duration::from_millis(300),
             arranque: Duration::from_secs(2),
+            servidor_ocupado: Duration::from_millis(300),
         })
     }
 }
@@ -1452,6 +1874,7 @@ mod pruebas {
     use super::servidor_falso::*;
     use super::*;
     use magi_nucleo::llavero::LlaveroEnMemoria;
+    use std::os::unix::fs::PermissionsExt as _;
     use zeroize::Zeroizing;
 
     /// El manejador de las lecturas simples: `Hosts` → `ListaHosts`.
@@ -1510,6 +1933,7 @@ mod pruebas {
         let dir = directorio_corto();
         let ruta = dir.path().join("muerto.sock");
         drop(std::os::unix::net::UnixListener::bind(&ruta).unwrap());
+        std::fs::set_permissions(&ruta, std::fs::Permissions::from_mode(0o600)).unwrap();
         let puerta = Puerta::nueva(ruta, Some(clave_de_prueba()), ClientePuerta::Cli);
         let error = puerta.pedir(Peticion::Hosts).await.unwrap_err();
         assert_eq!(error.codigo_texto(), CODIGO_SERVIDOR_NO_DISPONIBLE);
@@ -1827,6 +2251,14 @@ mod pruebas {
         assert!(inicio.elapsed() < Duration::from_secs(3));
         assert_eq!(error.codigo_texto(), CODIGO_SERVIDOR_NO_DISPONIBLE);
         assert!(error.mensaje().contains("no respondió a tiempo"), "{error}");
+        // La petición ya salió: no se invita a repetirla sin mirar antes.
+        assert!(
+            error.mensaje().contains(
+                "la petición pudo llegar a ejecutarse: comprueba el host antes de repetirla"
+            ),
+            "{error}"
+        );
+        assert!(!error.mensaje().contains("repite la petición"), "{error}");
         let conexion = puerta.conexion.lock().await.clone().unwrap();
         assert!(
             conexion.pendientes.lock().unwrap().is_empty(),
@@ -2151,6 +2583,659 @@ mod pruebas {
             .await
             .unwrap_err();
         assert!(!format!("{error:?} {error}").contains("magi_ag_"));
+    }
+
+    // ------------------------------------------- el socket es de quien dice
+
+    /// Un cliente que cuenta cuántas veces intenta arrancar el servidor, hacia
+    /// `ruta`, con la clave de las pruebas.
+    fn cliente_hacia(ruta: PathBuf) -> (Puerta, Arc<AtomicU64>) {
+        let arranques = Arc::new(AtomicU64::new(0));
+        let contador = Arc::clone(&arranques);
+        let puerta = Puerta::nueva(ruta, Some(clave_de_prueba()), ClientePuerta::Mcp)
+            .con_plazos(Plazos {
+                conexion: Duration::from_secs(2),
+                saludo: Duration::from_secs(2),
+                respuesta: Duration::from_secs(3),
+                llavero: Duration::from_millis(300),
+                arranque: Duration::from_millis(300),
+                servidor_ocupado: Duration::from_millis(300),
+            })
+            .con_arranque(Arc::new(move || {
+                contador.fetch_add(1, Ordering::SeqCst);
+            }));
+        (puerta, arranques)
+    }
+
+    /// Lo que debe pasar con un socket en el que no se confía: error claro, ni
+    /// una conexión, ni el `Hola` (que lleva la clave), ni un arranque.
+    async fn debe_rechazarse(puerta: &Puerta, arranques: &AtomicU64, falso: &Falso) {
+        let error = puerta.pedir(Peticion::Hosts).await.unwrap_err();
+        assert_eq!(error.codigo_texto(), CODIGO_SERVIDOR_NO_DISPONIBLE);
+        assert!(
+            error
+                .mensaje()
+                .contains("el socket de la puerta no es de confianza (propietario o permisos)"),
+            "{error}"
+        );
+        assert!(falso.saludos().is_empty(), "se mandó el Hola con la clave");
+        assert!(falso.peticiones().is_empty());
+        assert_eq!(falso.conexiones.load(Ordering::SeqCst), 0, "ni se conectó");
+        assert_eq!(arranques.load(Ordering::SeqCst), 0, "no se arranca nada");
+    }
+
+    #[tokio::test]
+    async fn un_socket_en_una_carpeta_abierta_no_recibe_ni_la_clave() {
+        let falso = arrancar(bienvenida(), responde_hosts());
+        let carpeta = falso.ruta.parent().unwrap().to_path_buf();
+        std::fs::set_permissions(&carpeta, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let (puerta, arranques) = cliente_hacia(falso.ruta.clone());
+        debe_rechazarse(&puerta, &arranques, &falso).await;
+        // Con 750 tampoco (el grupo): solo el dueño.
+        std::fs::set_permissions(&carpeta, std::fs::Permissions::from_mode(0o750)).unwrap();
+        debe_rechazarse(&puerta, &arranques, &falso).await;
+        // Y con 700 sí: la misma puerta ya vale.
+        std::fs::set_permissions(&carpeta, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(
+            puerta.pedir(Peticion::Hosts).await.unwrap().texto,
+            "web-01 · mirar"
+        );
+    }
+
+    #[tokio::test]
+    async fn un_socket_con_permisos_para_otros_no_recibe_ni_la_clave() {
+        let falso = arrancar(bienvenida(), responde_hosts());
+        let (puerta, arranques) = cliente_hacia(falso.ruta.clone());
+        for modo in [0o666, 0o660, 0o606] {
+            std::fs::set_permissions(&falso.ruta, std::fs::Permissions::from_mode(modo)).unwrap();
+            debe_rechazarse(&puerta, &arranques, &falso).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn una_carpeta_que_es_un_enlace_simbolico_no_recibe_ni_la_clave() {
+        // El socket de verdad está en una carpeta 777 y la de la puerta es un
+        // enlace a ella: el último componente es un enlace.
+        let falso = arrancar(bienvenida(), responde_hosts());
+        let real = falso.ruta.parent().unwrap().to_path_buf();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let fuera = directorio_corto();
+        let enlace = fuera.path().join("magi-agentes");
+        std::os::unix::fs::symlink(&real, &enlace).unwrap();
+        let (puerta, arranques) = cliente_hacia(enlace.join("p.sock"));
+        debe_rechazarse(&puerta, &arranques, &falso).await;
+        // Aunque la carpeta de verdad fuera 700: un enlace es un enlace.
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o700)).unwrap();
+        debe_rechazarse(&puerta, &arranques, &falso).await;
+    }
+
+    #[tokio::test]
+    async fn un_socket_que_es_un_enlace_simbolico_no_recibe_ni_la_clave() {
+        let falso = arrancar(bienvenida(), responde_hosts());
+        let fuera = directorio_corto();
+        let enlace = fuera.path().join("agentes.sock");
+        std::os::unix::fs::symlink(&falso.ruta, &enlace).unwrap();
+        let (puerta, arranques) = cliente_hacia(enlace);
+        debe_rechazarse(&puerta, &arranques, &falso).await;
+    }
+
+    #[tokio::test]
+    async fn un_fichero_que_no_es_un_socket_no_se_toma_por_la_puerta() {
+        let dir = directorio_corto();
+        let ruta = dir.path().join("p.sock");
+        std::fs::write(&ruta, b"no soy un socket").unwrap();
+        std::fs::set_permissions(&ruta, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let (puerta, arranques) = cliente_hacia(ruta);
+        let error = puerta.pedir(Peticion::Hosts).await.unwrap_err();
+        assert!(error.mensaje().contains("no es de confianza"), "{error}");
+        assert_eq!(arranques.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn la_comprobacion_de_propiedad_distingue_ausencia_de_desconfianza() {
+        // Lo que no existe es un servidor parado (puede arrancarse), no un
+        // socket en el que no se confía.
+        let dir = directorio_corto();
+        assert!(matches!(
+            comprobar_propiedad_previa(&dir.path().join("no-hay.sock"), nix::unistd::geteuid().as_raw()),
+            Err(ErrorSocket::Io(e)) if e.kind() == io::ErrorKind::NotFound
+        ));
+        assert!(matches!(
+            comprobar_propiedad_previa(
+                &dir.path().join("no/hay/nada.sock"),
+                nix::unistd::geteuid().as_raw()
+            ),
+            Err(ErrorSocket::Io(_))
+        ));
+        // Un dueño distinto del nuestro no vale, aunque los permisos sean 700 y 600.
+        let falso = arrancar(bienvenida(), mudo());
+        let otro = nix::unistd::geteuid().as_raw().wrapping_add(1);
+        assert!(matches!(
+            comprobar_propiedad_previa(&falso.ruta, otro),
+            Err(ErrorSocket::NoConfiable)
+        ));
+        assert!(comprobar_propiedad_previa(&falso.ruta, nix::unistd::geteuid().as_raw()).is_ok());
+    }
+
+    // ------------------------------------- no se lanza otro servidor vivo
+
+    #[tokio::test]
+    async fn con_un_servidor_vivo_y_sin_puerta_no_se_lanza_otro() {
+        let dir = directorio_corto();
+        let (puerta, arranques) = cliente_hacia(dir.path().join("p.sock"));
+        let puerta = puerta.con_servidor_vivo(Arc::new(|| true));
+        let inicio = std::time::Instant::now();
+        let error = puerta.pedir(Peticion::Hosts).await.unwrap_err();
+        assert!(inicio.elapsed() < Duration::from_secs(2), "tardó demasiado");
+        assert_eq!(error.codigo_texto(), CODIGO_SERVIDOR_NO_DISPONIBLE);
+        assert!(
+            error.mensaje().contains(
+                "hay un servidor de MAGI sin puerta para agentes (¿de otra versión?): ábrelo y actualízalo"
+            ),
+            "{error}"
+        );
+        assert!(!error.mensaje().contains("no está en marcha"), "{error}");
+        assert_eq!(
+            arranques.load(Ordering::SeqCst),
+            0,
+            "no lanza otro servidor"
+        );
+        // Y cada llamada igual: sin procesos ni esperas de 5 s.
+        puerta.pedir(Peticion::Hosts).await.unwrap_err();
+        assert_eq!(arranques.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn un_servidor_vivo_que_abre_la_puerta_enseguida_se_encuentra_sin_lanzar_otro() {
+        // Arrancando: tiene el lock pero la puerta aparece unos instantes después.
+        let falso = preparar();
+        let (puerta, arranques) = cliente_hacia(falso.ruta.clone());
+        let puerta = puerta.con_servidor_vivo(Arc::new(|| true));
+        {
+            let ruta = falso.ruta.clone();
+            let recibidos = Arc::clone(&falso.recibidos);
+            let conexiones = Arc::clone(&falso.conexiones);
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                servir(&ruta, recibidos, conexiones, bienvenida(), responde_hosts());
+            });
+        }
+        assert_eq!(
+            puerta.pedir(Peticion::Hosts).await.unwrap().texto,
+            "web-01 · mirar"
+        );
+        assert_eq!(arranques.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn sin_servidor_vivo_se_arranca_como_siempre() {
+        let dir = directorio_corto();
+        let (puerta, arranques) = cliente_hacia(dir.path().join("p.sock"));
+        let puerta = puerta.con_servidor_vivo(Arc::new(|| false));
+        let error = puerta.pedir(Peticion::Hosts).await.unwrap_err();
+        assert!(error.mensaje().contains("no está en marcha"), "{error}");
+        assert_eq!(arranques.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn el_lock_del_servidor_decide_si_hay_servidor_vivo() {
+        // La misma comprobación que usa `desde_entorno` (`lock_libre`).
+        let dir = directorio_corto();
+        let ruta_lock = dir.path().join("servidor.lock");
+        let vivo = {
+            let ruta_lock = ruta_lock.clone();
+            move || !crate::cliente::lock_libre(&ruta_lock)
+        };
+        assert!(!vivo(), "sin fichero de lock, nadie lo tiene");
+        let fichero = std::fs::File::create(&ruta_lock).unwrap();
+        let guardia = nix::fcntl::Flock::lock(fichero, nix::fcntl::FlockArg::LockExclusiveNonblock)
+            .unwrap_or_else(|(_, error)| panic!("lock de prueba: {error}"));
+        assert!(vivo(), "con el lock tomado hay un servidor");
+        drop(guardia);
+        assert!(!vivo(), "soltado, ya no");
+    }
+
+    // ------------------------------------ una orden cortada no es un éxito
+
+    fn responde_resultado(
+        estado: EstadoPeticion,
+        texto: &str,
+        datos: Value,
+        codigo: Option<i32>,
+    ) -> Manejador {
+        let texto = texto.to_string();
+        Arc::new(move |mensaje| match mensaje {
+            MensajePuertaCliente::Ejecutar { id, .. }
+            | MensajePuertaCliente::LanzarSnippet { id, .. }
+            | MensajePuertaCliente::Esperar { id, .. }
+            | MensajePuertaCliente::EscribirFichero { id, .. } => {
+                vec![Reaccion::Enviar(MensajePuertaServidor::Resultado {
+                    id: *id,
+                    peticion: 5,
+                    estado,
+                    texto: texto.clone(),
+                    datos: datos.clone(),
+                    codigo_salida: codigo,
+                })]
+            }
+            _ => Vec::new(),
+        })
+    }
+
+    fn ejecutar_ls() -> Peticion {
+        Peticion::Ejecutar {
+            host: "web-01".into(),
+            orden: Some("ls".into()),
+            argv: None,
+            sudo: false,
+            plazo_seg: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn una_orden_hecha_sin_codigo_de_salida_es_un_fallo() {
+        let texto = "MAGI cortó la lectura de la orden a los 900 ms";
+        let falso = arrancar(
+            bienvenida(),
+            responde_resultado(EstadoPeticion::Hecha, texto, Value::Null, None),
+        );
+        let puerta = cliente(&falso, ClientePuerta::Cli);
+        let ejecutar = puerta.pedir(ejecutar_ls()).await.unwrap();
+        assert_eq!(ejecutar.estado, EstadoPeticion::Fallida);
+        assert_eq!(ejecutar.desenlace(false), Desenlace::Fallo);
+        assert_eq!(ejecutar.codigo_estable().as_deref(), Some("fallo_remoto"));
+        assert_eq!(ejecutar.texto_de_error(), texto);
+        let snippet = puerta
+            .pedir(Peticion::LanzarSnippet {
+                nombre: "desplegar".into(),
+                host: "web-01".into(),
+                variables: BTreeMap::new(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(snippet.desenlace(false), Desenlace::Fallo);
+        // Lo que no es una orden sigue siendo un éxito sin código.
+        let escritura = puerta
+            .pedir(Peticion::EscribirFichero {
+                host: "web-01".into(),
+                ruta: "/etc/x".into(),
+                contenido: "a".into(),
+                crear: true,
+            })
+            .await
+            .unwrap();
+        assert_eq!(escritura.desenlace(false), Desenlace::Hecho);
+        // Y `esperar`, que ya no sabe qué era la petición, la reconoce por la
+        // forma de lo que devuelve una orden.
+        let sin_forma = puerta
+            .pedir(Peticion::Esperar { peticion: 5 })
+            .await
+            .unwrap();
+        assert_eq!(sin_forma.desenlace(false), Desenlace::Hecho);
+    }
+
+    #[tokio::test]
+    async fn esperar_una_orden_cortada_tambien_es_un_fallo() {
+        let datos = json!({
+            "salida": "…", "salida_error": "", "codigo": null, "duracion_ms": 900,
+            "truncado": true, "tapados": 0, "neutralizados": 0
+        });
+        let falso = arrancar(
+            bienvenida(),
+            responde_resultado(EstadoPeticion::Hecha, "MAGI cortó la lectura", datos, None),
+        );
+        let puerta = cliente(&falso, ClientePuerta::Cli);
+        let respuesta = puerta
+            .pedir(Peticion::Esperar { peticion: 5 })
+            .await
+            .unwrap();
+        assert_eq!(respuesta.desenlace(false), Desenlace::Fallo);
+        let contenido = respuesta.contenido(false);
+        assert_eq!(contenido["estado"], "fallida");
+        assert_eq!(contenido["codigo"], "fallo_remoto");
+    }
+
+    #[tokio::test]
+    async fn una_orden_hecha_con_codigo_de_salida_sigue_siendo_un_exito() {
+        let falso = arrancar(
+            bienvenida(),
+            responde_resultado(EstadoPeticion::Hecha, "listo", Value::Null, Some(2)),
+        );
+        let puerta = cliente(&falso, ClientePuerta::Cli);
+        let respuesta = puerta.pedir(ejecutar_ls()).await.unwrap();
+        assert_eq!(respuesta.desenlace(false), Desenlace::Hecho);
+        assert_eq!(respuesta.codigo_salida, Some(2));
+    }
+
+    #[tokio::test]
+    async fn ejecutar_lleva_la_orden_como_texto_o_como_lista_no_las_dos_ni_ninguna() {
+        let falso = arrancar(bienvenida(), mudo());
+        let puerta = cliente(&falso, ClientePuerta::Mcp);
+        for (orden, argv) in [
+            (Some("ls".to_string()), Some(vec!["ls".to_string()])),
+            (None, None),
+        ] {
+            let error = puerta
+                .pedir(Peticion::Ejecutar {
+                    host: "web-01".into(),
+                    orden,
+                    argv,
+                    sudo: false,
+                    plazo_seg: None,
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(error.codigo(), Some(CodigoError::PeticionInvalida));
+            assert!(error.mensaje().contains("`orden`"), "{error}");
+            assert!(error.mensaje().contains("`argv`"), "{error}");
+        }
+        assert!(falso.saludos().is_empty(), "ni se conectó");
+    }
+
+    // --------------------------------- una línea a medias no se repite
+
+    #[tokio::test]
+    async fn una_peticion_que_llego_a_medias_no_se_repite_en_otra_conexion() {
+        // El servidor lee un trozo de la línea y cierra: el cliente no puede
+        // saber si lo que quedó en el servidor se procesará (`LinesCodec` da
+        // por buena al final del flujo la última línea aunque le falte el
+        // salto). Nunca se repite: una sola conexión, y el error lo dice.
+        let dir = directorio_corto();
+        let ruta = dir.path().join("p.sock");
+        let escuchador = tokio::net::UnixListener::bind(&ruta).unwrap();
+        std::fs::set_permissions(&ruta, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let conexiones = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        {
+            let conexiones = Arc::clone(&conexiones);
+            tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+                while let Ok((mut flujo, _)) = escuchador.accept().await {
+                    conexiones.fetch_add(1, Ordering::SeqCst);
+                    let mut linea_hola = Vec::new();
+                    let mut byte = [0u8; 1];
+                    while flujo.read_exact(&mut byte).await.is_ok() {
+                        if byte[0] == b'\n' {
+                            break;
+                        }
+                        linea_hola.push(byte[0]);
+                    }
+                    let bienvenida = codificar(&bienvenida()).unwrap();
+                    let _ = flujo.write_all(format!("{bienvenida}\n").as_bytes()).await;
+                    // Un trozo de la línea siguiente y fuera.
+                    let mut trozo = vec![0u8; 64 * 1024];
+                    let _ = flujo.read_exact(&mut trozo).await;
+                    drop(flujo);
+                }
+            });
+        }
+        let puerta =
+            Puerta::nueva(ruta, Some(clave_de_prueba()), ClientePuerta::Cli).con_plazos(Plazos {
+                conexion: Duration::from_secs(2),
+                saludo: Duration::from_secs(2),
+                respuesta: Duration::from_secs(3),
+                ..Plazos::default()
+            });
+        let error = puerta
+            .pedir(Peticion::EscribirFichero {
+                host: "web-01".into(),
+                ruta: "/etc/ejemplo.conf".into(),
+                contenido: "a".repeat(900 * 1024),
+                crear: true,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(error.codigo_texto(), CODIGO_SERVIDOR_NO_DISPONIBLE);
+        assert!(
+            error
+                .mensaje()
+                .contains("comprueba antes si llegó a hacerse"),
+            "{error}"
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            conexiones.load(Ordering::SeqCst),
+            1,
+            "se repitió una petición que ya había empezado a salir"
+        );
+    }
+
+    // ----------------------------------------- PideLlavero acotado
+
+    /// Un llavero que cuenta cuántas búsquedas hay, cuántas a la vez como
+    /// máximo y cuántas en total, y que tarda `espera` en cada una.
+    #[derive(Default)]
+    struct LlaveroContador {
+        espera: Duration,
+        ahora: std::sync::atomic::AtomicUsize,
+        maximo: std::sync::atomic::AtomicUsize,
+        total: std::sync::atomic::AtomicUsize,
+    }
+
+    impl LlaveroHost for LlaveroContador {
+        fn guardar_contrasena(&self, _: &str, _: &str, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn recuperar_contrasena(
+            &self,
+            _host: &str,
+            _usuario: &str,
+        ) -> Result<Option<Zeroizing<String>>, String> {
+            self.total.fetch_add(1, Ordering::SeqCst);
+            let ahora = self.ahora.fetch_add(1, Ordering::SeqCst) + 1;
+            self.maximo.fetch_max(ahora, Ordering::SeqCst);
+            std::thread::sleep(self.espera);
+            self.ahora.fetch_sub(1, Ordering::SeqCst);
+            Ok(Some(Zeroizing::new("contrasena-de-prueba".into())))
+        }
+    }
+
+    /// Un servidor que, al recibir una lectura, pide al llavero cada una de
+    /// `peticiones` (id, host, usuario) y, cuando el cliente las ha contestado
+    /// todas, responde a la lectura.
+    fn pide_llavero_varias(peticiones: Vec<(u64, String, String)>) -> Manejador {
+        let pendiente: Arc<MutexStd<Option<u64>>> = Arc::new(MutexStd::new(None));
+        let contestadas = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let total = peticiones.len();
+        Arc::new(move |mensaje| match mensaje {
+            MensajePuertaCliente::LeerFichero { id, .. } => {
+                *pendiente.lock().unwrap() = Some(*id);
+                peticiones
+                    .iter()
+                    .map(|(peticion, host, usuario)| {
+                        Reaccion::Enviar(MensajePuertaServidor::PideLlavero {
+                            peticion: *peticion,
+                            host: host.clone(),
+                            usuario: usuario.clone(),
+                        })
+                    })
+                    .collect()
+            }
+            MensajePuertaCliente::Llavero { .. } => {
+                if contestadas.fetch_add(1, Ordering::SeqCst) + 1 == total {
+                    let id = pendiente.lock().unwrap().expect("había una lectura");
+                    vec![Reaccion::Enviar(MensajePuertaServidor::Fichero {
+                        id,
+                        texto: "contestadas todas".into(),
+                        datos: Value::Null,
+                    })]
+                } else {
+                    Vec::new()
+                }
+            }
+            _ => Vec::new(),
+        })
+    }
+
+    fn contrasenas_entregadas(falso: &Falso) -> usize {
+        falso
+            .peticiones()
+            .iter()
+            .filter(|m| {
+                matches!(
+                    m,
+                    MensajePuertaCliente::Llavero {
+                        contrasena: Some(_),
+                        ..
+                    }
+                )
+            })
+            .count()
+    }
+
+    #[tokio::test]
+    async fn tres_mil_peticiones_de_llavero_no_pasan_de_dos_busquedas_a_la_vez() {
+        let peticiones: Vec<(u64, String, String)> = (0..3000)
+            .map(|i| (i, format!("host-{i}"), "usuario".to_string()))
+            .collect();
+        let falso = arrancar(bienvenida(), pide_llavero_varias(peticiones));
+        let llavero = Arc::new(LlaveroContador {
+            espera: Duration::from_millis(40),
+            ..LlaveroContador::default()
+        });
+        let puerta = cliente(&falso, ClientePuerta::Mcp)
+            .con_llavero(Arc::clone(&llavero) as Arc<dyn LlaveroHost>);
+        // Responde a la lectura cuando le han contestado las 3000, sin colgarse.
+        let respuesta = puerta.pedir(lectura()).await.unwrap();
+        assert_eq!(respuesta.texto, "contestadas todas");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let maximo = llavero.maximo.load(Ordering::SeqCst);
+        let total = llavero.total.load(Ordering::SeqCst);
+        assert!(
+            maximo <= LLAVERO_CONCURRENTES,
+            "hubo {maximo} búsquedas a la vez"
+        );
+        assert!(total >= 1, "ni una búsqueda");
+        assert!(total <= LLAVERO_POR_MINUTO, "se atendieron {total}");
+        // Lo demás se contestó «sin contraseña», una por petición.
+        assert_eq!(contrasenas_entregadas(&falso), total);
+    }
+
+    #[tokio::test]
+    async fn solo_se_atiende_el_llavero_con_una_peticion_propia_en_vuelo() {
+        // El servidor contesta a la lectura y, ya sin nada en vuelo, pide una
+        // contraseña: un servidor que la pide sin que se le haya pedido nada.
+        let manejador: Manejador = Arc::new(|mensaje| match mensaje {
+            MensajePuertaCliente::LeerFichero { id, .. } => vec![
+                Reaccion::Enviar(MensajePuertaServidor::Fichero {
+                    id: *id,
+                    texto: "hecho".into(),
+                    datos: Value::Null,
+                }),
+                Reaccion::Enviar(MensajePuertaServidor::PideLlavero {
+                    peticion: 9,
+                    host: "db-01".into(),
+                    usuario: "usuario".into(),
+                }),
+            ],
+            _ => Vec::new(),
+        });
+        let falso = arrancar(bienvenida(), manejador);
+        let llavero = Arc::new(LlaveroContador::default());
+        let puerta = cliente(&falso, ClientePuerta::Mcp)
+            .con_llavero(Arc::clone(&llavero) as Arc<dyn LlaveroHost>);
+        puerta.pedir(lectura()).await.unwrap();
+        let limite = std::time::Instant::now() + Duration::from_secs(3);
+        while contrasena_recibida(&falso).is_none() {
+            assert!(
+                std::time::Instant::now() < limite,
+                "no se contestó al llavero"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            contrasena_recibida(&falso),
+            Some(None),
+            "se entregó una contraseña sin petición"
+        );
+        assert_eq!(
+            llavero.total.load(Ordering::SeqCst),
+            0,
+            "ni se tocó el llavero"
+        );
+    }
+
+    #[tokio::test]
+    async fn un_host_o_un_usuario_que_no_se_pueden_buscar_no_llegan_al_llavero() {
+        let malos: Vec<(u64, String, String)> = vec![
+            (1, String::new(), "usuario".into()),
+            (2, "db-01".into(), String::new()),
+            (3, "x".repeat(256), "usuario".into()),
+            (4, "db-01".into(), "u".repeat(256)),
+            (5, "db\n01".into(), "usuario".into()),
+            (6, "db-01".into(), "usu\u{0}ario".into()),
+            (7, "--help".into(), "usuario".into()),
+            (8, "db-01".into(), "-x".into()),
+            // Los dos límites que sí valen: 255 bytes.
+            (9, "x".repeat(255), "u".repeat(255)),
+        ];
+        let falso = arrancar(bienvenida(), pide_llavero_varias(malos));
+        let llavero = Arc::new(LlaveroContador::default());
+        let puerta = cliente(&falso, ClientePuerta::Mcp)
+            .con_llavero(Arc::clone(&llavero) as Arc<dyn LlaveroHost>);
+        puerta.pedir(lectura()).await.unwrap();
+        assert_eq!(
+            llavero.total.load(Ordering::SeqCst),
+            1,
+            "solo la de 255 bytes"
+        );
+        assert_eq!(contrasenas_entregadas(&falso), 1);
+        assert!(falso.peticiones().iter().any(|m| matches!(
+            m,
+            MensajePuertaCliente::Llavero {
+                peticion: 9,
+                contrasena: Some(_)
+            }
+        )));
+    }
+
+    #[tokio::test]
+    async fn un_llavero_colgado_sigue_contando_como_busqueda_viva() {
+        // El plazo abandona la espera pero no el hilo: mientras el llavero siga
+        // bloqueado, no se abre otra búsqueda encima.
+        let peticiones: Vec<(u64, String, String)> = (0..5)
+            .map(|i| (i, format!("host-{i}"), "usuario".to_string()))
+            .collect();
+        let falso = arrancar(bienvenida(), pide_llavero_varias(peticiones));
+        let llavero = Arc::new(LlaveroContador {
+            espera: Duration::from_millis(800),
+            ..LlaveroContador::default()
+        });
+        let puerta = cliente(&falso, ClientePuerta::Mcp)
+            .con_topes_de_llavero(1, 30)
+            .con_llavero(Arc::clone(&llavero) as Arc<dyn LlaveroHost>);
+        puerta.pedir(lectura()).await.unwrap();
+        assert_eq!(llavero.total.load(Ordering::SeqCst), 1);
+        assert_eq!(llavero.maximo.load(Ordering::SeqCst), 1);
+        // La del plazo (300 ms) se contestó sin contraseña aunque el hilo siga.
+        assert_eq!(contrasenas_entregadas(&falso), 0);
+    }
+
+    #[tokio::test]
+    async fn el_llavero_tiene_un_tope_por_minuto() {
+        let peticiones: Vec<(u64, String, String)> = (0..10)
+            .map(|i| (i, format!("host-{i}"), "usuario".to_string()))
+            .collect();
+        let falso = arrancar(bienvenida(), pide_llavero_varias(peticiones));
+        let llavero = Arc::new(LlaveroContador::default());
+        let puerta = cliente(&falso, ClientePuerta::Mcp)
+            .con_topes_de_llavero(100, 3)
+            .con_llavero(Arc::clone(&llavero) as Arc<dyn LlaveroHost>);
+        puerta.pedir(lectura()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(llavero.total.load(Ordering::SeqCst), 3);
+        assert_eq!(contrasenas_entregadas(&falso), 3);
+    }
+
+    #[tokio::test]
+    async fn la_linea_de_ordenes_no_toca_el_llavero_ni_gasta_sus_topes() {
+        let peticiones: Vec<(u64, String, String)> = (0..40)
+            .map(|i| (i, format!("host-{i}"), "usuario".to_string()))
+            .collect();
+        let falso = arrancar(bienvenida(), pide_llavero_varias(peticiones));
+        let puerta = cliente(&falso, ClientePuerta::Cli);
+        puerta.pedir(lectura()).await.unwrap();
+        assert_eq!(contrasenas_entregadas(&falso), 0);
     }
 
     // -------------------------------------------- lo que se hace con ellas

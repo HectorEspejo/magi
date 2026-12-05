@@ -169,6 +169,53 @@ impl Entorno {
         comando.env_remove("MAGI_AGENTE_SIN_ARRANQUE");
         comando
     }
+
+    /// El lock del servidor, donde lo busca el binario.
+    pub fn ruta_lock(&self) -> PathBuf {
+        let carpeta = self.raiz.join("r").join("magi");
+        std::fs::create_dir_all(&carpeta).unwrap();
+        carpeta.join("servidor.lock")
+    }
+
+    /// ¿Existe algún `servidor.log.*` bajo la carpeta de estado? Solo lo crea
+    /// quien lanza el servidor: si no existe, nadie lo lanzó.
+    pub fn hay_log_de_servidor(&self) -> bool {
+        fn buscar(carpeta: &Path) -> bool {
+            let Ok(entradas) = std::fs::read_dir(carpeta) else {
+                return false;
+            };
+            entradas.flatten().any(|entrada| {
+                let ruta = entrada.path();
+                if ruta.is_dir() {
+                    buscar(&ruta)
+                } else {
+                    entrada
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with("servidor.log")
+                }
+            })
+        }
+        buscar(&self.raiz.join("e"))
+    }
+}
+
+/// Cómo se coloca el socket de la puerta falsa: la normal (la que haría el
+/// servidor de verdad: carpeta 700 y socket 600) o una que un cliente no
+/// debería creerse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Disposicion {
+    /// Carpeta 700 y socket 600, del mismo usuario.
+    Normal,
+    /// La carpeta `magi-agentes` es un directorio con permisos 777.
+    CarpetaAbierta,
+    /// La carpeta `magi-agentes` es un enlace simbólico a otro directorio
+    /// (que es un 777 donde cualquiera pudo dejar el socket).
+    CarpetaEnlazada,
+    /// El socket tiene permisos 666.
+    SocketAbierto,
+    /// `agentes.sock` es un enlace simbólico a un socket (600) de otro sitio.
+    SocketEnlazado,
 }
 
 /// Lo que la puerta falsa ha visto.
@@ -192,10 +239,66 @@ impl PuertaFalsa {
         saludo: MensajePuertaServidor,
         manejador: Manejador,
     ) -> Self {
-        let carpeta = entorno.ruta_socket.parent().unwrap();
-        std::fs::create_dir_all(carpeta).unwrap();
-        std::fs::set_permissions(carpeta, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let listener = UnixListener::bind(&entorno.ruta_socket).expect("socket de la puerta falsa");
+        Self::arrancar_con(entorno, saludo, manejador, Disposicion::Normal)
+    }
+
+    /// Como [`Self::arrancar`], con el socket colocado como diga `disposicion`.
+    pub fn arrancar_con(
+        entorno: &Entorno,
+        saludo: MensajePuertaServidor,
+        manejador: Manejador,
+        disposicion: Disposicion,
+    ) -> Self {
+        let carpeta = entorno.ruta_socket.parent().unwrap().to_path_buf();
+        let modo = |ruta: &Path, modo: u32| {
+            std::fs::set_permissions(ruta, std::fs::Permissions::from_mode(modo)).unwrap();
+        };
+        // Dónde se enlaza de verdad el socket (ruta corta: el límite es ~108).
+        let real = entorno.raiz.join("q");
+        let listener = match disposicion {
+            Disposicion::Normal | Disposicion::SocketAbierto | Disposicion::CarpetaAbierta => {
+                std::fs::create_dir_all(&carpeta).unwrap();
+                modo(
+                    &carpeta,
+                    if disposicion == Disposicion::CarpetaAbierta {
+                        0o777
+                    } else {
+                        0o700
+                    },
+                );
+                let listener =
+                    UnixListener::bind(&entorno.ruta_socket).expect("socket de la puerta falsa");
+                modo(
+                    &entorno.ruta_socket,
+                    if disposicion == Disposicion::SocketAbierto {
+                        0o666
+                    } else {
+                        0o600
+                    },
+                );
+                listener
+            }
+            Disposicion::CarpetaEnlazada => {
+                std::fs::create_dir_all(&real).unwrap();
+                modo(&real, 0o777);
+                let listener = UnixListener::bind(real.join("agentes.sock"))
+                    .expect("socket de la puerta falsa");
+                modo(&real.join("agentes.sock"), 0o600);
+                std::os::unix::fs::symlink(&real, &carpeta).unwrap();
+                listener
+            }
+            Disposicion::SocketEnlazado => {
+                std::fs::create_dir_all(&carpeta).unwrap();
+                modo(&carpeta, 0o700);
+                std::fs::create_dir_all(&real).unwrap();
+                modo(&real, 0o700);
+                let listener =
+                    UnixListener::bind(real.join("s.sock")).expect("socket de la puerta falsa");
+                modo(&real.join("s.sock"), 0o600);
+                std::os::unix::fs::symlink(real.join("s.sock"), &entorno.ruta_socket).unwrap();
+                listener
+            }
+        };
         listener.set_nonblocking(true).unwrap();
         let registro = Arc::new(Registro::default());
         let parar = Arc::new(AtomicBool::new(false));

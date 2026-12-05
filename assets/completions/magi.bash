@@ -467,7 +467,7 @@ _magi() {
             return 0
             ;;
         magi__subcmd__agente__subcmd__escribir)
-            opts="-h --crear --json --help"
+            opts="-h --crear --vacio --json --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0

@@ -154,7 +154,8 @@ enum Comando {
     /// accion_servicio, lanzar_snippet, esperar y cancelar) sobre la puerta del
     /// servidor de sesiones, con la clave de MAGI_AGENTE_CLAVE. Lo que cambia
     /// algo espera tu aprobación en MAGI; el agente nunca ve claves ni
-    /// contraseñas. Por stdout solo sale JSON-RPC.
+    /// contraseñas. Por stdout solo sale JSON-RPC. Sin MAGI_AGENTE_CLAVE sale
+    /// con código 1 y dice cómo configurarla («magi agentes config»).
     Mcp,
     /// Usa los hosts de MAGI como un agente de IA, por la línea de órdenes.
     ///
@@ -165,7 +166,10 @@ enum Comando {
     /// Códigos de salida: 0, o el de la orden remota en «ejecutar» y «snippet»;
     /// 75 si la petición sigue pendiente o en curso (el número va en la salida
     /// de error: sigue con «esperar»); 77 si se deniega, se rechaza, caduca, se
-    /// cancela o se corta; 1 en errores de uso o de conexión.
+    /// cancela o se corta; 1 en errores de uso o de conexión. 75 y 77 también
+    /// pueden ser el código de la orden remota: entonces la salida de error lo
+    /// aclara («código de salida de la orden remota»), y con --json no hay
+    /// ambigüedad. Una orden que MAGI cortó sin código de salida sale con 1.
     Agente {
         #[command(subcommand)]
         orden: magi::agentes::cli::OrdenAgente,
@@ -544,14 +548,20 @@ fn atender_agentes(cli: &Cli, rutas: &Rutas) -> anyhow::Result<Option<i32>> {
     }
     match &cli.comando {
         Some(Comando::Mcp) => {
+            // Sin clave de agente no hay nada que servir: sale con 1 y dice cómo
+            // configurarla, sin arrancar el servidor MCP ni tocar el socket.
+            if magi::agentes::cliente_puerta::clave_de_entorno().is_none() {
+                eprint!("{}", magi::agentes::mcp::MENSAJE_SIN_CLAVE);
+                return Ok(Some(1));
+            }
             // `magi mcp` no abre log: stdout es solo JSON-RPC y lo que
             // devuelven las herramientas (datos de los hosts) no va a ningún
             // log; con un suscriptor, `RUST_LOG=debug` volcaría los mensajes
             // de `rmcp` enteros.
-            let runtime = tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()
-                .context("creando el runtime de tokio")?;
+            //
+            // La puerta se crea antes del runtime: toma la clave y la quita
+            // del entorno (ningún hijo, como el llavero, la hereda), y eso solo
+            // es seguro mientras el proceso no tiene más hilos.
             let puerta = std::sync::Arc::new(
                 magi::agentes::cliente_puerta::Puerta::desde_entorno(
                     rutas,
@@ -559,6 +569,10 @@ fn atender_agentes(cli: &Cli, rutas: &Rutas) -> anyhow::Result<Option<i32>> {
                 )
                 .con_llavero(magi::llavero::del_equipo(rutas)),
             );
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .context("creando el runtime de tokio")?;
             let resultado = runtime.block_on(magi::agentes::mcp::servir(puerta));
             // Sin esperar a stdin: una lectura pendiente no se cancela.
             runtime.shutdown_background();
@@ -571,11 +585,14 @@ fn atender_agentes(cli: &Cli, rutas: &Rutas) -> anyhow::Result<Option<i32>> {
             }
         }
         Some(Comando::Agente { orden }) => {
+            // Como en `magi mcp`: la puerta (y con ella, tomar la clave del
+            // entorno) antes de crear hilos.
+            let puerta = magi::agentes::cli::puerta_del_entorno(rutas);
             let runtime = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()
                 .context("creando el runtime de tokio")?;
-            let codigo = runtime.block_on(magi::agentes::cli::ejecutar(orden.clone(), rutas));
+            let codigo = runtime.block_on(magi::agentes::cli::ejecutar(orden.clone(), puerta));
             runtime.shutdown_background();
             Ok(Some(codigo))
         }

@@ -16,6 +16,19 @@
 //! `plazo_agotado` (o `host_inalcanzable` si fue abrir el canal), salvo el
 //! listado, que devuelve lo que ya tenía con `truncado`.
 //!
+//! **Un plazo en una operación ya iniciada retira el canal** (salvo que haya
+//! transferencias vivas en el host): un `sftp-server` bloqueado en un fichero
+//! de NFS o de FUSE colgado atiende una petición cada vez, así que todo lo que
+//! venga detrás (del agente o de la vista Archivos) esperaría 10 s y fallaría.
+//! Con el canal retirado, el siguiente intento abre uno limpio. Un canal
+//! cortado por un paquete desmedido del host (más de 4 MiB de una vez: ver
+//! `sftp::FlujoAcotado`) también se retira, con su propio error.
+//!
+//! Un host que acaba de fallar de una forma que no cambia sola (no responde,
+//! huella o frase sin aceptar, sin credenciales) no se vuelve a intentar
+//! durante 30 s (`puerta_herramientas::TTL_FALLO`): el cerrojo de conexión del
+//! host no queda ocupado por un agente que reintenta sin pausa.
+//!
 //! La herramienta puede cancelarse en cualquier `await` (el plazo de la puerta
 //! o el cierre de la conexión del agente): lo único que se abre aparte del
 //! canal compartido es un manejador de directorio o de fichero del canal raw
@@ -32,10 +45,11 @@
 //! [`MAX_ENTRADAS_EXPLORADAS`] o hasta que se acabe el plazo: así la lista es
 //! determinista para un directorio normal y un directorio de un millón de
 //! entradas no agota la memoria ni el plazo. Si el host no anuncia la
-//! extensión no hay canal raw y se usa `SftpSession::read_dir`, que lee todo
-//! el directorio antes de entregarlo: el plazo de 10 s lo acota en tiempo,
-//! pero no en memoria (limitación conocida; en la práctica solo los hosts sin
-//! OpenSSH).
+//! extensión no hay canal raw guardado, y `SftpSession::read_dir` leería el
+//! directorio entero antes de entregarlo (el plazo de 10 s lo acota en tiempo,
+//! no en memoria, y sin nada parcial): en ese caso se abre un canal raw solo
+//! para este listado (`explorar_con_canal_propio`) y se recorre igual; si no
+//! se abre a tiempo, se cae a `read_dir`.
 //!
 //! Los nombres, los dueños y los grupos son datos del host: cada uno pasa por
 //! `salida_para_agente` (invisibles, tapado, marcas falsas) y, antes, sus
@@ -63,22 +77,33 @@
 //!    de un carácter partido, que abren el tramo siguiente) y `bytes_devueltos`
 //!    del JSON dice cuántos bytes **del fichero** abarca: el siguiente tramo
 //!    empieza en `desde + bytes_devueltos`.
-//! 5. El saneado puede alargar el texto (un byte inválido pasa a `�`, 3 bytes;
+//! 5. El fin del fichero lo manda la lectura, no el `stat`: si el host dice
+//!    EOF antes de lo pedido (`Ventana::eof`), el fichero acaba ahí aunque su
+//!    `stat` diga más (`/sys` da 4096 de tamaño y 18 bytes de contenido), y no
+//!    hay «continúa». Sin EOF (la ventana se llenó), manda el mayor de los dos.
+//! 6. El saneado puede alargar el texto (un byte inválido pasa a `�`, 3 bytes;
 //!    una marca de tapado puede ser más larga que el secreto): para que el
 //!    tope duro de `Origen::Fichero` no corte un tramo por el final y deje un
 //!    hueco entre dos tramos, el texto se acota con tres veces el tope del
 //!    tramo, que ningún saneado supera.
-//! 6. El contenido va dos veces (en el texto y en el JSON) y el mensaje entero
+//! 7. El contenido va dos veces (en el texto y en el JSON) y el mensaje entero
 //!    no puede pasar de `LINEA_MAXIMA` (4 MiB): si, escapado, no cabe en
 //!    [`PRESUPUESTO_JSON`], el tramo se acorta a la mitad hasta que quepa
 //!    (`bytes_devueltos` dice dónde sigue el siguiente). Pasa con tramos de
 //!    cientos de KiB de saltos de línea o de bytes inválidos.
+//! 8. De un tramo **binario** (con NUL, o con más de un 30 % de bytes que no
+//!    son UTF-8) solo se devuelve el tamaño y los metadatos (`binario: true`,
+//!    `bytes_devueltos: 0`, sin contenido): el checklist dice «de un binario,
+//!    solo el tamaño», y un agente no puede paginar un binario.
 
 use std::collections::{BinaryHeap, HashMap};
 use std::future::Future;
 use std::io::SeekFrom;
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Duration;
+
+use russh::client::Handle;
 
 use russh_sftp::client::error::Error as ErrorSftp;
 use russh_sftp::client::{RawSftpSession, SftpSession};
@@ -95,8 +120,11 @@ use crate::agentes::salida::{
     CONTEXTO_DESPUES_BYTES,
 };
 
+use crate::conexion::cliente::Cliente;
+
 use super::puerta_herramientas::{
-    clasificar_error_conexion, clasificar_error_remoto, Estado, Resultado, MENSAJE_INALCANZABLE,
+    clasificar_error_conexion, clasificar_error_remoto, fallo_reciente, largo_json, olvidar_fallo,
+    recordar_fallo, Estado, Resultado, MENSAJE_INALCANZABLE, PRESUPUESTO_JSON,
 };
 use super::sftp::{self, MapaNombres, ModoSftp, Renombrador};
 
@@ -114,6 +142,9 @@ const PLAZO_LISTADO: Duration = Duration::from_secs(10);
 const PLAZO_LECTURA: Duration = Duration::from_secs(30);
 /// Cerrar un manejador o un fichero.
 const PLAZO_CIERRE: Duration = Duration::from_secs(2);
+/// Abrir un canal raw solo para listar un directorio (canal, subsistema y
+/// saludo).
+const PLAZO_ABRIR_RAW: Duration = Duration::from_secs(10);
 
 /// Entradas que devuelve `listar_directorio` como mucho.
 pub const MAX_ENTRADAS: usize = 1000;
@@ -143,6 +174,7 @@ const MENSAJE_NO_REGULAR: &str = "Esa ruta no es un fichero regular (es una tube
 const MENSAJE_TIPO_DESCONOCIDO: &str =
     "El host no dijo de qué tipo es esa ruta, así que MAGI no se arriesga a leerla.";
 const MENSAJE_RUTA_NO_VALIDA: &str = "La ruta no es absoluta ni empieza por «~/».";
+const MENSAJE_PAQUETE_DESMEDIDO: &str = "El host mandó una respuesta SFTP desmedida (de más de 4 MiB de una vez) y MAGI cortó el canal por seguridad. Es un comportamiento anómalo del host: avisa a la persona.";
 
 // ----------------------------------------------------------- contexto y plazos
 
@@ -190,16 +222,32 @@ fn error_de_apertura(motivo: &str) -> ErrorPuerta {
     clasificar_error_conexion(motivo)
 }
 
-/// El código de un fallo de una operación SFTP, con mensaje constante. `true`
-/// si dice que el canal o la conexión se cayeron (hay que retirar el canal).
-fn clasificar_fallo(fallo: &Fallo) -> (ErrorPuerta, bool) {
+/// Qué hay que hacer con el canal SFTP del host después de un fallo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Retirada {
+    /// Nada: el fallo es de la operación (no existe, sin permiso…), no del canal.
+    No,
+    /// La conexión o el canal se cayeron: se retira y las transferencias de la
+    /// vista Archivos pasan a error (ya no tienen dónde seguir).
+    Perdido,
+    /// Una operación ya iniciada no contestó a tiempo: el canal puede estar
+    /// atascado (un `sftp-server` bloqueado en un fichero de NFS o de FUSE
+    /// colgado atiende una petición cada vez). Se retira para que el siguiente
+    /// intento abra uno limpio, salvo que haya transferencias vivas (que llevan
+    /// su propio plazo y no se rompen por esto).
+    Plazo,
+}
+
+/// El código de un fallo de una operación SFTP, con mensaje constante, y qué
+/// hacer con el canal.
+fn clasificar_fallo(fallo: &Fallo) -> (ErrorPuerta, Retirada) {
     let texto = match fallo {
-        Fallo::Plazo => return (error_de_plazo(), false),
+        Fallo::Plazo => return (error_de_plazo(), Retirada::Plazo),
         Fallo::Remoto(texto) => texto,
     };
     let minusculas = texto.to_lowercase();
     if minusculas.contains("timeout") || minusculas.contains("timed out") {
-        return (error_de_plazo(), false);
+        return (error_de_plazo(), Retirada::Plazo);
     }
     // `russh-sftp` escribe «channel closed» o «session closed» cuando el canal
     // se cerró bajo la petición.
@@ -211,8 +259,12 @@ fn clasificar_fallo(fallo: &Fallo) -> (ErrorPuerta, bool) {
     } else {
         clasificar_error_remoto(texto)
     };
-    let perdido = error.codigo == CodigoError::HostInalcanzable;
-    (error, perdido)
+    let retirada = if error.codigo == CodigoError::HostInalcanzable {
+        Retirada::Perdido
+    } else {
+        Retirada::No
+    };
+    (error, retirada)
 }
 
 /// El canal SFTP del host y el plazo total de la herramienta.
@@ -223,22 +275,44 @@ struct Contexto<'a> {
     sesion: Arc<SftpSession>,
 }
 
+/// Lo que se saca del canal SFTP registrado del host además de la sesión.
+struct Auxiliares {
+    /// El segundo canal (el del renombrador), con el canal raw si el host
+    /// anuncia `posix-rename@openssh.com`.
+    renombrador: Arc<Renombrador>,
+    nombres: Arc<MapaNombres>,
+    /// La conexión del canal: para abrir un canal raw solo para listar.
+    conexion: Arc<Handle<Cliente>>,
+    /// La marca de paquete desmedido del canal (se comparte con el raw nuevo).
+    paquete_desmedido: Arc<AtomicBool>,
+}
+
 impl<'a> Contexto<'a> {
-    /// Abre (o reutiliza) el canal SFTP del host, sin diálogos.
+    /// Abre (o reutiliza) el canal SFTP del host, sin diálogos. Un host que
+    /// acaba de fallar de una forma que no cambia sola no se vuelve a intentar
+    /// durante unos segundos (`puerta_herramientas::TTL_FALLO`): el cerrojo del
+    /// host no se mantiene ocupado por un agente que insiste.
     async fn abrir(estado: &'a Estado, peticion: &PeticionRemota) -> Result<Self, ErrorPuerta> {
-        let limite = Instant::now() + PLAZO_TOTAL;
         let host_id = peticion.host.id;
+        if let Some(error) = fallo_reciente(estado, host_id).await {
+            return Err(error);
+        }
+        let limite = Instant::now() + PLAZO_TOTAL;
         let apertura = sftp::asegurar(estado, host_id, peticion.puerta_id, ModoSftp::Comprobacion);
         let sesion = match timeout_at(fase(limite, PLAZO_ABRIR), apertura).await {
             Ok(Ok((sesion, _inicio))) => sesion,
-            Ok(Err(motivo)) => return Err(error_de_apertura(&motivo)),
+            Ok(Err(motivo)) => {
+                let error = error_de_apertura(&motivo);
+                recordar_fallo(estado, host_id, &error).await;
+                return Err(error);
+            }
             Err(_) => {
-                return Err(ErrorPuerta::nuevo(
-                    CodigoError::HostInalcanzable,
-                    MENSAJE_INALCANZABLE,
-                ))
+                let error = ErrorPuerta::nuevo(CodigoError::HostInalcanzable, MENSAJE_INALCANZABLE);
+                recordar_fallo(estado, host_id, &error).await;
+                return Err(error);
             }
         };
+        olvidar_fallo(estado, host_id).await;
         Ok(Self {
             estado,
             host_id,
@@ -247,12 +321,23 @@ impl<'a> Contexto<'a> {
         })
     }
 
-    /// Convierte un fallo en el error de la puerta; si el canal se cayó, lo
-    /// retira para que el siguiente intento lo reabra.
+    /// Convierte un fallo en el error de la puerta y, si el canal se cayó o
+    /// quedó atascado, lo retira para que el siguiente intento lo reabra.
     async fn traducir(&self, fallo: Fallo) -> ErrorPuerta {
-        let (error, perdido) = clasificar_fallo(&fallo);
-        if perdido {
-            sftp::perdido(self.estado, self.host_id).await;
+        let (mut error, retirada) = clasificar_fallo(&fallo);
+        match retirada {
+            Retirada::No => {}
+            Retirada::Perdido => {
+                // Un paquete desmedido corta el flujo: se dice que fue eso, no
+                // una caída del host.
+                if sftp::tuvo_paquete_desmedido(self.estado, self.host_id, &self.sesion).await {
+                    error = ErrorPuerta::nuevo(CodigoError::FalloRemoto, MENSAJE_PAQUETE_DESMEDIDO);
+                }
+                sftp::perdido_el_canal(self.estado, self.host_id, &self.sesion).await;
+            }
+            Retirada::Plazo => {
+                sftp::retirar_por_plazo(self.estado, self.host_id, &self.sesion).await;
+            }
         }
         error
     }
@@ -293,13 +378,20 @@ impl<'a> Contexto<'a> {
         })
     }
 
-    /// El canal raw y los nombres de usuarios y grupos del canal del host.
-    async fn auxiliares(&self) -> (Option<Arc<Renombrador>>, Option<Arc<MapaNombres>>) {
+    /// El canal raw, los nombres y la conexión del canal del host (nada si ya
+    /// no está registrado).
+    async fn auxiliares(&self) -> Option<Auxiliares> {
         let bloqueado = self.estado.lock().await;
-        match bloqueado.sftp.get(&self.host_id) {
-            Some(canal) => (Some(canal.renombrador.clone()), Some(canal.nombres.clone())),
-            None => (None, None),
+        let canal = bloqueado.sftp.get(&self.host_id)?;
+        if !Arc::ptr_eq(&canal.sesion, &self.sesion) {
+            return None;
         }
+        Some(Auxiliares {
+            renombrador: canal.renombrador.clone(),
+            nombres: canal.nombres.clone(),
+            conexion: canal.conexion.handle.clone(),
+            paquete_desmedido: canal.paquete_desmedido.clone(),
+        })
     }
 }
 
@@ -682,6 +774,41 @@ async fn explorar_entero(
     Ok(seleccion.terminar(completa))
 }
 
+/// Recorre un directorio por tramos con un canal raw que se abre solo para
+/// esto, para los hosts que no anuncian `posix-rename@openssh.com` (el renombrador
+/// no guardó ningún canal raw): `SftpSession::read_dir` leería el directorio
+/// entero, sin tope de memoria, durante todo el plazo (10 s por el ancho de
+/// banda del host). Si el canal no se abre a tiempo, se cae a `read_dir`.
+///
+/// No hace falta cerrar el manejador del directorio: el canal es de este
+/// listado y se cierra al soltar la sesión (también si la herramienta se
+/// cancela).
+async fn explorar_con_canal_propio(
+    contexto: &Contexto<'_>,
+    auxiliares: &Auxiliares,
+    ruta: &str,
+) -> Result<Exploracion, Fallo> {
+    let apertura = sftp::abrir_canal_raw(
+        auxiliares.conexion.clone(),
+        auxiliares.paquete_desmedido.clone(),
+    );
+    if let Ok(Ok((raw, _version))) =
+        timeout_at(fase(contexto.limite, PLAZO_ABRIR_RAW), apertura).await
+    {
+        let manejador = con_plazo(
+            contexto.limite,
+            PLAZO_METADATOS,
+            raw.opendir(ruta.to_owned()),
+        )
+        .await?
+        .handle;
+        let resultado = recorrer_raw(&raw, &manejador, contexto.limite).await;
+        let _ = raw.close_session();
+        return resultado;
+    }
+    explorar_entero(&contexto.sesion, ruta, contexto.limite).await
+}
+
 /// Una entrada ya saneada, con la línea de texto que le toca.
 struct EntradaSaneada {
     json: Value,
@@ -833,15 +960,22 @@ pub(super) async fn listar_directorio(
         _ => return Err(invalida(MENSAJE_NO_ES_DIRECTORIO)),
     }
 
-    let (renombrador, nombres) = contexto.auxiliares().await;
-    let con_raw = renombrador
-        .as_ref()
-        .and_then(|renombrador| renombrador.canal_raw().map(|raw| (renombrador, raw)));
-    let exploracion = match con_raw {
-        Some((renombrador, raw)) => {
+    let auxiliares = contexto.auxiliares().await;
+    let nombres = auxiliares.as_ref().map(|aux| aux.nombres.clone());
+    let con_raw = auxiliares.as_ref().and_then(|aux| {
+        aux.renombrador
+            .canal_raw()
+            .map(|raw| (&aux.renombrador, raw))
+    });
+    let exploracion = match (con_raw, &auxiliares) {
+        (Some((renombrador, raw)), _) => {
             explorar_raw(raw, renombrador, &absoluta, contexto.limite).await
         }
-        None => explorar_entero(&contexto.sesion, &absoluta, contexto.limite).await,
+        // El host no anuncia `posix-rename`: no hay canal raw guardado, y
+        // `read_dir` lee el directorio entero antes de entregarlo. Se abre un
+        // canal raw solo para este listado.
+        (None, Some(aux)) => explorar_con_canal_propio(&contexto, aux, &absoluta).await,
+        (None, None) => explorar_entero(&contexto.sesion, &absoluta, contexto.limite).await,
     };
     let exploracion = match exploracion {
         Ok(exploracion) => exploracion,
@@ -889,6 +1023,11 @@ struct Ventana {
     bytes: Vec<u8>,
     /// Cuántos bytes de `bytes` son contexto de antes del tramo.
     antes: usize,
+    /// La lectura acabó porque el host dijo que el fichero se acabó (se leyó
+    /// menos de lo pedido): lo leído es el final del fichero, sea cual sea el
+    /// tamaño que dio `stat`. Los ficheros de `/sys` dicen 4096 y tienen 18
+    /// bytes, y un log puede truncarse entre el `stat` y la lectura.
+    eof: bool,
 }
 
 /// Lo que dice el tramo una vez cortado.
@@ -896,8 +1035,9 @@ struct Tramo<'a> {
     antes: &'a [u8],
     cuerpo: &'a [u8],
     despues: &'a [u8],
-    /// Dónde acaba lo que se sabe del fichero (el tamaño del `stat`, o más si
-    /// se leyó más allá: ficheros de `/proc`).
+    /// Dónde acaba lo que se sabe del fichero: el tamaño del `stat` (o más si se
+    /// leyó más allá: ficheros de `/proc`), o, si la lectura llegó al final del
+    /// fichero, lo que de verdad tiene.
     fin_conocido: u64,
     hay_mas: bool,
 }
@@ -913,14 +1053,22 @@ fn partir_ventana<'a>(
     let antes = ventana.antes.min(ventana.bytes.len());
     let disponibles = ventana.bytes.len() - antes;
     let mut largo = disponibles.min(tope_bytes);
-    // Lo leído solo manda sobre el `stat` si se leyó algo: con `desde` más
-    // allá del final no hay lectura y vale el tamaño.
-    let leido_hasta = if disponibles > 0 {
-        desde.saturating_add(disponibles as u64)
+    let fin_conocido = if ventana.eof {
+        // El host dio el final del fichero: manda lo leído sobre el `stat`.
+        // Sin esto, un fichero de `/sys` (4096 de `stat`, 18 de contenido) daría
+        // «continúa… pide desde=18» para siempre.
+        let inicio = desde.saturating_sub(ventana.antes as u64);
+        inicio.saturating_add(ventana.bytes.len() as u64)
     } else {
-        0
+        // Lo leído solo manda sobre el `stat` si se leyó algo: con `desde` más
+        // allá del final no hay lectura y vale el tamaño.
+        let leido_hasta = if disponibles > 0 {
+            desde.saturating_add(disponibles as u64)
+        } else {
+            0
+        };
+        tamano.max(leido_hasta)
     };
-    let fin_conocido = tamano.max(leido_hasta);
     if desde.saturating_add(largo as u64) < fin_conocido {
         let recorte = bytes_a_medias_al_final(&ventana.bytes[antes..antes + largo]);
         if recorte < largo {
@@ -956,7 +1104,12 @@ async fn leer_ventana(
         None => leer_bytes_fichero(&contexto.sesion, real, inicio, quiero, contexto.limite).await,
     };
     match resultado {
-        Ok(bytes) => Ok(Ventana { bytes, antes }),
+        // Las dos lecturas solo salen con menos de lo pedido si el host dijo
+        // que se acabó el fichero (EOF o datos vacíos).
+        Ok(bytes) => {
+            let eof = bytes.len() < quiero;
+            Ok(Ventana { bytes, antes, eof })
+        }
         Err(fallo) => Err(contexto.traducir(fallo).await),
     }
 }
@@ -1098,15 +1251,18 @@ pub(super) async fn leer_fichero(
         Ventana {
             bytes: Vec::new(),
             antes: 0,
+            eof: false,
         }
     } else {
         let inicio = desde.saturating_sub(CONTEXTO_ANTES_BYTES as u64);
         let antes = usize::try_from(desde - inicio).unwrap_or(CONTEXTO_ANTES_BYTES);
         let quiero = antes + tope_bytes + CONTEXTO_DESPUES_BYTES;
-        let (renombrador, _nombres) = contexto.auxiliares().await;
-        let con_raw = renombrador
-            .as_ref()
-            .and_then(|renombrador| renombrador.canal_raw().map(|raw| (renombrador, raw)));
+        let auxiliares = contexto.auxiliares().await;
+        let con_raw = auxiliares.as_ref().and_then(|aux| {
+            aux.renombrador
+                .canal_raw()
+                .map(|raw| (&aux.renombrador, raw))
+        });
         leer_ventana(&contexto, con_raw, &real, inicio, quiero, antes).await?
     };
     // Se suelta el canal compartido antes de procesar: ya no se necesita.
@@ -1122,24 +1278,45 @@ pub(super) async fn leer_fichero(
     ))
 }
 
-/// Presupuesto de JSON (texto y contenido juntos, ya escapados) de una
-/// lectura: el mensaje entero no puede pasar de `LINEA_MAXIMA` (4 MiB), y el
-/// tramo va dos veces, en el texto y en el contenido.
-const PRESUPUESTO_JSON: usize = 3 * 1024 * 1024;
 /// El tramo más corto al que se reduce una lectura que no cabe.
 const MIN_TRAMO: usize = 1024;
 
-/// Lo que ocupa una cadena en JSON.
-fn largo_json(texto: &str) -> usize {
-    serde_json::to_string(texto).map_or(usize::MAX, |json| json.len())
+/// Lo que se devuelve de un tramo binario (con NUL, o con más de un 30 % de
+/// bytes que no son UTF-8): solo el tamaño y los metadatos, sin contenido ni
+/// texto del tramo (el checklist de la Fase 18 dice «de un binario, solo el
+/// tamaño»). `bytes_devueltos` es 0 y `truncado`, falso: un binario no se
+/// pagina, y un agente que siguiera «desde + bytes_devueltos» no avanzaría.
+fn respuesta_de_binario(ruta: &str, desde: u64, tamano_total: u64) -> RespuestaHerramienta {
+    let texto = format!(
+        "binario: el tramo que empieza en el byte {desde} es binario (tiene bytes NUL o más de un \
+         30 % que no es UTF-8) y MAGI solo da el tamaño de un fichero binario, no su contenido: \
+         el fichero tiene {tamano_total} bytes\n"
+    );
+    RespuestaHerramienta {
+        datos: json!({
+            "ruta": ruta,
+            "contenido": "",
+            "tamano_total": tamano_total,
+            "desde": desde,
+            "bytes_devueltos": 0,
+            "truncado": false,
+            "binario": true,
+            "tapados": 0,
+            "neutralizados": 0,
+        }),
+        bytes_devueltos: texto.len(),
+        tapados: 0,
+        texto,
+        codigo_salida: None,
+    }
 }
 
 /// Arma la respuesta de `leer_fichero` con la ventana leída: parte el tramo,
 /// lo pasa por `salida_para_agente_con_contexto` y arma el texto y el JSON. Si
-/// el texto y el contenido, escapados, no caben en un mensaje (un tramo de
-/// 1 MiB de saltos de línea o de bytes inválidos casi se cuadruplica), el
-/// tramo se acorta a la mitad hasta que quepa: `bytes_devueltos` dice dónde
-/// sigue el siguiente.
+/// el tramo es binario, solo da su tamaño ([`respuesta_de_binario`]). Si el
+/// texto y el contenido, escapados, no caben en un mensaje (un tramo de 1 MiB
+/// de saltos de línea casi se cuadruplica), el tramo se acorta a la mitad hasta
+/// que quepa: `bytes_devueltos` dice dónde sigue el siguiente.
 fn armar_lectura(
     host: &str,
     ruta: &str,
@@ -1159,6 +1336,10 @@ fn armar_lectura(
             tramo.despues,
             tope_kib.saturating_mul(3).saturating_add(1),
         );
+        // Un binario no devuelve contenido: se decide antes de ver si cabe.
+        if salida.binario || tramo.cuerpo.contains(&0) {
+            return respuesta_de_binario(ruta, desde, tramo.fin_conocido);
+        }
         let contenido = contenido_de_fichero(&salida.texto, tramo.cuerpo.last() == Some(&b'\n'));
         let cabe =
             largo_json(&salida.texto).saturating_add(largo_json(&contenido)) <= PRESUPUESTO_JSON;
@@ -1167,18 +1348,11 @@ fn armar_lectura(
             continue;
         }
 
-        let hay_nul = tramo.cuerpo.contains(&0);
-        let binario = salida.binario || hay_nul;
         let bytes_del_tramo = tramo.cuerpo.len() as u64;
         let siguiente = desde.saturating_add(bytes_del_tramo);
         let truncado = tramo.hay_mas || salida.truncado;
 
         let mut texto = String::new();
-        if hay_nul && !salida.binario {
-            texto.push_str(
-                "aviso: el tramo tiene bytes NUL: es probable que sea un fichero binario\n",
-            );
-        }
         if tramo.hay_mas {
             texto.push_str(&format!(
                 "continúa: el fichero tiene {} bytes; pide desde={siguiente} para seguir\n",
@@ -1199,7 +1373,7 @@ fn armar_lectura(
                 "desde": desde,
                 "bytes_devueltos": bytes_del_tramo,
                 "truncado": truncado,
-                "binario": binario,
+                "binario": false,
                 "tapados": salida.tapados,
                 "neutralizados": salida.neutralizados,
             }),
@@ -1581,6 +1755,17 @@ mod pruebas {
         Ventana {
             bytes: bytes.to_vec(),
             antes,
+            eof: false,
+        }
+    }
+
+    /// Una ventana cuya lectura acabó porque el host dijo que se acabó el
+    /// fichero.
+    fn ventana_hasta_el_final(bytes: &[u8], antes: usize) -> Ventana {
+        Ventana {
+            bytes: bytes.to_vec(),
+            antes,
+            eof: true,
         }
     }
 
@@ -1637,6 +1822,55 @@ mod pruebas {
         let tramo = partir_ventana(&v, 100, 10, 1000);
         assert!(tramo.cuerpo.is_empty());
         assert_eq!(tramo.antes.len(), 50);
+    }
+
+    #[test]
+    fn un_fichero_cuyo_stat_dice_mas_de_lo_que_tiene_acaba_donde_acaba_la_lectura() {
+        // `/sys/class/net/lo/address`: 4096 de `stat` y 18 bytes de contenido.
+        let contenido = b"00:00:00:00:00:00\n";
+        let v = ventana_hasta_el_final(contenido, 0);
+        let tramo = partir_ventana(&v, 0, 16, 4096);
+        // Con tope 16 se parte el fichero de 18 bytes: sigue habiendo 2.
+        assert_eq!(tramo.cuerpo.len(), 16);
+        assert_eq!(tramo.fin_conocido, 18, "manda lo leído, no el stat");
+        assert!(tramo.hay_mas);
+        // Con el tope entero, no hay «continúa»: el stat no cuenta.
+        let tramo = partir_ventana(&v, 0, 1024, 4096);
+        assert_eq!(tramo.cuerpo, contenido);
+        assert_eq!(tramo.fin_conocido, 18);
+        assert!(!tramo.hay_mas, "no hay nada más que pedir");
+    }
+
+    #[test]
+    fn pedir_desde_el_final_real_de_un_fichero_con_stat_inflado_es_un_tramo_vacio_sin_mas() {
+        // El agente pide desde=18 en un fichero de 18 bytes que dice tener 4096.
+        // La lectura (con 16 KiB de contexto por detrás: 18 bytes) acaba en EOF.
+        let v = ventana_hasta_el_final(b"00:00:00:00:00:00\n", 18);
+        let tramo = partir_ventana(&v, 18, 1024, 4096);
+        assert!(tramo.cuerpo.is_empty());
+        assert_eq!(tramo.fin_conocido, 18);
+        assert!(!tramo.hay_mas, "antes: «pide desde=18» para siempre");
+        // Y un desde más allá del final real también acaba.
+        let v = ventana_hasta_el_final(b"0123456789", 100);
+        let tramo = partir_ventana(&v, 100, 1024, 4096);
+        assert!(tramo.cuerpo.is_empty());
+        assert!(!tramo.hay_mas);
+        assert_eq!(tramo.fin_conocido, 10, "lo que de verdad tiene");
+    }
+
+    #[test]
+    fn el_final_real_gana_tambien_si_el_stat_dice_menos() {
+        // Un fichero que crece entre el stat y la lectura (o un /proc de
+        // tamaño 0): lo leído manda.
+        let v = ventana_hasta_el_final(b"0123456789", 0);
+        let tramo = partir_ventana(&v, 0, 1024, 4);
+        assert_eq!(tramo.fin_conocido, 10);
+        assert!(!tramo.hay_mas);
+        // Sin EOF (la ventana se llenó), el stat sigue valiendo.
+        let v = ventana(b"0123456789", 0);
+        let tramo = partir_ventana(&v, 0, 4, 100);
+        assert_eq!(tramo.fin_conocido, 100);
+        assert!(tramo.hay_mas);
     }
 
     #[test]
@@ -1780,25 +2014,62 @@ mod pruebas {
     }
 
     #[test]
-    fn un_tramo_con_nul_es_binario_aunque_sean_pocos_bytes() {
+    fn un_tramo_con_nul_es_binario_aunque_sean_pocos_bytes_y_solo_da_el_tamano() {
         let mut bytes = "una línea normal\n".repeat(50).into_bytes();
         bytes[100] = 0;
         let v = ventana(&bytes, 0);
         let respuesta = armar_lectura("web-01", "/srv/a", 0, 16, &v, bytes.len() as u64);
         assert_eq!(respuesta.datos["binario"], true);
-        assert!(respuesta.texto.contains("bytes NUL"), "{}", respuesta.texto);
+        // Solo el tamaño y los metadatos: sin contenido ni texto del tramo.
+        assert_eq!(respuesta.datos["tamano_total"], bytes.len());
+        assert_eq!(respuesta.datos["desde"], 0);
+        assert_eq!(respuesta.datos["bytes_devueltos"], 0);
+        assert_eq!(respuesta.datos["contenido"], "");
+        assert_eq!(
+            respuesta.datos["truncado"], false,
+            "un binario no se pagina"
+        );
+        assert!(
+            respuesta.texto.starts_with("binario:")
+                && respuesta.texto.contains("solo da el tamaño"),
+            "{}",
+            respuesta.texto
+        );
+        assert!(!respuesta.texto.contains("una línea normal"));
+        assert!(!respuesta.texto.contains("⟦datos de"), "ni marcas de datos");
         assert!(!respuesta.texto.contains('\0'));
-        assert!(!respuesta.datos["contenido"]
-            .as_str()
-            .unwrap()
-            .contains('\0'));
+        assert!(!respuesta.texto.contains("continúa"), "{}", respuesta.texto);
+    }
+
+    #[test]
+    fn mas_de_un_30_por_ciento_de_bytes_que_no_son_utf8_tambien_es_binario() {
+        let bytes: Vec<u8> = (0..4096u32).map(|n| 0x80 + (n % 0x40) as u8).collect();
+        let v = ventana(&bytes, 0);
+        let respuesta = armar_lectura("web-01", "/srv/a", 0, 16, &v, 1 << 20);
+        assert_eq!(respuesta.datos["binario"], true);
+        assert_eq!(respuesta.datos["bytes_devueltos"], 0);
+        assert_eq!(respuesta.datos["contenido"], "");
+        assert_eq!(respuesta.datos["tamano_total"], 1 << 20);
+        assert_eq!(respuesta.datos["truncado"], false);
+        assert!(
+            respuesta.texto.contains("1048576 bytes"),
+            "{}",
+            respuesta.texto
+        );
+        assert!(!respuesta.texto.contains('\u{fffd}'));
     }
 
     #[test]
     fn un_tramo_que_no_cabe_en_un_mensaje_se_acorta_y_dice_donde_sigue() {
-        // 1 MiB de bytes inválidos: cada uno pasa a `�` (3 bytes) y va dos
-        // veces. El tramo se acorta y el JSON cabe en un mensaje.
-        let bytes = vec![0xffu8; 1024 * 1024];
+        // 1 MiB con un 28 % de bytes inválidos (sin llegar al 30 % que lo hace
+        // binario): cada uno pasa a `�` (3 bytes) y va dos veces. El tramo se
+        // acorta y el JSON cabe en un mensaje.
+        let bytes: Vec<u8> = b"abcde\xff\xff"
+            .iter()
+            .copied()
+            .cycle()
+            .take(1024 * 1024)
+            .collect();
         let v = ventana(&bytes, 0);
         let respuesta = armar_lectura("web-01", "/srv/a", 0, 1024, &v, bytes.len() as u64);
         let devueltos = respuesta.datos["bytes_devueltos"].as_u64().unwrap();
@@ -1987,9 +2258,9 @@ mod pruebas {
             let Err(fallo) = resultado else {
                 panic!("un directorio que no existe no es una lista vacía");
             };
-            let (error, perdido) = clasificar_fallo(&fallo);
+            let (error, retirada) = clasificar_fallo(&fallo);
             assert_eq!(error.codigo, CodigoError::NoExiste);
-            assert!(!perdido);
+            assert_eq!(retirada, Retirada::No);
         }
     }
 
@@ -2102,37 +2373,40 @@ mod pruebas {
     // ---- errores
 
     #[test]
-    fn los_fallos_de_sftp_se_traducen_sin_rutas_y_dicen_si_el_canal_se_cayo() {
-        let (error, perdido) =
+    fn los_fallos_de_sftp_se_traducen_sin_rutas_y_dicen_que_hacer_con_el_canal() {
+        let (error, retirada) =
             clasificar_fallo(&Fallo::Remoto("No such file: /home/usuario/x".into()));
         assert_eq!(error.codigo, CodigoError::NoExiste);
-        assert!(!perdido);
+        assert_eq!(retirada, Retirada::No);
         assert!(!error.mensaje.contains("/home/"));
 
-        let (error, perdido) = clasificar_fallo(&Fallo::Remoto("Permission denied".into()));
+        let (error, retirada) = clasificar_fallo(&Fallo::Remoto("Permission denied".into()));
         assert_eq!(error.codigo, CodigoError::SinPermisoEnHost);
-        assert!(!perdido);
+        assert_eq!(retirada, Retirada::No);
 
         for texto in [
             "RecvError: channel closed",
             "session closed",
             "se cayó la conexión",
             "Unexpected EOF",
+            "sender dropped",
         ] {
-            let (error, perdido) = clasificar_fallo(&Fallo::Remoto(texto.into()));
+            let (error, retirada) = clasificar_fallo(&Fallo::Remoto(texto.into()));
             assert_eq!(error.codigo, CodigoError::HostInalcanzable, "{texto}");
-            assert!(perdido, "{texto}");
+            assert_eq!(retirada, Retirada::Perdido, "{texto}");
         }
 
+        // Un plazo en una operación ya iniciada deja el canal atascado: se
+        // retira para que el siguiente intento abra uno limpio.
         for fallo in [Fallo::Plazo, Fallo::Remoto("Timeout".into())] {
-            let (error, perdido) = clasificar_fallo(&fallo);
+            let (error, retirada) = clasificar_fallo(&fallo);
             assert_eq!(error.codigo, CodigoError::PlazoAgotado);
-            assert!(!perdido, "un plazo no retira el canal");
+            assert_eq!(retirada, Retirada::Plazo, "un plazo retira el canal");
         }
 
-        let (error, perdido) = clasificar_fallo(&Fallo::Remoto("Failure".into()));
+        let (error, retirada) = clasificar_fallo(&Fallo::Remoto("Failure".into()));
         assert_eq!(error.codigo, CodigoError::FalloRemoto);
-        assert!(!perdido);
+        assert_eq!(retirada, Retirada::No);
     }
 
     #[test]

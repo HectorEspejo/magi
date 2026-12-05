@@ -537,6 +537,7 @@ _arguments "${_arguments_options[@]}" : \
 (escribir)
 _arguments "${_arguments_options[@]}" : \
 '--crear[Crea el fichero si no existe (sin esto, solo sustituye uno existente)]' \
+'--vacio[Permite un contenido vacío (deja el fichero vacío)]' \
 '--json[Escribe el resultado en JSON (el mismo contenido estructurado que MCP) en lugar del texto]' \
 '-h[Print help (see more with '\''--help'\'')]' \
 '--help[Print help (see more with '\''--help'\'')]' \

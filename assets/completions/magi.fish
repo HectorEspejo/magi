@@ -154,6 +154,7 @@ complete -c magi -n "__fish_magi_using_subcommand agente; and __fish_seen_subcom
 complete -c magi -n "__fish_magi_using_subcommand agente; and __fish_seen_subcommand_from ejecutar" -l json -d 'Escribe el resultado en JSON (el mismo contenido estructurado que MCP) en lugar del texto'
 complete -c magi -n "__fish_magi_using_subcommand agente; and __fish_seen_subcommand_from ejecutar" -s h -l help -d 'Print help (see more with \'--help\')'
 complete -c magi -n "__fish_magi_using_subcommand agente; and __fish_seen_subcommand_from escribir" -l crear -d 'Crea el fichero si no existe (sin esto, solo sustituye uno existente)'
+complete -c magi -n "__fish_magi_using_subcommand agente; and __fish_seen_subcommand_from escribir" -l vacio -d 'Permite un contenido vacío (deja el fichero vacío)'
 complete -c magi -n "__fish_magi_using_subcommand agente; and __fish_seen_subcommand_from escribir" -l json -d 'Escribe el resultado en JSON (el mismo contenido estructurado que MCP) en lugar del texto'
 complete -c magi -n "__fish_magi_using_subcommand agente; and __fish_seen_subcommand_from escribir" -s h -l help -d 'Print help (see more with \'--help\')'
 complete -c magi -n "__fish_magi_using_subcommand agente; and __fish_seen_subcommand_from servicio" -l json -d 'Escribe el resultado en JSON (el mismo contenido estructurado que MCP) en lugar del texto'

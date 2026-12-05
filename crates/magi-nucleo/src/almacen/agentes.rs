@@ -11,7 +11,9 @@
 //!   transacción sus permisos vigentes: no queda nada colgando. La clave del
 //!   agente no se guarda en ningún sitio: aquí solo viven su SHA-256 (64
 //!   hexadecimales en minúscula) y su prefijo (12 caracteres que empiezan por
-//!   `magi_ag_`), que calcula quien la genera y que se validan al guardarlos.
+//!   `magi_ag_`), que calcula quien la genera y que se validan al guardarlos. La
+//!   huella no puede ser ya de otra ficha (retirada o no): la columna no es
+//!   `UNIQUE`, así que lo comprueban `crear_agente` y `cambiar_clave`.
 //! - **Permisos.** Un permiso da un nivel (`mirar`, `operar` o `shell`) sobre
 //!   unos destinos hasta una fecha. «Caducado» no se escribe: se deriva de
 //!   `caduca_en` en cada lectura ([`PermisoAgente::vigente`]). Un permiso
@@ -644,11 +646,34 @@ fn conflicto_nombre(nombre: &str, error: rusqlite::Error) -> anyhow::Error {
     }
 }
 
+/// La huella de una clave no puede ser ya de **otra** ficha (retirada o no):
+/// `AGENTES.clave_hash` no es `UNIQUE` en el esquema (no se añade migración) y la
+/// puerta busca la ficha por huella, así que dos fichas con la misma confundirían
+/// sus identidades (y si una está retirada, la activa se quedaría con
+/// `agente_retirado`). `propia` es la ficha que cambia su clave: su huella
+/// actual no cuenta. El error no lleva la huella.
+fn exigir_huella_libre(conexion: &Connection, clave_hash: &str, propia: Option<i64>) -> Result<()> {
+    let de_otra: Option<i64> = conexion
+        .query_row(
+            "SELECT id FROM AGENTES WHERE clave_hash = ?1 AND id <> ?2 LIMIT 1",
+            params![clave_hash, propia.unwrap_or(-1)],
+            |fila| fila.get(0),
+        )
+        .optional()?;
+    if de_otra.is_some() {
+        bail!(
+            "esa clave ya es de otra ficha de agente: genera una clave nueva (una clave no se \
+             comparte entre fichas)"
+        );
+    }
+    Ok(())
+}
+
 /// Crea una ficha de agente y devuelve su id. El nombre es único y el de una
 /// ficha retirada no se reutiliza. `clave_hash` (SHA-256, 64 hexadecimales en
 /// minúscula) y `clave_prefijo` (12 caracteres que empiezan por `magi_ag_`) los
 /// calcula quien genera la clave: aquí nunca llega la clave, y lo que no tiene
-/// esa forma se rechaza.
+/// esa forma se rechaza, igual que una huella que ya es de otra ficha.
 pub fn crear_agente(
     conexion: &Connection,
     nombre: &str,
@@ -679,6 +704,7 @@ pub fn crear_agente(
         ),
         None => {}
     }
+    exigir_huella_libre(&transaccion, clave_hash, None)?;
     transaccion
         .execute(
             "INSERT INTO AGENTES (nombre, nota, clave_hash, clave_prefijo, clave_cambiada_en, \
@@ -716,7 +742,8 @@ pub fn agente_por_nombre(conexion: &Connection, nombre: &str) -> Result<Option<A
 /// Sustituye la huella y el prefijo de la clave de una ficha (la clave
 /// anterior deja de valer desde la siguiente petición). `false` si la ficha
 /// está retirada o no existe: nunca se cambia la clave de una retirada. La
-/// huella y el prefijo se validan como al crear la ficha.
+/// huella y el prefijo se validan como al crear la ficha, y la huella no puede
+/// ser ya de otra ficha (error claro, sin imprimirla).
 pub fn cambiar_clave(
     conexion: &Connection,
     id: i64,
@@ -726,11 +753,25 @@ pub fn cambiar_clave(
 ) -> Result<bool> {
     validar_clave(clave_hash, clave_prefijo)?;
     let ahora = formatear_fecha(&exigir_ahora(ahora)?);
-    let cambiadas = conexion.execute(
+    // La comprobación y el cambio, juntos.
+    let transaccion = transaccion(conexion)?;
+    let activa: Option<i64> = transaccion
+        .query_row(
+            "SELECT id FROM AGENTES WHERE id = ?1 AND retirado_en IS NULL",
+            params![id],
+            |fila| fila.get(0),
+        )
+        .optional()?;
+    if activa.is_none() {
+        return Ok(false);
+    }
+    exigir_huella_libre(&transaccion, clave_hash, Some(id))?;
+    let cambiadas = transaccion.execute(
         "UPDATE AGENTES SET clave_hash = ?1, clave_prefijo = ?2, clave_cambiada_en = ?3 \
          WHERE id = ?4 AND retirado_en IS NULL",
         params![clave_hash, clave_prefijo, ahora, id],
     )?;
+    transaccion.commit()?;
     Ok(cambiadas > 0)
 }
 

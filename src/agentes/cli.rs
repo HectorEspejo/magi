@@ -25,6 +25,20 @@
 //! | 77 | Se deniega, se rechaza, caduca, se cancela o se corta |
 //! | 1 | Errores de uso o de conexión, y fallos de MAGI o del host |
 //!
+//! El código de una orden remota puede ser 75 o 77 sin que sea ninguno de los
+//! anteriores: cuando la orden terminó con uno de ellos, la salida de error lo
+//! dice («(código de salida de la orden remota)»), y con `--json` no hay
+//! ambigüedad (`estado` y `codigo_salida`). Una orden que MAGI cortó sin que
+//! llegara a dar código (su salida pasó de lo que MAGI lee) no es un éxito: sale
+//! con 1 y `fallo_remoto`.
+//!
+//! # `escribir`
+//!
+//! El contenido llega por la entrada estándar. Un contenido vacío se rechaza
+//! (un olvido de redirección dejaría el fichero vacío) salvo con `--vacio`; la
+//! lectura espera como mucho 30 s sin datos y corta al pasar de 1 MiB, sin
+//! cargar el resto.
+//!
 //! # `ejecutar` y los espacios
 //!
 //! Sin `--sudo`, la orden va como **texto**: los argumentos que siguen a `--`
@@ -35,10 +49,10 @@
 //! llega al host sin tocar, sin shell.
 
 use std::io::{IsTerminal as _, Read, Write};
+use std::os::fd::RawFd;
+use std::time::{Duration, Instant};
 
 use clap::{Args, Subcommand};
-
-use crate::config::Rutas;
 
 use super::cliente_puerta::{Desenlace, ErrorCliente, Peticion, Puerta, Respuesta, TOPE_CONTENIDO};
 use super::protocolo::{ClientePuerta, EstadoPeticion, TRAMO_ESPERA_SEG};
@@ -50,6 +64,9 @@ pub const SALIDA_ESPERA: i32 = 75;
 pub const SALIDA_DENEGADA: i32 = 77;
 /// Errores de uso o de conexión y fallos.
 pub const SALIDA_ERROR: i32 = 1;
+
+/// Cuánto espera `escribir` sin recibir datos por la entrada estándar.
+pub const PLAZO_ENTRADA: Duration = Duration::from_secs(30);
 
 /// Lo que comparten todas las órdenes.
 #[derive(Debug, Clone, Copy, Args, PartialEq, Eq)]
@@ -162,8 +179,10 @@ pub enum OrdenAgente {
     },
     /// Crea o sustituye un fichero de texto en un host.
     ///
-    /// El contenido llega por la entrada estándar (UTF-8, hasta 1 MiB). Pide
-    /// siempre la aprobación de la persona en MAGI, que ve el diff.
+    /// El contenido llega por la entrada estándar (UTF-8, hasta 1 MiB; se
+    /// espera hasta 30 s sin datos). Un contenido vacío se rechaza salvo con
+    /// --vacio. Pide siempre la aprobación de la persona en MAGI, que ve el
+    /// diff.
     Escribir {
         /// Nombre del host en el inventario.
         host: String,
@@ -173,6 +192,9 @@ pub enum OrdenAgente {
         /// existente).
         #[arg(long)]
         crear: bool,
+        /// Permite un contenido vacío (deja el fichero vacío).
+        #[arg(long)]
+        vacio: bool,
         #[command(flatten)]
         salida: OpcionesSalida,
     },
@@ -256,6 +278,12 @@ impl OrdenAgente {
     #[must_use]
     pub fn json(&self) -> bool {
         self.salida().json
+    }
+
+    /// ¿Admite `escribir` un contenido vacío (`--vacio`)?
+    #[must_use]
+    pub fn permite_vacio(&self) -> bool {
+        matches!(self, Self::Escribir { vacio: true, .. })
     }
 
     /// La petición a la puerta. `contenido` es el de la entrada estándar, solo
@@ -383,6 +411,18 @@ fn codigo_de_orden(respuesta: &Respuesta) -> i32 {
     }
 }
 
+/// 75 y 77 son también códigos de salida posibles de una orden remota: cuando
+/// la orden terminó con uno de ellos, la salida de error lo aclara, para que
+/// nadie lo tome por «sigue pendiente» o «denegada».
+fn nota_de_codigo_remoto(respuesta: &Respuesta) -> String {
+    match respuesta.codigo_salida {
+        Some(SALIDA_ESPERA | SALIDA_DENEGADA) => {
+            "(código de salida de la orden remota)\n".to_string()
+        }
+        _ => String::new(),
+    }
+}
+
 /// Lo que se dice por la salida de error cuando la petición sigue esperando.
 fn aviso_de_espera(respuesta: &Respuesta) -> String {
     let numero = respuesta
@@ -441,7 +481,7 @@ pub fn presentar(
                     } else {
                         con_salto(respuesta.texto_hecho())
                     },
-                    salida_error: String::new(),
+                    salida_error: nota_de_codigo_remoto(respuesta),
                 },
                 Desenlace::Espera => Salida {
                     codigo: SALIDA_ESPERA,
@@ -474,31 +514,140 @@ pub struct Entorno<'a> {
     pub entrada_es_terminal: bool,
 }
 
+/// La entrada estándar con plazo: antes de cada lectura espera (`poll`) a que
+/// haya algo, como mucho el plazo, y si no llega nada devuelve `TimedOut`. Así
+/// un `magi agente escribir` con la entrada abierta y sin fin (un arnés que no
+/// cierra su tubería) no se queda esperando para siempre. Lee sin búfer propio
+/// (`read(2)` directo): lo que `poll` dice que hay es lo que se lee.
+pub struct EntradaConPlazo {
+    descriptor: RawFd,
+    plazo: Duration,
+}
+
+impl EntradaConPlazo {
+    /// La entrada estándar del proceso (el plazo es `PLAZO_ENTRADA`; solo en
+    /// compilaciones de depuración, `MAGI_AGENTE_PLAZO_ENTRADA_MS` lo acorta
+    /// para las pruebas).
+    #[must_use]
+    pub fn estandar() -> Self {
+        Self::de_descriptor(0, plazo_de_entrada())
+    }
+
+    /// Un descriptor cualquiera (las pruebas usan un par de sockets).
+    #[must_use]
+    pub fn de_descriptor(descriptor: RawFd, plazo: Duration) -> Self {
+        Self { descriptor, plazo }
+    }
+}
+
+#[cfg(debug_assertions)]
+fn plazo_de_entrada() -> Duration {
+    std::env::var("MAGI_AGENTE_PLAZO_ENTRADA_MS")
+        .ok()
+        .and_then(|valor| valor.parse::<u64>().ok())
+        .map_or(PLAZO_ENTRADA, Duration::from_millis)
+}
+
+#[cfg(not(debug_assertions))]
+fn plazo_de_entrada() -> Duration {
+    PLAZO_ENTRADA
+}
+
+impl Read for EntradaConPlazo {
+    fn read(&mut self, bufer: &mut [u8]) -> std::io::Result<usize> {
+        if bufer.is_empty() {
+            return Ok(0);
+        }
+        let limite = Instant::now() + self.plazo;
+        loop {
+            let restante = limite.saturating_duration_since(Instant::now());
+            let milisegundos = i32::try_from(restante.as_millis()).unwrap_or(i32::MAX);
+            let mut espera = nix::libc::pollfd {
+                fd: self.descriptor,
+                events: nix::libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: un solo `pollfd` válido y de nuestra propiedad.
+            let listos = unsafe { nix::libc::poll(&mut espera, 1, milisegundos) };
+            if listos < 0 {
+                let error = std::io::Error::last_os_error();
+                if error.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(error);
+            }
+            if listos == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "sin datos en la entrada estándar",
+                ));
+            }
+            // SAFETY: `bufer` es una zona de memoria válida de `bufer.len()` bytes.
+            let leidos =
+                unsafe { nix::libc::read(self.descriptor, bufer.as_mut_ptr().cast(), bufer.len()) };
+            if leidos < 0 {
+                let error = std::io::Error::last_os_error();
+                if error.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(error);
+            }
+            return Ok(usize::try_from(leidos).unwrap_or(0));
+        }
+    }
+}
+
 /// Lee el contenido de `escribir` de la entrada estándar: UTF-8 y hasta 1 MiB.
-/// El error es el texto que sale por la salida de error.
-fn leer_contenido(entorno: &mut Entorno<'_>) -> Result<String, String> {
+/// El tope se comprueba mientras se lee (en cuanto pasa, se corta sin leer el
+/// resto), y un contenido vacío se rechaza salvo con `--vacio`. El error es el
+/// texto que sale por la salida de error.
+fn leer_contenido(entorno: &mut Entorno<'_>, permitir_vacio: bool) -> Result<String, String> {
     if entorno.entrada_es_terminal {
         return Err(aviso_de_error(
             "peticion_invalida",
             "el contenido de «escribir» va por la entrada estándar: usa una tubería o «< fichero».",
         ));
     }
-    let limite = u64::try_from(TOPE_CONTENIDO).unwrap_or(u64::MAX);
-    let mut bytes = Vec::new();
-    // Un byte de más para saber si pasa del tope sin leer el resto.
-    if let Err(error) = (&mut *entorno.entrada)
-        .take(limite + 1)
-        .read_to_end(&mut bytes)
-    {
+    let mut bytes: Vec<u8> = Vec::new();
+    let mut bloque = [0u8; 8192];
+    loop {
+        match entorno.entrada.read(&mut bloque) {
+            Ok(0) => break,
+            Ok(leidos) => {
+                if bytes.len() + leidos > TOPE_CONTENIDO {
+                    return Err(aviso_de_error(
+                        "demasiado_grande",
+                        "el contenido pasa de 1 MiB, el máximo por escritura; trocéalo.",
+                    ));
+                }
+                bytes.extend_from_slice(&bloque[..leidos]);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ) =>
+            {
+                return Err(aviso_de_error(
+                    "peticion_invalida",
+                    "no llegaron datos por la entrada estándar durante el plazo de espera \
+                     (30 s): ciérrala cuando termines de enviar el contenido.",
+                ));
+            }
+            Err(error) => {
+                return Err(aviso_de_error(
+                    "peticion_invalida",
+                    &format!("no se pudo leer la entrada estándar: {error}"),
+                ));
+            }
+        }
+    }
+    if bytes.is_empty() && !permitir_vacio {
         return Err(aviso_de_error(
             "peticion_invalida",
-            &format!("no se pudo leer la entrada estándar: {error}"),
-        ));
-    }
-    if bytes.len() > TOPE_CONTENIDO {
-        return Err(aviso_de_error(
-            "demasiado_grande",
-            "el contenido pasa de 1 MiB, el máximo por escritura; trocéalo.",
+            "la entrada estándar está vacía y «escribir» no deja un fichero vacío por un \
+             olvido de redirección: si es lo que quieres, pasa --vacio.",
         ));
     }
     String::from_utf8(bytes).map_err(|_| {
@@ -525,7 +674,7 @@ pub async fn ejecutar_orden(
     entorno: &mut Entorno<'_>,
 ) -> i32 {
     let contenido = if matches!(orden, OrdenAgente::Escribir { .. }) {
-        match leer_contenido(entorno) {
+        match leer_contenido(entorno, orden.permite_vacio()) {
             Ok(contenido) => Some(contenido),
             Err(aviso) => {
                 let salida = Salida {
@@ -548,14 +697,21 @@ pub async fn ejecutar_orden(
     salida.codigo
 }
 
-/// `magi agente <orden>`: la clave de `MAGI_AGENTE_CLAVE`, el socket de este
-/// equipo, sin llavero. Devuelve el código de salida del proceso.
-pub async fn ejecutar(orden: OrdenAgente, rutas: &Rutas) -> i32 {
-    let puerta = Puerta::desde_entorno(rutas, ClientePuerta::Cli);
+/// La puerta de `magi agente`: la clave de `MAGI_AGENTE_CLAVE` (que se quita
+/// del entorno), el socket de este equipo y sin llavero. Se crea antes del
+/// runtime, mientras el proceso no tiene más hilos.
+#[must_use]
+pub fn puerta_del_entorno(rutas: &crate::config::Rutas) -> Puerta {
+    Puerta::desde_entorno(rutas, ClientePuerta::Cli)
+}
+
+/// `magi agente <orden>` contra la puerta dada. Devuelve el código de salida
+/// del proceso.
+pub async fn ejecutar(orden: OrdenAgente, puerta: Puerta) -> i32 {
     let mut salida = std::io::stdout();
     let mut errores = std::io::stderr();
-    let mut entrada = std::io::stdin();
-    let es_terminal = entrada.is_terminal();
+    let es_terminal = std::io::stdin().is_terminal();
+    let mut entrada = EntradaConPlazo::estandar();
     let mut entorno = Entorno {
         salida: &mut salida,
         errores: &mut errores,
@@ -1251,6 +1407,258 @@ mod pruebas {
         assert_eq!(codigo, 1);
         assert!(banco.errores().contains("UTF-8"));
         assert!(falso.peticiones().is_empty());
+    }
+
+    // ------------------------------------------------ escribir: la entrada
+
+    /// Una entrada que da unos bytes y después, en lugar de acabar, no da nada
+    /// (como una tubería abierta que nadie cierra): `TimedOut`.
+    struct EntradaSinFin {
+        datos: Cursor<Vec<u8>>,
+    }
+
+    impl Read for EntradaSinFin {
+        fn read(&mut self, bufer: &mut [u8]) -> std::io::Result<usize> {
+            match self.datos.read(bufer)? {
+                0 => Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "sin datos",
+                )),
+                leidos => Ok(leidos),
+            }
+        }
+    }
+
+    /// Una entrada que no se acaba nunca y cuenta cuánto se le ha leído.
+    struct EntradaInfinita<'a> {
+        leidos: &'a std::cell::Cell<usize>,
+    }
+
+    impl Read for EntradaInfinita<'_> {
+        fn read(&mut self, bufer: &mut [u8]) -> std::io::Result<usize> {
+            bufer.fill(b'a');
+            self.leidos.set(self.leidos.get() + bufer.len());
+            Ok(bufer.len())
+        }
+    }
+
+    async fn escribir_con_entrada(
+        entrada: &mut dyn Read,
+        argumentos: &[&str],
+        puerta: &Puerta,
+    ) -> (i32, String, String) {
+        let mut salida = Vec::new();
+        let mut errores = Vec::new();
+        let mut entorno = Entorno {
+            salida: &mut salida,
+            errores: &mut errores,
+            entrada,
+            entrada_es_terminal: false,
+        };
+        let codigo = ejecutar_orden(&orden(argumentos), puerta, &mut entorno).await;
+        (
+            codigo,
+            String::from_utf8(salida).unwrap(),
+            String::from_utf8(errores).unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn escribir_rechaza_un_contenido_vacio_salvo_con_vacio() {
+        let falso = arrancar(bienvenida(), manejador_de_ejemplo());
+        let puerta = cliente(&falso, ClientePuerta::Cli);
+        let mut banco = Banco::nuevo(b"");
+        let codigo = banco
+            .correr(&orden(&["escribir", "web-01", "/etc/a.conf"]), &puerta)
+            .await;
+        assert_eq!(codigo, 1);
+        assert!(
+            banco.errores().contains("peticion_invalida"),
+            "{}",
+            banco.errores()
+        );
+        assert!(banco.errores().contains("--vacio"), "{}", banco.errores());
+        assert!(falso.peticiones().is_empty(), "no se mandó nada");
+        assert!(falso.saludos().is_empty(), "ni se conectó");
+
+        let mut banco = Banco::nuevo(b"");
+        let codigo = banco
+            .correr(
+                &orden(&["escribir", "web-01", "/etc/a.conf", "--vacio"]),
+                &puerta,
+            )
+            .await;
+        assert_eq!(codigo, 0, "{}", banco.errores());
+        assert!(matches!(
+            &falso.peticiones()[0],
+            MensajePuertaCliente::EscribirFichero { contenido, .. } if contenido.is_empty()
+        ));
+        // Un contenido que no es vacío no necesita --vacio (ni siquiera un salto).
+        let mut banco = Banco::nuevo(b"\n");
+        assert_eq!(
+            banco
+                .correr(&orden(&["escribir", "web-01", "/etc/a.conf"]), &puerta)
+                .await,
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn escribir_con_la_entrada_abierta_y_sin_fin_no_espera_para_siempre() {
+        let falso = arrancar(bienvenida(), manejador_de_ejemplo());
+        let puerta = cliente(&falso, ClientePuerta::Cli);
+        let mut entrada = EntradaSinFin {
+            datos: Cursor::new(b"hola\n".to_vec()),
+        };
+        let (codigo, salida, errores) = escribir_con_entrada(
+            &mut entrada,
+            &["escribir", "web-01", "/etc/a.conf"],
+            &puerta,
+        )
+        .await;
+        assert_eq!(codigo, 1);
+        assert_eq!(salida, "");
+        assert!(errores.contains("peticion_invalida"), "{errores}");
+        assert!(errores.contains("plazo de espera"), "{errores}");
+        assert!(falso.peticiones().is_empty(), "no se mandó medio contenido");
+    }
+
+    #[tokio::test]
+    async fn el_tope_de_un_mib_se_comprueba_mientras_se_lee() {
+        let falso = arrancar(bienvenida(), manejador_de_ejemplo());
+        let puerta = cliente(&falso, ClientePuerta::Cli);
+        let leidos = std::cell::Cell::new(0usize);
+        let mut entrada = EntradaInfinita { leidos: &leidos };
+        let (codigo, _, errores) = escribir_con_entrada(
+            &mut entrada,
+            &["escribir", "web-01", "/etc/a.conf"],
+            &puerta,
+        )
+        .await;
+        assert_eq!(codigo, 1);
+        assert!(errores.contains("demasiado_grande"), "{errores}");
+        // Se cortó al pasar del tope, sin leer (ni cargar) mucho más.
+        assert!(
+            leidos.get() <= TOPE_CONTENIDO + 16 * 1024,
+            "se leyeron {} bytes",
+            leidos.get()
+        );
+        assert!(falso.saludos().is_empty());
+    }
+
+    #[test]
+    fn la_entrada_con_plazo_lee_lo_que_hay_y_se_cansa_de_esperar() {
+        use std::io::Write as _;
+        use std::os::fd::AsRawFd as _;
+        let (lectura, mut escritura) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut entrada =
+            EntradaConPlazo::de_descriptor(lectura.as_raw_fd(), Duration::from_millis(150));
+        escritura.write_all(b"hola").unwrap();
+        let mut bufer = [0u8; 16];
+        assert_eq!(entrada.read(&mut bufer).unwrap(), 4);
+        assert_eq!(&bufer[..4], b"hola");
+        // Abierta y callada: el plazo corta la espera.
+        let inicio = Instant::now();
+        let error = entrada.read(&mut bufer).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert!(inicio.elapsed() < Duration::from_secs(2));
+        // Cerrada: fin de la entrada.
+        drop(escritura);
+        assert_eq!(entrada.read(&mut bufer).unwrap(), 0);
+    }
+
+    #[test]
+    fn escribir_acepta_vacio_en_el_parser() {
+        assert!(!orden(&["escribir", "web-01", "/etc/a"]).permite_vacio());
+        assert!(orden(&["escribir", "web-01", "/etc/a", "--vacio"]).permite_vacio());
+        assert!(!orden(&["hosts"]).permite_vacio());
+    }
+
+    // ------------------------------------- 75 y 77 también son de la orden
+
+    #[test]
+    fn un_codigo_remoto_75_o_77_se_aclara_en_la_salida_de_error() {
+        for codigo in [75, 77] {
+            let salida = presentar(
+                &Ok(respuesta(EstadoPeticion::Hecha, "salida", Some(codigo))),
+                false,
+                false,
+            );
+            assert_eq!(salida.codigo, codigo);
+            assert_eq!(
+                salida.salida_error, "(código de salida de la orden remota)\n",
+                "código {codigo}"
+            );
+            // Con --json también (por la salida de error; el JSON no cambia).
+            let salida = presentar(
+                &Ok(respuesta(EstadoPeticion::Hecha, "salida", Some(codigo))),
+                true,
+                false,
+            );
+            assert_eq!(
+                salida.salida_error,
+                "(código de salida de la orden remota)\n"
+            );
+            assert_eq!(
+                serde_json::from_str::<Value>(&salida.salida_estandar).unwrap()["codigo_salida"],
+                codigo
+            );
+        }
+        for codigo in [0, 1, 3, 74, 76, 78, 255] {
+            let salida = presentar(
+                &Ok(respuesta(EstadoPeticion::Hecha, "salida", Some(codigo))),
+                false,
+                false,
+            );
+            assert_eq!(salida.salida_error, "", "código {codigo}");
+        }
+        // Lo que de verdad es pendiente o denegado no lleva la aclaración.
+        let salida = presentar(
+            &Ok(respuesta(EstadoPeticion::Pendiente, "", None)),
+            false,
+            false,
+        );
+        assert!(!salida.salida_error.contains("orden remota"));
+    }
+
+    #[tokio::test]
+    async fn una_orden_cortada_por_magi_sale_con_1_y_fallo_remoto() {
+        let manejador: Manejador = Arc::new(|mensaje| match mensaje {
+            MensajePuertaCliente::Ejecutar { id, .. } => {
+                vec![Reaccion::Enviar(MensajePuertaServidor::Resultado {
+                    id: *id,
+                    peticion: 3,
+                    estado: EstadoPeticion::Hecha,
+                    texto: "MAGI cortó la lectura de la orden a los 800 ms".into(),
+                    datos: Value::Null,
+                    codigo_salida: None,
+                })]
+            }
+            _ => Vec::new(),
+        });
+        let falso = arrancar(bienvenida(), manejador);
+        let puerta = cliente(&falso, ClientePuerta::Cli);
+        let mut banco = Banco::nuevo(b"");
+        let codigo = banco
+            .correr(&orden(&["ejecutar", "web-01", "--", "yes"]), &puerta)
+            .await;
+        assert_eq!(codigo, 1);
+        assert_eq!(banco.salida(), "");
+        assert_eq!(
+            banco.errores(),
+            "error (fallo_remoto): MAGI cortó la lectura de la orden a los 800 ms\n"
+        );
+        let mut banco = Banco::nuevo(b"");
+        let codigo = banco
+            .correr(
+                &orden(&["ejecutar", "web-01", "--json", "--", "yes"]),
+                &puerta,
+            )
+            .await;
+        assert_eq!(codigo, 1);
+        let json: Value = serde_json::from_str(&banco.salida()).unwrap();
+        assert_eq!(json["estado"], "fallida");
+        assert_eq!(json["codigo"], "fallo_remoto");
     }
 
     #[tokio::test]
