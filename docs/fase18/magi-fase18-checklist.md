@@ -1,39 +1,39 @@
 # MAGI - Checklist Fase 18: Agentes de IA
 
 ## Fichas de agente y permisos
-- [ ] Migración 12: tablas AGENTES, PERMISOS_AGENTE y PERMISO_DESTINOS, sin `CHECK` y con `user_version` 12
+- [x] Migración 12: tablas AGENTES, PERMISOS_AGENTE y PERMISO_DESTINOS, sin `CHECK` y con `user_version` 12
   - AC: Dada una `magi.db` en la versión 11, cuando arranca la 1.7.0, entonces queda en la 12 con las tres tablas vacías y el resto intacto
-- [ ] Ficha de agente con nombre único (`^[a-z0-9][a-z0-9-]{0,31}$`, tampoco el de una retirada) y nota opcional
-- [ ] Clave de agente `magi_ag_` más 43 caracteres base64url (32 bytes aleatorios): MAGI guarda solo su SHA-256 y su prefijo, y la compara en tiempo constante
+- [x] Ficha de agente con nombre único (`^[a-z0-9][a-z0-9-]{0,31}$`, tampoco el de una retirada) y nota opcional
+- [x] Clave de agente `magi_ag_` más 43 caracteres base64url (32 bytes aleatorios): MAGI guarda solo su SHA-256 y su prefijo, y la compara en tiempo constante
   - AC: Dada una ficha recién creada, cuando se busca su clave en `magi.db`, en el log y en REGISTRO, entonces no aparece: solo el hash y el prefijo
 - [ ] Rehacer la clave (`R`, con confirmación) deja sin valor la anterior al momento
   - AC: Dado un `magi mcp` conectado con la clave anterior, cuando se rehace, entonces su siguiente llamada falla con `clave_no_valida`
 - [ ] Retirar una ficha (`D`, con confirmación) es una baja lógica que no se deshace: sus peticiones pendientes se rechazan
-- [ ] Permiso con nivel (*mirar*, *operar* o *shell*), destinos (hosts, grupos o etiquetas), duración (1 h, 8 h, 24 h o 7 días; por defecto, `[agentes] permiso_horas`) y «sensibles»
-- [ ] Renovar un permiso vigente o caducado (`r`) y retirarlo (`x`); uno retirado no vuelve
-- [ ] Fichas y permisos son del equipo: no viajan y el `formato` no cambia
+- [x] Permiso con nivel (*mirar*, *operar* o *shell*), destinos (hosts, grupos o etiquetas), duración (1 h, 8 h, 24 h o 7 días; por defecto, `[agentes] permiso_horas`) y «sensibles»
+- [x] Renovar un permiso vigente o caducado (`r`) y retirarlo (`x`); uno retirado no vuelve
+- [x] Fichas y permisos son del equipo: no viajan y el `formato` no cambia
   - AC: Dado un equipo con agentes y permisos, cuando sincroniza, entonces su fichero no lleva nada de ellos
 
 ## Qué hosts ve un agente
-- [ ] Cada petición se evalúa en el servidor en el momento: ficha activa, permiso vigente, host `ssh` cubierto y nivel efectivo (el mayor de los permisos que lo cubren)
+- [x] Cada petición se evalúa en el servidor en el momento: ficha activa, permiso vigente, host `ssh` cubierto y nivel efectivo (el mayor de los permisos que lo cubren)
   - AC: Dados un permiso *mirar* sobre el grupo de web-01 y otro *shell* sobre web-01, cuando el agente pide algo en web-01, entonces vale *shell*, y en otro host del grupo, *mirar*
-- [ ] Los destinos de grupo y de etiqueta incluyen los hosts que entren después; los de host, solo ese host
-- [ ] La etiqueta `sin-agentes`, sin distinguir mayúsculas, gana a todo permiso
+- [x] Los destinos de grupo y de etiqueta incluyen los hosts que entren después; los de host, solo ese host
+- [x] La etiqueta `sin-agentes`, sin distinguir mayúsculas, gana a todo permiso
   - AC: Dado un host del grupo permitido con `sin-agentes`, cuando el agente lista hosts o lo pide por nombre, entonces no aparece y recibe `host_no_disponible`
 - [ ] Casilla «Nunca para agentes» en la ficha del host (pone o quita `sin-agentes`) y bloque con los permisos de agentes que lo cubren
-- [ ] Un host desconocido, marcado, sin permiso o que no es `ssh` da el mismo `host_no_disponible`
+- [x] Un host desconocido, marcado, sin permiso o que no es `ssh` da el mismo `host_no_disponible`
 
 ## Puerta en el servidor
-- [ ] Socket de la puerta en `magi-agentes/agentes.sock` (carpeta 700 junto al directorio de ejecución), que solo habla el protocolo de la puerta
-- [ ] `magi mcp` y `magi agente` arrancan el servidor si hace falta, sin dejarle la clave en el entorno
+- [x] Socket de la puerta en `magi-agentes/agentes.sock` (carpeta 700 junto al directorio de ejecución), que solo habla el protocolo de la puerta
+- [x] `magi mcp` y `magi agente` arrancan el servidor si hace falta, sin dejarle la clave en el entorno
 - [ ] Lo de los agentes es trabajo del servidor (`TrabajoServidor.agentes`), con `peticion_id` en el rango 2^50
 - [ ] Como mucho 4 operaciones a la vez (`[agentes] simultaneas`) y 8 peticiones pendientes por agente; lo demás, `ocupado`
 - [ ] Una petición se resuelve una sola vez y el servidor recomprueba ficha, permiso y nivel al aprobarla
   - AC: Dada una petición pendiente cuyo permiso se retira, cuando se aprueba, entonces no se ejecuta y el agente recibe `sin_permiso`
 - [ ] Si el agente se desconecta, sus pendientes se cancelan, y lo aprobado que ya corre termina con su plazo y queda en REGISTRO
-- [ ] Contraseñas del llavero con `PideLlavero` al cliente de la puerta: las resuelve `magi mcp`; la línea de órdenes no, y da `sin_credenciales`
-- [ ] Sin diálogos: una huella sin aceptar, una frase sin cargar o un host caído dan su error con la instrucción para la persona (`huella_pendiente`, `frase_pendiente`, `host_inalcanzable`)
-- [ ] Para la puerta, el servidor lee SNIPPETS y las tablas de agentes validando cada fila, y no escribe más que REGISTRO
+- [x] Contraseñas del llavero con `PideLlavero` al cliente de la puerta: las resuelve `magi mcp`; la línea de órdenes no, y da `sin_credenciales`
+- [x] Sin diálogos: una huella sin aceptar, una frase sin cargar o un host caído dan su error con la instrucción para la persona (`huella_pendiente`, `frase_pendiente`, `host_inalcanzable`)
+- [x] Para la puerta, el servidor lee SNIPPETS y las tablas de agentes validando cada fila, y no escribe más que REGISTRO
 
 ## Aprobaciones
 - [ ] Petición pendiente con caducidad (`[agentes] espera_aprobacion_min`, 10), difundida a las ventanas como lista completa
@@ -46,12 +46,12 @@
 - [ ] Sin respuesta a tiempo, la petición caduca y el agente recibe `caducada`
 
 ## Lo que vuelve al agente
-- [ ] Marcas fijas de «datos del host» al principio y al final de cada resultado, y la misma respuesta en JSON estructurado
-- [ ] Salida saneada: UTF-8 válido y sin caracteres de control salvo el salto de línea y el tabulador
-- [ ] Topes: 16 KiB del principio y el final hasta `[agentes] tope_salida_kib`, con marca de lo recortado
-- [ ] Ficheros sensibles (`[archivos] avisar`, `/etc/shadow`, `/etc/gshadow` y todo lo que hay bajo `.ssh/`) bloqueados sin permiso con «sensibles», comprobados en la ruta pedida y en la real
+- [x] Marcas fijas de «datos del host» al principio y al final de cada resultado, y la misma respuesta en JSON estructurado
+- [x] Salida saneada: UTF-8 válido y sin caracteres de control salvo el salto de línea y el tabulador
+- [x] Topes: 16 KiB del principio y el final hasta `[agentes] tope_salida_kib`, con marca de lo recortado
+- [x] Ficheros sensibles (`[archivos] avisar`, `/etc/shadow`, `/etc/gshadow` y todo lo que hay bajo `.ssh/`) bloqueados sin permiso con «sensibles», comprobados en la ruta pedida y en la real
   - AC: Dado un permiso sin «sensibles», cuando el agente lee `/srv/app/.env` o un enlace que apunta a él, entonces recibe `fichero_sensible` y nada del contenido
-- [ ] Secretos tapados en toda salida (claves privadas, bloques PGP, tokens de GitHub, GitLab, Slack, AWS, Stripe, Google, Anthropic y OpenAI, JWT y claves de agente de MAGI) con `⟦tapado: tipo⟧` y su recuento
+- [x] Secretos tapados en toda salida (claves privadas, bloques PGP, tokens de GitHub, GitLab, Slack, AWS, Stripe, Google, Anthropic y OpenAI, JWT y claves de agente de MAGI) con `⟦tapado: tipo⟧` y su recuento
   - AC: Dado un log con `ghp_` seguido de 36 caracteres, cuando lo lee el agente, entonces le llega `⟦tapado: token de GitHub⟧` y `tapados: 1`
 - [ ] Esperas en tramos: ninguna llamada espera más de 50 s; devuelve `pendiente` o `en_curso` con el id para seguir con `esperar`
   - AC: Dada una aprobación que tarda 3 min, cuando el agente llama a `ejecutar`, entonces a los 50 s recibe `pendiente` y, con `esperar`, el resultado al aprobarse
@@ -59,7 +59,7 @@
 ## Registro
 - [ ] `agente_accion` por cada petición terminada: herramienta, host, objetivo tapado y recortado a 1 KiB, nivel, aprobación, resultado, código, duración, bytes, tapados y sudo; nunca la salida
 - [ ] `agente_creado`, `agente_clave_cambiada`, `agente_retirado`, `permiso_agente_dado`, `permiso_agente_renovado`, `permiso_agente_retirado` y `agentes_cortados`, anotados por el cliente con el efecto
-- [ ] `agente_clave_rechazada`, anotado por el servidor como mucho una vez por minuto, con el prefijo de la clave si lo tiene
+- [x] `agente_clave_rechazada`, anotado por el servidor como mucho una vez por minuto, con el prefijo de la clave si lo tiene
 - [ ] Una escritura anota la ruta, los bytes y el SHA-256 del contenido nuevo
 
 ## Vista Agentes
@@ -80,21 +80,21 @@
 - [ ] `magi agente comprobar`: dentro del sandbox, dice qué se lee o se alcanza (`~/.ssh`, carpetas de MAGI, socket de siempre, bus de sesión, agente SSH y la puerta) y sale con 1 si algo no está aislado
   - AC: Dado Claude Code con el bloque de `magi agentes config claude`, cuando el agente ejecuta `magi agente comprobar`, entonces sale con 0
 - [ ] `magi diagnostico` con el bloque AGENTES: socket de la puerta y su longitud, herramienta de avisos, fichas, permisos vigentes y la etiqueta `sin-agentes`
-- [ ] Sección `[agentes]` de `config.toml` (`permiso_horas`, `espera_aprobacion_min`, `aviso_escritorio`, `simultaneas`, `plazo_orden_seg`, `tope_salida_kib` y `tope_lectura_kib`), con sus rangos
+- [x] Sección `[agentes]` de `config.toml` (`permiso_horas`, `espera_aprobacion_min`, `aviso_escritorio`, `simultaneas`, `plazo_orden_seg`, `tope_salida_kib` y `tope_lectura_kib`), con sus rangos
 - [ ] Autocompletado y página man regenerados con los subcomandos nuevos
 
 ## API: herramientas MCP (`magi mcp`)
-- [ ] `magi mcp`: servidor MCP por stdio con `rmcp` fijado con `=`, solo herramientas, con la clave de `MAGI_AGENTE_CLAVE`
+- [x] `magi mcp`: servidor MCP por stdio con `rmcp` fijado con `=`, solo herramientas, con la clave de `MAGI_AGENTE_CLAVE`
   - AC: Sin `MAGI_AGENTE_CLAVE`, cuando arranca, entonces sale con 1 y un mensaje que dice cómo configurarlo
-- [ ] Esquemas, descripciones en castellano y anotaciones (solo lectura o destructiva) en las 13 herramientas, y errores con su código estable
-- [ ] `hosts`: nombre, grupo, etiquetas, estado del último sondeo, nivel y «sensibles»; nunca dirección, usuario, puerto ni identidad
-- [ ] `estado_host`: el sondeo en el momento, con el script de Flota
-- [ ] `listar_directorio`: hasta 1000 entradas con tipo, tamaño, modo, dueño, grupo y fecha
-- [ ] `leer_fichero`: texto por SFTP, hasta `[agentes] tope_lectura_kib` por llamada con `desde` y `tope`; de un binario, solo el tamaño
-- [ ] `logs`: últimas líneas del journal de una unidad o de un contenedor (500 líneas como mucho), sin seguimiento ni contraseña de sudo
-- [ ] `servicios`: servicios, timers y contenedores con su estado, como la vista Servicios
-- [ ] `snippets`: los que tienen algún destino en sus hosts, con nombre, descripción, variables y si son críticos
-- [ ] `ejecutar` con las órdenes de lectura de la tabla fija, sin aprobación y en cualquier nivel
+- [x] Esquemas, descripciones en castellano y anotaciones (solo lectura o destructiva) en las 13 herramientas, y errores con su código estable
+- [x] `hosts`: nombre, grupo, etiquetas, estado del último sondeo, nivel y «sensibles»; nunca dirección, usuario, puerto ni identidad
+- [x] `estado_host`: el sondeo en el momento, con el script de Flota
+- [x] `listar_directorio`: hasta 1000 entradas con tipo, tamaño, modo, dueño, grupo y fecha
+- [x] `leer_fichero`: texto por SFTP, hasta `[agentes] tope_lectura_kib` por llamada con `desde` y `tope`; de un binario, solo el tamaño
+- [x] `logs`: últimas líneas del journal de una unidad o de un contenedor (500 líneas como mucho), sin seguimiento ni contraseña de sudo
+- [x] `servicios`: servicios, timers y contenedores con su estado, como la vista Servicios
+- [x] `snippets`: los que tienen algún destino en sus hosts, con nombre, descripción, variables y si son críticos
+- [x] `ejecutar` con las órdenes de lectura de la tabla fija, sin aprobación y en cualquier nivel
   - AC: Dadas `df -h; rm -rf /tmp/x` o `ss -K`, cuando el agente las pide en *mirar*, entonces no son de lectura y recibe `nivel_insuficiente`
 - [ ] `ejecutar` libre en *shell*, cada orden aprobada, con plazo (`[agentes] plazo_orden_seg`, 600 s como mucho), salida, salida de error y código
 - [ ] `ejecutar` con sudo: la orden como lista de argumentos y sudo orden a orden, nunca `sudo sh`
@@ -107,8 +107,8 @@
 - [ ] `esperar` y `cancelar` sobre las peticiones propias
 
 ## API: protocolo de la puerta (v1)
-- [ ] `Hola{version, clave, cliente, version_app, pid}` → `Bienvenida{agente, version}` o `Rechazo{codigo, mensaje}`, como contrato estable
-- [ ] `Hosts` → `ListaHosts`, `EstadoHost` → `Estado`, `ListarDirectorio` → `Directorio`, `LeerFichero` → `Fichero`, `Logs` → `LineasLog`, `Servicios` → `ListaServicios` y `Snippets` → `ListaSnippets`
+- [x] `Hola{version, clave, cliente, version_app, pid}` → `Bienvenida{agente, version}` o `Rechazo{codigo, mensaje}`, como contrato estable
+- [x] `Hosts` → `ListaHosts`, `EstadoHost` → `Estado`, `ListarDirectorio` → `Directorio`, `LeerFichero` → `Fichero`, `Logs` → `LineasLog`, `Servicios` → `ListaServicios` y `Snippets` → `ListaSnippets`
 - [ ] `Ejecutar`, `EscribirFichero`, `AccionServicio` y `LanzarSnippet` → `Resultado` o `Pendiente{peticion, estado}`
 - [ ] `Esperar{peticion}`, `Cancelar{peticion}`, `PideLlavero` ↔ `Llavero` (con la contraseña en `Zeroizing`) y `Error{id, codigo, mensaje}`, que ante un mensaje desconocido cierra la conexión
 
@@ -120,11 +120,11 @@
 - [ ] `PedirSalidaAgente` → `SalidaAgente`, y `CortarAgentes` → `AgentesCortados`
 
 ## Calidad, pruebas y publicación
-- [ ] Pruebas unitarias de validadores, claves, evaluación de permisos, órdenes de lectura (con intentos de escape), rutas sensibles y protegidas (con enlaces), tapado (cada patrón y falsos positivos) y topes
+- [x] Pruebas unitarias de validadores, claves, evaluación de permisos, órdenes de lectura (con intentos de escape), rutas sensibles y protegidas (con enlaces), tapado (cada patrón y falsos positivos) y topes
 - [ ] `agentes_servidor`: puerta, peticiones, aprobación, caducidad, corte, desconexión, `PideLlavero` y sudo, con el servidor SSH de prueba
 - [ ] `agentes_ui` con `App::de_prueba`: vista, diálogos, barra y `X`
 - [ ] `agentes_e2e`: un cliente MCP de prueba, `magi mcp`, el servidor y el servidor SSH de prueba (leer, ejecutar con aprobación, escribir con un sudo falso, sensibles, tapado y corte)
-- [ ] `cargo deny check` en verde con `rmcp` y sus dependencias
+- [x] `cargo deny check` en verde con `rmcp` y sus dependencias
 - [ ] Manual: capítulo `agentes.md` en el índice, y `seguridad.md`, `atajos.md` y `estado.md` al día; una línea en los dos README
 - [ ] Revisión adversarial de cierre (T31, T54) del servidor, la puerta y el cliente por separado, con su informe en `docs/fase18/magi-fase18-revision-adversarial.md`
 - [ ] Versión 1.7.0: `CHANGELOG.md` («Sin publicar», con su resumen bilingüe), `FECHA_DE_VERSION`, la DA2 `10700`, las instantáneas `servidor_anterior_*` y el guion de validación con Claude Code real en el informe de implementación
@@ -135,6 +135,6 @@
 
 ---
 
-**Progreso Fase 18:** 1 / 91 funcionalidades
+**Progreso Fase 18:** 37 / 91 funcionalidades
 
-**Total MAGI (Fases 1-18, 9b y 9c):** 1433 / 1611 funcionalidades
+**Total MAGI (Fases 1-18, 9b y 9c):** 1469 / 1611 funcionalidades

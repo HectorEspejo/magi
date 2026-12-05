@@ -1,7 +1,7 @@
 # MAGI - Fase 18: Agentes de IA - Informe de implementación
 
 > Documento vivo: se actualiza en cada sesión, nunca se regenera desde cero.
-> **Estado al 5 de diciembre de 2026: Paso 0 hecho; sprint 1 (puerta y lectura) casi cerrado, con las herramientas remotas en curso; S2 y S3 sin empezar.** El recuento del checklist se actualiza al cerrar cada sprint.
+> **Estado al 6 de diciembre de 2026: Paso 0 y sprint 1 (puerta y lectura) cerrados; sprint 2 (aprobaciones y lo que cambia algo) y sprint 3 (configuración y cierre) sin empezar.** Checklist: 37 / 91.
 
 ## 1. Resumen de lo implementado
 
@@ -12,7 +12,7 @@
 - `CLAUDE.md` de la raíz con los cambios de la F18, sin perder ninguna regla: el de `main` (con las reglas de la 9c) y el de la entrega solo difieren en ampliaciones de la F18, ninguna regla de `main` desaparece. `AGENTS.md` queda idéntico a `CLAUDE.md`.
 - `docs/magi-maestro.md` sustituido por el maestro de la entrega (el vigente); su copia está en `docs/fase18/`.
 
-### Sprint 1 — Puerta y lectura (en curso)
+### Sprint 1 — Puerta y lectura (cerrado el 6 dic 2026)
 
 Hecho y verificado (suite completa del workspace en verde, `clippy -D warnings`, `fmt` y `cargo deny`):
 
@@ -23,9 +23,10 @@ Hecho y verificado (suite completa del workspace en verde, `clippy -D warnings`,
 - **Protocolo de la puerta v1** (`agentes/protocolo.rs`): mensajes y 27 códigos de error estables, y la sección `[agentes]` de `config.toml`.
 - **Núcleo de la puerta en el servidor** (`servidor/puerta.rs`): socket propio `magi-agentes/agentes.sock` (carpeta 700), `Hola`, evaluación por petición leyendo las tablas en el momento, `hosts` y `snippets`, límites (4 simultáneas por agente, tramo de 50 s), `PideLlavero` hacia `magi mcp` y `agente_accion` / `agente_clave_rechazada` en REGISTRO.
 - **Clientes**: `magi mcp` (rmcp por stdio, las trece herramientas) y `magi agente`, que arrancan el servidor si hace falta sin pasarle la clave.
-- **Revisión adversarial de S1** (tres revisores de solo lectura que probaron el código ejecutándolo) y correcciones de todo lo confirmado: ver la sección 4.
 
-En curso: las seis herramientas que tocan un host (`listar_directorio`, `leer_fichero`, `estado_host`, `logs`, `servicios` y `ejecutar` con órdenes de lectura).
+- **Las seis herramientas que tocan un host** (`listar_directorio` y `leer_fichero` por SFTP; `estado_host`, `logs`, `servicios` y `ejecutar` con órdenes de lectura por el pool), todas sin diálogos, con plazo, con `agentes.sh` por la entrada estándar y la conexión soltada por identidad.
+- **Dos revisiones adversariales de solo lectura** (cinco revisores que probaron el código ejecutándolo, con ficheros temporales que borraron): 2 hallazgos altos y 4 medios confirmados en la primera ronda, 3 altos y 14 medios en la segunda. Todo lo confirmado se corrigió con una prueba de regresión que falla sin el arreglo, salvo lo anotado en «Pendientes».
+- La suite completa del workspace (`cargo test --workspace --locked`, 121 suites), `clippy -D warnings`, `fmt`, `cargo deny` y `shellcheck` están en verde.
 
 ## 2. Desviaciones respecto a la especificación
 
@@ -50,6 +51,16 @@ En curso: las seis herramientas que tocan un host (`listar_directorio`, `leer_fi
 | D-17 | **Corrección de mi propio plan**: `PlanDeliberado::Agente` va **solo en el enum del escritorio** (informe D467 y R135), no en los dos. | «Cambia los dos a la vez» de `CLAUDE.md` vale para las variantes compartidas. |
 | D-18 | Las aserciones `assertEquals(11, version.userVersion.toInt())` de tres pruebas de `androidTest` pasan a 12. **No se han ejecutado** (emulador). | `VERSION_BD` es 12: la app abre `magi.db` con `Almacen::abrir` y migra. La app no cambia de versión (0.2.0). |
 | D-19 | Variable `MAGI_AGENTE_SIN_ARRANQUE`, solo en compilaciones de depuración, para que las pruebas con el servidor «parado» no lo arranquen de verdad. | Sin ella una prueba dejaría un servidor `setsid` vivo. No existe en la versión publicada. |
+| D-20 | **`datos` y `texto` de `hosts` y `snippets` pasan por `tratar_texto_libre`** (nuevo en `salida.rs`): una sola línea, saneado, invisibles neutralizados, secretos tapados y tope de 2 KiB por cadena. | El informe dice que todo lo que vuelve al agente pasa por `salida_para_agente`, pero el contenido estructurado (`datos`) se construía aparte: una descripción de snippet con un secreto o un `ESC` llegaba sin tapar (confirmado). |
+| D-21 | **Límites de la puerta que el informe no fija:** 16 conexiones sin saludar, 32 en total y 8 por agente (el exceso, `Rechazo{ocupado}`); presupuesto de 16 MiB en bytes por conexión para la cola de respuestas; 30 filas de denegación por agente y minuto en REGISTRO, con una fila de resumen; una ranura de `agente_clave_rechazada` por motivo; un nombre de host de más de 255 bytes es `peticion_invalida`. | Un lector lento hacía crecer la memoria del servidor sin límite (865 MiB en 40 s), 60 conexiones agotaban los descriptores e impedían abrir ventanas, y una sola ficha manipulada llenaba REGISTRO a 600 filas por segundo (todo confirmado). |
+| D-22 | **Formato de `agente_accion`**: primero los campos del sistema (agente, herramienta, nivel, aprobación, resultado, código, duración, bytes, tapados) y al final `host «…»` y `objetivo «…»`, con `·`, los caracteres de formato y las comillas sustituidos. | El texto libre del agente forjaba segmentos de la fila (` · aprobación aprobada · hecha`) y empujaba los campos reales fuera de pantalla (confirmado). |
+| D-23 | `lanzar_snippet` exige que el host sea uno de los destinos del snippet y, si no, responde igual que para un snippet inexistente. | Respondía distinto según el snippet existiera o no: delataba los snippets que el agente no ve (confirmado). |
+| D-24 | `crear_agente` y `cambiar_clave` rechazan un SHA-256 que ya es de otra ficha (sin índice `UNIQUE`: no hay migración nueva). | Dos fichas con la misma clave hacían ambigua la autenticación. Una escritura directa a la base sigue pudiendo duplicarlo. |
+| D-25 | **Herramientas SFTP**: tope de 4 MiB por paquete en TODOS los clientes SFTP del servidor (`FlujoAcotado`, también en la vista Archivos), canal retirado tras un plazo, fin de fichero observado (no el `stat`) y caché de fallos de conexión por host de 30 s (incluye `sin_credenciales`). `leer_fichero` de un binario devuelve **solo el tamaño** (como pide el checklist). El JSON de `leer_fichero` lleva `contenido`. | Un host SFTP hostil reservaba hasta 4 GiB con una cabecera falsa; `/sys/class/net/lo/address` (stat 4096, contenido 18) hacía un bucle infinito; un plazo dejaba el canal compartido atascado; un host caído bloqueaba el cerrojo 30 s por intento (todo confirmado). |
+| D-26 | **`agentes.sh`** (nuevo, por la entrada estándar con `#MAGI-FIN`): subórdenes `ejecutar` y `logs` (el sprint 2 añade `escribir`); vigilante POSIX de plazo cuando el host no tiene `timeout`; código 79 para «el motor no responde». `logs` no reutiliza el comando de seguimiento de la F13 (siempre sigue) y valida `desde` como `^[1-9][0-9]{0,3}[smhd]$`. | La F13 no tiene una lectura de logs sin seguimiento y con `desde`. |
+| D-27 | **Clientes**: antes de hablar, `magi mcp` y `magi agente` comprueban con `lstat` y `peer_cred` que la carpeta y el socket de la puerta son del usuario, sin enlaces y sin permisos para grupo ni otros; `PideLlavero` se atiende con 2 búsquedas a la vez, 30 por minuto, solo con una petición propia en vuelo y con host y usuario acotados; `magi mcp` sin `MAGI_AGENTE_CLAVE` sale con 1 y un mensaje (criterio de aceptación del checklist); el servidor que arrancan no hereda descriptores ni el entorno (lista blanca); `magi agente escribir` rechaza un contenido vacío salvo con `--vacio` y lee stdin con plazo; los esquemas MCP son cerrados con rangos y los errores de argumentos salen como `peticion_invalida`; una orden «hecha» sin código de salida se trata como fallida. | `magi mcp` mandaba la clave y entregaba contraseñas del llavero de cualquier host a quien escuchara en la ruta (confirmado con el binario real y un `secret-tool` falso); 3000 `PideLlavero` dejaban 511 procesos. |
+| D-28 | **`secret-tool` (`src/llavero.rs`) con entrada estándar nula, sin `MAGI_AGENTE_CLAVE` y plazo de 15 s con `SIGKILL`.** | Heredaba la entrada estándar del proceso (en `magi mcp`, el canal JSON-RPC del agente) y no tenía plazo (regla «toda orden externa lleva plazo»). |
+| D-29 | **Variables solo de depuración** para las pruebas: `MAGI_AGENTE_SIN_ARRANQUE` y `MAGI_AGENTE_PLAZO_ENTRADA_MS`. No existen en la versión publicada. | Sin ellas, una prueba con el servidor «parado» lo arrancaría de verdad y lo dejaría vivo. |
 
 ## 3. Estructura de archivos creada/modificada
 
@@ -74,11 +85,74 @@ Sprint 1 (hasta ahora):
 
 ## 5. Funcionalidades del checklist completadas
 
+Fichas de agente y permisos:
+
+- [x] Migración 12: tablas AGENTES, PERMISOS_AGENTE y PERMISO_DESTINOS, sin `CHECK` y con `user_version` 12
+- [x] Ficha de agente con nombre único (`^[a-z0-9][a-z0-9-]{0,31}$`, tampoco el de una retirada) y nota opcional
+- [x] Clave de agente `magi_ag_` más 43 caracteres base64url (32 bytes aleatorios): MAGI guarda solo su SHA-256 y su prefijo, y la compara en tiempo constante
+- [x] Permiso con nivel (*mirar*, *operar* o *shell*), destinos (hosts, grupos o etiquetas), duración (1 h, 8 h, 24 h o 7 días; por defecto, `[agentes] permiso_horas`) y «sensibles»
+- [x] Renovar un permiso vigente o caducado (`r`) y retirarlo (`x`); uno retirado no vuelve
+- [x] Fichas y permisos son del equipo: no viajan y el `formato` no cambia
+
+Qué hosts ve un agente:
+
+- [x] Cada petición se evalúa en el servidor en el momento: ficha activa, permiso vigente, host `ssh` cubierto y nivel efectivo (el mayor de los permisos que lo cubren)
+- [x] Los destinos de grupo y de etiqueta incluyen los hosts que entren después; los de host, solo ese host
+- [x] La etiqueta `sin-agentes`, sin distinguir mayúsculas, gana a todo permiso
+- [x] Un host desconocido, marcado, sin permiso o que no es `ssh` da el mismo `host_no_disponible`
+
+Puerta en el servidor:
+
+- [x] Socket de la puerta en `magi-agentes/agentes.sock` (carpeta 700 junto al directorio de ejecución), que solo habla el protocolo de la puerta
+- [x] `magi mcp` y `magi agente` arrancan el servidor si hace falta, sin dejarle la clave en el entorno
+- [x] Contraseñas del llavero con `PideLlavero` al cliente de la puerta: las resuelve `magi mcp`; la línea de órdenes no, y da `sin_credenciales`
+- [x] Sin diálogos: una huella sin aceptar, una frase sin cargar o un host caído dan su error con la instrucción para la persona (`huella_pendiente`, `frase_pendiente`, `host_inalcanzable`)
+- [x] Para la puerta, el servidor lee SNIPPETS y las tablas de agentes validando cada fila, y no escribe más que REGISTRO
+
+Lo que vuelve al agente:
+
+- [x] Marcas fijas de «datos del host» al principio y al final de cada resultado, y la misma respuesta en JSON estructurado
+- [x] Salida saneada: UTF-8 válido y sin caracteres de control salvo el salto de línea y el tabulador
+- [x] Topes: 16 KiB del principio y el final hasta `[agentes] tope_salida_kib`, con marca de lo recortado
+- [x] Ficheros sensibles (`[archivos] avisar`, `/etc/shadow`, `/etc/gshadow` y todo lo que hay bajo `.ssh/`) bloqueados sin permiso con «sensibles», comprobados en la ruta pedida y en la real
+- [x] Secretos tapados en toda salida (claves privadas, bloques PGP, tokens de GitHub, GitLab, Slack, AWS, Stripe, Google, Anthropic y OpenAI, JWT y claves de agente de MAGI) con `⟦tapado: tipo⟧` y su recuento
+
+Registro:
+
+- [x] `agente_clave_rechazada`, anotado por el servidor como mucho una vez por minuto, con el prefijo de la clave si lo tiene
+
+Línea de órdenes y configuración:
+
+- [x] Sección `[agentes]` de `config.toml` (`permiso_horas`, `espera_aprobacion_min`, `aviso_escritorio`, `simultaneas`, `plazo_orden_seg`, `tope_salida_kib` y `tope_lectura_kib`), con sus rangos
+
+API: herramientas MCP (`magi mcp`):
+
+- [x] `magi mcp`: servidor MCP por stdio con `rmcp` fijado con `=`, solo herramientas, con la clave de `MAGI_AGENTE_CLAVE`
+- [x] Esquemas, descripciones en castellano y anotaciones (solo lectura o destructiva) en las 13 herramientas, y errores con su código estable
+- [x] `hosts`: nombre, grupo, etiquetas, estado del último sondeo, nivel y «sensibles»; nunca dirección, usuario, puerto ni identidad
+- [x] `estado_host`: el sondeo en el momento, con el script de Flota
+- [x] `listar_directorio`: hasta 1000 entradas con tipo, tamaño, modo, dueño, grupo y fecha
+- [x] `leer_fichero`: texto por SFTP, hasta `[agentes] tope_lectura_kib` por llamada con `desde` y `tope`; de un binario, solo el tamaño
+- [x] `logs`: últimas líneas del journal de una unidad o de un contenedor (500 líneas como mucho), sin seguimiento ni contraseña de sudo
+- [x] `servicios`: servicios, timers y contenedores con su estado, como la vista Servicios
+- [x] `snippets`: los que tienen algún destino en sus hosts, con nombre, descripción, variables y si son críticos
+- [x] `ejecutar` con las órdenes de lectura de la tabla fija, sin aprobación y en cualquier nivel
+
+API: protocolo de la puerta (v1):
+
+- [x] `Hola{version, clave, cliente, version_app, pid}` → `Bienvenida{agente, version}` o `Rechazo{codigo, mensaje}`, como contrato estable
+- [x] `Hosts` → `ListaHosts`, `EstadoHost` → `Estado`, `ListarDirectorio` → `Directorio`, `LeerFichero` → `Fichero`, `Logs` → `LineasLog`, `Servicios` → `ListaServicios` y `Snippets` → `ListaSnippets`
+
+Calidad, pruebas y publicación:
+
+- [x] Pruebas unitarias de validadores, claves, evaluación de permisos, órdenes de lectura (con intentos de escape), rutas sensibles y protegidas (con enlaces), tapado (cada patrón y falsos positivos) y topes
+- [x] `cargo deny check` en verde con `rmcp` y sus dependencias
+
 Pasos del desarrollador:
 
 - [x] La 9c fusionada en `main` antes de empezar
 
-(El resto se marca al cerrar el sprint 1, comprobando cada línea del checklist contra el código.)
+(Total: 37 de 91. El resto, de los sprints 2 y 3.)
 
 ## 6. Pendientes y bloqueos
 
@@ -86,7 +160,9 @@ Pasos del desarrollador:
 - **Conocido y fuera de alcance:** el job `humo` (emulador) falla en `main` por el guion de `android.yml`, desde las fases 14/15.
 - **Para el analista** (propuestas, nada implementado): marcas de datos con *nonce* aleatorio por respuesta (única defensa sólida contra marcas con caracteres parecidos); `ps -e`/`ps -E` enseñan el entorno en macOS y BSD; `journalctl --file/-D/--root/--image` y `systemctl --root/--image` cambian el árbol de donde se lee; ampliar la ventana de contexto del tapado (un `BEGIN` a más de 16 KiB); `Authorization: Bearer` y `--password x` no se tapan; el BOM inicial de un fichero se neutraliza; `retirar_agente` devuelve `bool` (no el recuento de permisos retirados para REGISTRO); las migraciones 1 a 11 tienen la misma carrera de apertura simultánea que se corrigió en la 12.
 - Entregar al analista el informe de la 9b al día y el de la 9c (el informe de la F18 se especificó sobre esa base sin confirmar).
-- Pendiente del sprint 1: las seis herramientas remotas con sus pruebas, su revisión adversarial y el cierre (checklist, CHANGELOG parcial).
+- **Pendiente para el sprint 2** (anotado en el código como `CONTRATO-S2-APROBACIONES` y `TODO-S2`): peticiones pendientes con su registro y caducidad (`peticion_id` 2^50, 8 pendientes por agente), `Esperar` y `Cancelar`, `Pendiente{en_curso}` al pasar los 50 s, protocolo v11 y `TrabajoServidor.agentes`, vista Agentes, diálogos de aprobación, `PlanDeliberado::Agente` (solo en el enum del escritorio), sudo, `ejecutar` libre, `escribir_fichero`, `accion_servicio` y `lanzar_snippet`, avisos del escritorio y `X`. Con él, el **acuse inmediato con el id de la petición** (`Aceptada{id, peticion}`): sin él, una llamada MCP cancelada deja una petición viva y aprobable sin que el agente tenga su id, y tras el plazo de 65 s del cliente el agente no puede esperar un resultado que sí se ejecutará. Repetir `evaluar` justo después de tomar la conexión y cortar lo que va en vuelo al retirar una ficha o un permiso (hoy solo vale para la siguiente petición; para lecturas se acepta). Que el servidor pida `PideLlavero` mientras haya una llamada o un `esperar` en vuelo (hoy una petición aprobada más tarde, sin llamada en vuelo, recibiría `sin_credenciales`).
+- **Pendiente para el sprint 3:** `magi agentes config` debe **fijar `XDG_RUNTIME_DIR`** en el bloque que escribe: un anfitrión MCP que no lo pasa calcula `/tmp/magi-agentes-<uid>`, no encuentra la puerta del servidor que sí corre y **arranca un segundo servidor** sobre la misma `magi.db` (confirmado). Documentar en el manual `servidor_no_disponible`, los códigos de salida 0, 75, 77 y 1 (y su ambigüedad con los de la orden remota: usar `--json`), la estructura del contenido (`datos` anidado), que `magi mcp` no abre log, que `magi agente` no llega al llavero y los límites nuevos de la puerta.
+- **Para el analista, además** (propuestas, nada implementado): `PideLlavero` entrega al cliente de la puerta el nombre y el usuario de un host de salto marcado `sin-agentes` (la contraseña va al revés y nunca llega al agente; cerrarlo es no reenviar `PideLlavero` de un host que el agente no cubre, con la consecuencia de que un bastión con contraseña en el llavero dejaría de servir); los enlaces duros a un fichero sensible no se detectan (la clasificación es por nombre y por ruta real; frase para el manual: «no des *shell* a un agente en un host donde otros usuarios puedan crear enlaces duros a tus secretos»); `sftp_lectura.rs` (SFTP del móvil) no acota el tamaño de paquete y la app Android tiene el mismo defecto que se corrigió en el servidor; el peor caso de memoria de la puerta es 32 conexiones por 16 MiB encolados (512 MiB), una constante si se quiere bajar; `listar_directorio` en un host sin la extensión `posix-rename` lee el directorio entero en memoria hasta 10 s; un host sin SFTP cuesta 10 s por intento (no entra en la caché de fallos); `con_plazo` de `agentes.sh` (logs y `sudo -n`) no tiene vigilante sin `timeout`; `retirar_agente` devuelve `bool` y no el recuento de permisos retirados; las migraciones 1 a 11 tienen la misma carrera de apertura simultánea que se corrigió en la 12; el CHANGELOG, el manual (`docs/manual/agentes.md`, `seguridad.md`, `atajos.md`) y `estado.md` se escriben en el sprint 3.
 
 ## 7. Ejecución y pruebas
 

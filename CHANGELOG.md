@@ -19,6 +19,41 @@ política completa está en [`docs/publicar.md`](docs/publicar.md).
   la enlaza y el `homepage` del paquete (`Cargo.toml`, que usa la fórmula de
   Homebrew) apunta a ella. Cómo se genera y cómo se publica, en `web/README.md`
   y `docs/publicar-web.md`.
+- **Puerta para agentes de IA (Fase 18, en curso).** Un agente de IA (Claude
+  Code u otro) puede usar tus hosts sin ver nunca una clave, una contraseña ni
+  una frase. `magi mcp` es un servidor MCP por stdio con trece herramientas y
+  `magi agente` es la misma puerta por línea de órdenes; los dos hablan con el
+  servidor de sesiones por un socket propio (`magi-agentes/agentes.sock`) y lo
+  arrancan si hace falta, sin pasarle la clave. Cada agente tiene su ficha con
+  clave propia (MAGI guarda solo su SHA-256 y su prefijo), permisos que caducan
+  (*mirar*, *operar* o *shell*, sobre hosts, grupos o etiquetas) y la etiqueta
+  `sin-agentes` que saca un host de todo permiso. Hoy el agente puede leer:
+  `hosts`, `estado_host`, `listar_directorio`, `leer_fichero`, `logs`,
+  `servicios`, `snippets` y `ejecutar` con las órdenes de lectura de una tabla
+  fija, todo sin aprobación y sin direcciones, usuarios ni puertos. Lo que vuelve
+  se sanea, se tapan los secretos (claves privadas, tokens y valores
+  `CLAVE=valor`), se bloquean los ficheros sensibles y se recorta con marcas de
+  «datos del host». La base de datos pasa a la versión 12 (tres tablas nuevas,
+  propias del equipo: no viajan) y `config.toml` gana la sección `[agentes]`.
+  REGISTRO anota cada acción con `agente_accion`. Las aprobaciones, la vista
+  Agentes (`F11`), escribir, las acciones de servicio y los snippets llegan en
+  los siguientes pasos de la fase.
+
+### Cambiado
+
+- **`cargo deny`** lleva una excepción documentada para RUSTSEC-2026-0620
+  (`curve25519-dalek`, solo afecta al backend AVX-512, que ninguna compilación de
+  MAGI activa), con caducidad el 2027-06-05.
+- **El servidor que arranca un cliente** (`magi mcp`, `magi agente`, y la TUI) ya
+  no hereda descriptores abiertos ni `MAGI_AGENTE_CLAVE`.
+- **Los clientes SFTP del servidor** cortan con un error limpio un paquete de
+  más de 4 MiB, en vez de reservar la memoria que anuncie un host hostil.
+
+### Corregido
+
+- **La lectura de contraseñas del llavero (`secret-tool`)** ya no se queda
+  esperando para siempre ante un llavero bloqueado: tiene un plazo de 15 s y no
+  hereda la entrada estándar del proceso.
 
 ## [1.6.1] - 2026-11-22
 

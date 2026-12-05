@@ -884,6 +884,9 @@ async fn el_nivel_manda_y_una_orden_de_lectura_cabe_en_mirar() {
         (1, "systemctl restart nginx"),
         (2, "rm -rf /tmp/x"),
         (3, "uptime | wc -l"),
+        // Los dos ejemplos del criterio de aceptación del checklist.
+        (4, "df -h; rm -rf /tmp/x"),
+        (5, "ss -K"),
     ] {
         assert_eq!(
             puerta.error_de(ejecutar(id, "prueba-1", orden)).await,
