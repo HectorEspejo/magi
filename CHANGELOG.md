@@ -7,6 +7,12 @@ política completa está en [`docs/publicar.md`](docs/publicar.md).
 
 ## [Sin publicar]
 
+## [1.7.0] - 2026-12-06
+
+**Resumen.** Los agentes de IA (Claude Code u otros) pueden usar tus hosts sin ver nunca una clave ni una contraseña: `magi mcp` y `magi agente`, con permisos que caducan y aprobaciones dentro de MAGI. MAGI tiene además web propia, magi.erratia.com.
+
+**Summary.** AI agents (Claude Code or others) can use your hosts without ever seeing a key or a password: `magi mcp` and `magi agente`, with permissions that expire and approvals inside MAGI. MAGI also has its own website, magi.erratia.com.
+
 ### Añadido
 
 - **La web de MAGI (Fase 9c).** MAGI tiene web en
@@ -19,7 +25,7 @@ política completa está en [`docs/publicar.md`](docs/publicar.md).
   la enlaza y el `homepage` del paquete (`Cargo.toml`, que usa la fórmula de
   Homebrew) apunta a ella. Cómo se genera y cómo se publica, en `web/README.md`
   y `docs/publicar-web.md`.
-- **Puerta para agentes de IA (Fase 18, en curso).** Un agente de IA (Claude
+- **Puerta para agentes de IA (Fase 18).** Un agente de IA (Claude
   Code u otro) puede usar tus hosts sin ver nunca una clave, una contraseña ni
   una frase. `magi mcp` es un servidor MCP por stdio con trece herramientas y
   `magi agente` es la misma puerta por línea de órdenes; los dos hablan con el
@@ -37,7 +43,7 @@ política completa está en [`docs/publicar.md`](docs/publicar.md).
   propias del equipo: no viajan) y `config.toml` gana la sección `[agentes]`.
   REGISTRO anota cada acción con `agente_accion`. Lo que cambia algo se
   describe en la entrada siguiente.
-- **Aprobaciones y vista Agentes (Fase 18, en curso).** Ejecutar una orden (con
+- **Aprobaciones y vista Agentes (Fase 18).** Ejecutar una orden (con
   `sudo` o sin él), escribir un fichero, lanzar una acción de servicio o un
   snippet no se hace hasta que lo apruebas en MAGI con `Ctrl+K`; el agente no
   puede aprobarse nada. La petición espera (`[agentes] espera_aprobacion_min`,
@@ -69,6 +75,23 @@ política completa está en [`docs/publicar.md`](docs/publicar.md).
   el servidor pasa a la versión 11: un servidor anterior sin trabajo se
   sustituye solo, y `magi servidor parar` pregunta si hay peticiones de agente
   (`magi servidor estado` las cuenta).
+
+- **Configurar y comprobar un agente (Fase 18).** `magi agentes config claude
+  <nombre>` rehace la clave del agente (te lo pregunta antes: la anterior deja de
+  valer al momento; `--si` no pregunta) y escribe en la salida estándar lo que
+  hay que pegar en Claude Code: la orden `claude mcp add` y los ajustes del
+  sandbox para `~/.claude/settings.json`, con las rutas ya resueltas (`~/.ssh`,
+  las carpetas de MAGI, el bus de sesión, el llavero y el agente SSH denegados).
+  `magi agentes config generica <nombre>` da el bloque `mcpServers` que entienden
+  casi todos los clientes MCP. MAGI no escribe nunca la configuración de otra
+  aplicación. Dentro del sandbox, `magi agente comprobar` (con `--json`) dice si
+  de verdad no se llega a `~/.ssh`, a las carpetas de MAGI, al socket de siempre,
+  al bus de sesión ni al agente SSH, y sale con 0 si todo está aislado. `magi
+  diagnostico` suma el bloque AGENTES (el socket de la puerta y su longitud, la
+  herramienta de avisos, las fichas, los permisos vigentes y los hosts con
+  `sin-agentes`). La ficha de host tiene la casilla «Nunca para agentes» (la
+  etiqueta `sin-agentes`) y un bloque con los permisos de agentes que cubren ese
+  host. Está todo en el capítulo [Agentes de IA](docs/manual/agentes.md).
 
 ### Cambiado
 
@@ -760,5 +783,6 @@ Primera versión publicada: reúne lo que se numeró durante el desarrollo (de l
   `Url::origin()` con URL `blob:` anidadas): lo usan IronRDP, `sspi` y `reqwest`
   en los escritorios remotos, que no le pasan URL de fuera.
 
-[Sin publicar]: https://github.com/HectorEspejo/magi/compare/v1.6.1...HEAD
+[Sin publicar]: https://github.com/HectorEspejo/magi/compare/v1.7.0...HEAD
+[1.7.0]: https://github.com/HectorEspejo/magi/compare/v1.6.1...v1.7.0
 [1.6.1]: https://github.com/HectorEspejo/magi/releases/tag/v1.6.1

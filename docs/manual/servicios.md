@@ -82,6 +82,22 @@ configuración» con la salida del validador. Las comprobaciones propias se crea
 editan y borran en la ficha del host y con `c` sobre el servicio o el proyecto;
 borrar pide confirmación.
 
+**Agentes de IA.** Desde la Fase 18, un agente con permiso puede leer esta
+información sin aprobación (`servicios`: las tres listas con su estado; `logs`:
+las últimas líneas del diario de una unidad o de un contenedor, hasta 500, sin
+seguimiento y sin contraseña de sudo) y, con permiso *operar*, pedir una acción
+(`accion_servicio`: arrancar, parar, reiniciar, recargar, activar, desactivar o
+lanzar; el objetivo es el nombre completo de una unidad o de un timer
+(`nginx.service`, `backup.timer`) o lleva el prefijo `contenedor:` o
+`proyecto:`). Una acción siempre espera tu aprobación en MAGI y, si deja algo
+parado, pasa además por la deliberación, con las reglas de arriba: comprobación
+de configuración, una sola acción por objetivo y sudo orden a orden, con la
+contraseña que escribes tú al aprobar (el agente nunca la ve). Con un agente,
+cualquier acción sobre una unidad que apaga, reinicia o suspende el host
+(`systemd-poweroff`, `systemd-reboot`, `systemd-suspend`, los `*.target` de
+apagado y reposo, `rescue` o `emergency`, entre otras) delibera siempre. Ver
+[Agentes de IA](agentes.md).
+
 **Permisos que hacen falta en el host.** MAGI usa lo que el host ya tiene y no
 instala nada:
 

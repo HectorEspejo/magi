@@ -35,6 +35,24 @@ un socket Unix en `$XDG_RUNTIME_DIR/magi/servidor.sock` (macOS:
   le envía `SIGTERM` tras confirmar (`--si` no pregunta); al abrir `magi`, el
   servidor anterior se sustituye solo si no custodia nada y, si no, se pregunta
   (ver [Actualizar MAGI](instalacion.md#actualizar-magi)).
+- Desde la Fase 18 el servidor custodia también las **peticiones de los agentes
+  de IA** (ver [Agentes de IA](agentes.md)). Para ellos abre un segundo socket,
+  `magi-agentes/agentes.sock`, en una carpeta 700 que cuelga del mismo sitio que
+  la del socket de siempre (sin `XDG_RUNTIME_DIR`, `/tmp/magi-agentes-<uid>`), y
+  con su propio protocolo: no entiende los mensajes de las ventanas. Quien
+  conecta con una clave de agente (`magi mcp` o `magi agente`) no cuenta como
+  ventana y no mantiene vivo al servidor, pero una petición suya pendiente de
+  aprobación o en curso sí es trabajo: el servidor no se apaga solo mientras la
+  haya.
+- Una petición de agente pendiente o en curso se pierde si el servidor se para:
+  `magi servidor estado` la cuenta (`· agentes N`), `magi servidor parar` pregunta
+  antes si hay alguna (`--si` no pregunta; se cancelan) y, tras actualizar MAGI,
+  un servidor anterior con trabajo de agentes no se sustituye sin preguntar,
+  como con las sesiones. El protocolo entre el servidor y las ventanas es el 11.
+  Si el servidor se reinicia o muere, las peticiones pendientes y en curso se
+  pierden y el agente recibe `peticion_desconocida` al preguntar por ellas;
+  `magi mcp` vuelve a conectar (y arranca el servidor si hace falta) en su
+  siguiente llamada.
 - El sondeo de Flota, con sesión viva, ejecuta el script sobre esa conexión;
   sin ella cae a su conexión efímera.
 - El log del servidor va en `~/.local/state/magi/logs/servidor.log.<fecha>`;

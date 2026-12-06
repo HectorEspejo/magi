@@ -76,6 +76,9 @@ El [manual](docs/manual/README.md) cuenta cada parte con detalle:
 - [Sincronización del inventario](docs/manual/sincronizacion.md)
 - [Escritorio remoto](docs/manual/escritorio-remoto.md) y
   [servicios, contenedores y logs](docs/manual/servicios.md)
+- [Agentes de IA](docs/manual/agentes.md): una puerta para que Claude Code y
+  otros agentes usen tus hosts, con permisos que caducan, aprobación en MAGI y
+  sin ver nunca una credencial
 - [App Android](docs/manual/app-android.md) y [Termux](docs/manual/termux.md)
 - [Atajos](docs/manual/atajos.md), [`Include` de `~/.ssh/config`](docs/manual/ssh-config.md)
   y [seguridad](docs/manual/seguridad.md)

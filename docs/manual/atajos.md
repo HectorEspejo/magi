@@ -6,7 +6,8 @@
 
 Globales: `F1` Flota · `F2` Hosts · `F3` pestaña activa o lista de sesiones ·
 `F4` Archivos · `F5` Identidades · `F6` Túneles · `F7` Registro · `F8`
-Snippets · `F9` Servicios · `Ctrl+P` paleta · `?` ayuda · `Esc` cierra
+Snippets · `F9` Servicios · `F11` Agentes de IA (en Termux `F11` no llega:
+usa `prefijo a` o la paleta) · `Ctrl+P` paleta · `?` ayuda · `Esc` cierra
 diálogos y filtros · `q` vuelve o sale.
 
 Flota: `↑` `↓` / `j` `k` mover · `↵` conectar · `r` sondear el host · `R`
@@ -30,14 +31,16 @@ días · `x` exportar CSV/JSON.
 
 Ficha: `Tab` / `Shift+Tab` campos · `↵` abrir desplegable · `Espacio`
 marcar casilla · `Ctrl+S` guardar · `Ctrl+T` probar la conexión · `Esc`
-descartar.
+descartar. En un host `ssh`, la casilla «Nunca para agentes» (`Espacio`) pone o
+quita la etiqueta `sin-agentes`, y debajo se ven los permisos de agentes que
+cubren el host.
 
 Sesión: todas las teclas van al host remoto salvo el prefijo configurado
 (`Ctrl+]` por defecto). Con el prefijo: navegación de pestañas (`1-9`, `n`,
-`p`), lista (`l`), nueva sesión (`c`), archivos (`f`), cerrar pestaña (`x`),
-reconectar (`r`), ventana nueva (`w`), volver (`q`/`Esc`) y el prefijo
-literal (`prefijo prefijo`). Las sesiones viven en el servidor: cerrar la
-ventana no las cierra.
+`p`), lista (`l`), agentes de IA (`a`), nueva sesión (`c`), archivos (`f`),
+cerrar pestaña (`x`), reconectar (`r`), ventana nueva (`w`), volver
+(`q`/`Esc`) y el prefijo literal (`prefijo prefijo`). Las sesiones viven en el
+servidor: cerrar la ventana no las cierra.
 
 Sesiones (`prefijo l`), bloque Persistentes: `↵` engancharse soltando a los
 demás · `c` compartir · `v` vista previa · `n` nueva · `e` editar la ficha · `,`
@@ -87,8 +90,34 @@ alterna stdout/stderr; con menos de 24 filas es la única forma de verla) ·
 `s` guardar la salida · `x` cancelar · `r` repetir · `C` limpiar terminadas ·
 `q` volver.
 
+Agentes (`F11`; en una sesión, `prefijo a`): `Tab` / `Shift+Tab` cambia de
+bloque (peticiones, agentes, permisos, actividad) · `↑` `↓` / `j` `k`, `PgUp`
+`PgDn`, `Home` `End` mover · `↵` revisar la petición, pasar a los permisos del
+agente elegido o ver lo que vio el agente en la actividad · `n` nuevo agente ·
+`p` dar permiso · `r` renovar y `x` retirar el permiso elegido (desde AGENTES o
+PERMISOS, sin confirmar) · `R` rehacer la clave y `D` retirar la ficha (los dos
+confirman) · `X` cortarlo todo, sin confirmar · `/` filtrar (no en PERMISOS;
+`↵` acepta, `Esc` lo quita) · `q` / `Esc` quitar el filtro o volver.
+
+NUEVO AGENTE: `Tab` / `Shift+Tab` nombre y nota · `↵` crear · `Esc` cancelar.
+Después se enseña la clave, una sola vez: `c` copia el bloque de Claude Code y
+`g` el genérico; solo `Esc` la cierra. DAR PERMISO: `Tab` / `Shift+Tab` nivel,
+destinos, duración y sensibles · `←` `→` o `Espacio` cambian el nivel y la
+duración · en los destinos, escribir busca, `↑` `↓` `PgUp` `PgDn` mueven y
+`Espacio` marca · `Espacio` alterna «sensibles» · `↵` dar · `Esc` cancelar.
+
+Aprobar una petición de agente (`↵` en PETICIONES): `Ctrl+K` aprobar, la única
+tecla que aprueba (`↵` no) · `x` rechazar, con un motivo opcional que recibe el
+agente (`↵` rechaza, `Esc` vuelve sin rechazar) · `↑` `↓` `PgUp` `PgDn`
+desplazar la orden o el diff · si hace falta la contraseña de sudo, `Tab` pasa
+al campo y `↵` la comprueba · `Esc` la deja pendiente. Si la petición ya
+deliberaba (snippet crítico, acción que deja algo parado, host con
+verificaciones), en lugar de ese diálogo sale la deliberación MAGI. Lo que vio
+el agente (`↵` en ACTIVIDAD): `↑` `↓` `PgUp` `PgDn` desplazar · `Esc` cerrar.
+
 Deliberación: `Ctrl+K` ejecutar (solo con consenso o forzada) · `f` forzar con
-motivo · `↑` `↓` recorrer hosts · `Esc` cancelar o salir del motivo.
+motivo · `↑` `↓` recorrer hosts · `v` enseñar la orden o el diff de una petición
+de agente · `Esc` cancelar o salir del motivo.
 
 En `config.toml`:
 

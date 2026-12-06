@@ -6,9 +6,9 @@ Este documento dice con honestidad qué se ha probado a mano, por quién y
 cuándo, y qué solo cubren las pruebas automáticas. MAGI se desarrolla con un
 agente de código y lo prueba una sola persona con sus equipos y hosts: lo que
 no figura aquí como probado a mano **no se ha probado a mano**, aunque tenga
-pruebas automáticas. Última actualización: 22 de noviembre de 2026 (la fila de
-la fase 9c; el resto, tal como estaba el 20 de noviembre, antes de la primera
-publicación).
+pruebas automáticas. Última actualización: 6 de diciembre de 2026 (la fila de
+la fase 18; la de la fase 9c, tal como estaba el 22 de noviembre, y el resto,
+tal como estaba el 20 de noviembre, antes de la primera publicación).
 
 ## Cómo se lee
 
@@ -29,8 +29,8 @@ con la fecha y el resultado.
 
 | Plataforma | Estado | A mano | Pendiente |
 |---|---|---|---|
-| Linux (Omarchy) | Uso diario | Inventario y conexión (fase 1, 15 sep 2026) y redimensionado (fase 7, 3 oct 2026), validados; además, el uso diario del desarrollador | Las fases 2 a 6 y 8 a 16, abajo |
-| macOS | En pruebas | Nada: nunca se ha probado a mano durante el desarrollo | La CI compila para macOS y pasa las pruebas de la biblioteca. Un guion corto (compilar, conectar con clave del agente y con contraseña del Llavero, pestañas que sobreviven a la ventana, SFTP, un túnel y parar el servidor) lo ejecuta el desarrollador antes de la primera release; sale «en pruebas» y sin notarizar |
+| Linux (Omarchy) | Uso diario | Inventario y conexión (fase 1, 15 sep 2026) y redimensionado (fase 7, 3 oct 2026), validados; además, el uso diario del desarrollador | Las fases 2 a 6, 8 a 16 y 18, abajo |
+| macOS | En pruebas | Nada: nunca se ha probado a mano durante el desarrollo | La CI compila para macOS y pasa las pruebas de la biblioteca. Un guion corto (compilar, conectar con clave del agente y con contraseña del Llavero, pestañas que sobreviven a la ventana, SFTP, un túnel y parar el servidor) lo ejecuta el desarrollador antes de la primera release; sale «en pruebas» y sin notarizar. Para la fase 18, queda el paso de macOS de su guion: el sandbox de Claude Code (Seatbelt) y `magi agente` desde dentro |
 | App Android | Beta | En el plegable (un Honor con MagicOS): instalación, bloqueo con el Keystore y un túnel local (corrección de la fase 11, 4 nov 2026), y los arreglos de `age` y de Flota con la APK de prueba (hacia el 15 nov 2026) | El resto de lo que cubre el guion de la fase 11 y los de las fases 14 y 15 en ese mismo móvil. Antes de la versión final se instala una candidata con Obtainium y se recorre un guion corto: instalar y comprobar el certificado, desbloquear, unir la sincronización, abrir un terminal y un túnel, y abrir Servicios |
 | Termux | En pruebas | Nada | Prueba de concepto y guion de validación en el plegable (foco, portapapeles, plazo de arranque, avisos y wake lock); el `.deb` real |
 
@@ -56,6 +56,7 @@ con la fecha y el resultado.
 | 16 | Sesiones persistentes | — | Claude Code real con tmux 3.5 (Mayús+Intro, `modifyOtherKeys`); Dropbear, que no se ha podido probar (el script ya no viaja en la línea de órdenes, pero no se ha probado con un Dropbear real, ni con `dash` ni `mawk`); el diálogo «Volver a la sesión», el diálogo que vuelve con la carpeta que no existe y el aviso de atención sin la lista vieja, que solo se han probado con `TestBackend` y tmux real en la CI local |
 | 17 | MAGI en Termux | — | Todo lo que solo se ve en el móvil: prueba de concepto y guion en el plegable |
 | 9c | La web de MAGI (`https://magi.erratia.com`) | Nada a mano. El agente comprobó en local, con Chromium headless, las páginas propias (portada, descargas y versiones, en castellano y en inglés) en claro y en oscuro, con «reducir movimiento» y a 320 y 1280 px, y el manual construido con mdBook (índice, Túneles, Qué se ha probado y Sincronización, con la búsqueda), el 22 nov 2026: sin desplazamiento horizontal, sin atributos `style` en el HTML, sin peticiones a otros dominios y sin avisos de la CSP (salvo uno conocido de mdBook al cerrar la búsqueda con Esc) | La primera publicación, cuando el desarrollador configure el dominio y Pages (ver [`publicar-web.md`](../publicar-web.md)), y su guion de la web en el móvil y en el escritorio. El manual publicado en `magi.erratia.com` no se ha comprobado todavía |
+| 18 | Agentes de IA: la puerta del servidor, `magi mcp` y `magi agente` | Nada a mano | El guion de validación de su informe, con Claude Code real y su sandbox, en Linux y, si se puede, en macOS: aplicar el bloque de `magi agentes config claude`, ver las 13 herramientas en `/mcp`, `magi agente comprobar` dentro del sandbox (sale con 0), las aprobaciones con `Ctrl+K`, sudo con contraseña y escribir con sudo en un host real, un host con la contraseña en el llavero, el aviso del escritorio sin ventanas (`notify-send`, `osascript`) y `X`. Los ajustes del sandbox usan las claves de la documentación de Claude Code de diciembre de 2026 y no se han probado contra el Claude Code real. Automático: el servidor de sesiones con su puerta contra el servidor SSH de prueba (con `sftp-server` real y `systemctl`, `journalctl` y `sudo` falsos), los binarios reales `magi mcp` y `magi agente` con un cliente MCP de prueba (`agentes_e2e`, con el servidor en proceso y no `magi --servidor`) y las instantáneas de pintado. En Termux no se ha probado nada |
 
 La fase 9b (primera publicación) no añade funciones: recoge el cierre de la
 fase 16 y la corrección de la sincronización (10b), prepara el repositorio y se

@@ -44,6 +44,15 @@ orden de Hosts.
   host seleccionado; sigue el mismo flujo que `snippet · <nombre> · <host>`.
   Las teclas que ya usa Flota o los snippets que no existen se ignoran con
   aviso al arrancar.
+- **Agentes de IA** (desde la Fase 18): un agente con permiso *operar* (o
+  *shell*) sobre un host ve los snippets que lo tienen como destino y puede
+  lanzar uno en ese host, de uno en uno. Se resuelve como arriba, con las
+  variables escapadas; las que da el agente tienen que ser las del snippet, ni
+  más ni menos (las que tienen valor por defecto pueden omitirse), y sus
+  valores no admiten caracteres de control ni empezar por `-`. Un snippet
+  crítico o en un host con verificaciones previas espera tu aprobación en MAGI
+  y pasa por la deliberación; el resto se lanza sin aprobación. Ver
+  [Agentes de IA](agentes.md).
 
 ```sh
 magi snippets    # destinos resueltos, crítico y último uso
@@ -80,6 +89,12 @@ consenso y el estado. Hace falta **unanimidad**:
   `Ctrl+K`.
 - `Esc` cancela: no se ejecuta nada y el registro anota
   `deliberacion_cancelada`.
+
+Lo que pide un agente de IA y ya deliberaba (un snippet crítico, una acción de
+servicio que deja algo parado, o lo que pide aprobación en un host con
+verificaciones previas) pasa por esta misma deliberación, con las mismas
+comprobaciones, `Ctrl+K` y forzado con motivo: el diálogo nombra al agente y
+`v` enseña la orden o el diff entero. Ver [Agentes de IA](agentes.md).
 
 Cada deliberación resuelta queda en `DELIBERACIONES` (acción, hosts,
 comprobaciones, resultado, motivo y usuario); al terminar la ejecución, el

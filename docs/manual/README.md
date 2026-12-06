@@ -21,6 +21,7 @@ era el README; para saber qué se ha probado a mano y qué no, mira
 - [Sincronización del inventario](sincronizacion.md) — Sincronizar el inventario entre equipos, cifrado, carpeta compartida y `magi sincronizar`
 - [Escritorio remoto](escritorio-remoto.md) — RDP, VNC y voxl en el visor web
 - [Servicios, contenedores y logs](servicios.md) — systemd, Docker y Podman, y sus logs, desde la vista Servicios
+- [Agentes de IA](agentes.md) — Claude Code y otros agentes usan tus hosts por una puerta de MAGI, con permisos que caducan y aprobación en MAGI
 - [App Android](app-android.md) — La app compañera y el móvil de guardia
 - [Termux](termux.md) — MAGI dentro de Termux en Android
 - [Atajos](atajos.md) — Teclas de cada vista
