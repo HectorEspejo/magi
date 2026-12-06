@@ -41,9 +41,11 @@ un socket Unix en `$XDG_RUNTIME_DIR/magi/servidor.sock` (macOS:
   la del socket de siempre (sin `XDG_RUNTIME_DIR`, `/tmp/magi-agentes-<uid>`), y
   con su propio protocolo: no entiende los mensajes de las ventanas. Quien
   conecta con una clave de agente (`magi mcp` o `magi agente`) no cuenta como
-  ventana y no mantiene vivo al servidor, pero una petición suya pendiente de
-  aprobación o en curso sí es trabajo: el servidor no se apaga solo mientras la
-  haya.
+  ventana. Una conexión abierta sin más no mantiene vivo al servidor, pero sí es
+  trabajo una petición suya pendiente de aprobación o en curso, una llamada en
+  vuelo (lecturas, la primera conexión a un host, `esperar`) y, mientras siga
+  conectado, el resultado guardado de lo que ha terminado (10 min): el servidor
+  no se apaga solo mientras haya algo de eso.
 - Una petición de agente pendiente o en curso se pierde si el servidor se para:
   `magi servidor estado` la cuenta (`· agentes N`), `magi servidor parar` pregunta
   antes si hay alguna (`--si` no pregunta; se cancelan) y, tras actualizar MAGI,

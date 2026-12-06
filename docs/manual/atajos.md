@@ -111,13 +111,20 @@ tecla que aprueba (`↵` no) · `x` rechazar, con un motivo opcional que recibe 
 agente (`↵` rechaza, `Esc` vuelve sin rechazar) · `↑` `↓` `PgUp` `PgDn`
 desplazar la orden o el diff · si hace falta la contraseña de sudo, `Tab` pasa
 al campo y `↵` la comprueba · `Esc` la deja pendiente. Si la petición ya
-deliberaba (snippet crítico, acción que deja algo parado, host con
-verificaciones), en lugar de ese diálogo sale la deliberación MAGI. Lo que vio
-el agente (`↵` en ACTIVIDAD): `↑` `↓` `PgUp` `PgDn` desplazar · `Esc` cerrar.
+deliberaba (snippet crítico, acción que deja algo parado, o cualquier petición
+o snippet en un host con verificaciones), en lugar de ese diálogo sale la
+deliberación MAGI. Si la petición deja de estar pendiente con la contraseña o el
+motivo a medias, el diálogo queda abierto como «YA NO PENDIENTE» (no aprueba ni
+rechaza y lo escrito se descarta): `Esc`, `↵` o `Ctrl+K` lo cierran. Tras un
+cierre automático que no pediste, durante 1,5 s las letras, `↵`, `Esc`, `⌫`,
+`Del`, `⇥` y el pegado no llegan a los atajos de la vista (las flechas, las
+teclas de función y `Ctrl` pasan). Lo que vio el agente (`↵` en ACTIVIDAD): `↑`
+`↓` `PgUp` `PgDn` desplazar · `Esc` cerrar.
 
 Deliberación: `Ctrl+K` ejecutar (solo con consenso o forzada) · `f` forzar con
-motivo · `↑` `↓` recorrer hosts · `v` enseñar la orden o el diff de una petición
-de agente · `Esc` cancelar o salir del motivo.
+motivo · `↑` `↓` recorrer hosts · `v` enseñar la orden, el diff o el comando de
+una petición de agente (obligatorio: `Ctrl+K` no aprueba, ni forzada, hasta
+haberlo abierto) · `Esc` cancelar o salir del motivo.
 
 En `config.toml`:
 

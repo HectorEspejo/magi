@@ -91,10 +91,16 @@ consenso y el estado. Hace falta **unanimidad**:
   `deliberacion_cancelada`.
 
 Lo que pide un agente de IA y ya deliberaba (un snippet crítico, una acción de
-servicio que deja algo parado, o lo que pide aprobación en un host con
-verificaciones previas) pasa por esta misma deliberación, con las mismas
-comprobaciones, `Ctrl+K` y forzado con motivo: el diálogo nombra al agente y
-`v` enseña la orden o el diff entero. Ver [Agentes de IA](agentes.md).
+servicio que deja algo parado y, en un host con verificaciones previas, cualquier
+snippet, crítico o no, y todo lo que pide aprobación) pasa por esta misma
+deliberación, con las mismas comprobaciones, `Ctrl+K` y forzado con
+motivo: el diálogo nombra al agente y `v` enseña la orden, el diff o el comando
+entero. En estas peticiones `v` es obligatorio: `Ctrl+K` no aprueba, tampoco la
+deliberación forzada, hasta que la has abierto y se ha pintado el detalle (la
+barra avisa «mira antes lo que vas a aprobar: pulsa v para ver…», y la línea de
+`v` dice «(obligatorio)» y pasa a «(vista)»). Una acción de servicio, que no
+lleva orden, diff ni comando, se aprueba sin `v`. Ver
+[Agentes de IA](agentes.md).
 
 Cada deliberación resuelta queda en `DELIBERACIONES` (acción, hosts,
 comprobaciones, resultado, motivo y usuario); al terminar la ejecución, el

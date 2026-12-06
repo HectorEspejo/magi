@@ -20,7 +20,7 @@
 - [x] Los destinos de grupo y de etiqueta incluyen los hosts que entren después; los de host, solo ese host
 - [x] La etiqueta `sin-agentes`, sin distinguir mayúsculas, gana a todo permiso
   - AC: Dado un host del grupo permitido con `sin-agentes`, cuando el agente lista hosts o lo pide por nombre, entonces no aparece y recibe `host_no_disponible`
-- [ ] Casilla «Nunca para agentes» en la ficha del host (pone o quita `sin-agentes`) y bloque con los permisos de agentes que lo cubren
+- [x] Casilla «Nunca para agentes» en la ficha del host (pone o quita `sin-agentes`) y bloque con los permisos de agentes que lo cubren
 - [x] Un host desconocido, marcado, sin permiso o que no es `ssh` da el mismo `host_no_disponible`
 
 ## Puerta en el servidor
@@ -64,7 +64,7 @@
 
 ## Vista Agentes
 - [x] Vista Agentes en `F11`, y `prefijo a` desde una sesión: peticiones arriba, fichas, permisos del agente elegido y actividad en vivo
-- [ ] Nuevo agente (`n`): nombre y nota; enseña la clave una sola vez, con «copiar configuración de Claude Code» y «copiar configuración genérica»
+- [x] Nuevo agente (`n`): nombre y nota; enseña la clave una sola vez, con «copiar configuración de Claude Code» y «copiar configuración genérica»
 - [x] Dar permiso (`p`): nivel, destinos con buscador (avisando de los `sin-agentes`), duración y «sensibles», con el aviso de que lo que lea el agente sale hacia el proveedor de su modelo
 - [x] Actividad: hora, agente, host, herramienta, objetivo, estado y duración; `↵` enseña lo que vio el agente (en memoria, tapado)
 - [x] Barra global con las peticiones pendientes desde cualquier vista
@@ -74,14 +74,14 @@
 
 ## Línea de órdenes y configuración
 - [x] `magi agentes` (fichas, permisos vigentes y peticiones pendientes, también en `--json`) y `magi agentes cortar`
-- [ ] `magi agentes config claude|generica <nombre>`: rehace la clave tras confirmarlo y escribe el bloque de configuración
-- [ ] Bloque de Claude Code: `claude mcp add` con ámbito de usuario y los ajustes del sandbox (activado, sin arrancar sin él, sin reintentos fuera; `~/.ssh`, las carpetas de MAGI, el bus de sesión, el llavero y el agente SSH denegados; en macOS, la puerta en `allowUnixSockets`)
+- [x] `magi agentes config claude|generica <nombre>`: rehace la clave tras confirmarlo y escribe el bloque de configuración
+- [x] Bloque de Claude Code: `claude mcp add` con ámbito de usuario y los ajustes del sandbox (activado, sin arrancar sin él, sin reintentos fuera; `~/.ssh`, las carpetas de MAGI, el bus de sesión, el llavero y el agente SSH denegados; en macOS, la puerta en `allowUnixSockets`)
 - [x] `magi agente hosts|estado|listar|leer|logs|servicios|snippets|ejecutar|escribir|servicio|snippet|esperar|cancelar`, con `--json`, la clave de `MAGI_AGENTE_CLAVE` y los códigos de salida 0 (o el de la orden), 75, 77 y 1
-- [ ] `magi agente comprobar`: dentro del sandbox, dice qué se lee o se alcanza (`~/.ssh`, carpetas de MAGI, socket de siempre, bus de sesión, agente SSH y la puerta) y sale con 1 si algo no está aislado
+- [x] `magi agente comprobar`: dentro del sandbox, dice qué se lee o se alcanza (`~/.ssh`, carpetas de MAGI, socket de siempre, bus de sesión, agente SSH y la puerta) y sale con 1 si algo no está aislado
   - AC: Dado Claude Code con el bloque de `magi agentes config claude`, cuando el agente ejecuta `magi agente comprobar`, entonces sale con 0
-- [ ] `magi diagnostico` con el bloque AGENTES: socket de la puerta y su longitud, herramienta de avisos, fichas, permisos vigentes y la etiqueta `sin-agentes`
+- [x] `magi diagnostico` con el bloque AGENTES: socket de la puerta y su longitud, herramienta de avisos, fichas, permisos vigentes y la etiqueta `sin-agentes`
 - [x] Sección `[agentes]` de `config.toml` (`permiso_horas`, `espera_aprobacion_min`, `aviso_escritorio`, `simultaneas`, `plazo_orden_seg`, `tope_salida_kib` y `tope_lectura_kib`), con sus rangos
-- [ ] Autocompletado y página man regenerados con los subcomandos nuevos
+- [x] Autocompletado y página man regenerados con los subcomandos nuevos
 
 ## API: herramientas MCP (`magi mcp`)
 - [x] `magi mcp`: servidor MCP por stdio con `rmcp` fijado con `=`, solo herramientas, con la clave de `MAGI_AGENTE_CLAVE`
@@ -123,11 +123,11 @@
 - [x] Pruebas unitarias de validadores, claves, evaluación de permisos, órdenes de lectura (con intentos de escape), rutas sensibles y protegidas (con enlaces), tapado (cada patrón y falsos positivos) y topes
 - [x] `agentes_servidor`: puerta, peticiones, aprobación, caducidad, corte, desconexión, `PideLlavero` y sudo, con el servidor SSH de prueba
 - [x] `agentes_ui` con `App::de_prueba`: vista, diálogos, barra y `X`
-- [ ] `agentes_e2e`: un cliente MCP de prueba, `magi mcp`, el servidor y el servidor SSH de prueba (leer, ejecutar con aprobación, escribir con un sudo falso, sensibles, tapado y corte)
+- [x] `agentes_e2e`: un cliente MCP de prueba, `magi mcp`, el servidor y el servidor SSH de prueba (leer, ejecutar con aprobación, escribir con un sudo falso, sensibles, tapado y corte)
 - [x] `cargo deny check` en verde con `rmcp` y sus dependencias
-- [ ] Manual: capítulo `agentes.md` en el índice, y `seguridad.md`, `atajos.md` y `estado.md` al día; una línea en los dos README
-- [ ] Revisión adversarial de cierre (T31, T54) del servidor, la puerta y el cliente por separado, con su informe en `docs/fase18/magi-fase18-revision-adversarial.md`
-- [ ] Versión 1.7.0: `CHANGELOG.md` («Sin publicar», con su resumen bilingüe), `FECHA_DE_VERSION`, la DA2 `10700`, las instantáneas `servidor_anterior_*` y el guion de validación con Claude Code real en el informe de implementación
+- [x] Manual: capítulo `agentes.md` en el índice, y `seguridad.md`, `atajos.md` y `estado.md` al día; una línea en los dos README
+- [x] Revisión adversarial de cierre (T31, T54) del servidor, la puerta y el cliente por separado, con su informe en `docs/fase18/magi-fase18-revision-adversarial.md`
+- [x] Versión 1.7.0: `CHANGELOG.md` («Sin publicar», con su resumen bilingüe), `FECHA_DE_VERSION`, la DA2 `10700`, las instantáneas `servidor_anterior_*` y el guion de validación con Claude Code real en el informe de implementación
 
 ## Pasos del desarrollador
 - [x] La 9c fusionada en `main` antes de empezar
@@ -135,6 +135,6 @@
 
 ---
 
-**Progreso Fase 18:** 79 / 91 funcionalidades
+**Progreso Fase 18:** 90 / 91 funcionalidades
 
-**Total MAGI (Fases 1-18, 9b y 9c):** 1511 / 1611 funcionalidades
+**Total MAGI (Fases 1-18, 9b y 9c):** 1522 / 1611 funcionalidades

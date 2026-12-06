@@ -41,12 +41,30 @@ política completa está en [`docs/publicar.md`](docs/publicar.md).
   `CLAVE=valor`), se bloquean los ficheros sensibles y se recorta con marcas de
   «datos del host». La base de datos pasa a la versión 12 (tres tablas nuevas,
   propias del equipo: no viajan) y `config.toml` gana la sección `[agentes]`.
-  REGISTRO anota cada acción con `agente_accion`. Lo que cambia algo se
-  describe en la entrada siguiente.
+  REGISTRO anota cada acción con `agente_accion`: lo que toca un host se anota
+  siempre, y lo que no ejecuta nada en ningún host (denegaciones, peticiones que
+  no llegaron a ejecutarse, fallos de antes de ejecutar y las consultas `hosts` y
+  `snippets`) lleva un tope de 30 filas por agente y minuto, con una fila de
+  resumen al cerrar la ventana; las consultas y los fallos previos que pasan del
+  tope tampoco ocupan la actividad de la vista Agentes. La puerta lee el
+  inventario con su propia conexión de base de datos y 4 lecturas a la vez por
+  agente: un agente que la inunde no frena a las ventanas. Si la tarea que
+  ejecuta una petición muere por un error interno, la petición termina
+  `fallida` (`fallo_remoto`, con el aviso de que puede haber quedado a medias)
+  en vez de quedarse en curso para siempre. El servidor no se apaga mientras un agente tiene una llamada en
+  vuelo (`estado_host`, `logs`, `servicios`, `leer_fichero`, `listar_directorio`,
+  la primera conexión a un host o `esperar`) y, mientras siga conectado, hasta 10
+  minutos después de su último resultado (el tiempo que se guarda para
+  `esperar`); una conexión abierta sin trabajo ni resultado guardado no lo
+  mantiene vivo. Las contraseñas del llavero solo se piden a `magi mcp`: `magi
+  agente` recibe `sin_credenciales` con el mensaje de siempre, y ese fallo no se
+  recuerda ni se le sirve después a `magi mcp`. Lo que cambia algo se describe
+  en la entrada siguiente.
 - **Aprobaciones y vista Agentes (Fase 18).** Ejecutar una orden (con
   `sudo` o sin él), escribir un fichero, lanzar una acción de servicio o un
-  snippet no se hace hasta que lo apruebas en MAGI con `Ctrl+K`; el agente no
-  puede aprobarse nada. La petición espera (`[agentes] espera_aprobacion_min`,
+  snippet crítico (o cualquiera en un host con verificaciones previas) no se
+  hace hasta que lo apruebas en MAGI con `Ctrl+K`; el agente no puede aprobarse
+  nada. La petición espera (`[agentes] espera_aprobacion_min`,
   10 minutos por defecto) y ninguna llamada espera más de 50 s: el agente sigue
   con `esperar` o la deja con `cancelar`. La vista Agentes (`F11`, y `prefijo a`
   desde una sesión) enseña arriba las peticiones, y debajo las fichas, los
@@ -57,41 +75,64 @@ política completa está en [`docs/publicar.md`](docs/publicar.md).
   barra global avisa de las peticiones pendientes desde cualquier vista. El
   diálogo de aprobación enseña la orden entera, o la ruta con su diff, o la
   unidad y la acción; lo que ya delibera MAGI (snippet crítico, acción que deja
-  algo parado, host con verificaciones) pasa por la deliberación de siempre. La
-  contraseña de `sudo`, si hace falta, se pide en MAGI, se comprueba y no llega
-  nunca al agente. Sin ventanas de MAGI abiertas, un aviso del escritorio
-  (`notify-send`, `osascript` o el de Termux) dice solo el agente y el host.
-  `X` lo corta todo al momento: retira los permisos vigentes, corta las
-  peticiones pendientes y lo que corre. `magi agentes` enseña fichas, permisos
-  vigentes y peticiones pendientes (con `--json`) y `magi agentes cortar` hace lo
-  mismo que `X`. `escribir_fichero` crea o sustituye hasta 1 MiB de texto con su
-  diff, conserva modo y dueño y no escribe si el fichero cambió desde que lo
-  viste; si el fichero no es tuyo usa `sudo` con `install` y `mv`, y para eso el
-  `sudoers` del host debe permitir `install`, `sha256sum` (o `shasum`), `chmod`,
-  `mv` y `rm`. `~/.ssh`, `authorized_keys*`, `/etc/sudoers`, `/etc/sudoers.d/`,
+  algo parado, host con verificaciones) pasa por la deliberación de siempre, y
+  allí `Ctrl+K` no aprueba, tampoco forzando, hasta que abres `v` y ves la
+  orden, el diff o el comando enteros (la barra avisa, y la línea de `v` dice
+  «obligatorio» y pasa a «vista»). Si la petición deja de estar pendiente
+  mientras escribes en el diálogo la contraseña de `sudo` o un motivo, no se
+  cierra solo: queda como «YA NO PENDIENTE», sin poder aprobar ni rechazar, y
+  tras un cierre automático que no pediste las teclas de escribir no llegan a
+  los atajos de la vista durante 1,5 s. Dar un permiso enseña el nombre
+  completo del destino (si hay que recortarlo, por el medio) y lo repite en una
+  línea fija sobre las teclas. La contraseña de `sudo`, si hace falta, se pide
+  en MAGI, se comprueba y no llega nunca al agente. Sin ventanas de MAGI
+  abiertas, un aviso del escritorio (`notify-send`, `osascript` o el de Termux)
+  dice solo el agente y el host. `X` lo corta todo al momento: retira los
+  permisos vigentes, corta las peticiones pendientes y lo que corre. `magi
+  agentes` enseña fichas, permisos vigentes y peticiones pendientes (con
+  `--json`) y `magi agentes cortar` hace lo mismo que `X`; si no pudo retirar los
+  permisos, su salida estándar dice «NO se retiraron los permisos» (y lo que sí
+  cortó en el servidor) en vez de «Cortado: 0 permisos». `escribir_fichero`
+  crea o sustituye hasta 1 MiB de texto con su diff, conserva modo y dueño y no
+  escribe si el fichero cambió desde que lo viste; si el fichero no es tuyo usa
+  `sudo` con `install` y `mv`, y para eso el `sudoers` del host debe permitir
+  `install`, `sha256sum` (o `shasum`), `chmod`, `mv` y `rm`. `~/.ssh`, `authorized_keys*`, `/etc/sudoers`, `/etc/sudoers.d/`,
   `/etc/passwd`, `/etc/group`, `/etc/shadow` y `/etc/gshadow` no se escriben
   nunca, ni con aprobación; se comprueban la ruta pedida y la real, y también
-  un directorio protegido que sea un enlace. El protocolo entre la TUI y
-  el servidor pasa a la versión 11: un servidor anterior sin trabajo se
-  sustituye solo, y `magi servidor parar` pregunta si hay peticiones de agente
-  (`magi servidor estado` las cuenta).
+  un directorio protegido que sea un enlace. Si una escritura se corta (`X`, el
+  cierre de la conexión del agente o el plazo) con el destino ya sustituido,
+  REGISTRO anota una fila `hecha_tras_corte` con los bytes y el SHA-256, una sola
+  por escritura, también con `sudo`: el script de MAGI se detiene sin sustituir
+  nada si el canal está cerrado, y un `mv` ya arrancado se completa y MAGI lo
+  vigila por SFTP hasta 20 s. En un host sin `timeout` útil (macOS, busybox), los
+  logs, las comprobaciones previas y las órdenes con `sudo` de las escrituras
+  llevan igualmente su plazo y no dejan procesos huérfanos. El protocolo entre
+  la TUI y el servidor pasa a la versión 11: un servidor anterior sin trabajo se
+  sustituye solo, y `magi servidor parar` pregunta si hay peticiones de agente o
+  lecturas suyas en vuelo (`magi servidor estado` las cuenta).
 
 - **Configurar y comprobar un agente (Fase 18).** `magi agentes config claude
   <nombre>` rehace la clave del agente (te lo pregunta antes: la anterior deja de
   valer al momento; `--si` no pregunta) y escribe en la salida estándar lo que
   hay que pegar en Claude Code: la orden `claude mcp add` y los ajustes del
   sandbox para `~/.claude/settings.json`, con las rutas ya resueltas (`~/.ssh`,
-  las carpetas de MAGI, el bus de sesión, el llavero y el agente SSH denegados).
-  `magi agentes config generica <nombre>` da el bloque `mcpServers` que entienden
-  casi todos los clientes MCP. MAGI no escribe nunca la configuración de otra
-  aplicación. Dentro del sandbox, `magi agente comprobar` (con `--json`) dice si
-  de verdad no se llega a `~/.ssh`, a las carpetas de MAGI, al socket de siempre,
-  al bus de sesión ni al agente SSH, y sale con 0 si todo está aislado. `magi
-  diagnostico` suma el bloque AGENTES (el socket de la puerta y su longitud, la
-  herramienta de avisos, las fichas, los permisos vigentes y los hosts con
-  `sin-agentes`). La ficha de host tiene la casilla «Nunca para agentes» (la
-  etiqueta `sin-agentes`) y un bloque con los permisos de agentes que cubren ese
-  host. Está todo en el capítulo [Agentes de IA](docs/manual/agentes.md).
+  las carpetas de MAGI, el bus de sesión, el llavero y el agente SSH denegados;
+  en Linux, también el bus por defecto `<XDG_RUNTIME_DIR>/bus` y
+  `ssh-agent.socket` si existen, y un aviso por la salida de errores si el shell
+  que genera el bloque no tiene `DBUS_SESSION_BUS_ADDRESS`, porque entonces el
+  bloque puede estar incompleto). `magi agentes config generica <nombre>` da el
+  bloque `mcpServers` que entienden casi todos los clientes MCP. MAGI no escribe
+  nunca la configuración de otra aplicación. Dentro del sandbox, `magi agente
+  comprobar` (con `--json`) dice si de verdad no se llega a `~/.ssh`, a las
+  carpetas de MAGI, al socket de siempre, al bus de sesión ni al agente SSH,
+  también por las rutas del usuario según el sistema (su hogar y
+  `/run/user/<uid>`) por si el sandbox cambia `HOME` o `XDG_RUNTIME_DIR`, y sale
+  con 0 si todo está aislado. `magi diagnostico` suma el bloque AGENTES (el
+  socket de la puerta y su longitud, la herramienta de avisos, las fichas, los
+  permisos vigentes y los hosts con `sin-agentes`). La ficha de host tiene la
+  casilla «Nunca para agentes» (la etiqueta `sin-agentes`) y un bloque con los
+  permisos de agentes que cubren ese host. Está todo en el capítulo
+  [Agentes de IA](docs/manual/agentes.md).
 
 ### Cambiado
 
@@ -107,7 +148,13 @@ política completa está en [`docs/publicar.md`](docs/publicar.md).
   reinicia o suspende el host pasa siempre por la deliberación cuando lo pide un
   agente. Con `sudo` y contraseña, la orden de un agente no llega a ver la
   contraseña; en un host con `timestamp_timeout=0` no se puede, y da un error
-  claro.
+  claro. La contraseña viaja al host solo después de que el script de MAGI avise
+  de que está listo (`MAGI-LISTO`, 15 s de plazo; si no llega, el agente recibe
+  `fallo_remoto` y no se manda nada) y por una tubería que lee solo `sudo`, sin
+  `sh -c` ni `timeout` en medio; cada paso con contraseña cuesta un viaje de ida
+  y vuelta más. Queda una ventana de microsegundos en la que otro proceso del
+  mismo usuario en el host podría mirar, y un administrador del host siempre
+  puede ver lo que `sudo` recibe.
 - **`magi sincronizar`** cuenta las peticiones de agente en curso y, si hay una
   que no se puede atribuir a un host, aplaza los borrados de hosts y túneles.
 - **La orden, el diff y el comando del diálogo de aprobación** se trocean y se

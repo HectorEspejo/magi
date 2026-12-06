@@ -733,8 +733,10 @@ pub fn lanzar_servidor(rutas: &Rutas) {
 
 /// Como [`lanzar_servidor`], para los clientes de agente (`magi mcp` y `magi
 /// agente`): el servidor no hereda el entorno del agente, solo la lista de
-/// `variable_para_servidor_de_agente`. Si el agente fija `HOME`, `XDG_*` o
-/// `LD_PRELOAD` a su gusto, el servidor de la persona no se entera.
+/// `variable_para_servidor_de_agente`. `LD_PRELOAD` y lo demás que el agente
+/// ponga no pasa; `HOME`, `XDG_*` y `PATH` sí, porque el servidor tiene que
+/// encontrar las rutas y el socket de la persona (si el agente los cambia, el
+/// servidor corre en otro sitio, no en el de la persona).
 pub fn lanzar_servidor_para_agente(rutas: &Rutas) {
     lanzar_servidor_como(rutas, LanzadoPor::Agente);
 }

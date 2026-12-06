@@ -92,11 +92,16 @@ explica contra qué se defiende MAGI, con qué capas y qué deja sin cubrir.
   (tus claves, tu agente SSH o el llavero) y le devuelve solo el resultado. Las
   contraseñas del llavero las resuelve `magi mcp` cuando el servidor se las pide
   para una petición suya: nunca llegan al agente. `magi agente`, que corre
-  dentro del sandbox, no llega al llavero: un host con la contraseña en el
-  llavero da `sin_credenciales`.
+  dentro del sandbox, no llega al llavero, y el servidor no le pide nunca esa
+  contraseña (la petición solo se reenvía a `magi mcp`): un host con la
+  contraseña en el llavero le da `sin_credenciales`, y ese fallo no se le sirve
+  después a `magi mcp`.
 - **La contraseña de sudo.** La escribes en MAGI al aprobar, se comprueba allí
   y viaja al servidor dentro de la aprobación, sin pasar por el agente, el log
-  ni REGISTRO.
+  ni REGISTRO. Llega al host por la entrada estándar, nunca en la línea de
+  órdenes ni en el entorno, y solo después de que el script de MAGI avise de
+  que está listo para leerla (`MAGI-LISTO`; la marca no llega al agente). Mira
+  «Lo que no cubre» para lo que queda.
 - **Direcciones, usuarios, puertos ni identidades.** Un host es solo su
   nombre. Y un host que no existe, que no es `ssh`, que su permiso no cubre o
   que lleva `sin-agentes` da siempre el mismo `host_no_disponible`: el agente
@@ -109,11 +114,11 @@ explica contra qué se defiende MAGI, con qué capas y qué deja sin cubrir.
 | El agente intenta leer tus claves o contraseñas | No le hacen falta: la puerta las usa por él. La configuración del sandbox le niega `~/.ssh`, las carpetas de MAGI, el bus de sesión y el agente SSH | Sin sandbox, puede leerlas |
 | El agente se salta la puerta y usa el socket de siempre | El sandbox lo oculta (en Linux, además, el filtro de Claude Code bloquea los sockets Unix); `magi agente comprobar` lo verifica | Sin sandbox, puede |
 | Instrucciones escondidas en un log o un fichero | Niveles, aprobación de lo que cambia algo, marcas de datos del host, rutas protegidas, `sin-agentes` y `X` | El agente puede intentar cualquier cosa que su nivel permita |
-| Aprobar sin leer | Orden y diff enteros, deliberación donde toca, rutas que nunca se aprueban y permisos que caducan | El cansancio de aprobar |
+| Aprobar sin leer | Orden y diff enteros, deliberación donde toca (con `v` obligatorio: `Ctrl+K` no aprueba sin haber visto la orden, el diff o el comando), rutas que nunca se aprueban y permisos que caducan | El cansancio de aprobar |
 | Secretos en lo que lee | Ficheros sensibles bloqueados y tapado de secretos | Formatos que el tapado no conoce |
 | Darse acceso o privilegios (su clave en `authorized_keys`, el sudoers) | Rutas protegidas: no se escriben nunca, ni con aprobación | Una orden de *shell* aprobada puede hacerlo |
 | Robo de la clave del agente | Solo vale en la puerta de tu equipo y con los permisos de esa ficha; `R` la rehace y `D` retira la ficha | Otro programa del mismo equipo que lea la configuración MCP del agente puede usarla |
-| Abuso de recursos | 4 operaciones a la vez y 8 pendientes por agente, plazos y topes | — |
+| Abuso de recursos | 4 operaciones y 4 lecturas del inventario a la vez y 8 pendientes por agente, plazos, topes y un máximo de filas por minuto en REGISTRO; la puerta lee con su propia conexión de base de datos y no frena a las ventanas | — |
 
 ### Qué hace cada capa
 
@@ -130,11 +135,18 @@ explica contra qué se defiende MAGI, con qué capas y qué deja sin cubrir.
   saltárselo. El diálogo enseña la orden entera o el diff completo, `Ctrl+K` es
   la única tecla que aprueba (`↵` no) y no aprueba lo que no se ve (con la
   ventana demasiado pequeña avisa y pide ampliarla). Lo que ya deliberaba MAGI
-  (un snippet crítico, una acción de servicio que deja algo parado, un host con
-  verificaciones previas) sigue pasando por la deliberación. Una petición se
-  resuelve una sola vez y caduca si nadie la aprueba (10 minutos por defecto).
-  Si no hay ninguna ventana de MAGI abierta, un aviso del escritorio dice solo
-  el agente y el host, nunca la orden ni la ruta.
+  (un snippet crítico o cualquiera en un host con verificaciones previas, una
+  acción de servicio que deja algo parado, cualquier petición en un host con
+  verificaciones) sigue pasando por la deliberación, y allí `Ctrl+K` tampoco
+  aprueba (ni forzando) hasta que abres `v` y ves la orden, el diff o el
+  comando enteros. Una petición se resuelve una sola vez y caduca si nadie la
+  aprueba (10 minutos por defecto). Si la petición deja de estar pendiente
+  mientras escribes la contraseña de sudo o un motivo, el diálogo no se cierra
+  solo («YA NO PENDIENTE»: no aprueba ni rechaza y lo escrito se descarta), y
+  tras un cierre automático que no pediste las teclas de escribir no llegan a
+  los atajos durante un momento, para que lo que sigues tecleando no se
+  convierta en `X` o `D`. Si no hay ninguna ventana de MAGI abierta, un aviso
+  del escritorio dice solo el agente y el host, nunca la orden ni la ruta.
 - **Órdenes de lectura de una tabla fija.** `ejecutar` sin aprobación solo
   admite las órdenes de lectura de la tabla (`df`, `uptime`, `systemctl status`,
   `docker ps`…), enteras y sin ningún carácter de shell; lo que no case es una
@@ -157,13 +169,21 @@ explica contra qué se defiende MAGI, con qué capas y qué deja sin cubrir.
 - **Escrituras comprobadas.** El diff se calcula en el servidor; antes de
   escribir se comprueba que el fichero no cambió desde que lo viste (si cambió,
   no se escribe nada); se sobrescribe de forma atómica y se conservan el modo y
-  el dueño. Con sudo, orden a orden (`install` y `mv`), nunca con `sudo sh`.
+  el dueño. Con sudo, orden a orden (`install` y `mv`), nunca con `sudo sh`, y
+  con cada orden acotada por un plazo aunque el host no tenga un `timeout` útil.
 - **Freno y rastro.** `X` en la vista Agentes (o `magi agentes cortar`) retira
   todos los permisos y corta lo pendiente y lo que corre, sin pedir
-  confirmación. REGISTRO anota cada acción del agente (herramienta, host,
-  objetivo tapado y recortado, nivel, aprobación, resultado y duración; nunca la
-  salida) y los cambios de fichas y permisos que haces tú. Lo que vio el agente
-  vive solo en la memoria del servidor (200 entradas, 16 MiB y una hora).
+  confirmación (si no pudiera retirar los permisos, lo dice con todas las letras:
+  «NO se retiraron los permisos»). REGISTRO anota cada acción del agente
+  (herramienta, host, objetivo tapado y recortado, nivel, aprobación, resultado
+  y duración; nunca la salida) y los cambios de fichas y permisos que haces tú.
+  Lo que toca un host se anota siempre; lo que no ejecuta nada en ningún host
+  (denegaciones, peticiones que no llegaron a ejecutarse, fallos previos y las
+  consultas de inventario) lleva un tope de 30 filas por agente y minuto, con
+  una fila de resumen al cerrar la ventana, para que un agente no llene el
+  historial. Una escritura que se hizo aunque la petición se cortara queda
+  anotada (`hecha_tras_corte`). Lo que vio el agente vive solo en la memoria del
+  servidor (200 entradas, 16 MiB y una hora).
 
 ### La clave del agente y la puerta
 
@@ -188,13 +208,17 @@ siempre, llegar al llavero por el bus de sesión o usar tu agente SSH. Por eso
 `magi agentes config claude <nombre>` escribe, además de la orden `claude mcp
 add`, los ajustes del sandbox de Claude Code: sandbox activado y obligatorio
 (`failIfUnavailable`), sin reintentar fuera de él, con `~/.ssh` negado y con las
-carpetas de MAGI, el bus de sesión, el llavero y el agente SSH sin lectura. En
-Linux el bloque no abre ningún socket Unix al sandbox (el agente usa MCP); en
-macOS añade solo el de la puerta, para que `magi agente` funcione dentro.
-MAGI no escribe la configuración de Claude Code: te da el bloque y lo aplicas
-tú. Con `magi agente comprobar`, ejecutado por el agente en su terminal, se
-verifica desde dentro lo que se lee o se alcanza. Fuera del sandbox lo normal es
-que salga con 1.
+carpetas de MAGI, el bus de sesión (el de la variable y el de por defecto,
+`<XDG_RUNTIME_DIR>/bus`, si existe), el llavero y el agente SSH sin lectura. Si
+generas el bloque en un shell sin `DBUS_SESSION_BUS_ADDRESS`, `magi agentes
+config claude` avisa de que puede estar incompleto. En Linux el bloque no abre
+ningún socket Unix al sandbox (el agente usa MCP); en macOS añade solo el de la
+puerta, para que `magi agente` funcione dentro. MAGI no escribe la
+configuración de Claude Code: te da el bloque y lo aplicas tú. Con `magi agente
+comprobar`, ejecutado por el agente en su terminal, se verifica desde dentro lo
+que se lee o se alcanza, también por las rutas del usuario según el sistema
+(su hogar y `/run/user/<uid>`), por si el sandbox cambia `HOME` o
+`XDG_RUNTIME_DIR`. Fuera del sandbox lo normal es que salga con 1.
 
 ### Lo que no cubre
 
@@ -210,10 +234,24 @@ que salga con 1.
   *mirar* no basta para un host cuyo `docker inspect`, `systemctl show` o `ps`
   enseñen secretos en variables de entorno: a ese host ponle `sin-agentes`.
 - **Dentro de su nivel, un agente engañado puede intentar lo que ese nivel
-  permite**: leer lo que ve, lanzar un snippet que no sea crítico, o pedirte
-  aprobaciones. La aprobación solo protege si la lees.
+  permite**: leer lo que ve, lanzar un snippet que no pida aprobación (uno no
+  crítico en un host sin verificaciones previas), o pedirte aprobaciones. La
+  aprobación solo protege si la lees.
+- **La contraseña de sudo, en el host, no se puede blindar del todo.** MAGI la
+  manda solo cuando el script avisa de que está listo (`MAGI-LISTO`, 15 s de
+  plazo) y cada `sudo -S` la recibe por una tubería de la que sudo es el único
+  lector, sin `sh -c`, subshell ni `timeout` en medio, de modo que otro proceso
+  del mismo usuario no puede abrir `/proc/<pid de sudo>/fd`. Pero hay una
+  ventana de microsegundos entre que MAGI manda la línea y el script la lee, y
+  otra entre el `fork` y el `exec` del lector de sudo, en las que otro proceso
+  de tu mismo usuario en el host podría mirar; y un administrador (root) del
+  host siempre puede ver lo que sudo recibe. Con `NOPASSWD` no hay contraseña
+  que proteger.
 - **`X` y `magi agentes cortar` cierran el canal, no matan procesos.** Lo que ya
-  corre en el host sigue corriendo, como si se cayera la red.
+  corre en el host sigue corriendo, como si se cayera la red. Una escritura cuyo
+  destino ya se había sustituido no se deshace (REGISTRO la anota como
+  `hecha_tras_corte`), y con sudo un `mv` ya arrancado se completa aunque se
+  corte.
 - **Enlaces.** El alias inverso de las rutas protegidas solo se resuelve para
   los directorios `~/.ssh` y `/etc/sudoers.d`: un fichero protegido que sea un
   enlace a otro sitio puede alcanzarse por su otro nombre, y los enlaces duros a
