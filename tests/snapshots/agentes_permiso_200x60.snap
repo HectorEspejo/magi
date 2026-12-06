@@ -20,7 +20,6 @@ source: tests/redimensionado/vistas_r.rs
 │                                                                                                                                                                                                      │
 │                                                                                                                                                                                                      │
 │                                                                                                                                                                                                      │
-│                                                                                                                                                                                                      │
 │                                                              ┌ DAR PERMISO A claude ──────────────────────────────────────────────────┐                                                              │
 │                                                              │                                                                        │                                                              │
 │                                                              │  Nivel      (•) mirar   ( ) operar   ( ) shell                         │                                                              │
@@ -38,6 +37,7 @@ source: tests/redimensionado/vistas_r.rs
 │                                                              │  lectura. No cambia nada en el host.                                   │                                                              │
 │                                                              │  Lo que lea sale hacia el proveedor de su modelo.                      │                                                              │
 │                                                              │                                                                        │                                                              │
+│                                                              │  Destino  [x] web-02  host · sin-agentes                               │                                                              │
 │                                                              │  espacio marcar   ⇥ campo   ↵ dar   esc cancelar                       │                                                              │
 │                                                              │                                                                        │                                                              │
 │                                                              └────────────────────────────────────────────────────────────────────────┘                                                              │

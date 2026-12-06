@@ -48,38 +48,40 @@
 #       cuenta los grupos, las ACL y los sistemas de ficheros de solo lectura) y
 #       con 1 si no.
 #   sudo_validar
-#       Lee la primera línea de lo que queda en la entrada estándar tras el
-#       script (la contraseña de sudo; vacía o sin línea = sin contraseña) y la
-#       prueba UNA sola vez con «sudo -S -p '' -v». Sale con 0 si vale (o si ya se
-#       es root), 80 si sudo la rechaza (sin reintentar), 77 si hace falta una y
-#       no se dio, 69 si sudo no deja a ese usuario, 78 si no hay sudo, 81 si
-#       falla por otra causa y 124 si pasó su plazo (10 s). No ejecuta nada más.
+#       Lee la contraseña de sudo (una línea; vacía o sin línea = sin
+#       contraseña: ver «La contraseña de sudo» más abajo) y la prueba UNA sola
+#       vez con «sudo -S -p '' -v». Sale con 0 si vale (o si ya se es root), 80 si
+#       sudo la rechaza (sin reintentar), 77 si hace falta una y no se dio, 69 si
+#       sudo no deja a ese usuario, 78 si no hay sudo, 81 si falla por otra causa
+#       y 124 si pasó su plazo (10 s). No ejecuta nada más.
 #   ejecutar_sudo <plazo_seg> <orden> [<argumento>…]
 #       Como «ejecutar», pero la orden es una lista de argumentos (nunca texto
 #       para un shell) y corre con sudo, orden a orden (nunca «sudo sh -c»), con
-#       LC_ALL=C y bajo el mismo plazo, que cubre todo lo que sigue («timeout» por
-#       fuera de todo o, sin un timeout que sirva, el vigilante de «ejecutar»).
-#       Lee la contraseña como «sudo_validar», nunca de una línea de órdenes ni
-#       del entorno. LA ORDEN NUNCA HEREDA LA TUBERÍA DE LA CONTRASEÑA: su entrada
-#       estándar es /dev/null. (Con «sudo -S» la contraseña va en la entrada de
-#       la orden, y si sudo no autentica —una regla NOPASSWD que casa con la
-#       orden, una credencial vigente— no la lee y la orden la recibe: «cat»,
-#       «tee», «python3 -»… la devolverían al agente.) Con contraseña, un «sh -c»
-#       propio, hijo del plazo, hace tres pasos, todos con sudo como hijo suyo
+#       LC_ALL=C y bajo el mismo plazo, que cubre todo lo que sigue (siempre el
+#       vigilante de «ejecutar» cuando hay contraseña, y «timeout» por fuera de
+#       todo cuando no la hay y el host lo tiene). Lee la contraseña como
+#       «sudo_validar», nunca de una línea de órdenes ni del entorno. LA ORDEN
+#       NUNCA HEREDA LA TUBERÍA DE LA CONTRASEÑA: su entrada estándar es
+#       /dev/null, y la tubería de la contraseña solo la tiene abierta el propio
+#       sudo. (Con «sudo -S» la contraseña va en la entrada de la orden, y si
+#       sudo no autentica —una regla NOPASSWD que casa con la orden, una
+#       credencial vigente— no la lee y la orden la recibe: «cat», «tee»,
+#       «python3 -»… la devolverían al agente.) Con contraseña, un subshell
+#       propio, hijo del vigilante, hace tres pasos, todos con sudo como hijo suyo
 #       (sin terminal, sudo ata la credencial al pid del padre, y un «timeout» o
 #       una sustitución de órdenes entre medias lo cambiarían): «sudo -S -p ''
-#       -v» (autentica con la contraseña y deja la credencial), «sudo -n -v»
-#       (¿vale la credencial para el siguiente? si no, sale con 86, sin ejecutar
-#       nada y sin pasarle la contraseña a la orden) y «sudo -n -- <orden>
-#       <argumentos> </dev/null». Sin contraseña, solo este último. Sale con el
-#       código de la orden (124 si venció el plazo). Si fallan los dos primeros
-#       pasos, sale con 81 o con 86 y escribe en la salida de error, ella sola,
-#       «MAGI-SUDO <código>» (la orden puede salir con esos números: la marca los
-#       distingue). MAGI llama antes a «sudo_validar», que dice con claridad por
-#       qué falla una contraseña (mala, no hace falta…) sin ejecutar nada.
-#       Un host que no deja reutilizar la credencial (timestamp_timeout=0) no
-#       sirve para esto: es el precio de que la contraseña no llegue nunca a una
-#       orden que no es de MAGI.
+#       -v» (autentica con la contraseña y deja la credencial; ahí se borra la
+#       contraseña del shell), «sudo -n -v» (¿vale la credencial para el
+#       siguiente? si no, sale con 86, sin ejecutar nada y sin pasarle la
+#       contraseña a la orden) y «sudo -n -- <orden> <argumentos> </dev/null».
+#       Sin contraseña, solo este último. Sale con el código de la orden (124 si
+#       venció el plazo). Si fallan los dos primeros pasos, sale con 81 o con 86 y
+#       escribe en la salida de error, ella sola, «MAGI-SUDO <código>» (la orden
+#       puede salir con esos números: la marca los distingue). MAGI llama antes a
+#       «sudo_validar», que dice con claridad por qué falla una contraseña (mala,
+#       no hace falta…) sin ejecutar nada. Un host que no deja reutilizar la
+#       credencial (timestamp_timeout=0) no sirve para esto: es el precio de que
+#       la contraseña no llegue nunca a una orden que no es de MAGI.
 #   escribir <temporal> <destino> <modo> <propietario> <grupo> <id> <sha256>
 #            <sha256_original|->
 #       Sustituye <destino> por el fichero <temporal> (que ya subió MAGI, 600 y
@@ -100,10 +102,57 @@
 #       sola vez). Si algo falla, borra el fichero «.magi-nuevo-<id>» y el
 #       original queda como estaba; el temporal propio se borra siempre al
 #       terminar (también si se corta el canal). Límite que queda: entre la
-#       última comprobación y el «mv» pasan milisegundos, no cero.
-#   Las tres últimas necesitan la contraseña DESPUÉS del script: MAGI las manda
-#   con otro arranque que lee el script solo hasta su marca (la última línea) y
-#   deja el resto de la entrada estándar sin leer, para que la lea el script.
+#       última comprobación y el «mv» pasan milisegundos, no cero. LATIDOS: ssh
+#       no mata el script cuando MAGI cierra el canal (una petición cortada con
+#       «X», o que pasó su plazo): el script sigue en el host y solo lo para
+#       SIGPIPE si escribe. Por eso, antes de instalar, antes de comprobar el
+#       original y justo antes del «mv» escribe una línea «MAGI-LATIDO» en la
+#       salida estándar (que MAGI no lee): si el canal ya se cerró, la escritura
+#       falla, sale con 143 y no sustituye nada. Lo que queda es el «mv» que ya
+#       arrancó; ese caso lo vigila MAGI (lee el destino por SFTP tras el corte y,
+#       si es el nuevo, anota la escritura en REGISTRO).
+#
+# La contraseña de sudo (solo «sudo_validar», «ejecutar_sudo» y «escribir»)
+# -------------------------------------------------------------------------
+# Un agente no es de fiar y cualquier otro proceso del mismo usuario del host
+# puede leer una tubería abierta por un proceso normal (por /proc/<pid>/fd/0: el
+# kernel solo lo niega para procesos setuid como sudo). Así que la contraseña no
+# espera en ninguna tubería que mantenga abierta una shell, un subshell o un
+# «timeout»:
+#   1. MAGI manda primero SOLO el script (hasta su marca). La contraseña no viaja
+#      con él: mientras el arranque lee el script byte a byte, no hay nada que
+#      robar.
+#   2. Lo PRIMERO que hace el script, antes de nada (ni validar argumentos ni
+#      detectar «timeout»), es escribir «MAGI-LISTO» (una línea, en la salida
+#      estándar) y leer UNA línea de la entrada estándar con un solo «read» en la
+#      variable CLAVE (del shell, no exportada: nunca está en el entorno ni en
+#      una línea de órdenes). MAGI consume la marca (no llega al agente), espera
+#      como mucho 15 s por ella (sin marca no manda la contraseña: error claro)
+#      y solo entonces manda la línea y cierra la entrada. Si el canal ya se
+#      había cerrado, escribir la marca falla y el script sale (143) sin leer.
+#   3. Cada «sudo -S» recibe la contraseña por «printf … | sudo -S», con sudo
+#      como ÚNICO lector de esa tubería (la shell cierra sus extremos nada más
+#      lanzar los dos procesos; nada de subshell, «timeout» ni «sh -c» entre
+#      medias). El plazo lo pone un vigilante por pid (esperar_con_plazo), que
+#      no tiene la tubería. Un proceso del mismo usuario no puede abrir el
+#      descriptor de sudo (no «dumpable»).
+#   4. CLAVE se borra («unset») en cuanto sudo la consumió: «ejecutar_sudo» tras
+#      la autenticación; «escribir», que la necesita en cada orden con sudo,
+#      al salir.
+# Riesgo que queda (no se puede cerrar del todo en sh): el instante entre que MAGI
+# manda la línea y el «read» del script (microsegundos, con el script ya parado en
+# el «read»), y el que pasa entre el «fork» del lector de cada «sudo -S» y su
+# «exec». Un proceso del mismo usuario que entrara en la lectura de esa tubería
+# justo antes que el script (entre el último byte del script y el «read») podría
+# llevarse la línea; no puede hacerlo ni mientras se lee el script ni mientras
+# sudo arranca o espera (PAM).
+#
+# Plazos: toda comprobación (10 s), lectura de logs (30 s) y orden con sudo de
+# «escribir» (30 s) va acotada: bajo «timeout» si el host tiene uno que sirva y,
+# si no (macOS, busybox mínimo, un «timeout» que no admite -k ni «N orden»), en
+# segundo plano bajo el mismo vigilante POSIX de «ejecutar» (esperar_con_plazo:
+# TERM al proceso y sus descendientes y, 2 s después, KILL). Nunca sin plazo, que
+# dejaría procesos huérfanos en el host cuando MAGI cierra el canal.
 #
 # Códigos de salida: 0 bien; 64 argumento inválido; 66 el objetivo no existe
 # (en «escribir», el temporal o el directorio del destino); 69 sin permiso (ni
@@ -121,8 +170,10 @@
 # existe y no debía): nada se puso en su sitio; 88 (escribir) el directorio del
 # destino ya no es el real (un componente de la ruta es ahora un enlace) o el
 # destino es un enlace: nada se puso en su sitio; 124 una comprobación previa
-# pasó su plazo. Los de «ejecutar» y «ejecutar_sudo» son los de la orden (salvo
-# el 81 y el 86 con su marca, en «ejecutar_sudo»).
+# pasó su plazo; 143 (las de sudo) el canal se cerró (MAGI cortó la petición o
+# pasó su plazo) y el script se paró sin seguir. Los de «ejecutar» y
+# «ejecutar_sudo» son los de la orden (salvo el 81 y el 86 con su marca, en
+# «ejecutar_sudo»).
 #
 # Solo «permission denied» (o equivalente) es un problema de permisos: un motor
 # que no contesta, un plazo o un error raro nunca mandan a pedir permisos ni la
@@ -130,6 +181,20 @@
 # permiso que falta).
 
 set -u
+
+# La contraseña de sudo, lo PRIMERO de todo (ver «La contraseña de sudo» arriba):
+# la marca «MAGI-LISTO» y un solo «read». Antes de definir nada, de validar un
+# argumento o de detectar «timeout»: cuanto menos pase entre el último byte del
+# script y este «read», menos tiempo hay para que otro proceso se cuele en la
+# lectura. Si escribir la marca falla, el canal ya se cerró: no se lee ni se hace
+# nada. CLAVE es una variable del shell (nunca exportada).
+CLAVE=
+case "${1:-}" in
+    sudo_validar|ejecutar_sudo|escribir)
+        printf 'MAGI-LISTO\n' || exit 143
+        IFS= read -r CLAVE || :
+        ;;
+esac
 
 SALIDA_USO=64
 SALIDA_NO_EXISTE=66
@@ -143,8 +208,8 @@ SALIDA_FALLO_INSTALL=82
 SALIDA_FALLO_MV=83
 SALIDA_HASH_DISTINTO=84
 SALIDA_SIN_HASH=85
-# El 86 (sudo no deja reutilizar la credencial) solo lo da el guion de
-# «ejecutar_sudo», con su número escrito dentro.
+# El 86 (sudo no deja reutilizar la credencial) solo lo da el subshell de
+# «ejecutar_sudo» con contraseña, con su número escrito dentro.
 SALIDA_CAMBIADO=87
 SALIDA_DESTINO_MOVIDO=88
 SALIDA_PLAZO=124
@@ -239,14 +304,93 @@ if command -v timeout >/dev/null 2>&1; then
     fi
 fi
 
-# con_plazo <segundos> <orden…>: la orden bajo timeout, si el host lo tiene.
+# hijos_de <pid>: los hijos directos del proceso, uno por línea (con ps; sin ps,
+# ninguno: entonces solo se mata el propio proceso). Con la forma de procps, y,
+# si el ps del host no la entiende (busybox), con «-o pid,ppid» (la línea de
+# cabecera no casa con ningún pid y se ignora).
+hijos_de() {
+    { ps -A -o pid= -o ppid= || ps -o pid= -o ppid= || ps -o pid,ppid; } 2>/dev/null |
+        while read -r hijo padre; do
+            [ "$padre" = "$1" ] && printf '%s\n' "$hijo"
+        done
+}
+
+# arbol_de <pid>: el proceso y todos sus descendientes, uno por línea.
+arbol_de() {
+    printf '%s\n' "$1"
+    for descendiente in $(hijos_de "$1"); do
+        arbol_de "$descendiente"
+    done
+}
+
+# esperar_con_plazo <pid> <segundos>: espera al proceso <pid>, lanzado en segundo
+# plano por este mismo shell (con «&»; en una tubería, el último de ella, que es
+# el que da «$!»), y devuelve su código. Es el plazo de los hosts sin un
+# «timeout» que sirva, y también el de todo «sudo -S» con contraseña: un
+# «timeout» entre medias mantendría abierta la tubería de la contraseña (ver
+# «La contraseña de sudo» arriba), y este vigilante no la tiene. Pasado el plazo,
+# un subshell vigilante (con la salida a /dev/null: no mantiene abierto el canal
+# ni una sustitución de órdenes) manda TERM al proceso y a sus descendientes y,
+# 2 s después, KILL a los que sigan; el código es entonces 124 (TERM) o 137
+# (KILL): quien llama los trata como «venció el plazo». Si el proceso acaba antes,
+# el vigilante y su «sleep» se paran.
+esperar_con_plazo() {
+    ep_pid=$1
+    ep_plazo=$2
+    (
+        dormido=
+        trap '[ -n "$dormido" ] && kill "$dormido" 2>/dev/null; exit 0' TERM
+        sleep "$ep_plazo" &
+        dormido=$!
+        wait "$dormido"
+        trap - TERM
+        victimas=$(arbol_de "$ep_pid")
+        for victima in $victimas; do
+            kill -s TERM "$victima" 2>/dev/null
+        done
+        # Hasta 2 s para que acaben con TERM; los que sigan, con KILL.
+        espera=0
+        while [ "$espera" -lt 2 ]; do
+            sleep 1
+            espera=$((espera + 1))
+            vivos=no
+            for victima in $victimas; do
+                kill -0 "$victima" 2>/dev/null && vivos=si
+            done
+            [ "$vivos" = si ] || break
+        done
+        for victima in $victimas; do
+            kill -0 "$victima" 2>/dev/null && kill -s KILL "$victima" 2>/dev/null
+        done
+        exit 0
+    ) >/dev/null 2>&1 &
+    ep_vigilante=$!
+    # Sin el aviso «Killed» que algunas shells escriben al esperar a un proceso
+    # que murió por una señal: iría a la salida de error del proceso.
+    { wait "$ep_pid"; ep_codigo=$?; } 2>/dev/null
+    kill "$ep_vigilante" 2>/dev/null
+    wait "$ep_vigilante" 2>/dev/null
+    # 143 (TERM) solo lo da el vigilante: un plazo vencido.
+    if [ "$ep_codigo" -eq 143 ]; then
+        ep_codigo=$SALIDA_PLAZO
+    fi
+    return "$ep_codigo"
+}
+
+# con_plazo <segundos> <orden…>: la orden bajo timeout, si el host lo tiene y, si
+# no (macOS, busybox mínimo, un «timeout» que no admite -k ni «N orden»), en
+# segundo plano bajo el vigilante de esperar_con_plazo: nunca sin plazo. Sale con
+# el código de la orden (124 o 137 si venció el plazo).
 con_plazo() {
     plazo=$1
     shift
     case "$TIMEOUT" in
         con_kill) timeout -k 2 "$plazo" "$@" ;;
         simple) timeout "$plazo" "$@" ;;
-        *) "$@" ;;
+        *)
+            "$@" &
+            esperar_con_plazo "$!" "$plazo"
+            ;;
     esac
 }
 
@@ -335,20 +479,34 @@ soy_root() {
     [ "$(id -u 2>/dev/null)" = 0 ]
 }
 
-# La contraseña de sudo: la primera línea de lo que queda de la entrada estándar
-# tras el script (vacía si no hay). Solo vive en esta variable del shell: nunca
-# en un argumento, en el entorno ni en el disco.
-CLAVE=
-leer_clave() {
-    IFS= read -r CLAVE || :
-}
+# La contraseña de sudo (CLAVE) la leyó lo primero de este script, justo tras
+# escribir «MAGI-LISTO» (vacía si no hay): solo vive en esa variable del shell,
+# nunca en un argumento, en el entorno ni en el disco. Ver «La contraseña de
+# sudo» en la cabecera.
 
 # La contraseña (si la hay) por la salida estándar, para la entrada de sudo.
+# Solo se llama en el primer extremo de una tubería hacia sudo (la «printf» es del
+# shell: no hay otro proceso con la contraseña en su línea de órdenes).
 dar_clave() {
-    if [ -n "$CLAVE" ]; then
+    if [ -n "${CLAVE:-}" ]; then
         printf '%s\n' "$CLAVE"
     fi
     return 0
+}
+
+# sudo_con_clave <plazo> <argumentos de sudo…>: «sudo -S -p '' <argumentos>» con
+# la contraseña (si la hay) por su entrada estándar y LC_ALL=C. El código es el de
+# sudo (124 o 137 si venció el plazo). La tubería es «dar_clave | sudo» lanzada
+# en segundo plano, de modo que sudo es hijo directo de este shell y su ÚNICO
+# lector: la shell cierra sus extremos de la tubería nada más lanzar los dos
+# procesos, no hay «timeout», subshell ni «sh -c» entre medias, y el plazo lo pone
+# el vigilante por pid (esperar_con_plazo), que no la tiene. La salida y los
+# errores de sudo van adonde los mande quien llama.
+sudo_con_clave() {
+    scc_plazo=$1
+    shift
+    dar_clave | LC_ALL=C sudo -S -p '' "$@" &
+    esperar_con_plazo "$!" "$scc_plazo"
 }
 
 # Qué dijo sudo al fallar (con LC_ALL=C), en FALLO_SUDO: rechazada (la
@@ -359,7 +517,7 @@ FALLO_SUDO=otro
 clasificar_fallo_sudo() {
     case "$1" in
         *"incorrect password attempt"*|*"Sorry, try again"*|*"no password was provided"*|*"password is required"*|*"a terminal is required"*|*"no tty present"*|*"password is needed"*)
-            if [ -n "$CLAVE" ]; then
+            if [ -n "${CLAVE:-}" ]; then
                 FALLO_SUDO=rechazada
             else
                 FALLO_SUDO=pide_clave
@@ -398,67 +556,29 @@ validar_sudo() {
         return 0
     fi
     hay_sudo || exit "$SALIDA_SIN_HERRAMIENTA"
-    avisos=$(dar_clave | ( LC_ALL=C; export LC_ALL; con_plazo "$PLAZO_COMPROBACION" sudo -S -p '' -v 2>&1 >/dev/null ))
+    avisos=$(sudo_con_clave "$PLAZO_COMPROBACION" -v 2>&1 >/dev/null)
     codigo=$?
     [ "$codigo" -eq 0 ] && return 0
     salir_por_fallo_de_sudo "$codigo" "$avisos"
 }
 
 # sudo_orden <plazo> <orden…>: «sudo -S -p '' -- <orden…>» con la contraseña (si
-# la hay) por la entrada estándar de sudo, LC_ALL=C y el plazo por fuera de
-# sudo. Orden a orden, nunca «sudo sh -c». Si ya se es root, sin sudo. SOLO para
-# las órdenes fijas de «escribir» (install, sha256sum, chmod, mv, rm), que no
-# leen su entrada estándar: la orden de un agente nunca pasa por aquí (la
-# tubería con la contraseña llegaría a su entrada si sudo no la lee).
+# la hay) por la entrada estándar de sudo (sudo_con_clave), LC_ALL=C y el plazo
+# por fuera de sudo. Orden a orden, nunca «sudo sh -c». Si ya se es root, sin
+# sudo. SOLO para las órdenes fijas de «escribir» (install, sha256sum, chmod, mv,
+# rm), que no leen su entrada estándar: la orden de un agente nunca pasa por aquí
+# (la tubería con la contraseña llegaría a su entrada si sudo no la lee).
 sudo_orden() {
     plazo_sudo=$1
     shift
     if soy_root; then
         con_plazo "$plazo_sudo" "$@"
     else
-        dar_clave | ( LC_ALL=C; export LC_ALL; con_plazo "$plazo_sudo" sudo -S -p '' -- "$@" )
+        sudo_con_clave "$plazo_sudo" -- "$@"
     fi
 }
 
 # ---------------------------------------------------------------- ejecutar
-
-# Lo que corre bajo «sh -c» en «ejecutar_sudo» cuando hay contraseña: le llega
-# por la entrada estándar (solo la lee el primer sudo, y solo si necesita
-# autenticar) y sus tres pasos son hijos de ESTE shell, el mismo padre para los
-# dos sudo que comparten la credencial (sudo la ata al pid de su padre cuando no
-# hay terminal: un «timeout» o una sustitución de órdenes entre medias lo
-# cambiarían). La orden va con la entrada estándar en /dev/null: nunca ve la
-# tubería de la contraseña. Y si sudo no llegó a leerla (credencial vigente), el
-# guion la vacía antes de lanzar la orden: de otro modo la línea seguiría en la
-# tubería, abierta por este shell, y la orden (o cualquier otro proceso del
-# usuario) podría leerla por /proc/<pid>/fd/0. El escritor de la tubería ya ha
-# acabado, así que la lectura termina enseguida. Los fallos de sudo salen con su
-# código y su marca («MAGI-SUDO <código>», que Rust reconoce) sin ejecutar nada.
-# Sin comillas simples dentro: va en una constante entre ellas.
-# shellcheck disable=SC2016
-GUION_SUDO_CON_CLAVE='export LC_ALL=C
-sudo -S -p "" -v >/dev/null 2>&1 || { echo "MAGI-SUDO 81" >&2; exit 81; }
-while IFS= read -r resto; do :; done
-sudo -n -v </dev/null >/dev/null 2>&1 || { echo "MAGI-SUDO 86" >&2; exit 86; }
-sudo -n -- "$@" </dev/null
-exit $?'
-
-# hijos_de <pid>: los hijos directos del proceso, uno por línea (con ps; sin ps,
-# ninguno: entonces solo se mata el propio proceso).
-hijos_de() {
-    { ps -A -o pid= -o ppid= || ps -o pid= -o ppid=; } 2>/dev/null |
-        while read -r hijo padre; do
-            [ "$padre" = "$1" ] && printf '%s\n' "$hijo"
-        done
-}
-
-# arbol_de <pid>: el proceso y todos sus descendientes, uno por línea.
-arbol_de() {
-    printf '%s\n' "$1"
-    for descendiente in $(hijos_de "$1"); do
-        arbol_de "$descendiente"
-    done
-}
 
 # Lo que usa el vigilante de «ejecutar» (y su limpieza).
 ORDEN_PID=
@@ -486,16 +606,17 @@ abandonar_ejecucion() {
 }
 
 # Cómo se lanza la orden bajo el vigilante: «texto» (sh -c <orden>), «sudo_clave»
-# (el guion de arriba, con la contraseña por su entrada), «sudo» (sudo -n --
-# <orden> <argumentos>, sin contraseña) o «directo» (<orden> <argumentos>, sin
-# sudo: ya se es root).
+# (un subshell con los tres pasos de sudo y la contraseña, ver más abajo), «sudo»
+# (sudo -n -- <orden> <argumentos>, sin contraseña) o «directo» (<orden>
+# <argumentos>, sin sudo: ya se es root).
 MODO_ORDEN=texto
 
 # ejecutar_con_vigilante <plazo> <orden> [<argumento>…]: sin un timeout que
-# sirva en el host. La orden corre en segundo plano (con la entrada estándar en
+# sirva en el host, o con contraseña de sudo (que no admite un «timeout» entre
+# medias). La orden corre en segundo plano (con la entrada estándar en
 # /dev/null, como todo trabajo asíncrono de sh sin control de trabajos; la
-# contraseña, si la hay, la recibe el «sh -c» del guion de sudo por su propia
-# tubería y la orden de sudo nunca la ve) y un subshell vigilante
+# contraseña, si la hay, la recibe solo el primer sudo por su propia tubería y la
+# orden de sudo nunca la ve) y un subshell vigilante
 # duerme el plazo: si la orden sigue viva, apunta el vencimiento en una marca,
 # manda TERM a ella y a sus descendientes y, 2 s después, KILL a los que
 # sigan. El vigilante no toca la salida del script (va a /dev/null: no
@@ -508,7 +629,32 @@ ejecutar_con_vigilante() {
     trap abandonar_ejecucion HUP INT TERM
     case "$MODO_ORDEN" in
         sudo_clave)
-            ( dar_clave | sh -c "$GUION_SUDO_CON_CLAVE" magi-sudo "$@" ) &
+            # Un subshell, padre de los tres sudo: sin terminal, sudo ata la
+            # credencial al pid de su padre, y un «timeout» o una sustitución de
+            # órdenes entre medias lo cambiarían. El primero (autentica con la
+            # contraseña) es el ÚNICO lector de su tubería; tras él se borra la
+            # contraseña. La orden va con la entrada estándar en /dev/null: nunca
+            # ve la contraseña. Los fallos de sudo salen con su código y su marca
+            # («MAGI-SUDO <código>», que Rust reconoce) sin ejecutar nada. La orden
+            # corre en segundo plano de este subshell: si el vigilante le manda TERM
+            # (venció el plazo), se lo pasa a sudo (que lo reenvía a la orden) aunque
+            # el host no tenga «ps» con el que el vigilante busque a los hijos.
+            (
+                dar_clave | LC_ALL=C sudo -S -p '' -v >/dev/null 2>&1 || { echo "MAGI-SUDO 81" >&2; exit 81; }
+                unset CLAVE
+                LC_ALL=C sudo -n -v </dev/null >/dev/null 2>&1 || { echo "MAGI-SUDO 86" >&2; exit 86; }
+                LC_ALL=C sudo -n -- "$@" </dev/null &
+                hijo_orden=$!
+                trap 'kill -s TERM "$hijo_orden" 2>/dev/null' TERM
+                { wait "$hijo_orden"; codigo_orden=$?; } 2>/dev/null
+                if kill -0 "$hijo_orden" 2>/dev/null; then
+                    # La señal interrumpió el «wait»: se espera a que sudo acabe
+                    # (sin el aviso «Terminated» de algunas shells, que iría a la
+                    # salida de error de la orden).
+                    { wait "$hijo_orden"; codigo_orden=$?; } 2>/dev/null
+                fi
+                exit "$codigo_orden"
+            ) &
             ;;
         sudo)
             ( LC_ALL=C; export LC_ALL; exec sudo -n -- "$@" </dev/null ) &
@@ -521,6 +667,8 @@ ejecutar_con_vigilante() {
             ;;
     esac
     ORDEN_PID=$!
+    # La contraseña ya está en la copia del subshell: este shell no la guarda.
+    unset CLAVE
     (
         dormido=
         trap '[ -n "$dormido" ] && kill "$dormido" 2>/dev/null; exit 0' TERM
@@ -585,35 +733,29 @@ hacer_ejecutar() {
 
 # ejecutar_sudo <plazo> <orden> [<argumento>…]: la orden y sus argumentos van
 # tal cual a sudo (nunca por un shell), siempre con la entrada estándar en
-# /dev/null: la contraseña nunca llega a la orden. Con contraseña, por el guion
-# de sudo (autenticar, comprobar que la credencial vale y la orden con «sudo
-# -n»); sin ella, solo «sudo -n». El plazo, por fuera de todo. El código de
-# salida es el de la orden. Ya se es root: sin sudo.
+# /dev/null: la contraseña nunca llega a la orden. Con contraseña, por el
+# subshell de ejecutar_con_vigilante (autenticar, comprobar que la credencial
+# vale y la orden con «sudo -n»), siempre bajo el vigilante: un «timeout» entre
+# medias mantendría abierta la tubería de la contraseña; sin ella, solo «sudo
+# -n» (con «timeout» por fuera si el host lo tiene). El código de salida es el de
+# la orden. Ya se es root: sin sudo.
 hacer_ejecutar_sudo() {
     plazo=${1:-}
     [ "$#" -ge 1 ] && shift
     numero_valido "$plazo" 1 600 || rechazar 'ejecutar_sudo <plazo de 1 a 600 s> <orden> [<argumento>…]'
     [ "$#" -ge 1 ] && [ -n "$1" ] || rechazar 'ejecutar_sudo <plazo de 1 a 600 s> <orden> [<argumento>…]'
-    leer_clave
     if soy_root; then
         MODO_ORDEN=directo
+        unset CLAVE
     else
         hay_sudo || exit "$SALIDA_SIN_HERRAMIENTA"
-        if [ -n "$CLAVE" ]; then
+        if [ -n "${CLAVE:-}" ]; then
             MODO_ORDEN=sudo_clave
         else
             MODO_ORDEN=sudo
         fi
     fi
     case "$TIMEOUT:$MODO_ORDEN" in
-        con_kill:sudo_clave)
-            dar_clave | timeout -k 2 "$plazo" sh -c "$GUION_SUDO_CON_CLAVE" magi-sudo "$@"
-            exit "$?"
-            ;;
-        simple:sudo_clave)
-            dar_clave | timeout "$plazo" sh -c "$GUION_SUDO_CON_CLAVE" magi-sudo "$@"
-            exit "$?"
-            ;;
         con_kill:sudo)
             ( LC_ALL=C; export LC_ALL; exec timeout -k 2 "$plazo" sudo -n -- "$@" </dev/null )
             exit "$?"
@@ -634,7 +776,6 @@ hacer_sudo_n() {
         exit 0
     fi
     hay_sudo || exit "$SALIDA_SIN_HERRAMIENTA"
-    CLAVE=
     avisos=$( ( LC_ALL=C; export LC_ALL; con_plazo "$PLAZO_COMPROBACION" sudo -n -- true 2>&1 >/dev/null ) )
     codigo=$?
     [ "$codigo" -eq 0 ] && exit 0
@@ -643,8 +784,8 @@ hacer_sudo_n() {
 
 # sudo_validar: la contraseña, una sola vez; no ejecuta nada más.
 hacer_sudo_validar() {
-    leer_clave
     validar_sudo
+    unset CLAVE
     exit 0
 }
 
@@ -674,7 +815,18 @@ limpiar_escritura() {
     if [ -n "$TEMPORAL" ]; then
         rm -f -- "$TEMPORAL" >/dev/null 2>&1
     fi
+    # Lo último que necesita la contraseña (cada orden con sudo la pide).
+    unset CLAVE
     return 0
+}
+
+# latido: escribe una línea en la salida estándar. Si MAGI ya cerró el canal (la
+# petición se cortó con «X» o pasó su plazo), la escritura falla (o llega
+# SIGPIPE, que también acaba aquí por la trampa de «escribir»): el script sale con
+# 143 y la limpieza de salida borra lo suyo, en vez de seguir y sustituir el
+# destino cuando nadie espera el resultado. MAGI no lee esta salida.
+latido() {
+    printf 'MAGI-LATIDO\n' || exit 143
 }
 
 # sha256_de <ruta>: el SHA-256 (hexadecimal minúsculas) de un fichero que solo
@@ -792,9 +944,9 @@ hacer_escribir() {
     trap 'exit 143' HUP INT TERM PIPE
     [ -f "$TEMPORAL" ] && [ ! -L "$TEMPORAL" ] || exit "$SALIDA_NO_EXISTE"
     [ -d "$directorio" ] || exit "$SALIDA_NO_EXISTE"
-    leer_clave
     validar_sudo
     comprobar_destino "$directorio" "$destino"
+    latido
     NUEVO_CREADO=si
     # Con 0600: el temporal es del usuario de la conexión y, entre la
     # comprobación de arriba y esta orden, podría ser ya un enlace a un fichero
@@ -820,9 +972,13 @@ hacer_escribir() {
         salir_por_fallo_de_sudo "$codigo" "$salida" "$SALIDA_FALLO_INSTALL"
     fi
     # Lo último antes de sustituir: el destino sigue como lo leyó MAGI (otro pudo
-    # cambiarlo durante la subida) y su directorio sigue siendo el real.
+    # cambiarlo durante la subida) y su directorio sigue siendo el real. Con un
+    # latido antes (si MAGI ya cortó, no se sustituye nada) y otro justo antes del
+    # «mv».
+    latido
     comprobar_original "$destino" "$8"
     comprobar_destino "$directorio" "$destino"
+    latido
     salida=$(sudo_orden "$PLAZO_ORDEN_SUDO" mv -f -- "$NUEVO" "$destino" 2>&1)
     codigo=$?
     if [ "$codigo" -ne 0 ]; then

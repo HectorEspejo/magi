@@ -2161,6 +2161,34 @@ async fn un_snippet_que_no_es_critico_se_ejecuta_sin_aprobacion_y_devuelve_salid
     assert!(!filas[0].contains("aviso-error"), "{}", filas[0]);
 }
 
+/// Las tablas de los snippets (y las verificaciones del host) se leen por la
+/// conexión propia de la puerta: con el cerrojo de lectura de las ventanas
+/// retenido, `lanzar_snippet` sigue contestando. (Revisión de cierre,
+/// `servidor[1]`: una puerta inundada de `lanzar_snippet` frenaba a las
+/// ventanas al abrir o reconectar pestañas.)
+#[tokio::test]
+async fn lanzar_snippet_no_espera_al_cerrojo_de_lectura_de_las_ventanas() {
+    let mut banco = Banco::nuevo(NivelAgente::Operar).await;
+    snippet_en(&banco, "saludar", "echo hola", false);
+    // Una conexión nueva, con el gancho ya fijado: así el servidor de pruebas
+    // queda registrado para retener su cerrojo.
+    let rutas = banco.rutas();
+    banco.puerta = Puerta::conectada(&rutas, &banco.agente.clave).await;
+    let retenida = puerta::retener_lectura_del_servidor_para_pruebas(&rutas)
+        .await
+        .expect("el servidor de pruebas");
+    let respuesta = tokio::time::timeout(
+        Duration::from_secs(10),
+        banco.lanzar_snippet("saludar", &[]),
+    )
+    .await
+    .expect("lanzar_snippet esperó al cerrojo de lectura de las ventanas");
+    let (estado, _, texto, _) = resultado_de(&respuesta);
+    assert_eq!(estado, EstadoPeticion::Hecha, "{texto}");
+    assert!(texto.contains("hola"), "{texto}");
+    drop(retenida);
+}
+
 #[tokio::test]
 async fn un_snippet_critico_delibera_y_la_deliberacion_es_de_ese_snippet() {
     let mut banco = Banco::nuevo(NivelAgente::Operar).await;

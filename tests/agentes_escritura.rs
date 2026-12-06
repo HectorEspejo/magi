@@ -289,10 +289,19 @@ fn instalar(ruta: &Path, contenido: &str) {
 ///   Con `-n`, si hace falta contraseña, falla con «a password is required» y
 ///   sin leer nada.
 /// - `llamadas`: una línea por llamada; `sudo_args`, `LLAMADA LC_ALL=…` y un
-///   `ARG …` por argumento.
+///   `ARG …` por argumento; `sudo_entorno`, el entorno de cada llamada.
 /// - `install_espera` (segundos) y `install_falla`/`mv_falla`: para provocar
 ///   la espera o el fallo de esas órdenes. `install` pierde `-o` y `-g` (no
 ///   corre como root) tras apuntarlos.
+/// - `espera_antes_de_leer` («orden segundos»; `validar` para `sudo -v`): esa
+///   llamada con `-S` apunta su pid en `sudo_pid` y espera ANTES de leer la
+///   contraseña (lo que tarda un sudo de verdad en arrancar y llegar a PAM): la
+///   contraseña espera en la tubería de su entrada.
+/// - `mv_desprendido` (segundos): el `mv` se hace pasado ese tiempo desde una
+///   sesión nueva (`setsid`) y el sudo falso se queda esperando: como un `mv` ya
+///   arrancado en un host de verdad, que sigue aunque se cierre el canal (el
+///   servidor de pruebas mata el grupo del `exec`, pero no una sesión nueva).
+///   Cuando lo ha desprendido deja `mv_desprendido_lanzado`.
 /// - `sha_espera` (segundos): espera al llegar a `sha256sum`, con lo instalado
 ///   ya junto al destino (la ventana en la que otro puede tocar el destino);
 ///   `modo_al_calcular` apunta, por cada `sha256sum`, «modo ruta» del fichero en
@@ -301,6 +310,7 @@ const SUDO_FALSO: &str = r#"#!/bin/sh
 ESTADO="@DIR@"
 printf 'sudo %s\n' "$*" >> "$ESTADO/llamadas"
 { printf 'LLAMADA LC_ALL=%s\n' "${LC_ALL:-}"; for a in "$@"; do printf 'ARG %s\n' "$a"; done; } >> "$ESTADO/sudo_args"
+env >> "$ESTADO/sudo_entorno"
 modo=$(cat "$ESTADO/sudo_modo" 2>/dev/null || echo sin_clave)
 clave=$(cat "$ESTADO/sudo_clave" 2>/dev/null || echo secreta)
 leer=no
@@ -336,6 +346,14 @@ if [ "$hace_falta" = si ]; then
   if [ "$sin_pedir" = si ] || [ "$leer" = no ]; then
     echo "sudo: a password is required" >&2
     exit 1
+  fi
+  if [ -f "$ESTADO/espera_antes_de_leer" ]; then
+    read -r orden_espera segundos_espera < "$ESTADO/espera_antes_de_leer"
+    if [ "$validar" = si ]; then orden_actual=validar; else orden_actual=$1; fi
+    if [ "$orden_actual" = "$orden_espera" ]; then
+      echo $$ >> "$ESTADO/sudo_pid"
+      sleep "$segundos_espera"
+    fi
   fi
   IFS= read -r intento || intento=
   if [ "$intento" != "$clave" ]; then
@@ -391,6 +409,12 @@ fi
 if [ "$1" = mv ] && [ -f "$ESTADO/mv_falla" ]; then
   echo "mv: cannot move: Input/output error" >&2
   exit 1
+fi
+if [ "$1" = mv ] && [ -f "$ESTADO/mv_desprendido" ]; then
+  setsid sh -c 'sleep "$1"; shift; exec "$@"' sh "$(cat "$ESTADO/mv_desprendido")" "$@" </dev/null >/dev/null 2>&1 &
+  echo $! > "$ESTADO/mv_desprendido_lanzado"
+  sleep 60
+  exit 0
 fi
 exec "$@"
 "#;
@@ -3049,12 +3073,13 @@ async fn escribir_por_la_ruta_real_de_un_directorio_protegido_enlazado_es_proteg
     );
 }
 
-/// Quita el retardo de pruebas del renombrado al terminar.
-struct RetardoDelRenombrado;
+/// Quita el retardo de pruebas del renombrado de ese destino al terminar (solo
+/// el suyo: las pruebas que corren a la vez conservan el de las demás).
+struct RetardoDelRenombrado(&'static str);
 
 impl Drop for RetardoDelRenombrado {
     fn drop(&mut self) {
-        magi::servidor::puerta_escritura::fijar_retardo_tras_renombrar_de_pruebas(None);
+        magi::servidor::puerta_escritura::quitar_retardo_tras_renombrar_de_pruebas(self.0);
     }
 }
 
@@ -3066,7 +3091,7 @@ async fn si_el_destino_ya_se_sustituyo_cuando_llega_el_corte_registro_lo_anota()
     let Some(mut banco) = montar(OpcionesBanco::default()).await else {
         return;
     };
-    let _retardo = RetardoDelRenombrado;
+    let _retardo = RetardoDelRenombrado("corte-tras-renombrar.conf");
     // Tras renombrar, la tarea tarda: la ventana en la que llega el corte.
     magi::servidor::puerta_escritura::fijar_retardo_tras_renombrar_de_pruebas(Some((
         "corte-tras-renombrar.conf",
@@ -3121,37 +3146,169 @@ struct SalidaScript {
     codigo: i32,
 }
 
+/// La marca que el script escribe, ella sola, justo antes de leer la contraseña.
+const MARCA_LISTO: &str = "MAGI-LISTO\n";
+
+/// Una suborden de `agentes.sh` en marcha, como la lleva MAGI con las que reciben
+/// la contraseña de sudo: el arranque `ARRANQUE_CON_ENTRADA` en la línea de
+/// órdenes, el script ENTERO por la entrada estándar y, solo cuando el script ha
+/// escrito `MAGI-LISTO`, la contraseña (una línea) y el fin de la entrada.
+struct ScriptEnMarcha {
+    hijo: std::process::Child,
+    escritor: Option<std::thread::JoinHandle<std::process::ChildStdin>>,
+    entrada: Option<std::process::ChildStdin>,
+    salida: Option<std::process::ChildStdout>,
+    errores: Option<std::thread::JoinHandle<Vec<u8>>>,
+    /// Lo leído de la salida estándar, sin la marca del principio.
+    leido: Vec<u8>,
+    marca_vista: bool,
+}
+
+impl ScriptEnMarcha {
+    /// Lanza la suborden y empieza a mandarle el script (en otro hilo: el hijo
+    /// lo lee byte a byte y no hay que depender del tamaño de la tubería).
+    fn lanzar(argumentos: &[&str], path: &str) -> Self {
+        let mut script = Self::preparar(argumentos, path);
+        script.enviar_script();
+        script
+    }
+
+    /// Lanza la suborden SIN mandarle aún el script: el arranque se queda
+    /// esperándolo.
+    fn preparar(argumentos: &[&str], path: &str) -> Self {
+        use std::io::Read as _;
+        let mut hijo = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(ARRANQUE_CON_ENTRADA)
+            .arg("magi-agentes")
+            .args(argumentos)
+            .env_clear()
+            .env("PATH", path)
+            .env("HOME", std::env::temp_dir())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("ejecutar agentes.sh");
+        let entrada = hijo.stdin.take();
+        let salida = hijo.stdout.take();
+        let mut stderr = hijo.stderr.take().expect("errores del script");
+        let errores = std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let _ = stderr.read_to_end(&mut bytes);
+            bytes
+        });
+        Self {
+            hijo,
+            escritor: None,
+            entrada,
+            salida,
+            errores: Some(errores),
+            leido: Vec::new(),
+            marca_vista: false,
+        }
+    }
+
+    /// Manda el script entero (en otro hilo).
+    fn enviar_script(&mut self) {
+        let mut tuberia = self.entrada.take().expect("entrada del script");
+        // El script acaba en su marca y en un solo salto de línea.
+        let script = format!("{}\n", SCRIPT_AGENTES.trim_end_matches('\n'));
+        self.escritor = Some(std::thread::spawn(move || {
+            let _ = tuberia.write_all(script.as_bytes());
+            tuberia
+        }));
+    }
+
+    /// El pid del proceso del script (la shell del arranque).
+    fn pid(&self) -> u32 {
+        self.hijo.id()
+    }
+
+    /// Espera a que el script escriba su marca (la quita de lo leído). `false`
+    /// si la salida se cierra sin ella (las subórdenes que no leen contraseña, o
+    /// un script que falló antes).
+    fn esperar_marca(&mut self) -> bool {
+        use std::io::Read as _;
+        let mut trozo = [0u8; 4096];
+        loop {
+            if self.leido.starts_with(MARCA_LISTO.as_bytes()) {
+                self.leido.drain(..MARCA_LISTO.len());
+                self.marca_vista = true;
+                return true;
+            }
+            let Some(salida) = self.salida.as_mut() else {
+                return false;
+            };
+            match salida.read(&mut trozo) {
+                Ok(0) | Err(_) => return false,
+                Ok(leidos) => self.leido.extend_from_slice(&trozo[..leidos]),
+            }
+        }
+    }
+
+    /// Manda la contraseña (con su salto de línea si no lo lleva) y cierra la
+    /// entrada, como MAGI tras ver la marca.
+    fn mandar_clave(&mut self, despues: &str) {
+        let mut tuberia = self.tuberia();
+        let _ = tuberia.write_all(despues.as_bytes());
+        // Se suelta aquí: el fin de la entrada.
+        drop(tuberia);
+    }
+
+    /// Cierra la entrada sin mandar nada.
+    fn cerrar_entrada(&mut self) {
+        drop(self.tuberia());
+    }
+
+    fn tuberia(&mut self) -> std::process::ChildStdin {
+        if let Some(escritor) = self.escritor.take() {
+            self.entrada = Some(escritor.join().expect("escritor del script"));
+        }
+        self.entrada.take().expect("entrada del script")
+    }
+
+    /// Cierra la salida estándar del script: como un canal que MAGI ya cerró.
+    fn cerrar_salida(&mut self) {
+        self.salida = None;
+    }
+
+    /// Espera a que termine y devuelve lo que dejó.
+    fn terminar(mut self) -> SalidaScript {
+        use std::io::Read as _;
+        if self.escritor.is_some() || self.entrada.is_some() {
+            // Sin contraseña que mandar: el fin de la entrada.
+            self.cerrar_entrada();
+        }
+        if let Some(mut salida) = self.salida.take() {
+            let mut resto = Vec::new();
+            let _ = salida.read_to_end(&mut resto);
+            self.leido.extend_from_slice(&resto);
+        }
+        let estado = self.hijo.wait().expect("esperar al script");
+        let errores = self
+            .errores
+            .take()
+            .map(|hilo| hilo.join().unwrap_or_default())
+            .unwrap_or_default();
+        SalidaScript {
+            stdout: String::from_utf8_lossy(&self.leido).to_string(),
+            stderr: String::from_utf8_lossy(&errores).to_string(),
+            codigo: estado.code().unwrap_or(-1),
+        }
+    }
+}
+
 /// Ejecuta una suborden de `agentes.sh` como lo hace MAGI con las que reciben
 /// la contraseña: con `ARRANQUE_CON_ENTRADA` en la línea de órdenes, el script
-/// por la entrada estándar y, tras él, `despues` (la contraseña).
+/// por la entrada estándar y, solo tras ver `MAGI-LISTO`, `despues` (la
+/// contraseña). La marca no está en `stdout` (MAGI no se la pasa al agente).
 fn script_con_entrada(argumentos: &[&str], despues: &str, path: &str) -> SalidaScript {
-    let mut hijo = Command::new("/bin/sh")
-        .arg("-c")
-        .arg(ARRANQUE_CON_ENTRADA)
-        .arg("magi-agentes")
-        .args(argumentos)
-        .env_clear()
-        .env("PATH", path)
-        .env("HOME", std::env::temp_dir())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("ejecutar agentes.sh");
-    let mut tuberia = hijo.stdin.take().expect("entrada del script");
-    // El script acaba en su marca y en un solo salto de línea; justo después va
-    // lo que lea el script (la contraseña), como lo manda MAGI.
-    let entrada = format!("{}\n{despues}", SCRIPT_AGENTES.trim_end_matches('\n'));
-    let escritor = std::thread::spawn(move || {
-        let _ = tuberia.write_all(entrada.as_bytes());
-    });
-    let salida = hijo.wait_with_output().expect("esperar al script");
-    let _ = escritor.join();
-    SalidaScript {
-        stdout: String::from_utf8_lossy(&salida.stdout).to_string(),
-        stderr: String::from_utf8_lossy(&salida.stderr).to_string(),
-        codigo: salida.status.code().unwrap_or(-1),
+    let mut script = ScriptEnMarcha::lanzar(argumentos, path);
+    if script.esperar_marca() {
+        script.mandar_clave(despues);
     }
+    script.terminar()
 }
 
 fn path_de(binarios: &BinariosFalsos) -> String {
@@ -3787,9 +3944,11 @@ fn ejecutar_sudo_da_a_la_orden_la_entrada_vacia_con_cualquier_forma_de_plazo() {
 }
 
 /// Hallazgo escritura[0], el otro camino: con una credencial vigente, sudo no
-/// lee la contraseña y la línea seguiría en la tubería, abierta por el shell del
-/// guion; la orden (o cualquier otro proceso del usuario) la leería por
-/// `/proc/<pid>/fd/0`. El guion la vacía antes de lanzar la orden.
+/// lee la contraseña. Antes la línea seguía en una tubería abierta por el shell
+/// del guion y la orden (o cualquier otro proceso del usuario) la leía por
+/// `/proc/<pid>/fd/0`. Ahora la tubería la tiene abierta solo el propio sudo (que
+/// acaba sin leer: la tubería desaparece con él) y el shell que lanza la orden no
+/// tiene ninguna con la contraseña.
 #[test]
 fn ejecutar_sudo_vacia_la_tuberia_de_la_contrasena_si_sudo_no_la_leyo() {
     let binarios = binarios_con_sudo("con_clave");
@@ -3882,4 +4041,712 @@ fn ejecutar_sudo_devuelve_el_codigo_de_la_orden_y_su_salida() {
             .unwrap_or_default()
             .contains("secreta")
     );
+}
+
+// ===================================================================
+// La contraseña de sudo no espera en tuberías de procesos normales
+// ===================================================================
+
+/// Los procesos que tienen abierto, para LEER, el mismo tubo que la entrada
+/// estándar de `pid`.
+fn lectores_del_tubo_de(pid: u32) -> Vec<u32> {
+    let Ok(destino) = std::fs::read_link(format!("/proc/{pid}/fd/0")) else {
+        return Vec::new();
+    };
+    let mut lectores = Vec::new();
+    let Ok(procesos) = std::fs::read_dir("/proc") else {
+        return lectores;
+    };
+    for proceso in procesos.flatten() {
+        let Ok(numero) = proceso.file_name().to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        let Ok(descriptores) = std::fs::read_dir(proceso.path().join("fd")) else {
+            continue;
+        };
+        for descriptor in descriptores.flatten() {
+            if std::fs::read_link(descriptor.path()).ok().as_deref() != Some(destino.as_path()) {
+                continue;
+            }
+            // Modo de acceso del descriptor: O_RDONLY es 0.
+            let info =
+                std::fs::read_to_string(proceso.path().join("fdinfo").join(descriptor.file_name()))
+                    .unwrap_or_default();
+            let modo = info
+                .lines()
+                .find_map(|linea| linea.strip_prefix("flags:"))
+                .and_then(|valor| u32::from_str_radix(valor.trim(), 8).ok());
+            if modo.is_some_and(|modo| modo & 0o3 == 0) && !lectores.contains(&numero) {
+                lectores.push(numero);
+            }
+        }
+    }
+    lectores.sort_unstable();
+    lectores
+}
+
+/// Los descendientes de `raiz` (ella incluida), por la cadena de padres de `/proc`.
+fn descendientes_de(raiz: u32) -> Vec<u32> {
+    let mut padres: Vec<(u32, u32)> = Vec::new();
+    if let Ok(procesos) = std::fs::read_dir("/proc") {
+        for proceso in procesos.flatten() {
+            let Ok(numero) = proceso.file_name().to_string_lossy().parse::<u32>() else {
+                continue;
+            };
+            let Ok(estado) = std::fs::read_to_string(proceso.path().join("stat")) else {
+                continue;
+            };
+            // «pid (comando) S ppid …»: el comando puede llevar paréntesis.
+            let Some(resto) = estado.rsplit_once(") ").map(|(_, resto)| resto) else {
+                continue;
+            };
+            if let Some(ppid) = resto
+                .split_whitespace()
+                .nth(1)
+                .and_then(|texto| texto.parse::<u32>().ok())
+            {
+                padres.push((numero, ppid));
+            }
+        }
+    }
+    let mut hallados = vec![raiz];
+    let mut i = 0;
+    while i < hallados.len() {
+        let actual = hallados[i];
+        for (numero, ppid) in &padres {
+            if *ppid == actual && !hallados.contains(numero) {
+                hallados.push(*numero);
+            }
+        }
+        i += 1;
+    }
+    hallados
+}
+
+/// Un espía: un proceso del mismo usuario que recorre los `/proc/<pid>/fd/*` de
+/// los procesos de `raiz` (ella y sus descendientes: así no toca los tubos de nadie
+/// más), abre cada tubo que ve (también por el extremo de escritura de otro
+/// proceso: abrirlo para leer da un lector nuevo del mismo tubo) y lee lo que
+/// haya, sin esperar. Se salta `excluido` y lo que cuelga de él (el sudo de
+/// verdad es setuid: su `/proc/<pid>/fd` no se abre). Devuelve el (pid, descriptor) de lo que llevaba
+/// `aguja`.
+fn espiar_tubos(raiz: u32, excluido: u32, aguja: &str) -> Vec<(u32, String)> {
+    use std::io::Read as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let mut hallados = Vec::new();
+    // El sudo falso es una shell y espera con un `sleep` hijo suyo, que hereda la
+    // tubería: el de verdad no lanza nada hasta autenticar. Todo lo de sudo se
+    // salta.
+    let de_sudo = if excluido == 0 {
+        Vec::new()
+    } else {
+        descendientes_de(excluido)
+    };
+    for numero in descendientes_de(raiz) {
+        if de_sudo.contains(&numero) {
+            continue;
+        }
+        let Ok(descriptores) = std::fs::read_dir(format!("/proc/{numero}/fd")) else {
+            continue;
+        };
+        for descriptor in descriptores.flatten() {
+            let Ok(enlace) = std::fs::read_link(descriptor.path()) else {
+                continue;
+            };
+            if !enlace.to_string_lossy().starts_with("pipe:[") {
+                continue;
+            }
+            let Ok(mut tubo) = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(nix::fcntl::OFlag::O_NONBLOCK.bits())
+                .open(descriptor.path())
+            else {
+                continue;
+            };
+            let mut bytes = vec![0u8; 4096];
+            if let Ok(leidos) = tubo.read(&mut bytes) {
+                if String::from_utf8_lossy(&bytes[..leidos]).contains(aguja) {
+                    hallados.push((numero, descriptor.file_name().to_string_lossy().to_string()));
+                }
+            }
+        }
+    }
+    hallados
+}
+
+/// El pid con el que el sudo falso apuntó que espera antes de leer la contraseña.
+fn esperar_pid_de_sudo(binarios: &BinariosFalsos, plazo: Duration) -> u32 {
+    let fin = Instant::now() + plazo;
+    loop {
+        if let Some(pid) = std::fs::read_to_string(binarios.estado().join("sudo_pid"))
+            .ok()
+            .and_then(|texto| {
+                texto
+                    .lines()
+                    .next()
+                    .and_then(|linea| linea.trim().parse().ok())
+            })
+        {
+            return pid;
+        }
+        assert!(
+            Instant::now() < fin,
+            "el sudo falso no llegó a esperar: {}",
+            binarios.llamadas()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Los procesos del árbol de `raiz` que llevan `aguja` en su línea de órdenes o en
+/// su entorno (lo que cualquier otro proceso del usuario puede leer de ellos).
+fn con_la_aguja_en_cmdline_o_entorno(raiz: u32, aguja: &str) -> Vec<u32> {
+    descendientes_de(raiz)
+        .into_iter()
+        .filter(|pid| {
+            ["cmdline", "environ"].iter().any(|fichero| {
+                std::fs::read(format!("/proc/{pid}/{fichero}"))
+                    .is_ok_and(|bytes| String::from_utf8_lossy(&bytes).contains(aguja))
+            })
+        })
+        .collect()
+}
+
+/// Lo común de las pruebas de «solo sudo tiene la tubería de la contraseña»:
+/// lanza la suborden, hace lo que hace MAGI (script, marca, contraseña), y mientras
+/// el sudo falso espera ANTES de leerla (la contraseña está en la tubería de su
+/// entrada) comprueba que el único proceso que la tiene abierta para leer es ese
+/// sudo y que un espía no la encuentra por ningún otro camino.
+fn comprobar_que_solo_sudo_tiene_la_tuberia(argumentos: &[&str], orden_que_espera: &str) {
+    let aguja = "pw-espiable-7431";
+    let binarios = binarios_con_sudo("con_clave");
+    binarios.escribir("sudo_clave", aguja);
+    binarios.escribir("espera_antes_de_leer", &format!("{orden_que_espera} 4"));
+    let path = path_de(&binarios);
+    let mut script = ScriptEnMarcha::lanzar(argumentos, &path);
+    assert!(script.esperar_marca(), "el script no escribió su marca");
+    script.mandar_clave(&format!("{aguja}\n"));
+    let pid_sudo = esperar_pid_de_sudo(&binarios, Duration::from_secs(20));
+
+    // Quien tiene la tubería para leer es solo sudo (el escritor, que acaba al
+    // instante, y nadie más: ni la shell, ni un subshell, ni un `timeout`).
+    // (El sudo falso es una shell que espera con un `sleep` hijo suyo que hereda la
+    // tubería: no cuenta, es de sudo; el de verdad no lanza nada hasta autenticar.)
+    let lectores_ajenos = || {
+        let propios = descendientes_de(pid_sudo);
+        lectores_del_tubo_de(pid_sudo)
+            .into_iter()
+            .filter(|pid| !propios.contains(pid) || *pid == pid_sudo)
+            .collect::<Vec<u32>>()
+    };
+    let fin = Instant::now() + Duration::from_secs(2);
+    let mut lectores = lectores_ajenos();
+    while lectores != [pid_sudo] && Instant::now() < fin {
+        std::thread::sleep(Duration::from_millis(20));
+        lectores = lectores_ajenos();
+    }
+    assert_eq!(
+        lectores,
+        [pid_sudo],
+        "además de sudo, otros procesos tienen abierta la tubería de la contraseña ({argumentos:?})"
+    );
+    // El espía recorre todo el árbol del script menos el proceso de sudo (el de
+    // verdad es setuid y no deja abrir su `/proc/<pid>/fd`): la contraseña no es
+    // alcanzable por ningún otro camino.
+    let hallazgos = espiar_tubos(script.pid(), pid_sudo, aguja);
+    assert!(
+        hallazgos.is_empty(),
+        "un proceso del mismo usuario llegó a la contraseña: {hallazgos:?} ({argumentos:?})"
+    );
+    // Ni en la línea de órdenes ni en el entorno de nadie (la contraseña es una
+    // variable del shell, no exportada).
+    let en_cmdline = con_la_aguja_en_cmdline_o_entorno(script.pid(), aguja);
+    assert!(
+        en_cmdline.is_empty(),
+        "la contraseña está en la línea de órdenes o el entorno de {en_cmdline:?}"
+    );
+    // La entrada estándar del propio script ya no lleva nada: leyó su única línea.
+    let sobrante = std::fs::read(format!("/proc/{}/fd/0", script.pid())).unwrap_or_default();
+    assert!(
+        !String::from_utf8_lossy(&sobrante).contains(aguja),
+        "la entrada estándar del script aún lleva la contraseña"
+    );
+    let r = script.terminar();
+    assert!(
+        !r.stdout.contains(aguja) && !r.stderr.contains(aguja),
+        "{} {}",
+        r.stdout,
+        r.stderr
+    );
+    // Ninguna llamada a sudo (ni la orden que sudo ejecutó) la recibió en el
+    // entorno.
+    let entorno =
+        std::fs::read_to_string(binarios.estado().join("sudo_entorno")).unwrap_or_default();
+    assert!(!entorno.is_empty(), "el sudo falso no apuntó su entorno");
+    assert!(
+        !entorno.contains(aguja),
+        "la contraseña llegó al entorno de sudo"
+    );
+    assert!(
+        !entorno.lines().any(|linea| linea.starts_with("CLAVE=")),
+        "CLAVE se exportó al entorno de sudo"
+    );
+}
+
+/// El espía de arriba funciona: si un proceso normal tiene abierta una tubería con
+/// la contraseña, la encuentra (sin esto, las pruebas de «no la encuentra» no
+/// probarían nada).
+#[test]
+fn el_espia_encuentra_una_contrasena_en_la_tuberia_de_un_proceso_normal() {
+    let aguja = "pw-espiable-0001";
+    let mut hijo = Command::new("/bin/sh")
+        .args(["-c", "sleep 5"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .expect("lanzando sh");
+    let mut tuberia = hijo.stdin.take().unwrap();
+    tuberia.write_all(format!("{aguja}\n").as_bytes()).unwrap();
+    let vistos = espiar_tubos(hijo.id(), 0, aguja);
+    assert!(!vistos.is_empty(), "el espía no la encontró");
+    // Quitada de la tubería, ya no está.
+    assert!(espiar_tubos(hijo.id(), 0, aguja).is_empty());
+    drop(tuberia);
+    let _ = hijo.kill();
+    let _ = hijo.wait();
+}
+
+/// Hallazgo remoto[0]: la contraseña de sudo no espera en una tubería que
+/// mantengan abierta procesos normales del usuario (el `sh -c` del arranque, el
+/// subshell, un `timeout`, el `sh -c` del guion): solo la tiene el propio sudo, y
+/// un espía del mismo usuario no la encuentra.
+#[test]
+fn sudo_validar_solo_deja_la_tuberia_de_la_contrasena_a_sudo() {
+    comprobar_que_solo_sudo_tiene_la_tuberia(&["sudo_validar"], "validar");
+}
+
+#[test]
+fn ejecutar_sudo_solo_deja_la_tuberia_de_la_contrasena_a_sudo() {
+    comprobar_que_solo_sudo_tiene_la_tuberia(&["ejecutar_sudo", "30", "echo", "hola"], "validar");
+}
+
+#[test]
+fn escribir_solo_deja_la_tuberia_de_la_contrasena_a_sudo_en_cada_orden() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = std::fs::canonicalize(dir.path()).unwrap();
+    let temporal = base.join(".magi-agente-0123456789ab");
+    let destino = base.join("destino.txt");
+    std::fs::write(&destino, "original\n").unwrap();
+    std::fs::write(&temporal, "nuevo\n").unwrap();
+    let datos = datos_de_escribir(
+        &temporal,
+        &destino,
+        "0600",
+        "0123456789ab",
+        &sha256_hex(b"nuevo\n"),
+        &sha256_hex(b"original\n"),
+    );
+    // La prueba de la contraseña, la instalación y la sustitución.
+    for orden in ["validar", "install", "mv"] {
+        std::fs::write(&temporal, "nuevo\n").unwrap();
+        std::fs::write(&destino, "original\n").unwrap();
+        comprobar_que_solo_sudo_tiene_la_tuberia(&como_str(&datos), orden);
+        assert_eq!(
+            std::fs::read_to_string(&destino).unwrap(),
+            "nuevo\n",
+            "la escritura se completó ({orden})"
+        );
+    }
+}
+
+/// La contraseña no viaja con el script: el script escribe `MAGI-LISTO` y se
+/// queda esperando; sin contraseña no avanza, y con ella termina.
+#[test]
+fn el_script_pide_la_contrasena_tras_escribir_su_marca_y_no_antes() {
+    let binarios = binarios_con_sudo("con_clave");
+    let path = path_de(&binarios);
+    let mut script = ScriptEnMarcha::lanzar(&["sudo_validar"], &path);
+    assert!(script.esperar_marca(), "el script no escribió su marca");
+    assert!(script.marca_vista);
+    // Parado en su `read`: sin la contraseña (ni el fin de la entrada) no sigue,
+    // y sudo no se ha llamado.
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(
+        script.hijo.try_wait().unwrap().is_none(),
+        "el script siguió sin la contraseña"
+    );
+    assert_eq!(binarios.llamadas(), "");
+    script.mandar_clave("secreta\n");
+    let r = script.terminar();
+    assert_eq!((r.codigo, r.stdout.as_str()), (0, ""), "{}", r.stderr);
+    assert!(
+        binarios.llamadas().contains("-S"),
+        "{}",
+        binarios.llamadas()
+    );
+}
+
+/// Si el canal ya se cerró cuando el script va a escribir su marca, la escritura
+/// falla y el script sale sin leer nada ni llamar a sudo: no hay a quién darle la
+/// contraseña.
+#[test]
+fn si_el_canal_ya_se_cerro_el_script_sale_al_escribir_su_marca_sin_leer_ni_llamar_a_sudo() {
+    for argumentos in [
+        vec!["sudo_validar"],
+        vec!["ejecutar_sudo", "30", "echo", "hola"],
+    ] {
+        let binarios = binarios_con_sudo("sin_clave");
+        let path = path_de(&binarios);
+        let mut script = ScriptEnMarcha::preparar(&argumentos, &path);
+        script.cerrar_salida();
+        script.enviar_script();
+        script.mandar_clave("secreta\n");
+        let r = script.terminar();
+        // Sin la trampa de `escribir`, el SIGPIPE de la escritura mata al shell
+        // (código -1 para Rust); con ella, sale con 143. Las dos son «salió».
+        assert!(
+            r.codigo == 143 || r.codigo == -1,
+            "{argumentos:?}: {} {}",
+            r.codigo,
+            r.stderr
+        );
+        assert_eq!(binarios.llamadas(), "", "{argumentos:?}");
+    }
+}
+
+/// Hallazgo remoto[2], a nivel de script: ssh no mata el script al cerrar el canal;
+/// `escribir` escribe latidos y, si el canal ya se cerró, sale sin sustituir el
+/// destino ni dejar nada junto a él.
+#[test]
+fn escribir_se_para_en_su_latido_si_el_canal_se_cerro_y_no_sustituye_el_destino() {
+    let binarios = binarios_con_sudo("sin_clave");
+    binarios.escribir("install_espera", "3");
+    let path = path_de(&binarios);
+    let dir = tempfile::tempdir().unwrap();
+    let base = std::fs::canonicalize(dir.path()).unwrap();
+    let temporal = base.join(".magi-agente-0123456789ab");
+    let destino = base.join("destino.txt");
+    std::fs::write(&destino, "original\n").unwrap();
+    std::fs::write(&temporal, "nuevo\n").unwrap();
+    let datos = datos_de_escribir(
+        &temporal,
+        &destino,
+        "0644",
+        "0123456789ab",
+        &sha256_hex(b"nuevo\n"),
+        &sha256_hex(b"original\n"),
+    );
+    let mut script = ScriptEnMarcha::lanzar(&como_str(&datos), &path);
+    assert!(script.esperar_marca());
+    script.mandar_clave("");
+    // El script llegó a `install` (que espera 3 s): ahí MAGI cierra el canal.
+    let fin = Instant::now() + Duration::from_secs(20);
+    while !binarios.llamadas().contains("install") {
+        assert!(Instant::now() < fin, "no llegó a install");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    script.cerrar_salida();
+    let r = script.terminar();
+    assert_eq!(r.codigo, 143, "{}", r.stderr);
+    assert_eq!(
+        std::fs::read_to_string(&destino).unwrap(),
+        "original\n",
+        "no sustituyó el destino"
+    );
+    assert!(
+        !binarios.llamadas().contains("mv -f"),
+        "no llegó al mv: {}",
+        binarios.llamadas()
+    );
+    assert_eq!(sobrantes(&base), Vec::<String>::new());
+    assert!(!temporal.exists(), "el temporal propio se borra");
+}
+
+/// Los latidos solo aparecen en `escribir` y la salida de las demás sigue igual
+/// (la marca aparte).
+#[test]
+fn escribir_escribe_un_latido_antes_de_instalar_y_antes_de_sustituir() {
+    let binarios = binarios_con_sudo("sin_clave");
+    let path = path_de(&binarios);
+    let dir = tempfile::tempdir().unwrap();
+    let base = std::fs::canonicalize(dir.path()).unwrap();
+    let temporal = base.join(".magi-agente-0123456789ab");
+    let destino = base.join("destino.txt");
+    std::fs::write(&destino, "original\n").unwrap();
+    std::fs::write(&temporal, "nuevo\n").unwrap();
+    let datos = datos_de_escribir(
+        &temporal,
+        &destino,
+        "0644",
+        "0123456789ab",
+        &sha256_hex(b"nuevo\n"),
+        &sha256_hex(b"original\n"),
+    );
+    let r = script_con_entrada(&como_str(&datos), "", &path);
+    assert_eq!(r.codigo, 0, "{}", r.stderr);
+    assert_eq!(
+        r.stdout.matches("MAGI-LATIDO\n").count(),
+        3,
+        "{:?}",
+        r.stdout
+    );
+    assert_eq!(std::fs::read_to_string(&destino).unwrap(), "nuevo\n");
+}
+
+// ----------------------------- lo que ve MAGI cuando la petición se corta
+
+/// Hallazgo remoto[2]: una escritura con sudo cortada cuando el `mv` ya arrancó
+/// (sigue en el host aunque se cierre el canal) acaba sustituyendo el destino; MAGI
+/// lo ve por SFTP y lo anota en REGISTRO con sus bytes y su SHA-256.
+#[tokio::test]
+async fn una_escritura_con_sudo_cortada_con_el_mv_ya_lanzado_se_anota_cuando_se_completa() {
+    if Command::new("setsid").arg("--version").output().is_err() {
+        eprintln!("[AVISO] no hay `setsid` en el sistema: se salta la prueba del mv desprendido");
+        return;
+    }
+    let Some(mut banco) = montar_con_sudo("sin_clave").await else {
+        return;
+    };
+    banco.binarios.escribir("mv_desprendido", "2");
+    std::fs::write(banco.camino("d.conf"), "original\n").unwrap();
+    let ruta = banco.ruta("d.conf");
+    let peticion = banco.escribir_pendiente(&ruta, "nuevo\n", false).await;
+    assert_eq!(
+        banco.aprobar(peticion).await.estado,
+        EstadoPeticion::EnCurso
+    );
+    // El script llegó al `mv` y el sudo falso ya lo desprendió (y espera): ahí se
+    // corta.
+    let marca = banco.binarios.estado().join("mv_desprendido_lanzado");
+    let llego = hasta(Duration::from_secs(20), || marca.exists()).await;
+    assert!(llego, "no llegó al mv: {:?}", banco.llamadas_de_sudo());
+    let (pendientes, en_curso) = banco.cortar().await;
+    assert_eq!((pendientes, en_curso), (0, 1));
+    cortada(banco.hasta_el_final(peticion).await);
+
+    // El `mv` desprendido acaba y el destino es el nuevo.
+    let destino = banco.camino("d.conf");
+    let hecho = hasta(Duration::from_secs(20), || {
+        std::fs::read_to_string(&destino).is_ok_and(|texto| texto == "nuevo\n")
+    })
+    .await;
+    assert!(hecho, "el mv desprendido no sustituyó el destino");
+    // REGISTRO lo tiene, con bytes, SHA-256 y sudo, una sola vez.
+    let anotada = hasta(Duration::from_secs(20), || {
+        banco
+            .acciones()
+            .iter()
+            .any(|fila| fila.contains("hecha_tras_corte"))
+    })
+    .await;
+    assert!(anotada, "REGISTRO sin la escritura: {:?}", banco.acciones());
+    // Si sobrara una segunda fila, tendría tiempo de llegar.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let filas: Vec<String> = banco
+        .acciones()
+        .into_iter()
+        .filter(|fila| fila.contains("hecha_tras_corte"))
+        .collect();
+    assert_eq!(filas.len(), 1, "{filas:?}");
+    let fila = &filas[0];
+    assert!(fila.contains("escritos 6 B"), "{fila}");
+    assert!(fila.contains(&sha256_hex(b"nuevo\n")), "{fila}");
+    assert!(fila.contains("escribir_fichero"), "{fila}");
+    assert!(fila.contains("sudo sí"), "{fila}");
+    assert_eq!(sobrantes(banco.remoto.path()), Vec::<String>::new());
+}
+
+/// Quita el plazo de seguimiento de pruebas de ese destino al terminar.
+struct SeguimientoCorto(&'static str);
+
+impl Drop for SeguimientoCorto {
+    fn drop(&mut self) {
+        magi::servidor::puerta_escritura::fijar_plazo_de_seguimiento_de_pruebas(self.0, None);
+    }
+}
+
+/// Un corte con la escritura con sudo lanzada pero que no llega a sustituir nada
+/// (el script muere con el canal antes del `mv`): el seguimiento mira, no ve el
+/// contenido nuevo y no anota nada; y termina.
+#[tokio::test]
+async fn una_escritura_con_sudo_cortada_que_no_llega_a_sustituir_no_anota_nada() {
+    let Some(mut banco) = montar_con_sudo("sin_clave").await else {
+        return;
+    };
+    let _corto = SeguimientoCorto("e.conf");
+    magi::servidor::puerta_escritura::fijar_plazo_de_seguimiento_de_pruebas(
+        "e.conf",
+        Some(Duration::from_millis(1500)),
+    );
+    banco.binarios.escribir("install_espera", "30");
+    std::fs::write(banco.camino("e.conf"), "original\n").unwrap();
+    let ruta = banco.ruta("e.conf");
+    let peticion = banco.escribir_pendiente(&ruta, "nuevo\n", false).await;
+    assert_eq!(
+        banco.aprobar(peticion).await.estado,
+        EstadoPeticion::EnCurso
+    );
+    let llego = hasta(Duration::from_secs(20), || {
+        !banco.llamadas_de("install").is_empty()
+    })
+    .await;
+    assert!(llego, "no llegó a install: {:?}", banco.llamadas_de_sudo());
+    let (pendientes, en_curso) = banco.cortar().await;
+    assert_eq!((pendientes, en_curso), (0, 1));
+    cortada(banco.hasta_el_final(peticion).await);
+    // Tiempo de sobra para que el seguimiento (1,5 s) mire varias veces.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert_eq!(
+        std::fs::read_to_string(banco.camino("e.conf")).unwrap(),
+        "original\n"
+    );
+    assert!(
+        !banco
+            .acciones()
+            .iter()
+            .any(|fila| fila.contains("hecha_tras_corte")),
+        "{:?}",
+        banco.acciones()
+    );
+}
+
+/// Hallazgo servidor[5]: la `X` llega con el destino ya sustituido pero antes de
+/// que la tarea que lo sustituyó acabe de contarlo (aquí, con un retardo de
+/// pruebas tras el renombrado): el cierre de la petición, que es quien la
+/// termina como `cortada`, ve la marca de «sustituido» y anota la escritura él
+/// mismo, sin esperar a esa tarea; y la fila es una sola.
+#[tokio::test]
+async fn si_la_x_llega_con_el_destino_ya_sustituido_el_cierre_lo_anota_sin_esperar_a_la_tarea() {
+    let Some(mut banco) = montar(OpcionesBanco::default()).await else {
+        return;
+    };
+    let _retardo = RetardoDelRenombrado("marca-compartida.conf");
+    // La tarea tarda 8 s tras renombrar: si la fila llega mucho antes, no la
+    // escribió ella.
+    magi::servidor::puerta_escritura::fijar_retardo_tras_renombrar_de_pruebas(Some((
+        "marca-compartida.conf",
+        Duration::from_secs(8),
+    )));
+    std::fs::write(banco.camino("marca-compartida.conf"), "original\n").unwrap();
+    let ruta = banco.ruta("marca-compartida.conf");
+    let peticion = banco.escribir_pendiente(&ruta, "nuevo\n", false).await;
+    assert_eq!(
+        banco.aprobar(peticion).await.estado,
+        EstadoPeticion::EnCurso
+    );
+    let destino = banco.camino("marca-compartida.conf");
+    let hecho = hasta(Duration::from_secs(15), || {
+        std::fs::read_to_string(&destino).is_ok_and(|texto| texto == "nuevo\n")
+    })
+    .await;
+    assert!(hecho, "el destino no llegó a sustituirse");
+    let inicio = Instant::now();
+    let (pendientes, en_curso) = banco.cortar().await;
+    assert_eq!((pendientes, en_curso), (0, 1));
+    cortada(banco.hasta_el_final(peticion).await);
+    let anotada = hasta(Duration::from_secs(4), || {
+        banco
+            .acciones()
+            .iter()
+            .any(|fila| fila.contains("hecha_tras_corte"))
+    })
+    .await;
+    assert!(
+        anotada && inicio.elapsed() < Duration::from_secs(6),
+        "la fila no la escribió el cierre de la petición (tardó {:?}): {:?}",
+        inicio.elapsed(),
+        banco.acciones()
+    );
+    // Cuando la tarea acaba (8 s), no repite la fila.
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    let filas: Vec<String> = banco
+        .acciones()
+        .into_iter()
+        .filter(|fila| fila.contains("hecha_tras_corte"))
+        .collect();
+    assert_eq!(filas.len(), 1, "{filas:?}");
+    assert!(filas[0].contains("escritos 6 B"), "{}", filas[0]);
+    assert!(filas[0].contains(&sha256_hex(b"nuevo\n")), "{}", filas[0]);
+    assert!(filas[0].contains("sudo no"), "{}", filas[0]);
+    assert_eq!(std::fs::read_to_string(&destino).unwrap(), "nuevo\n");
+}
+
+// ------------- el plazo de `ejecutar_sudo` con contraseña en un host sin `ps`
+
+/// Si algún proceso del sistema lleva `marca` como un argumento entero.
+fn quedan_procesos_con(marca: &str) -> Vec<String> {
+    let propio = std::process::id().to_string();
+    let Ok(entradas) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    entradas
+        .flatten()
+        .filter_map(|entrada| {
+            let pid = entrada.file_name().to_string_lossy().to_string();
+            if !pid.bytes().all(|byte| byte.is_ascii_digit()) || pid == propio {
+                return None;
+            }
+            let linea = std::fs::read(entrada.path().join("cmdline")).ok()?;
+            linea
+                .split(|byte| *byte == 0)
+                .any(|argumento| argumento == marca.as_bytes())
+                .then_some(pid)
+        })
+        .collect()
+}
+
+/// La orden con sudo y contraseña corre bajo el vigilante del script (un `timeout`
+/// entre medias mantendría abierta la tubería de la contraseña), que busca a los
+/// hijos con `ps`. Un host que tiene `timeout` pero no `ps` (una imagen mínima de
+/// contenedor) no puede dejar la orden viva pasado el plazo: el subshell pasa el
+/// TERM a sudo, que se lo reenvía a la orden.
+#[test]
+fn ejecutar_sudo_con_contrasena_para_la_orden_al_vencer_el_plazo_aunque_el_host_no_tenga_ps() {
+    if !Path::new("/proc/self").exists() {
+        eprintln!("[AVISO] sin /proc: se salta la prueba");
+        return;
+    }
+    let binarios = binarios_con_sudo("con_clave");
+    let sin_ps = tempfile::tempdir().unwrap();
+    for programa in [
+        "sh", "cat", "env", "sleep", "mktemp", "rm", "true", "timeout", "id", "head", "tr", "stat",
+        "install", "mv", "mkdir",
+    ] {
+        for directorio in ["/usr/bin", "/bin"] {
+            let origen = Path::new(directorio).join(programa);
+            if origen.exists() {
+                let _ = symlink(&origen, sin_ps.path().join(programa));
+                break;
+            }
+        }
+    }
+    assert!(!sin_ps.path().join("ps").exists());
+    let path = format!("{}:{}", binarios.ruta().display(), sin_ps.path().display());
+    let inicio = Instant::now();
+    let r = script_con_entrada(&["ejecutar_sudo", "1", "sleep", "45.4"], "secreta\n", &path);
+    assert_eq!(r.codigo, 124, "{}", r.stderr);
+    assert_eq!(r.stderr, "", "sin avisos de la shell en la salida de error");
+    assert!(
+        inicio.elapsed() < Duration::from_secs(10),
+        "el plazo de 1 s tardó {:?}",
+        inicio.elapsed()
+    );
+    // La orden desaparece (sin `ps` el vigilante solo ve el subshell).
+    let fin = Instant::now() + Duration::from_secs(5);
+    let mut vivos = quedan_procesos_con("45.4");
+    while !vivos.is_empty() && Instant::now() < fin {
+        std::thread::sleep(Duration::from_millis(100));
+        vivos = quedan_procesos_con("45.4");
+    }
+    if !vivos.is_empty() {
+        // Que no quede huérfano aunque la prueba falle.
+        for pid in &vivos {
+            if let Ok(numero) = pid.parse::<i32>() {
+                let _ = nix::sys::signal::kill(
+                    nix::unistd::Pid::from_raw(numero),
+                    nix::sys::signal::Signal::SIGKILL,
+                );
+            }
+        }
+    }
+    assert!(vivos.is_empty(), "queda la orden en el host: {vivos:?}");
 }

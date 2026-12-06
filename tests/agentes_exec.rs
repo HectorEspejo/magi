@@ -2138,3 +2138,104 @@ fn el_vigilante_no_cambia_el_resultado_de_una_orden_que_acaba_a_tiempo() {
     let vivos = esperar_sin_procesos_con("598", Duration::from_secs(2));
     assert!(vivos.is_empty(), "quedan procesos {vivos:?}");
 }
+
+// ------------- el plazo de las demás subórdenes en un host sin `timeout` útil
+
+/// Un host sin `timeout` con un `journalctl`, un `sudo` y un `docker` que se
+/// cuelgan (`sleep` con un plazo único, para reconocerlos en `/proc`).
+fn host_sin_timeout_con_programas_colgados() -> (tempfile::TempDir, String) {
+    let (temporal, path) = host_sin_timeout(false);
+    for (programa, marca) in [("journalctl", "25.6"), ("sudo", "25.7"), ("docker", "25.8")] {
+        instalar(
+            &temporal.path().join(programa),
+            &format!("#!/bin/sh\nexec sleep {marca}\n"),
+        );
+    }
+    (temporal, path)
+}
+
+/// Hallazgo remoto[1]: sin un `timeout` que sirva (macOS, busybox mínimo), `logs`,
+/// `sudo_n` y las comprobaciones previas se ejecutaban sin ningún plazo y dejaban
+/// procesos huérfanos. Ahora usan el mismo vigilante que `ejecutar`: acaban en su
+/// plazo (10 s) con 124 y no queda el proceso.
+#[test]
+fn sin_timeout_logs_y_sudo_n_acaban_en_su_plazo_y_no_dejan_procesos() {
+    if !Path::new("/proc/self").exists() || !hay_ps() {
+        eprintln!("[AVISO] sin /proc o sin ps: se salta la prueba del vigilante");
+        return;
+    }
+    let casos: [(&str, &[&str], &str); 3] = [
+        (
+            "logs de una unidad (journalctl)",
+            &["logs", "unidad", "nginx.service", "10", "-"],
+            "25.6",
+        ),
+        ("sudo_n", &["sudo_n"], "25.7"),
+        (
+            "logs de un contenedor (docker inspect)",
+            &["logs", "contenedor", "web-01", "10", "-", "docker"],
+            "25.8",
+        ),
+    ];
+    // Los tres a la vez: cada uno espera lo suyo (10 s) y la prueba tarda lo de uno.
+    let hilos: Vec<_> = casos
+        .into_iter()
+        .map(|(que, argumentos, marca)| {
+            std::thread::spawn(move || {
+                let (_temporal, path) = host_sin_timeout_con_programas_colgados();
+                let inicio = Instant::now();
+                let salida = script(argumentos, SCRIPT_AGENTES, &path);
+                (que, marca, salida, inicio.elapsed())
+            })
+        })
+        .collect();
+    for hilo in hilos {
+        let (que, marca, salida, duracion) = hilo.join().expect("hilo de la prueba");
+        assert_eq!(salida.codigo, 124, "{que}: {}", salida.stderr);
+        assert!(
+            duracion >= Duration::from_secs(9) && duracion < Duration::from_secs(20),
+            "{que}: el plazo de 10 s tardó {duracion:?}"
+        );
+        let vivos = esperar_sin_procesos_con(marca, Duration::from_secs(5));
+        assert!(vivos.is_empty(), "{que}: quedan procesos {vivos:?}");
+    }
+}
+
+/// Lo que se cuelga en el host y el plazo lo para: la salida de lo que sí acaba
+/// no cambia (código real y salida tal cual, también sin `timeout`).
+#[test]
+fn sin_timeout_lo_que_acaba_a_tiempo_da_su_codigo_y_su_salida_de_siempre() {
+    if !Path::new("/proc/self").exists() || !hay_ps() {
+        eprintln!("[AVISO] sin /proc o sin ps: se salta la prueba del vigilante");
+        return;
+    }
+    let (temporal, path) = host_sin_timeout(false);
+    instalar(
+        &temporal.path().join("journalctl"),
+        "#!/bin/sh\nif [ \"$2\" = 0 ]; then exit 0; fi\nprintf 'linea uno\\nlinea dos\\n'\nprintf 'aviso\\n' >&2\nexit 0\n",
+    );
+    let inicio = Instant::now();
+    let salida = script(
+        &["logs", "unidad", "nginx.service", "10", "-"],
+        SCRIPT_AGENTES,
+        &path,
+    );
+    assert_eq!(salida.codigo, 0, "{}", salida.stderr);
+    assert_eq!(salida.stdout, "linea uno\nlinea dos\n");
+    assert!(
+        inicio.elapsed() < Duration::from_secs(5),
+        "no se esperó a ningún plazo: {:?}",
+        inicio.elapsed()
+    );
+    // Un fallo del programa (no un plazo) sigue siendo un fallo.
+    instalar(
+        &temporal.path().join("journalctl"),
+        "#!/bin/sh\necho 'Failed to open journal' >&2\nexit 1\n",
+    );
+    let salida = script(
+        &["logs", "unidad", "nginx.service", "10", "-"],
+        SCRIPT_AGENTES,
+        &path,
+    );
+    assert_eq!(salida.codigo, 69, "{}", salida.stderr);
+}

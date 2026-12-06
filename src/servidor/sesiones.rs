@@ -3348,11 +3348,17 @@ pub async fn decidir(
     let mut estado_bloqueado = estado.lock().await;
     // Una conexión de la puerta para agentes (Fase 18) no es una ventana: el
     // único diálogo que se le reenvía es el del llavero (`PideLlavero`, que
-    // resuelve `magi mcp`). Huella, frase y contraseña se descartan al momento:
+    // resuelve `magi mcp`), y solo a `magi mcp`: `magi agente` no tiene llavero,
+    // así que a ella no sale nada (ni el usuario del host ni el nombre del host
+    // de salto) y el diálogo se descarta como cancelado, igual que si no
+    // hubiera contraseña. Huella, frase y contraseña se descartan al momento:
     // la conexión lo lee como cancelado y la herramienta da `huella_pendiente`,
     // `frase_pendiente` o `sin_credenciales`.
     let a_la_puerta = estado_bloqueado.puertas.contains_key(&solicitante);
-    if a_la_puerta && !matches!(dialogo, DialogoPendiente::Llavero(_)) {
+    if a_la_puerta
+        && !(matches!(dialogo, DialogoPendiente::Llavero(_))
+            && super::puerta::atiende_llavero(&estado_bloqueado, solicitante))
+    {
         drop(dialogo);
         return;
     }

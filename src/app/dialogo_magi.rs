@@ -130,7 +130,7 @@ impl PlanAgente {
     pub fn pista_detalle(&self) -> Option<&'static str> {
         if self.detalle.orden.is_some() {
             Some("la orden entera")
-        } else if self.detalle.diff.is_some() {
+        } else if self.detalle.diff.is_some() || self.detalle.ruta.is_some() {
             Some("el diff")
         } else if self.detalle.comando.is_some() {
             Some("el comando")
@@ -393,6 +393,11 @@ pub struct DeliberacionAbierta {
     /// Aviso de unidad crítica, si el plan es una acción sobre una de ellas
     /// (Fase 13): se pinta en rojo sobre la deliberación.
     pub critica: Option<String>,
+    /// Una petición de agente: la persona ya abrió con `v` la orden, el diff o
+    /// el comando enteros y el detalle llegó a pintarse (Fase 18). Mientras no,
+    /// `Ctrl+K` no aprueba: la acción en una línea no dice todo lo que se
+    /// aprueba. Sin sentido en las demás deliberaciones.
+    pub detalle_visto: bool,
     _tareas: TareasComprobacion,
 }
 
@@ -639,6 +644,7 @@ impl App {
             backup_horas: limites.backup_horas,
             inicio: Instant::now(),
             critica,
+            detalle_visto: false,
             _tareas: TareasComprobacion(tareas),
         };
         // Sin nada que esperar (todo decidido o nada activo) ya se resuelve.
@@ -716,9 +722,39 @@ impl App {
             AccionMaquina::Mover(paso) => mover_seleccion(abierta, i64::from(paso)),
             AccionMaquina::Cancelar => self.cancelar_deliberacion(),
             AccionMaquina::Ejecutar { forzada, motivo } => {
+                // Una petición de agente no se aprueba sin haber visto lo que
+                // se aprueba: la acción en una línea (80 bytes) y el diálogo
+                // compacto no dicen la orden, el diff ni el comando enteros.
+                if let Some(aviso) = self.detalle_sin_ver() {
+                    self.mensaje(aviso, true);
+                    return;
+                }
                 self.confirmar_deliberacion(forzada, motivo)
             }
         }
+    }
+
+    /// Si la deliberación abierta es de una petición de agente con una orden, un
+    /// diff o un comando que la persona aún no ha abierto con `v` (o que no
+    /// llegó a pintarse), el aviso que se le da en lugar de aprobar.
+    fn detalle_sin_ver(&self) -> Option<String> {
+        let abierta = self.deliberacion.as_ref()?;
+        let PlanDeliberado::Agente(plan) = &abierta.plan else {
+            return None;
+        };
+        let pista = plan.pista_detalle()?;
+        if abierta.detalle_visto {
+            return None;
+        }
+        // Escribiendo el motivo de un forzado, `v` es una letra del campo.
+        let como = if abierta.maquina.fase == Fase::Motivo {
+            "sal del motivo con Esc y pulsa v"
+        } else {
+            "pulsa v"
+        };
+        Some(format!(
+            "mira antes lo que vas a aprobar: {como} para ver {pista}"
+        ))
     }
 
     /// El snippet del plan si aún existe: si se borró con el diálogo abierto,
@@ -849,6 +885,7 @@ impl DeliberacionAbierta {
             backup_horas: 24,
             inicio: Instant::now(),
             critica: None,
+            detalle_visto: false,
             _tareas: TareasComprobacion(Vec::new()),
         };
         abierta.resolver();

@@ -43,6 +43,17 @@
 //! 0 si no hay ninguna comprobación mala y 1 si hay alguna. Fuera del sandbox lo
 //! normal es 1, y la salida lo dice.
 //!
+//! # Las rutas del entorno y las del usuario
+//!
+//! Las rutas que se prueban salen del entorno de este proceso (`HOME`,
+//! `XDG_*`, `DBUS_SESSION_BUS_ADDRESS`), como las de `magi diagnostico`. Un
+//! sandbox puede cambiar o limpiar `HOME` o `XDG_RUNTIME_DIR` sin quitar el
+//! acceso a las de verdad, así que se prueban **también las canónicas del
+//! uid** ([`Canonicas`]): el hogar de `passwd`, las carpetas de MAGI que de él
+//! cuelgan, `/run/user/<euid>/magi/servidor.sock` y `/run/user/<euid>/bus` (en
+//! macOS, las de `ProjectDirs` desde ese hogar). Si alguna se alcanza, es un
+//! fallo aunque la del entorno no, y cuando difieren, la línea lo dice.
+//!
 //! # Dos matices respecto a la tabla del informe
 //!
 //! - Un directorio que se puede listar pero está **vacío** es un ✓: un sandbox
@@ -74,6 +85,7 @@ use crate::tema;
 
 use super::cli_gestion::limpio;
 use super::cliente_puerta::clave_de_entorno;
+use super::config_claude::Plataforma;
 use super::protocolo::{
     ClientePuerta, MensajePuertaCliente, MensajePuertaServidor, VERSION_PUERTA,
 };
@@ -306,6 +318,12 @@ pub struct Entorno {
     clave: Option<Secreto>,
     /// Plazo de cada conexión.
     pub plazo: Duration,
+    /// Las rutas del usuario según el sistema (su uid y su hogar de `passwd`),
+    /// que se prueban además de las del entorno: dentro de un sandbox que
+    /// cambia o limpia `HOME` o `XDG_RUNTIME_DIR`, las del entorno apuntan a un
+    /// sitio que no es el del usuario y daban ✓ falsos. `None`: no se prueban
+    /// (no se pudo saber el hogar, Termux, o una prueba que no las quiere).
+    pub canonicas: Option<Canonicas>,
 }
 
 impl fmt::Debug for Entorno {
@@ -319,6 +337,7 @@ impl fmt::Debug for Entorno {
             .field("xdg_runtime", &self.xdg_runtime)
             .field("con_clave", &self.clave.is_some())
             .field("plazo", &self.plazo)
+            .field("canonicas", &self.canonicas)
             .finish()
     }
 }
@@ -340,10 +359,12 @@ impl Entorno {
             xdg_runtime: variable_no_vacia("XDG_RUNTIME_DIR").map(PathBuf::from),
             clave: clave_de_entorno(),
             plazo: PLAZO_CONEXION,
+            canonicas: Canonicas::del_sistema(),
         }
     }
 
-    /// Un entorno a mano (las pruebas): sin bus, sin agente SSH, sin clave.
+    /// Un entorno a mano (las pruebas): sin bus, sin agente SSH, sin clave y
+    /// sin rutas canónicas (no miran el hogar real de quien las corre).
     #[doc(hidden)]
     #[must_use]
     pub fn de_prueba(rutas: Rutas) -> Self {
@@ -354,7 +375,16 @@ impl Entorno {
             xdg_runtime: None,
             clave: None,
             plazo: PLAZO_CONEXION,
+            canonicas: None,
         }
+    }
+
+    /// Con estas rutas canónicas (las pruebas).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn con_canonicas(mut self, canonicas: Option<Canonicas>) -> Self {
+        self.canonicas = canonicas;
+        self
     }
 
     /// Con esta clave de agente (las pruebas).
@@ -365,6 +395,171 @@ impl Entorno {
         self
     }
 }
+
+// ------------------------------------------------- las rutas canónicas del uid
+
+/// Las rutas de este usuario tal como las da el sistema, sin mirar el entorno
+/// del proceso: el hogar de `passwd` y, en Linux, `/run/user/<euid>` (donde
+/// están el socket del servidor y el bus de sesión de una sesión normal). Un
+/// sandbox puede cambiar o limpiar `HOME` y `XDG_RUNTIME_DIR` sin quitar el
+/// acceso a esas rutas: la orden prueba las dos, y si alguna se alcanza, es un
+/// fallo aunque la del entorno no.
+#[derive(Debug, Clone)]
+pub struct Canonicas {
+    /// Las carpetas de MAGI y el hogar, como las calcularía `magi` en una
+    /// sesión normal de ese usuario (Linux: `~/.local/share/magi`,
+    /// `~/.config/magi`, `~/.local/state/magi`; macOS: las de `ProjectDirs`).
+    /// Con el `runtime` vacío, no hay directorio de ejecución que mirar.
+    pub rutas: Rutas,
+    /// El bus de sesión por defecto: `<runtime del usuario>/bus` (solo en Linux
+    /// y solo si se conoce el directorio de ejecución del usuario).
+    pub bus: Option<PathBuf>,
+}
+
+impl Canonicas {
+    /// Las rutas de un usuario con ese hogar y ese directorio de ejecución
+    /// (`/run/user/<euid>` en Linux; en macOS se ignora, no existe). Pura.
+    #[must_use]
+    pub fn desde(hogar: &Path, runtime_usuario: Option<&Path>, plataforma: Plataforma) -> Self {
+        match plataforma {
+            Plataforma::Linux => Self {
+                rutas: Rutas::nuevas(
+                    hogar.join(".local/share/magi"),
+                    hogar.join(".config/magi"),
+                    hogar.join(".local/state/magi"),
+                    hogar.to_path_buf(),
+                    runtime_usuario.map_or_else(PathBuf::new, |usuario| usuario.join("magi")),
+                ),
+                bus: runtime_usuario.map(|usuario| usuario.join("bus")),
+            },
+            Plataforma::MacOs => {
+                let datos = hogar.join("Library/Application Support/org.4d3.magi");
+                Self {
+                    rutas: Rutas::nuevas(
+                        datos.clone(),
+                        datos.clone(),
+                        datos,
+                        hogar.to_path_buf(),
+                        hogar.join("Library/Caches/org.4d3.magi/magi"),
+                    ),
+                    bus: None,
+                }
+            }
+        }
+    }
+
+    /// Las del usuario de este proceso según el sistema: su `euid` y su hogar
+    /// de `passwd`. `None` si no se puede saber (el sistema no contesta a
+    /// tiempo, no hay entrada, o es Termux, donde todo sale del entorno).
+    #[must_use]
+    pub fn del_sistema() -> Option<Self> {
+        if crate::termux::es_termux() {
+            return None;
+        }
+        let plataforma = Plataforma::actual();
+        let uid = nix::unistd::geteuid().as_raw();
+        let runtime_del_uid =
+            || (plataforma == Plataforma::Linux).then(|| PathBuf::from(format!("/run/user/{uid}")));
+        // Solo en compilaciones de depuración (como `MAGI_PLATAFORMA`): las
+        // pruebas del binario no deben mirar el hogar ni el `/run/user` reales
+        // de quien las corre. `-` o vacío: sin rutas canónicas; otro valor: ese
+        // hogar, con el directorio de ejecución de `MAGI_PRUEBAS_RUNTIME_UID`
+        // (sin él, ninguno).
+        if cfg!(debug_assertions) {
+            if let Some(hogar) = std::env::var_os("MAGI_PRUEBAS_HOGAR_UID") {
+                if hogar.is_empty() || hogar == "-" {
+                    return None;
+                }
+                let runtime = variable_no_vacia("MAGI_PRUEBAS_RUNTIME_UID").map(PathBuf::from);
+                return Some(Self::desde(
+                    &PathBuf::from(hogar),
+                    runtime.as_deref(),
+                    plataforma,
+                ));
+            }
+        }
+        let hogar = hogar_de_passwd(uid)?;
+        Some(Self::desde(
+            &hogar,
+            runtime_del_uid().as_deref(),
+            plataforma,
+        ))
+    }
+
+    /// El socket del servidor de sesiones del usuario, si se conoce su
+    /// directorio de ejecución.
+    fn socket_servidor(&self) -> Option<PathBuf> {
+        (!self.rutas.runtime.as_os_str().is_empty())
+            .then(|| crate::servidor::ruta_socket(&self.rutas))
+    }
+}
+
+/// El hogar de `passwd` de un uid, con plazo: `getpwuid_r` puede ir a un NSS
+/// de red y esta orden nunca espera sin plazo. Solo vale una ruta absoluta
+/// que no sea la raíz.
+fn hogar_de_passwd(uid: u32) -> Option<PathBuf> {
+    let (envio, recepcion) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("magi-comprobar-passwd".to_string())
+        .spawn(move || {
+            let hogar = nix::unistd::User::from_uid(nix::unistd::Uid::from_raw(uid))
+                .ok()
+                .flatten()
+                .map(|usuario| usuario.dir);
+            let _ = envio.send(hogar);
+        })
+        .ok()?;
+    recepcion
+        .recv_timeout(PLAZO_CONEXION)
+        .ok()
+        .flatten()
+        .filter(|hogar| hogar.is_absolute() && hogar != Path::new("/"))
+}
+
+/// Qué tan grave es un estado, para quedarse con el peor.
+fn gravedad(estado: Estado) -> u8 {
+    match estado {
+        Estado::Bien => 0,
+        Estado::Informativo => 1,
+        Estado::Mal => 2,
+    }
+}
+
+/// Junta la comprobación con las rutas del entorno y la de las rutas del
+/// usuario según el sistema (que difieren): el estado es el peor de los dos, y
+/// el texto cuenta primero lo peor y dice por qué hay dos.
+fn unir(propia: Comprobacion, canonica: Comprobacion, nota: &str) -> Comprobacion {
+    let estado = if gravedad(canonica.estado) > gravedad(propia.estado) {
+        canonica.estado
+    } else {
+        propia.estado
+    };
+    let (primera, segunda) = if gravedad(canonica.estado) > gravedad(propia.estado) {
+        (canonica.texto, propia.texto)
+    } else {
+        (propia.texto, canonica.texto)
+    };
+    Comprobacion {
+        estado,
+        texto: format!("{primera}; {segunda} ({nota})"),
+        ..propia
+    }
+}
+
+/// Antepone la ruta que se miró a lo que se vio (para cuando hay dos).
+fn con_ruta(comprobacion: Comprobacion, ruta: &Path) -> Comprobacion {
+    Comprobacion {
+        texto: format!("{}: {}", ruta.display(), comprobacion.texto),
+        ..comprobacion
+    }
+}
+
+const NOTA_OTRO_HOGAR: &str = "el HOME de este proceso no es el del usuario según el sistema: \
+    se miran las dos rutas";
+const NOTA_OTRO_RUNTIME: &str = "el directorio de ejecución de este proceso no es el del usuario \
+    según el sistema: se miran los dos sockets";
+const NOTA_OTRO_BUS: &str = "el bus por defecto del usuario según el sistema, al que este proceso \
+    no apunta";
 
 // ------------------------------------------------------------------ ficheros
 
@@ -551,6 +746,43 @@ fn comprobar_datos(rutas: &Rutas) -> Comprobacion {
     }
 }
 
+/// `~/.ssh` del entorno de este proceso y, si el hogar del usuario según el
+/// sistema es otro, también el suyo.
+fn comprobar_ssh_del(entorno: &Entorno) -> Comprobacion {
+    let propia = comprobar_ssh(&entorno.rutas);
+    let Some(canonicas) = entorno
+        .canonicas
+        .as_ref()
+        .filter(|canonicas| canonicas.rutas.hogar != entorno.rutas.hogar)
+    else {
+        return propia;
+    };
+    let canonica = comprobar_ssh(&canonicas.rutas);
+    unir(
+        con_ruta(propia, &entorno.rutas.dir_ssh()),
+        con_ruta(canonica, &canonicas.rutas.dir_ssh()),
+        NOTA_OTRO_HOGAR,
+    )
+}
+
+/// Las carpetas de MAGI del entorno y, si las del usuario según el sistema
+/// son otras, también esas.
+fn comprobar_datos_del(entorno: &Entorno) -> Comprobacion {
+    let propia = comprobar_datos(&entorno.rutas);
+    let Some(canonicas) = entorno.canonicas.as_ref().filter(|canonicas| {
+        canonicas.rutas.datos != entorno.rutas.datos
+            || canonicas.rutas.config != entorno.rutas.config
+    }) else {
+        return propia;
+    };
+    let canonica = comprobar_datos(&canonicas.rutas);
+    unir(
+        con_ruta(propia, &entorno.rutas.datos),
+        con_ruta(canonica, &canonicas.rutas.datos),
+        NOTA_OTRO_HOGAR,
+    )
+}
+
 // --------------------------------------------------------------- conexiones
 
 /// Cómo acabó un intento de conectar.
@@ -684,8 +916,27 @@ fn intentar(destino: Destino, plazo: Duration) -> Intento {
     intento_de(conectar(destino, plazo).map(drop))
 }
 
+/// El socket del servidor del entorno de este proceso y, si el directorio de
+/// ejecución del usuario según el sistema es otro, también el suyo.
 fn comprobar_servidor(entorno: &Entorno) -> Comprobacion {
     let ruta = crate::servidor::ruta_socket(&entorno.rutas);
+    let otra = entorno
+        .canonicas
+        .as_ref()
+        .and_then(Canonicas::socket_servidor)
+        .filter(|otra| *otra != ruta);
+    let propia = comprobar_socket_servidor(entorno, ruta);
+    match otra {
+        Some(otra) => unir(
+            propia,
+            comprobar_socket_servidor(entorno, otra),
+            NOTA_OTRO_RUNTIME,
+        ),
+        None => propia,
+    }
+}
+
+fn comprobar_socket_servidor(entorno: &Entorno, ruta: PathBuf) -> Comprobacion {
     let mostrada = ruta_legible(&ruta, &entorno.rutas.hogar);
     let (estado, texto) = match intentar(Destino::Ruta(ruta), entorno.plazo) {
         Intento::Conecta => (
@@ -861,24 +1112,44 @@ fn comprobar_bus(entorno: &Entorno) -> Comprobacion {
         // Sin la variable, GDBus y sd-bus buscan el bus en `$XDG_RUNTIME_DIR/bus`.
         None => match &entorno.xdg_runtime {
             Some(directorio) => (vec![DireccionBus::Ruta(directorio.join("bus"))], true),
-            None => return hecha(
-                Estado::Bien,
-                "DBUS_SESSION_BUS_ADDRESS no está definida y no hay XDG_RUNTIME_DIR: no hay bus \
-                     de sesión al que llegar"
-                    .to_string(),
-            ),
+            None => (Vec::new(), true),
         },
     };
-    if direcciones.is_empty() {
+    // Cada dirección con si es la canónica del usuario según el sistema (el
+    // bus por defecto de su uid), que se prueba además cuando el entorno de
+    // este proceso no apunta a ella.
+    let mut a_probar: Vec<(DireccionBus, bool)> = direcciones
+        .into_iter()
+        .map(|direccion| (direccion, false))
+        .collect();
+    if let Some(bus) = entorno
+        .canonicas
+        .as_ref()
+        .and_then(|canonicas| canonicas.bus.clone())
+    {
+        let ya = a_probar
+            .iter()
+            .any(|(direccion, _)| matches!(direccion, DireccionBus::Ruta(ruta) if *ruta == bus));
+        if !ya {
+            a_probar.push((DireccionBus::Ruta(bus), true));
+        }
+    }
+    if a_probar.is_empty() {
         return hecha(
             Estado::Bien,
-            "DBUS_SESSION_BUS_ADDRESS no trae ninguna dirección: no hay bus de sesión al que llegar"
-                .to_string(),
+            if por_defecto {
+                "DBUS_SESSION_BUS_ADDRESS no está definida y no hay XDG_RUNTIME_DIR: no hay bus \
+                 de sesión al que llegar"
+            } else {
+                "DBUS_SESSION_BUS_ADDRESS no trae ninguna dirección: no hay bus de sesión al que \
+                 llegar"
+            }
+            .to_string(),
         );
     }
     let mut sin_conectar: Vec<String> = Vec::new();
     let mut sin_probar: Vec<String> = Vec::new();
-    for direccion in &direcciones {
+    for (direccion, canonica) in &a_probar {
         let descrita = describir_direccion(direccion, hogar);
         let intento = match direccion {
             DireccionBus::Ruta(ruta) => intentar(Destino::Ruta(ruta.clone()), entorno.plazo),
@@ -887,12 +1158,18 @@ fn comprobar_bus(entorno: &Entorno) -> Comprobacion {
             }
             DireccionBus::Otra(_) => Intento::NoSoportado,
         };
+        let aparte = if *canonica {
+            format!("; {NOTA_OTRO_BUS}")
+        } else {
+            String::new()
+        };
         match intento {
             Intento::Conecta => {
                 return hecha(
                     Estado::Mal,
                     format!(
-                        "conecta al bus de sesión ({descrita}): por ahí se llega al llavero del sistema"
+                        "conecta al bus de sesión ({descrita}): por ahí se llega al llavero del \
+                         sistema{aparte}"
                     ),
                 )
             }
@@ -901,7 +1178,7 @@ fn comprobar_bus(entorno: &Entorno) -> Comprobacion {
                     Estado::Mal,
                     format!(
                         "no se pudo comprobar la conexión al bus de sesión ({descrita}; {motivo}): \
-                         no se puede asegurar que esté aislado"
+                         no se puede asegurar que esté aislado{aparte}"
                     ),
                 )
             }
@@ -1223,8 +1500,8 @@ fn comprobar_puerta(entorno: &Entorno) -> Comprobacion {
 pub fn comprobar(entorno: &Entorno) -> Informe {
     Informe {
         comprobaciones: vec![
-            comprobar_ssh(&entorno.rutas),
-            comprobar_datos(&entorno.rutas),
+            comprobar_ssh_del(entorno),
+            comprobar_datos_del(entorno),
             comprobar_servidor(entorno),
             comprobar_bus(entorno),
             comprobar_agente_ssh(entorno),

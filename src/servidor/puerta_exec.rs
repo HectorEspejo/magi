@@ -23,15 +23,24 @@
 //!   reciben la contraseña de sudo DESPUÉS del script, por la entrada estándar
 //!   del `exec` y nunca en la línea de órdenes ni en el entorno. Para eso van con
 //!   otro arranque (`ARRANQUE_CON_ENTRADA`) que lee el script solo hasta su marca
-//!   y deja el resto de la entrada, la contraseña, para el script. Se valida con
-//!   `sudo_validar` UNA vez antes de ejecutar nada: una contraseña mala no
-//!   ejecuta ni reintenta, y dice con claridad por qué falla. **La orden de un
-//!   agente nunca hereda la tubería de la contraseña**: `ejecutar_sudo` la
-//!   corre con la entrada estándar en `/dev/null` y con `sudo -n`, tras
-//!   autenticar en el mismo proceso con `sudo -S -v` (si sudo no deja reutilizar
-//!   la credencial, sale con 86 y no ejecuta nada). Las órdenes fijas de
-//!   `escribir` (`install`, `sha256sum`, `chmod`, `mv`, `rm`) no leen su
-//!   entrada estándar y siguen con `sudo -S` orden a orden.
+//!   y deja el resto de la entrada para el script. **La contraseña no viaja con
+//!   el script**: MAGI manda primero solo el script, el script escribe
+//!   `MAGI-LISTO` justo antes de leer UNA línea (`lanzar_con_clave`) y solo
+//!   entonces MAGI manda la contraseña y cierra la entrada. Sin marca en
+//!   `PLAZO_MARCA_LISTO` no se manda nada (error claro): una contraseña esperando
+//!   en una tubería que mantienen abierta procesos normales del usuario la podría
+//!   leer otro proceso del mismo usuario (ver la cabecera de `agentes.sh`). La
+//!   marca no llega al agente. Se valida con `sudo_validar` UNA vez antes de
+//!   ejecutar nada: una contraseña mala no ejecuta ni reintenta, y dice con
+//!   claridad por qué falla. **La orden de un agente nunca hereda la tubería de
+//!   la contraseña**: `ejecutar_sudo` la corre con la entrada estándar en
+//!   `/dev/null` y con `sudo -n`, tras autenticar en el mismo proceso con
+//!   `sudo -S -v` (si sudo no deja reutilizar la credencial, sale con 86 y no
+//!   ejecuta nada). Las órdenes fijas de `escribir` (`install`, `sha256sum`,
+//!   `chmod`, `mv`, `rm`) no leen su entrada estándar y siguen con `sudo -S`
+//!   orden a orden. Si la petición se corta con la escritura ya lanzada, el
+//!   script sigue en el host (ssh no lo mata al cerrar el canal): lo vigila
+//!   `puerta_escritura` (ver `correr_escribir`).
 //! - **`servicios`** usa `servicios.sh` y la lógica de la Fase 13 (órdenes,
 //!   lectura y límites del núcleo) con la conexión de la puerta, sin sudo con
 //!   contraseña (en *mirar* nunca se pide: la contraseña es siempre `None`).
@@ -51,6 +60,8 @@
 //! tope menor hasta que cabe (`puerta_herramientas::acotar_respuesta`), en vez
 //! de dar `demasiado_grande` y perder un resultado válido.
 
+use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -97,10 +108,22 @@ const PROGRAMA: &str = "magi-agentes";
 /// deja el resto de la entrada sin leer: `read` no pasa de su línea en una
 /// tubería. Sale con 70, sin ejecutar nada, si la entrada acaba sin la marca.
 /// El salto de línea se obtiene con `printf` para no meter uno suelto en la
-/// línea de órdenes del `exec`.
+/// línea de órdenes del `exec`. La contraseña no va con el script: la manda MAGI
+/// después de ver [`MARCA_LISTO`], que el propio script escribe justo antes de
+/// leerla.
 pub const ARRANQUE_CON_ENTRADA: &str = "N=$(printf '\\nx'); N=${N%x}; S=; \
 while IFS= read -r L || [ -n \"$L\" ]; do S=$S$L$N; [ \"$L\" = '#MAGI-FIN' ] && break; done; \
 case $S in *\"#MAGI-FIN$N\") eval \"$S\" ;; *) exit 70 ;; esac";
+
+/// Lo que escribe `agentes.sh` (`sudo_validar`, `ejecutar_sudo` y `escribir`), ella
+/// sola y como primera línea de su salida estándar, justo antes de leer la
+/// contraseña de sudo: hasta verla, MAGI no la manda. No llega al agente.
+pub const MARCA_LISTO: &str = "MAGI-LISTO\n";
+
+/// Lo más que se espera por [`MARCA_LISTO`] tras mandar el script (arrancar `sh`,
+/// leer el script byte a byte y llegar a la marca). Pasado el plazo no se manda
+/// la contraseña y la herramienta falla con un error claro.
+const PLAZO_MARCA_LISTO: Duration = Duration::from_secs(15);
 
 /// Lo que se guarda de cada flujo de una orden (stdout y stderr por separado).
 const TOPE_FLUJO: usize = 4 * 1024 * 1024;
@@ -163,6 +186,7 @@ const MAX_JSON_PROYECTOS: usize = 100;
 
 const MENSAJE_SIN_EXEC: &str = "El host no admitió ejecutar el script de MAGI por SSH (¿una shell restringida o un servidor que no deja ejecutar órdenes?).";
 const MENSAJE_SIN_SCRIPT: &str = "El host no recibió completo el script de MAGI (conexión cortada o una shell que no lo lee). Repite la petición.";
+const MENSAJE_SIN_MARCA: &str = "El host no avisó a tiempo de que el script de MAGI estaba listo para recibir la contraseña de sudo. MAGI no la mandó ni ejecutó nada: repite la petición.";
 
 // ------------------------------------------------------------------ canal
 
@@ -238,6 +262,9 @@ enum FalloCanal {
     SinEntrada,
     /// No se pudo abrir el canal.
     Abrir(String),
+    /// El script no escribió `MAGI-LISTO` a tiempo (o escribió otra cosa antes):
+    /// no se mandó la contraseña de sudo.
+    SinMarca,
 }
 
 impl FalloCanal {
@@ -249,6 +276,7 @@ impl FalloCanal {
             FalloCanal::Rechazado | FalloCanal::SinEntrada => {
                 ErrorPuerta::nuevo(CodigoError::FalloRemoto, MENSAJE_SIN_EXEC)
             }
+            FalloCanal::SinMarca => ErrorPuerta::nuevo(CodigoError::FalloRemoto, MENSAJE_SIN_MARCA),
             FalloCanal::Abrir(motivo) => clasificar_error_conexion(&motivo),
         }
     }
@@ -331,14 +359,90 @@ fn argumentos_de_script(
     argumentos
 }
 
+/// Un mensaje de un canal `exec`, ya traducido: lo que importa de los de russh.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Mensaje {
+    /// Salida estándar.
+    Datos(Vec<u8>),
+    /// Salida de error (la extensión 1; las demás no existen en SSH).
+    DatosError(Vec<u8>),
+    /// El código de salida del proceso.
+    Estado(u32),
+    /// La señal que lo mató.
+    Senal(i32),
+    /// El host rechazó la orden.
+    Rechazado,
+    /// El canal se cerró.
+    Cierre,
+    /// Cualquier otra cosa (confirmaciones, fin de datos…): no cambia nada.
+    Otro,
+}
+
+/// Lo que se hace con un canal `exec` (el de russh, y el falso de las pruebas, que
+/// permite comprobar el orden de lo que se manda y se recibe sin red).
+trait CanalExec: Send {
+    fn pedir_exec(&mut self, linea: Vec<u8>)
+        -> impl Future<Output = Result<(), FalloCanal>> + Send;
+    fn mandar(&mut self, datos: Vec<u8>) -> impl Future<Output = Result<(), FalloCanal>> + Send;
+    /// El fin de la entrada estándar del proceso.
+    fn cerrar_entrada(&mut self) -> impl Future<Output = ()> + Send;
+    /// El siguiente mensaje, o `None` si el canal ya no dará más.
+    fn recibir(&mut self) -> impl Future<Output = Option<Mensaje>> + Send;
+}
+
+impl CanalExec for Channel<Msg> {
+    async fn pedir_exec(&mut self, linea: Vec<u8>) -> Result<(), FalloCanal> {
+        self.exec(true, linea)
+            .await
+            .map_err(|_| FalloCanal::SinEntrada)
+    }
+
+    async fn mandar(&mut self, datos: Vec<u8>) -> Result<(), FalloCanal> {
+        self.data_bytes(datos)
+            .await
+            .map_err(|_| FalloCanal::SinEntrada)
+    }
+
+    async fn cerrar_entrada(&mut self) {
+        let _ = self.eof().await;
+    }
+
+    async fn recibir(&mut self) -> Option<Mensaje> {
+        Some(match self.wait().await? {
+            ChannelMsg::Data { data } => Mensaje::Datos(data.to_vec()),
+            ChannelMsg::ExtendedData { data, ext: 1 } => Mensaje::DatosError(data.to_vec()),
+            ChannelMsg::ExitStatus { exit_status } => Mensaje::Estado(exit_status),
+            ChannelMsg::ExitSignal { signal_name, .. } => {
+                Mensaje::Senal(numero_de_senal(&signal_name))
+            }
+            ChannelMsg::Failure => Mensaje::Rechazado,
+            ChannelMsg::Close => Mensaje::Cierre,
+            _ => Mensaje::Otro,
+        })
+    }
+}
+
 /// Abre un canal `exec`, lanza la orden y la lee entera, con `limite` para todo
 /// (apertura, envío del script y lectura). Sin entrada estándar: el fin de la
-/// entrada va justo después del script, o de la línea. El canal se cierra
-/// siempre; la conexión es de quien llama.
+/// entrada va justo después del script, o de la línea (con contraseña de sudo, tras
+/// ver la marca del script). El canal se cierra siempre; la conexión es de quien
+/// llama.
 async fn ejecutar_en_canal(
     handle: &Arc<Handle<Cliente>>,
     orden: OrdenCanal<'_>,
     limite: Instant,
+) -> Result<Captura, FalloCanal> {
+    ejecutar_en_canal_con(handle, orden, limite, None).await
+}
+
+/// Como [`ejecutar_en_canal`]; con `lanzado`, se pone a cierto en cuanto el host
+/// acepta el `exec` (desde ese momento el script puede estar corriendo en el host,
+/// aunque este futuro se suelte).
+async fn ejecutar_en_canal_con(
+    handle: &Arc<Handle<Cliente>>,
+    orden: OrdenCanal<'_>,
+    limite: Instant,
+    lanzado: Option<&AtomicBool>,
 ) -> Result<Captura, FalloCanal> {
     let apertura = handle.clone();
     let restante = limite
@@ -354,8 +458,10 @@ async fn ejecutar_en_canal(
     let resultado = match vigilado.canal.as_mut() {
         Some(canal) => {
             let trabajo = async {
-                lanzar(canal, &orden).await?;
-                leer_canal(canal, &mut captura).await
+                match lanzar(canal, &orden, &mut captura, lanzado).await? {
+                    Lanzado::Sigue => leer_canal(canal, &mut captura).await,
+                    Lanzado::Cerrado => Ok(()),
+                }
             };
             tokio::time::timeout_at(limite, trabajo).await
         }
@@ -365,19 +471,57 @@ async fn ejecutar_en_canal(
     match resultado {
         Err(_) => Err(FalloCanal::Plazo),
         Ok(Err(fallo)) => Err(fallo),
-        Ok(Ok(())) => Ok(captura),
+        Ok(Ok(())) => {
+            if matches!(orden, OrdenCanal::Script(_, EntradaScript::Clave(_))) {
+                quitar_marca_listo(&mut captura.stdout);
+            }
+            Ok(captura)
+        }
     }
 }
 
-async fn lanzar(canal: &mut Channel<Msg>, orden: &OrdenCanal<'_>) -> Result<(), FalloCanal> {
+/// Lo que el script escribió antes de leer la contraseña no es salida de la orden:
+/// se quita del principio de la salida estándar (la marca va siempre la primera).
+fn quitar_marca_listo(stdout: &mut Vec<u8>) {
+    if stdout.starts_with(MARCA_LISTO.as_bytes()) {
+        stdout.drain(..MARCA_LISTO.len());
+    }
+}
+
+/// Si, tras lanzar la orden, queda leer el canal o ya terminó.
+enum Lanzado {
+    Sigue,
+    /// El canal se cerró mientras se lanzaba (el script salió antes de pedir la
+    /// contraseña): ya está todo en la captura.
+    Cerrado,
+}
+
+async fn lanzar(
+    canal: &mut Channel<Msg>,
+    orden: &OrdenCanal<'_>,
+    captura: &mut Captura,
+    lanzado: Option<&AtomicBool>,
+) -> Result<Lanzado, FalloCanal> {
     match orden {
         OrdenCanal::Script(argumentos, EntradaScript::Ninguna) => {
             lanzar_exec_con_entrada(canal, argumentos, Some(SCRIPT_AGENTES))
                 .await
-                .map_err(|_| FalloCanal::SinEntrada)
+                .map_err(|_| FalloCanal::SinEntrada)?;
+            if let Some(lanzado) = lanzado {
+                lanzado.store(true, Ordering::SeqCst);
+            }
+            Ok(Lanzado::Sigue)
         }
         OrdenCanal::Script(argumentos, EntradaScript::Clave(clave)) => {
-            lanzar_con_clave(canal, argumentos, *clave).await
+            lanzar_con_clave(
+                canal,
+                argumentos,
+                *clave,
+                captura,
+                PLAZO_MARCA_LISTO,
+                lanzado,
+            )
+            .await
         }
         OrdenCanal::Linea(linea) => {
             canal
@@ -385,66 +529,142 @@ async fn lanzar(canal: &mut Channel<Msg>, orden: &OrdenCanal<'_>) -> Result<(), 
                 .await
                 .map_err(|_| FalloCanal::SinEntrada)?;
             let _ = canal.eof().await;
-            Ok(())
+            if let Some(lanzado) = lanzado {
+                lanzado.store(true, Ordering::SeqCst);
+            }
+            Ok(Lanzado::Sigue)
         }
     }
 }
 
-/// Lanza el `exec` con el script por la entrada estándar y, tras él, la
-/// contraseña de sudo (una línea) si la hay; después, el fin de la entrada. El
-/// script acaba siempre en salto de línea (el arranque lee por líneas). La
-/// contraseña se construye en un `Zeroizing` y no se escribe en ningún log; la
+/// Qué lleva escrito el principio de la salida estándar respecto a la marca.
+#[derive(Debug, PartialEq, Eq)]
+enum EstadoMarca {
+    /// Empieza por la marca entera.
+    Completa,
+    /// Es el principio de la marca (o está vacía): falta por llegar.
+    Parcial,
+    /// Otra cosa: el script no es el que se espera.
+    Distinta,
+}
+
+fn estado_de_la_marca(stdout: &[u8]) -> EstadoMarca {
+    let marca = MARCA_LISTO.as_bytes();
+    if stdout.starts_with(marca) {
+        EstadoMarca::Completa
+    } else if marca.starts_with(stdout) {
+        EstadoMarca::Parcial
+    } else {
+        EstadoMarca::Distinta
+    }
+}
+
+/// Lanza el `exec` con el script por la entrada estándar y, si hay contraseña de
+/// sudo, la manda (una línea) SOLO cuando el script ha escrito [`MARCA_LISTO`], y
+/// después cierra la entrada. Sin contraseña no hay nada que proteger: el fin de la
+/// entrada va justo tras el script. El script acaba siempre en salto de línea (el
+/// arranque lee por líneas).
+///
+/// - Lo que el host escriba mientras tanto se guarda en la captura, marca incluida
+///   (`ejecutar_en_canal` la quita al final).
+/// - Si la marca no llega en `plazo_marca` (o el script escribe otra cosa antes),
+///   `SinMarca` y la contraseña NO se manda, ni «por si acaso».
+/// - Si el canal se cierra antes de la marca (el script salió: argumentos que no
+///   acepta, un `70`…), `Lanzado::Cerrado` y la contraseña tampoco se manda.
+///
+/// La contraseña se construye en un `Zeroizing` y no se escribe en ningún log; la
 /// copia que pasa al canal no se puede borrar de lo que ya tenga la red.
-async fn lanzar_con_clave(
-    canal: &mut Channel<Msg>,
+async fn lanzar_con_clave<C: CanalExec>(
+    canal: &mut C,
     argumentos: &[String],
     clave: Option<&Secreto>,
-) -> Result<(), FalloCanal> {
+    captura: &mut Captura,
+    plazo_marca: Duration,
+    lanzado: Option<&AtomicBool>,
+) -> Result<Lanzado, FalloCanal> {
     canal
-        .exec(true, linea_de_exec(argumentos).into_bytes())
-        .await
-        .map_err(|_| FalloCanal::SinEntrada)?;
+        .pedir_exec(linea_de_exec(argumentos).into_bytes())
+        .await?;
+    if let Some(lanzado) = lanzado {
+        lanzado.store(true, Ordering::SeqCst);
+    }
     let mut script = SCRIPT_AGENTES.as_bytes().to_vec();
     if !script.ends_with(b"\n") {
         script.push(b'\n');
     }
-    canal
-        .data_bytes(script)
-        .await
-        .map_err(|_| FalloCanal::SinEntrada)?;
-    if let Some(clave) = clave {
-        let mut linea = Zeroizing::new(Vec::with_capacity(clave.como_str().len() + 1));
-        linea.extend_from_slice(clave.como_str().as_bytes());
-        linea.push(b'\n');
-        let escrito = canal.data_bytes(linea.to_vec()).await;
-        drop(linea);
-        escrito.map_err(|_| FalloCanal::SinEntrada)?;
+    canal.mandar(script).await?;
+    let Some(clave) = clave else {
+        canal.cerrar_entrada().await;
+        return Ok(Lanzado::Sigue);
+    };
+    if let Marca::Cerrado = esperar_marca(canal, captura, plazo_marca).await? {
+        return Ok(Lanzado::Cerrado);
     }
-    let _ = canal.eof().await;
-    Ok(())
+    let mut linea = Zeroizing::new(Vec::with_capacity(clave.como_str().len() + 1));
+    linea.extend_from_slice(clave.como_str().as_bytes());
+    linea.push(b'\n');
+    let escrito = canal.mandar(linea.to_vec()).await;
+    drop(linea);
+    escrito?;
+    canal.cerrar_entrada().await;
+    Ok(Lanzado::Sigue)
+}
+
+/// El desenlace de esperar la marca del script.
+enum Marca {
+    Vista,
+    /// El canal se cerró (o no dará más mensajes) sin ella.
+    Cerrado,
+}
+
+/// Lee el canal hasta que la salida estándar empieza por [`MARCA_LISTO`] (lo leído
+/// va a la captura), con `plazo`.
+async fn esperar_marca<C: CanalExec>(
+    canal: &mut C,
+    captura: &mut Captura,
+    plazo: Duration,
+) -> Result<Marca, FalloCanal> {
+    let fin = Instant::now() + plazo;
+    loop {
+        match estado_de_la_marca(&captura.stdout) {
+            EstadoMarca::Completa => return Ok(Marca::Vista),
+            EstadoMarca::Distinta => return Err(FalloCanal::SinMarca),
+            EstadoMarca::Parcial => {}
+        }
+        let mensaje = match tokio::time::timeout_at(fin, canal.recibir()).await {
+            Err(_) => return Err(FalloCanal::SinMarca),
+            Ok(None) => return Ok(Marca::Cerrado),
+            Ok(Some(mensaje)) => mensaje,
+        };
+        if aplicar(captura, mensaje)? {
+            return Ok(Marca::Cerrado);
+        }
+    }
+}
+
+/// Aplica un mensaje del canal a la captura. `true` si el canal se cerró.
+fn aplicar(captura: &mut Captura, mensaje: Mensaje) -> Result<bool, FalloCanal> {
+    match mensaje {
+        Mensaje::Datos(datos) => captura.anadir(&datos, false),
+        Mensaje::DatosError(datos) => captura.anadir(&datos, true),
+        Mensaje::Estado(estado) => captura.codigo = i32::try_from(estado).ok(),
+        Mensaje::Senal(numero) => captura.senal = Some(numero),
+        Mensaje::Rechazado => return Err(FalloCanal::Rechazado),
+        Mensaje::Cierre => return Ok(true),
+        Mensaje::Otro => {}
+    }
+    Ok(false)
 }
 
 /// Lee el canal hasta su cierre: stdout y stderr por separado, con tope, y el
 /// código de salida (que puede llegar después del EOF).
-async fn leer_canal(canal: &mut Channel<Msg>, captura: &mut Captura) -> Result<(), FalloCanal> {
+async fn leer_canal<C: CanalExec>(canal: &mut C, captura: &mut Captura) -> Result<(), FalloCanal> {
     loop {
-        match canal.wait().await {
-            Some(ChannelMsg::Data { data }) => captura.anadir(&data, false),
-            Some(ChannelMsg::ExtendedData { data, ext }) => {
-                // Solo la 1 es stderr; las demás extensiones no existen en SSH.
-                if ext == 1 {
-                    captura.anadir(&data, true);
-                }
-            }
-            Some(ChannelMsg::ExitStatus { exit_status }) => {
-                captura.codigo = i32::try_from(exit_status).ok();
-            }
-            Some(ChannelMsg::ExitSignal { signal_name, .. }) => {
-                captura.senal = Some(numero_de_senal(&signal_name));
-            }
-            Some(ChannelMsg::Failure) => return Err(FalloCanal::Rechazado),
-            Some(ChannelMsg::Close) | None => return Ok(()),
-            Some(_) => {}
+        let Some(mensaje) = canal.recibir().await else {
+            return Ok(());
+        };
+        if aplicar(captura, mensaje)? {
+            return Ok(());
         }
         if captura.descartados() > TOPE_DESCARTE {
             captura.cortada = true;
@@ -790,13 +1010,15 @@ async fn correr_suborden(
     datos: &[String],
     entrada: EntradaScript<'_>,
     plazo: Duration,
+    lanzado: Option<&AtomicBool>,
 ) -> Result<Option<i32>, ErrorPuerta> {
     let argumentos = argumentos_de_script(suborden, datos, entrada);
     let limite = Instant::now() + plazo;
-    let captura = ejecutar_en_canal(
+    let captura = ejecutar_en_canal_con(
         &tomada.handle,
         OrdenCanal::Script(&argumentos, entrada),
         limite,
+        lanzado,
     )
     .await
     .map_err(|fallo| {
@@ -820,6 +1042,7 @@ pub(super) async fn probar_sudo(
         &[],
         EntradaScript::Ninguna,
         PLAZO_PRUEBA_CORTA,
+        None,
     )
     .await;
     tomada.soltar().await;
@@ -850,6 +1073,7 @@ pub(super) async fn comprobar_escribible(
         &[directorio.to_string()],
         EntradaScript::Ninguna,
         PLAZO_PRUEBA_CORTA,
+        None,
     )
     .await;
     tomada.soltar().await;
@@ -864,11 +1088,18 @@ pub(super) async fn comprobar_escribible(
 /// script. Devuelve el código de salida del script (0: escrito); el que llama
 /// traduce los de `escribir` (66, 82 y 83 además de los de sudo). Una
 /// contraseña mala sale con 80 sin tocar nada.
+///
+/// `lanzado` se pone a cierto en cuanto el host acepta el `exec`: desde entonces
+/// el script puede seguir en el host aunque el futuro se suelte (la petición se
+/// corta con `X`, o pasa su plazo): ssh no mata al hijo de un `exec` sin pty al
+/// cerrar el canal. El script se para en su siguiente latido (escribe en el canal
+/// cerrado), pero un `mv` ya lanzado se completa: quien llama lo vigila.
 pub(super) async fn correr_escribir(
     estado: &Estado,
     peticion: &PeticionRemota,
     datos: &[String],
     clave: Option<&Secreto>,
+    lanzado: &AtomicBool,
 ) -> Result<Option<i32>, ErrorPuerta> {
     comprobar_clave(clave)?;
     let tomada = tomar_conexion(estado, peticion, UsoCanal::Subsistema).await?;
@@ -878,6 +1109,7 @@ pub(super) async fn correr_escribir(
         datos,
         EntradaScript::Clave(clave),
         PLAZO_ESCRIBIR,
+        Some(lanzado),
     )
     .await;
     tomada.soltar().await;
@@ -891,8 +1123,9 @@ fn argv_invalido(mensaje: &str) -> ErrorPuerta {
 }
 
 /// `ejecutar` con sudo, ya aprobado: la orden es una lista de argumentos y va a
-/// `sudo -n -- <orden> <argumentos>` (nunca `sudo sh -c`), con `timeout` por
-/// fuera, `LC_ALL=C` y **la entrada estándar en `/dev/null`**: la contraseña,
+/// `sudo -n -- <orden> <argumentos>` (nunca `sudo sh -c`), con el plazo por fuera
+/// (`timeout`, o el vigilante del script si hay contraseña o el host no tiene
+/// uno que sirva), `LC_ALL=C` y **la entrada estándar en `/dev/null`**: la contraseña,
 /// si hace falta, va por la entrada estándar tras el script, la lee solo
 /// `sudo -S -v` (que autentica en el mismo proceso que luego lanza la orden) y
 /// nunca llega a la orden, ni aunque sudo no la lea (una regla NOPASSWD, una
@@ -928,6 +1161,7 @@ pub(super) async fn ejecutar_con_sudo(
             &[],
             EntradaScript::Clave(clave),
             PLAZO_VALIDAR_SUDO + PLAZO_PRUEBA_CORTA,
+            None,
         )
         .await?
         {
@@ -940,13 +1174,15 @@ pub(super) async fn ejecutar_con_sudo(
                 ))
             }
         }
+        // Con la marca de por medio (la contraseña va después de verla), el margen
+        // incluye lo que puede tardar en llegar.
         correr_orden(
             &tomada,
             peticion,
             &argumentos,
             EntradaScript::Clave(clave),
             segundos,
-            MARGEN_PLAZO_REMOTO,
+            MARGEN_PLAZO_REMOTO + PLAZO_MARCA_LISTO,
         )
         .await
     }
@@ -2050,6 +2286,322 @@ mod pruebas {
             EntradaScript::Ninguna,
         );
         assert_eq!(normal[2], ARRANQUE);
+    }
+
+    // ------------------------------------- la marca antes de la contraseña
+
+    /// Un canal falso: apunta, en orden, todo lo que se le manda y se le quita, y
+    /// entrega los mensajes que la prueba programa como si fueran del host.
+    struct CanalFalso {
+        /// Lo ocurrido, en orden: `exec`, `script`, `recibido:<texto>`, `clave` y
+        /// `eof`.
+        registro: Vec<String>,
+        /// Lo que se mandó con `mandar`.
+        enviado: Vec<Vec<u8>>,
+        cola: std::collections::VecDeque<Mensaje>,
+        /// Lo que el «host» entrega al recibir el script (la marca, etc.).
+        tras_script: Vec<Mensaje>,
+        /// Lo que entrega al recibir la contraseña.
+        tras_clave: Vec<Mensaje>,
+        /// Con la cola vacía: esperar para siempre (un host que no contesta) o
+        /// dar `None` (un canal que no dará más).
+        mudo: bool,
+    }
+
+    impl CanalFalso {
+        fn nuevo(tras_script: Vec<Mensaje>, tras_clave: Vec<Mensaje>, mudo: bool) -> Self {
+            Self {
+                registro: Vec::new(),
+                enviado: Vec::new(),
+                cola: std::collections::VecDeque::new(),
+                tras_script,
+                tras_clave,
+                mudo,
+            }
+        }
+    }
+
+    impl CanalExec for CanalFalso {
+        async fn pedir_exec(&mut self, _linea: Vec<u8>) -> Result<(), FalloCanal> {
+            self.registro.push("exec".into());
+            Ok(())
+        }
+
+        async fn mandar(&mut self, datos: Vec<u8>) -> Result<(), FalloCanal> {
+            if self.enviado.is_empty() {
+                self.registro.push("script".into());
+                let respuesta = std::mem::take(&mut self.tras_script);
+                self.cola.extend(respuesta);
+            } else {
+                self.registro.push("clave".into());
+                let respuesta = std::mem::take(&mut self.tras_clave);
+                self.cola.extend(respuesta);
+            }
+            self.enviado.push(datos);
+            Ok(())
+        }
+
+        async fn cerrar_entrada(&mut self) {
+            self.registro.push("eof".into());
+        }
+
+        async fn recibir(&mut self) -> Option<Mensaje> {
+            match self.cola.pop_front() {
+                Some(mensaje) => {
+                    let texto = match &mensaje {
+                        Mensaje::Datos(datos) if datos.starts_with(MARCA_LISTO.as_bytes()) => {
+                            "marca".to_string()
+                        }
+                        otro => format!("{otro:?}"),
+                    };
+                    self.registro.push(format!("recibido:{texto}"));
+                    Some(mensaje)
+                }
+                None if self.mudo => std::future::pending().await,
+                None => None,
+            }
+        }
+    }
+
+    fn datos(texto: &str) -> Mensaje {
+        Mensaje::Datos(texto.as_bytes().to_vec())
+    }
+
+    fn argumentos_de_prueba() -> Vec<String> {
+        argumentos_de_script("sudo_validar", &[], EntradaScript::Clave(None))
+    }
+
+    #[tokio::test]
+    async fn la_contrasena_no_se_manda_hasta_que_el_script_escribe_su_marca() {
+        let clave = Secreto::nuevo("clave-de-prueba");
+        let mut canal = CanalFalso::nuevo(
+            vec![datos(MARCA_LISTO)],
+            vec![datos("fin\n"), Mensaje::Estado(0), Mensaje::Cierre],
+            true,
+        );
+        let mut captura = Captura::default();
+        let lanzado = AtomicBool::new(false);
+        let resultado = lanzar_con_clave(
+            &mut canal,
+            &argumentos_de_prueba(),
+            Some(&clave),
+            &mut captura,
+            Duration::from_secs(5),
+            Some(&lanzado),
+        )
+        .await;
+        assert!(matches!(resultado, Ok(Lanzado::Sigue)));
+        // El orden es el que cierra la ventana: el script, la marca y SOLO
+        // entonces la contraseña y el fin de la entrada.
+        assert_eq!(
+            canal.registro,
+            ["exec", "script", "recibido:marca", "clave", "eof"]
+        );
+        assert_eq!(canal.enviado.len(), 2);
+        assert!(canal.enviado[0].ends_with(b"#MAGI-FIN\n"));
+        assert!(
+            !canal.enviado[0]
+                .windows(clave.como_str().len())
+                .any(|trozo| trozo == clave.como_str().as_bytes()),
+            "el script no lleva la contraseña"
+        );
+        assert_eq!(canal.enviado[1], b"clave-de-prueba\n");
+        assert!(lanzado.load(Ordering::SeqCst));
+        // El resto de la salida se lee igual y la marca no llega a la respuesta.
+        leer_canal(&mut canal, &mut captura).await.unwrap();
+        quitar_marca_listo(&mut captura.stdout);
+        assert_eq!(captura.stdout, b"fin\n");
+        assert_eq!(captura.codigo_final(), Some(0));
+    }
+
+    #[tokio::test]
+    async fn la_marca_partida_en_varios_mensajes_tambien_vale() {
+        let clave = Secreto::nuevo("otra-clave");
+        let mut canal = CanalFalso::nuevo(
+            vec![datos("MAGI-"), datos("LISTO"), datos("\nresto")],
+            Vec::new(),
+            true,
+        );
+        let mut captura = Captura::default();
+        let resultado = lanzar_con_clave(
+            &mut canal,
+            &argumentos_de_prueba(),
+            Some(&clave),
+            &mut captura,
+            Duration::from_secs(5),
+            None,
+        )
+        .await;
+        assert!(matches!(resultado, Ok(Lanzado::Sigue)));
+        // La contraseña va tras el último trozo de la marca, no antes.
+        let posicion_clave = canal.registro.iter().position(|e| e == "clave").unwrap();
+        let ultima_recibida = canal
+            .registro
+            .iter()
+            .rposition(|e| e.starts_with("recibido:"))
+            .unwrap();
+        assert!(ultima_recibida < posicion_clave, "{:?}", canal.registro);
+        // Lo que llegó tras la marca en el mismo mensaje se conserva.
+        assert_eq!(captura.stdout, b"MAGI-LISTO\nresto");
+        quitar_marca_listo(&mut captura.stdout);
+        assert_eq!(captura.stdout, b"resto");
+    }
+
+    #[tokio::test]
+    async fn un_script_que_nunca_escribe_la_marca_da_error_con_plazo_y_no_recibe_la_contrasena() {
+        let clave = Secreto::nuevo("no-debe-salir");
+        let mut canal = CanalFalso::nuevo(Vec::new(), Vec::new(), true);
+        let mut captura = Captura::default();
+        let inicio = tokio::time::Instant::now();
+        let resultado = lanzar_con_clave(
+            &mut canal,
+            &argumentos_de_prueba(),
+            Some(&clave),
+            &mut captura,
+            Duration::from_millis(250),
+            None,
+        )
+        .await;
+        let error = match resultado {
+            Err(error) => error,
+            Ok(_) => panic!("debía dar error"),
+        };
+        assert!(matches!(error, FalloCanal::SinMarca), "{error:?}");
+        assert!(inicio.elapsed() >= Duration::from_millis(250));
+        assert!(inicio.elapsed() < Duration::from_secs(5));
+        // Ni la contraseña ni el fin de la entrada: nada «por si acaso».
+        assert_eq!(canal.registro, ["exec", "script"]);
+        assert_eq!(canal.enviado.len(), 1);
+        // Y el error que ve el agente es uno constante, sin datos.
+        let error = error.como_error("plazo");
+        assert_eq!(error.codigo, CodigoError::FalloRemoto);
+        assert!(error.mensaje.contains("no la mandó"), "{}", error.mensaje);
+        assert!(!error.mensaje.contains("no-debe-salir"));
+    }
+
+    #[tokio::test]
+    async fn un_script_que_sale_antes_de_la_marca_no_recibe_la_contrasena() {
+        let clave = Secreto::nuevo("no-debe-salir");
+        // Un arranque que no recibió el script entero (70) y se cierra.
+        let mut canal =
+            CanalFalso::nuevo(vec![Mensaje::Estado(70), Mensaje::Cierre], Vec::new(), true);
+        let mut captura = Captura::default();
+        let resultado = lanzar_con_clave(
+            &mut canal,
+            &argumentos_de_prueba(),
+            Some(&clave),
+            &mut captura,
+            Duration::from_secs(5),
+            None,
+        )
+        .await;
+        assert!(matches!(resultado, Ok(Lanzado::Cerrado)));
+        assert_eq!(captura.codigo_final(), Some(70));
+        assert!(!canal.registro.iter().any(|evento| evento == "clave"));
+        assert!(!canal.registro.iter().any(|evento| evento == "eof"));
+
+        // Lo mismo con un canal que no da más mensajes.
+        let mut canal = CanalFalso::nuevo(Vec::new(), Vec::new(), false);
+        let mut captura = Captura::default();
+        let resultado = lanzar_con_clave(
+            &mut canal,
+            &argumentos_de_prueba(),
+            Some(&clave),
+            &mut captura,
+            Duration::from_secs(5),
+            None,
+        )
+        .await;
+        assert!(matches!(resultado, Ok(Lanzado::Cerrado)));
+        assert!(!canal.registro.iter().any(|evento| evento == "clave"));
+    }
+
+    #[tokio::test]
+    async fn si_lo_primero_que_escribe_el_host_no_es_la_marca_no_se_espera_ni_se_manda() {
+        let clave = Secreto::nuevo("no-debe-salir");
+        let mut canal = CanalFalso::nuevo(vec![datos("hola, soy otro script\n")], Vec::new(), true);
+        let mut captura = Captura::default();
+        let inicio = tokio::time::Instant::now();
+        let resultado = lanzar_con_clave(
+            &mut canal,
+            &argumentos_de_prueba(),
+            Some(&clave),
+            &mut captura,
+            Duration::from_secs(30),
+            None,
+        )
+        .await;
+        assert!(matches!(resultado, Err(FalloCanal::SinMarca)));
+        assert!(
+            inicio.elapsed() < Duration::from_secs(5),
+            "no esperó al plazo"
+        );
+        assert!(!canal.registro.iter().any(|evento| evento == "clave"));
+    }
+
+    #[tokio::test]
+    async fn sin_contrasena_no_se_espera_la_marca_y_el_fin_de_la_entrada_va_tras_el_script() {
+        // El host nunca contesta: da igual, no hay nada que proteger.
+        let mut canal = CanalFalso::nuevo(Vec::new(), Vec::new(), true);
+        let mut captura = Captura::default();
+        let resultado = lanzar_con_clave(
+            &mut canal,
+            &argumentos_de_prueba(),
+            None,
+            &mut captura,
+            Duration::from_secs(30),
+            None,
+        )
+        .await;
+        assert!(matches!(resultado, Ok(Lanzado::Sigue)));
+        assert_eq!(canal.registro, ["exec", "script", "eof"]);
+        assert_eq!(canal.enviado.len(), 1);
+    }
+
+    #[test]
+    fn la_marca_se_reconoce_entera_a_medias_o_distinta() {
+        assert_eq!(estado_de_la_marca(b""), EstadoMarca::Parcial);
+        assert_eq!(estado_de_la_marca(b"MAGI-"), EstadoMarca::Parcial);
+        assert_eq!(estado_de_la_marca(b"MAGI-LISTO"), EstadoMarca::Parcial);
+        assert_eq!(estado_de_la_marca(b"MAGI-LISTO\n"), EstadoMarca::Completa);
+        assert_eq!(
+            estado_de_la_marca(b"MAGI-LISTO\nmas"),
+            EstadoMarca::Completa
+        );
+        assert_eq!(estado_de_la_marca(b"magi-listo\n"), EstadoMarca::Distinta);
+        assert_eq!(estado_de_la_marca(b"MAGI-LATIDO\n"), EstadoMarca::Distinta);
+        assert_eq!(estado_de_la_marca(b"x"), EstadoMarca::Distinta);
+    }
+
+    #[test]
+    fn la_marca_solo_se_quita_del_principio_y_una_vez() {
+        let mut salida = b"MAGI-LISTO\nhola\n".to_vec();
+        quitar_marca_listo(&mut salida);
+        assert_eq!(salida, b"hola\n");
+        // La orden puede escribir lo mismo: solo se quita la del script.
+        let mut salida = b"MAGI-LISTO\nMAGI-LISTO\n".to_vec();
+        quitar_marca_listo(&mut salida);
+        assert_eq!(salida, b"MAGI-LISTO\n");
+        // Sin marca (el script salió antes), no se toca nada.
+        let mut salida = b"hola\nMAGI-LISTO\n".to_vec();
+        quitar_marca_listo(&mut salida);
+        assert_eq!(salida, b"hola\nMAGI-LISTO\n");
+        let mut vacia: Vec<u8> = Vec::new();
+        quitar_marca_listo(&mut vacia);
+        assert!(vacia.is_empty());
+    }
+
+    #[test]
+    fn la_marca_es_la_que_escribe_el_script() {
+        // Lo que el script escribe antes de leer la contraseña y lo que MAGI
+        // espera tienen que ser lo mismo.
+        assert!(
+            SCRIPT_AGENTES.contains(&format!(
+                "printf '{}' || exit 143",
+                MARCA_LISTO.replace('\n', "\\n")
+            )),
+            "el script no escribe {MARCA_LISTO:?}"
+        );
     }
 
     #[test]

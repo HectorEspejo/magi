@@ -38,10 +38,10 @@ source: tests/redimensionado/vistas_r.rs
 │                                                              │  Lo que lea sale hacia el proveedor de su modelo.                      │                                                              │
 │                                                              │                                                                        │                                                              │
 │                                                              │  ✕ marca al menos un destino (espacio)                                 │                                                              │
+│                                                              │  Destino  [ ] db-01  host                                              │                                                              │
 │                                                              │  espacio marcar   ⇥ campo   ↵ dar   esc cancelar                       │                                                              │
 │                                                              │                                                                        │                                                              │
 │                                                              └────────────────────────────────────────────────────────────────────────┘                                                              │
-│                                                                                                                                                                                                      │
 │                                                                                                                                                                                                      │
 │                                                                                                                                                                                                      │
 │                                                                                                                                                                                                      │

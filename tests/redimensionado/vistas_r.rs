@@ -541,6 +541,94 @@ fn instantaneas_de_dar_permiso_con_error() {
     }
 }
 
+/// Los nombres de los destinos que se parecen: comparten los 16 primeros
+/// caracteres (el ancho de antes de la columna), así que cortados eran iguales.
+fn hosts_con_nombres_parecidos() -> Vec<magi::modelo::Host> {
+    [
+        "produccion-web-eu-01",
+        "produccion-web-eu-02",
+        "produccion-web-us-01",
+        "produccion-web-us-02",
+        "staging-web-01",
+    ]
+    .iter()
+    .enumerate()
+    .map(|(indice, nombre)| magi::modelo::Host {
+        id: i64::try_from(indice).unwrap() + 1,
+        nombre: (*nombre).to_string(),
+        ..magi::modelo::host_de_prueba()
+    })
+    .collect()
+}
+
+/// Regresión (revisión de cierre, cliente[2]): DAR PERMISO cortaba el nombre de
+/// cada destino a 16 columnas (12 en estrecho) y `produccion-web-eu-01` y
+/// `produccion-web-eu-02` salían idénticos: se marcaba uno a ciegas (un permiso
+/// *shell* en el host equivocado). Ahora la columna toma el ancho que sobra, los
+/// recortes que aun así chocan se desambiguan, y una línea fija dice siempre el
+/// nombre completo del destino resaltado.
+#[test]
+fn instantaneas_de_dar_permiso_con_nombres_largos_que_se_parecen() {
+    let hosts = hosts_con_nombres_parecidos();
+    for (cols, filas) in [(40, 12), (60, 20), (80, 24), (200, 60)] {
+        let (mut prueba, _) = app(cols, filas, false);
+        let formulario = FormularioPermiso::nuevo(1, "claude", &hosts, &[], &[], 8);
+        prueba
+            .app
+            .abrir_dialogo(Dialogo::Agentes(Box::new(DialogoAgentes::Permiso(
+                Box::new(formulario),
+            ))));
+        prueba.paso_en(std::time::Instant::now());
+        // Se resalta el segundo y se marca.
+        prueba.tecla(KeyCode::Down);
+        prueba.tecla(KeyCode::Char(' '));
+        let texto = prueba.texto();
+        // La línea fija con el nombre completo del resaltado y su casilla.
+        let sin_bordes: String = texto
+            .lines()
+            .filter(|linea| linea.contains("Destino"))
+            .map(|linea| {
+                linea
+                    .chars()
+                    .filter(|c| !matches!(c, '│' | '┌' | '┐' | '└' | '┘'))
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        let sin_blancos =
+            |texto: &str| -> String { texto.chars().filter(|c| !c.is_whitespace()).collect() };
+        assert!(
+            sin_blancos(&sin_bordes).contains("[x]produccion-web-eu-02"),
+            "{cols}x{filas}: falta el nombre completo del resaltado:\n{texto}"
+        );
+        // Ninguna fila de la lista visible repite a otra: se distinguen.
+        let filas_de_lista: Vec<String> = texto
+            .lines()
+            .filter(|linea| linea.contains("[ ] ") || linea.contains("[x] "))
+            .filter(|linea| !linea.contains("Destino"))
+            .map(|linea| {
+                let desde = linea.find("[").unwrap_or(0);
+                linea[desde..]
+                    .split("  ")
+                    .next()
+                    .unwrap_or_default()
+                    .trim()
+                    .replace("[x] ", "")
+                    .replace("[ ] ", "")
+            })
+            .collect();
+        for (i, a) in filas_de_lista.iter().enumerate() {
+            for b in &filas_de_lista[i + 1..] {
+                assert_ne!(a, b, "{cols}x{filas}: dos filas iguales:\n{texto}");
+            }
+        }
+        instantanea(
+            &prueba,
+            &format!("agentes_permiso_nombres_largos_{cols}x{filas}"),
+        );
+    }
+}
+
 #[test]
 fn instantaneas_de_las_confirmaciones() {
     for (cols, filas) in TAMANOS {

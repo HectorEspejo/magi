@@ -1,0 +1,15 @@
+---
+source: tests/redimensionado/vistas_r.rs
+---
+┌ MAGI · FLOTA ────────────── 4 hosts ─┐
+│┌ DAR PERMISO A claude ──────────────┐│
+││ Destinos   [ ┃host, grupo o        ││
+││            etiqueta ]  1 marcado   ││
+││    [ ] produc…eu-01  host          ││
+││  ▸ [x] produc…eu-02  host          ││
+││ Destino  [x] produccion-web-eu-02  ││
+││          host                      ││
+││ espacio marcar   ⇥ campo   ↵ dar   ││
+││ esc cancelar                       ││
+└└────────────────────────────── 3/17 ┘┘
+ ↵ ssh  r sondear  ⇥ detalle  ? más

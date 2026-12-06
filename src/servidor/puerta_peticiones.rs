@@ -114,8 +114,8 @@ use crate::protocolo::{
 use super::ejecuciones::{self, DeliberacionFijada};
 use super::puerta::{
     self, aplicar_gancho, en_marcha_del_agente, encolar_accion, error_con_id, gancho_de, invalida,
-    objetivo_de, prefijo_de, reservar_hueco, texto_libre_para_registro, Admision, DatosConexion,
-    GanchoPruebas, Hueco, PideHueco, Registro, Terminada, MIRADO_REGISTRO_BYTES,
+    leer_propia, objetivo_de, prefijo_de, reservar_hueco, texto_libre_para_registro, Admision,
+    DatosConexion, GanchoPruebas, Hueco, PideHueco, Registro, Terminada, MIRADO_REGISTRO_BYTES,
 };
 use super::puerta_acciones::{self, PeticionPreparada, PlanPeticion, Solicitud};
 use super::{difusion, EstadoServidor};
@@ -1223,6 +1223,34 @@ pub(super) fn terminar(estado: &mut EstadoServidor, id: u64, desenlace: Desenlac
             &registro,
         );
     }
+    // Una escritura que ya se había hecho cuando la petición acabó sin ser `hecha`
+    // (la `X` llegó entre el renombrado y este cierre, o se cerró la conexión del
+    // agente): REGISTRO anota cuando el efecto se ha producido. Una sola fila
+    // entre esta, la tarea del renombrado y el seguimiento de sudo (la marca del
+    // plan se reclama una vez).
+    if !matches!(desenlace, Desenlace::Hecha(_)) {
+        if let Some(PlanPeticion::Escritura(plan)) =
+            viva.preparada.as_ref().map(|preparada| &preparada.plan)
+        {
+            if plan.marca.reclamar_anotacion() {
+                let tras_corte = Registro {
+                    herramienta: viva.herramienta,
+                    host: Some(viva.host.clone()),
+                    objetivo: viva.objetivo_registro.clone(),
+                    nivel: Some(viva.nivel),
+                    aprobacion: viva.aprobacion,
+                    estado: "hecha_tras_corte",
+                    codigo: "-".to_string(),
+                    ms: duracion.as_millis(),
+                    bytes: 0,
+                    tapados: 0,
+                    sudo: Some(plan.con_sudo),
+                    escritura: Some((plan.contenido.len() as u64, plan.sha256_nuevo.clone())),
+                };
+                encolar_accion(&bd, &viva.agente, Some(viva.host_id), true, &tras_corte);
+            }
+        }
+    }
     if let Some(fijada) = &viva.deliberacion {
         // La deliberación autorizó una ejecución: se cierra con cómo acabó.
         ejecuciones::anotar_deliberacion(&bd, fijada, desenlace.de_ejecucion());
@@ -1641,7 +1669,8 @@ pub(super) struct Entrada<'a> {
 /// no llegó a pedir nada a la persona.
 async fn fallo_previo(entrada: &Entrada<'_>, error: ErrorPuerta) -> MensajePuertaServidor {
     let objetivo = objetivo_de(entrada.mensaje, entrada.admision.ruta.as_deref());
-    puerta::terminar(
+    // Nada se ejecutó: con el tope de ritmo de lo que no llegó a ejecutarse.
+    puerta::terminar_previo(
         entrada.estado,
         entrada.id,
         entrada.datos,
@@ -1677,16 +1706,12 @@ fn apagando_error() -> ErrorPuerta {
 /// ¿Tiene el host alguna verificación previa activa (T41)? Ante un fallo de
 /// lectura, sí: ante la duda, se delibera.
 async fn hay_verificaciones(estado: &Estado, host_id: i64) -> bool {
-    let lectura = estado.lock().await.lectura.clone();
-    tokio::task::spawn_blocking(move || {
-        let almacen = lectura
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match almacen.verificaciones_de_host(host_id) {
+    leer_propia(estado, move |almacen| {
+        Ok(match almacen.verificaciones_de_host(host_id) {
             Ok(Some(verificaciones)) => verificaciones.alguna_activa(),
             Ok(None) => false,
             Err(_) => true,
-        }
+        })
     })
     .await
     .unwrap_or(true)
@@ -1707,11 +1732,75 @@ async fn ejecutar_plan(
     puerta_acciones::ejecutar(estado, remota, plan, sudo, cancelar).await
 }
 
+/// Servidores (por el directorio de su puerta) cuyas peticiones deben entrar en
+/// pánico al empezar su trabajo. Solo lo usan las pruebas.
+static PANICO_EN_TRABAJO: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashSet<std::path::PathBuf>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+/// Barato de mirar: sin ningún gancho puesto, el trabajo no pregunta por su
+/// servidor.
+static HAY_PANICO_EN_TRABAJO: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Gancho de pruebas (`#[doc(hidden)]`): con `activo`, el trabajo de toda
+/// petición que se lance en el servidor de esas rutas entra en pánico al
+/// empezar; sin él, vuelve a lo de siempre. Así se prueba que una petición cuya
+/// tarea muere termina `fallida` y suelta su hueco.
+#[doc(hidden)]
+pub fn fijar_panico_en_trabajo_de_pruebas(rutas: &crate::config::Rutas, activo: bool) {
+    let mut servidores = PANICO_EN_TRABAJO
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let clave = puerta::dir_puerta(rutas);
+    if activo {
+        servidores.insert(clave);
+        HAY_PANICO_EN_TRABAJO.store(true, Ordering::SeqCst);
+    } else {
+        servidores.remove(&clave);
+    }
+}
+
+/// ¿Debe este servidor hacer entrar en pánico el trabajo que empieza? Solo mira
+/// su estado si hay algún gancho puesto en el proceso.
+async fn hay_panico_de_pruebas(estado: &Estado) -> bool {
+    if !HAY_PANICO_EN_TRABAJO.load(Ordering::SeqCst) {
+        return false;
+    }
+    let clave = puerta::dir_puerta(&estado.lock().await.rutas);
+    PANICO_EN_TRABAJO
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains(&clave)
+}
+
+/// Lo que espera una tarea de trabajo a la que se manda parar (cancelación o
+/// tope duro) hasta que se suelta de verdad: sus guardas (la conexión tomada, el
+/// canal, el temporal) corren al soltarse, antes de terminar la petición.
+const PLAZO_PARADA_TRABAJO: Duration = Duration::from_secs(5);
+
+/// Lo que ve el agente de una petición cuya tarea de trabajo murió sin
+/// contestar (un pánico): puede haber quedado a medias.
+const MENSAJE_TRABAJO_INTERRUMPIDO: &str =
+    "La tarea de MAGI que ejecutaba la petición se interrumpió por un error interno y puede \
+     haber quedado a medias: comprueba el estado del host antes de repetirla y avisa a la persona.";
+
+/// Para la tarea de un trabajo y espera, con plazo, a que se suelte.
+async fn parar_trabajo(tarea: tokio::task::JoinHandle<Result<RespuestaHerramienta, ErrorPuerta>>) {
+    tarea.abort();
+    let _ = tokio::time::timeout(PLAZO_PARADA_TRABAJO, tarea).await;
+}
+
 /// Lanza en su propia tarea lo que hace una petición ya en curso: su fin la
 /// termina (REGISTRO, actividad, deliberación, difusión y quien espera). La
 /// cancelación (`X`, el cierre de la conexión o el apagado) la corta sin esperar
 /// al plazo de la herramienta, y un tope duro la corta si una herramienta no
 /// respetara el suyo. El hueco, si lo trae, se suelta al terminar.
+///
+/// El trabajo corre en una tarea suya, y esta solo la espera: si entra en
+/// pánico, el `JoinError` llega aquí y la petición termina `fallida` (con el
+/// mismo camino que cualquier otro fallo) en vez de quedarse para siempre en
+/// curso, ocupando un hueco de `simultaneas`, manteniendo vivo al servidor y
+/// haciendo que `Esperar` conteste `en_curso` eternamente.
 fn lanzar(
     estado: &Estado,
     id: u64,
@@ -1722,16 +1811,43 @@ fn lanzar(
     let estado = estado.clone();
     tokio::spawn(async move {
         let _hueco = hueco;
+        let mut tarea = tokio::spawn({
+            let estado = estado.clone();
+            async move {
+                assert!(
+                    !hay_panico_de_pruebas(&estado).await,
+                    "gancho de pruebas: pánico en el trabajo de una petición"
+                );
+                trabajo.await
+            }
+        });
         let resultado = tokio::select! {
-            resultado = trabajo => resultado,
-            () = cancelar.cancelled() => Err(ErrorPuerta::nuevo(
-                CodigoError::Cancelada,
-                "La petición se canceló.",
-            )),
-            () = tokio::time::sleep(PLAZO_MAXIMO_EJECUCION) => Err(ErrorPuerta::nuevo(
-                CodigoError::PlazoAgotado,
-                "La petición pasó el plazo máximo de MAGI.",
-            )),
+            unido = &mut tarea => unido.unwrap_or_else(|error| {
+                // Sin el contenido del pánico: puede llevar texto del host.
+                warn!(
+                    peticion = id,
+                    panico = error.is_panic(),
+                    "la tarea de una petición de agente terminó sin contestar"
+                );
+                Err(ErrorPuerta::nuevo(
+                    CodigoError::FalloRemoto,
+                    MENSAJE_TRABAJO_INTERRUMPIDO,
+                ))
+            }),
+            () = cancelar.cancelled() => {
+                parar_trabajo(tarea).await;
+                Err(ErrorPuerta::nuevo(
+                    CodigoError::Cancelada,
+                    "La petición se canceló.",
+                ))
+            }
+            () = tokio::time::sleep(PLAZO_MAXIMO_EJECUCION) => {
+                parar_trabajo(tarea).await;
+                Err(ErrorPuerta::nuevo(
+                    CodigoError::PlazoAgotado,
+                    "La petición pasó el plazo máximo de MAGI.",
+                ))
+            }
         };
         terminar_async(&estado, id, desenlace_de(resultado)).await;
     });
@@ -2296,6 +2412,24 @@ pub(super) fn apagar(estado: &mut EstadoServidor) {
     }
 }
 
+impl Peticiones {
+    /// ¿Guarda el servidor, todavía, algún resultado que alguno de esos agentes
+    /// puede pedir con `Esperar`? Cuenta lo terminado hace menos de 10 minutos
+    /// (el tiempo que se guarda) de los agentes dados, que son los de las
+    /// conexiones de la puerta que siguen vivas: el apagado por inactividad no
+    /// los pierde mientras haya alguien que pueda preguntar por ellos. No poda
+    /// nada: mira la hora de cada resultado.
+    #[must_use]
+    pub(super) fn hay_guardadas_de(&self, agentes: impl IntoIterator<Item = i64>) -> bool {
+        let agentes: Vec<i64> = agentes.into_iter().collect();
+        !agentes.is_empty()
+            && self.terminadas.iter().any(|terminada| {
+                terminada.fin.elapsed() <= GUARDA_RESULTADO
+                    && agentes.contains(&terminada.agente_id)
+            })
+    }
+}
+
 /// `CortarAgentes` (la `X`): las pendientes pasan a cortadas y lo que corre se
 /// cancela con su token (se cierra su canal) y pasa a cortada. Devuelve cuántas
 /// pendientes y cuántas en curso. No anota `agentes_cortados` (lo anota el
@@ -2485,33 +2619,31 @@ async fn validar_deliberacion(
     lanzada: &DeliberacionLanzada,
     plan: &PlanDeliberacionAgente,
 ) -> Result<DeliberacionFijada, String> {
-    let lectura = estado.lock().await.lectura.clone();
     let lanzada = lanzada.clone();
     let plan = plan.clone();
-    tokio::task::spawn_blocking(move || {
-        let almacen = lectura
-            .lock()
-            .map_err(|_| "almacén envenenado".to_string())?;
-        let fijada = ejecuciones::validar_deliberacion(&almacen, &lanzada)?;
-        if fijada.registro.accion != plan.accion {
-            return Err(format!(
-                "la deliberación #{} no autoriza esta petición",
-                lanzada.id
-            ));
-        }
-        if fijada.registro.hosts != plan.hosts {
-            return Err(format!(
-                "la deliberación #{} no es de este host",
-                lanzada.id
-            ));
-        }
-        if fijada.registro.snippet_id != plan.snippet_id {
-            return Err(format!(
-                "la deliberación #{} no es de este snippet",
-                lanzada.id
-            ));
-        }
-        Ok(fijada)
+    leer_propia(estado, move |almacen| {
+        let fijada = ejecuciones::validar_deliberacion(almacen, &lanzada);
+        Ok(fijada.and_then(|fijada| {
+            if fijada.registro.accion != plan.accion {
+                return Err(format!(
+                    "la deliberación #{} no autoriza esta petición",
+                    lanzada.id
+                ));
+            }
+            if fijada.registro.hosts != plan.hosts {
+                return Err(format!(
+                    "la deliberación #{} no es de este host",
+                    lanzada.id
+                ));
+            }
+            if fijada.registro.snippet_id != plan.snippet_id {
+                return Err(format!(
+                    "la deliberación #{} no es de este snippet",
+                    lanzada.id
+                ));
+            }
+            Ok(fijada)
+        }))
     })
     .await
     .map_err(|_| "la validación de la deliberación no terminó".to_string())?

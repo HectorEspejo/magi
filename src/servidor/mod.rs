@@ -188,8 +188,9 @@ pub struct EstadoServidor {
     pub termux: Option<Arc<android::TermuxServidor>>,
     /// Conexiones a la puerta para agentes de IA (Fase 18). Su id sale del
     /// mismo contador que el de las ventanas (`siguiente_cliente_id`), pero no
-    /// están en `clientes`: no cuentan como ventana, no reciben difusiones y no
-    /// mantienen vivo al servidor.
+    /// están en `clientes`: no cuentan como ventana, no reciben difusiones y,
+    /// abiertas sin más, no mantienen vivo al servidor (sí lo hacen una llamada
+    /// en vuelo o un resultado guardado para `Esperar`: `puerta_ocupada`).
     pub puertas: HashMap<u32, puerta::ConexionPuerta>,
     /// Lo que la puerta lleva cuenta de todo el servidor (Fase 18): las
     /// conexiones que aún no saludaron, el ritmo de las filas de REGISTRO de
@@ -273,9 +274,45 @@ impl EstadoServidor {
             escritorios: self.escritorios.cuenta(),
             acciones_servicio: self.servicios.cuantas_acciones(),
             tuneles_temporales: tuneles_temporales::cuenta(self),
-            // Peticiones de agente pendientes o en curso (Fase 18).
-            agentes: self.peticiones_agentes.cuenta(),
+            // Peticiones de agente pendientes o en curso y lo que va en vuelo
+            // por la puerta sin estar en ese registro (Fase 18).
+            agentes: self.agentes_en_trabajo(),
         }
+    }
+
+    /// Lo que el servidor custodia de los agentes, para `TrabajoServidor.agentes`:
+    /// las peticiones pendientes o en curso del registro y, si son más, las
+    /// llamadas en trámite de las conexiones de la puerta (`tareas`: las
+    /// lecturas de `estado_host`, `logs`, `leer_fichero`… que no pasan por el
+    /// registro). Es una cota inferior, no una suma: una llamada que espera a
+    /// una petición del registro está en las dos cuentas. Sin ella, `magi
+    /// servidor parar`, `estado` y la sustitución por un servidor nuevo veían
+    /// `agentes = 0` con una lectura en vuelo y no preguntaban.
+    fn agentes_en_trabajo(&self) -> u32 {
+        let en_transito: usize = self
+            .puertas
+            .values()
+            .map(|conexion| conexion.tareas.load(std::sync::atomic::Ordering::SeqCst))
+            .sum();
+        self.peticiones_agentes
+            .cuenta()
+            .max(u32::try_from(en_transito).unwrap_or(u32::MAX))
+    }
+
+    /// ¿Tiene la puerta de agentes algo que el apagado por inactividad no debe
+    /// perder? (a) Llamadas en trámite de alguna conexión (lecturas, la primera
+    /// conexión en frío a un host, una espera): se pierden con el servidor. (b)
+    /// Resultados terminados que `Esperar` aún puede pedir (se guardan 10
+    /// minutos) de un agente que sigue conectado: el servidor nuevo no los
+    /// conoce y el agente no sabría si una orden se ejecutó. Una conexión
+    /// abierta sin nada de eso no mantiene vivo al servidor.
+    pub fn puerta_ocupada(&self) -> bool {
+        self.puertas
+            .values()
+            .any(|conexion| conexion.tareas.load(std::sync::atomic::Ordering::SeqCst) > 0)
+            || self
+                .peticiones_agentes
+                .hay_guardadas_de(self.puertas.values().map(|conexion| conexion.agente_id))
     }
 }
 
@@ -695,7 +732,10 @@ fn es_fallo_de_clave_ajena(error: &anyhow::Error) -> bool {
 /// Apaga el servidor si no hay clientes ni sesiones durante la gracia. Las
 /// transferencias en curso cuentan: cerrar la última ventana no puede dejar a
 /// medias una copia que el usuario encargó. Y un túnel levantado también:
-/// apagarse lo tiraría sin que nadie lo haya pedido.
+/// apagarse lo tiraría sin que nadie lo haya pedido. Y la puerta de agentes: una
+/// llamada suya en vuelo o un resultado que un agente conectado aún puede pedir
+/// con `Esperar` (`EstadoServidor::puerta_ocupada`); una conexión abierta sin más
+/// no cuenta.
 async fn revisar_inactividad(estado: Arc<tokio::sync::Mutex<EstadoServidor>>) {
     let gracia = Duration::from_secs(estado.lock().await.gracia);
     loop {
@@ -723,7 +763,10 @@ async fn revisar_inactividad(estado: Arc<tokio::sync::Mutex<EstadoServidor>>) {
                 || estado_bloqueado.servicios.hay_acciones()
                 // Una petición de agente pendiente o en curso no se pierde por
                 // inactividad (caduca sola o la resuelve la persona).
-                || estado_bloqueado.peticiones_agentes.hay_vivas();
+                || estado_bloqueado.peticiones_agentes.hay_vivas()
+                // Tampoco una llamada de la puerta en vuelo ni un resultado que
+                // un agente conectado aún puede pedir con `Esperar`.
+                || estado_bloqueado.puerta_ocupada();
             if !ocupado {
                 match estado_bloqueado.vacio_desde {
                     None => {

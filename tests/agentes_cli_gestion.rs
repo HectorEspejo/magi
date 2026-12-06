@@ -860,7 +860,16 @@ fn si_la_base_esta_ocupada_cortar_falla_con_uno_sin_dejar_nada_a_medias() {
         errores.contains("no se pudieron retirar los permisos"),
         "{errores}"
     );
-    assert_eq!(texto(&salida.stdout), "Cortado: 0 permisos\n");
+    // La salida estándar dice lo que falló, no «Cortado: 0 permisos» (que se
+    // leería como «no había ninguno vigente» cuando siguen vigentes): quien
+    // redirige la de errores también lo ve.
+    let salida_estandar = texto(&salida.stdout);
+    assert!(
+        salida_estandar.starts_with("NO se retiraron los permisos: "),
+        "{salida_estandar}"
+    );
+    assert!(!salida_estandar.contains("Cortado"), "{salida_estandar}");
+    assert_eq!(salida_estandar.lines().count(), 1, "{salida_estandar}");
     bloqueo.execute_batch("ROLLBACK").unwrap();
     drop(bloqueo);
 
@@ -877,6 +886,39 @@ fn si_la_base_esta_ocupada_cortar_falla_con_uno_sin_dejar_nada_a_medias() {
     let salida = entorno.ejecutar(&["agentes", "cortar"]);
     assert_eq!(salida.status.code(), Some(0), "{salida:?}");
     assert_eq!(texto(&salida.stdout), "Cortado: 3 permisos\n");
+    assert_eq!(esc.vigentes.len(), 3);
+}
+
+/// Regresión (revisión de cierre, cliente[4]): con la base ocupada y un servidor
+/// que sí corta, la salida estándar dice primero que NO se retiraron los
+/// permisos (como `X` en la vista) y, aparte, lo que se cortó en el servidor.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn con_la_base_ocupada_y_un_servidor_que_corta_la_salida_empieza_por_lo_que_fallo() {
+    let entorno = Aislado::nuevo();
+    let esc = escenario_de_corte(&entorno);
+    let antes = entorno.permisos_en_la_base();
+    let _falso = servidor_falso(&entorno, Falso::Hostil);
+
+    let bloqueo = rusqlite::Connection::open(entorno.rutas.base_datos()).unwrap();
+    bloqueo.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let salida = entorno.ejecutar_async(&["agentes", "cortar"]).await;
+    assert_eq!(salida.status.code(), Some(1), "{salida:?}");
+    let estandar = texto(&salida.stdout);
+    assert!(
+        estandar.starts_with("NO se retiraron los permisos: "),
+        "{estandar}"
+    );
+    assert!(
+        estandar
+            .trim_end()
+            .ends_with("· cortado en el servidor: 2 pendientes, 1 en curso"),
+        "lo que sí se cortó en el servidor va aparte: {estandar}"
+    );
+    assert!(!estandar.contains("Cortado: 0 permisos"), "{estandar}");
+    bloqueo.execute_batch("ROLLBACK").unwrap();
+    drop(bloqueo);
+    // Los permisos siguen vigentes: lo que dice la salida es verdad.
+    assert_eq!(entorno.permisos_en_la_base(), antes);
     assert_eq!(esc.vigentes.len(), 3);
 }
 

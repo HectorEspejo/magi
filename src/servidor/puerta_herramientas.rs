@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 
 use crate::agentes::herramientas::{ErrorPuerta, PeticionRemota, RespuestaHerramienta};
-use crate::agentes::protocolo::CodigoError;
+use crate::agentes::protocolo::{ClientePuerta, CodigoError};
 
 use super::conexiones::{conexion_para_canal, ConexionTomada, PoliticaConexion, UsoCanal};
 use super::EstadoServidor;
@@ -81,7 +81,7 @@ pub(super) async fn tomar_conexion(
     .map_err(|motivo| clasificar_error_conexion(&motivo));
     match &resultado {
         Ok(_) => olvidar_fallo(estado, peticion.host.id).await,
-        Err(error) => recordar_fallo(estado, peticion.host.id, error).await,
+        Err(error) => recordar_fallo(estado, peticion.host.id, error, peticion.puerta_id).await,
     }
     resultado
 }
@@ -140,6 +140,17 @@ fn fallo_vigente(
     None
 }
 
+/// ¿Se recuerda este fallo si lo provocó la conexión de la puerta `solicitante`
+/// (`None` si ya no está)? `sin_credenciales` es el de la contraseña del llavero:
+/// solo `magi mcp` la puede aportar. Si el fallo lo provocó `magi agente`, que
+/// nunca tiene llavero (a ella ni se le preguntó), no dice nada de lo que haría
+/// `magi mcp`: recordarlo 30 s se lo serviría a `magi mcp` y a los demás agentes
+/// sin dejarles ni intentarlo. Los demás fallos estables (huella, frase, host que
+/// no responde) no dependen de quién pregunta.
+fn se_recuerda_para(codigo: CodigoError, solicitante: Option<ClientePuerta>) -> bool {
+    codigo != CodigoError::SinCredenciales || solicitante == Some(ClientePuerta::Mcp)
+}
+
 /// Anota un fallo de conexión de `host_id` (si es de los estables). Con más de
 /// 256 anotados se tiran los vencidos: hay una por host del inventario y esto
 /// solo acota lo que un inventario enorme podría acumular.
@@ -177,9 +188,22 @@ pub(super) async fn fallo_reciente(estado: &Estado, host_id: i64) -> Option<Erro
     )
 }
 
-/// Recuerda que la conexión con el host acaba de fallar así.
-pub(super) async fn recordar_fallo(estado: &Estado, host_id: i64, error: &ErrorPuerta) {
+/// Recuerda que la conexión con el host acaba de fallar así, al intentarla la
+/// conexión de la puerta `puerta_id` (ver [`se_recuerda_para`]).
+pub(super) async fn recordar_fallo(
+    estado: &Estado,
+    host_id: i64,
+    error: &ErrorPuerta,
+    puerta_id: u32,
+) {
     let mut bloqueado = estado.lock().await;
+    let solicitante = bloqueado
+        .puertas
+        .get(&puerta_id)
+        .map(|conexion| conexion.cliente);
+    if !se_recuerda_para(error.codigo, solicitante) {
+        return;
+    }
     anotar_fallo(
         &mut bloqueado.puerta_fallos,
         host_id,
@@ -492,6 +516,32 @@ mod pruebas {
             let mut fallos = HashMap::new();
             anotar_fallo(&mut fallos, 1, &error_de(codigo), ahora, TTL_FALLO);
             assert!(fallos.is_empty(), "{codigo:?} no es estable");
+        }
+    }
+
+    #[test]
+    fn sin_credenciales_solo_se_recuerda_si_lo_provoco_magi_mcp() {
+        // El llavero solo lo tiene `magi mcp`: lo que falla porque `magi agente`
+        // no tiene ninguno no se le sirve a `magi mcp` durante 30 s.
+        assert!(se_recuerda_para(
+            CodigoError::SinCredenciales,
+            Some(ClientePuerta::Mcp)
+        ));
+        assert!(!se_recuerda_para(
+            CodigoError::SinCredenciales,
+            Some(ClientePuerta::Cli)
+        ));
+        // Una conexión que ya no está no aportó ninguna contraseña.
+        assert!(!se_recuerda_para(CodigoError::SinCredenciales, None));
+        // Lo demás no depende de quién pregunta.
+        for codigo in [
+            CodigoError::HostInalcanzable,
+            CodigoError::HuellaPendiente,
+            CodigoError::FrasePendiente,
+        ] {
+            for cliente in [Some(ClientePuerta::Mcp), Some(ClientePuerta::Cli), None] {
+                assert!(se_recuerda_para(codigo, cliente), "{codigo:?} {cliente:?}");
+            }
         }
     }
 

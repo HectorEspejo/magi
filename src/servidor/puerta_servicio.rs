@@ -71,7 +71,6 @@
 //! retira la acción en curso en todas las ramas.
 
 use std::collections::BTreeMap;
-use std::sync::PoisonError;
 use std::time::{Duration, Instant};
 
 use serde_json::json;
@@ -94,7 +93,7 @@ use crate::snippets::Snippet;
 
 use super::conexiones::UsoCanal;
 use super::ejecuciones::{self, FinExec, SalidaHost};
-use super::puerta::{invalida, nueva_peticion_id};
+use super::puerta::{invalida, leer_propia, nueva_peticion_id};
 use super::puerta_acciones::{
     PeticionPreparada, PlanPeticion, PlanServicio, PlanSnippet, Solicitud,
 };
@@ -948,10 +947,8 @@ async fn leer_snippet(
     nombre: &str,
     host_id: i64,
 ) -> Result<LecturaSnippet, ErrorPuerta> {
-    let lectura = estado.lock().await.lectura.clone();
     let nombre = nombre.to_string();
-    let hecha = tokio::task::spawn_blocking(move || {
-        let almacen = lectura.lock().unwrap_or_else(PoisonError::into_inner);
+    let hecha = leer_propia(estado, move |almacen| {
         let snippets = almacen.listar_snippets()?;
         let hosts = almacen.listar_hosts()?;
         let grupos = almacen.listar_grupos()?;
@@ -960,23 +957,16 @@ async fn leer_snippet(
             Ok(None) => false,
             Err(_) => true,
         };
-        Ok::<_, anyhow::Error>(LecturaSnippet {
+        Ok(LecturaSnippet {
             snippet: snippet_lanzable(snippets, &hosts, &grupos, &nombre, host_id),
             verificaciones,
         })
     })
     .await;
     match hecha {
-        Ok(Ok(lectura)) => Ok(lectura),
-        Ok(Err(error)) => {
-            warn!("la puerta no pudo leer los snippets: {error:#}");
-            Err(ErrorPuerta::nuevo(
-                CodigoError::FalloRemoto,
-                MENSAJE_LECTURA,
-            ))
-        }
+        Ok(lectura) => Ok(lectura),
         Err(error) => {
-            warn!("la lectura de los snippets de la puerta falló: {error}");
+            warn!("la puerta no pudo leer los snippets: {error:#}");
             Err(ErrorPuerta::nuevo(
                 CodigoError::FalloRemoto,
                 MENSAJE_LECTURA,

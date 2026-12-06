@@ -86,6 +86,10 @@ pub(super) struct PlanEscritura {
     pub con_sudo: bool,
     /// SHA-256 del contenido nuevo, en hexadecimal (lo anota REGISTRO).
     pub sha256_nuevo: String,
+    /// Si el destino ya se sustituyó (la comparten todas las copias del plan: la
+    /// tarea que escribe y el cierre de la petición, que anota en REGISTRO la
+    /// escritura de una petición cortada).
+    pub marca: puerta_escritura::MarcaSustitucion,
 }
 
 /// Lo que hará una orden libre aprobada.

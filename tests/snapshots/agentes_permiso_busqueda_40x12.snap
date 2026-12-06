@@ -3,13 +3,13 @@ source: tests/redimensionado/vistas_r.rs
 ---
 ┌ MAGI · AGENTES ──────────────────────┐
 │┌ DAR PERMISO A claude ──────────────┐│
-││ Nivel      (•) mirar   ( ) operar  ││
 ││            ( ) shell               ││
 ││ Destinos   [ produccion┃ ]         ││
 ││  ▸ [ ] produccion                  ││
 ││  grupo · 3 hosts (1 sin-agentes)   ││
 ││                                    ││
+││ Destino  [ ] produccion  grupo     ││
 ││ espacio marcar   ⇥ campo   ↵ dar   ││
 ││ esc cancelar                       ││
-└└────────────────────────────── 1/13 ┘┘
+└└────────────────────────────── 2/14 ┘┘
  ⇥ bloque  n nuevo  p permiso  ? más

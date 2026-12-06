@@ -26,7 +26,7 @@ source: tests/redimensionado/arnes.rs
 │                                                 │                                                                                                  │                                                 │
 │                                                 │  ACCIÓN: claude pide: ejecutar en web-01                                                         │                                                 │
 │                                                 │  requerida por: agente claude                                                                    │                                                 │
-│                                                 │  v para ver la orden entera                                                                      │                                                 │
+│                                                 │  v para ver la orden entera (obligatorio)                                                        │                                                 │
 │                                                 │  ──────────────────────────────────────────────────────────────────────────────────────────────  │                                                 │
 │                                                 │                  MELCHIOR-1                BALTHASAR-2               CASPER-3                    │                                                 │
 │                                                 │                  salud                     backup<24 h               tests                       │                                                 │

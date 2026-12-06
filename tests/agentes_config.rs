@@ -410,6 +410,7 @@ fn entorno_de_linux() -> EntornoConfig {
         ),
         agente_ssh: Some("/run/user/1000/ssh-agent.socket".into()),
         carpetas_llavero: vec!["/run/user/1000/keyring".into()],
+        sockets_usuario: Vec::new(),
     }
 }
 
@@ -517,6 +518,7 @@ fn los_ajustes_se_ven_con_cualquier_bus_agente_y_llavero() {
             bus_sesion: bus.map(String::from),
             agente_ssh: agente.map(String::from),
             carpetas_llavero: llavero.iter().map(PathBuf::from).collect(),
+            sockets_usuario: Vec::new(),
         };
         let bloque = config_claude::bloque_claude_con(
             "claude",
@@ -698,6 +700,114 @@ fn con_si_rehace_la_clave_y_escribe_el_bloque_de_claude_solo_por_la_salida_estan
     assert!(stderr.contains(&prefijo), "{stderr}");
     // Y no pregunta con --si.
     assert!(!stderr.contains("[s/N]"), "{stderr}");
+}
+
+/// Regresión (revisión de cierre, cliente[3]): el bloque que se genera desde un
+/// shell sin `DBUS_SESSION_BUS_ADDRESS` (ssh, `su`, un servicio) niega el bus de
+/// sesión por defecto si existe, y la salida de errores avisa de que puede estar
+/// incompleto. Con la variable puesta no hay aviso. El bus es un socket de
+/// verdad junto al directorio de ejecución del entorno aislado.
+#[test]
+fn sin_la_variable_del_bus_el_bloque_niega_el_bus_por_defecto_y_avisa_de_que_puede_estar_incompleto(
+) {
+    let (entorno, _claude) = con_claude();
+    let bus = entorno.raiz.join("runtime").join("bus");
+    let _escucha = std::os::unix::net::UnixListener::bind(&bus).expect("bus de prueba");
+
+    // Sin la variable.
+    let salida = entorno.ejecutar(&["agentes", "config", "claude", "claude", "--si"]);
+    assert_eq!(salida.status.code(), Some(0), "{salida:?}");
+    let (stdout, stderr) = (texto(&salida.stdout), texto(&salida.stderr));
+    let ajustes = ajustes_de(&stdout);
+    let denegadas: Vec<String> = ajustes["sandbox"]["filesystem"]["denyRead"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|ruta| ruta.as_str().unwrap().to_string())
+        .collect();
+    assert!(
+        denegadas.contains(&bus.display().to_string()),
+        "falta el bus por defecto {}: {denegadas:?}",
+        bus.display()
+    );
+    assert!(
+        stderr.contains("AVISO: DBUS_SESSION_BUS_ADDRESS"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("puede estar incompleto"), "{stderr}");
+    assert!(stderr.contains(&bus.display().to_string()), "{stderr}");
+    // El aviso va por la salida de errores: la estándar sigue siendo el bloque.
+    assert!(!stdout.contains("AVISO"), "{stdout}");
+    // Y el resumen de siempre sigue siendo lo último que se dice.
+    assert!(
+        stderr
+            .lines()
+            .last()
+            .unwrap()
+            .starts_with("Clave de «claude» rehecha"),
+        "{stderr}"
+    );
+
+    // Con la variable (a su bus de siempre): sin aviso y el mismo bus negado.
+    let direccion = format!("unix:path={}", bus.display());
+    let con = entorno.ejecutar_con(
+        &["agentes", "config", "claude", "claude", "--si"],
+        &[("DBUS_SESSION_BUS_ADDRESS", direccion.as_str())],
+    );
+    assert_eq!(con.status.code(), Some(0), "{con:?}");
+    let stderr = texto(&con.stderr);
+    assert!(!stderr.contains("AVISO"), "{stderr}");
+    let ajustes = ajustes_de(&texto(&con.stdout));
+    let veces = ajustes["sandbox"]["filesystem"]["denyRead"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|ruta| ruta.as_str() == Some(bus.to_str().unwrap()))
+        .count();
+    assert_eq!(veces, 1, "sin duplicados");
+
+    // El bloque genérico no lleva lista de rutas: tampoco aviso.
+    let generica = entorno.ejecutar(&["agentes", "config", "generica", "claude", "--si"]);
+    assert!(!texto(&generica.stderr).contains("AVISO"));
+}
+
+#[test]
+fn el_aviso_del_bloque_sale_con_config_con_y_un_entorno_sin_bus() {
+    let (entorno, _claude) = con_claude();
+    let mut consola = ConsolaDePrueba::nueva(true, vec![]);
+    let mut salida = Vec::new();
+    let codigo = config_con(
+        &entorno.rutas,
+        &para("claude", true, false),
+        &EntornoConfig::vacio(Plataforma::Linux),
+        &mut consola,
+        &mut salida,
+        &claves::generar,
+    );
+    assert_eq!(codigo, 0, "{:?}", consola.avisos);
+    let avisos = consola.avisos.join("\n");
+    assert!(avisos.contains("puede estar incompleto"), "{avisos}");
+    assert!(
+        avisos.contains("No hay bus por defecto que negar"),
+        "{avisos}"
+    );
+    // En macOS no hay D-Bus: ningún aviso.
+    let mut consola = ConsolaDePrueba::nueva(true, vec![]);
+    let mut salida = Vec::new();
+    let codigo = config_con(
+        &entorno.rutas,
+        &para("claude", true, false),
+        &EntornoConfig::vacio(Plataforma::MacOs),
+        &mut consola,
+        &mut salida,
+        &claves::generar,
+    );
+    assert_eq!(codigo, 0, "{:?}", consola.avisos);
+    assert!(
+        !consola.avisos.join("\n").contains("AVISO"),
+        "{:?}",
+        consola.avisos
+    );
 }
 
 #[test]

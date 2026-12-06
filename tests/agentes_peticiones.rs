@@ -2278,6 +2278,153 @@ async fn un_servidor_con_peticiones_de_agentes_cuenta_como_trabajo_y_no_se_apaga
     }
 }
 
+/// servidor[0] (b) de la revisión de cierre: el resultado de lo que aprobó la
+/// persona queda guardado 10 minutos para `Esperar`, pero el servidor se apagaba
+/// a su gracia en cuanto la persona cerraba MAGI, con el agente conectado: el
+/// `Esperar` siguiente llegaba a un servidor nuevo (`peticion_desconocida`) y el
+/// agente no sabía si una orden no idempotente se había ejecutado.
+#[tokio::test]
+async fn el_resultado_guardado_para_esperar_mantiene_vivo_al_servidor_mientras_el_agente_siga_conectado(
+) {
+    let mut banco = Banco::nuevo(NivelAgente::Shell).await;
+    let peticion = banco.pendiente("echo resultado-guardado").await;
+    banco.lista_con(1).await;
+    // La persona la aprueba y, cuando termina, cierra MAGI: el agente aún no ha
+    // pedido el resultado.
+    assert_eq!(
+        banco.aprobar(peticion).await.estado,
+        EstadoPeticion::EnCurso
+    );
+    banco.lista_con(0).await;
+    sin_ventana(&mut banco.escenario).await;
+
+    // Más allá de la gracia (1 s en estas pruebas) y de un ciclo de revisión.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert!(
+        !banco.escenario.tarea_magi.is_finished(),
+        "el servidor se apagó con el resultado guardado y el agente conectado"
+    );
+    // El agente lo recibe cuando vuelve a mirar.
+    match banco.puerta.pedir(esperar_peticion(42, peticion)).await {
+        MensajePuertaServidor::Resultado {
+            estado,
+            texto,
+            codigo_salida,
+            ..
+        } => {
+            assert_eq!(estado, EstadoPeticion::Hecha);
+            assert_eq!(codigo_salida, Some(0));
+            assert!(texto.contains("resultado-guardado"), "{texto}");
+        }
+        otro => panic!("{otro:?}"),
+    }
+
+    // Sin ninguna conexión de la puerta viva y sin trabajo, el servidor sigue
+    // apagándose a su gracia: el resultado guardado ya no lo pide nadie.
+    let mut escenario = banco.escenario;
+    drop(banco.puerta);
+    let fin = tokio::time::timeout(Duration::from_secs(12), &mut escenario.tarea_magi).await;
+    assert!(
+        fin.is_ok(),
+        "sin conexiones de la puerta el servidor debía apagarse a su gracia"
+    );
+}
+
+/// Lo guardado para `Esperar` es de un agente (solo él puede pedirlo): otro agente
+/// conectado no mantiene vivo al servidor por un resultado que no es suyo.
+#[tokio::test]
+async fn el_resultado_guardado_de_un_agente_no_mantiene_vivo_al_servidor_por_otro_agente() {
+    let mut banco = Banco::nuevo(NivelAgente::Shell).await;
+    let peticion = banco.pendiente("echo resultado-ajeno").await;
+    banco.lista_con(1).await;
+    assert_eq!(
+        banco.aprobar(peticion).await.estado,
+        EstadoPeticion::EnCurso
+    );
+    banco.lista_con(0).await;
+    // El agente dueño del resultado se va; se conecta otro, sin nada guardado.
+    let rutas = banco.escenario.rutas().clone();
+    let otro = sembrar(
+        &rutas,
+        "otro",
+        NivelAgente::Mirar,
+        &[banco.escenario.hosts[0]],
+    );
+    let _otra_puerta = Puerta::conectada(&rutas, &otro.clave).await;
+    drop(banco.puerta);
+    sin_ventana(&mut banco.escenario).await;
+
+    let fin = tokio::time::timeout(Duration::from_secs(12), &mut banco.escenario.tarea_magi).await;
+    assert!(
+        fin.is_ok(),
+        "el resultado de otro agente no debía mantener vivo al servidor"
+    );
+}
+
+/// servidor[4] de la revisión de cierre: si el trabajo de una petición entraba
+/// en pánico, su tarea moría sin terminarla y la petición se quedaba para
+/// siempre `en_curso`: agotaba `simultaneas` del agente, mantenía vivo al
+/// servidor y hacía que `Esperar` contestara `en_curso` eternamente.
+#[tokio::test]
+async fn si_el_trabajo_de_una_peticion_entra_en_panico_la_peticion_termina_fallida_y_libera_su_hueco(
+) {
+    let mut config = config_de_pruebas();
+    config.agentes.simultaneas = 1;
+    let mut banco = Banco::con_config(NivelAgente::Shell, config).await;
+    let primera = banco.pendiente("echo panico-uno").await;
+    let segunda = banco.pendiente("echo despues-del-panico").await;
+    banco.lista_con(2).await;
+
+    // El trabajo de la primera entra en pánico al arrancar.
+    magi::servidor::puerta_peticiones::fijar_panico_en_trabajo_de_pruebas(
+        banco.escenario.rutas(),
+        true,
+    );
+    assert_eq!(banco.aprobar(primera).await.estado, EstadoPeticion::EnCurso);
+    // Sale de la lista (ya no está en curso) y el agente la ve fallida.
+    let lista = banco
+        .lista_cuando(|lista| lista.iter().all(|p| p.id != primera))
+        .await;
+    assert_eq!(lista.len(), 1, "queda solo la segunda: {lista:?}");
+    magi::servidor::puerta_peticiones::fijar_panico_en_trabajo_de_pruebas(
+        banco.escenario.rutas(),
+        false,
+    );
+    match banco.hasta_el_final(primera).await {
+        MensajePuertaServidor::Error {
+            codigo, mensaje, ..
+        } => {
+            assert_eq!(codigo, CodigoError::FalloRemoto, "{mensaje}");
+            assert!(mensaje.contains("interrump"), "{mensaje}");
+        }
+        otro => panic!("se esperaba un Error y llegó {otro:?}"),
+    }
+    // REGISTRO la anota con su efecto: fallida, nunca una fila que falte.
+    let cumplida = banco
+        .escenario
+        .hasta(Duration::from_secs(10), |e| {
+            !acciones_con(e, "panico-uno").is_empty()
+        })
+        .await;
+    assert!(cumplida, "{:?}", banco.escenario.registro());
+    let fila = &acciones_con(&banco.escenario, "panico-uno")[0];
+    assert!(
+        fila.contains("aprobación aprobada · fallida · código fallo_remoto"),
+        "{fila}"
+    );
+
+    // El único hueco de ejecución (`simultaneas = 1`) quedó libre: la segunda,
+    // aprobada ahora, corre y termina.
+    assert_eq!(banco.aprobar(segunda).await.estado, EstadoPeticion::EnCurso);
+    match banco.hasta_el_final(segunda).await {
+        MensajePuertaServidor::Resultado { estado, texto, .. } => {
+            assert_eq!(estado, EstadoPeticion::Hecha);
+            assert!(texto.contains("despues-del-panico"), "{texto}");
+        }
+        otro => panic!("{otro:?}"),
+    }
+}
+
 #[tokio::test]
 async fn la_actividad_guarda_lo_que_vio_el_agente_tapado_con_marcas_y_se_pide_aparte() {
     let mut banco = Banco::nuevo(NivelAgente::Shell).await;
@@ -3108,4 +3255,73 @@ async fn x_corta_una_lectura_en_vuelo_y_el_agente_no_recibe_su_resultado() {
         MensajePuertaServidor::Directorio { .. } => {}
         otro => panic!("{otro:?}"),
     }
+}
+
+// ============================================================================
+// Correcciones de la revisión adversarial de cierre: la actividad y las consultas
+// de inventario
+// ============================================================================
+
+/// Las consultas de inventario (`hosts`, `snippets`) llevan el mismo tope que sus
+/// filas de REGISTRO (30 por agente y ventana) también en la actividad: unas
+/// llamadas baratas no sacan del anillo (de 200) lo que sí importa, como lo que
+/// el agente hizo en un host.
+#[tokio::test]
+async fn las_consultas_de_inventario_no_desplazan_la_actividad_real() {
+    let mut banco = Banco::nuevo(NivelAgente::Mirar).await;
+    // Algo real primero: una lectura en el host.
+    let id = banco.siguiente_id();
+    let respuesta = banco
+        .puerta
+        .pedir(MensajePuertaCliente::ListarDirectorio {
+            id,
+            host: "prueba-1".into(),
+            ruta: "/".into(),
+        })
+        .await;
+    assert!(matches!(
+        respuesta,
+        MensajePuertaServidor::Directorio { .. } | MensajePuertaServidor::Error { .. }
+    ));
+    // Y 300 consultas baratas, más de las 200 que caben en el anillo.
+    for _ in 0..150 {
+        let id = banco.siguiente_id();
+        let respuesta = banco.puerta.pedir(MensajePuertaCliente::Hosts { id }).await;
+        assert!(matches!(
+            respuesta,
+            MensajePuertaServidor::ListaHosts { .. }
+        ));
+        let id = banco.siguiente_id();
+        let respuesta = banco
+            .puerta
+            .pedir(MensajePuertaCliente::Snippets { id })
+            .await;
+        assert!(matches!(
+            respuesta,
+            MensajePuertaServidor::ListaSnippets { .. }
+        ));
+    }
+    let de_consulta = |actividad: &[InfoActividadAgente]| {
+        actividad
+            .iter()
+            .filter(|fila| fila.herramienta == "hosts" || fila.herramienta == "snippets")
+            .count()
+    };
+    let cumplida = banco
+        .escenario
+        .hasta(Duration::from_secs(15), |e| {
+            let actividad = ultima_actividad(e);
+            de_consulta(&actividad) == 30
+                && actividad
+                    .iter()
+                    .any(|fila| fila.herramienta == "listar_directorio")
+        })
+        .await;
+    let actividad = ultima_actividad(&banco.escenario);
+    assert!(
+        cumplida,
+        "30 consultas como mucho y lo real sigue en el anillo: {} consultas de {} filas",
+        de_consulta(&actividad),
+        actividad.len()
+    );
 }

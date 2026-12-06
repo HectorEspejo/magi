@@ -24,6 +24,7 @@
 pub mod dialogos;
 
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
@@ -63,6 +64,102 @@ const TOPE_TEXTO: usize = 1024;
 const TOPE_EN_VUELO: usize = 16;
 /// Caracteres que admite el filtro.
 const TOPE_FILTRO: usize = 100;
+
+/// Cuánto se tragan las pulsaciones de escribir tras un cierre que la persona no
+/// pidió: lo que tarda en darse cuenta de que el diálogo ya no está y dejar de
+/// teclear. Cada pulsación tragada la renueva (hasta [`GUARDA_TOPE`]): quien
+/// sigue escribiendo una contraseña o un motivo no ve lo que teclea convertido
+/// en atajos de la vista.
+pub const GUARDA_TRAS_CIERRE: Duration = Duration::from_millis(1500);
+
+/// Lo más que dura la guarda de teclas desde que se arma, por mucho que se siga
+/// pulsando.
+pub const GUARDA_TOPE: Duration = Duration::from_secs(10);
+
+/// La red de seguridad de los cierres que no pide la persona (la petición se
+/// canceló, caducó o la resolvió otra ventana; el servidor cayó o cambió):
+/// durante [`GUARDA_TRAS_CIERRE`] después, las pulsaciones de escribir (letras,
+/// `↵`, `Esc`, borrar, `⇥`) no llegan a la vista Agentes, donde `X` corta todo,
+/// `x` retira un permiso, `D` y `R` abren confirmaciones que aceptan `↵` y `q`
+/// o `Esc` vuelven a la sesión, que las recibiría el shell remoto. El reloj es
+/// un dato (`Instant`), no una espera: las pruebas lo ponen donde quieran.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GuardaDeTeclas {
+    /// Hasta cuándo se tragan las pulsaciones; `None`, ninguna guarda.
+    pub hasta: Option<Instant>,
+    /// Cuándo se armó (el tope se cuenta desde aquí).
+    pub armada_en: Option<Instant>,
+}
+
+impl GuardaDeTeclas {
+    /// Arma la guarda desde `ahora`.
+    pub fn armar(&mut self, ahora: Instant) {
+        self.armada_en = Some(ahora);
+        self.hasta = Some(ahora + GUARDA_TRAS_CIERRE);
+    }
+
+    /// ¿Es una pulsación de escribir? (Las flechas, las teclas de función y lo
+    /// que lleva `Ctrl` no.)
+    fn es_de_escribir(tecla: &KeyEvent) -> bool {
+        !tecla.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(
+                tecla.code,
+                KeyCode::Char(_)
+                    | KeyCode::Enter
+                    | KeyCode::Esc
+                    | KeyCode::Backspace
+                    | KeyCode::Delete
+                    | KeyCode::Tab
+                    | KeyCode::BackTab
+            )
+    }
+
+    /// ¿Se traga esta pulsación en `ahora`? Si sí, la guarda se renueva desde
+    /// ella (sin pasar de [`GUARDA_TOPE`] desde que se armó); si ya venció, se
+    /// desarma.
+    pub fn traga(&mut self, tecla: &KeyEvent, ahora: Instant) -> bool {
+        let Some(hasta) = self.hasta else {
+            return false;
+        };
+        if ahora >= hasta {
+            *self = Self::default();
+            return false;
+        }
+        if !Self::es_de_escribir(tecla) {
+            return false;
+        }
+        self.renovar(ahora, hasta);
+        true
+    }
+
+    /// ¿Se traga un pegado en `ahora`? Lo mismo que una pulsación de escribir.
+    pub fn traga_pegado(&mut self, ahora: Instant) -> bool {
+        let Some(hasta) = self.hasta else {
+            return false;
+        };
+        if ahora >= hasta {
+            *self = Self::default();
+            return false;
+        }
+        self.renovar(ahora, hasta);
+        true
+    }
+
+    /// Renueva la guarda desde `ahora`, sin pasar del tope ni acortarla.
+    fn renovar(&mut self, ahora: Instant, hasta: Instant) {
+        let renovada = ahora + GUARDA_TRAS_CIERRE;
+        let tope = self
+            .armada_en
+            .map_or(renovada, |armada| armada + GUARDA_TOPE);
+        self.hasta = Some(renovada.min(tope).max(hasta));
+    }
+
+    /// ¿Está armada y sin vencer en `ahora`?
+    #[must_use]
+    pub fn activa(&self, ahora: Instant) -> bool {
+        self.hasta.is_some_and(|hasta| ahora < hasta)
+    }
+}
 
 /// Las zonas de la vista, en el orden en que las recorre `Tab`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -213,6 +310,8 @@ pub struct EstadoAgentes {
     pub sin_servidor: bool,
     /// Se está escribiendo el filtro del bloque con el foco.
     pub filtrando: bool,
+    /// La red de seguridad tras un cierre que no pidió la persona.
+    pub guarda: GuardaDeTeclas,
     /// Cómo se hace una clave (solo las pruebas lo cambian).
     #[doc(hidden)]
     pub generador: GeneradorClave,
@@ -243,6 +342,7 @@ impl Default for EstadoAgentes {
             filtros: Default::default(),
             sin_servidor: false,
             filtrando: false,
+            guarda: GuardaDeTeclas::default(),
             generador: claves::generar,
             siguiente_peticion: TRAMO_VISTA,
             salidas: HashMap::new(),
@@ -753,6 +853,9 @@ impl App {
     /// Tras pintar: la primera fila visible de cada lista pasa a ser la que se
     /// pintó, para que la elegida siga a la vista y no queden huecos al final.
     pub(crate) fn sincronizar_agentes(&mut self, disposicion: &Disposicion) {
+        // El detalle de lo que delibera una petición de agente, si es lo que se
+        // acaba de pintar con su orden, su diff o su comando a la vista.
+        self.detalle_visto_tras_pintar(disposicion);
         let inicio = |lista| disposicion.lista(lista).map(|ventana| ventana.inicio);
         if let Some(inicio) = inicio(Lista::AgentesPeticiones) {
             self.agentes.cursor_peticiones.inicio = inicio;
@@ -1035,6 +1138,11 @@ impl App {
 
     /// Una tecla de la vista Agentes.
     pub(crate) fn tecla_agentes(&mut self, tecla: KeyEvent) {
+        // Tras un cierre que la persona no pidió, lo que siga escribiendo (el
+        // resto de una contraseña, de un motivo) no llega a los atajos.
+        if self.agentes.guarda.traga(&tecla, Instant::now()) {
+            return;
+        }
         if self.agentes.filtrando {
             self.tecla_filtro_agentes(tecla);
             return;
@@ -1229,6 +1337,11 @@ impl App {
     pub(crate) fn pegar_en_filtro_agentes(&mut self, texto: &str) -> bool {
         if self.vista != Vista::Agentes || !self.agentes.filtrando {
             return false;
+        }
+        // El pegado de quien seguía escribiendo tras un cierre que no pidió:
+        // se traga con la misma guarda que las teclas.
+        if self.agentes.guarda.traga_pegado(Instant::now()) {
+            return true;
         }
         let mut filtro = self.agentes.filtro_del_bloque().to_string();
         for caracter in texto.chars().filter(|caracter| !caracter.is_control()) {
@@ -1876,6 +1989,83 @@ impl EstadoAgentes {
 #[cfg(test)]
 mod pruebas {
     use super::*;
+
+    fn pulsacion(codigo: KeyCode) -> KeyEvent {
+        KeyEvent::new(codigo, KeyModifiers::NONE)
+    }
+
+    /// La guarda de teclas con un reloj inyectado: sin guarda no traga nada;
+    /// armada, traga lo de escribir durante `GUARDA_TRAS_CIERRE`, se renueva con
+    /// cada pulsación tragada (hasta el tope) y se desarma al vencer.
+    #[test]
+    fn la_guarda_traga_lo_de_escribir_un_rato_y_se_renueva_hasta_el_tope() {
+        let t0 = Instant::now();
+        let mut guarda = GuardaDeTeclas::default();
+        assert!(!guarda.traga(&pulsacion(KeyCode::Char('X')), t0));
+        assert!(!guarda.activa(t0));
+
+        guarda.armar(t0);
+        assert!(guarda.activa(t0));
+        let poco = Duration::from_millis(1);
+        // Lo de escribir se traga; las flechas, las teclas de función y todo lo
+        // que lleva `Ctrl` no.
+        for tecla in [
+            KeyCode::Char('X'),
+            KeyCode::Char('q'),
+            KeyCode::Enter,
+            KeyCode::Esc,
+            KeyCode::Backspace,
+            KeyCode::Tab,
+        ] {
+            assert!(guarda.traga(&pulsacion(tecla), t0 + poco), "{tecla:?}");
+        }
+        for tecla in [KeyCode::Up, KeyCode::Down, KeyCode::PageUp, KeyCode::F(2)] {
+            assert!(!guarda.traga(&pulsacion(tecla), t0 + poco), "{tecla:?}");
+        }
+        let con_control = KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL);
+        assert!(!guarda.traga(&con_control, t0 + poco));
+
+        // Cada pulsación tragada renueva el plazo: quien sigue escribiendo una
+        // contraseña largo rato no la ve convertida en atajos...
+        let mut ahora = t0;
+        for _ in 0..5 {
+            ahora += GUARDA_TRAS_CIERRE - Duration::from_millis(100);
+            assert!(guarda.traga(&pulsacion(KeyCode::Char('a')), ahora));
+        }
+        // ...pero la guarda tiene tope desde que se armó.
+        let mut ahora = t0;
+        let mut tragadas = 0;
+        while guarda.traga(&pulsacion(KeyCode::Char('a')), ahora) {
+            ahora += GUARDA_TRAS_CIERRE - Duration::from_millis(100);
+            tragadas += 1;
+            assert!(tragadas < 1000, "la guarda no tiene tope");
+        }
+        assert!(
+            ahora - t0 <= GUARDA_TOPE + GUARDA_TRAS_CIERRE,
+            "{:?}",
+            ahora - t0
+        );
+        // Vencida, se desarma y deja pasar.
+        assert!(guarda.hasta.is_none());
+        assert!(!guarda.traga(&pulsacion(KeyCode::Char('X')), ahora));
+
+        // Armarla otra vez cuenta desde cero; el pegado se traga igual.
+        let t1 = ahora;
+        guarda.armar(t1);
+        assert!(guarda.traga_pegado(t1 + poco));
+        assert!(!guarda.traga_pegado(t1 + GUARDA_TOPE + GUARDA_TRAS_CIERRE));
+        assert!(!guarda.activa(t1 + GUARDA_TOPE + GUARDA_TRAS_CIERRE));
+    }
+
+    #[test]
+    fn sin_pulsar_nada_la_guarda_vence_en_su_plazo() {
+        let t0 = Instant::now();
+        let mut guarda = GuardaDeTeclas::default();
+        guarda.armar(t0);
+        assert!(guarda.activa(t0 + GUARDA_TRAS_CIERRE - Duration::from_millis(1)));
+        assert!(!guarda.activa(t0 + GUARDA_TRAS_CIERRE));
+        assert!(!guarda.traga(&pulsacion(KeyCode::Char('x')), t0 + GUARDA_TRAS_CIERRE));
+    }
 
     #[test]
     fn el_cursor_sigue_a_su_identidad_y_cae_en_una_vecina() {

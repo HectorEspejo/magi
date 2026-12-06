@@ -2509,3 +2509,26 @@ fn los_dialogos_de_la_vista_no_pisan_una_pregunta_del_servidor() {
     );
     assert!(prueba.texto().contains("claude"));
 }
+
+/// Regresión (revisión de cierre, cliente[0]): la guarda de teclas que arma un
+/// cierre que la persona no pidió traga también lo que se pegue en ese rato (el
+/// resto de lo que seguía escribiendo), con la misma guarda y el mismo reloj.
+#[test]
+fn la_guarda_de_teclas_tambien_traga_el_pegado_hasta_que_vence() {
+    let mut prueba = Prueba::nueva();
+    prueba.abrir_vista();
+    prueba.tecla(KeyCode::Char('/'));
+    assert!(prueba.app.agentes.filtrando);
+    prueba.app.agentes.guarda.armar(Instant::now());
+    prueba.evento(Evento::Pegado("web-01".to_string()));
+    assert_eq!(
+        prueba.app.agentes.filtro_del_bloque(),
+        "",
+        "el pegado durante la guarda no entra"
+    );
+    // Vencida la guarda (el reloj es un dato, sin dormir), el pegado entra.
+    prueba.app.agentes.guarda.hasta = Some(Instant::now() - std::time::Duration::from_secs(1));
+    prueba.evento(Evento::Pegado("web-01".to_string()));
+    assert_eq!(prueba.app.agentes.filtro_del_bloque(), "web-01");
+    assert!(prueba.app.agentes.guarda.hasta.is_none(), "desarmada");
+}

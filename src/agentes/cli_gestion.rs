@@ -976,18 +976,37 @@ pub type PermisosRetirados = Result<usize, String>;
 /// La línea de lo que se cortó, para la salida estándar: «Cortado: 3
 /// permisos, 2 pendientes, 1 en curso». Sin servidor o sin respuesta, solo lo
 /// que se retiró (el motivo va a la salida de errores).
+///
+/// Si **no se pudieron retirar los permisos**, la línea empieza por «NO se
+/// retiraron los permisos: <motivo>», como dice la vista con `X`: quien solo
+/// mira la salida estándar (o redirige la de errores) no debe creer que el
+/// freno de emergencia funcionó cuando los permisos siguen vigentes. Lo que sí
+/// se cortó en el servidor va aparte, detrás.
 #[must_use]
 pub fn texto_del_corte(retirados: &PermisosRetirados, servidor: &ResultadoCorte) -> String {
-    let permisos = match retirados {
-        Ok(permisos) => plural(*permisos, "permiso", "permisos"),
-        Err(_) => "0 permisos".to_string(),
-    };
-    match servidor {
-        Contestacion::Hecho((pendientes, en_curso)) => format!(
-            "Cortado: {permisos}, {}, {en_curso} en curso",
-            plural(*pendientes as usize, "pendiente", "pendientes"),
-        ),
-        Contestacion::SinServidor | Contestacion::NoContesta(_) => format!("Cortado: {permisos}"),
+    match retirados {
+        Ok(permisos) => {
+            let permisos = plural(*permisos, "permiso", "permisos");
+            match servidor {
+                Contestacion::Hecho((pendientes, en_curso)) => format!(
+                    "Cortado: {permisos}, {}, {en_curso} en curso",
+                    plural(*pendientes as usize, "pendiente", "pendientes"),
+                ),
+                Contestacion::SinServidor | Contestacion::NoContesta(_) => {
+                    format!("Cortado: {permisos}")
+                }
+            }
+        }
+        Err(motivo) => {
+            let primera = format!("NO se retiraron los permisos: {}", limpio(motivo));
+            match servidor {
+                Contestacion::Hecho((pendientes, en_curso)) => format!(
+                    "{primera} · cortado en el servidor: {}, {en_curso} en curso",
+                    plural(*pendientes as usize, "pendiente", "pendientes"),
+                ),
+                Contestacion::SinServidor | Contestacion::NoContesta(_) => primera,
+            }
+        }
     }
 }
 
@@ -1402,6 +1421,13 @@ pub fn config_con(
     if generica {
         for linea in CONSEJO_GENERICO {
             consola.avisar(linea);
+        }
+    } else {
+        // Un bloque generado sin la variable del bus puede dejar el llavero al
+        // alcance del agente: se dice aquí, donde la persona lo lee junto al
+        // bloque que va a pegar.
+        for aviso in config_claude::avisos_del_bloque(rutas, entorno) {
+            consola.avisar(&aviso);
         }
     }
     consola.avisar(&format!(
@@ -1848,9 +1874,27 @@ mod pruebas {
             texto_del_corte(&ok, &Contestacion::NoContesta("x".into())),
             "Cortado: 3 permisos"
         );
+        // Con los permisos sin retirar, lo primero es lo que falló (como `X`
+        // en la vista): nunca «Cortado: 0 permisos», que se leería como «no
+        // había ninguno vigentes».
         assert_eq!(
             texto_del_corte(&Err("ocupada".into()), &Contestacion::Hecho((1, 1))),
-            "Cortado: 0 permisos, 1 pendiente, 1 en curso"
+            "NO se retiraron los permisos: ocupada · cortado en el servidor: 1 pendiente, 1 en curso"
+        );
+        assert_eq!(
+            texto_del_corte(&Err("disco lleno".into()), &Contestacion::Hecho((2, 1))),
+            "NO se retiraron los permisos: disco lleno · cortado en el servidor: 2 pendientes, 1 en curso"
+        );
+        assert_eq!(
+            texto_del_corte(&Err("ocupada".into()), &Contestacion::SinServidor),
+            "NO se retiraron los permisos: ocupada"
+        );
+        assert_eq!(
+            texto_del_corte(
+                &Err("ocupada".into()),
+                &Contestacion::NoContesta("x".into())
+            ),
+            "NO se retiraron los permisos: ocupada"
         );
     }
 

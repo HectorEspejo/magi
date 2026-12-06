@@ -1650,6 +1650,118 @@ async fn el_servidor_se_apaga_sin_ventanas_aunque_haya_una_conexion_de_la_puerta
     assert!(!puerta::ruta_puerta(&rutas).exists());
 }
 
+/// El `agentes` que ve quien pregunta al servidor lo que custodia: un cliente
+/// de otra versión de protocolo recibe `VersionIncompatible.trabajo`, que es lo
+/// que miran `magi servidor parar` y la sustitución por un servidor nuevo.
+async fn trabajo_de_agentes(rutas: &Rutas) -> u32 {
+    let mut stream = UnixStream::connect(magi::servidor::ruta_socket(rutas))
+        .await
+        .expect("conectando para preguntar el trabajo");
+    enviar(
+        &mut stream,
+        &MensajeCliente::Hola {
+            version: VERSION_PROTOCOLO + 1,
+            pid: 77,
+        },
+    )
+    .await;
+    let (lectura, _escritura) = stream.into_split();
+    let mut lector = FramedRead::new(lectura, magi::protocolo::codec());
+    let rechazo: MensajeServidor = siguiente_framed(&mut lector).await;
+    match rechazo {
+        MensajeServidor::VersionIncompatible {
+            trabajo: Some(trabajo),
+            ..
+        } => trabajo.agentes,
+        otro => panic!("se esperaba VersionIncompatible con trabajo y llegó {otro:?}"),
+    }
+}
+
+/// servidor[0] de la revisión de cierre: el apagado por inactividad no contaba
+/// la puerta, así que una lectura de más de unos segundos moría con el servidor
+/// (la conexión recibía EOF a los 2 s) en cuanto no quedaba ninguna ventana, que
+/// es lo normal cuando `magi mcp` arranca el servidor para un agente.
+#[tokio::test]
+async fn una_lectura_en_vuelo_de_la_puerta_mantiene_vivo_al_servidor_sin_ventanas() {
+    let mut escenario = escenario_basico(1).await;
+    let rutas = escenario.rutas().clone();
+    let agente = sembrar_en_hosts(&rutas, NivelAgente::Mirar, &[escenario.hosts[0]]);
+    let mut puerta = Puerta::conectada(&rutas, &agente.clave).await;
+    // La lectura tarda cinco veces la gracia del escenario (1 s).
+    con_gancho(
+        &escenario,
+        GanchoPruebas {
+            retardo: Duration::from_millis(5000),
+            ..GanchoPruebas::default()
+        },
+    )
+    .await;
+    puerta.enviar(&listar(1, "prueba-1", "/tmp")).await;
+    // Se va la única ventana con la lectura en marcha.
+    escenario.escritura.shutdown().await.unwrap();
+
+    // Sin la corrección, la conexión recibía EOF a los ~2 s y esto fallaba.
+    let respuesta = puerta.esperar_id(1).await;
+    assert!(
+        matches!(respuesta, MensajePuertaServidor::Directorio { .. }),
+        "la lectura debía contestar con su resultado: {respuesta:?}"
+    );
+
+    // Y acabada la lectura, sin ventanas ni trabajo, el servidor sigue
+    // apagándose a su gracia aunque la conexión de la puerta siga abierta.
+    let fin = tokio::time::timeout(Duration::from_secs(12), &mut escenario.tarea_magi).await;
+    assert!(
+        fin.is_ok(),
+        "sin ventanas ni trabajo el servidor debía apagarse a su gracia"
+    );
+}
+
+/// servidor[0] (c): lo que va en vuelo cuenta para `magi servidor parar`/`estado`
+/// y para la sustitución por un servidor nuevo, que veían `agentes = 0`. Sin
+/// cambiar la forma de `TrabajoServidor` (contrato estable).
+#[tokio::test]
+async fn una_lectura_en_vuelo_cuenta_como_trabajo_de_agentes_para_parar_y_sustituir() {
+    let escenario = escenario_basico(1).await;
+    let rutas = escenario.rutas().clone();
+    let agente = sembrar_en_hosts(&rutas, NivelAgente::Mirar, &[escenario.hosts[0]]);
+    let mut puerta = Puerta::conectada(&rutas, &agente.clave).await;
+    assert_eq!(trabajo_de_agentes(&rutas).await, 0, "sin nada en marcha");
+
+    con_gancho(
+        &escenario,
+        GanchoPruebas {
+            retardo: Duration::from_millis(3000),
+            ..GanchoPruebas::default()
+        },
+    )
+    .await;
+    puerta.enviar(&listar(1, "prueba-1", "/tmp")).await;
+    // La lectura aún no ha terminado: el servidor la cuenta.
+    let fin = Instant::now() + Duration::from_secs(2);
+    let mut vista = 0;
+    while Instant::now() < fin && vista == 0 {
+        vista = trabajo_de_agentes(&rutas).await;
+        if vista == 0 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+    assert_eq!(vista, 1, "una lectura en vuelo es trabajo de agentes");
+
+    // Terminada, deja de contar.
+    let respuesta = puerta.esperar_id(1).await;
+    assert!(
+        matches!(respuesta, MensajePuertaServidor::Directorio { .. }),
+        "{respuesta:?}"
+    );
+    let fin = Instant::now() + Duration::from_secs(2);
+    let mut vista = trabajo_de_agentes(&rutas).await;
+    while vista != 0 && Instant::now() < fin {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        vista = trabajo_de_agentes(&rutas).await;
+    }
+    assert_eq!(vista, 0, "ya terminó");
+}
+
 #[tokio::test]
 async fn la_puerta_y_las_ventanas_conviven_sin_interferir() {
     let mut escenario = escenario(OpcionesEscenario {
@@ -2713,4 +2825,526 @@ async fn la_clave_en_claro_no_esta_en_la_base_ni_en_el_log_ni_en_registro_solo_s
             );
         }
     }
+}
+
+// ============================================================================
+// Correcciones de la revisión adversarial de cierre: aislamiento y límites de
+// la puerta (llavero solo para `magi mcp`, lectura propia, filas de REGISTRO)
+// ============================================================================
+
+/// Un escenario con un host que pide la contraseña del llavero y un agente que
+/// lo ve, listo para probar quién recibe `PideLlavero`.
+async fn escenario_con_llavero() -> (Escenario, Agente) {
+    escenario_con_llavero_y_sftp(false).await
+}
+
+async fn escenario_con_llavero_y_sftp(sftp: bool) -> (Escenario, Agente) {
+    let escenario = escenario(OpcionesEscenario {
+        hosts: 1,
+        sftp,
+        identidad: Some(IdentidadRef::ContrasenaLlavero),
+        ..OpcionesEscenario::default()
+    })
+    .await;
+    let agente = sembrar_en_hosts(escenario.rutas(), NivelAgente::Mirar, &[escenario.hosts[0]]);
+    (escenario, agente)
+}
+
+/// Contesta (o no) a un `PideLlavero` como lo haría el cliente.
+async fn mandar_llavero(puerta: &mut Puerta, peticion: u64, contrasena: Option<&str>) {
+    puerta
+        .enviar(&MensajePuertaCliente::Llavero {
+            peticion,
+            contrasena: contrasena.map(Secreto::nuevo),
+        })
+        .await;
+}
+
+fn servicios_de(id: u64) -> MensajePuertaCliente {
+    MensajePuertaCliente::Servicios {
+        id,
+        host: "prueba-1".into(),
+    }
+}
+
+/// `PideLlavero` solo va a `magi mcp`: a `magi agente` no le sale nada (ni el
+/// usuario del host), y el fallo que provoca no se le recuerda a `magi mcp`.
+#[tokio::test]
+async fn pide_llavero_no_sale_hacia_una_cli_y_su_fallo_no_se_le_sirve_a_mcp() {
+    let (escenario, agente) = escenario_con_llavero().await;
+    let rutas = escenario.rutas().clone();
+
+    // `magi agente` pide algo de ese host.
+    let (mut cli, bienvenida) =
+        Puerta::saludar_con(&rutas, &agente.clave, VERSION_PUERTA, ClientePuerta::Cli).await;
+    assert!(matches!(
+        bienvenida,
+        MensajePuertaServidor::Bienvenida { .. }
+    ));
+    cli.enviar(&servicios_de(1)).await;
+    // Todo lo que le llega, en bruto, hasta su respuesta.
+    let mut llegado = Vec::new();
+    let respuesta = loop {
+        let mensaje = cli.leer().await.expect("la puerta contestó");
+        if id_de_respuesta(&mensaje) == Some(1) {
+            break mensaje;
+        }
+        llegado.push(mensaje);
+    };
+    assert!(
+        llegado.is_empty(),
+        "a magi agente no le sale nada más que su respuesta: {llegado:?}"
+    );
+    let (codigo, mensaje) = error_completo(&respuesta);
+    assert_eq!(codigo, CodigoError::SinCredenciales, "{mensaje}");
+    assert!(!mensaje.contains("usuario1"), "{mensaje}");
+    // Ni después.
+    let despues = cli.escuchar(Duration::from_millis(300)).await;
+    assert!(
+        !format!("{despues:?}").contains("usuario1") && despues.is_empty(),
+        "{despues:?}"
+    );
+
+    // Justo después, `magi mcp` pide lo mismo: SÍ recibe `PideLlavero` (el fallo de
+    // la cli no se recordó) y su contraseña abre la conexión.
+    let mut mcp = Puerta::conectada(&rutas, &agente.clave).await;
+    mcp.enviar(&servicios_de(2)).await;
+    let peticion = match mcp.leer().await.expect("mensaje") {
+        MensajePuertaServidor::PideLlavero {
+            peticion,
+            host,
+            usuario,
+        } => {
+            assert_eq!(host, "prueba-1");
+            assert_eq!(usuario, "usuario1");
+            peticion
+        }
+        otro => panic!("magi mcp debía poder aportar la contraseña del llavero: {otro:?}"),
+    };
+    mandar_llavero(&mut mcp, peticion, Some("secreta")).await;
+    let respuesta = mcp.esperar_id(2).await;
+    assert!(
+        !matches!(
+            respuesta,
+            MensajePuertaServidor::Error {
+                codigo: CodigoError::HostInalcanzable
+                    | CodigoError::SinCredenciales
+                    | CodigoError::HuellaPendiente,
+                ..
+            }
+        ),
+        "la conexión debía abrirse con la contraseña de mcp: {respuesta:?}"
+    );
+}
+
+/// Lo mismo por el canal SFTP (`listar_directorio`, `leer_fichero`): su apertura
+/// también recuerda los fallos de conexión, y el de una cli no vale para mcp.
+#[tokio::test]
+async fn el_fallo_de_llavero_de_una_cli_por_sftp_tampoco_se_le_sirve_a_mcp() {
+    let (escenario, agente) = escenario_con_llavero_y_sftp(true).await;
+    let rutas = escenario.rutas().clone();
+    let (mut cli, _) =
+        Puerta::saludar_con(&rutas, &agente.clave, VERSION_PUERTA, ClientePuerta::Cli).await;
+    let respuesta = cli.pedir(listar(1, "prueba-1", "/")).await;
+    let (codigo, mensaje) = error_completo(&respuesta);
+    assert_eq!(codigo, CodigoError::SinCredenciales, "{mensaje}");
+    let mut mcp = Puerta::conectada(&rutas, &agente.clave).await;
+    mcp.enviar(&listar(2, "prueba-1", "/")).await;
+    let MensajePuertaServidor::PideLlavero { peticion, .. } = mcp.leer().await.expect("mensaje")
+    else {
+        panic!("magi mcp debía poder aportar la contraseña del llavero");
+    };
+    mandar_llavero(&mut mcp, peticion, Some("secreta")).await;
+    let respuesta = mcp.esperar_id(2).await;
+    assert_ne!(
+        id_de_respuesta(&respuesta),
+        None,
+        "debía contestar a su petición"
+    );
+    assert!(
+        !matches!(
+            respuesta,
+            MensajePuertaServidor::Error {
+                codigo: CodigoError::HostInalcanzable
+                    | CodigoError::SinCredenciales
+                    | CodigoError::HuellaPendiente,
+                ..
+            }
+        ),
+        "{respuesta:?}"
+    );
+}
+
+/// Un `Llavero` que una cli contesta a la fuerza (sin que se le haya preguntado
+/// nada) se ignora: ninguna contraseña suya abre una conexión.
+#[tokio::test]
+async fn un_llavero_que_contesta_una_cli_a_la_fuerza_se_ignora() {
+    let (escenario, agente) = escenario_con_llavero().await;
+    let rutas = escenario.rutas().clone();
+    let (mut cli, _) =
+        Puerta::saludar_con(&rutas, &agente.clave, VERSION_PUERTA, ClientePuerta::Cli).await;
+    cli.enviar(&servicios_de(1)).await;
+    // Una cli hostil adivina el id de la solicitud (son números pequeños) y manda
+    // «la contraseña» mientras se tramita su petición: nada debe hacerle caso.
+    let respuesta = loop {
+        for peticion in 1..=30 {
+            mandar_llavero(&mut cli, peticion, Some("secreta")).await;
+        }
+        match tokio::time::timeout(Duration::from_millis(50), cli.lector.next()).await {
+            Ok(Some(Ok(linea))) => {
+                let mensaje: MensajePuertaServidor =
+                    magi::protocolo::decodificar(linea.trim_end()).expect("decodificable");
+                if id_de_respuesta(&mensaje) == Some(1) {
+                    break mensaje;
+                }
+                assert!(
+                    !matches!(mensaje, MensajePuertaServidor::PideLlavero { .. }),
+                    "a una cli no se le pregunta: {mensaje:?}"
+                );
+            }
+            Ok(_) => panic!("la puerta cerró la conexión"),
+            Err(_) => {}
+        }
+    };
+    let (codigo, _) = error_completo(&respuesta);
+    assert_eq!(
+        codigo,
+        CodigoError::SinCredenciales,
+        "la contraseña de una cli no abre nada: {respuesta:?}"
+    );
+    // Y la conexión sigue valiendo para lo demás.
+    assert_eq!(
+        hosts_de(&cli.pedir(MensajePuertaCliente::Hosts { id: 2 }).await),
+        ["prueba-1"]
+    );
+}
+
+/// Los fallos que no dependen de quién pregunta (huella sin aceptar) siguen
+/// recordándose aunque los provoque una cli.
+#[tokio::test]
+async fn un_fallo_de_huella_provocado_por_una_cli_sigue_recordandose() {
+    let escenario = escenario(OpcionesEscenario {
+        hosts: 1,
+        sftp: false,
+        huella_conocida: false,
+        ..OpcionesEscenario::default()
+    })
+    .await;
+    let rutas = escenario.rutas().clone();
+    let agente = sembrar_en_hosts(&rutas, NivelAgente::Mirar, &[escenario.hosts[0]]);
+    let (mut cli, _) =
+        Puerta::saludar_con(&rutas, &agente.clave, VERSION_PUERTA, ClientePuerta::Cli).await;
+    assert_eq!(
+        error_completo(&cli.pedir(servicios_de(1)).await).0,
+        CodigoError::HuellaPendiente
+    );
+    let conexiones = escenario.observado.conexiones();
+    assert_eq!(
+        error_completo(&cli.pedir(servicios_de(2)).await).0,
+        CodigoError::HuellaPendiente
+    );
+    assert_eq!(
+        escenario.observado.conexiones(),
+        conexiones,
+        "el segundo intento no vuelve a llamar al host"
+    );
+}
+
+fn filas_de_herramienta(escenario: &Escenario, herramienta: &str) -> usize {
+    let marca = format!(" · {herramienta} · ");
+    filas(escenario, "agente_accion")
+        .iter()
+        .filter(|fila| fila.contains(&marca))
+        .count()
+}
+
+/// Las consultas de inventario que terminan bien (`hosts`, `snippets`) llevan el
+/// tope de 30 filas por agente y ventana, con un resumen; lo que toca un host se
+/// anota siempre.
+#[tokio::test]
+async fn las_consultas_de_inventario_se_anotan_hasta_30_y_lo_que_toca_un_host_siempre() {
+    let escenario = escenario_basico(1).await;
+    let rutas = escenario.rutas();
+    let agente = sembrar_en_hosts(rutas, NivelAgente::Mirar, &[escenario.hosts[0]]);
+    con_gancho(
+        &escenario,
+        GanchoPruebas {
+            ventana_registro: Duration::from_secs(8),
+            ..GanchoPruebas::default()
+        },
+    )
+    .await;
+    let mut puerta = Puerta::conectada(rutas, &agente.clave).await;
+    // 200 llamadas seguidas (120 a `hosts` y 80 a `snippets`).
+    for id in 1..=120u64 {
+        let respuesta = puerta.pedir(MensajePuertaCliente::Hosts { id }).await;
+        assert_eq!(hosts_de(&respuesta), ["prueba-1"], "siguen respondiendo");
+    }
+    for id in 1001..=1080u64 {
+        let respuesta = puerta.pedir(MensajePuertaCliente::Snippets { id }).await;
+        assert!(matches!(
+            respuesta,
+            MensajePuertaServidor::ListaSnippets { .. }
+        ));
+    }
+    let de_consulta = |escenario: &Escenario| {
+        filas_de_herramienta(escenario, "hosts") + filas_de_herramienta(escenario, "snippets")
+    };
+    assert_eq!(
+        de_consulta(&escenario),
+        30,
+        "como mucho 30 filas por agente y ventana"
+    );
+
+    // Una orden que toca el host después del tope se anota siempre, con su fila.
+    let antes = filas_de_herramienta(&escenario, "listar_directorio");
+    puerta.pedir(listar(5000, "prueba-1", "/")).await;
+    assert_eq!(
+        filas_de_herramienta(&escenario, "listar_directorio"),
+        antes + 1,
+        "lo que toca un host se anota siempre"
+    );
+    puerta.pedir(listar(5001, "prueba-1", "/")).await;
+    assert_eq!(
+        filas_de_herramienta(&escenario, "listar_directorio"),
+        antes + 2
+    );
+
+    // Al terminar la ventana, una sola fila con el recuento exacto.
+    let mut escenario = escenario;
+    let con_resumen = escenario
+        .hasta(Duration::from_secs(20), |e| {
+            filas(e, "agente_accion")
+                .iter()
+                .any(|fila| fila.contains("resumen de consultas de inventario"))
+        })
+        .await;
+    assert!(con_resumen, "{:?}", escenario.registro());
+    let resumenes: Vec<String> = filas(&escenario, "agente_accion")
+        .into_iter()
+        .filter(|fila| fila.contains("resumen de consultas de inventario"))
+        .collect();
+    assert_eq!(resumenes.len(), 1, "{resumenes:?}");
+    assert!(
+        resumenes[0].contains("170 filas más suprimidas"),
+        "{}",
+        resumenes[0]
+    );
+    assert!(resumenes[0].starts_with("agente claude · "));
+    assert_eq!(de_consulta(&escenario), 30, "nada más sale solo");
+    puerta::fijar_gancho_de_pruebas(escenario.rutas(), None);
+}
+
+/// Un fallo de antes de ejecutar (la petición mal formada, que ni toca el host)
+/// lleva el tope de lo que no llegó a ejecutarse: no llena REGISTRO, y su resumen
+/// da el recuento exacto.
+#[tokio::test]
+async fn los_fallos_previos_a_ejecutar_llevan_el_tope_de_lo_no_ejecutado() {
+    let mut escenario = escenario_basico(1).await;
+    let rutas = escenario.rutas().clone();
+    let agente = sembrar_en_hosts(&rutas, NivelAgente::Shell, &[escenario.hosts[0]]);
+    con_gancho(
+        &escenario,
+        GanchoPruebas {
+            ventana_registro: Duration::from_secs(5),
+            ..GanchoPruebas::default()
+        },
+    )
+    .await;
+    let mut puerta = Puerta::conectada(&rutas, &agente.clave).await;
+    // Una acción que no existe: la petición no se puede ni armar.
+    for id in 1..=60u64 {
+        let respuesta = puerta
+            .pedir(MensajePuertaCliente::AccionServicio {
+                id,
+                host: "prueba-1".into(),
+                objetivo: "nginx.service".into(),
+                accion: "borrar-todo".into(),
+            })
+            .await;
+        assert_eq!(
+            error_completo(&respuesta).0,
+            CodigoError::PeticionInvalida,
+            "{respuesta:?}"
+        );
+    }
+    assert_eq!(
+        filas_de_herramienta(&escenario, "accion_servicio"),
+        30,
+        "los fallos previos no se anotan sin tope"
+    );
+    // Lo que sí llega al host se anota siempre.
+    puerta.pedir(listar(100, "prueba-1", "/")).await;
+    assert_eq!(filas_de_herramienta(&escenario, "listar_directorio"), 1);
+    let con_resumen = escenario
+        .hasta(Duration::from_secs(15), |e| {
+            filas(e, "agente_accion")
+                .iter()
+                .any(|fila| fila.contains("resumen de peticiones sin ejecutar"))
+        })
+        .await;
+    assert!(con_resumen, "{:?}", escenario.registro());
+    let resumenes: Vec<String> = filas(&escenario, "agente_accion")
+        .into_iter()
+        .filter(|fila| fila.contains("resumen de peticiones sin ejecutar"))
+        .collect();
+    assert_eq!(resumenes.len(), 1, "{resumenes:?}");
+    assert!(
+        resumenes[0].contains("30 filas más suprimidas"),
+        "{}",
+        resumenes[0]
+    );
+    puerta::fijar_gancho_de_pruebas(escenario.rutas(), None);
+}
+
+// ---- la puerta lee con su propia conexión y con turnos por agente
+
+/// Una ventana que abre o reconecta una pestaña toma `estado.lectura` con el
+/// cerrojo del estado en la mano: la puerta no puede competir por ella. Con ese
+/// cerrojo retenido (como lo tendría ocupado una puerta hostil), la puerta sigue
+/// atendiendo (leer, saludar de nuevo), sin esperar a las ventanas.
+#[tokio::test]
+async fn la_puerta_no_usa_el_cerrojo_de_lectura_de_las_ventanas() {
+    let escenario = escenario_basico(1).await;
+    let rutas = escenario.rutas().clone();
+    let agente = sembrar_en_hosts(&rutas, NivelAgente::Mirar, &[escenario.hosts[0]]);
+    // Gancho antes de la primera conexión: así las pruebas llegan al servidor.
+    con_gancho(&escenario, GanchoPruebas::default()).await;
+    let mut puerta = Puerta::conectada(&rutas, &agente.clave).await;
+    assert_eq!(
+        hosts_de(&puerta.pedir(MensajePuertaCliente::Hosts { id: 1 }).await),
+        ["prueba-1"]
+    );
+
+    let retenida = puerta::retener_lectura_del_servidor_para_pruebas(&rutas)
+        .await
+        .expect("el servidor de pruebas");
+    // Con el cerrojo de las ventanas tomado: la puerta atiende, y saludar (que
+    // lee las fichas) también.
+    let hosts = tokio::time::timeout(
+        Duration::from_secs(5),
+        puerta.pedir(MensajePuertaCliente::Hosts { id: 2 }),
+    )
+    .await
+    .expect("la puerta esperó al cerrojo de lectura de las ventanas");
+    assert_eq!(hosts_de(&hosts), ["prueba-1"]);
+    let nueva = tokio::time::timeout(
+        Duration::from_secs(5),
+        Puerta::saludar(&rutas, &agente.clave),
+    )
+    .await
+    .expect("saludar esperó al cerrojo de lectura de las ventanas");
+    assert!(
+        matches!(nueva.1, MensajePuertaServidor::Bienvenida { .. }),
+        "{:?}",
+        nueva.1
+    );
+    drop(retenida);
+}
+
+/// Y al revés: con la lectura de la puerta ocupada (una puerta hostil), una
+/// ventana sigue abriendo pestañas y listando con normalidad. La petición de la
+/// puerta, mientras, espera su cerrojo, y al soltarlo contesta.
+#[tokio::test]
+async fn una_puerta_con_la_lectura_ocupada_no_para_a_las_ventanas() {
+    let mut escenario = escenario_basico(1).await;
+    let rutas = escenario.rutas().clone();
+    let agente = sembrar_en_hosts(&rutas, NivelAgente::Mirar, &[escenario.hosts[0]]);
+    con_gancho(&escenario, GanchoPruebas::default()).await;
+    let mut puerta = Puerta::conectada(&rutas, &agente.clave).await;
+    assert_eq!(
+        hosts_de(&puerta.pedir(MensajePuertaCliente::Hosts { id: 1 }).await),
+        ["prueba-1"]
+    );
+
+    let retenida = puerta::retener_lectura_de_la_puerta_para_pruebas(&rutas)
+        .await
+        .expect("el servidor de pruebas");
+    puerta.enviar(&MensajePuertaCliente::Hosts { id: 2 }).await;
+    // La ventana: `AbrirSesion` de un host que no existe (toma `estado.lectura`
+    // bajo el cerrojo del estado) y `Listar`, con normalidad.
+    let inicio = Instant::now();
+    escenario
+        .enviar(&MensajeCliente::AbrirSesion {
+            host_id: 987_654,
+            cols: 80,
+            filas: 24,
+            comandos_iniciales: Vec::new(),
+            orden: None,
+            tmux: None,
+        })
+        .await;
+    escenario
+        .esperar(|mensaje| {
+            matches!(
+                mensaje,
+                MensajeServidor::Error { mensaje, .. } if mensaje.as_str() == "el host ya no existe"
+            )
+        })
+        .await;
+    escenario.enviar(&MensajeCliente::Listar).await;
+    escenario
+        .esperar(|mensaje| matches!(mensaje, MensajeServidor::Sesiones { .. }))
+        .await;
+    assert!(
+        inicio.elapsed() < Duration::from_secs(5),
+        "la ventana esperó a la puerta: {:?}",
+        inicio.elapsed()
+    );
+    // La puerta, mientras, sigue esperando su propia lectura.
+    let mientras = puerta.escuchar(Duration::from_millis(300)).await;
+    assert!(mientras.is_empty(), "{mientras:?}");
+    drop(retenida);
+    assert_eq!(hosts_de(&puerta.esperar_id(2).await), ["prueba-1"]);
+}
+
+/// Un agente no tiene más de 4 lecturas a la vez en hilos de bloqueo: las demás
+/// esperan su turno sin ocupar un hilo, aunque lleguen todas juntas.
+#[tokio::test]
+async fn las_lecturas_de_un_agente_no_pasan_de_su_turno() {
+    let escenario = escenario_basico(1).await;
+    let rutas = escenario.rutas().clone();
+    let agente = sembrar_en_hosts(&rutas, NivelAgente::Mirar, &[escenario.hosts[0]]);
+    con_gancho(&escenario, GanchoPruebas::default()).await;
+    let mut puerta = Puerta::conectada(&rutas, &agente.clave).await;
+    puerta.pedir(MensajePuertaCliente::Hosts { id: 1 }).await;
+
+    let retenida = puerta::retener_lectura_de_la_puerta_para_pruebas(&rutas)
+        .await
+        .expect("el servidor de pruebas");
+    // Veinte peticiones a la vez con la lectura ocupada.
+    for id in 100..120u64 {
+        puerta.enviar(&MensajePuertaCliente::Hosts { id }).await;
+    }
+    // Solo cuatro llegan a un hilo de bloqueo a esperar el cerrojo.
+    let fin = Instant::now() + Duration::from_secs(10);
+    let vistas = loop {
+        let vistas = puerta::lecturas_de_la_puerta_para_pruebas(&rutas)
+            .await
+            .expect("el servidor de pruebas");
+        if vistas.0 >= 4 || Instant::now() >= fin {
+            break vistas;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    assert!(
+        vistas.0 >= 4,
+        "ninguna lectura esperaba el cerrojo: {vistas:?}"
+    );
+    // Y se quedan en cuatro: el resto espera su turno, sin hilo.
+    let _ = puerta.escuchar(Duration::from_millis(300)).await;
+    let (ahora, _) = puerta::lecturas_de_la_puerta_para_pruebas(&rutas)
+        .await
+        .unwrap();
+    assert_eq!(ahora, 4, "el resto debía esperar su turno");
+
+    drop(retenida);
+    for id in 100..120u64 {
+        let respuesta = puerta.esperar_id(id).await;
+        assert_eq!(hosts_de(&respuesta), ["prueba-1"]);
+    }
+    let (_, maximo) = puerta::lecturas_de_la_puerta_para_pruebas(&rutas)
+        .await
+        .unwrap();
+    assert_eq!(maximo, 4, "nunca más de cuatro a la vez");
 }

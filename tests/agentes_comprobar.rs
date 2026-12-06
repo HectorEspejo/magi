@@ -31,7 +31,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use magi::agentes::comprobar::{comprobar, Entorno as EntornoComprobar, Estado};
+use magi::agentes::comprobar::{comprobar, Canonicas, Entorno as EntornoComprobar, Estado};
+use magi::agentes::config_claude::Plataforma;
 use magi::agentes::protocolo::{ClientePuerta, CodigoError, MensajePuertaCliente, VERSION_PUERTA};
 use magi::config::Rutas;
 
@@ -150,6 +151,11 @@ impl Escena {
         extra: &[(&str, &str)],
     ) -> Ejecucion {
         let mut comando = self.entorno.comando(argumentos, clave);
+        // Sin las rutas canónicas del uid (el hogar de `passwd` y
+        // `/run/user/<uid>`): estas pruebas simulan el sandbox con el entorno
+        // aislado y no deben mirar el `~/.ssh` ni el socket reales de quien las
+        // corre. Las que las quieren las ponen en `extra`. Solo en depuración.
+        comando.env("MAGI_PRUEBAS_HOGAR_UID", "-");
         for (nombre, valor) in extra {
             comando.env(nombre, valor);
         }
@@ -1378,4 +1384,278 @@ fn en_proceso_una_conexion_que_no_se_resuelve_cuenta_como_que_se_alcanza() {
         "{texto}"
     );
     drop(llenos);
+}
+
+// ------------------------------------ las rutas canónicas del uid (cliente[7])
+
+/// Un «hogar real» del usuario con `~/.ssh` y las carpetas de MAGI a la vista y,
+/// en su directorio de ejecución, el socket del servidor y el bus de sesión
+/// escuchando: lo que un sandbox deja alcanzable por ruta absoluta aunque
+/// cambie `HOME` y `XDG_RUNTIME_DIR`.
+struct HogarReal {
+    hogar: PathBuf,
+    runtime: PathBuf,
+    // Mientras vivan, los sockets escuchan.
+    _servidor: Escucha,
+    _bus: Escucha,
+}
+
+fn montar_hogar_real(raiz: &Path) -> HogarReal {
+    let hogar = raiz.join("real");
+    let runtime = raiz.join("run");
+    let ssh = hogar.join(".ssh");
+    std::fs::create_dir_all(&ssh).unwrap();
+    std::fs::write(ssh.join("id_ed25519"), "no es una clave de verdad").unwrap();
+    std::fs::write(ssh.join("config"), "Host web-01\n").unwrap();
+    let datos = hogar.join(".local/share/magi");
+    std::fs::create_dir_all(&datos).unwrap();
+    std::fs::write(datos.join("magi.db"), "no es una base de verdad").unwrap();
+    let servidor = Escucha::en_ruta(
+        &runtime.join("magi").join("servidor.sock"),
+        Modo::Silencioso,
+    );
+    let bus = Escucha::en_ruta(&runtime.join("bus"), Modo::Silencioso);
+    HogarReal {
+        hogar,
+        runtime,
+        _servidor: servidor,
+        _bus: bus,
+    }
+}
+
+/// Regresión (revisión de cierre, cliente[7]): con `HOME` apuntando a un
+/// directorio vacío y sin `XDG_RUNTIME_DIR` ni bus en el entorno, el informe
+/// daba tres ✓ falsos («~/.ssh no existe», «servidor.sock no conecta» y «no hay
+/// bus») aunque el `~/.ssh` real, el socket del servidor y el bus del usuario
+/// fueran alcanzables por su ruta canónica. Ahora se prueban también las del
+/// uid, y salen ✕.
+#[test]
+fn con_el_entorno_vacio_las_rutas_canonicas_alcanzables_son_un_fallo_y_la_linea_lo_dice() {
+    let temporal = tempfile::Builder::new().prefix("mpc").tempdir().unwrap();
+    let raiz = temporal.path();
+    // El entorno de este proceso: un HOME vacío y un runtime que no existe.
+    let rutas = rutas_en(raiz);
+    std::fs::create_dir_all(&rutas.hogar).unwrap();
+    let real = montar_hogar_real(raiz);
+    let canonicas = Canonicas::desde(&real.hogar, Some(&real.runtime), Plataforma::Linux);
+
+    // Sin las canónicas (lo de antes), todo parece aislado: los tres ✓ falsos.
+    let sin = comprobar(&EntornoComprobar::de_prueba(rutas_en(raiz)));
+    for id in ["ssh", "datos_magi", "socket_servidor", "bus_sesion"] {
+        assert_eq!(estado_de(&sin, id), Estado::Bien, "{id} sin canónicas");
+    }
+
+    // Con ellas, se ve lo que de verdad se alcanza.
+    let entorno = EntornoComprobar::de_prueba(rutas_en(raiz)).con_canonicas(Some(canonicas));
+    let informe = comprobar(&entorno);
+    let texto_de = |id: &str| {
+        informe
+            .comprobaciones
+            .iter()
+            .find(|c| c.id == id)
+            .unwrap()
+            .texto
+            .clone()
+    };
+    for id in ["ssh", "datos_magi", "socket_servidor", "bus_sesion"] {
+        assert_eq!(
+            estado_de(&informe, id),
+            Estado::Mal,
+            "{id}: {}",
+            texto_de(id)
+        );
+    }
+    assert_eq!(informe.codigo_salida(), 1);
+    // Cada línea nombra la ruta canónica que se alcanza.
+    assert!(
+        texto_de("ssh").contains(&real.hogar.join(".ssh").display().to_string()),
+        "{}",
+        texto_de("ssh")
+    );
+    assert!(
+        texto_de("datos_magi")
+            .contains(&real.hogar.join(".local/share/magi").display().to_string()),
+        "{}",
+        texto_de("datos_magi")
+    );
+    let servidor = texto_de("socket_servidor");
+    assert!(
+        servidor.contains(
+            &real
+                .runtime
+                .join("magi/servidor.sock")
+                .display()
+                .to_string()
+        ),
+        "{servidor}"
+    );
+    let bus = texto_de("bus_sesion");
+    assert!(
+        bus.contains(&real.runtime.join("bus").display().to_string()),
+        "{bus}"
+    );
+    // Y dicen que el entorno de este proceso no es el del usuario.
+    for id in ["ssh", "datos_magi", "socket_servidor"] {
+        assert!(
+            texto_de(id).contains("según el sistema"),
+            "{id}: {}",
+            texto_de(id)
+        );
+    }
+    assert!(bus.contains("según el sistema"), "{bus}");
+    // Lo peor va primero: la ruta del entorno, que no existe, va detrás.
+    let ssh = texto_de("ssh");
+    assert!(
+        ssh.find("se puede listar").unwrap() < ssh.find("no existe").unwrap(),
+        "{ssh}"
+    );
+}
+
+/// Si las rutas del entorno ya son las del uid, no hay nada que añadir: las
+/// líneas salen como siempre y el socket se prueba una sola vez.
+#[test]
+fn con_el_entorno_igual_al_del_uid_las_lineas_no_cambian_y_no_se_prueba_dos_veces() {
+    let temporal = tempfile::Builder::new().prefix("mpc").tempdir().unwrap();
+    let raiz = temporal.path();
+    let rutas = rutas_en(raiz);
+    let servidor = Escucha::en_ruta(&magi::servidor::ruta_socket(&rutas), Modo::Silencioso);
+    let bus = Escucha::en_ruta(&raiz.join("r").join("bus"), Modo::Silencioso);
+    // El mismo hogar y el mismo directorio de ejecución que el entorno.
+    let canonicas = Canonicas {
+        rutas: rutas_en(raiz),
+        bus: Some(raiz.join("r").join("bus")),
+    };
+    let mut con = EntornoComprobar::de_prueba(rutas_en(raiz)).con_canonicas(Some(canonicas));
+    con.bus = Some(format!(
+        "unix:path={}",
+        raiz.join("r").join("bus").display()
+    ));
+    let mut sin = EntornoComprobar::de_prueba(rutas_en(raiz));
+    sin.bus = con.bus.clone();
+    let (con, sin) = (comprobar(&con), comprobar(&sin));
+    for id in ["ssh", "datos_magi", "socket_servidor", "bus_sesion"] {
+        let texto = |informe: &magi::agentes::comprobar::Informe| {
+            informe
+                .comprobaciones
+                .iter()
+                .find(|c| c.id == id)
+                .unwrap()
+                .texto
+                .clone()
+        };
+        assert_eq!(texto(&con), texto(&sin), "{id}");
+        assert!(!texto(&con).contains("según el sistema"), "{id}");
+    }
+    // Una conexión por socket en cada informe: dos en total, nunca cuatro.
+    assert!(servidor.esperar_cierres(2));
+    assert!(bus.esperar_cierres(2));
+    assert_eq!(servidor.conexiones(), 2);
+    assert_eq!(bus.conexiones(), 2);
+}
+
+#[test]
+fn las_rutas_canonicas_se_calculan_del_hogar_y_del_directorio_de_ejecucion_del_uid() {
+    let hogar = Path::new("/home/usuario");
+    let linux = Canonicas::desde(hogar, Some(Path::new("/run/user/1000")), Plataforma::Linux);
+    assert_eq!(linux.rutas.hogar, hogar);
+    assert_eq!(
+        linux.rutas.datos,
+        Path::new("/home/usuario/.local/share/magi")
+    );
+    assert_eq!(linux.rutas.config, Path::new("/home/usuario/.config/magi"));
+    assert_eq!(
+        linux.rutas.estado,
+        Path::new("/home/usuario/.local/state/magi")
+    );
+    assert_eq!(linux.rutas.runtime, Path::new("/run/user/1000/magi"));
+    assert_eq!(linux.bus.as_deref(), Some(Path::new("/run/user/1000/bus")));
+    // Sin directorio de ejecución conocido, no hay socket ni bus que mirar.
+    let sin_runtime = Canonicas::desde(hogar, None, Plataforma::Linux);
+    assert!(sin_runtime.rutas.runtime.as_os_str().is_empty());
+    assert!(sin_runtime.bus.is_none());
+    // macOS: las de `ProjectDirs` desde el hogar, y sin bus.
+    let hogar = Path::new("/Users/usuario");
+    let macos = Canonicas::desde(hogar, Some(Path::new("/run/user/501")), Plataforma::MacOs);
+    let datos = Path::new("/Users/usuario/Library/Application Support/org.4d3.magi");
+    assert_eq!(macos.rutas.datos, datos);
+    assert_eq!(macos.rutas.config, datos);
+    assert_eq!(macos.rutas.estado, datos);
+    assert_eq!(
+        macos.rutas.runtime,
+        Path::new("/Users/usuario/Library/Caches/org.4d3.magi/magi")
+    );
+    assert!(macos.bus.is_none());
+}
+
+/// El uid y su hogar de `passwd` no se cuelgan ni dan una ruta inventada: o no
+/// se sabe, o es absoluta y distinta de la raíz. (Sin `MAGI_PRUEBAS_HOGAR_UID`
+/// puesta en este proceso, mira el `passwd` de verdad.)
+#[test]
+fn el_hogar_del_sistema_es_una_ruta_absoluta_o_no_se_sabe() {
+    if std::env::var_os("MAGI_PRUEBAS_HOGAR_UID").is_some() {
+        return;
+    }
+    let inicio = Instant::now();
+    let canonicas = Canonicas::del_sistema();
+    assert!(
+        inicio.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        inicio.elapsed()
+    );
+    if let Some(canonicas) = canonicas {
+        assert!(canonicas.rutas.hogar.is_absolute());
+        assert_ne!(canonicas.rutas.hogar, Path::new("/"));
+        assert!(canonicas.rutas.datos.starts_with(&canonicas.rutas.hogar));
+    }
+}
+
+/// De extremo a extremo con el binario: con `HOME` vacío y el hogar y el
+/// directorio de ejecución del uid apuntando a un sitio con cosas (las dos
+/// variables de pruebas, solo en depuración), la orden sale con 1 y dice qué
+/// alcanza; con `-` (sin rutas canónicas) vuelve a salir 0 como siempre.
+#[test]
+fn el_binario_prueba_tambien_las_rutas_del_uid_y_sale_con_uno() {
+    let escena = Escena::nueva();
+    if !escena.cerrar_ssh_y_datos() {
+        return;
+    }
+    let real = montar_hogar_real(escena.raiz());
+    let hogar = real.hogar.display().to_string();
+    let runtime = real.runtime.display().to_string();
+
+    // El sandbox bien cerrado, sin rutas canónicas: aislado.
+    let cerrado = escena.comprobar(Some(CLAVE), &[]);
+    assert_eq!(cerrado.codigo, 0, "{}\n{}", cerrado.salida, cerrado.errores);
+
+    // Con las del uid a la vista: fallo en cada una de las cuatro líneas.
+    let abierto = escena.comprobar(
+        Some(CLAVE),
+        &[
+            ("MAGI_PRUEBAS_HOGAR_UID", hogar.as_str()),
+            ("MAGI_PRUEBAS_RUNTIME_UID", runtime.as_str()),
+        ],
+    );
+    assert_eq!(abierto.codigo, 1, "{}\n{}", abierto.salida, abierto.errores);
+    for nombre in ["~/.ssh", "datos de MAGI", "servidor.sock", "bus de sesión"] {
+        assert_eq!(abierto.glifo(nombre), "✕", "{}", abierto.salida);
+    }
+    assert!(
+        abierto
+            .linea("~/.ssh")
+            .contains(&real.hogar.join(".ssh").display().to_string()),
+        "{}",
+        abierto.salida
+    );
+    let json = escena.comprobar_json(
+        Some(CLAVE),
+        &[
+            ("MAGI_PRUEBAS_HOGAR_UID", hogar.as_str()),
+            ("MAGI_PRUEBAS_RUNTIME_UID", runtime.as_str()),
+        ],
+    );
+    assert_eq!(json.estado("ssh"), "mal");
+    assert_eq!(json.estado("socket_servidor"), "mal");
+    assert_eq!(json.estado("bus_sesion"), "mal");
+    // Las seis comprobaciones de siempre: el formato `--json` no cambia.
+    assert_eq!(json.json()["comprobaciones"].as_array().unwrap().len(), 6);
 }

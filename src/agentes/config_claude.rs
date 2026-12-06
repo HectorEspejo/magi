@@ -22,9 +22,13 @@
 //!    sin arrancar sin él ni reintentar fuera, `~/.ssh` negado como credencial
 //!    y `filesystem.denyRead` con las carpetas de MAGI (datos, configuración,
 //!    estado y ejecución), el bus de sesión (de `DBUS_SESSION_BUS_ADDRESS`,
-//!    solo si es `unix:path=`), las carpetas de control del llavero (`keyring` y
-//!    `gcr`, solo si existen) y el agente SSH (`SSH_AUTH_SOCK`). Sin duplicados
-//!    y siempre en ese orden.
+//!    solo si es `unix:path=`, y el de por defecto, `<XDG_RUNTIME_DIR>/bus`,
+//!    si existe, esté o no la variable: es donde lo buscan GDBus y `sd-bus`),
+//!    las carpetas de control del llavero (`keyring` y `gcr`, solo si existen)
+//!    y el agente SSH (`SSH_AUTH_SOCK` o, si falta, `ssh-agent.socket` del
+//!    mismo directorio si existe). Sin duplicados y siempre en ese orden. Si el
+//!    bloque se genera sin `DBUS_SESSION_BUS_ADDRESS`, [`avisos_del_bloque`] lo
+//!    dice: el bus podría estar en otra ruta que no se ve desde ahí.
 //! 3. Reiniciar Claude Code y pedir al agente que ejecute `magi agente
 //!    comprobar`.
 //!
@@ -113,6 +117,10 @@ pub struct EntornoConfig {
     /// Las carpetas de control del llavero que existen (de las candidatas de
     /// [`carpetas_de_llavero`]); una que no está aquí no se deniega.
     pub carpetas_llavero: Vec<PathBuf>,
+    /// Los sockets de uso habitual del directorio de ejecución del usuario que
+    /// existen (de los candidatos de [`sockets_de_usuario`]: el bus de sesión
+    /// por defecto y `ssh-agent.socket`); uno que no está aquí no se deniega.
+    pub sockets_usuario: Vec<PathBuf>,
 }
 
 impl EntornoConfig {
@@ -125,6 +133,7 @@ impl EntornoConfig {
             bus_sesion: None,
             agente_ssh: None,
             carpetas_llavero: Vec::new(),
+            sockets_usuario: Vec::new(),
         }
     }
 
@@ -140,6 +149,10 @@ impl EntornoConfig {
             carpetas_llavero: carpetas_de_llavero(rutas, plataforma)
                 .into_iter()
                 .filter(|carpeta| carpeta.is_dir())
+                .collect(),
+            sockets_usuario: sockets_de_usuario(rutas, plataforma)
+                .into_iter()
+                .filter(|socket| socket.exists())
                 .collect(),
         }
     }
@@ -178,6 +191,22 @@ pub fn carpetas_de_llavero(rutas: &Rutas, plataforma: Plataforma) -> Vec<PathBuf
     match (plataforma, runtime_del_usuario(rutas)) {
         (Plataforma::Linux, Some(usuario)) => {
             vec![usuario.join("keyring"), usuario.join("gcr")]
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Los sockets de uso habitual por donde se llega a algo que el agente no debe
+/// tocar, junto al directorio de ejecución del usuario: el bus de sesión por
+/// defecto (`bus`, por donde se llega al llavero del sistema) y
+/// `ssh-agent.socket` (el agente SSH de systemd). Son los candidatos: solo se
+/// deniegan los que existen. Sin la variable `DBUS_SESSION_BUS_ADDRESS`,
+/// GDBus y `sd-bus` usan justo `<XDG_RUNTIME_DIR>/bus`. En macOS no hay ninguno.
+#[must_use]
+pub fn sockets_de_usuario(rutas: &Rutas, plataforma: Plataforma) -> Vec<PathBuf> {
+    match (plataforma, runtime_del_usuario(rutas)) {
+        (Plataforma::Linux, Some(usuario)) => {
+            vec![usuario.join("bus"), usuario.join("ssh-agent.socket")]
         }
         _ => Vec::new(),
     }
@@ -250,8 +279,10 @@ fn rutas_del_bus(direccion: &str) -> Vec<String> {
 
 /// Todo lo que el sandbox no debe poder leer (`filesystem.denyRead`), en este
 /// orden y sin duplicados: las carpetas de MAGI (datos, configuración, estado
-/// y ejecución), el bus de sesión, las carpetas de control del llavero que
-/// existen y el agente SSH.
+/// y ejecución), el bus de sesión (el de `DBUS_SESSION_BUS_ADDRESS` y el de por
+/// defecto del usuario, si existe, aunque la variable falte o apunte a otro
+/// sitio), las carpetas de control del llavero que existen y el agente SSH
+/// (`SSH_AUTH_SOCK` o, si falta, `ssh-agent.socket` si existe).
 #[must_use]
 pub fn rutas_denegadas(rutas: &Rutas, entorno: &EntornoConfig) -> Vec<String> {
     let mut lista: Vec<String> = Vec::new();
@@ -269,15 +300,63 @@ pub fn rutas_denegadas(rutas: &Rutas, entorno: &EntornoConfig) -> Vec<String> {
             anadir(ruta);
         }
     }
+    // El bus de por defecto, esté o no la variable (y apunte donde apunte): sin
+    // ella es el que usan GDBus y `sd-bus`, y con otra sigue ahí para quien lo
+    // pida por su ruta. El agente SSH de systemd, solo si el entorno no dice
+    // cuál es el suyo.
+    let candidatos = sockets_de_usuario(rutas, entorno.plataforma);
+    let existe = |socket: &PathBuf| entorno.sockets_usuario.contains(socket);
+    if let Some(bus) = candidatos.first().filter(|socket| existe(socket)) {
+        anadir(bus.display().to_string());
+    }
     for carpeta in carpetas_de_llavero(rutas, entorno.plataforma) {
         if entorno.carpetas_llavero.contains(&carpeta) {
             anadir(carpeta.display().to_string());
         }
     }
-    if let Some(ruta) = entorno.agente_ssh.as_deref().and_then(ruta_absoluta_valida) {
-        anadir(ruta);
+    match entorno.agente_ssh.as_deref() {
+        Some(ruta) => {
+            if let Some(ruta) = ruta_absoluta_valida(ruta) {
+                anadir(ruta);
+            }
+        }
+        None => {
+            if let Some(agente) = candidatos.get(1).filter(|socket| existe(socket)) {
+                anadir(agente.display().to_string());
+            }
+        }
     }
     lista
+}
+
+/// Lo que hay que decir a la persona sobre el bloque que se acaba de generar:
+/// hoy, que se generó sin `DBUS_SESSION_BUS_ADDRESS` (una shell de `ssh`, de
+/// `su`, de un servicio o de un `tmux` antiguo no la tiene) y que por eso el
+/// bus de sesión podría estar en una ruta que no se ve desde aquí, así que el
+/// bloque puede estar incompleto: el agente alcanzaría el llavero del sistema.
+/// Solo en Linux (macOS no usa D-Bus). Va por la salida de errores de `magi
+/// agentes config`.
+#[must_use]
+pub fn avisos_del_bloque(rutas: &Rutas, entorno: &EntornoConfig) -> Vec<String> {
+    if entorno.plataforma != Plataforma::Linux || entorno.bus_sesion.is_some() {
+        return Vec::new();
+    }
+    let negado = sockets_de_usuario(rutas, entorno.plataforma)
+        .into_iter()
+        .next()
+        .filter(|bus| entorno.sockets_usuario.contains(bus))
+        .map(|bus| bus.display().to_string());
+    let cubierto = match negado {
+        Some(bus) => format!("Se ha negado el bus por defecto ({bus}), pero "),
+        None => "No hay bus por defecto que negar y ".to_string(),
+    };
+    vec![format!(
+        "AVISO: DBUS_SESSION_BUS_ADDRESS no está definida en este shell, así que el bloque \
+         puede estar incompleto. {cubierto}si el bus de sesión está en otra ruta no se ha \
+         podido negar y el agente llegaría al llavero del sistema. Genera el bloque desde una \
+         terminal de tu sesión (donde esa variable exista) y compruébalo con «magi agente \
+         comprobar» desde dentro del sandbox."
+    )]
 }
 
 // --------------------------------------------------------- los ajustes (JSON)
@@ -530,6 +609,7 @@ mod pruebas {
             bus_sesion: Some("unix:path=/run/user/1000/bus".into()),
             agente_ssh: Some("/run/user/1000/ssh-agent.socket".into()),
             carpetas_llavero: vec!["/run/user/1000/keyring".into()],
+            sockets_usuario: Vec::new(),
         }
     }
 
@@ -651,6 +731,102 @@ mod pruebas {
         };
         assert!(carpetas_de_llavero(&reserva, Plataforma::Linux).is_empty());
         assert!(carpetas_de_llavero(&rutas(), Plataforma::MacOs).is_empty());
+    }
+
+    /// Regresión (revisión de cierre, cliente[3]): sin `DBUS_SESSION_BUS_ADDRESS`
+    /// en el entorno de quien genera el bloque, el bus por defecto del usuario
+    /// (`<XDG_RUNTIME_DIR>/bus`) también se niega si existe, y con él el agente
+    /// SSH de systemd si no hay `SSH_AUTH_SOCK`.
+    #[test]
+    fn sin_la_variable_del_bus_se_niega_el_bus_por_defecto_si_existe() {
+        let sin_variable = EntornoConfig {
+            sockets_usuario: vec![
+                "/run/user/1000/bus".into(),
+                "/run/user/1000/ssh-agent.socket".into(),
+            ],
+            ..EntornoConfig::vacio(Plataforma::Linux)
+        };
+        let lista = rutas_denegadas(&rutas(), &sin_variable);
+        assert_eq!(
+            lista,
+            [
+                "/home/usuario/.local/share/magi",
+                "/home/usuario/.config/magi",
+                "/home/usuario/.local/state/magi",
+                "/run/user/1000/magi",
+                "/run/user/1000/bus",
+                "/run/user/1000/ssh-agent.socket",
+            ]
+        );
+        // Lo que no existe no se niega (no está en `sockets_usuario`).
+        let sin_nada = rutas_denegadas(&rutas(), &EntornoConfig::vacio(Plataforma::Linux));
+        assert_eq!(sin_nada.len(), 4, "{sin_nada:?}");
+        // Con la variable apuntando a otro bus, el de por defecto sigue negado.
+        let otro_bus = EntornoConfig {
+            bus_sesion: Some("unix:path=/tmp/dbus-AbCdEf,guid=0123".into()),
+            sockets_usuario: vec!["/run/user/1000/bus".into()],
+            ..EntornoConfig::vacio(Plataforma::Linux)
+        };
+        let lista = rutas_denegadas(&rutas(), &otro_bus);
+        assert!(lista.contains(&"/tmp/dbus-AbCdEf".to_string()), "{lista:?}");
+        assert!(
+            lista.contains(&"/run/user/1000/bus".to_string()),
+            "{lista:?}"
+        );
+        // Con `SSH_AUTH_SOCK` puesto, `ssh-agent.socket` no se añade por su cuenta.
+        let con_agente = EntornoConfig {
+            agente_ssh: Some("/run/user/1000/keyring/ssh".into()),
+            sockets_usuario: vec![
+                "/run/user/1000/bus".into(),
+                "/run/user/1000/ssh-agent.socket".into(),
+            ],
+            ..EntornoConfig::vacio(Plataforma::Linux)
+        };
+        let lista = rutas_denegadas(&rutas(), &con_agente);
+        assert!(!lista.iter().any(|ruta| ruta.ends_with("ssh-agent.socket")));
+        assert!(lista.contains(&"/run/user/1000/keyring/ssh".to_string()));
+        // Con el directorio de ejecución de reserva o en macOS no hay candidatos.
+        let reserva = Rutas {
+            runtime: "/tmp/magi-1000".into(),
+            ..rutas()
+        };
+        assert!(sockets_de_usuario(&reserva, Plataforma::Linux).is_empty());
+        assert!(sockets_de_usuario(&rutas(), Plataforma::MacOs).is_empty());
+    }
+
+    #[test]
+    fn el_aviso_del_bloque_solo_sale_en_linux_y_sin_la_variable_del_bus() {
+        let con_variable = EntornoConfig {
+            bus_sesion: Some("unix:path=/run/user/1000/bus".into()),
+            ..EntornoConfig::vacio(Plataforma::Linux)
+        };
+        assert!(avisos_del_bloque(&rutas(), &con_variable).is_empty());
+        // macOS no usa D-Bus.
+        assert!(
+            avisos_del_bloque(&rutas_de_macos(), &EntornoConfig::vacio(Plataforma::MacOs))
+                .is_empty()
+        );
+        // Sin la variable, y con el bus por defecto a la vista: se dice cuál se negó.
+        let con_bus = EntornoConfig {
+            sockets_usuario: vec!["/run/user/1000/bus".into()],
+            ..EntornoConfig::vacio(Plataforma::Linux)
+        };
+        let avisos = avisos_del_bloque(&rutas(), &con_bus);
+        assert_eq!(avisos.len(), 1);
+        assert!(avisos[0].contains("DBUS_SESSION_BUS_ADDRESS"), "{avisos:?}");
+        assert!(avisos[0].contains("puede estar incompleto"), "{avisos:?}");
+        assert!(
+            avisos[0].contains("Se ha negado el bus por defecto (/run/user/1000/bus)"),
+            "{avisos:?}"
+        );
+        // Sin bus por defecto, el aviso lo dice.
+        let sin_bus = avisos_del_bloque(&rutas(), &EntornoConfig::vacio(Plataforma::Linux));
+        assert!(
+            sin_bus[0].contains("No hay bus por defecto que negar"),
+            "{sin_bus:?}"
+        );
+        // Ninguno lleva una clave ni cosa parecida.
+        assert!(!avisos.concat().contains("magi_ag_"));
     }
 
     #[test]
@@ -947,6 +1123,7 @@ mod pruebas {
             bus_sesion: Some("unix:path=/tmp/a\"b\\c,guid=1".into()),
             agente_ssh: Some("/tmp/\"],\"allowUnsandboxedCommands\":true,\"x\":[\"".into()),
             carpetas_llavero: Vec::new(),
+            sockets_usuario: Vec::new(),
         };
         let bloque = bloque_claude_con("c", &clave(), &rutas(), &hostil);
         let ajustes = ajustes_del_bloque(&bloque);

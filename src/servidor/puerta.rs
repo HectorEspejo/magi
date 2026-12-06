@@ -23,8 +23,9 @@
 //!   `clientes`: no cuenta como ventana, no recibe difusiones ni mantiene vivo
 //!   al servidor.
 //! - **Evaluación** (informe §7.1), en cada petición y leyendo las tablas en el
-//!   momento (nada de cachés; la lectura va por `estado.lectura` dentro de
-//!   `spawn_blocking`): ficha y clave de la sesión (`comprobar_agente`: rehacer
+//!   momento (nada de cachés; la lectura va por la **conexión de lectura propia
+//!   de la puerta**, no por `estado.lectura`, dentro de `spawn_blocking` y con un
+//!   turno por agente: ver [`LecturaPuerta`]): ficha y clave de la sesión (`comprobar_agente`: rehacer
 //!   la clave invalida la conexión en su siguiente petición), permisos
 //!   vigentes, host `ssh` cubierto y sin `sin-agentes`, nivel y rutas.
 //! - **Herramientas.** `hosts` y `snippets` se resuelven aquí, solo con la base
@@ -34,7 +35,8 @@
 //!   ciclo de vida de las peticiones (`puerta_peticiones`): queda pendiente,
 //!   avisa a las ventanas y se ejecuta al aprobarla la persona. `esperar` y
 //!   `cancelar` también son suyos. Toda herramienta que termina deja su fila en
-//!   la actividad (lo que vio el agente, en memoria).
+//!   la actividad (lo que vio el agente, en memoria), con el tope de las
+//!   consultas de inventario que explica el apartado de decisiones.
 //! - **Límites.** Operaciones a la vez por agente (suma de todas sus
 //!   conexiones) = `[agentes] simultaneas`; la que no cabe recibe `ocupado`.
 //!   Ninguna llamada espera más de [`TRAMO_ESPERA_SEG`]. Al cerrarse la
@@ -53,6 +55,12 @@
 //!   conexión no interactiva y el host pide su contraseña, `sesiones::decidir`
 //!   la reenvía a `magi mcp` ([`pedir_llavero`]); la respuesta `Llavero` vuelve
 //!   por [`responder_llavero`]. Huella, frase y contraseña nunca se reenvían.
+//!   **Solo a `magi mcp`** ([`atiende_llavero`]): `magi agente` no tiene llavero,
+//!   así que a ella no sale nada (ni el usuario del host ni el nombre del host de
+//!   salto), el diálogo se descarta como cancelado (`sin_credenciales`, con el
+//!   mensaje de siempre) y un `Llavero` que mande a la fuerza se ignora. Y ese
+//!   fallo no se recuerda 30 s (`puerta_herramientas::se_recuerda_para`): no se
+//!   le sirve a `magi mcp`, que sí podría aportar la contraseña.
 //!
 //! # Decisiones
 //!
@@ -60,6 +68,11 @@
 //!   tardan milisegundos: contarlas haría que un agente con cuatro órdenes
 //!   lentas en marcha no pudiera ni ver sus hosts. Las demás herramientas (las
 //!   que tocan un host) sí cuentan.
+//! - **Lecturas de la base de datos.** La puerta lee con su propia conexión, no
+//!   con la de las ventanas (`estado.lectura`, que varias rutas toman con el
+//!   cerrojo del estado en la mano: una puerta inundada por un agente no fiable
+//!   no debe poder pararlas), y cada agente tiene [`LECTURAS_POR_AGENTE`] lecturas
+//!   a la vez; las demás esperan su turno sin ocupar un hilo.
 //! - **`ocupado` no se anota en REGISTRO** (es control de flujo, no una
 //!   denegación de permiso, y un agente impaciente llenaría el historial).
 //!   Las demás denegaciones de la evaluación sí, salvo las de clave (que van
@@ -68,12 +81,17 @@
 //!   de un minuto (sumando todas sus conexiones). Las que pasan del tope no
 //!   se anotan; al terminar la ventana sale **una** fila de resumen con su
 //!   recuento exacto («N denegaciones suprimidas»), también al apagar el
-//!   servidor. Lo que de verdad se ejecutó (hecho o fallido) se anota siempre.
-//!   Lo mismo vale, con su propia cuenta y su propio resumen («N filas más
-//!   suprimidas»), para las peticiones que el agente pidió y **no llegaron a
+//!   servidor. Lo que de verdad se ejecutó en un host (hecho o fallido) se anota
+//!   siempre. Lo mismo vale, con su propia cuenta y su propio resumen («N filas
+//!   más suprimidas»), para las peticiones que el agente pidió y **no llegaron a
 //!   ejecutarse** (canceladas, caducadas o cortadas sin haber pasado por la
-//!   aprobación): un agente que abre una conexión, deja ocho pendientes y la
-//!   cierra, en bucle, no llena REGISTRO (`anotar_sin_ejecutar`).
+//!   aprobación, y los fallos de antes de ejecutar: `terminar_previo`): un agente
+//!   que abre una conexión, deja ocho pendientes y la cierra, en bucle, no llena
+//!   REGISTRO (`anotar_sin_ejecutar`). Y para las herramientas que terminan bien
+//!   sin tocar ningún host (`hosts` y `snippets`, que solo leen el inventario),
+//!   con otra ventana y otro resumen («resumen de consultas de inventario»): las
+//!   que pasan del tope tampoco entran en la actividad, para que unas llamadas
+//!   baratas no desplacen del anillo lo que sí importa.
 //! - **Marcas de datos** de `hosts` y `snippets`: lo que va a `texto` pasa por
 //!   `salida_para_agente` (saneado, tapado, topes y marcas) con
 //!   `Origen::Inventario`, y lo que va suelto en `datos` (nombres, grupos,
@@ -101,8 +119,9 @@
 //! # REGISTRO
 //!
 //! Por cada herramienta que llega a ejecutarse (hecha o fallida) y por cada
-//! denegación de la evaluación, **después del efecto** y antes de contestar
-//! (`OrdenBd::Barrera`), una fila `agente_accion`:
+//! denegación de la evaluación (con los topes de arriba: denegaciones, lo no
+//! ejecutado y las consultas de inventario), **después del efecto** y antes de
+//! contestar (`OrdenBd::Barrera`), una fila `agente_accion`:
 //!
 //! ```text
 //! agente claude · leer_fichero · nivel mirar · aprobación no_hace_falta ·
@@ -208,6 +227,22 @@ const VENTANA_DENEGACIONES: Duration = Duration::from_secs(60);
 /// ventana que las denegaciones, con su propia cuenta y su propio resumen. Lo que
 /// de verdad se ejecutó no cuenta aquí.
 const MAX_SIN_EJECUTAR_ANOTADAS: u32 = MAX_DENEGACIONES_ANOTADAS;
+/// Filas `agente_accion` de las herramientas que **no tocan ningún host**
+/// (`hosts` y `snippets`, que solo leen el inventario) que se anotan por agente y
+/// ventana: el mismo tope y la misma ventana, con su propia cuenta y su propio
+/// resumen. Lo que toca un host (lecturas, órdenes, escrituras, servicios,
+/// snippets lanzados) se anota siempre. Las que pasan del tope tampoco entran en
+/// la actividad, para que unas llamadas baratas no desplacen del anillo lo que sí
+/// importa.
+const MAX_CONSULTAS_ANOTADAS: u32 = MAX_DENEGACIONES_ANOTADAS;
+/// Lecturas de la base de datos que un mismo agente puede tener en curso a la vez
+/// (evaluar una petición lee el inventario entero): las demás esperan su turno
+/// sin ocupar un hilo. La puerta lee con su propia conexión, así que un agente
+/// que inunde de peticiones no compite con las ventanas, pero sin este tope haría
+/// cola de cientos de hilos de bloqueo detrás de su propio cerrojo.
+const LECTURAS_POR_AGENTE: usize = 4;
+/// Agentes con semáforo de lecturas a la vez antes de tirar los que no se usan.
+const MAX_SEMAFOROS_DE_LECTURA: usize = 64;
 /// Largo máximo (en bytes) del nombre de un host que pide el agente (§7.14).
 const MAX_HOST_BYTES: usize = 255;
 /// Lo que se mira del texto libre de una petición para anotarlo en REGISTRO
@@ -560,6 +595,8 @@ enum ClaseFila {
     /// Peticiones que no llegaron a ejecutarse (canceladas, caducadas o cortadas
     /// antes de la aprobación).
     SinEjecutar,
+    /// Las que terminan bien y no tocan ningún host (`hosts` y `snippets`).
+    Consulta,
 }
 
 #[derive(Debug, Default)]
@@ -568,6 +605,8 @@ struct Ritmo {
     /// Lo mismo, para lo que no llegó a ejecutarse: otra cuenta y otro resumen,
     /// con el mismo mecanismo.
     sin_ejecutar: HashMap<i64, VentanaDenegaciones>,
+    /// Lo mismo, para las consultas de inventario que terminan bien.
+    consultas: HashMap<i64, VentanaDenegaciones>,
     rechazos: [Option<RanuraRechazo>; 4],
     siguiente_generacion: u64,
 }
@@ -682,6 +721,27 @@ impl Ritmo {
         )
     }
 
+    /// Una consulta de inventario más de un agente que terminó bien: con el mismo
+    /// límite, en su propia ventana.
+    fn consulta(
+        &mut self,
+        agente_id: i64,
+        nombre: &str,
+        ahora: Instant,
+        ventana: Duration,
+        maximo: u32,
+    ) -> VeredictoDenegacion {
+        contar_en_ventana(
+            &mut self.consultas,
+            &mut self.siguiente_generacion,
+            agente_id,
+            nombre,
+            ahora,
+            ventana,
+            maximo,
+        )
+    }
+
     /// Cierra la ventana de denegaciones de esa generación.
     fn cerrar_ventana(&mut self, agente_id: i64, generacion: u64) -> Option<(String, u32)> {
         cerrar_ventana_de(&mut self.denegaciones, agente_id, generacion)
@@ -694,6 +754,15 @@ impl Ritmo {
         generacion: u64,
     ) -> Option<(String, u32)> {
         cerrar_ventana_de(&mut self.sin_ejecutar, agente_id, generacion)
+    }
+
+    /// Cierra la ventana de las consultas de inventario de esa generación.
+    fn cerrar_ventana_consulta(
+        &mut self,
+        agente_id: i64,
+        generacion: u64,
+    ) -> Option<(String, u32)> {
+        cerrar_ventana_de(&mut self.consultas, agente_id, generacion)
     }
 
     /// Un rechazo de clave: `Some(n)` si toca anotar la fila (con los `n` que se
@@ -722,13 +791,65 @@ impl Ritmo {
     }
 }
 
+/// La lectura de la base de datos de la puerta: **su propia conexión** (no la
+/// `EstadoServidor.lectura` que usan las ventanas y todo lo demás del servidor) y
+/// un turno por agente.
+///
+/// Por qué: varias rutas del servidor toman `lectura.lock()` (un `Mutex` de la
+/// biblioteca estándar, bloqueante y no justo) con el cerrojo del estado en la
+/// mano. Una puerta con cientos de peticiones por segundo de un agente no fiable
+/// (cada una lee todos los hosts) tendría ese cerrojo siempre ocupado y hecho cola
+/// de hilos, y la ventana que abre o reconecta una pestaña pararía el servidor
+/// entero hasta que le tocara. Con conexión propia, la puerta solo compite
+/// consigo misma; el turno por agente ([`LECTURAS_POR_AGENTE`]) evita que esa cola
+/// propia ocupe cientos de hilos de bloqueo.
+///
+/// La conexión se abre en la primera lectura (en un hilo de bloqueo) y solo se
+/// lee por ella: nadie escribe (la escritura va por el hilo escritor).
+#[derive(Default)]
+struct LecturaPuerta {
+    almacen: std::sync::Mutex<Option<Arc<std::sync::Mutex<Almacen>>>>,
+    turnos: std::sync::Mutex<HashMap<i64, Arc<Semaphore>>>,
+    /// Hilos de bloqueo que ahora mismo leen o esperan el cerrojo de la conexión.
+    en_curso: AtomicUsize,
+    /// El máximo que llegó a haber a la vez (solo para las pruebas).
+    maximo_en_curso: AtomicUsize,
+}
+
+impl std::fmt::Debug for LecturaPuerta {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LecturaPuerta")
+            .field("en_curso", &self.en_curso.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
+}
+
+/// Un hilo de bloqueo dentro de una lectura de la puerta: cuenta mientras vive.
+struct LecturaEnCurso<'a>(&'a AtomicUsize);
+
+impl<'a> LecturaEnCurso<'a> {
+    fn nueva(lectura: &'a LecturaPuerta) -> Self {
+        let ahora = lectura.en_curso.fetch_add(1, Ordering::SeqCst) + 1;
+        lectura.maximo_en_curso.fetch_max(ahora, Ordering::SeqCst);
+        Self(&lectura.en_curso)
+    }
+}
+
+impl Drop for LecturaEnCurso<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// Lo que la puerta cuenta de todo el servidor (vive en
-/// `EstadoServidor.puerta_control`): conexiones sin saludar y el ritmo de lo que
-/// se anota en REGISTRO por culpa de un agente.
+/// `EstadoServidor.puerta_control`): conexiones sin saludar, el ritmo de lo que
+/// se anota en REGISTRO por culpa de un agente y su propia lectura de la base de
+/// datos.
 #[derive(Debug, Default)]
 pub struct ControlPuerta {
     sin_hola: AtomicUsize,
     ritmo: std::sync::Mutex<Ritmo>,
+    lectura: LecturaPuerta,
 }
 
 /// Una conexión que aún no acabó el saludo: cuenta contra [`MAX_SIN_HOLA`] hasta
@@ -755,6 +876,70 @@ impl ControlPuerta {
         self.ritmo.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// La conexión de lectura de la puerta, abierta la primera vez. Bloquea (abre
+    /// el fichero): solo se llama desde un hilo de bloqueo.
+    fn almacen_de_lectura(
+        &self,
+        base: &std::path::Path,
+    ) -> anyhow::Result<Arc<std::sync::Mutex<Almacen>>> {
+        let mut guardado = self
+            .lectura
+            .almacen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(almacen) = guardado.as_ref() {
+            return Ok(almacen.clone());
+        }
+        let abierto = Arc::new(std::sync::Mutex::new(crate::almacen::abrir(base)?));
+        *guardado = Some(abierto.clone());
+        Ok(abierto)
+    }
+
+    /// Espera el turno de lectura de un agente (hasta [`LECTURAS_POR_AGENTE`] a la
+    /// vez; las demás esperan sin ocupar un hilo). `None` solo si el semáforo se
+    /// cerrara, que nunca ocurre: se lee igualmente.
+    async fn turno_de_lectura(&self, agente_id: i64) -> Option<OwnedSemaphorePermit> {
+        let semaforo = {
+            let mut turnos = self
+                .lectura
+                .turnos
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if turnos.len() >= MAX_SEMAFOROS_DE_LECTURA {
+                // Los que nadie espera ni usa ya no hacen falta.
+                turnos.retain(|_, semaforo| Arc::strong_count(semaforo) > 1);
+            }
+            turnos
+                .entry(agente_id)
+                .or_insert_with(|| Arc::new(Semaphore::new(LECTURAS_POR_AGENTE)))
+                .clone()
+        };
+        semaforo.acquire_owned().await.ok()
+    }
+
+    /// Lee la base de datos con la conexión propia de la puerta, en un hilo de
+    /// bloqueo y, si se da el agente, con su turno. Nunca toma `estado.lectura`.
+    async fn leer_en_bloqueo<T: Send + 'static>(
+        self: &Arc<Self>,
+        base: std::path::PathBuf,
+        agente_id: Option<i64>,
+        trabajo: impl FnOnce(&Almacen) -> anyhow::Result<T> + Send + 'static,
+    ) -> anyhow::Result<T> {
+        let _turno = match agente_id {
+            Some(agente_id) => self.turno_de_lectura(agente_id).await,
+            None => None,
+        };
+        let control = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let _en_curso = LecturaEnCurso::nueva(&control.lectura);
+            let almacen = control.almacen_de_lectura(&base)?;
+            let almacen = almacen.lock().unwrap_or_else(PoisonError::into_inner);
+            trabajo(&almacen)
+        })
+        .await
+        .map_err(|error| anyhow::anyhow!("la tarea de lectura de la puerta falló: {error}"))?
+    }
+
     /// Las suprimidas que quedan por contar, de todas las ventanas abiertas (al
     /// apagar el servidor, para no perder el recuento).
     fn vaciar_resumenes(&self) -> Vec<(String, u32)> {
@@ -770,6 +955,16 @@ impl ControlPuerta {
     fn vaciar_resumenes_sin_ejecutar(&self) -> Vec<(String, u32)> {
         self.ritmo()
             .sin_ejecutar
+            .drain()
+            .filter(|(_, ventana)| ventana.suprimidas > 0)
+            .map(|(_, ventana)| (ventana.nombre, ventana.suprimidas))
+            .collect()
+    }
+
+    /// Lo mismo para las consultas de inventario.
+    fn vaciar_resumenes_consulta(&self) -> Vec<(String, u32)> {
+        self.ritmo()
+            .consultas
             .drain()
             .filter(|(_, ventana)| ventana.suprimidas > 0)
             .map(|(_, ventana)| (ventana.nombre, ventana.suprimidas))
@@ -872,6 +1067,95 @@ fn marca_de(rutas: &Rutas) -> Option<Arc<AtomicUsize>> {
         .unwrap_or_else(PoisonError::into_inner)
         .get(&dir_puerta(rutas))
         .cloned()
+}
+
+// ---- retención de los cerrojos de lectura (pruebas)
+
+/// El estado de cada servidor con gancho, por el directorio de su puerta: solo
+/// para que las pruebas puedan retener sus cerrojos de lectura. Débil: no
+/// mantiene vivo nada. Solo se rellena si hay algún gancho (nunca en producción).
+static ESTADOS_DE_PRUEBAS: LazyLock<
+    std::sync::Mutex<HashMap<PathBuf, std::sync::Weak<tokio::sync::Mutex<EstadoServidor>>>>,
+> = LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+fn registrar_estado_de_pruebas(rutas: &Rutas, estado: &Estado) {
+    if !HAY_GANCHOS.load(Ordering::Relaxed) {
+        return;
+    }
+    ESTADOS_DE_PRUEBAS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(dir_puerta(rutas), Arc::downgrade(estado));
+}
+
+fn estado_de_pruebas(rutas: &Rutas) -> Option<Estado> {
+    ESTADOS_DE_PRUEBAS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&dir_puerta(rutas))
+        .and_then(std::sync::Weak::upgrade)
+}
+
+/// Un cerrojo de lectura retenido por una prueba: mientras viva, nadie más lo
+/// toma. Al soltarlo (o al caer la prueba) se libera.
+#[doc(hidden)]
+pub struct RetencionDeLectura {
+    _soltar: std::sync::mpsc::Sender<()>,
+}
+
+/// Retiene en un hilo propio el cerrojo del almacén dado hasta que se suelte la
+/// retención, y vuelve cuando ya lo tiene tomado.
+async fn retener(almacen: Arc<std::sync::Mutex<Almacen>>) -> RetencionDeLectura {
+    let (tx_soltar, rx_soltar) = std::sync::mpsc::channel::<()>();
+    let (tx_listo, rx_listo) = tokio::sync::oneshot::channel::<()>();
+    std::thread::spawn(move || {
+        let _guardia = almacen.lock().unwrap_or_else(PoisonError::into_inner);
+        let _ = tx_listo.send(());
+        // Hasta que caiga la `RetencionDeLectura` (el emisor).
+        let _ = rx_soltar.recv();
+    });
+    let _ = tokio::time::timeout(Duration::from_secs(10), rx_listo).await;
+    RetencionDeLectura { _soltar: tx_soltar }
+}
+
+/// Gancho de pruebas (`#[doc(hidden)]`): retiene el cerrojo de `estado.lectura`,
+/// el que toman las ventanas (`abrir_sesion`, `reconectar`...). Hace falta que
+/// haya un gancho fijado antes de la primera conexión a la puerta del servidor.
+#[doc(hidden)]
+pub async fn retener_lectura_del_servidor_para_pruebas(
+    rutas: &Rutas,
+) -> Option<RetencionDeLectura> {
+    let estado = estado_de_pruebas(rutas)?;
+    let lectura = estado.lock().await.lectura.clone();
+    Some(retener(lectura).await)
+}
+
+/// Gancho de pruebas (`#[doc(hidden)]`): retiene el cerrojo de la conexión de
+/// lectura propia de la puerta.
+#[doc(hidden)]
+pub async fn retener_lectura_de_la_puerta_para_pruebas(
+    rutas: &Rutas,
+) -> Option<RetencionDeLectura> {
+    let estado = estado_de_pruebas(rutas)?;
+    let (control, base) = datos_de_lectura(&estado).await;
+    let almacen = tokio::task::spawn_blocking(move || control.almacen_de_lectura(&base))
+        .await
+        .ok()?
+        .ok()?;
+    Some(retener(almacen).await)
+}
+
+/// Gancho de pruebas (`#[doc(hidden)]`): hilos de lectura de la puerta que hay
+/// ahora (leyendo o esperando el cerrojo de su conexión) y el máximo que hubo a la
+/// vez.
+#[doc(hidden)]
+pub async fn lecturas_de_la_puerta_para_pruebas(rutas: &Rutas) -> Option<(usize, usize)> {
+    let estado = estado_de_pruebas(rutas)?;
+    let control = estado.lock().await.puerta_control.clone();
+    Some((
+        control.lectura.en_curso.load(Ordering::SeqCst),
+        control.lectura.maximo_en_curso.load(Ordering::SeqCst),
+    ))
 }
 
 pub(super) fn gancho_de(rutas: &Rutas) -> Option<GanchoPruebas> {
@@ -992,6 +1276,14 @@ pub(super) async fn cerrar(estado: &Estado, rutas: &Rutas) {
                 &nombre,
                 suprimidas,
                 ClaseFila::SinEjecutar,
+            );
+        }
+        for (nombre, suprimidas) in estado_bloqueado.puerta_control.vaciar_resumenes_consulta() {
+            encolar_resumen(
+                &estado_bloqueado.bd,
+                &nombre,
+                suprimidas,
+                ClaseFila::Consulta,
             );
         }
     }
@@ -1147,6 +1439,7 @@ pub(super) async fn tarea_conexion(stream: UnixStream, estado: Estado) {
         return;
     };
     let gancho = gancho_de(&rutas);
+    registrar_estado_de_pruebas(&rutas, &estado);
     let pid_del_par = super::pid_del_par(&stream);
     let (lectura, escritura) = stream.into_split();
     let mut entrada = FramedRead::new(lectura, crate::protocolo::codec());
@@ -1278,7 +1571,18 @@ pub(super) async fn tarea_conexion(stream: UnixStream, estado: Estado) {
                 peticion,
                 contrasena,
             }) => {
-                responder_llavero(&estado, puerta_id, peticion, contrasena).await;
+                // Solo `magi mcp` tiene llavero: a `magi agente` no se le
+                // preguntó nada, y lo que conteste a la fuerza se ignora (la
+                // contraseña se borra al soltarla).
+                if cliente == ClientePuerta::Mcp {
+                    responder_llavero(&estado, puerta_id, peticion, contrasena).await;
+                } else {
+                    debug!(
+                        puerta = puerta_id,
+                        "Llavero de una conexión sin llavero: se ignora"
+                    );
+                    drop(contrasena);
+                }
             }
             Ok(mensaje) => {
                 let id = id_de(&mensaje);
@@ -1380,24 +1684,15 @@ async fn admitir(
 
     // La ficha: se compara contra todas, sin cortar al primer acierto.
     let hash = claves::hash_de(clave);
-    let lectura = estado.lock().await.lectura.clone();
-    let fichas = tokio::task::spawn_blocking(move || {
-        let almacen = lectura.lock().unwrap_or_else(PoisonError::into_inner);
-        almacen.listar_agentes()
-    })
-    .await;
+    // Por la lectura propia de la puerta, no por la del resto del servidor.
+    let (control, base) = datos_de_lectura(estado).await;
+    let fichas = control
+        .leer_en_bloqueo(base, None, |almacen| almacen.listar_agentes())
+        .await;
     let fichas = match fichas {
-        Ok(Ok(fichas)) => fichas,
-        Ok(Err(error)) => {
-            warn!("la puerta no pudo leer las fichas de agente: {error}");
-            rechazar(
-                CodigoError::FalloRemoto,
-                "MAGI no pudo leer su base de datos. Inténtalo de nuevo en un momento.",
-            );
-            return None;
-        }
+        Ok(fichas) => fichas,
         Err(error) => {
-            warn!("la lectura de fichas de la puerta falló: {error}");
+            warn!("la puerta no pudo leer las fichas de agente: {error:#}");
             rechazar(
                 CodigoError::FalloRemoto,
                 "MAGI no pudo leer su base de datos. Inténtalo de nuevo en un momento.",
@@ -1552,10 +1847,24 @@ fn texto_cliente(cliente: ClientePuerta) -> &'static str {
 
 // --------------------------------------------------------------- llavero
 
+/// ¿Atiende la conexión de la puerta `puerta_id` el llavero? Solo `magi mcp`: es
+/// quien tiene el llavero de la persona. `magi agente` (la línea de órdenes) no
+/// lo toca nunca (D480), así que ni se le pregunta (el usuario del host y el
+/// nombre del host de salto no salen hacia ella) ni se le acepta una contraseña.
+/// Una conexión que ya no está tampoco.
+pub(super) fn atiende_llavero(estado: &EstadoServidor, puerta_id: u32) -> bool {
+    estado
+        .puertas
+        .get(&puerta_id)
+        .is_some_and(|conexion| conexion.cliente == ClientePuerta::Mcp)
+}
+
 /// Reenvía a la conexión de la puerta la petición de contraseña del llavero
-/// para un host: lo único que se le reenvía de los diálogos de conexión.
+/// para un host: lo único que se le reenvía de los diálogos de conexión, y solo a
+/// `magi mcp` ([`atiende_llavero`]).
 /// `peticion` es el id de la solicitud de conexión (el de `pendientes`).
-/// Devuelve `false` si la conexión ya no está o el mensaje no es de llavero.
+/// Devuelve `false` si la conexión ya no está, no atiende el llavero o el mensaje
+/// no es de llavero.
 pub(super) fn pedir_llavero(
     estado: &EstadoServidor,
     puerta_id: u32,
@@ -1565,6 +1874,9 @@ pub(super) fn pedir_llavero(
     let crate::protocolo::MensajeServidor::PideLlavero { host, usuario, .. } = mensaje else {
         return false;
     };
+    if !atiende_llavero(estado, puerta_id) {
+        return false;
+    }
     let Some(conexion) = estado.puertas.get(&puerta_id) else {
         return false;
     };
@@ -1833,35 +2145,52 @@ fn leer_almacen(
     })
 }
 
-/// Lee las tablas en el momento, sin bloquear el runtime y sin escribir.
+/// El control de la puerta y la ruta de la base de datos, para leer sin tener el
+/// estado del servidor bloqueado durante la lectura.
+async fn datos_de_lectura(estado: &Estado) -> (Arc<ControlPuerta>, std::path::PathBuf) {
+    let estado_bloqueado = estado.lock().await;
+    (
+        estado_bloqueado.puerta_control.clone(),
+        estado_bloqueado.rutas.base_datos(),
+    )
+}
+
+/// Lee las tablas en el momento, sin bloquear el runtime y sin escribir. Por la
+/// conexión de lectura **propia de la puerta** y con el turno del agente
+/// ([`LecturaPuerta`]): nunca toma `estado.lectura`, que usan las ventanas.
 pub(super) async fn leer(
     estado: &Estado,
     agente_id: i64,
     necesita: Necesita,
 ) -> Result<Lectura, ErrorPuerta> {
-    let lectura = estado.lock().await.lectura.clone();
-    let hecha = tokio::task::spawn_blocking(move || {
-        let almacen = lectura.lock().unwrap_or_else(PoisonError::into_inner);
-        leer_almacen(&almacen, agente_id, necesita)
-    })
-    .await;
-    let error_lectura = || {
-        ErrorPuerta::nuevo(
-            CodigoError::FalloRemoto,
-            "MAGI no pudo leer su base de datos. Inténtalo de nuevo en un momento.",
-        )
-    };
+    let (control, base) = datos_de_lectura(estado).await;
+    let hecha = control
+        .leer_en_bloqueo(base, Some(agente_id), move |almacen| {
+            leer_almacen(almacen, agente_id, necesita)
+        })
+        .await;
     match hecha {
-        Ok(Ok(lectura)) => Ok(lectura),
-        Ok(Err(error)) => {
-            warn!("la puerta no pudo leer el almacén: {error:#}");
-            Err(error_lectura())
-        }
+        Ok(lectura) => Ok(lectura),
         Err(error) => {
-            warn!("la lectura del almacén de la puerta falló: {error}");
-            Err(error_lectura())
+            warn!("la puerta no pudo leer el almacén: {error:#}");
+            Err(ErrorPuerta::nuevo(
+                CodigoError::FalloRemoto,
+                "MAGI no pudo leer su base de datos. Inténtalo de nuevo en un momento.",
+            ))
         }
     }
+}
+
+/// Lo mismo para lo que no son las lecturas de las herramientas (snippets,
+/// verificaciones previas, deliberaciones): por la conexión de lectura propia de
+/// la puerta, sin turno de agente, y nunca por `estado.lectura`, que usan las
+/// ventanas. Lo acotan ya el hueco de `simultaneas` y las pendientes del agente.
+pub(super) async fn leer_propia<T: Send + 'static>(
+    estado: &Estado,
+    trabajo: impl FnOnce(&Almacen) -> anyhow::Result<T> + Send + 'static,
+) -> anyhow::Result<T> {
+    let (control, base) = datos_de_lectura(estado).await;
+    control.leer_en_bloqueo(base, None, trabajo).await
 }
 
 /// Una petición que no pasó la evaluación.
@@ -3002,13 +3331,61 @@ pub(super) struct Terminada<'a> {
     pub(super) resultado: Result<RespuestaHerramienta, ErrorPuerta>,
 }
 
+/// Cuánto se anota de una herramienta que terminó.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Anotacion {
+    /// Siempre: lo que de verdad se ejecutó en un host es la auditoría de lo que
+    /// el agente hizo en los hosts de la persona.
+    Siempre,
+    /// Con el tope de ritmo de su clase (30 filas por agente y ventana, y un
+    /// resumen): lo que no ejecutó nada en ningún host y un agente podría repetir
+    /// sin coste.
+    Limitada(ClaseFila),
+}
+
 /// Anota la acción (hecha o fallida), espera a que esté escrita y arma la
-/// respuesta. Va por este camino todo lo que se ejecutó.
+/// respuesta. Va por este camino todo lo que se ejecutó. Las que no tocan ningún
+/// host (`hosts` y `snippets`) llevan el tope de ritmo de las consultas; las
+/// demás se anotan siempre.
 pub(super) async fn terminar(
     estado: &Estado,
     id: u64,
     datos: &DatosConexion,
     terminada: Terminada<'_>,
+) -> MensajePuertaServidor {
+    let anotacion = match terminada.admision.herramienta {
+        Herramienta::Hosts | Herramienta::Snippets => Anotacion::Limitada(ClaseFila::Consulta),
+        _ => Anotacion::Siempre,
+    };
+    terminar_con(estado, id, datos, terminada, anotacion).await
+}
+
+/// Un fallo de **antes** de ejecutar (la petición mal formada o la preparación en
+/// el host, antes de pedir aprobación): no llegó a hacer nada, y un agente puede
+/// repetirlo sin coste, así que lleva el tope de ritmo de lo que no llegó a
+/// ejecutarse (30 filas por agente y ventana, y un resumen).
+pub(super) async fn terminar_previo(
+    estado: &Estado,
+    id: u64,
+    datos: &DatosConexion,
+    terminada: Terminada<'_>,
+) -> MensajePuertaServidor {
+    terminar_con(
+        estado,
+        id,
+        datos,
+        terminada,
+        Anotacion::Limitada(ClaseFila::SinEjecutar),
+    )
+    .await
+}
+
+async fn terminar_con(
+    estado: &Estado,
+    id: u64,
+    datos: &DatosConexion,
+    terminada: Terminada<'_>,
+    anotacion: Anotacion,
 ) -> MensajePuertaServidor {
     let Terminada {
         admision,
@@ -3036,10 +3413,20 @@ pub(super) async fn terminar(
             0,
         ),
     };
+    // ¿Toca anotarla? Lo limitado, hasta el tope de su ventana; lo que se calla ni
+    // deja fila ni entra en la actividad (un agente no desplaza del anillo lo que
+    // sí importa con llamadas baratas): su recuento sale en la fila de resumen.
+    let anotar = match anotacion {
+        Anotacion::Siempre => true,
+        Anotacion::Limitada(clase) => {
+            let veredicto = veredicto_de_ritmo(datos, clase);
+            aplicar_veredicto(estado, datos, veredicto, clase).await
+        }
+    };
     // La actividad (lo que vio el agente, en memoria) y el id de la petición,
     // el mismo que lleva el `Resultado` de `ejecutar` y que sirve a la vista
     // Agentes para pedir su salida.
-    let peticion = {
+    let peticion = if anotar {
         let mut estado_bloqueado = estado.lock().await;
         peticiones::registrar_simple(
             &mut estado_bloqueado,
@@ -3050,28 +3437,32 @@ pub(super) async fn terminar(
             &resultado,
             inicio.elapsed(),
         )
+    } else {
+        0
     };
-    anotar_accion(
-        estado,
-        &datos.agente,
-        host_id,
-        ok,
-        Registro {
-            herramienta: nombre_herramienta(admision.herramienta),
-            host: host_pedido,
-            objetivo,
-            nivel: admision.nivel,
-            aprobacion: "no_hace_falta",
-            estado: estado_texto,
-            codigo,
-            ms: inicio.elapsed().as_millis(),
-            bytes,
-            tapados,
-            sudo: None,
-            escritura: None,
-        },
-    )
-    .await;
+    if anotar {
+        anotar_accion(
+            estado,
+            &datos.agente,
+            host_id,
+            ok,
+            Registro {
+                herramienta: nombre_herramienta(admision.herramienta),
+                host: host_pedido,
+                objetivo,
+                nivel: admision.nivel,
+                aprobacion: "no_hace_falta",
+                estado: estado_texto,
+                codigo,
+                ms: inicio.elapsed().as_millis(),
+                bytes,
+                tapados,
+                sudo: None,
+                escritura: None,
+            },
+        )
+        .await;
+    }
     match resultado {
         Ok(respuesta) => mensaje_de_respuesta(id, peticion, admision.herramienta, respuesta),
         Err(error) => error_con_id(id, &error),
@@ -3135,34 +3526,63 @@ async fn denegar(
     error_con_id(id, &denegacion.error)
 }
 
-/// La fila de una denegación, con el límite por agente: hasta
-/// [`MAX_DENEGACIONES_ANOTADAS`] por ventana; las demás se cuentan y, al terminar
-/// la ventana, una sola fila de resumen da su recuento exacto. Lo que de verdad
-/// se ejecutó no pasa por aquí: se anota siempre.
-async fn anotar_denegacion(
-    estado: &Estado,
-    datos: &DatosConexion,
-    host_id: Option<i64>,
-    registro: Registro,
-) {
-    let ventana = gancho_de(&datos.rutas)
+/// La ventana de las filas de REGISTRO por agente: el minuto de siempre o, en las
+/// pruebas, la que fije su gancho.
+fn ventana_de_registro(rutas: &Rutas) -> Duration {
+    gancho_de(rutas)
         .map(|gancho| gancho.ventana_registro)
         .filter(|ventana| !ventana.is_zero())
-        .unwrap_or(VENTANA_DENEGACIONES);
-    let veredicto = datos.control.ritmo().denegacion(
-        datos.agente_id,
-        &datos.agente,
-        Instant::now(),
-        ventana,
-        MAX_DENEGACIONES_ANOTADAS,
-    );
+        .unwrap_or(VENTANA_DENEGACIONES)
+}
+
+/// Cuenta una fila más de esa clase para el agente de la conexión y dice qué
+/// hacer con ella.
+fn veredicto_de_ritmo(datos: &DatosConexion, clase: ClaseFila) -> VeredictoDenegacion {
+    let ventana = ventana_de_registro(&datos.rutas);
+    let ahora = Instant::now();
+    let mut ritmo = datos.control.ritmo();
+    match clase {
+        ClaseFila::Denegacion => ritmo.denegacion(
+            datos.agente_id,
+            &datos.agente,
+            ahora,
+            ventana,
+            MAX_DENEGACIONES_ANOTADAS,
+        ),
+        ClaseFila::SinEjecutar => ritmo.sin_ejecutar(
+            datos.agente_id,
+            &datos.agente,
+            ahora,
+            ventana,
+            MAX_SIN_EJECUTAR_ANOTADAS,
+        ),
+        ClaseFila::Consulta => ritmo.consulta(
+            datos.agente_id,
+            &datos.agente,
+            ahora,
+            ventana,
+            MAX_CONSULTAS_ANOTADAS,
+        ),
+    }
+}
+
+/// Aplica el veredicto de una ventana de ritmo: si toca anotar la fila, anota
+/// antes el resumen de la ventana anterior que nadie cerró; si se calla, programa
+/// el resumen de la ventana si es la primera que se calla. `true` si hay que
+/// anotar la fila.
+async fn aplicar_veredicto(
+    estado: &Estado,
+    datos: &DatosConexion,
+    veredicto: VeredictoDenegacion,
+    clase: ClaseFila,
+) -> bool {
     match veredicto {
         VeredictoDenegacion::Anotar { resumen_previo } => {
             if let Some(suprimidas) = resumen_previo {
                 let bd = estado.lock().await.bd.clone();
-                encolar_resumen(&bd, &datos.agente, suprimidas, ClaseFila::Denegacion);
+                encolar_resumen(&bd, &datos.agente, suprimidas, clase);
             }
-            anotar_accion(estado, &datos.agente, host_id, false, registro).await;
+            true
         }
         VeredictoDenegacion::Suprimir { programar_resumen } => {
             if let Some((generacion, falta)) = programar_resumen {
@@ -3173,10 +3593,27 @@ async fn anotar_denegacion(
                     datos.agente_id,
                     generacion,
                     falta,
-                    ClaseFila::Denegacion,
+                    clase,
                 );
             }
+            false
         }
+    }
+}
+
+/// La fila de una denegación, con el límite por agente: hasta
+/// [`MAX_DENEGACIONES_ANOTADAS`] por ventana; las demás se cuentan y, al terminar
+/// la ventana, una sola fila de resumen da su recuento exacto. Lo que de verdad
+/// se ejecutó no pasa por aquí: se anota siempre.
+async fn anotar_denegacion(
+    estado: &Estado,
+    datos: &DatosConexion,
+    host_id: Option<i64>,
+    registro: Registro,
+) {
+    let veredicto = veredicto_de_ritmo(datos, ClaseFila::Denegacion);
+    if aplicar_veredicto(estado, datos, veredicto, ClaseFila::Denegacion).await {
+        anotar_accion(estado, &datos.agente, host_id, false, registro).await;
     }
 }
 
@@ -3195,10 +3632,7 @@ pub(super) fn anotar_sin_ejecutar(
     host_id: Option<i64>,
     registro: &Registro,
 ) {
-    let ventana = gancho_de(&estado.rutas)
-        .map(|gancho| gancho.ventana_registro)
-        .filter(|ventana| !ventana.is_zero())
-        .unwrap_or(VENTANA_DENEGACIONES);
+    let ventana = ventana_de_registro(&estado.rutas);
     let veredicto = estado.puerta_control.ritmo().sin_ejecutar(
         agente_id,
         agente,
@@ -3246,6 +3680,7 @@ fn programar_resumen_de(
             match clase {
                 ClaseFila::Denegacion => ritmo.cerrar_ventana(agente_id, generacion),
                 ClaseFila::SinEjecutar => ritmo.cerrar_ventana_sin_ejecutar(agente_id, generacion),
+                ClaseFila::Consulta => ritmo.cerrar_ventana_consulta(agente_id, generacion),
             }
         };
         if let Some((nombre, suprimidas)) = cerrada {
@@ -3270,6 +3705,14 @@ fn detalle_resumen_sin_ejecutar(agente: &str, suprimidas: u32) -> String {
     )
 }
 
+/// La fila de resumen de las consultas de inventario que no se anotaron una a una.
+fn detalle_resumen_consulta(agente: &str, suprimidas: u32) -> String {
+    format!(
+        "agente {agente} · resumen de consultas de inventario · {suprimidas} filas más \
+         suprimidas (más de {MAX_CONSULTAS_ANOTADAS} filas por minuto)"
+    )
+}
+
 /// Encola la fila de resumen de una clase (sin esperar a que esté escrita).
 fn encolar_resumen(
     bd: &std::sync::mpsc::Sender<OrdenBd>,
@@ -3280,6 +3723,7 @@ fn encolar_resumen(
     let detalle = match clase {
         ClaseFila::Denegacion => detalle_resumen(agente, suprimidas),
         ClaseFila::SinEjecutar => detalle_resumen_sin_ejecutar(agente, suprimidas),
+        ClaseFila::Consulta => detalle_resumen_consulta(agente, suprimidas),
     };
     let _ = bd.send(OrdenBd::Anotar {
         tipo: crate::registro::AGENTE_ACCION.to_string(),
@@ -4709,6 +5153,144 @@ mod pruebas {
         assert!(fila.starts_with("agente claude · resumen de peticiones sin ejecutar"));
         assert!(fila.contains("3 filas más suprimidas"), "{fila}");
         assert!(!fila.contains("denegaciones"), "{fila}");
+    }
+
+    /// Las consultas de inventario que terminan bien llevan su propia ventana y su
+    /// propio resumen: ni tapan a las denegaciones ni a lo no ejecutado, ni se
+    /// mezclan con ellas.
+    #[test]
+    fn las_consultas_de_inventario_tienen_su_propia_ventana_y_su_propio_resumen() {
+        let mut ritmo = Ritmo::default();
+        let t0 = Instant::now();
+        let ventana = Duration::from_secs(60);
+        for _ in 0..MAX_CONSULTAS_ANOTADAS {
+            assert_eq!(
+                ritmo.consulta(1, "claude", t0, ventana, MAX_CONSULTAS_ANOTADAS),
+                VeredictoDenegacion::Anotar {
+                    resumen_previo: None
+                }
+            );
+        }
+        let VeredictoDenegacion::Suprimir {
+            programar_resumen: Some((generacion, falta)),
+        } = ritmo.consulta(
+            1,
+            "claude",
+            t0 + Duration::from_secs(5),
+            ventana,
+            MAX_CONSULTAS_ANOTADAS,
+        )
+        else {
+            panic!("se esperaba suprimir con resumen");
+        };
+        assert_eq!(falta, Duration::from_secs(55));
+        for _ in 0..169 {
+            assert_eq!(
+                ritmo.consulta(1, "claude", t0, ventana, MAX_CONSULTAS_ANOTADAS),
+                VeredictoDenegacion::Suprimir {
+                    programar_resumen: None
+                }
+            );
+        }
+        // Las denegaciones y lo no ejecutado del mismo agente, con la cuenta intacta;
+        // y otro agente, la suya.
+        assert!(matches!(
+            ritmo.denegacion(1, "claude", t0, ventana, 30),
+            VeredictoDenegacion::Anotar { .. }
+        ));
+        assert!(matches!(
+            ritmo.sin_ejecutar(1, "claude", t0, ventana, 30),
+            VeredictoDenegacion::Anotar { .. }
+        ));
+        assert!(matches!(
+            ritmo.consulta(2, "otro", t0, ventana, MAX_CONSULTAS_ANOTADAS),
+            VeredictoDenegacion::Anotar { .. }
+        ));
+        // Solo la generación de su ventana cierra el resumen, una vez, con el
+        // recuento exacto (la 31 y las 169 siguientes).
+        assert!(ritmo.cerrar_ventana(1, generacion).is_none());
+        assert!(ritmo.cerrar_ventana_sin_ejecutar(1, generacion).is_none());
+        assert_eq!(ritmo.cerrar_ventana_consulta(1, generacion + 9), None);
+        assert_eq!(
+            ritmo.cerrar_ventana_consulta(1, generacion),
+            Some(("claude".to_string(), 170))
+        );
+        assert_eq!(ritmo.cerrar_ventana_consulta(1, generacion), None);
+    }
+
+    #[test]
+    fn al_apagar_tambien_se_recogen_las_suprimidas_de_las_consultas() {
+        let control = ControlPuerta::default();
+        let t0 = Instant::now();
+        for _ in 0..(MAX_CONSULTAS_ANOTADAS + 7) {
+            control.ritmo().consulta(
+                1,
+                "claude",
+                t0,
+                Duration::from_secs(60),
+                MAX_CONSULTAS_ANOTADAS,
+            );
+        }
+        assert!(control.vaciar_resumenes().is_empty());
+        assert!(control.vaciar_resumenes_sin_ejecutar().is_empty());
+        assert_eq!(
+            control.vaciar_resumenes_consulta(),
+            vec![("claude".to_string(), 7)]
+        );
+        assert!(control.vaciar_resumenes_consulta().is_empty());
+        let fila = detalle_resumen_consulta("claude", 7);
+        assert!(fila.starts_with("agente claude · resumen de consultas de inventario"));
+        assert!(fila.contains("7 filas más suprimidas"), "{fila}");
+        assert!(!fila.contains("denegaciones"), "{fila}");
+    }
+
+    /// El turno de lectura de un agente es suyo: cuatro a la vez, la quinta
+    /// espera, y lo que usa otro agente no le quita turnos.
+    #[tokio::test]
+    async fn el_turno_de_lectura_es_por_agente_y_de_cuatro_a_la_vez() {
+        let control = ControlPuerta::default();
+        let mut turnos = Vec::new();
+        for _ in 0..LECTURAS_POR_AGENTE {
+            turnos.push(control.turno_de_lectura(1).await.expect("hay turno"));
+        }
+        // La quinta del mismo agente espera…
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), control.turno_de_lectura(1))
+                .await
+                .is_err(),
+            "la quinta lectura debía esperar su turno"
+        );
+        // …otro agente no espera…
+        assert!(
+            tokio::time::timeout(Duration::from_millis(500), control.turno_de_lectura(2))
+                .await
+                .is_ok()
+        );
+        // …y al soltar uno, entra.
+        turnos.pop();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), control.turno_de_lectura(1))
+                .await
+                .is_ok()
+        );
+    }
+
+    /// La cuenta de semáforos no crece sin tope: los que nadie usa se tiran.
+    #[tokio::test]
+    async fn los_semaforos_de_lectura_sin_uso_se_tiran_al_llegar_al_tope() {
+        let control = ControlPuerta::default();
+        for agente in 0..i64::try_from(MAX_SEMAFOROS_DE_LECTURA * 3).unwrap() {
+            drop(control.turno_de_lectura(agente).await);
+        }
+        let guardados = control.lectura.turnos.lock().unwrap().len();
+        assert!(guardados <= MAX_SEMAFOROS_DE_LECTURA, "{guardados}");
+        // Uno en uso sobrevive a la limpieza.
+        let en_uso = control.turno_de_lectura(9_999).await.expect("turno");
+        for agente in 0..i64::try_from(MAX_SEMAFOROS_DE_LECTURA * 2).unwrap() {
+            drop(control.turno_de_lectura(agente).await);
+        }
+        assert!(control.lectura.turnos.lock().unwrap().contains_key(&9_999));
+        drop(en_uso);
     }
 
     // ---------------------------------------------------- topes de conexión

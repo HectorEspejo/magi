@@ -56,7 +56,22 @@
 //!   comprueba, le pone el modo del original con `chmod` y lo pone encima con
 //!   `mv`, orden a orden con `sudo -S -p ''` y la contraseña por la entrada
 //!   estándar (nunca en la línea de órdenes). Un fichero nuevo queda `root:root`
-//!   en 0644. Si algo falla, el original queda como estaba.
+//!   en 0644. Si algo falla, el original queda como estaba. Si la petición se
+//!   corta con el script ya lanzado (ssh no lo mata al cerrar el canal), el
+//!   script se detiene en su siguiente latido, pero un `mv` ya arrancado se
+//!   completa: una tarea desprendida (`seguir_tras_el_corte`, solo lectura, con
+//!   plazo) mira por SFTP si el destino pasó a tener el SHA-256 nuevo y, si es
+//!   así, lo anota en REGISTRO.
+//!
+//! # Una escritura hecha que la petición no llegó a contar
+//!
+//! Una petición puede acabar sin ser `hecha` (la `X`, el cierre de la conexión
+//! del agente, el plazo máximo) con el destino ya sustituido: la ventana entre el
+//! renombrado y el cierre de la petición, o el `mv` de una escritura con sudo que
+//! ya estaba lanzada. REGISTRO anota cuando el efecto se ha producido: la fila
+//! `hecha_tras_corte` (bytes y SHA-256) la escribe quien lo ve primero (el cierre
+//! de la petición, la tarea del renombrado o el seguimiento de sudo), UNA vez,
+//! gracias a `MarcaSustitucion`, que el plan comparte con todos.
 //!
 //! # Rutas protegidas por alias inverso
 //!
@@ -69,6 +84,7 @@
 //! corta o pasa su plazo (una guarda lo borra en segundo plano si el futuro se
 //! suelta). Nada de lo que se escribe (contenido, rutas) va al log.
 
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -135,6 +151,60 @@ const DIRECTORIO_TEMPORAL_SUDO: &str = "/tmp";
 
 /// Modo con el que MAGI crea un fichero nuevo con sudo (y su dueño, `root:root`).
 const MODO_NUEVO_CON_SUDO: u32 = 0o644;
+
+// -------------------------------------------------------------- sustitución
+
+/// Si el destino de una escritura ya se sustituyó y si alguien ya lo anotó en
+/// REGISTRO tras un corte. La comparten todas las copias del plan
+/// (`PlanEscritura.marca`): la tarea que renombra y sustituye, el cierre de la
+/// petición (`puerta_peticiones::terminar`) y el seguimiento de una escritura con
+/// sudo. Tres estados que solo avanzan: sin sustituir, sustituido y anotado. Quien
+/// consigue pasar a «anotado» es el único que escribe la fila `hecha_tras_corte`.
+#[derive(Debug, Clone, Default)]
+pub(super) struct MarcaSustitucion(Arc<AtomicU8>);
+
+impl MarcaSustitucion {
+    const SIN_SUSTITUIR: u8 = 0;
+    const SUSTITUIDO: u8 = 1;
+    const ANOTADO: u8 = 2;
+
+    /// El destino acaba de sustituirse (el efecto ya se produjo).
+    pub(super) fn sustituido(&self) {
+        let _ = self.0.compare_exchange(
+            Self::SIN_SUSTITUIR,
+            Self::SUSTITUIDO,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        );
+    }
+
+    /// ¿Se sustituyó ya (esté o no anotado)?
+    #[cfg(test)]
+    fn esta_sustituido(&self) -> bool {
+        self.0.load(Ordering::SeqCst) != Self::SIN_SUSTITUIR
+    }
+
+    /// De «sustituido» a «anotado»: cierto solo para quien lo consigue, que es
+    /// quien tiene que escribir la fila. Falso si aún no se sustituyó o si otro la
+    /// escribió ya.
+    pub(super) fn reclamar_anotacion(&self) -> bool {
+        self.0
+            .compare_exchange(
+                Self::SUSTITUIDO,
+                Self::ANOTADO,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
+            .is_ok()
+    }
+
+    /// Para quien acaba de ver el destino ya sustituido con sus propios ojos (el
+    /// seguimiento de una escritura con sudo): pasa a «anotado» desde cualquier
+    /// estado anterior. Cierto solo si nadie lo había anotado.
+    fn ver_sustituido_y_reclamar(&self) -> bool {
+        self.0.swap(Self::ANOTADO, Ordering::SeqCst) != Self::ANOTADO
+    }
+}
 
 // ------------------------------------------------------------------ mensajes
 
@@ -763,6 +833,7 @@ pub(super) async fn preparar(
         existente: destino.existente.map(|existente| existente.datos),
         con_sudo,
         sha256_nuevo,
+        marca: MarcaSustitucion::default(),
     };
     Ok(PeticionPreparada {
         plan: PlanPeticion::Escritura(plan),
@@ -979,33 +1050,54 @@ async fn verificar_antes_de_sustituir(
 
 /// Solo para las pruebas: tras renombrar un destino con ese nombre, la tarea de
 /// sustitución espera este tiempo antes de acabar (simula un renombrado lento:
-/// el efecto ya se produjo cuando llega el corte).
-static RETARDO_TRAS_RENOMBRAR_DE_PRUEBAS: Mutex<Option<(String, Duration)>> = Mutex::new(None);
+/// el efecto ya se produjo cuando llega el corte). Una entrada por nombre: las
+/// pruebas que corren a la vez no se pisan.
+static RETARDO_TRAS_RENOMBRAR_DE_PRUEBAS: Mutex<Vec<(String, Duration)>> = Mutex::new(Vec::new());
 
-/// Fija (o quita, con `None`) el retardo de pruebas de la sustitución de los
-/// destinos que se llamen `nombre`. Solo para tests.
+/// Fija el retardo de pruebas de la sustitución de los destinos que se llamen
+/// `nombre` (sustituye el que ya tuviera ese nombre) o, con `None`, quita todos.
+/// Solo para tests.
 #[doc(hidden)]
 pub fn fijar_retardo_tras_renombrar_de_pruebas(retardo: Option<(&str, Duration)>) {
     if let Ok(mut guardado) = RETARDO_TRAS_RENOMBRAR_DE_PRUEBAS.lock() {
-        *guardado = retardo.map(|(nombre, espera)| (nombre.to_string(), espera));
+        match retardo {
+            Some((nombre, espera)) => {
+                guardado.retain(|(otro, _)| otro != nombre);
+                guardado.push((nombre.to_string(), espera));
+            }
+            None => guardado.clear(),
+        }
+    }
+}
+
+/// Quita el retardo de pruebas de los destinos que se llamen `nombre` (y solo ese:
+/// otras pruebas en marcha conservan el suyo). Solo para tests.
+#[doc(hidden)]
+pub fn quitar_retardo_tras_renombrar_de_pruebas(nombre: &str) {
+    if let Ok(mut guardado) = RETARDO_TRAS_RENOMBRAR_DE_PRUEBAS.lock() {
+        guardado.retain(|(otro, _)| otro != nombre);
     }
 }
 
 fn retardo_de_pruebas(real: &str) -> Option<Duration> {
     let guardado = RETARDO_TRAS_RENOMBRAR_DE_PRUEBAS.lock().ok()?;
-    let (nombre, espera) = guardado.as_ref()?;
-    (nombre == nombre_de(real)).then_some(*espera)
+    guardado
+        .iter()
+        .find(|(nombre, _)| nombre == nombre_de(real))
+        .map(|(_, espera)| *espera)
 }
 
 /// Anota en REGISTRO una escritura que se hizo después de que la petición se
 /// cortara (la petición ya salió como `cortada`: el efecto se produjo igual y
-/// REGISTRO anota cuando el efecto se ha producido).
+/// REGISTRO anota cuando el efecto se ha producido). Quien llama ya consiguió
+/// `MarcaSustitucion` para anotarla: es la única fila de esa escritura.
 async fn anotar_escritura_tras_el_corte(
     estado: &Estado,
     peticion: &PeticionRemota,
     ruta: String,
     bytes: u64,
     sha256: String,
+    con_sudo: bool,
 ) {
     let registro = Registro {
         herramienta: "escribir_fichero",
@@ -1018,7 +1110,7 @@ async fn anotar_escritura_tras_el_corte(
         ms: 0,
         bytes: 0,
         tapados: 0,
-        sudo: Some(false),
+        sudo: Some(con_sudo),
         escritura: Some((bytes, sha256)),
     };
     anotar_accion(
@@ -1108,6 +1200,7 @@ async fn escribir_por_sftp(
         let bytes = plan.contenido.len() as u64;
         let sha256 = plan.sha256_nuevo.clone();
         let cancelar_tarea = cancelar.clone();
+        let marca = plan.marca.clone();
         let tarea = tokio::spawn(async move {
             // Un fichero nuevo va con el `rename` de siempre, que no pisa nada
             // (en OpenSSH es `link()` + `unlink()`); uno existente, con el
@@ -1120,11 +1213,25 @@ async fn escribir_por_sftp(
             if hecho.is_err() {
                 let _ = timeout(PLAZO_BORRAR, sesion.remove_file(origen)).await;
             }
+            // El efecto ya se produjo: se apunta antes de cualquier espera, para
+            // que el cierre de la petición (si la `X` llega ahora, o ya llegó) lo
+            // vea y lo anote.
+            if hecho.is_ok() {
+                marca.sustituido();
+            }
             if let Some(espera) = retardo_de_pruebas(&real) {
                 tokio::time::sleep(espera).await;
             }
-            if hecho.is_ok() && cancelar_tarea.is_cancelled() {
-                anotar_escritura_tras_el_corte(&estado, &peticion_tarea, ruta, bytes, sha256).await;
+            if hecho.is_ok() && cancelar_tarea.is_cancelled() && marca.reclamar_anotacion() {
+                anotar_escritura_tras_el_corte(
+                    &estado,
+                    &peticion_tarea,
+                    ruta,
+                    bytes,
+                    sha256,
+                    false,
+                )
+                .await;
             }
             // Un fichero nuevo que no se pudo renombrar porque ya existe: alguien
             // lo creó mientras tanto.
@@ -1157,8 +1264,160 @@ async fn escribir_por_sftp(
     }
 }
 
+/// Cuánto se sigue mirando el destino, tras un corte con `agentes.sh escribir` ya
+/// lanzado, por si el `mv` ya arrancado lo sustituye.
+const PLAZO_SEGUIMIENTO: Duration = Duration::from_secs(20);
+
+/// Lo más que se espera entre dos miradas del seguimiento (empiezan a 250 ms y se
+/// duplican).
+const ESPERA_MAXIMA_SEGUIMIENTO: Duration = Duration::from_secs(2);
+
+/// Lo que se espera a cada lectura del destino en el seguimiento.
+const PLAZO_LECTURA_SEGUIMIENTO: Duration = Duration::from_secs(8);
+
+/// Solo para las pruebas: el plazo del seguimiento de los destinos que se llamen
+/// así, para no esperar 20 s a lo que no ocurre. Una entrada por nombre: las
+/// pruebas que corren a la vez no se pisan.
+static PLAZO_SEGUIMIENTO_DE_PRUEBAS: Mutex<Vec<(String, Duration)>> = Mutex::new(Vec::new());
+
+/// Fija el plazo del seguimiento de una escritura con sudo cortada, para los
+/// destinos que se llamen `nombre` (o quita el de ese nombre, con `None`). Solo
+/// para tests.
+#[doc(hidden)]
+pub fn fijar_plazo_de_seguimiento_de_pruebas(nombre: &str, plazo: Option<Duration>) {
+    if let Ok(mut guardado) = PLAZO_SEGUIMIENTO_DE_PRUEBAS.lock() {
+        guardado.retain(|(otro, _)| otro != nombre);
+        if let Some(plazo) = plazo {
+            guardado.push((nombre.to_string(), plazo));
+        }
+    }
+}
+
+fn plazo_de_seguimiento(real: &str) -> Duration {
+    PLAZO_SEGUIMIENTO_DE_PRUEBAS
+        .lock()
+        .ok()
+        .and_then(|guardado| {
+            guardado
+                .iter()
+                .find(|(nombre, _)| nombre == nombre_de(real))
+                .map(|(_, plazo)| *plazo)
+        })
+        .unwrap_or(PLAZO_SEGUIMIENTO)
+}
+
+/// Lo que hace falta para mirar, tras un corte, si el destino acabó sustituido.
+struct DatosSeguimiento {
+    estado: Estado,
+    peticion: PeticionRemota,
+    marca: MarcaSustitucion,
+    /// Se pone a cierto cuando el host acepta el `exec` de `agentes.sh escribir`.
+    lanzado: Arc<AtomicBool>,
+    ruta: String,
+    real: String,
+    bytes: u64,
+    sha256_nuevo: String,
+    /// El SHA-256 del fichero que había (`None` si era nuevo).
+    sha256_original: Option<String>,
+}
+
+/// Vigila que una escritura con sudo no se pierda de vista: si el futuro se suelta
+/// (la petición se corta con `X`, se cierra la conexión del agente o pasa su
+/// plazo máximo) o `correr_escribir` acaba sin saber cómo terminó el script, con
+/// el script ya lanzado, el `mv` que ya hubiera arrancado se completa en el host
+/// aunque nadie lo espere. En su `Drop` lanza una tarea desprendida
+/// (`seguir_tras_el_corte`) que lo mira por SFTP, con plazo, y lo anota.
+/// `desarmar` la quita cuando se sabe cómo acabó el script (un código de salida).
+struct SeguimientoTrasCorte {
+    datos: Option<DatosSeguimiento>,
+}
+
+impl SeguimientoTrasCorte {
+    fn desarmar(&mut self) {
+        self.datos = None;
+    }
+}
+
+impl Drop for SeguimientoTrasCorte {
+    fn drop(&mut self) {
+        let Some(datos) = self.datos.take() else {
+            return;
+        };
+        if !datos.lanzado.load(Ordering::SeqCst) {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        runtime.spawn(seguir_tras_el_corte(datos));
+    }
+}
+
+/// El SHA-256 que tiene ahora el destino, leído por SFTP con el canal registrado
+/// del host (sin diálogos). `None` si no se pudo (el fichero aún no existe, no es
+/// legible, el host no contesta…).
+async fn sha256_del_destino(datos: &DatosSeguimiento) -> Option<String> {
+    let lectura = async {
+        let contexto = Contexto::abrir(&datos.estado, &datos.peticion).await.ok()?;
+        leer_existente(&contexto, &datos.real)
+            .await
+            .ok()
+            .map(|existente| existente.datos.sha256)
+    };
+    timeout(PLAZO_LECTURA_SEGUIMIENTO, lectura)
+        .await
+        .ok()
+        .flatten()
+}
+
+/// La tarea desprendida de [`SeguimientoTrasCorte`]: solo lee. Mira el destino
+/// con un intervalo creciente hasta `plazo_de_seguimiento`; si pasa a tener el
+/// SHA-256 nuevo, lo anota (`hecha_tras_corte`, una sola vez) y termina. Si el
+/// servidor se apaga, para.
+async fn seguir_tras_el_corte(datos: DatosSeguimiento) {
+    // Con el mismo contenido de antes no se puede distinguir una escritura.
+    if datos.sha256_original.as_deref() == Some(datos.sha256_nuevo.as_str()) {
+        return;
+    }
+    let fin = tokio::time::Instant::now() + plazo_de_seguimiento(&datos.real);
+    let mut espera = Duration::from_millis(250);
+    loop {
+        if datos.estado.lock().await.apagando {
+            return;
+        }
+        if sha256_del_destino(&datos).await.as_deref() == Some(datos.sha256_nuevo.as_str()) {
+            if datos.marca.ver_sustituido_y_reclamar() {
+                anotar_escritura_tras_el_corte(
+                    &datos.estado,
+                    &datos.peticion,
+                    datos.ruta,
+                    datos.bytes,
+                    datos.sha256_nuevo,
+                    true,
+                )
+                .await;
+            }
+            return;
+        }
+        let ahora = tokio::time::Instant::now();
+        if ahora >= fin {
+            return;
+        }
+        tokio::time::sleep(espera.min(fin - ahora)).await;
+        espera = (espera * 2).min(ESPERA_MAXIMA_SEGUIMIENTO);
+    }
+}
+
 /// Con sudo: el contenido sube a un temporal propio y `agentes.sh escribir` lo
 /// instala junto al destino y lo pone encima, orden a orden con sudo.
+///
+/// Límite: ssh no mata el script al cerrar el canal. Si la petición se corta (o
+/// pasa su plazo) con el script ya lanzado, el script se para en su siguiente
+/// latido (escribe en un canal cerrado), pero un `mv` que ya arrancó se completa.
+/// Como el futuro se suelta sin poder mirar nada, el `SeguimientoTrasCorte` lanza
+/// una tarea desprendida, de solo lectura y con plazo (`PLAZO_SEGUIMIENTO`), que lee
+/// el destino por SFTP y, si es el nuevo, anota `hecha_tras_corte`. No se
+/// reintenta nada ni se toca el host.
 async fn escribir_con_sudo(
     contexto: &Contexto<'_>,
     estado: &Estado,
@@ -1201,6 +1460,23 @@ async fn escribir_con_sudo(
         return Err(ultimo_error);
     };
 
+    let lanzado = Arc::new(AtomicBool::new(false));
+    let mut seguimiento = SeguimientoTrasCorte {
+        datos: Some(DatosSeguimiento {
+            estado: estado.clone(),
+            peticion: peticion.clone(),
+            marca: plan.marca.clone(),
+            lanzado: lanzado.clone(),
+            ruta: plan.ruta.clone(),
+            real: plan.real.clone(),
+            bytes: plan.contenido.len() as u64,
+            sha256_nuevo: plan.sha256_nuevo.clone(),
+            sha256_original: plan
+                .existente
+                .as_ref()
+                .map(|existente| existente.sha256.clone()),
+        }),
+    };
     let resultado = async {
         if cancelar.is_cancelled() {
             return Err(ErrorPuerta::nuevo(CodigoError::Cortada, MENSAJE_CORTADA));
@@ -1221,8 +1497,18 @@ async fn escribir_con_sudo(
             plan.sha256_nuevo.clone(),
             sha256_original,
         ];
-        match correr_escribir(estado, peticion, &datos, clave).await? {
-            Some(0) => Ok(()),
+        let codigo_del_script = correr_escribir(estado, peticion, &datos, clave, &lanzado).await?;
+        if codigo_del_script.is_some() {
+            // Se sabe cómo acabó: nada que vigilar.
+            seguimiento.desarmar();
+        }
+        match codigo_del_script {
+            Some(0) => {
+                // El `mv` se hizo: si la petición se corta ahora (antes de que
+                // se cierre), el cierre lo anota.
+                plan.marca.sustituido();
+                Ok(())
+            }
             Some(SALIDA_FALLO_INSTALL) => Err(fallo_remoto(
                 "El host no pudo instalar el fichero nuevo junto al destino ni darle su modo (¿sin espacio \
                  o sin permiso?). El original queda como estaba.",
@@ -1587,6 +1873,73 @@ mod pruebas {
     }
 
     #[test]
+    fn la_marca_de_sustitucion_solo_se_anota_una_vez_y_solo_si_se_sustituyo() {
+        let marca = MarcaSustitucion::default();
+        // Sin sustituir, nadie tiene nada que anotar.
+        assert!(!marca.esta_sustituido());
+        assert!(!marca.reclamar_anotacion());
+        marca.sustituido();
+        assert!(marca.esta_sustituido());
+        // Todas las copias del plan ven lo mismo, y solo una gana el derecho a
+        // escribir la fila.
+        let copia = marca.clone();
+        assert!(copia.reclamar_anotacion());
+        assert!(!marca.reclamar_anotacion());
+        assert!(!copia.reclamar_anotacion());
+        // Sustituir otra vez no deshace lo anotado.
+        marca.sustituido();
+        assert!(!marca.reclamar_anotacion());
+        assert!(!marca.ver_sustituido_y_reclamar());
+    }
+
+    #[test]
+    fn el_seguimiento_de_sudo_reclama_la_anotacion_aunque_nadie_hubiera_visto_la_sustitucion() {
+        // Una escritura con sudo cortada: la marca sigue sin sustituir porque
+        // nadie supo cómo acabó el script; el seguimiento la ve con sus ojos.
+        let marca = MarcaSustitucion::default();
+        assert!(marca.ver_sustituido_y_reclamar());
+        // Y después, ni el cierre de la petición ni otra mirada la repiten.
+        assert!(!marca.reclamar_anotacion());
+        assert!(!marca.ver_sustituido_y_reclamar());
+
+        // Si el cierre de la petición ya la había visto y anotado, tampoco.
+        let marca = MarcaSustitucion::default();
+        marca.sustituido();
+        assert!(marca.reclamar_anotacion());
+        assert!(!marca.ver_sustituido_y_reclamar());
+    }
+
+    #[test]
+    fn varias_tareas_a_la_vez_anotan_exactamente_una_vez() {
+        let marca = MarcaSustitucion::default();
+        marca.sustituido();
+        let ganadoras = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|ambito| {
+            for _ in 0..16 {
+                ambito.spawn(|| {
+                    if marca.reclamar_anotacion() {
+                        ganadoras.fetch_add(1, Ordering::SeqCst);
+                    }
+                });
+            }
+        });
+        assert_eq!(ganadoras.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn el_plazo_de_seguimiento_se_puede_acortar_solo_para_el_destino_que_se_nombra() {
+        assert_eq!(plazo_de_seguimiento("/etc/corto.conf"), PLAZO_SEGUIMIENTO);
+        fijar_plazo_de_seguimiento_de_pruebas("corto.conf", Some(Duration::from_millis(5)));
+        assert_eq!(
+            plazo_de_seguimiento("/etc/corto.conf"),
+            Duration::from_millis(5)
+        );
+        assert_eq!(plazo_de_seguimiento("/etc/otro.conf"), PLAZO_SEGUIMIENTO);
+        fijar_plazo_de_seguimiento_de_pruebas("corto.conf", None);
+        assert_eq!(plazo_de_seguimiento("/etc/corto.conf"), PLAZO_SEGUIMIENTO);
+    }
+
+    #[test]
     fn la_respuesta_lleva_ruta_bytes_sha_y_sudo() {
         let plan = PlanEscritura {
             ruta: "/etc/app.conf".into(),
@@ -1596,6 +1949,7 @@ mod pruebas {
             existente: None,
             con_sudo: true,
             sha256_nuevo: sha256_hex(b"hola\n"),
+            marca: MarcaSustitucion::default(),
         };
         let respuesta = respuesta_de_escritura(&plan);
         assert_eq!(respuesta.datos["ruta"], "/etc/app.conf");

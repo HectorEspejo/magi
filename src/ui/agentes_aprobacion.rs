@@ -713,6 +713,43 @@ fn plano<'a>(dialogo: &'a DialogoAprobacion, tema: &Tema, estrecho: bool, ahora:
     let mut cabecera = cabecera_de(detalle, forma, estrecho, tema);
     let mut region = region_de(dialogo, detalle, forma, tema);
     let mut pie: Vec<LineaConPrioridad> = Vec::new();
+    // Obsoleto (la petición ya no está pendiente y el diálogo sigue abierto
+    // porque se escribía en él): se enseña lo que era, para leerlo, con la
+    // razón en rojo y solo las teclas de cerrar. Sea cual sea la fase en que
+    // estaba.
+    if let Some(razon) = &dialogo.obsoleta {
+        cabecera.retain(|(prioridad, _)| *prioridad <= 1);
+        pie.push((0, en_critico(dato(razon, ascii), tema)));
+        pie.push((
+            1,
+            normal(
+                "No se puede aprobar ni rechazar. Lo que escribías se ha descartado: no se envió \
+                 nada.",
+                tema,
+            ),
+        ));
+        let mut pares: Vec<(&str, &str)> = Vec::new();
+        if region.is_some() {
+            pares.push(("↑↓", "mover"));
+        }
+        pares.push(if estrecho {
+            ("Esc ↵", "cerrar")
+        } else {
+            ("Esc ↵", "cerrar sin hacer nada")
+        });
+        pie.push((0, teclas(&pares, tema)));
+        return Plano {
+            titulo: format!(
+                "YA NO PENDIENTE {punto} {} {punto} {}",
+                dato(&detalle.agente, ascii),
+                dato(&detalle.herramienta, ascii)
+            ),
+            peligro: true,
+            cabecera,
+            region,
+            pie,
+        };
+    }
     match dialogo.fase {
         FaseAprobacion::Cargando => {}
         FaseAprobacion::Revisando => {

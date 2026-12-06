@@ -312,12 +312,12 @@ impl<'a> Contexto<'a> {
             Ok(Ok((sesion, inicio))) => (sesion, inicio),
             Ok(Err(motivo)) => {
                 let error = error_de_apertura(&motivo);
-                recordar_fallo(estado, host_id, &error).await;
+                recordar_fallo(estado, host_id, &error, peticion.puerta_id).await;
                 return Err(error);
             }
             Err(_) => {
                 let error = ErrorPuerta::nuevo(CodigoError::HostInalcanzable, MENSAJE_INALCANZABLE);
-                recordar_fallo(estado, host_id, &error).await;
+                recordar_fallo(estado, host_id, &error, peticion.puerta_id).await;
                 return Err(error);
             }
         };

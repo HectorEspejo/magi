@@ -216,8 +216,8 @@ pub enum OrdenAgente {
     },
     /// Lanza un snippet de MAGI en un host.
     ///
-    /// Un snippet crítico pide la aprobación de la persona en MAGI (con
-    /// deliberación); el resto, no.
+    /// Un snippet crítico, o cualquiera en un host con verificaciones previas,
+    /// pide la aprobación de la persona en MAGI (con deliberación); el resto, no.
     Snippet {
         /// Nombre del snippet.
         nombre: String,

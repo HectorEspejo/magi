@@ -11,7 +11,7 @@ source: tests/redimensionado/arnes.rs
 │                                                                              │
 │               ┌ DELIBERACIÓN MAGI ─ claude: ejecutar en web… ┐               │
 │               │         M-1 salud   B-2 backup  C-3 tests    │               │
-│               │ v para ver la orden entera                   │               │
+│               │ v para ver la orden entera (obligatorio)     │               │
 │               │ web-01  —           —           —            │               │
 │               │ CONSENSO 0/0 ██████████                      │               │
 │               │ ▸ APROBADO · sin comprobaciones              │               │

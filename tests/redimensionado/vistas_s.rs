@@ -350,6 +350,46 @@ fn instantaneas_de_la_deliberacion_de_una_orden_con_su_detalle() {
     });
 }
 
+/// Lo que se delibera, ya visto con `v`: la línea de `v` deja de ser obligatoria.
+#[test]
+fn instantaneas_de_la_deliberacion_de_una_orden_ya_vista() {
+    por_tamano("deliberacion_orden_vista", |cols, filas| {
+        let mut prueba = con_detalle(
+            cols,
+            filas,
+            con_plan(orden(NecesidadSudo::No), "ejecutar en web-01"),
+        );
+        prueba.tecla(KeyCode::Char('v'));
+        prueba.tecla(KeyCode::Esc);
+        prueba
+    });
+}
+
+/// La petición ya no está pendiente (la canceló el agente) con la contraseña de
+/// sudo a medias: el diálogo sigue abierto, obsoleto, para que lo que se siga
+/// tecleando no caiga en la vista de debajo.
+#[test]
+fn instantaneas_del_dialogo_obsoleto_con_la_clave_a_medias() {
+    por_tamano("obsoleta_sudo", |cols, filas| {
+        let mut prueba = con_detalle(cols, filas, orden(NecesidadSudo::ConClave));
+        escribir(&mut prueba, "hunter2-eje");
+        prueba.servidor(MensajeServidor::PeticionesAgente { lista: Vec::new() });
+        prueba
+    });
+}
+
+/// Lo mismo con el motivo del rechazo.
+#[test]
+fn instantaneas_del_dialogo_obsoleto_con_el_motivo_a_medias() {
+    por_tamano("obsoleta_motivo", |cols, filas| {
+        let mut prueba = con_detalle(cols, filas, orden(NecesidadSudo::No));
+        prueba.tecla(KeyCode::Char('x'));
+        escribir(&mut prueba, "usa reload, no re");
+        prueba.servidor(MensajeServidor::PeticionesAgente { lista: Vec::new() });
+        prueba
+    });
+}
+
 #[test]
 fn instantaneas_de_la_clave_antes_de_deliberar() {
     por_tamano("deliberacion_sudo", |cols, filas| {
