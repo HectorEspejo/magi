@@ -35,9 +35,40 @@ política completa está en [`docs/publicar.md`](docs/publicar.md).
   `CLAVE=valor`), se bloquean los ficheros sensibles y se recorta con marcas de
   «datos del host». La base de datos pasa a la versión 12 (tres tablas nuevas,
   propias del equipo: no viajan) y `config.toml` gana la sección `[agentes]`.
-  REGISTRO anota cada acción con `agente_accion`. Las aprobaciones, la vista
-  Agentes (`F11`), escribir, las acciones de servicio y los snippets llegan en
-  los siguientes pasos de la fase.
+  REGISTRO anota cada acción con `agente_accion`. Lo que cambia algo se
+  describe en la entrada siguiente.
+- **Aprobaciones y vista Agentes (Fase 18, en curso).** Ejecutar una orden (con
+  `sudo` o sin él), escribir un fichero, lanzar una acción de servicio o un
+  snippet no se hace hasta que lo apruebas en MAGI con `Ctrl+K`; el agente no
+  puede aprobarse nada. La petición espera (`[agentes] espera_aprobacion_min`,
+  10 minutos por defecto) y ninguna llamada espera más de 50 s: el agente sigue
+  con `esperar` o la deja con `cancelar`. La vista Agentes (`F11`, y `prefijo a`
+  desde una sesión) enseña arriba las peticiones, y debajo las fichas, los
+  permisos del agente elegido y la actividad en vivo (`↵` enseña lo que vio el
+  agente, tapado). Se crean fichas (la clave se enseña una sola vez), se dan,
+  renuevan y retiran permisos, se rehace la clave y se retira una ficha (las
+  peticiones pendientes de una ficha retirada se deniegan al resolverlas), y una
+  barra global avisa de las peticiones pendientes desde cualquier vista. El
+  diálogo de aprobación enseña la orden entera, o la ruta con su diff, o la
+  unidad y la acción; lo que ya delibera MAGI (snippet crítico, acción que deja
+  algo parado, host con verificaciones) pasa por la deliberación de siempre. La
+  contraseña de `sudo`, si hace falta, se pide en MAGI, se comprueba y no llega
+  nunca al agente. Sin ventanas de MAGI abiertas, un aviso del escritorio
+  (`notify-send`, `osascript` o el de Termux) dice solo el agente y el host.
+  `X` lo corta todo al momento: retira los permisos vigentes, corta las
+  peticiones pendientes y lo que corre. `magi agentes` enseña fichas, permisos
+  vigentes y peticiones pendientes (con `--json`) y `magi agentes cortar` hace lo
+  mismo que `X`. `escribir_fichero` crea o sustituye hasta 1 MiB de texto con su
+  diff, conserva modo y dueño y no escribe si el fichero cambió desde que lo
+  viste; si el fichero no es tuyo usa `sudo` con `install` y `mv`, y para eso el
+  `sudoers` del host debe permitir `install`, `sha256sum` (o `shasum`), `chmod`,
+  `mv` y `rm`. `~/.ssh`, `authorized_keys*`, `/etc/sudoers`, `/etc/sudoers.d/`,
+  `/etc/passwd`, `/etc/group`, `/etc/shadow` y `/etc/gshadow` no se escriben
+  nunca, ni con aprobación; se comprueban la ruta pedida y la real, y también
+  un directorio protegido que sea un enlace. El protocolo entre la TUI y
+  el servidor pasa a la versión 11: un servidor anterior sin trabajo se
+  sustituye solo, y `magi servidor parar` pregunta si hay peticiones de agente
+  (`magi servidor estado` las cuenta).
 
 ### Cambiado
 
@@ -48,12 +79,28 @@ política completa está en [`docs/publicar.md`](docs/publicar.md).
   no hereda descriptores abiertos ni `MAGI_AGENTE_CLAVE`.
 - **Los clientes SFTP del servidor** cortan con un error limpio un paquete de
   más de 4 MiB, en vez de reservar la memoria que anuncie un host hostil.
+- **Los valores de variable que da un agente a un snippet** no pueden llevar
+  caracteres de control ni empezar por `-`, y arrancar una unidad que apaga,
+  reinicia o suspende el host pasa siempre por la deliberación cuando lo pide un
+  agente. Con `sudo` y contraseña, la orden de un agente no llega a ver la
+  contraseña; en un host con `timestamp_timeout=0` no se puede, y da un error
+  claro.
+- **`magi sincronizar`** cuenta las peticiones de agente en curso y, si hay una
+  que no se puede atribuir a un host, aplaza los borrados de hosts y túneles.
+- **La orden, el diff y el comando del diálogo de aprobación** se trocean y se
+  desplazan por columnas y renglones: los caracteres anchos (CJK, emoji) ya no
+  esconden el final de lo que se aprueba, y `Ctrl+K` no aprueba si la cabecera
+  tapa lo que se iba a aprobar.
 
 ### Corregido
 
 - **La lectura de contraseñas del llavero (`secret-tool`)** ya no se queda
   esperando para siempre ante un llavero bloqueado: tiene un plazo de 15 s y no
   hereda la entrada estándar del proceso.
+- **Los errores del servidor a las operaciones del terminal** (capturas,
+  pestañas de tmux, túneles temporales y sesiones persistentes) no llegaban a su
+  manejador: la clasificación de respuestas esperables los recogía antes. Ya
+  solo recoge las suyas.
 
 ## [1.6.1] - 2026-11-22
 
