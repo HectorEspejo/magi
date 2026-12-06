@@ -56,25 +56,51 @@
 #       falla por otra causa y 124 si pasó su plazo (10 s). No ejecuta nada más.
 #   ejecutar_sudo <plazo_seg> <orden> [<argumento>…]
 #       Como «ejecutar», pero la orden es una lista de argumentos (nunca texto
-#       para un shell): corre «sudo -S -p '' -- <orden> <argumentos>» bajo el
-#       mismo plazo, con LC_ALL=C y con «timeout» por fuera de sudo (o, sin un
-#       timeout que sirva, bajo el vigilante de «ejecutar»). Lee la contraseña
-#       como «sudo_validar» y se la da a sudo por su entrada estándar, nunca en
-#       una línea de órdenes ni en el entorno. Sale con el código de la orden
-#       (124 si venció el plazo). MAGI llama antes a «sudo_validar»: la
-#       contraseña mala nunca llega a ejecutar nada.
+#       para un shell) y corre con sudo, orden a orden (nunca «sudo sh -c»), con
+#       LC_ALL=C y bajo el mismo plazo, que cubre todo lo que sigue («timeout» por
+#       fuera de todo o, sin un timeout que sirva, el vigilante de «ejecutar»).
+#       Lee la contraseña como «sudo_validar», nunca de una línea de órdenes ni
+#       del entorno. LA ORDEN NUNCA HEREDA LA TUBERÍA DE LA CONTRASEÑA: su entrada
+#       estándar es /dev/null. (Con «sudo -S» la contraseña va en la entrada de
+#       la orden, y si sudo no autentica —una regla NOPASSWD que casa con la
+#       orden, una credencial vigente— no la lee y la orden la recibe: «cat»,
+#       «tee», «python3 -»… la devolverían al agente.) Con contraseña, un «sh -c»
+#       propio, hijo del plazo, hace tres pasos, todos con sudo como hijo suyo
+#       (sin terminal, sudo ata la credencial al pid del padre, y un «timeout» o
+#       una sustitución de órdenes entre medias lo cambiarían): «sudo -S -p ''
+#       -v» (autentica con la contraseña y deja la credencial), «sudo -n -v»
+#       (¿vale la credencial para el siguiente? si no, sale con 86, sin ejecutar
+#       nada y sin pasarle la contraseña a la orden) y «sudo -n -- <orden>
+#       <argumentos> </dev/null». Sin contraseña, solo este último. Sale con el
+#       código de la orden (124 si venció el plazo). Si fallan los dos primeros
+#       pasos, sale con 81 o con 86 y escribe en la salida de error, ella sola,
+#       «MAGI-SUDO <código>» (la orden puede salir con esos números: la marca los
+#       distingue). MAGI llama antes a «sudo_validar», que dice con claridad por
+#       qué falla una contraseña (mala, no hace falta…) sin ejecutar nada.
+#       Un host que no deja reutilizar la credencial (timestamp_timeout=0) no
+#       sirve para esto: es el precio de que la contraseña no llegue nunca a una
+#       orden que no es de MAGI.
 #   escribir <temporal> <destino> <modo> <propietario> <grupo> <id> <sha256>
+#            <sha256_original|->
 #       Sustituye <destino> por el fichero <temporal> (que ya subió MAGI, 600 y
 #       de su usuario, con el nombre «.magi-agente-<id>») con sudo, ORDEN A
-#       ORDEN: «install -m <modo> -o <propietario> -g <grupo> <temporal>
-#       <destino>.magi-nuevo-<id>», la comprobación de que lo instalado tiene el
-#       <sha256> que MAGI calculó (el temporal es del usuario de la conexión: si
-#       alguien lo cambió entre la subida y el «install», lo que se instala no es
-#       lo que la persona aprobó) y «mv -f <destino>.magi-nuevo-<id> <destino>».
-#       Lee la contraseña como «sudo_validar» (y la prueba antes, una sola vez).
-#       Si algo falla, borra el fichero «.magi-nuevo-<id>» y el original queda
-#       como estaba; el temporal propio se borra siempre al terminar (también si
-#       se corta el canal).
+#       ORDEN, cada una con la contraseña por su entrada (son órdenes fijas de
+#       MAGI que no leen su entrada estándar: «install», «sha256sum» o «shasum»,
+#       «chmod», «mv» y «rm»; el sudoers del host tiene que dejarlas): «install
+#       -m 0600 -o <propietario> -g <grupo> <temporal> <destino>.magi-nuevo-<id>»
+#       (con 0600 y no con el modo final: el temporal es del usuario de la
+#       conexión, que podría cambiarlo por un enlace a un fichero de root, y lo
+#       instalado no debe ser legible por nadie hasta comprobar qué es), la
+#       comprobación de que lo instalado tiene el <sha256> que MAGI calculó, el
+#       «chmod -- <modo>» definitivo, la comprobación de que el destino sigue
+#       como estaba (su SHA-256 es <sha256_original>, o no existe si es «-»: otro
+#       pudo cambiarlo durante la subida) y de que su directorio sigue siendo el
+#       real y el destino no es un enlace, y «mv -f <destino>.magi-nuevo-<id>
+#       <destino>». Lee la contraseña como «sudo_validar» (y la prueba antes, una
+#       sola vez). Si algo falla, borra el fichero «.magi-nuevo-<id>» y el
+#       original queda como estaba; el temporal propio se borra siempre al
+#       terminar (también si se corta el canal). Límite que queda: entre la
+#       última comprobación y el «mv» pasan milisegundos, no cero.
 #   Las tres últimas necesitan la contraseña DESPUÉS del script: MAGI las manda
 #   con otro arranque que lee el script solo hasta su marca (la última línea) y
 #   deja el resto de la entrada estándar sin leer, para que la lea el script.
@@ -86,11 +112,17 @@
 # dio); 78 falta journalctl, docker o podman (en las de sudo, falta sudo);
 # 79 el motor de contenedores no responde (demonio parado o sin socket);
 # 80 sudo rechazó la contraseña; 81 sudo falló por otra causa; 82 falló
-# «install» (el original queda como estaba); 83 falló «mv» (idem); 84 lo
-# instalado no tiene el SHA-256 esperado (nada se puso en su sitio); 85 el host
-# no tiene sha256sum ni shasum, así que no se puede comprobar (nada se puso en
-# su sitio); 124 una comprobación previa pasó su plazo. Los de «ejecutar» y «ejecutar_sudo» son los
-# de la orden.
+# «install» o «chmod» (el original queda como estaba); 83 falló «mv» (idem);
+# 84 lo instalado no tiene el SHA-256 esperado (nada se puso en su sitio); 85 el
+# host no tiene sha256sum ni shasum, así que no se puede comprobar (nada se puso
+# en su sitio); 86 (ejecutar_sudo) sudo aceptó la contraseña pero no deja
+# reutilizar la credencial para la orden: no se ejecutó nada; 87 (escribir) el
+# destino cambió desde que MAGI lo leyó (su SHA-256 ya no es el del original, o
+# existe y no debía): nada se puso en su sitio; 88 (escribir) el directorio del
+# destino ya no es el real (un componente de la ruta es ahora un enlace) o el
+# destino es un enlace: nada se puso en su sitio; 124 una comprobación previa
+# pasó su plazo. Los de «ejecutar» y «ejecutar_sudo» son los de la orden (salvo
+# el 81 y el 86 con su marca, en «ejecutar_sudo»).
 #
 # Solo «permission denied» (o equivalente) es un problema de permisos: un motor
 # que no contesta, un plazo o un error raro nunca mandan a pedir permisos ni la
@@ -111,6 +143,10 @@ SALIDA_FALLO_INSTALL=82
 SALIDA_FALLO_MV=83
 SALIDA_HASH_DISTINTO=84
 SALIDA_SIN_HASH=85
+# El 86 (sudo no deja reutilizar la credencial) solo lo da el guion de
+# «ejecutar_sudo», con su número escrito dentro.
+SALIDA_CAMBIADO=87
+SALIDA_DESTINO_MOVIDO=88
 SALIDA_PLAZO=124
 
 # Plazo de la lectura de un log, y de cada comprobación previa, en el host. Y el
@@ -370,7 +406,10 @@ validar_sudo() {
 
 # sudo_orden <plazo> <orden…>: «sudo -S -p '' -- <orden…>» con la contraseña (si
 # la hay) por la entrada estándar de sudo, LC_ALL=C y el plazo por fuera de
-# sudo. Orden a orden, nunca «sudo sh -c». Si ya se es root, sin sudo.
+# sudo. Orden a orden, nunca «sudo sh -c». Si ya se es root, sin sudo. SOLO para
+# las órdenes fijas de «escribir» (install, sha256sum, chmod, mv, rm), que no
+# leen su entrada estándar: la orden de un agente nunca pasa por aquí (la
+# tubería con la contraseña llegaría a su entrada si sudo no la lee).
 sudo_orden() {
     plazo_sudo=$1
     shift
@@ -382,6 +421,27 @@ sudo_orden() {
 }
 
 # ---------------------------------------------------------------- ejecutar
+
+# Lo que corre bajo «sh -c» en «ejecutar_sudo» cuando hay contraseña: le llega
+# por la entrada estándar (solo la lee el primer sudo, y solo si necesita
+# autenticar) y sus tres pasos son hijos de ESTE shell, el mismo padre para los
+# dos sudo que comparten la credencial (sudo la ata al pid de su padre cuando no
+# hay terminal: un «timeout» o una sustitución de órdenes entre medias lo
+# cambiarían). La orden va con la entrada estándar en /dev/null: nunca ve la
+# tubería de la contraseña. Y si sudo no llegó a leerla (credencial vigente), el
+# guion la vacía antes de lanzar la orden: de otro modo la línea seguiría en la
+# tubería, abierta por este shell, y la orden (o cualquier otro proceso del
+# usuario) podría leerla por /proc/<pid>/fd/0. El escritor de la tubería ya ha
+# acabado, así que la lectura termina enseguida. Los fallos de sudo salen con su
+# código y su marca («MAGI-SUDO <código>», que Rust reconoce) sin ejecutar nada.
+# Sin comillas simples dentro: va en una constante entre ellas.
+# shellcheck disable=SC2016
+GUION_SUDO_CON_CLAVE='export LC_ALL=C
+sudo -S -p "" -v >/dev/null 2>&1 || { echo "MAGI-SUDO 81" >&2; exit 81; }
+while IFS= read -r resto; do :; done
+sudo -n -v </dev/null >/dev/null 2>&1 || { echo "MAGI-SUDO 86" >&2; exit 86; }
+sudo -n -- "$@" </dev/null
+exit $?'
 
 # hijos_de <pid>: los hijos directos del proceso, uno por línea (con ps; sin ps,
 # ninguno: entonces solo se mata el propio proceso).
@@ -425,15 +485,17 @@ abandonar_ejecucion() {
     exit 143
 }
 
-# Cómo se lanza la orden bajo el vigilante: «texto» (sh -c <orden>), «sudo»
-# (sudo -S -p '' -- <orden> <argumentos>, con la contraseña por su entrada) o
-# «directo» (<orden> <argumentos>, sin sudo: ya se es root).
+# Cómo se lanza la orden bajo el vigilante: «texto» (sh -c <orden>), «sudo_clave»
+# (el guion de arriba, con la contraseña por su entrada), «sudo» (sudo -n --
+# <orden> <argumentos>, sin contraseña) o «directo» (<orden> <argumentos>, sin
+# sudo: ya se es root).
 MODO_ORDEN=texto
 
 # ejecutar_con_vigilante <plazo> <orden> [<argumento>…]: sin un timeout que
 # sirva en el host. La orden corre en segundo plano (con la entrada estándar en
-# /dev/null, como todo trabajo asíncrono de sh sin control de trabajos; la de
-# sudo recibe la contraseña por su propia tubería) y un subshell vigilante
+# /dev/null, como todo trabajo asíncrono de sh sin control de trabajos; la
+# contraseña, si la hay, la recibe el «sh -c» del guion de sudo por su propia
+# tubería y la orden de sudo nunca la ve) y un subshell vigilante
 # duerme el plazo: si la orden sigue viva, apunta el vencimiento en una marca,
 # manda TERM a ella y a sus descendientes y, 2 s después, KILL a los que
 # sigan. El vigilante no toca la salida del script (va a /dev/null: no
@@ -445,8 +507,11 @@ ejecutar_con_vigilante() {
     MARCA_PLAZO=$(mktemp 2>/dev/null) || MARCA_PLAZO=
     trap abandonar_ejecucion HUP INT TERM
     case "$MODO_ORDEN" in
+        sudo_clave)
+            ( dar_clave | sh -c "$GUION_SUDO_CON_CLAVE" magi-sudo "$@" ) &
+            ;;
         sudo)
-            ( dar_clave | ( LC_ALL=C; export LC_ALL; exec sudo -S -p '' -- "$@" ) ) &
+            ( LC_ALL=C; export LC_ALL; exec sudo -n -- "$@" </dev/null ) &
             ;;
         directo)
             ( exec "$@" ) &
@@ -519,9 +584,11 @@ hacer_ejecutar() {
 }
 
 # ejecutar_sudo <plazo> <orden> [<argumento>…]: la orden y sus argumentos van
-# tal cual a sudo (nunca por un shell), con la contraseña por la entrada
-# estándar de sudo. El código de salida es el de la orden. Ya se es root: sin
-# sudo.
+# tal cual a sudo (nunca por un shell), siempre con la entrada estándar en
+# /dev/null: la contraseña nunca llega a la orden. Con contraseña, por el guion
+# de sudo (autenticar, comprobar que la credencial vale y la orden con «sudo
+# -n»); sin ella, solo «sudo -n». El plazo, por fuera de todo. El código de
+# salida es el de la orden. Ya se es root: sin sudo.
 hacer_ejecutar_sudo() {
     plazo=${1:-}
     [ "$#" -ge 1 ] && shift
@@ -532,15 +599,27 @@ hacer_ejecutar_sudo() {
         MODO_ORDEN=directo
     else
         hay_sudo || exit "$SALIDA_SIN_HERRAMIENTA"
-        MODO_ORDEN=sudo
+        if [ -n "$CLAVE" ]; then
+            MODO_ORDEN=sudo_clave
+        else
+            MODO_ORDEN=sudo
+        fi
     fi
     case "$TIMEOUT:$MODO_ORDEN" in
+        con_kill:sudo_clave)
+            dar_clave | timeout -k 2 "$plazo" sh -c "$GUION_SUDO_CON_CLAVE" magi-sudo "$@"
+            exit "$?"
+            ;;
+        simple:sudo_clave)
+            dar_clave | timeout "$plazo" sh -c "$GUION_SUDO_CON_CLAVE" magi-sudo "$@"
+            exit "$?"
+            ;;
         con_kill:sudo)
-            dar_clave | ( LC_ALL=C; export LC_ALL; exec timeout -k 2 "$plazo" sudo -S -p '' -- "$@" )
+            ( LC_ALL=C; export LC_ALL; exec timeout -k 2 "$plazo" sudo -n -- "$@" </dev/null )
             exit "$?"
             ;;
         simple:sudo)
-            dar_clave | ( LC_ALL=C; export LC_ALL; exec timeout "$plazo" sudo -S -p '' -- "$@" )
+            ( LC_ALL=C; export LC_ALL; exec timeout "$plazo" sudo -n -- "$@" </dev/null )
             exit "$?"
             ;;
         con_kill:directo) exec timeout -k 2 "$plazo" "$@" ;;
@@ -598,23 +677,94 @@ limpiar_escritura() {
     return 0
 }
 
-# sha256_de_instalado <ruta>: el SHA-256 (hexadecimal minúsculas) de un fichero
-# que solo puede leer root, con sudo y orden a orden. Sale con 2 si el host no
-# tiene con qué calcularlo y con 1 si sudo o la orden fallan.
-sha256_de_instalado() {
+# sha256_de <ruta>: el SHA-256 (hexadecimal minúsculas) de un fichero que solo
+# puede leer root, con sudo y orden a orden. Lo escribe por la salida estándar.
+# Sale con 0 si lo calcula, 1 si sudo o la orden fallan, 2 si el host no tiene
+# con qué calcularlo y 3 si el fichero no existe. «sha256sum» antepone «\» al
+# resumen cuando el nombre lleva una barra invertida (o un salto de línea): se
+# quita. Los avisos de sudo (su stderr) no se mezclan con el resumen.
+sha256_de() {
     if command -v sha256sum >/dev/null 2>&1; then
-        resumen=$(sudo_orden "$PLAZO_ORDEN_SUDO" sha256sum -- "$1" 2>/dev/null) || return 1
+        calculadora=sha256sum
+        resumen=$(sudo_orden "$PLAZO_ORDEN_SUDO" sha256sum -- "$1" 2>/dev/null)
     elif command -v shasum >/dev/null 2>&1; then
-        resumen=$(sudo_orden "$PLAZO_ORDEN_SUDO" shasum -a 256 -- "$1" 2>/dev/null) || return 1
+        calculadora=shasum
+        resumen=$(sudo_orden "$PLAZO_ORDEN_SUDO" shasum -a 256 -- "$1" 2>/dev/null)
     else
         return 2
     fi
-    printf '%s\n' "${resumen%% *}"
+    codigo=$?
+    if [ "$codigo" -ne 0 ]; then
+        # Para distinguir «no existe» de lo demás hace falta lo que dijo la
+        # orden: se repite solo en este camino, que no es el normal.
+        if [ "$calculadora" = sha256sum ]; then
+            avisos=$(sudo_orden "$PLAZO_ORDEN_SUDO" sha256sum -- "$1" 2>&1 >/dev/null)
+        else
+            avisos=$(sudo_orden "$PLAZO_ORDEN_SUDO" shasum -a 256 -- "$1" 2>&1 >/dev/null)
+        fi
+        case "$avisos" in
+            *"No such file"*|*"no such file"*) return 3 ;;
+        esac
+        return 1
+    fi
+    resumen=${resumen%% *}
+    resumen=${resumen#\\}
+    sha256_valido "$resumen" || return 1
+    printf '%s\n' "$resumen"
 }
 
-# escribir <temporal> <destino> <modo> <propietario> <grupo> <id> <sha256>
+# comprobar_destino <directorio> <destino>: justo antes de instalar y de poner
+# en su sitio, ¿sigue el directorio del destino siendo el real (ningún
+# componente de la ruta es ahora un enlace) y el destino sin ser un enlace?
+# Quien llama pasó una ruta ya real (el «realpath» del host): si «pwd -P» (o, si
+# el usuario no puede entrar en el directorio, «realpath» o «readlink -f», si el
+# host los tiene) da otra, un proceso del usuario cambió un componente por un
+# enlace y root acabaría escribiendo en otro sitio: sale con 88. Sin ninguna
+# forma de comprobarlo, sigue (límite: un directorio al que el usuario no puede
+# entrar, en un host sin realpath ni readlink -f).
+comprobar_destino() {
+    real_directorio=$(cd "$1" 2>/dev/null && pwd -P) || real_directorio=
+    if [ -z "$real_directorio" ] && command -v realpath >/dev/null 2>&1; then
+        real_directorio=$(realpath -- "$1" 2>/dev/null) || real_directorio=
+    fi
+    if [ -z "$real_directorio" ] && command -v readlink >/dev/null 2>&1; then
+        real_directorio=$(readlink -f -- "$1" 2>/dev/null) || real_directorio=
+    fi
+    if [ -n "$real_directorio" ] && [ "$real_directorio" != "$1" ]; then
+        exit "$SALIDA_DESTINO_MOVIDO"
+    fi
+    if [ -L "$2" ]; then
+        exit "$SALIDA_DESTINO_MOVIDO"
+    fi
+}
+
+# comprobar_original <destino> <sha256 del original|->: ¿sigue el destino como
+# estaba cuando MAGI lo leyó? Su SHA-256 tiene que ser el del original (con
+# sudo: el fichero puede no ser legible por el usuario), o no existir si el
+# original es «-». Si cambió (otro lo tocó durante la subida o la instalación),
+# sale con 87 sin poner nada en su sitio.
+comprobar_original() {
+    actual=$(sha256_de "$1")
+    codigo=$?
+    case "$codigo" in
+        0)
+            [ "$2" != - ] && [ "$actual" = "$2" ] || exit "$SALIDA_CAMBIADO"
+            ;;
+        3)
+            [ "$2" = - ] || exit "$SALIDA_CAMBIADO"
+            ;;
+        2)
+            exit "$SALIDA_SIN_HASH"
+            ;;
+        *)
+            exit "$SALIDA_CAMBIADO"
+            ;;
+    esac
+}
+
+# escribir <temporal> <destino> <modo> <propietario> <grupo> <id> <sha256> <sha256_original|->
 hacer_escribir() {
-    [ "$#" -eq 7 ] || rechazar 'escribir <temporal> <destino> <modo> <propietario> <grupo> <id> <sha256>'
+    [ "$#" -eq 8 ] || rechazar 'escribir <temporal> <destino> <modo> <propietario> <grupo> <id> <sha256> <sha256_original|->'
     identificador_valido "$6" || rechazar 'escribir: el id no es válido'
     ruta_absoluta_valida "$1" || rechazar 'escribir: el temporal no es válido'
     case "$1" in
@@ -627,6 +777,9 @@ hacer_escribir() {
     id_numerico_valido "$4" || rechazar 'escribir: el propietario es un uid'
     id_numerico_valido "$5" || rechazar 'escribir: el grupo es un gid'
     sha256_valido "$7" || rechazar 'escribir: el SHA-256 son 64 cifras hexadecimales en minúsculas'
+    if [ "$8" != - ]; then
+        sha256_valido "$8" || rechazar 'escribir: el SHA-256 del original son 64 cifras hexadecimales en minúsculas o «-»'
+    fi
     destino=$2
     nombre=${destino##*/}
     [ "${#nombre}" -le 200 ] || rechazar 'escribir: el nombre del destino es demasiado largo'
@@ -641,14 +794,18 @@ hacer_escribir() {
     [ -d "$directorio" ] || exit "$SALIDA_NO_EXISTE"
     leer_clave
     validar_sudo
+    comprobar_destino "$directorio" "$destino"
     NUEVO_CREADO=si
-    salida=$(sudo_orden "$PLAZO_ORDEN_SUDO" install -m "$3" -o "$4" -g "$5" -- "$TEMPORAL" "$NUEVO" 2>&1)
+    # Con 0600: el temporal es del usuario de la conexión y, entre la
+    # comprobación de arriba y esta orden, podría ser ya un enlace a un fichero
+    # de root. Lo instalado no es legible por nadie hasta saber qué es.
+    salida=$(sudo_orden "$PLAZO_ORDEN_SUDO" install -m 0600 -o "$4" -g "$5" -- "$TEMPORAL" "$NUEVO" 2>&1)
     codigo=$?
     if [ "$codigo" -ne 0 ]; then
         salir_por_fallo_de_sudo "$codigo" "$salida" "$SALIDA_FALLO_INSTALL"
     fi
     # Lo que se va a poner en su sitio es lo que MAGI subió y la persona aprobó.
-    obtenido=$(sha256_de_instalado "$NUEVO")
+    obtenido=$(sha256_de "$NUEVO")
     codigo=$?
     case "$codigo" in
         0) ;;
@@ -656,6 +813,16 @@ hacer_escribir() {
         *) exit "$SALIDA_FALLO_INSTALL" ;;
     esac
     [ "$obtenido" = "$7" ] || exit "$SALIDA_HASH_DISTINTO"
+    # Ya comprobado el contenido, el modo del original.
+    salida=$(sudo_orden "$PLAZO_ORDEN_SUDO" chmod -- "$3" "$NUEVO" 2>&1)
+    codigo=$?
+    if [ "$codigo" -ne 0 ]; then
+        salir_por_fallo_de_sudo "$codigo" "$salida" "$SALIDA_FALLO_INSTALL"
+    fi
+    # Lo último antes de sustituir: el destino sigue como lo leyó MAGI (otro pudo
+    # cambiarlo durante la subida) y su directorio sigue siendo el real.
+    comprobar_original "$destino" "$8"
+    comprobar_destino "$directorio" "$destino"
     salida=$(sudo_orden "$PLAZO_ORDEN_SUDO" mv -f -- "$NUEVO" "$destino" 2>&1)
     codigo=$?
     if [ "$codigo" -ne 0 ]; then
@@ -879,7 +1046,7 @@ case "$SUBORDEN:$#" in
     escribible:2)
         hacer_escribible "$2"
         ;;
-    escribir:8)
+    escribir:9)
         shift
         hacer_escribir "$@"
         ;;

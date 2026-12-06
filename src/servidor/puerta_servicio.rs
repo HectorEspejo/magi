@@ -13,7 +13,11 @@
 //!   ofrece la vista) y si hará falta sudo: orden a orden, **nunca** con Podman,
 //!   y sin él con un usuario del grupo `docker`. Lo que deja algo parado (parar,
 //!   reiniciar, desactivar, y parar o reiniciar un contenedor o un proyecto:
-//!   `acciones::exige_deliberacion`) sale con la bandera de deliberación.
+//!   `acciones::exige_deliberacion`) sale con la bandera de deliberación, y también
+//!   cualquier acción sobre una unidad que apaga, reinicia o suspende el host
+//!   (`UNIDADES_QUE_TOCAN_EL_HOST`). El privilegio del host sale de
+//!   `privilegio_del_host`, que falla si no lo averigua: una pista inventada no se
+//!   guarda nunca en la caché compartida con la vista.
 //! - **`ejecutar_servicio`** (tras aprobar y volver a evaluar): anota la acción
 //!   entre las acciones en curso del servidor (`servicios.acciones`: cuenta como
 //!   `TrabajoServidor.acciones_servicio`, la vista Servicios la ve y nadie lanza
@@ -35,7 +39,12 @@
 //!   `variables::sustituir`). Un snippet que no existe, o que no tiene a ese host
 //!   entre sus destinos, da el mismo error: no se delata lo que el agente no
 //!   puede lanzar. Las variables del agente tienen que ser las del snippet (ni
-//!   de más ni de menos: una sin valor ni defecto es una falta). El comando queda
+//!   de más ni de menos: una sin valor ni defecto es una falta). Un valor del agente
+//!   no puede llevar ningún carácter de control (un salto de línea rompe el
+//!   escapado dentro de un comentario o de un heredoc literal) ni empezar por `-`
+//!   (la herramienta del snippet lo leería como una opción): es más estricto que el
+//!   escritorio a propósito, porque un snippet no crítico corre sin que nadie vea
+//!   el comando. El comando queda
 //!   **ya resuelto** en el plan: la ejecución usa ESTO y no relee `SNIPPETS`.
 //!   Un snippet que no es crítico y está en un host sin verificaciones no pide
 //!   aprobación; uno crítico o en un host con verificaciones delibera.
@@ -129,6 +138,17 @@ const MENSAJE_SIN_EXEC: &str = "El host no admitió ejecutar la orden de MAGI po
      restringida o un servidor que no deja ejecutar órdenes?).";
 const MENSAJE_INTERRUMPIDA: &str =
     "La tarea de MAGI que ejecutaba la petición se interrumpió. Avisa a la persona.";
+
+/// Lo que lee un agente cuando el script sale con `ERROR sin_privilegio`: la vista
+/// dice «dale la contraseña de sudo con «!»», que es una instrucción para la
+/// persona y una tecla de su pantalla. Al agente solo se le dice qué pasa y que
+/// avise a la persona; nunca se le pide que pida la contraseña.
+const MENSAJE_SIN_PRIVILEGIO_PARA_AGENTE: &str = "el host necesita sudo con contraseña para esta \
+     orden y MAGI no la tiene: avisa a la persona, que es quien puede darla";
+/// Lo mismo para `ERROR sin_permiso`.
+const MENSAJE_SIN_PERMISO_PARA_AGENTE: &str =
+    "el host no deja leer eso con los privilegios con los \
+     que MAGI entra: avisa a la persona";
 
 fn cortada() -> ErrorPuerta {
     ErrorPuerta::nuevo(CodigoError::Cortada, "La persona cortó la petición.")
@@ -333,6 +353,57 @@ fn necesidad_de_sudo(
     })
 }
 
+/// Las unidades que, al arrancarlas, apagan, reinician, suspenden o dejan en
+/// modo de rescate el host entero (y los alias que `systemd` les da). Lista fija,
+/// en minúsculas: se compara el nombre exacto sin distinguir mayúsculas. Sobre
+/// ellas no hay acción «menor»: la puerta exige la deliberación para cualquiera,
+/// aunque la regla de la vista (por verbo) no la pida para `arrancar`.
+const UNIDADES_QUE_TOCAN_EL_HOST: &[&str] = &[
+    "systemd-poweroff.service",
+    "systemd-reboot.service",
+    "systemd-halt.service",
+    "systemd-kexec.service",
+    "systemd-soft-reboot.service",
+    "systemd-suspend.service",
+    "systemd-hibernate.service",
+    "systemd-hybrid-sleep.service",
+    "systemd-suspend-then-hibernate.service",
+    "poweroff.target",
+    "reboot.target",
+    "halt.target",
+    "kexec.target",
+    "soft-reboot.target",
+    "shutdown.target",
+    "suspend.target",
+    "hibernate.target",
+    "hybrid-sleep.target",
+    "suspend-then-hibernate.target",
+    "sleep.target",
+    "runlevel0.target",
+    "runlevel1.target",
+    "runlevel6.target",
+    "ctrl-alt-del.target",
+    "rescue.target",
+    "emergency.target",
+    "rescue.service",
+    "emergency.service",
+];
+
+/// ¿Exige deliberación la acción? La regla de la vista (`exige_deliberacion`: lo
+/// que deja algo parado) más, solo para un agente, cualquier acción sobre las
+/// unidades que tocan el host entero. `arrancar systemd-poweroff.service` no
+/// «deja parado» nada según la regla por verbo y apagaría el host con un simple
+/// «aprobar». Es más deliberación, nunca menos.
+fn exige_deliberacion_la_puerta(objetivo: &Objetivo, accion: Accion) -> bool {
+    if acciones::exige_deliberacion(objetivo, accion) {
+        return true;
+    }
+    objetivo.tipo == TipoObjetivo::Unidad
+        && UNIDADES_QUE_TOCAN_EL_HOST
+            .iter()
+            .any(|unidad| objetivo.nombre.eq_ignore_ascii_case(unidad))
+}
+
 /// El resumen de una acción en una línea (lista de peticiones, actividad y
 /// REGISTRO, que lo tapan y recortan antes): «reiniciar unidad nginx.service».
 fn resumen_de_accion(objetivo: &Objetivo, accion: Accion) -> String {
@@ -384,12 +455,13 @@ async fn preparar_accion(
 
     // Lo que hay en el host ahora: que existe, que su estado admite la acción y
     // con qué privilegio se usa.
+    //
+    // El `MAGI_PRIV` del listado es solo el eco de la pista con la que se lanzó el
+    // script: no se guarda en la caché de privilegios (si esa pista fue un
+    // `sin_sudo` por defecto, quedaría envenenada hasta reiniciar el servidor).
+    // Quien averigua el privilegio de verdad es `privilegio_del_host`, que falla
+    // si no puede.
     let listado = listar_para_accion(estado, peticion).await?;
-    estado
-        .lock()
-        .await
-        .servicios
-        .recordar_privilegio(peticion.host.id, listado.privilegio);
     let Some(permitidas) = acciones_del_objetivo(&listado, objetivo) else {
         if listado.incompleto {
             // Un fallo de lectura nunca se parece a una ausencia.
@@ -427,7 +499,7 @@ async fn preparar_accion(
     detalle.sudo = sudo;
     detalle.objetivo = Some(texto_de_objetivo(objetivo));
     detalle.accion = Some(accion.texto().to_string());
-    let deliberacion = acciones::exige_deliberacion(objetivo, accion)
+    let deliberacion = exige_deliberacion_la_puerta(objetivo, accion)
         .then(|| plan_de_deliberacion(peticion, "accion_servicio", &resumen, None));
     Ok(PeticionPreparada {
         plan: PlanPeticion::Servicio(PlanServicio {
@@ -497,8 +569,10 @@ async fn leer_listado(
     motores: String,
     vigiladas: &[String],
 ) -> Result<nucleo::Listado, ErrorPuerta> {
-    // La pista de privilegio va dentro del comando del script: se averigua antes.
-    let _ = privilegio_del_host(estado, tomada, host).await;
+    // La pista de privilegio va dentro del comando del script: se averigua antes
+    // y, si no se logra, se falla (como la vista Servicios): listar con una pista
+    // inventada daría un `MAGI_PRIV` que solo es su eco.
+    privilegio_del_host(estado, tomada, host).await?;
     let suborden = nucleo::orden::Suborden::Listar { motores };
     let salida = servicios::ejecutar_suborden_en(
         tomada,
@@ -675,18 +749,33 @@ async fn correr_servicio(
     suborden: &nucleo::orden::Suborden,
     espera_seg: u64,
 ) -> Result<RespuestaHerramienta, ErrorPuerta> {
+    // En todos los `select!` de aquí gana la cancelación si está lista a la vez
+    // que lo otro (`biased;`, con ella primero): lo cortado no se ejecuta.
     let tomada = tokio::select! {
-        tomada = tomar_conexion(estado, peticion, UsoCanal::Servicios) => tomada?,
+        biased;
         () = cancelar.cancelled() => return Err(cortada()),
+        tomada = tomar_conexion(estado, peticion, UsoCanal::Servicios) => tomada?,
     };
     // La pista de privilegio va dentro del comando del script (ya se averiguó
-    // al preparar; aquí solo se repite si se perdió).
-    tokio::select! {
-        _ = privilegio_del_host(estado, &tomada, &peticion.host) => {}
+    // al preparar; aquí solo se repite si se perdió). Si no se logra averiguar,
+    // no se ejecuta nada con una pista inventada.
+    let privilegio = tokio::select! {
+        biased;
         () = cancelar.cancelled() => {
             tomada.soltar().await;
             return Err(cortada());
         }
+        privilegio = privilegio_del_host(estado, &tomada, &peticion.host) => privilegio,
+    };
+    if let Err(error) = privilegio {
+        tomada.soltar().await;
+        return Err(error);
+    }
+    // Justo antes de lanzar el script se mira otra vez: una orden cortada mientras
+    // se tomaba la conexión o se averiguaba el privilegio no llega al host.
+    if cancelar.is_cancelled() {
+        tomada.soltar().await;
+        return Err(cortada());
     }
     let fin = servicios::correr_accion(
         estado,
@@ -738,6 +827,21 @@ fn respuesta_de_accion(
     })
 }
 
+/// El mensaje de un resultado de acción para un agente: los textos de la vista
+/// dirigidos a la persona (sudo, la tecla `!`) se cambian por los pensados para
+/// un agente. El resto es lo que dijo el host y va entre las marcas de datos.
+fn mensaje_para_agente(mensaje: &str) -> String {
+    mensaje
+        .replace(
+            servicios::MENSAJE_SIN_PRIVILEGIO,
+            MENSAJE_SIN_PRIVILEGIO_PARA_AGENTE,
+        )
+        .replace(
+            servicios::MENSAJE_SIN_PERMISO,
+            MENSAJE_SIN_PERMISO_PARA_AGENTE,
+        )
+}
+
 fn armar_respuesta_de_accion(
     peticion: &PeticionRemota,
     plan: &PlanServicio,
@@ -749,7 +853,7 @@ fn armar_respuesta_de_accion(
     let mut cuerpo = format!("estado: {}\n", resultado.estado);
     if !resultado.mensaje.is_empty() {
         cuerpo.push_str("mensaje:\n");
-        cuerpo.push_str(&resultado.mensaje);
+        cuerpo.push_str(&mensaje_para_agente(&resultado.mensaje));
         cuerpo.push('\n');
     }
     if !resultado.lineas.is_empty() {
@@ -881,6 +985,14 @@ async fn leer_snippet(
     }
 }
 
+/// ¿Es un carácter que no puede ir en el valor de una variable del agente? Los de
+/// control (C0, DEL y C1, con tabulador, salto de línea y retorno de carro) y los
+/// separadores de línea y de párrafo de Unicode (U+2028 y U+2029). U+0085, el
+/// «siguiente línea», ya es de control.
+fn es_control_de_linea_o_de_texto(caracter: char) -> bool {
+    caracter.is_control() || matches!(caracter, '\u{2028}' | '\u{2029}')
+}
+
 /// Resuelve el comando de un snippet con las variables que da el agente, que
 /// tienen que ser las del snippet: ni una de más ni una de menos (una sin valor
 /// ni defecto es una falta). Cada valor se escapa con `shell-escape` y viaja como
@@ -918,6 +1030,27 @@ fn resolver_comando(
             return Err(invalida(format!(
                 "El valor de la variable «{nombre}» no vale: hasta {MAX_VALOR_VARIABLE} bytes y \
                  sin el carácter nulo."
+            )));
+        }
+        // Un salto de línea (o cualquier otro control) rompe el escapado donde el
+        // shell no lee la línea como una palabra: dentro de un comentario `#` la
+        // segunda línea correría como una orden, y dentro del cuerpo de un heredoc
+        // de delimitador entre comillas cerraría el heredoc antes de tiempo. Como
+        // un snippet no crítico se ejecuta sin que nadie vea el comando, el agente
+        // no puede dar ninguno.
+        if valor.chars().any(es_control_de_linea_o_de_texto) {
+            return Err(invalida(format!(
+                "El valor de la variable «{nombre}» no vale: no admite saltos de línea, \
+                 tabuladores ni otros caracteres de control."
+            )));
+        }
+        // Sin comillas, un valor que empieza por «-» llega a la herramienta del
+        // snippet como una opción suya (`tar --checkpoint-action=exec=…`). Es más
+        // estricto que el escritorio a propósito: aquí escribe un agente no fiable.
+        if valor.starts_with('-') {
+            return Err(invalida(format!(
+                "El valor de la variable «{nombre}» no vale: no se admiten valores que empiecen \
+                 por «-», que la herramienta del snippet leería como una opción."
             )));
         }
     }
@@ -1034,10 +1167,17 @@ async fn trabajo_snippet(
         return Err(invalida(MENSAJE_SNIPPET_INVALIDO));
     }
     let plazo = plazo_de_snippet(plan.timeout_seg);
+    // Si la cancelación está lista a la vez que la conexión, gana ella (`biased;`).
     let tomada = tokio::select! {
-        tomada = tomar_conexion(estado, peticion, UsoCanal::Subsistema) => tomada?,
+        biased;
         () = cancelar.cancelled() => return Err(cortada()),
+        tomada = tomar_conexion(estado, peticion, UsoCanal::Subsistema) => tomada?,
     };
+    // Cortado mientras se tomaba la conexión: no se lanza nada.
+    if cancelar.is_cancelled() {
+        tomada.soltar().await;
+        return Err(cortada());
+    }
     let salida = SalidaHost::default();
     let inicio = Instant::now();
     let fin =
@@ -1447,6 +1587,109 @@ mod pruebas {
         assert_eq!(respuesta.datos["segundos"], 0.0);
     }
 
+    #[test]
+    fn arrancar_una_unidad_que_apaga_el_host_exige_deliberacion() {
+        // La regla de la vista no la pide para `arrancar`: la puerta sí, para las
+        // unidades de una lista fija, sin distinguir mayúsculas.
+        for nombre in [
+            "systemd-poweroff.service",
+            "systemd-reboot.service",
+            "systemd-halt.service",
+            "systemd-kexec.service",
+            "systemd-suspend.service",
+            "systemd-hibernate.service",
+            "systemd-hybrid-sleep.service",
+            "systemd-suspend-then-hibernate.service",
+            "poweroff.target",
+            "reboot.target",
+            "halt.target",
+            "kexec.target",
+            "rescue.target",
+            "emergency.target",
+            "rescue.service",
+            "emergency.service",
+            "Systemd-PowerOff.service",
+            "REBOOT.TARGET",
+        ] {
+            for accion in [Accion::Arrancar, Accion::Activar, Accion::Reiniciar] {
+                assert!(
+                    exige_deliberacion_la_puerta(&unidad(nombre), accion),
+                    "{nombre} {accion:?}"
+                );
+            }
+        }
+        // Una unidad corriente sigue con la regla de la vista (por verbo).
+        for (nombre, accion, delibera) in [
+            ("nginx.service", Accion::Arrancar, false),
+            ("nginx.service", Accion::Activar, false),
+            ("nginx.service", Accion::Recargar, false),
+            ("nginx.service", Accion::Parar, true),
+            ("nginx.service", Accion::Reiniciar, true),
+            // El nombre exacto: ni un prefijo ni un sufijo cuentan.
+            ("mi-poweroff.target", Accion::Arrancar, false),
+            ("poweroff.target.service", Accion::Arrancar, false),
+        ] {
+            assert_eq!(
+                exige_deliberacion_la_puerta(&unidad(nombre), accion),
+                delibera,
+                "{nombre} {accion:?}"
+            );
+        }
+        // Un contenedor con ese nombre no es una unidad de systemd.
+        assert!(!exige_deliberacion_la_puerta(
+            &contenedor("poweroff.target"),
+            Accion::Arrancar
+        ));
+    }
+
+    #[test]
+    fn el_mensaje_de_sudo_de_la_vista_no_llega_al_agente_tal_cual() {
+        // Lo que dice la vista a la persona (la tecla «!») se traduce: el agente no
+        // recibe ninguna instrucción de pedir la contraseña ni teclas de la pantalla.
+        for original in [
+            servicios::MENSAJE_SIN_PRIVILEGIO,
+            servicios::MENSAJE_SIN_PERMISO,
+        ] {
+            let traducido = mensaje_para_agente(original);
+            assert_ne!(traducido, original);
+            assert!(!traducido.contains("«!»"), "{traducido}");
+            assert!(!traducido.contains("dale"), "{traducido}");
+            assert!(traducido.contains("avisa a la persona"), "{traducido}");
+        }
+        // También con el prefijo que pone el servidor cuando se pasó el plazo.
+        let con_prefijo = format!(
+            "sin respuesta del host; la orden puede seguir: {}",
+            servicios::MENSAJE_SIN_PRIVILEGIO
+        );
+        let traducido = mensaje_para_agente(&con_prefijo);
+        assert!(
+            traducido.starts_with("sin respuesta del host"),
+            "{traducido}"
+        );
+        assert!(!traducido.contains("«!»"), "{traducido}");
+        // Lo demás pasa sin tocar.
+        assert_eq!(
+            mensaje_para_agente("el host devolvió «boom»"),
+            "el host devolvió «boom»"
+        );
+        // Y en la respuesta entera, con la marca de datos del host alrededor.
+        let peticion = peticion();
+        let plan = PlanServicio {
+            objetivo: unidad("nginx.service"),
+            accion: Accion::Reiniciar,
+        };
+        let resultado = ResultadoServicio {
+            resultado: nucleo::ResultadoAccion::Error,
+            mensaje: servicios::MENSAJE_SIN_PRIVILEGIO.to_string(),
+            ..ResultadoServicio::default()
+        };
+        let respuesta = respuesta_de_accion(&peticion, &plan, &resultado);
+        assert!(!respuesta.texto.contains("«!»"), "{}", respuesta.texto);
+        assert!(!respuesta.texto.contains("dale la contraseña"));
+        assert!(respuesta.texto.contains("avisa a la persona"));
+        assert!(!format!("{}", respuesta.datos).contains("«!»"));
+    }
+
     // -------------------------------------------------------------- snippets
 
     fn snippet(comando: &str) -> Snippet {
@@ -1508,8 +1751,9 @@ mod pruebas {
             "$(echo hola)",
             "`id`",
             "con 'comillas' y \"dobles\"",
-            "linea1\nlinea2",
-            "--opcion=x",
+            // Un «-» que no va el primero no es una opción.
+            "a-b --opcion=x",
+            "opcion=--x",
             "*",
             "ñandú ☃",
             "\\",
@@ -1547,6 +1791,99 @@ mod pruebas {
             .map(|indice| (format!("v{indice}"), "x".to_string()))
             .collect();
         assert!(resolver_comando(&s, &muchas).is_err());
+    }
+
+    /// Un valor con un salto de línea rompe el escapado donde el shell no lee la
+    /// línea como una palabra: dentro de un comentario `#` y en el cuerpo de un
+    /// heredoc de delimitador entre comillas. Se rechaza antes de armar nada.
+    #[test]
+    fn un_valor_con_control_se_rechaza_en_cualquier_contexto() {
+        let plantillas = [
+            // Variable en un comentario: el salto de línea saca la segunda línea
+            // del comentario.
+            "echo hecho # motivo: {{v}}",
+            // Variable en el cuerpo de un heredoc literal: una línea `EOF` en el
+            // valor lo cierra antes de tiempo.
+            "cat <<'EOF' > conf\nservidor {{v}}\nEOF",
+            // Y, por si acaso, en una posición normal.
+            "printf '%s|' {{v}}",
+        ];
+        let hostiles = [
+            "x\ntouch /ruta/MARCA ; echo '",
+            "EOF\ntouch /ruta/MARCA\nEOF",
+            "\n",
+            "\r",
+            "x\ry",
+            "\t",
+            "a\tb",
+            "\u{1}",
+            "\u{1b}[2J",
+            "\u{7f}",
+            "\u{85}",
+            "a\u{85}b",
+            "\u{2028}",
+            "a\u{2028}touch /ruta/MARCA",
+            "\u{2029}",
+            "a\u{9b}b",
+        ];
+        for plantilla in plantillas {
+            let s = snippet(plantilla);
+            for valor in hostiles {
+                let error = resolver_comando(&s, &valores(&[("v", valor)]))
+                    .expect_err(&format!("{plantilla:?} con {valor:?} debería rechazarse"));
+                assert_eq!(error.codigo, CodigoError::PeticionInvalida);
+                // Mensaje constante: dice la variable y por qué, sin repetir el valor.
+                assert!(error.mensaje.contains("«v»"), "{}", error.mensaje);
+                assert!(
+                    error.mensaje.contains("caracteres de control"),
+                    "{}",
+                    error.mensaje
+                );
+                assert!(!error.mensaje.contains("MARCA"), "{}", error.mensaje);
+            }
+        }
+        // Lo que no es de control sigue valiendo: espacios, acentos, símbolos.
+        let s = snippet("printf '%s|' {{v}}");
+        for valor in ["con espacios", "ñandú ☃", "a;b", "\u{a0}duro", "x\u{200b}y"] {
+            assert!(
+                resolver_comando(&s, &valores(&[("v", valor)])).is_ok(),
+                "{valor:?}"
+            );
+        }
+    }
+
+    /// Un valor que empieza por «-» llegaría sin comillas y la herramienta del
+    /// snippet lo leería como una opción propia.
+    #[test]
+    fn un_valor_que_empieza_por_guion_se_rechaza() {
+        let s = snippet("tar czf /tmp/b.tgz {{dir}}");
+        for valor in [
+            "-x",
+            "--opcion=x",
+            "--checkpoint-action=exec=sh x.sh",
+            "-esh /tmp/x",
+            "-",
+            "--",
+            "-1",
+        ] {
+            let error = resolver_comando(&s, &valores(&[("dir", valor)]))
+                .expect_err(&format!("{valor:?} debería rechazarse"));
+            assert_eq!(error.codigo, CodigoError::PeticionInvalida);
+            assert!(error.mensaje.contains("«dir»"), "{}", error.mensaje);
+            assert!(error.mensaje.contains("«-»"), "{}", error.mensaje);
+            assert!(!error.mensaje.contains("checkpoint"), "{}", error.mensaje);
+        }
+        // Un «-» en otro sitio, o con algo delante, es un argumento normal.
+        for valor in ["a-b", "x --y", " -x", "./-x", "/srv/-x", "dir-1"] {
+            let comando = resolver_comando(&s, &valores(&[("dir", valor)]))
+                .unwrap_or_else(|_| panic!("{valor:?} debería valer"));
+            assert!(comando.starts_with("tar czf /tmp/b.tgz "), "{comando}");
+        }
+        // Lo que pone la persona en el snippet (el defecto, las opciones del comando)
+        // no se toca: solo se vigila lo que escribe el agente.
+        let con_defecto = snippet("tar {{opcion:-v}} czf /tmp/b.tgz {{dir}}");
+        let comando = resolver_comando(&con_defecto, &valores(&[("dir", "datos")])).unwrap();
+        assert_eq!(comando, "tar -v czf /tmp/b.tgz datos");
     }
 
     #[test]

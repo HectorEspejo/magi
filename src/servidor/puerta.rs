@@ -69,6 +69,11 @@
 //!   se anotan; al terminar la ventana sale **una** fila de resumen con su
 //!   recuento exacto («N denegaciones suprimidas»), también al apagar el
 //!   servidor. Lo que de verdad se ejecutó (hecho o fallido) se anota siempre.
+//!   Lo mismo vale, con su propia cuenta y su propio resumen («N filas más
+//!   suprimidas»), para las peticiones que el agente pidió y **no llegaron a
+//!   ejecutarse** (canceladas, caducadas o cortadas sin haber pasado por la
+//!   aprobación): un agente que abre una conexión, deja ocho pendientes y la
+//!   cierra, en bucle, no llena REGISTRO (`anotar_sin_ejecutar`).
 //! - **Marcas de datos** de `hosts` y `snippets`: lo que va a `texto` pasa por
 //!   `salida_para_agente` (saneado, tapado, topes y marcas) con
 //!   `Origen::Inventario`, y lo que va suelto en `datos` (nombres, grupos,
@@ -197,6 +202,12 @@ const MAX_CONEXIONES_POR_AGENTE: usize = 8;
 const MAX_DENEGACIONES_ANOTADAS: u32 = 30;
 /// Duración de esa ventana.
 const VENTANA_DENEGACIONES: Duration = Duration::from_secs(60);
+/// Filas `agente_accion` de peticiones que el agente pidió y no llegaron a
+/// ejecutarse (canceladas, caducadas o cortadas sin haber pasado por la
+/// aprobación) que se anotan por agente y ventana: el mismo tope y la misma
+/// ventana que las denegaciones, con su propia cuenta y su propio resumen. Lo que
+/// de verdad se ejecutó no cuenta aquí.
+const MAX_SIN_EJECUTAR_ANOTADAS: u32 = MAX_DENEGACIONES_ANOTADAS;
 /// Largo máximo (en bytes) del nombre de un host que pide el agente (§7.14).
 const MAX_HOST_BYTES: usize = 255;
 /// Lo que se mira del texto libre de una petición para anotarlo en REGISTRO
@@ -541,11 +552,91 @@ enum VeredictoDenegacion {
     },
 }
 
+/// Qué cuenta una ventana de filas de REGISTRO por agente.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClaseFila {
+    /// Denegaciones de la evaluación.
+    Denegacion,
+    /// Peticiones que no llegaron a ejecutarse (canceladas, caducadas o cortadas
+    /// antes de la aprobación).
+    SinEjecutar,
+}
+
 #[derive(Debug, Default)]
 struct Ritmo {
     denegaciones: HashMap<i64, VentanaDenegaciones>,
+    /// Lo mismo, para lo que no llegó a ejecutarse: otra cuenta y otro resumen,
+    /// con el mismo mecanismo.
+    sin_ejecutar: HashMap<i64, VentanaDenegaciones>,
     rechazos: [Option<RanuraRechazo>; 4],
     siguiente_generacion: u64,
+}
+
+/// Una fila más de un agente en una ventana: la anota hasta `maximo` por ventana
+/// y cuenta el resto. Es el mecanismo de las denegaciones (D-21), común a todo lo
+/// que se limita por agente y minuto.
+fn contar_en_ventana(
+    ventanas: &mut HashMap<i64, VentanaDenegaciones>,
+    siguiente_generacion: &mut u64,
+    agente_id: i64,
+    nombre: &str,
+    ahora: Instant,
+    ventana: Duration,
+    maximo: u32,
+) -> VeredictoDenegacion {
+    let mut resumen_previo = None;
+    let vencida = ventanas
+        .get(&agente_id)
+        .is_some_and(|actual| ahora.saturating_duration_since(actual.inicio) >= ventana);
+    if vencida {
+        // Su temporizador aún no la cerró: la cierra quien llega, y el
+        // temporizador (de otra generación) ya no hará nada.
+        resumen_previo = ventanas
+            .remove(&agente_id)
+            .map(|vieja| vieja.suprimidas)
+            .filter(|suprimidas| *suprimidas > 0);
+    }
+    let generacion = *siguiente_generacion;
+    if !ventanas.contains_key(&agente_id) {
+        *siguiente_generacion += 1;
+    }
+    let actual = ventanas
+        .entry(agente_id)
+        .or_insert_with(|| VentanaDenegaciones {
+            inicio: ahora,
+            generacion,
+            nombre: nombre.to_string(),
+            anotadas: 0,
+            suprimidas: 0,
+        });
+    if actual.anotadas < maximo {
+        actual.anotadas += 1;
+        return VeredictoDenegacion::Anotar { resumen_previo };
+    }
+    actual.suprimidas += 1;
+    // La primera que se calla en la ventana programa su resumen.
+    let programar_resumen = (actual.suprimidas == 1).then(|| {
+        (
+            actual.generacion,
+            ventana.saturating_sub(ahora.saturating_duration_since(actual.inicio)),
+        )
+    });
+    VeredictoDenegacion::Suprimir { programar_resumen }
+}
+
+/// Cierra la ventana de esa generación y da sus suprimidas, con el nombre del
+/// agente. `None` si ya no es la ventana actual o no hubo suprimidas.
+fn cerrar_ventana_de(
+    ventanas: &mut HashMap<i64, VentanaDenegaciones>,
+    agente_id: i64,
+    generacion: u64,
+) -> Option<(String, u32)> {
+    let actual = ventanas.get(&agente_id)?;
+    if actual.generacion != generacion {
+        return None;
+    }
+    let cerrada = ventanas.remove(&agente_id)?;
+    (cerrada.suprimidas > 0).then_some((cerrada.nombre, cerrada.suprimidas))
 }
 
 impl Ritmo {
@@ -559,58 +650,50 @@ impl Ritmo {
         ventana: Duration,
         maximo: u32,
     ) -> VeredictoDenegacion {
-        let mut resumen_previo = None;
-        let vencida = self
-            .denegaciones
-            .get(&agente_id)
-            .is_some_and(|actual| ahora.saturating_duration_since(actual.inicio) >= ventana);
-        if vencida {
-            // Su temporizador aún no la cerró: la cierra quien llega, y el
-            // temporizador (de otra generación) ya no hará nada.
-            resumen_previo = self
-                .denegaciones
-                .remove(&agente_id)
-                .map(|vieja| vieja.suprimidas)
-                .filter(|suprimidas| *suprimidas > 0);
-        }
-        let generacion = self.siguiente_generacion;
-        if !self.denegaciones.contains_key(&agente_id) {
-            self.siguiente_generacion += 1;
-        }
-        let actual = self
-            .denegaciones
-            .entry(agente_id)
-            .or_insert_with(|| VentanaDenegaciones {
-                inicio: ahora,
-                generacion,
-                nombre: nombre.to_string(),
-                anotadas: 0,
-                suprimidas: 0,
-            });
-        if actual.anotadas < maximo {
-            actual.anotadas += 1;
-            return VeredictoDenegacion::Anotar { resumen_previo };
-        }
-        actual.suprimidas += 1;
-        // La primera que se calla en la ventana programa su resumen.
-        let programar_resumen = (actual.suprimidas == 1).then(|| {
-            (
-                actual.generacion,
-                ventana.saturating_sub(ahora.saturating_duration_since(actual.inicio)),
-            )
-        });
-        VeredictoDenegacion::Suprimir { programar_resumen }
+        contar_en_ventana(
+            &mut self.denegaciones,
+            &mut self.siguiente_generacion,
+            agente_id,
+            nombre,
+            ahora,
+            ventana,
+            maximo,
+        )
     }
 
-    /// Cierra la ventana de esa generación y da sus suprimidas, con el nombre del
-    /// agente. `None` si ya no es la ventana actual o no hubo suprimidas.
+    /// Una petición más de un agente que no llegó a ejecutarse: con el mismo
+    /// límite, en su propia ventana.
+    fn sin_ejecutar(
+        &mut self,
+        agente_id: i64,
+        nombre: &str,
+        ahora: Instant,
+        ventana: Duration,
+        maximo: u32,
+    ) -> VeredictoDenegacion {
+        contar_en_ventana(
+            &mut self.sin_ejecutar,
+            &mut self.siguiente_generacion,
+            agente_id,
+            nombre,
+            ahora,
+            ventana,
+            maximo,
+        )
+    }
+
+    /// Cierra la ventana de denegaciones de esa generación.
     fn cerrar_ventana(&mut self, agente_id: i64, generacion: u64) -> Option<(String, u32)> {
-        let actual = self.denegaciones.get(&agente_id)?;
-        if actual.generacion != generacion {
-            return None;
-        }
-        let cerrada = self.denegaciones.remove(&agente_id)?;
-        (cerrada.suprimidas > 0).then_some((cerrada.nombre, cerrada.suprimidas))
+        cerrar_ventana_de(&mut self.denegaciones, agente_id, generacion)
+    }
+
+    /// Cierra la ventana de lo que no llegó a ejecutarse de esa generación.
+    fn cerrar_ventana_sin_ejecutar(
+        &mut self,
+        agente_id: i64,
+        generacion: u64,
+    ) -> Option<(String, u32)> {
+        cerrar_ventana_de(&mut self.sin_ejecutar, agente_id, generacion)
     }
 
     /// Un rechazo de clave: `Some(n)` si toca anotar la fila (con los `n` que se
@@ -677,6 +760,16 @@ impl ControlPuerta {
     fn vaciar_resumenes(&self) -> Vec<(String, u32)> {
         self.ritmo()
             .denegaciones
+            .drain()
+            .filter(|(_, ventana)| ventana.suprimidas > 0)
+            .map(|(_, ventana)| (ventana.nombre, ventana.suprimidas))
+            .collect()
+    }
+
+    /// Lo mismo para lo que no llegó a ejecutarse.
+    fn vaciar_resumenes_sin_ejecutar(&self) -> Vec<(String, u32)> {
+        self.ritmo()
+            .sin_ejecutar
             .drain()
             .filter(|(_, ventana)| ventana.suprimidas > 0)
             .map(|(_, ventana)| (ventana.nombre, ventana.suprimidas))
@@ -883,13 +976,23 @@ pub(super) async fn cerrar(estado: &Estado, rutas: &Rutas) {
         // Las denegaciones que no se anotaron una a una no se pierden: su
         // recuento sale ahora, antes de que se cierre el hilo escritor.
         for (nombre, suprimidas) in estado_bloqueado.puerta_control.vaciar_resumenes() {
-            let _ = estado_bloqueado.bd.send(OrdenBd::Anotar {
-                tipo: crate::registro::AGENTE_ACCION.to_string(),
-                host_id: None,
-                identidad_id: None,
-                detalle: detalle_resumen(&nombre, suprimidas),
-                resultado: ResultadoRegistro::Error,
-            });
+            encolar_resumen(
+                &estado_bloqueado.bd,
+                &nombre,
+                suprimidas,
+                ClaseFila::Denegacion,
+            );
+        }
+        for (nombre, suprimidas) in estado_bloqueado
+            .puerta_control
+            .vaciar_resumenes_sin_ejecutar()
+        {
+            encolar_resumen(
+                &estado_bloqueado.bd,
+                &nombre,
+                suprimidas,
+                ClaseFila::SinEjecutar,
+            );
         }
     }
     let _ = std::fs::remove_file(ruta_puerta(rutas));
@@ -2525,6 +2628,9 @@ pub(super) struct DatosConexion {
     pub(super) patrones_sensibles: Vec<String>,
     pub(super) rutas: Rutas,
     pub(super) control: Arc<ControlPuerta>,
+    /// Los cortes (`X`) que ocurran mientras corre la llamada, vigilados desde el
+    /// instante en que empezó.
+    pub(super) vigilia: peticiones::VigiliaCortes,
 }
 
 pub(super) async fn datos_de_conexion(estado: &Estado, puerta_id: u32) -> Option<DatosConexion> {
@@ -2540,6 +2646,8 @@ pub(super) async fn datos_de_conexion(estado: &Estado, puerta_id: u32) -> Option
         patrones_sensibles: estado_bloqueado.config.archivos.avisar.clone(),
         rutas: estado_bloqueado.rutas.clone(),
         control: estado_bloqueado.puerta_control.clone(),
+        // En el mismo bloqueo que lee la conexión: antes de ninguna espera.
+        vigilia: estado_bloqueado.peticiones_agentes.vigilar_cortes(),
     })
 }
 
@@ -2845,6 +2953,9 @@ async fn tramitar(
             CodigoError::Cancelada,
             "La conexión con el agente se cerró.",
         )),
+        // `X`: lo que va en vuelo sin estar en el registro de peticiones se corta
+        // también, sin esperar a su final.
+        () = datos.vigilia.corte() => Err(peticiones::cortada_error()),
         hecho = tokio::time::timeout(tramo, trabajo) => hecho.unwrap_or_else(|_| {
             Err(ErrorPuerta::nuevo(
                 CodigoError::PlazoAgotado,
@@ -2856,6 +2967,13 @@ async fn tramitar(
         }),
     };
     drop(hueco);
+    // Y si el corte llegó justo cuando terminaba, o antes de que empezara a
+    // esperarse, lo que leyó tampoco llega al agente.
+    let resultado = if datos.vigilia.hubo_corte() {
+        Err(peticiones::cortada_error())
+    } else {
+        resultado
+    };
 
     let objetivo = objetivo_de(&mensaje, admision.ruta.as_deref());
     Some(
@@ -3041,39 +3159,97 @@ async fn anotar_denegacion(
     match veredicto {
         VeredictoDenegacion::Anotar { resumen_previo } => {
             if let Some(suprimidas) = resumen_previo {
-                anotar_resumen(estado, &datos.agente, suprimidas).await;
+                let bd = estado.lock().await.bd.clone();
+                encolar_resumen(&bd, &datos.agente, suprimidas, ClaseFila::Denegacion);
             }
             anotar_accion(estado, &datos.agente, host_id, false, registro).await;
         }
         VeredictoDenegacion::Suprimir { programar_resumen } => {
             if let Some((generacion, falta)) = programar_resumen {
+                let bd = estado.lock().await.bd.clone();
                 programar_resumen_de(
-                    estado.clone(),
+                    bd,
                     datos.control.clone(),
                     datos.agente_id,
                     generacion,
                     falta,
+                    ClaseFila::Denegacion,
                 );
             }
         }
     }
 }
 
-/// Dentro de `falta` cierra la ventana de denegaciones de ese agente y anota su
-/// resumen, si nadie lo hizo antes (`cerrar_ventana` solo da el recuento una
-/// vez, y solo a la generación de la ventana que lo programó).
+/// La fila de una petición de un agente que **no llegó a ejecutarse** (cancelada
+/// porque se cerró la conexión o la canceló el agente, caducada o cortada sin
+/// haber pasado por la aprobación), con el mismo límite por agente y minuto que
+/// las denegaciones y su propio resumen: un agente que abre una conexión, deja
+/// ocho pendientes y la cierra, en bucle, no llena REGISTRO. Con el estado
+/// bloqueado: la llama `puerta_peticiones::terminar`. Lo que de verdad se ejecutó
+/// (hecho o fallido, y lo aprobado que se corta) se anota siempre, sin pasar por
+/// aquí.
+pub(super) fn anotar_sin_ejecutar(
+    estado: &EstadoServidor,
+    agente_id: i64,
+    agente: &str,
+    host_id: Option<i64>,
+    registro: &Registro,
+) {
+    let ventana = gancho_de(&estado.rutas)
+        .map(|gancho| gancho.ventana_registro)
+        .filter(|ventana| !ventana.is_zero())
+        .unwrap_or(VENTANA_DENEGACIONES);
+    let veredicto = estado.puerta_control.ritmo().sin_ejecutar(
+        agente_id,
+        agente,
+        Instant::now(),
+        ventana,
+        MAX_SIN_EJECUTAR_ANOTADAS,
+    );
+    match veredicto {
+        VeredictoDenegacion::Anotar { resumen_previo } => {
+            if let Some(suprimidas) = resumen_previo {
+                encolar_resumen(&estado.bd, agente, suprimidas, ClaseFila::SinEjecutar);
+            }
+            encolar_accion(&estado.bd, agente, host_id, false, registro);
+        }
+        VeredictoDenegacion::Suprimir { programar_resumen } => {
+            if let Some((generacion, falta)) = programar_resumen {
+                programar_resumen_de(
+                    estado.bd.clone(),
+                    estado.puerta_control.clone(),
+                    agente_id,
+                    generacion,
+                    falta,
+                    ClaseFila::SinEjecutar,
+                );
+            }
+        }
+    }
+}
+
+/// Dentro de `falta` cierra la ventana de ese agente y anota su resumen, si nadie
+/// lo hizo antes (`cerrar_ventana` solo da el recuento una vez, y solo a la
+/// generación de la ventana que lo programó).
 fn programar_resumen_de(
-    estado: Estado,
+    bd: std::sync::mpsc::Sender<OrdenBd>,
     control: Arc<ControlPuerta>,
     agente_id: i64,
     generacion: u64,
     falta: Duration,
+    clase: ClaseFila,
 ) {
     tokio::spawn(async move {
         tokio::time::sleep(falta).await;
-        let cerrada = control.ritmo().cerrar_ventana(agente_id, generacion);
+        let cerrada = {
+            let mut ritmo = control.ritmo();
+            match clase {
+                ClaseFila::Denegacion => ritmo.cerrar_ventana(agente_id, generacion),
+                ClaseFila::SinEjecutar => ritmo.cerrar_ventana_sin_ejecutar(agente_id, generacion),
+            }
+        };
         if let Some((nombre, suprimidas)) = cerrada {
-            anotar_resumen(&estado, &nombre, suprimidas).await;
+            encolar_resumen(&bd, &nombre, suprimidas, clase);
         }
     });
 }
@@ -3086,13 +3262,30 @@ fn detalle_resumen(agente: &str, suprimidas: u32) -> String {
     )
 }
 
-async fn anotar_resumen(estado: &Estado, agente: &str, suprimidas: u32) {
-    let bd = estado.lock().await.bd.clone();
+/// La fila de resumen de las peticiones sin ejecutar que no se anotaron una a una.
+fn detalle_resumen_sin_ejecutar(agente: &str, suprimidas: u32) -> String {
+    format!(
+        "agente {agente} · resumen de peticiones sin ejecutar · {suprimidas} filas más suprimidas \
+         (más de {MAX_SIN_EJECUTAR_ANOTADAS} filas por minuto)"
+    )
+}
+
+/// Encola la fila de resumen de una clase (sin esperar a que esté escrita).
+fn encolar_resumen(
+    bd: &std::sync::mpsc::Sender<OrdenBd>,
+    agente: &str,
+    suprimidas: u32,
+    clase: ClaseFila,
+) {
+    let detalle = match clase {
+        ClaseFila::Denegacion => detalle_resumen(agente, suprimidas),
+        ClaseFila::SinEjecutar => detalle_resumen_sin_ejecutar(agente, suprimidas),
+    };
     let _ = bd.send(OrdenBd::Anotar {
         tipo: crate::registro::AGENTE_ACCION.to_string(),
         host_id: None,
         identidad_id: None,
-        detalle: detalle_resumen(agente, suprimidas),
+        detalle,
         resultado: ResultadoRegistro::Error,
     });
 }
@@ -4425,6 +4618,97 @@ mod pruebas {
         assert_eq!(control.vaciar_resumenes(), vec![("claude".to_string(), 2)]);
         assert!(control.vaciar_resumenes().is_empty());
         assert!(detalle_resumen("claude", 2).contains("2 denegaciones suprimidas"));
+    }
+
+    /// [ciclo 3] Lo que no llegó a ejecutarse lleva el mismo límite que las
+    /// denegaciones, pero con su propia cuenta y su propio resumen: ni se tapan
+    /// una a otra ni se mezclan en la misma fila.
+    #[test]
+    fn lo_que_no_llego_a_ejecutarse_tiene_su_propia_ventana_y_su_propio_resumen() {
+        let mut ritmo = Ritmo::default();
+        let t0 = Instant::now();
+        let ventana = Duration::from_secs(60);
+        for _ in 0..30 {
+            assert_eq!(
+                ritmo.sin_ejecutar(1, "claude", t0, ventana, 30),
+                VeredictoDenegacion::Anotar {
+                    resumen_previo: None
+                }
+            );
+        }
+        // La 31 se calla y programa el resumen; las demás solo se cuentan.
+        let VeredictoDenegacion::Suprimir {
+            programar_resumen: Some((generacion, falta)),
+        } = ritmo.sin_ejecutar(1, "claude", t0 + Duration::from_secs(5), ventana, 30)
+        else {
+            panic!("se esperaba suprimir con resumen");
+        };
+        assert_eq!(falta, Duration::from_secs(55));
+        for _ in 0..3 {
+            assert_eq!(
+                ritmo.sin_ejecutar(1, "claude", t0 + Duration::from_secs(6), ventana, 30),
+                VeredictoDenegacion::Suprimir {
+                    programar_resumen: None
+                }
+            );
+        }
+        // Las denegaciones del mismo agente tienen su cuenta intacta.
+        assert!(matches!(
+            ritmo.denegacion(1, "claude", t0, ventana, 30),
+            VeredictoDenegacion::Anotar {
+                resumen_previo: None
+            }
+        ));
+        assert!(ritmo.cerrar_ventana(1, generacion).is_none());
+        // Y otro agente, la suya.
+        assert!(matches!(
+            ritmo.sin_ejecutar(2, "otro", t0, ventana, 30),
+            VeredictoDenegacion::Anotar { .. }
+        ));
+        // El resumen de lo que no se ejecutó da el recuento exacto, una sola vez y
+        // solo a su generación.
+        assert_eq!(ritmo.cerrar_ventana_sin_ejecutar(1, generacion + 9), None);
+        assert_eq!(
+            ritmo.cerrar_ventana_sin_ejecutar(1, generacion),
+            Some(("claude".to_string(), 4))
+        );
+        assert_eq!(ritmo.cerrar_ventana_sin_ejecutar(1, generacion), None);
+        // Pasada la ventana, la siguiente fila anota el resumen que nadie cerró.
+        let mut ritmo = Ritmo::default();
+        for _ in 0..33 {
+            ritmo.sin_ejecutar(1, "claude", t0, ventana, 30);
+        }
+        assert_eq!(
+            ritmo.sin_ejecutar(1, "claude", t0 + Duration::from_secs(61), ventana, 30),
+            VeredictoDenegacion::Anotar {
+                resumen_previo: Some(3)
+            }
+        );
+    }
+
+    #[test]
+    fn al_apagar_tambien_se_recogen_las_suprimidas_de_lo_que_no_se_ejecuto() {
+        let control = ControlPuerta::default();
+        let t0 = Instant::now();
+        for _ in 0..33 {
+            control
+                .ritmo()
+                .sin_ejecutar(1, "claude", t0, Duration::from_secs(60), 30);
+        }
+        control
+            .ritmo()
+            .sin_ejecutar(2, "otro", t0, Duration::from_secs(60), 30);
+        // Las denegaciones no se mezclan con ellas.
+        assert!(control.vaciar_resumenes().is_empty());
+        assert_eq!(
+            control.vaciar_resumenes_sin_ejecutar(),
+            vec![("claude".to_string(), 3)]
+        );
+        assert!(control.vaciar_resumenes_sin_ejecutar().is_empty());
+        let fila = detalle_resumen_sin_ejecutar("claude", 3);
+        assert!(fila.starts_with("agente claude · resumen de peticiones sin ejecutar"));
+        assert!(fila.contains("3 filas más suprimidas"), "{fila}");
+        assert!(!fila.contains("denegaciones"), "{fila}");
     }
 
     // ---------------------------------------------------- topes de conexión

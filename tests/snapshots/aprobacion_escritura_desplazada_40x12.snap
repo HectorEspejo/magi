@@ -11,5 +11,5 @@ source: tests/redimensionado/arnes.rs
 ││        location /ruta-02 { proxy_p ││
 ││ Ctrl+K aprobar   x rechazar        ││
 ││ ↑↓ mover   Esc luego               ││
-└└─────────────────────────── ↑↓ 4/66 ┘┘
+└└────────────────────────── ↑↓ 6/126 ┘┘
  ↵ ssh  r sondear  ⇥ detalle  ? más

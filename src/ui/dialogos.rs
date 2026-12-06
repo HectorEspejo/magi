@@ -6,6 +6,7 @@
 //! ventana visible se registra como `Lista::Modal` y el bucle la devuelve a
 //! `App::desplazamiento_modal`.
 
+use ratatui::buffer::CellWidth;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -1542,21 +1543,41 @@ fn sangria_de(linea: &Line<'static>) -> usize {
     }
 }
 
-/// Parte una línea con estilos en renglones de como mucho `ancho`
-/// caracteres. Corta preferentemente entre atajos (dos o más espacios),
-/// luego entre palabras y, si no hay espacio, a la fuerza. Los renglones de
-/// continuación van sangrados `sangria` columnas (si caben).
+/// Un símbolo (grafema) de una línea con su estilo y las columnas que ocupa en
+/// el búfer de ratatui.
+struct Celda<'a> {
+    simbolo: &'a str,
+    estilo: Style,
+    ancho: usize,
+}
+
+/// Parte una línea con estilos en renglones de como mucho `ancho` columnas
+/// (no caracteres: un ideograma o un emoji ocupa dos, un combinante ninguna, y
+/// el que no cabe pasa al renglón siguiente). Corta preferentemente entre
+/// atajos (dos o más espacios), luego entre palabras y, si no hay espacio, a la
+/// fuerza. Los renglones de continuación van sangrados `sangria` columnas (si
+/// caben).
 pub(crate) fn envolver(linea: &Line<'static>, ancho: usize, sangria: usize) -> Vec<Line<'static>> {
-    let celdas: Vec<(char, Style)> = linea
+    let celdas: Vec<Celda<'_>> = linea
         .spans
         .iter()
         .flat_map(|span| {
-            span.content
-                .chars()
-                .map(move |caracter| (caracter, span.style))
+            let estilo = span.style;
+            span.styled_graphemes(Style::default())
+                .map(move |grafema| Celda {
+                    simbolo: grafema.symbol,
+                    estilo,
+                    ancho: usize::from(grafema.symbol.cell_width()),
+                })
         })
         .collect();
-    if ancho == 0 || celdas.len() <= ancho {
+    // `acumulado[i]` = columnas de las celdas anteriores a la `i`.
+    let mut acumulado = Vec::with_capacity(celdas.len() + 1);
+    acumulado.push(0usize);
+    for celda in &celdas {
+        acumulado.push(acumulado[acumulado.len() - 1] + celda.ancho);
+    }
+    if ancho == 0 || acumulado[celdas.len()] <= ancho {
         return vec![linea.clone()];
     }
     let sangria = if sangria * 2 <= ancho { sangria } else { 0 };
@@ -1566,16 +1587,21 @@ pub(crate) fn envolver(linea: &Line<'static>, ancho: usize, sangria: usize) -> V
     while posicion < celdas.len() {
         let prefijo = if primero { 0 } else { sangria };
         let cabe = ancho - prefijo;
-        let fin = if celdas.len() - posicion <= cabe {
+        let fin = if acumulado[celdas.len()] - acumulado[posicion] <= cabe {
             celdas.len()
         } else {
-            let limite = posicion + cabe;
+            // La primera celda que ya no cabe (la hay: lo que queda pasa de
+            // `cabe`).
+            let mut limite = posicion;
+            while limite < celdas.len() && acumulado[limite + 1] - acumulado[posicion] <= cabe {
+                limite += 1;
+            }
             // No se corta dentro de la sangría de la primera línea.
             let desde = posicion + if primero { sangria } else { 0 } + 1;
-            let espacio = |indice: &usize| celdas[*indice].0 == ' ';
+            let espacio = |indice: &usize| celdas[*indice].simbolo == " ";
             if let Some(doble) = (desde..=limite)
                 .rev()
-                .find(|indice| espacio(indice) && celdas[*indice - 1].0 == ' ')
+                .find(|indice| espacio(indice) && celdas[*indice - 1].simbolo == " ")
             {
                 // Corte entre atajos: el renglón acaba antes de los espacios.
                 (desde..doble)
@@ -1590,6 +1616,8 @@ pub(crate) fn envolver(linea: &Line<'static>, ancho: usize, sangria: usize) -> V
                 limite
             }
         };
+        // Una celda más ancha que el renglón entero no cabe nunca: sale sola.
+        let fin = fin.max(posicion + 1);
         let mut spans: Vec<Span<'static>> = Vec::new();
         if prefijo > 0 {
             spans.push(Span::raw(" ".repeat(prefijo)));
@@ -1598,17 +1626,17 @@ pub(crate) fn envolver(linea: &Line<'static>, ancho: usize, sangria: usize) -> V
         let mut estilo_trozo = None;
         let fin_visible = (posicion..fin)
             .rev()
-            .find(|indice| celdas[*indice].0 != ' ')
+            .find(|indice| celdas[*indice].simbolo != " ")
             .map_or(posicion, |indice| indice + 1);
-        for (caracter, estilo) in &celdas[posicion..fin_visible] {
-            if estilo_trozo.is_some_and(|actual| actual != *estilo) {
+        for celda in &celdas[posicion..fin_visible] {
+            if estilo_trozo.is_some_and(|actual| actual != celda.estilo) {
                 spans.push(Span::styled(
                     std::mem::take(&mut trozo),
                     estilo_trozo.unwrap_or_default(),
                 ));
             }
-            estilo_trozo = Some(*estilo);
-            trozo.push(*caracter);
+            estilo_trozo = Some(celda.estilo);
+            trozo.push_str(celda.simbolo);
         }
         if !trozo.is_empty() {
             spans.push(Span::styled(trozo, estilo_trozo.unwrap_or_default()));
@@ -1617,7 +1645,7 @@ pub(crate) fn envolver(linea: &Line<'static>, ancho: usize, sangria: usize) -> V
         renglon.alignment = linea.alignment;
         renglones.push(renglon);
         posicion = fin;
-        while posicion < celdas.len() && celdas[posicion].0 == ' ' {
+        while posicion < celdas.len() && celdas[posicion].simbolo == " " {
             posicion += 1;
         }
         primero = false;
@@ -1734,6 +1762,79 @@ mod pruebas {
             texto(&envolver(&linea, 8, 2)),
             vec!["  a b c", "  d e f", "  g h i", "  j"]
         );
+    }
+
+    /// Las columnas que ocupa un renglón en el búfer de ratatui.
+    fn columnas(renglon: &Line<'static>) -> usize {
+        renglon
+            .spans
+            .iter()
+            .map(|span| usize::from(span.content.as_ref().cell_width()))
+            .sum()
+    }
+
+    #[test]
+    fn envolver_cuenta_columnas_y_no_caracteres() {
+        // Cada ideograma ocupa dos columnas: caben cuatro en ocho, no ocho.
+        let ancha = Line::from("漢".repeat(10));
+        let renglones = envolver(&ancha, 8, 0);
+        assert_eq!(
+            texto(&renglones),
+            vec!["漢漢漢漢", "漢漢漢漢", "漢漢"],
+            "un ideograma que no cabe pasa al renglón siguiente"
+        );
+        // Sobra una columna: el ancho no se parte.
+        let renglones = envolver(&Line::from("a漢漢漢"), 4, 0);
+        assert_eq!(texto(&renglones), vec!["a漢", "漢漢"]);
+        // Un combinante no ocupa columna: «é» (e + U+0301) es una.
+        let combinadas = Line::from("e\u{301}".repeat(5));
+        assert_eq!(envolver(&combinadas, 5, 0).len(), 1);
+        // La línea que cabe en columnas se devuelve entera.
+        let cabe = Line::from("漢漢漢漢");
+        assert_eq!(texto(&envolver(&cabe, 8, 0)), vec!["漢漢漢漢"]);
+    }
+
+    #[test]
+    fn envolver_no_pierde_nada_ni_pasa_del_ancho_con_ancho_mixto() {
+        let piezas = [
+            "a", "bc", " ", "  ", "漢", "字字", "😀", "e\u{301}", "🇪🇸", "ｱ", "-", "路径/",
+        ];
+        let mut semilla: u64 = 11;
+        let mut siguiente = |tope: usize| {
+            semilla = semilla
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            usize::try_from((semilla >> 33) % u64::try_from(tope).unwrap()).unwrap()
+        };
+        for _ in 0..600 {
+            let cuantas = 1 + siguiente(30);
+            let cuerpo: String = (0..cuantas)
+                .map(|_| piezas[siguiente(piezas.len())])
+                .collect();
+            let linea = Line::from(cuerpo.clone());
+            for ancho in [4, 6, 9, 16, 40] {
+                for sangria in [0, 2] {
+                    let renglones = envolver(&linea, ancho, sangria);
+                    for renglon in &renglones {
+                        assert!(
+                            columnas(renglon) <= ancho,
+                            "{cuerpo:?} en {ancho}: {:?}",
+                            texto(std::slice::from_ref(renglon))
+                        );
+                    }
+                    // Sin contar los blancos (al cortar se quitan los del borde
+                    // y la sangría los pone) no falta ni sobra nada.
+                    let sin_blancos = |texto: String| -> String {
+                        texto.chars().filter(|c| !c.is_whitespace()).collect()
+                    };
+                    assert_eq!(
+                        sin_blancos(texto(&renglones).concat()),
+                        sin_blancos(cuerpo.clone()),
+                        "{cuerpo:?} en {ancho}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

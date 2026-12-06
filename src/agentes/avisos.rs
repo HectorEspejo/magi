@@ -319,10 +319,21 @@ mod pruebas {
     use std::os::unix::fs::PermissionsExt as _;
     use std::time::Instant;
 
+    /// Deja un guion ejecutable en `dir`. Lo copia un `cp` aparte: si lo
+    /// escribiera este proceso, otra prueba que haga `fork` en ese instante
+    /// heredaría el descriptor de escritura hasta su `exec`, y el `exec` del
+    /// guion daría «Text file busy» (ETXTBSY) sin que el código tenga la culpa.
     fn instalar(dir: &Path, nombre: &str, cuerpo: &str) -> PathBuf {
+        let origen = dir.join(format!("{nombre}.origen"));
         let ruta = dir.join(nombre);
-        std::fs::write(&ruta, cuerpo).unwrap();
-        std::fs::set_permissions(&ruta, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(&origen, cuerpo).unwrap();
+        std::fs::set_permissions(&origen, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let copia = std::process::Command::new("cp")
+            .arg(&origen)
+            .arg(&ruta)
+            .status()
+            .unwrap();
+        assert!(copia.success(), "no se pudo copiar el guion de prueba");
         ruta
     }
 

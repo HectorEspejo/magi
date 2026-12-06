@@ -5,12 +5,18 @@
 //!   el plazo del agente y tras la aprobación de la persona.
 //! - **`argv` sin sudo**: la lista de argumentos se escapa con `shell-escape` y
 //!   se ejecuta como la orden en texto equivalente.
-//! - **`argv` con sudo**: MAGI arma `sudo -S -p '' -- <orden> <argumentos>`,
-//!   orden a orden y **nunca `sudo sh -c`**, con `timeout` por fuera y
-//!   `LC_ALL=C` (todo dentro de `agentes.sh ejecutar_sudo`, que recibe los
-//!   argumentos como argumentos y nunca los une en un texto para un shell). La
-//!   persona ve la orden entera con `sudo -- ` delante y los argumentos
-//!   escapados como se ejecutarán. Con `orden` en texto y sudo, error de uso.
+//! - **`argv` con sudo**: MAGI arma `sudo -n -- <orden> <argumentos>`, orden a
+//!   orden y **nunca `sudo sh -c`**, con `timeout` por fuera, `LC_ALL=C` y la
+//!   **entrada estándar de la orden en `/dev/null`** (todo dentro de `agentes.sh
+//!   ejecutar_sudo`, que recibe los argumentos como argumentos y nunca los une
+//!   en un texto para un shell). Si hace falta contraseña, la lee un
+//!   `sudo -S -v` que autentica antes, en el mismo proceso que luego lanza la
+//!   orden: la orden nunca ve la tubería de la contraseña, ni aunque sudo no la
+//!   lea (una regla NOPASSWD, una credencial vigente). Si el host no deja
+//!   reutilizar esa credencial (`timestamp_timeout=0`), no se ejecuta nada y se
+//!   dice. La persona ve la orden entera con `sudo -- ` delante y los
+//!   argumentos escapados como se ejecutarán. Con `orden` en texto y sudo,
+//!   error de uso.
 //!
 //! Antes de dejar la petición pendiente, `preparar` prueba `sudo -n true` en el
 //! host (con plazo corto) para fijar [`NecesidadSudo`]: `SinClave` si vale,

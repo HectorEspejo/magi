@@ -3445,33 +3445,36 @@ fn recortar_texto(texto: &str, ancho: usize) -> String {
     format!("{recortado}…")
 }
 
-/// Cabecera de `magi servidor estado` (Fase 9, §6.3): versión de la app del
-/// servidor, protocolo y pid; aviso si no es la versión de este binario; y el
-/// recuento de lo que custodia, si el servidor lo informa (un servidor
-/// anterior a la v6 no sabe decirlo).
-fn imprime_cabecera_servidor(
+/// Las líneas de la cabecera de `magi servidor estado` (Fase 9, §6.3): versión
+/// de la app del servidor, protocolo y pid; aviso si no es la versión de este
+/// binario; y el recuento de lo que custodia, si el servidor lo informa (un
+/// servidor anterior a la v6 no sabe decirlo). El recuento acaba con las
+/// peticiones de agente pendientes o en curso (Fase 18): se añade al final, sin
+/// tocar lo que ya había.
+fn lineas_cabecera_servidor(
     version_app: Option<&str>,
     version: u32,
     pid: Option<u32>,
     clientes: Option<u32>,
     trabajo: Option<&crate::protocolo::TrabajoServidor>,
-) {
+) -> Vec<String> {
+    let mut lineas = Vec::new();
     let version_app = version_app.unwrap_or("desconocida");
     let pid = pid.map(|pid| format!(" · pid {pid}")).unwrap_or_default();
-    println!("servidor {version_app} · protocolo {version}{pid}");
+    lineas.push(format!("servidor {version_app} · protocolo {version}{pid}"));
     let actual = env!("CARGO_PKG_VERSION");
     if version > VERSION_PROTOCOLO {
-        println!(
+        lineas.push(format!(
             "! el servidor es más nuevo que este magi ({actual}); actualiza MAGI: este binario no puede ni debe pararlo"
-        );
+        ));
     } else if version_app != actual || version != VERSION_PROTOCOLO {
-        println!(
+        lineas.push(format!(
             "! el servidor es de otra versión que este magi ({actual}); al abrir magi se sustituirá o te preguntará"
-        );
+        ));
     }
-    match trabajo {
-        Some(trabajo) => println!(
-            "sesiones {} · clientes {} · transferencias {} · túneles {} · túneles temporales {} · ejecuciones {} · acciones de servicio {}",
+    lineas.push(match trabajo {
+        Some(trabajo) => format!(
+            "sesiones {} · clientes {} · transferencias {} · túneles {} · túneles temporales {} · ejecuciones {} · acciones de servicio {} · agentes {}",
             trabajo.sesiones,
             clientes.unwrap_or(0),
             trabajo.transferencias,
@@ -3479,50 +3482,111 @@ fn imprime_cabecera_servidor(
             trabajo.tuneles_temporales,
             trabajo.ejecuciones,
             trabajo.acciones_servicio,
+            trabajo.agentes,
         ),
-        None => println!("la versión anterior no informa de lo que custodia"),
+        None => "la versión anterior no informa de lo que custodia".to_string(),
+    });
+    lineas
+}
+
+fn imprime_cabecera_servidor(
+    version_app: Option<&str>,
+    version: u32,
+    pid: Option<u32>,
+    clientes: Option<u32>,
+    trabajo: Option<&crate::protocolo::TrabajoServidor>,
+) {
+    for linea in lineas_cabecera_servidor(version_app, version, pid, clientes, trabajo) {
+        println!("{linea}");
     }
 }
 
-/// `magi servidor estado`: pid, versión de protocolo, sesiones, clientes y la
-/// cola de transferencias (en curso y en cola por host).
-/// Lee la respuesta al saludo (Bienvenida o rechazo) y, si es una
-/// Bienvenida, la lista de escritorios que el servidor manda justo detrás.
-/// Un servidor anterior a la Fase 12 no manda la lista: no se espera más de un
-/// segundo por ella.
-async fn leer_bienvenida(
-    stream: &mut UnixStream,
-) -> Result<(MensajeServidor, Vec<crate::protocolo::InfoEscritorio>)> {
+/// Lo que el servidor manda pegado a la `Bienvenida` y que `magi servidor estado`
+/// y `magi servidor parar` necesitan: la lista de escritorios (solo si hay
+/// alguno) y la actividad de los agentes (solo si hay algo, y trae lo que corre
+/// aunque no salga en la lista de peticiones).
+#[derive(Default)]
+struct AnexosBienvenida {
+    escritorios: Vec<crate::protocolo::InfoEscritorio>,
+    actividad_agentes: Vec<crate::agentes::peticiones::InfoActividadAgente>,
+}
+
+/// Peticiones de agente pendientes o en curso que el servidor custodia, con lo
+/// que dice la `Bienvenida` (las que esperan aprobación y las aprobadas en
+/// curso, con su host) y la actividad (que trae además las que corren sin pedir
+/// aprobación: lecturas largas y snippets no críticos, solo con el nombre del
+/// host).
+fn peticiones_de_agente_vivas(
+    visibles: &[crate::agentes::peticiones::InfoPeticionAgente],
+    actividad: &[crate::agentes::peticiones::InfoActividadAgente],
+) -> usize {
+    visibles.len() + peticiones_de_agente_ocultas(visibles, actividad)
+}
+
+/// Las peticiones en curso que no salen en la lista de las que esperan
+/// aprobación (no pasan por ella): solo se las conoce por la actividad.
+fn peticiones_de_agente_ocultas(
+    visibles: &[crate::agentes::peticiones::InfoPeticionAgente],
+    actividad: &[crate::agentes::peticiones::InfoActividadAgente],
+) -> usize {
+    let conocidas: std::collections::HashSet<u64> =
+        visibles.iter().map(|peticion| peticion.id).collect();
+    actividad
+        .iter()
+        .filter(|fila| {
+            fila.estado == crate::agentes::protocolo::EstadoPeticion::EnCurso
+                && !conocidas.contains(&fila.id)
+        })
+        .count()
+}
+
+/// Lee la respuesta al saludo (Bienvenida o rechazo) y, si es una Bienvenida, lo
+/// que el servidor manda justo detrás: la actividad de los agentes y la lista de
+/// escritorios (en ese orden; cada una solo si hay algo). No hay marca de fin: se
+/// pide `Listar` y se lee hasta su respuesta, que llega detrás de todo lo que ya
+/// estaba en cola (como hace `consultar_trabajo`), sin esperar un tiempo fijo. Si
+/// el servidor no contesta en 3 s, se sigue con lo que haya llegado.
+async fn leer_bienvenida(stream: &mut UnixStream) -> Result<(MensajeServidor, AnexosBienvenida)> {
     let futura = async {
+        let (lectura, mut escritura) = stream.split();
         let mut lector = FramedRead::new(
-            &mut *stream,
+            lectura,
             LinesCodec::new_with_max_length(crate::protocolo::LINEA_MAXIMA),
         );
         let Some(Ok(linea)) = lector.next().await else {
             bail!("el servidor cerró la conexión");
         };
         let mensaje = decodificar::<MensajeServidor>(&linea).map_err(anyhow::Error::msg)?;
-        let mut escritorios = Vec::new();
+        let mut anexos = AnexosBienvenida::default();
         if matches!(mensaje, MensajeServidor::Bienvenida { .. }) {
-            // La lista de escritorios va justo detrás; un servidor anterior a
-            // la Fase 12 no la manda y no se espera más de un segundo.
-            if let Ok(Some(Ok(linea))) =
-                tokio::time::timeout(Duration::from_secs(1), lector.next()).await
+            let listar = codificar(&MensajeCliente::Listar).context("serializando Listar")?;
+            if escritura
+                .write_all(format!("{listar}\n").as_bytes())
+                .await
+                .is_ok()
             {
-                if let Ok(MensajeServidor::Escritorios { lista }) =
-                    decodificar::<MensajeServidor>(&linea)
-                {
-                    escritorios = lista;
+                let fin = tokio::time::Instant::now() + Duration::from_secs(3);
+                while let Ok(Some(Ok(linea))) = tokio::time::timeout_at(fin, lector.next()).await {
+                    match decodificar::<MensajeServidor>(&linea) {
+                        Ok(MensajeServidor::ActividadAgentes { lista }) => {
+                            anexos.actividad_agentes = lista;
+                        }
+                        Ok(MensajeServidor::Escritorios { lista }) => anexos.escritorios = lista,
+                        Ok(MensajeServidor::Sesiones { .. }) => break,
+                        _ => {}
+                    }
                 }
             }
         }
-        Ok((mensaje, escritorios))
+        Ok((mensaje, anexos))
     };
     tokio::time::timeout(Duration::from_secs(5), futura)
         .await
         .map_err(|_| anyhow::anyhow!("el servidor no respondió en 5 s"))?
 }
 
+/// `magi servidor estado`: pid, versión de protocolo, sesiones, clientes y la
+/// cola de transferencias (en curso y en cola por host).
 pub async fn estado_cli(rutas: &Rutas) -> Result<i32> {
     let ruta = ruta_socket(rutas);
     let mut stream = match UnixStream::connect(&ruta).await {
@@ -3537,7 +3601,8 @@ pub async fn estado_cli(rutas: &Rutas) -> Result<i32> {
     };
     let pid_par = pid_del_par(&stream);
     saludo_y_envio(&mut stream).await?;
-    let (respuesta, escritorios) = leer_bienvenida(&mut stream).await?;
+    let (respuesta, anexos) = leer_bienvenida(&mut stream).await?;
+    let escritorios = anexos.escritorios;
     match respuesta {
         MensajeServidor::Bienvenida {
             version,
@@ -3554,7 +3619,8 @@ pub async fn estado_cli(rutas: &Rutas) -> Result<i32> {
             ..
         } => {
             let trabajo = crate::protocolo::TrabajoServidor {
-                agentes: peticiones_agente.len() as u32,
+                agentes: peticiones_de_agente_vivas(&peticiones_agente, &anexos.actividad_agentes)
+                    as u32,
                 sesiones: sesiones.len() as u32,
                 transferencias: transferencias
                     .iter()
@@ -3682,6 +3748,8 @@ pub struct TrabajoDeHost {
     pub ejecuciones: u32,
     pub acciones_servicio: u32,
     pub escritorios: u32,
+    /// Peticiones de agentes de IA pendientes o en curso (Fase 18).
+    pub agentes: u32,
 }
 
 impl TrabajoDeHost {
@@ -3699,6 +3767,7 @@ impl TrabajoDeHost {
             (self.tuneles, "túnel(es)"),
             (self.ejecuciones, "ejecución(es)"),
             (self.acciones_servicio, "acción(es) de servicio"),
+            (self.agentes, "petición(es) de agente"),
         ]
         .into_iter()
         .filter(|(cuantas, _)| *cuantas > 0)
@@ -3728,7 +3797,9 @@ pub enum ConsultaServidor {
 /// TUI para decidir si un host tiene trabajo vivo: sesiones abiertas o
 /// abriéndose, transferencias sin terminar, túneles en marcha (también
 /// parándose: siguen escuchando), ejecuciones en curso, acciones de servicio,
-/// túneles temporales y escritorios.
+/// túneles temporales, escritorios y peticiones de agente pendientes o en curso
+/// (las que la lista de la `Bienvenida` lleva, con su host; las que corren sin
+/// pedir aprobación no salen en ella: ver [`consultar_trabajo`]).
 #[allow(clippy::too_many_arguments)] // una lista por cada tipo de trabajo que custodia el servidor
 pub fn trabajo_por_host(
     sesiones: &[crate::protocolo::InfoSesion],
@@ -3738,6 +3809,7 @@ pub fn trabajo_por_host(
     acciones_servicio: &[magi_nucleo::servicios::InfoAccion],
     tuneles_temporales: &[crate::protocolo::InfoTunelTemporal],
     escritorios: &[crate::protocolo::InfoEscritorio],
+    peticiones_agente: &[crate::agentes::peticiones::InfoPeticionAgente],
 ) -> std::collections::BTreeMap<i64, TrabajoDeHost> {
     use crate::protocolo::{EstadoEjecucion, EstadoSesionRemota, EstadoTunelRemoto};
     let mut hosts: std::collections::BTreeMap<i64, TrabajoDeHost> =
@@ -3784,6 +3856,10 @@ pub fn trabajo_por_host(
     for escritorio in escritorios {
         hosts.entry(escritorio.host_id).or_default().escritorios += 1;
     }
+    // Todas las de la lista están pendientes o en curso.
+    for peticion in peticiones_agente {
+        hosts.entry(peticion.host_id).or_default().agentes += 1;
+    }
     hosts
 }
 
@@ -3809,6 +3885,12 @@ fn texto_plazo(plazo: Duration) -> String {
 /// Tras la `Bienvenida` pide `Listar` y lee hasta su respuesta: la lista de
 /// escritorios, que el servidor solo manda si hay alguno, llega siempre antes,
 /// así que se sabe cuándo ya no puede llegar sin esperar un tiempo fijo.
+///
+/// Las peticiones de agente pendientes o en curso que esperan aprobación cuentan
+/// por su host. Las que corren sin pedirla (órdenes de lectura largas, snippets
+/// no críticos) no salen en esa lista y la actividad solo trae el nombre de su
+/// host, no su id: si hay alguna en marcha, la consulta es un `Fallo` (se
+/// aplazan todos los borrados), nunca un «sin trabajo».
 pub async fn consultar_trabajo(rutas: &Rutas, plazo: Duration) -> ConsultaServidor {
     match tokio::time::timeout(plazo, consultar_trabajo_sin_plazo(rutas)).await {
         Ok(consulta) => consulta,
@@ -3848,7 +3930,7 @@ async fn consultar_trabajo_sin_plazo(rutas: &Rutas) -> ConsultaServidor {
     let Some(primera) = siguiente_mensaje(&mut lector).await else {
         return ConsultaServidor::Fallo("el servidor cerró la conexión sin responder".to_string());
     };
-    let (transferencias, tuneles, ejecuciones, acciones, temporales) = match primera {
+    let (transferencias, tuneles, ejecuciones, acciones, temporales, mut agentes) = match primera {
         Ok(MensajeServidor::Bienvenida {
             version,
             version_app,
@@ -3857,6 +3939,7 @@ async fn consultar_trabajo_sin_plazo(rutas: &Rutas) -> ConsultaServidor {
             ejecuciones,
             acciones_servicio,
             tuneles_temporales,
+            peticiones_agente,
             ..
         }) => {
             let propia = env!("CARGO_PKG_VERSION");
@@ -3876,6 +3959,7 @@ async fn consultar_trabajo_sin_plazo(rutas: &Rutas) -> ConsultaServidor {
                 ejecuciones,
                 acciones_servicio,
                 tuneles_temporales,
+                peticiones_agente,
             )
         }
         Ok(MensajeServidor::VersionIncompatible {
@@ -3910,6 +3994,7 @@ async fn consultar_trabajo_sin_plazo(rutas: &Rutas) -> ConsultaServidor {
         return ConsultaServidor::Fallo(format!("no se pudo preguntar al servidor: {error}"));
     }
     let mut escritorios = Vec::new();
+    let mut actividad_agentes = Vec::new();
     // Las sesiones de la respuesta a `Listar` son las más recientes: sustituyen
     // a las de la Bienvenida.
     let sesiones = loop {
@@ -3920,6 +4005,10 @@ async fn consultar_trabajo_sin_plazo(rutas: &Rutas) -> ConsultaServidor {
         };
         match mensaje {
             Ok(MensajeServidor::Escritorios { lista }) => escritorios = lista,
+            // Las listas completas de los agentes: la última que llega es la
+            // más reciente.
+            Ok(MensajeServidor::PeticionesAgente { lista }) => agentes = lista,
+            Ok(MensajeServidor::ActividadAgentes { lista }) => actividad_agentes = lista,
             Ok(MensajeServidor::Sesiones { lista }) => break lista,
             Ok(MensajeServidor::Error { mensaje, .. }) => {
                 return ConsultaServidor::Fallo(format!("error del servidor: {mensaje}"));
@@ -3930,6 +4019,14 @@ async fn consultar_trabajo_sin_plazo(rutas: &Rutas) -> ConsultaServidor {
             Err(motivo) => return ConsultaServidor::Fallo(motivo),
         }
     };
+    // Lo que corre sin pedir aprobación solo se conoce por la actividad, sin el
+    // id de su host: sin poder decir en qué host está, no se dice que no hay.
+    let ocultas = peticiones_de_agente_ocultas(&agentes, &actividad_agentes);
+    if ocultas > 0 {
+        return ConsultaServidor::Fallo(format!(
+            "hay {ocultas} petición(es) de agente en curso (lecturas largas o snippets) sin host conocido"
+        ));
+    }
     ConsultaServidor::Trabajo(trabajo_por_host(
         &sesiones,
         &transferencias,
@@ -3938,6 +4035,7 @@ async fn consultar_trabajo_sin_plazo(rutas: &Rutas) -> ConsultaServidor {
         &acciones,
         &temporales,
         &escritorios,
+        &agentes,
     ))
 }
 
@@ -3957,8 +4055,11 @@ async fn siguiente_mensaje(
 
 /// Trabajo que se perdería al parar el servidor, para el aviso de
 /// `magi servidor parar`. `None` si no hay nada que perder. Incluye las
-/// transferencias en curso o en cola (parar aborta la cola y se pierden) y las
-/// ejecuciones en curso, además de sesiones y túneles.
+/// transferencias en curso o en cola (parar aborta la cola y se pierden), las
+/// ejecuciones en curso y las peticiones de agente pendientes o en curso (el
+/// apagado las cancela: lo pendiente se pierde y lo aprobado que corre se corta a
+/// medias), además de sesiones y túneles.
+#[allow(clippy::too_many_arguments)] // una cuenta por cada tipo de trabajo que custodia el servidor
 fn trabajo_que_se_pierde(
     sesiones: usize,
     escritorios: usize,
@@ -3967,6 +4068,7 @@ fn trabajo_que_se_pierde(
     tuneles_temporales: usize,
     ejecuciones: usize,
     acciones_servicio: usize,
+    agentes: usize,
 ) -> Option<String> {
     if sesiones == 0
         && escritorios == 0
@@ -3975,6 +4077,7 @@ fn trabajo_que_se_pierde(
         && tuneles_temporales == 0
         && ejecuciones == 0
         && acciones_servicio == 0
+        && agentes == 0
     {
         return None;
     }
@@ -4006,6 +4109,11 @@ fn trabajo_que_se_pierde(
     if acciones_servicio > 0 {
         partes.push(format!(
             "{acciones_servicio} acción(es) de servicio en curso (seguirán en el host y no se anotarán)"
+        ));
+    }
+    if agentes > 0 {
+        partes.push(format!(
+            "{agentes} petición(es) de agente pendientes o en curso (se cancelarán)"
         ));
     }
     Some(format!("Hay {}", unir_con_y(&partes)))
@@ -4041,7 +4149,7 @@ pub async fn parar_cli(rutas: &Rutas, si: bool) -> Result<i32> {
     // El pid del otro extremo del socket, por si no habla nuestro protocolo.
     let pid_par = pid_del_par(&stream);
     saludo_y_envio(&mut stream).await?;
-    let (respuesta, escritorios) = leer_bienvenida(&mut stream).await?;
+    let (respuesta, anexos) = leer_bienvenida(&mut stream).await?;
     let (
         cuantas,
         escritorios_vivos,
@@ -4050,6 +4158,7 @@ pub async fn parar_cli(rutas: &Rutas, si: bool) -> Result<i32> {
         tuneles_temporales_vivos,
         ejecuciones_vivas,
         acciones_vivas,
+        agentes_vivos,
     ) = match respuesta {
         MensajeServidor::Bienvenida {
             sesiones,
@@ -4058,10 +4167,11 @@ pub async fn parar_cli(rutas: &Rutas, si: bool) -> Result<i32> {
             tuneles_temporales,
             ejecuciones,
             acciones_servicio,
+            peticiones_agente,
             ..
         } => (
             sesiones.len(),
-            escritorios.len(),
+            anexos.escritorios.len(),
             transferencias
                 .iter()
                 .filter(|transferencia| !transferencia.estado.terminada())
@@ -4076,6 +4186,7 @@ pub async fn parar_cli(rutas: &Rutas, si: bool) -> Result<i32> {
                 .filter(|ejecucion| ejecucion.estado == crate::protocolo::EstadoEjecucion::EnCurso)
                 .count(),
             acciones_servicio.len(),
+            peticiones_de_agente_vivas(&peticiones_agente, &anexos.actividad_agentes),
         ),
         MensajeServidor::VersionIncompatible {
             version,
@@ -4110,6 +4221,7 @@ pub async fn parar_cli(rutas: &Rutas, si: bool) -> Result<i32> {
             tuneles_temporales_vivos,
             ejecuciones_vivas,
             acciones_vivas,
+            agentes_vivos,
         ) {
             print!("{aviso}. ¿Cerrarlas y apagar el servidor? [s/N] ");
             use std::io::Write as _;
@@ -4293,25 +4405,150 @@ mod pruebas {
     #[test]
     fn el_aviso_de_parada_cuenta_las_transferencias() {
         // Solo transferencias: es trabajo que se pierde y hay que preguntar.
-        let aviso = trabajo_que_se_pierde(0, 0, 2, 0, 0, 0, 0).expect("hay trabajo");
+        let aviso = trabajo_que_se_pierde(0, 0, 2, 0, 0, 0, 0, 0).expect("hay trabajo");
         assert!(aviso.contains("2 transferencia(s)"), "{aviso}");
         assert!(aviso.contains("se cancelarán"), "{aviso}");
         // Un escritorio abierto también es trabajo que se pierde.
-        let aviso = trabajo_que_se_pierde(0, 1, 0, 0, 0, 0, 0).expect("hay trabajo");
+        let aviso = trabajo_que_se_pierde(0, 1, 0, 0, 0, 0, 0, 0).expect("hay trabajo");
         assert!(aviso.contains("1 escritorio(s)"), "{aviso}");
         // Sin trabajo no hay aviso.
-        assert_eq!(trabajo_que_se_pierde(0, 0, 0, 0, 0, 0, 0), None);
+        assert_eq!(trabajo_que_se_pierde(0, 0, 0, 0, 0, 0, 0, 0), None);
         // Un túnel temporal también cuenta.
-        let aviso = trabajo_que_se_pierde(0, 0, 0, 0, 1, 0, 0).expect("hay trabajo");
+        let aviso = trabajo_que_se_pierde(0, 0, 0, 0, 1, 0, 0, 0).expect("hay trabajo");
         assert!(aviso.contains("túnel(es) temporal(es)"), "{aviso}");
         // Todo junto se une con comas y «y».
-        let aviso = trabajo_que_se_pierde(1, 1, 1, 1, 1, 1, 1).expect("hay trabajo");
+        let aviso = trabajo_que_se_pierde(1, 1, 1, 1, 1, 1, 1, 1).expect("hay trabajo");
         assert!(aviso.contains("1 sesión(es)"), "{aviso}");
         assert!(aviso.contains("1 escritorio(s)"), "{aviso}");
         assert!(aviso.contains("1 transferencia(s)"), "{aviso}");
         assert!(aviso.contains("1 túnel(es)"), "{aviso}");
         assert!(aviso.contains("1 ejecución(es)"), "{aviso}");
         assert!(aviso.contains("1 acción(es) de servicio"), "{aviso}");
+        assert!(aviso.contains("1 petición(es) de agente"), "{aviso}");
         assert!(aviso.contains(" y "), "{aviso}");
+    }
+
+    /// [ciclo 0] Las peticiones de agente pendientes o en curso son trabajo que se
+    /// pierde: `magi servidor parar` tiene que preguntar.
+    #[test]
+    fn el_aviso_de_parada_cuenta_las_peticiones_de_agente() {
+        let aviso = trabajo_que_se_pierde(0, 0, 0, 0, 0, 0, 0, 3).expect("hay trabajo");
+        assert_eq!(
+            aviso,
+            "Hay 3 petición(es) de agente pendientes o en curso (se cancelarán)"
+        );
+    }
+
+    fn peticion_visible(id: u64, host_id: i64) -> crate::agentes::peticiones::InfoPeticionAgente {
+        crate::agentes::peticiones::InfoPeticionAgente {
+            id,
+            agente: "claude".into(),
+            host_id,
+            host: "web-01".into(),
+            herramienta: "ejecutar".into(),
+            nivel: "shell".into(),
+            resumen: "systemctl restart nginx".into(),
+            creada_epoca: 0,
+            caduca_epoca: 600,
+            delibera: false,
+            sudo: crate::agentes::peticiones::NecesidadSudo::No,
+            estado: crate::agentes::protocolo::EstadoPeticion::Pendiente,
+        }
+    }
+
+    fn fila_de_actividad(
+        id: u64,
+        estado: crate::agentes::protocolo::EstadoPeticion,
+    ) -> crate::agentes::peticiones::InfoActividadAgente {
+        crate::agentes::peticiones::InfoActividadAgente {
+            id,
+            epoca: 0,
+            agente: "claude".into(),
+            host: "web-01".into(),
+            herramienta: "ejecutar".into(),
+            objetivo: "uptime".into(),
+            estado,
+            duracion_ms: None,
+            resumen: String::new(),
+        }
+    }
+
+    /// [ciclo 0 y 4] Lo que corre sin pedir aprobación no sale en la lista de
+    /// peticiones: se cuenta por la actividad, sin contar dos veces lo que ya está
+    /// en la lista ni lo que ya terminó.
+    #[test]
+    fn las_peticiones_de_agente_vivas_suman_la_lista_y_lo_oculto_de_la_actividad() {
+        use crate::agentes::protocolo::EstadoPeticion as E;
+        let visibles = [peticion_visible(1, 7), peticion_visible(2, 7)];
+        let actividad = [
+            // Aprobada y en curso: ya está en la lista.
+            fila_de_actividad(2, E::EnCurso),
+            // Una lectura larga: solo está en la actividad.
+            fila_de_actividad(3, E::EnCurso),
+            // Terminadas: no cuentan.
+            fila_de_actividad(4, E::Hecha),
+            fila_de_actividad(5, E::Cancelada),
+        ];
+        assert_eq!(peticiones_de_agente_ocultas(&visibles, &actividad), 1);
+        assert_eq!(peticiones_de_agente_vivas(&visibles, &actividad), 3);
+        assert_eq!(peticiones_de_agente_vivas(&[], &[]), 0);
+    }
+
+    /// [ciclo 4] La sincronización agrupa por host las peticiones de agente.
+    #[test]
+    fn el_trabajo_por_host_cuenta_las_peticiones_de_agente() {
+        let agentes = [
+            peticion_visible(1, 7),
+            peticion_visible(2, 7),
+            peticion_visible(3, 9),
+        ];
+        let hosts = trabajo_por_host(&[], &[], &[], &[], &[], &[], &[], &agentes);
+        assert_eq!(hosts.len(), 2, "{hosts:?}");
+        assert_eq!(hosts[&7].agentes, 2);
+        assert_eq!(hosts[&9].agentes, 1);
+        assert!(hosts[&7].hay());
+        assert_eq!(hosts[&7].describir(), "2 petición(es) de agente");
+        assert!(trabajo_por_host(&[], &[], &[], &[], &[], &[], &[], &[]).is_empty());
+    }
+
+    /// [ciclo 0] `magi servidor estado` enseña las peticiones de agente al final
+    /// del recuento, sin cambiar lo que ya decía.
+    #[test]
+    fn la_cabecera_del_estado_cuenta_las_peticiones_de_agente_al_final() {
+        let trabajo = crate::protocolo::TrabajoServidor {
+            sesiones: 1,
+            transferencias: 2,
+            tuneles: 3,
+            ejecuciones: 4,
+            escritorios: 0,
+            acciones_servicio: 5,
+            tuneles_temporales: 6,
+            agentes: 7,
+        };
+        let lineas = lineas_cabecera_servidor(
+            Some(env!("CARGO_PKG_VERSION")),
+            VERSION_PROTOCOLO,
+            Some(4242),
+            Some(2),
+            Some(&trabajo),
+        );
+        assert_eq!(
+            lineas[0],
+            format!(
+                "servidor {} · protocolo {VERSION_PROTOCOLO} · pid 4242",
+                env!("CARGO_PKG_VERSION")
+            )
+        );
+        assert_eq!(
+            lineas[1],
+            "sesiones 1 · clientes 2 · transferencias 2 · túneles 3 · túneles temporales 6 · ejecuciones 4 · acciones de servicio 5 · agentes 7"
+        );
+        assert_eq!(lineas.len(), 2);
+        // Un servidor anterior no sabe decirlo.
+        let lineas = lineas_cabecera_servidor(None, 5, None, None, None);
+        assert_eq!(
+            lineas.last().map(String::as_str),
+            Some("la versión anterior no informa de lo que custodia")
+        );
     }
 }

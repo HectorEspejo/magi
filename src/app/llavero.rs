@@ -1933,11 +1933,22 @@ impl App {
     /// SESIONES ANTERIOR) sin descartar un diálogo del llavero que esté a la
     /// vista: puede llevar continuaciones que no contestan al servidor (rotar
     /// la clave, quitar un equipo, unir, desactivar, mostrar la clave) y, si
-    /// se descartara, se perderían sin cancelarse y sin decir nada. El del
-    /// llavero pasa a la pila y vuelve al cerrarse el nuevo; cualquier otro
-    /// diálogo se sustituye como siempre.
+    /// se descartara, se perderían sin cancelarse y sin decir nada. Tampoco se
+    /// descarta la clave recién hecha de un agente (Fase 18), que solo se
+    /// enseña una vez. Esos pasan a la pila y vuelven al cerrarse el nuevo;
+    /// cualquier otro diálogo se sustituye como siempre.
     pub(crate) fn mostrar_sin_perder_el_llavero(&mut self, dialogo: Dialogo) {
-        if matches!(self.dialogo, Some(Dialogo::Llavero(_))) {
+        // Lo que no se puede volver a pedir: el diálogo del llavero (con sus
+        // continuaciones) y la clave de un agente nuevo o rehecha, que solo se
+        // enseña una vez y no queda en ninguna parte.
+        let no_se_pierde = match &self.dialogo {
+            Some(Dialogo::Llavero(_)) => true,
+            Some(Dialogo::Agentes(agentes)) => {
+                matches!(**agentes, super::agentes::DialogoAgentes::Clave(_))
+            }
+            _ => false,
+        };
+        if no_se_pierde {
             self.mostrar_dialogo_servidor(dialogo);
         } else {
             self.dialogo = Some(dialogo);

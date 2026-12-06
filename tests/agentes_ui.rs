@@ -1506,6 +1506,226 @@ fn un_error_del_servidor_al_cortar_no_pierde_la_nota_de_los_permisos() {
     );
 }
 
+/// Hace fallar toda escritura en PERMISOS_AGENTE, como un disco lleno o una base
+/// ocupada: `X` no puede retirar nada.
+fn romper_la_base_de_permisos(prueba: &Prueba) {
+    prueba
+        .app
+        .almacen
+        .conexion()
+        .execute_batch(
+            "CREATE TRIGGER prueba_disco_lleno BEFORE UPDATE ON PERMISOS_AGENTE \
+             BEGIN SELECT RAISE(ABORT, 'disco lleno'); END;",
+        )
+        .expect("trigger de prueba");
+}
+
+fn mensaje_de_la_barra(prueba: &Prueba) -> (String, bool) {
+    prueba
+        .app
+        .mensaje
+        .as_ref()
+        .map(|mensaje| (mensaje.texto.clone(), mensaje.error))
+        .unwrap_or_default()
+}
+
+#[test]
+fn x_con_la_base_rota_no_dice_que_retiro_los_permisos_y_lo_anota_como_error() {
+    let mut prueba = Prueba::nueva();
+    let (agente, vigente, _) = con_dos_permisos(&mut prueba);
+    romper_la_base_de_permisos(&prueba);
+    prueba.abrir_vista();
+    prueba.drenar();
+    prueba.tecla(KeyCode::Char('X'));
+    // Los permisos siguen vigentes: el agente conserva el acceso.
+    assert_eq!(
+        prueba
+            .app
+            .almacen
+            .permisos_vigentes_agente(agente)
+            .unwrap()
+            .len(),
+        1
+    );
+    // El error no se pisa con «cortando…»: se queda, en rojo.
+    let (texto, error) = mensaje_de_la_barra(&prueba);
+    assert!(texto.contains("NO se retiraron los permisos"), "{texto}");
+    assert!(texto.contains("disco lleno"), "{texto}");
+    assert!(error, "en rojo: {texto}");
+    // Aun así corta lo pendiente: el freno de emergencia intenta todo.
+    let cortar = prueba
+        .drenar()
+        .into_iter()
+        .find_map(|mensaje| match mensaje {
+            MensajeCliente::CortarAgentes { peticion_id } => Some(peticion_id),
+            _ => None,
+        })
+        .expect("también se manda cortar al servidor");
+    assert!(prueba.registro("agentes_cortados").is_empty());
+    prueba.servidor(MensajeServidor::AgentesCortados {
+        peticion_id: cortar,
+        pendientes: 1,
+        en_curso: 0,
+    });
+    // Ni la respuesta del servidor lo da por bueno.
+    let (texto, error) = mensaje_de_la_barra(&prueba);
+    assert!(texto.contains("NO se retiraron los permisos"), "{texto}");
+    assert!(texto.contains("1 pendiente"), "{texto}");
+    assert!(error, "{texto}");
+    assert!(!texto.contains("0 permisos retirados"), "{texto}");
+    let entradas = prueba.registro("agentes_cortados");
+    assert_eq!(entradas.len(), 1);
+    assert_eq!(
+        entradas[0].resultado,
+        magi::modelo::ResultadoRegistro::Error,
+        "{}",
+        entradas[0].detalle
+    );
+    assert!(
+        entradas[0]
+            .detalle
+            .contains("no se pudieron retirar los permisos"),
+        "{}",
+        entradas[0].detalle
+    );
+    assert!(entradas[0].detalle.contains("disco lleno"));
+    assert!(!entradas[0].detalle.contains("0 permisos retirados"));
+    let permiso = prueba
+        .app
+        .almacen
+        .obtener_permiso_agente(vigente)
+        .unwrap()
+        .unwrap();
+    assert!(!permiso.esta_retirado());
+}
+
+#[test]
+fn x_con_la_base_rota_y_sin_servidor_lo_dice_y_lo_anota_como_error() {
+    let mut prueba = Prueba::nueva();
+    con_dos_permisos(&mut prueba);
+    romper_la_base_de_permisos(&prueba);
+    prueba.evento(Evento::ServidorCaido);
+    prueba.tecla(KeyCode::Char('n')); // «seguir sin sesiones»
+    prueba.abrir_vista();
+    prueba.drenar();
+    prueba.tecla(KeyCode::Char('X'));
+    let (texto, error) = mensaje_de_la_barra(&prueba);
+    assert!(texto.contains("NO se retiraron los permisos"), "{texto}");
+    assert!(error, "{texto}");
+    assert!(!texto.starts_with("Cortado"), "{texto}");
+    let entradas = prueba.registro("agentes_cortados");
+    assert_eq!(entradas.len(), 1);
+    assert_eq!(
+        entradas[0].resultado,
+        magi::modelo::ResultadoRegistro::Error
+    );
+    assert!(entradas[0].detalle.contains("disco lleno"));
+}
+
+#[test]
+fn x_con_la_base_rota_y_un_error_del_servidor_o_una_caida_lo_anota_como_error() {
+    // Un error del servidor al cortar.
+    let mut prueba = Prueba::nueva();
+    con_dos_permisos(&mut prueba);
+    romper_la_base_de_permisos(&prueba);
+    prueba.abrir_vista();
+    prueba.drenar();
+    prueba.tecla(KeyCode::Char('X'));
+    let id = prueba
+        .drenar()
+        .into_iter()
+        .find_map(|mensaje| match mensaje {
+            MensajeCliente::CortarAgentes { peticion_id } => Some(peticion_id),
+            _ => None,
+        })
+        .unwrap();
+    prueba.servidor(MensajeServidor::Error {
+        mensaje: "no se pudo cortar".to_string(),
+        peticion_id: Some(id),
+    });
+    let (texto, error) = mensaje_de_la_barra(&prueba);
+    assert!(texto.contains("NO se retiraron los permisos"), "{texto}");
+    assert!(error);
+    let entradas = prueba.registro("agentes_cortados");
+    assert_eq!(entradas.len(), 1);
+    assert_eq!(
+        entradas[0].resultado,
+        magi::modelo::ResultadoRegistro::Error
+    );
+    assert!(entradas[0].detalle.contains("disco lleno"));
+    assert!(!entradas[0].detalle.contains(" 0 permisos retirados"));
+
+    // El servidor cae con el corte en vuelo.
+    let mut prueba = Prueba::nueva();
+    con_dos_permisos(&mut prueba);
+    romper_la_base_de_permisos(&prueba);
+    prueba.abrir_vista();
+    prueba.tecla(KeyCode::Char('X'));
+    prueba.evento(Evento::ServidorCaido);
+    let entradas = prueba.registro("agentes_cortados");
+    assert_eq!(entradas.len(), 1);
+    assert_eq!(
+        entradas[0].resultado,
+        magi::modelo::ResultadoRegistro::Error
+    );
+    assert!(entradas[0].detalle.contains("disco lleno"));
+}
+
+// ----------------- la clave que se enseña una sola vez no se pierde con la caída
+
+#[test]
+fn la_clave_recien_hecha_sobrevive_a_la_caida_del_servidor() {
+    let mut prueba = Prueba::nueva();
+    prueba.abrir_vista();
+    prueba.tecla(KeyCode::Char('n'));
+    prueba.escribir("claude");
+    prueba.tecla(KeyCode::Enter);
+    let clave = clave_en(&prueba.texto()).expect("la clave a la vista");
+    // El servidor cae con la clave en pantalla: arriba, SERVIDOR CAÍDO; la
+    // clave (que no se puede volver a ver) queda debajo.
+    prueba.evento(Evento::ServidorCaido);
+    let texto = prueba.texto();
+    assert!(texto.contains("SERVIDOR CAÍDO"), "{texto}");
+    assert!(
+        matches!(prueba.app.dialogo, Some(Dialogo::ServidorCaido { .. })),
+        "arriba, SERVIDOR CAÍDO"
+    );
+    // `Esc` lo deja de vuelta: la clave sigue ahí, entera.
+    prueba.tecla(KeyCode::Esc);
+    let texto = prueba.texto();
+    assert_eq!(
+        clave_en(&texto).as_deref(),
+        Some(clave.as_str()),
+        "la clave se perdió con la caída:\n{texto}"
+    );
+    assert!(matches!(prueba.app.dialogo, Some(Dialogo::Agentes(_))));
+    // Y al cerrarla ya no vuelve.
+    prueba.tecla(KeyCode::Esc);
+    assert!(prueba.app.dialogo.is_none());
+    assert!(clave_en(&prueba.texto()).is_none());
+}
+
+#[test]
+fn la_clave_rehecha_sobrevive_a_la_caida_del_servidor() {
+    let mut prueba = Prueba::nueva();
+    prueba.sembrar_agente("claude", "");
+    prueba.abrir_vista();
+    prueba.tecla(KeyCode::Tab);
+    prueba.tecla(KeyCode::Char('R'));
+    prueba.tecla(KeyCode::Enter);
+    let clave = clave_en(&prueba.texto()).expect("la clave rehecha a la vista");
+    prueba.evento(Evento::ServidorCaido);
+    assert!(prueba.texto().contains("SERVIDOR CAÍDO"));
+    // `n` (seguir sin sesiones) también deja la clave de vuelta.
+    prueba.tecla(KeyCode::Char('n'));
+    let texto = prueba.texto();
+    assert_eq!(
+        clave_en(&texto).as_deref(),
+        Some(clave.as_str()),
+        "la clave se perdió al seguir sin sesiones:\n{texto}"
+    );
+}
+
 // ------------------------------------------- rehacer la clave y retirar ficha
 
 #[test]

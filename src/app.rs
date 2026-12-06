@@ -7387,12 +7387,9 @@ impl App {
                     }
                     Some(AccionPaleta::ApagarServidor) => {
                         self.paleta = None;
-                        let sesiones = self.pestanas.len();
                         self.dialogo = Some(Dialogo::Confirmar {
                             titulo: "APAGAR SERVIDOR".to_string(),
-                            lineas: vec![format!(
-                                "Se cerrarán {sesiones} sesión(es) y el servidor se apagará."
-                            )],
+                            lineas: self.lineas_de_apagar_servidor(),
                             peligro: true,
                             accion: AccionDialogo::ApagarServidor,
                         });
@@ -9439,12 +9436,9 @@ impl App {
                 None => {}
             },
             KeyCode::Char('S') => {
-                let sesiones = self.pestanas.len();
                 self.dialogo = Some(Dialogo::Confirmar {
                     titulo: "APAGAR SERVIDOR".to_string(),
-                    lineas: vec![format!(
-                        "Se cerrarán {sesiones} sesión(es) y el servidor se apagará."
-                    )],
+                    lineas: self.lineas_de_apagar_servidor(),
                     peligro: true,
                     accion: AccionDialogo::ApagarServidor,
                 });

@@ -48,13 +48,17 @@
 //!   bajo el mismo bloqueo que marca la petición en curso.
 //! - **Topes**: 8 pendientes por agente (la 9.ª, `ocupado`); `[agentes]
 //!   simultaneas` cuenta lo que se **ejecuta** (una pendiente no ocupa hueco).
-//! - **Tramos**: ninguna llamada espera más de 50 s; devuelve el resultado o
-//!   `Pendiente{peticion, estado}`.
+//! - **Tramos**: ninguna llamada espera más de 50 s **en total**; devuelve el
+//!   resultado o `Pendiente{peticion, estado}`. Lo que tardó en prepararse se
+//!   descuenta del tramo, no se suma a otro.
 //! - **Al cerrarse la conexión del agente**, sus pendientes pasan a canceladas;
 //!   lo aprobado que ya corre termina con su plazo y queda en REGISTRO y en la
 //!   actividad.
 //! - **`X`** (`CortarAgentes`): las pendientes pasan a cortadas y lo que corre se
-//!   cancela con su token (se cierra su canal) y pasa a cortada.
+//!   cancela con su token (se cierra su canal) y pasa a cortada. Las lecturas de
+//!   la puerta que van en vuelo sin estar en este registro (`leer_fichero`,
+//!   `listar_directorio`, `logs`…) se cortan también: cada llamada toma al empezar
+//!   su [`VigiliaCortes`] y contesta `cortada` si hubo un corte mientras corría.
 //!
 //! # REGISTRO
 //!
@@ -65,6 +69,11 @@
 //! una escritura hecha, los bytes y el SHA-256 del contenido nuevo. Nunca la
 //! salida, nunca la contraseña de sudo y el motivo del rechazo, que lo escribe una
 //! persona, tampoco: solo el objetivo, tapado y recortado.
+//!
+//! Las que **no llegaron a ejecutarse** (`cancelada`, `caducada` o `cortada` sin
+//! haber pasado por la aprobación) llevan el mismo límite de ritmo por agente que
+//! las denegaciones (30 filas por minuto, con una fila de resumen): lo decide el
+//! agente y no le cuesta nada repetirlo. Lo que se ejecutó se anota siempre.
 //!
 //! # Entrada no fiable
 //!
@@ -481,6 +490,64 @@ impl Drop for ReservaPendiente {
     }
 }
 
+/// El canal por el que cada `X` avisa de que hubo un corte (lleva la cuenta de
+/// cortes). Quien lo vigila se suscribe con [`Peticiones::vigilar_cortes`].
+pub(super) struct CanalCortes(watch::Sender<u64>);
+
+impl Default for CanalCortes {
+    fn default() -> Self {
+        Self(watch::channel(0).0)
+    }
+}
+
+/// Lo que una llamada de la puerta necesita para saber si la persona pulsó `X`
+/// mientras corría: se toma **al empezar la llamada** (antes de ninguna espera) y
+/// se compara antes de devolver el resultado. Sin esto, una lectura que no pasa
+/// por el registro de peticiones (`leer_fichero`, `listar_directorio`, `logs`,
+/// `servicios`, `estado_host`…) seguía y entregaba su contenido al agente después
+/// del corte, y la comprobación de «llegó durante un corte» comparaba el contador
+/// con el que acababa de leer.
+#[derive(Clone)]
+pub(super) struct VigiliaCortes {
+    /// La cuenta de cortes cuando empezó la llamada.
+    al_empezar: u64,
+    receptor: watch::Receiver<u64>,
+}
+
+impl VigiliaCortes {
+    /// La cuenta de cortes de cuando empezó la llamada (para `insertar_viva`).
+    pub(super) fn al_empezar(&self) -> u64 {
+        self.al_empezar
+    }
+
+    /// ¿Hubo algún corte desde que empezó la llamada?
+    pub(super) fn hubo_corte(&self) -> bool {
+        *self.receptor.borrow() != self.al_empezar
+    }
+
+    /// Espera al primer corte desde que empezó la llamada; no termina si no lo
+    /// hay (también si el servidor se está yendo: eso lo vigilan otros).
+    pub(super) async fn corte(&self) {
+        let mut receptor = self.receptor.clone();
+        let al_empezar = self.al_empezar;
+        if receptor
+            .wait_for(|cuenta| *cuenta != al_empezar)
+            .await
+            .is_err()
+        {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+/// Lo que ve el agente de una llamada que cortó la persona.
+pub(super) fn cortada_error() -> ErrorPuerta {
+    ErrorPuerta::nuevo(
+        CodigoError::Cortada,
+        "La persona lo cortó todo en MAGI. Para y pregunta antes de seguir.",
+    )
+}
+
 /// El registro de peticiones, en `EstadoServidor`.
 #[derive(Default)]
 pub struct Peticiones {
@@ -494,6 +561,9 @@ pub struct Peticiones {
     /// Cuántas veces se ha cortado todo (`X`): una petición que se estaba
     /// preparando mientras tanto no llega a quedar pendiente.
     cortes: u64,
+    /// Avisa de cada corte a las llamadas que van en vuelo sin estar en el
+    /// registro (las lecturas de la puerta): ver [`VigiliaCortes`].
+    corte: CanalCortes,
     actividad_sucia: bool,
     ultima_actividad: Option<Instant>,
     despertar_actividad: Arc<Notify>,
@@ -543,6 +613,15 @@ impl Peticiones {
                     && viva.estado == EstadoPeticion::EnCurso
             })
             .count()
+    }
+
+    /// La vigilia de cortes de una llamada que empieza ahora (con el estado
+    /// bloqueado, en el mismo instante en que se la toma de la conexión).
+    pub(super) fn vigilar_cortes(&self) -> VigiliaCortes {
+        VigiliaCortes {
+            al_empezar: self.cortes,
+            receptor: self.corte.0.subscribe(),
+        }
     }
 
     fn reservar(&mut self, agente_id: i64) -> ReservaPendiente {
@@ -1088,6 +1167,13 @@ pub(super) fn terminar(estado: &mut EstadoServidor, id: u64, desenlace: Desenlac
             None,
         ),
     };
+    // ¿Llegó a ejecutarse con la aprobación de la persona? Si no (cancelada,
+    // caducada o cortada sin que nadie la aprobara), su fila lleva límite.
+    let sin_ejecutar = !viva.aprobada
+        && matches!(
+            estado_final,
+            EstadoPeticion::Cancelada | EstadoPeticion::Caducada | EstadoPeticion::Cortada
+        );
     let estado_texto = match estado_final {
         EstadoPeticion::Hecha => "hecha",
         EstadoPeticion::Fallida => "fallida",
@@ -1117,13 +1203,26 @@ pub(super) fn terminar(estado: &mut EstadoServidor, id: u64, desenlace: Desenlac
         escritura,
     };
     let bd = estado.bd.clone();
-    encolar_accion(
-        &bd,
-        &viva.agente,
-        Some(viva.host_id),
-        matches!(desenlace, Desenlace::Hecha(_)),
-        &registro,
-    );
+    if sin_ejecutar {
+        // Lo que no llegó a ejecutarse lo decide el agente (se va, cancela, deja
+        // caducar) y no cuesta nada repetirlo: lleva el límite de ritmo de las
+        // denegaciones. Lo que se ejecutó se anota siempre.
+        puerta::anotar_sin_ejecutar(
+            estado,
+            viva.agente_id,
+            &viva.agente,
+            Some(viva.host_id),
+            &registro,
+        );
+    } else {
+        encolar_accion(
+            &bd,
+            &viva.agente,
+            Some(viva.host_id),
+            matches!(desenlace, Desenlace::Hecha(_)),
+            &registro,
+        );
+    }
     if let Some(fijada) = &viva.deliberacion {
         // La deliberación autorizó una ejecución: se cierra con cómo acabó.
         ejecuciones::anotar_deliberacion(&bd, fijada, desenlace.de_ejecucion());
@@ -1291,10 +1390,7 @@ fn insertar_viva(
         ));
     }
     if estado.peticiones_agentes.cortes != cortes_al_empezar {
-        return Err(ErrorPuerta::nuevo(
-            CodigoError::Cortada,
-            "La persona lo cortó todo en MAGI. Para y pregunta antes de seguir.",
-        ));
+        return Err(cortada_error());
     }
     let ahora = Instant::now();
     let cancelar = CancellationToken::new();
@@ -1954,8 +2050,9 @@ pub(super) async fn tramitar_con_aprobacion(entrada: Entrada<'_>) -> MensajePuer
         let reserva = estado_bloqueado
             .peticiones_agentes
             .reservar(datos.agente_id);
-        let cortes = estado_bloqueado.peticiones_agentes.cortes;
-        (reserva, hueco, cortes)
+        // La cuenta de cortes es la de cuando empezó la llamada, no la de ahora:
+        // una `X` que llegó mientras se leía y evaluaba también la corta.
+        (reserva, hueco, datos.vigilia.al_empezar())
     };
 
     // 2. Lo que se hará, ya validado.
@@ -1967,6 +2064,7 @@ pub(super) async fn tramitar_con_aprobacion(entrada: Entrada<'_>) -> MensajePuer
     // 3. Preparar: mirar el host y fijar el plan, en lo que quede del tramo.
     let mut preparada = tokio::select! {
         () = token.cancelled() => return error_con_id(id, &conexion_cerrada_error()),
+        () = datos.vigilia.corte() => return error_con_id(id, &cortada_error()),
         hecho = tokio::time::timeout(
             entrada.tramo,
             puerta_acciones::preparar(estado, &entrada.peticion, &solicitud),
@@ -2035,7 +2133,7 @@ pub(super) async fn tramitar_con_aprobacion(entrada: Entrada<'_>) -> MensajePuer
             token,
             id,
             id_peticion,
-            entrada.tramo,
+            restante_del_tramo(entrada.tramo, entrada.inicio),
         )
         .await;
     }
@@ -2094,9 +2192,17 @@ pub(super) async fn tramitar_con_aprobacion(entrada: Entrada<'_>) -> MensajePuer
         token,
         id,
         id_peticion,
-        entrada.tramo,
+        restante_del_tramo(entrada.tramo, entrada.inicio),
     )
     .await
+}
+
+/// Lo que queda del tramo de una llamada que empezó en `inicio`: la preparación
+/// (conectar con el host, `sudo -n`, el diff…) ya gastó parte de él, y la espera
+/// no puede ser otro tramo entero (el informe fija en 50 s lo que tarda una
+/// llamada de la puerta, no 50 s más lo que tardó en prepararse).
+fn restante_del_tramo(tramo: Duration, inicio: Instant) -> Duration {
+    tramo.saturating_sub(inicio.elapsed())
 }
 
 /// `ejecutar` con una orden de lectura: corre en su propia tarea y la llamada
@@ -2135,8 +2241,7 @@ pub(super) async fn ejecutar_lectura(
     };
     let insertada = {
         let mut estado_bloqueado = estado.lock().await;
-        let cortes = estado_bloqueado.peticiones_agentes.cortes;
-        insertar_viva(&mut estado_bloqueado, nueva, cortes)
+        insertar_viva(&mut estado_bloqueado, nueva, datos.vigilia.al_empezar())
     };
     let cancelar = match insertada {
         Ok(cancelar) => cancelar,
@@ -2149,7 +2254,7 @@ pub(super) async fn ejecutar_lectura(
         entrada.token,
         id,
         id_peticion,
-        entrada.tramo,
+        restante_del_tramo(entrada.tramo, entrada.inicio),
     )
     .await
 }
@@ -2197,6 +2302,9 @@ pub(super) fn apagar(estado: &mut EstadoServidor) {
 /// cliente), pero sí la fila `agente_accion` de cada petición cortada.
 pub(super) fn cortar(estado: &mut EstadoServidor) -> (u32, u32) {
     estado.peticiones_agentes.cortes += 1;
+    // Las llamadas en vuelo que no están en el registro se enteran del corte.
+    let cortes = estado.peticiones_agentes.cortes;
+    estado.peticiones_agentes.corte.0.send_replace(cortes);
     let todas: Vec<(u64, EstadoPeticion)> = estado
         .peticiones_agentes
         .vivas
@@ -2785,6 +2893,65 @@ mod pruebas {
             duracion_ms: Some(10),
             resumen: "0 · 0,1 s".into(),
         }
+    }
+
+    /// [ciclo 1] Lo que queda del tramo descuenta lo que ya gastó la llamada y
+    /// nunca pasa del tramo ni se queda negativo.
+    #[test]
+    fn lo_que_queda_del_tramo_descuenta_lo_gastado() {
+        let tramo = Duration::from_secs(50);
+        let ahora = Instant::now();
+        assert!(restante_del_tramo(tramo, ahora) <= tramo);
+        assert!(restante_del_tramo(tramo, ahora) > Duration::from_secs(49));
+        // Una llamada que empezó hace 30 s tiene 20 s por delante, no 50.
+        if let Some(hace_30) = ahora.checked_sub(Duration::from_secs(30)) {
+            let queda = restante_del_tramo(tramo, hace_30);
+            assert!(queda <= Duration::from_secs(20), "{queda:?}");
+            assert!(queda > Duration::from_secs(19), "{queda:?}");
+        }
+        // Una que ya pasó del tramo no espera nada.
+        if let Some(hace_90) = ahora.checked_sub(Duration::from_secs(90)) {
+            assert_eq!(restante_del_tramo(tramo, hace_90), Duration::ZERO);
+        }
+    }
+
+    /// [ciclo 5] La vigilia de cortes toma la cuenta al empezar y se entera de
+    /// cada `X` posterior, también la que llegó antes de que se la consultara.
+    #[tokio::test]
+    async fn la_vigilia_de_cortes_se_entera_de_la_x_que_llega_mientras_corre_la_llamada() {
+        let mut registro = Peticiones::default();
+        let antes = registro.vigilar_cortes();
+        assert!(!antes.hubo_corte());
+        // Sin corte, esperar el corte no termina.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), antes.corte())
+                .await
+                .is_err()
+        );
+        // Llega una `X` (lo que hace `cortar` con el registro).
+        registro.cortes += 1;
+        registro.corte.0.send_replace(registro.cortes);
+        assert!(antes.hubo_corte());
+        tokio::time::timeout(Duration::from_secs(1), antes.corte())
+            .await
+            .expect("el corte despierta a quien lo vigila");
+        // Una llamada que empieza después de la `X` no la ve como suya.
+        let despues = registro.vigilar_cortes();
+        assert!(!despues.hubo_corte());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), despues.corte())
+                .await
+                .is_err()
+        );
+        assert_eq!(despues.al_empezar(), 1);
+        assert_eq!(antes.al_empezar(), 0);
+    }
+
+    #[test]
+    fn el_error_de_una_llamada_cortada_es_el_de_la_x() {
+        let error = cortada_error();
+        assert_eq!(error.codigo, CodigoError::Cortada);
+        assert!(error.mensaje.contains("cortó"), "{}", error.mensaje);
     }
 
     #[test]

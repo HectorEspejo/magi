@@ -25,7 +25,13 @@
 //!   otro arranque (`ARRANQUE_CON_ENTRADA`) que lee el script solo hasta su marca
 //!   y deja el resto de la entrada, la contraseña, para el script. Se valida con
 //!   `sudo_validar` UNA vez antes de ejecutar nada: una contraseña mala no
-//!   ejecuta ni reintenta.
+//!   ejecuta ni reintenta, y dice con claridad por qué falla. **La orden de un
+//!   agente nunca hereda la tubería de la contraseña**: `ejecutar_sudo` la
+//!   corre con la entrada estándar en `/dev/null` y con `sudo -n`, tras
+//!   autenticar en el mismo proceso con `sudo -S -v` (si sudo no deja reutilizar
+//!   la credencial, sale con 86 y no ejecuta nada). Las órdenes fijas de
+//!   `escribir` (`install`, `sha256sum`, `chmod`, `mv`, `rm`) no leen su
+//!   entrada estándar y siguen con `sudo -S` orden a orden.
 //! - **`servicios`** usa `servicios.sh` y la lógica de la Fase 13 (órdenes,
 //!   lectura y límites del núcleo) con la conexión de la puerta, sin sudo con
 //!   contraseña (en *mirar* nunca se pide: la contraseña es siempre `None`).
@@ -542,6 +548,13 @@ async fn correr_orden(
     let captura = resultado.map_err(|fallo| fallo.como_error(&mensaje_plazo_orden(segundos)))?;
 
     let codigo = captura.codigo_final();
+    // Con contraseña (`ejecutar_sudo`), un fallo del propio sudo antes de ejecutar
+    // la orden: no es un código de la orden.
+    if matches!(entrada, EntradaScript::Clave(_)) {
+        if let Some(error) = fallo_de_sudo_del_script(codigo, &captura.stderr) {
+            return Err(error);
+        }
+    }
     let vencio = matches!(codigo, Some(SALIDA_PLAZO | SALIDA_PLAZO_KILL))
         && duracion >= Duration::from_secs(segundos);
     if vencio {
@@ -642,9 +655,25 @@ fn armar_respuesta_de_orden(
 /// Códigos de `agentes.sh` de las subórdenes con sudo.
 const SALIDA_CLAVE_RECHAZADA: i32 = 80;
 const SALIDA_SUDO_FALLO: i32 = 81;
-/// Los de `escribir`: `install` o `mv` fallaron (el original queda como estaba).
+/// Los de `escribir`: `install` (o `chmod`) o `mv` fallaron (el original queda
+/// como estaba).
 pub(super) const SALIDA_FALLO_INSTALL: i32 = 82;
 pub(super) const SALIDA_FALLO_MV: i32 = 83;
+/// `ejecutar_sudo`: sudo aceptó la contraseña pero no deja reutilizar la
+/// credencial para la orden (`timestamp_timeout=0`, credenciales por proceso…):
+/// no se ejecutó nada y la contraseña no se le dio a la orden.
+pub(super) const SALIDA_SUDO_NO_COMPARTE: i32 = 86;
+/// `escribir`: el destino cambió desde que MAGI lo leyó (alguien lo tocó
+/// durante la subida o la instalación). Nada se puso en su sitio.
+pub(super) const SALIDA_CAMBIADO: i32 = 87;
+/// `escribir`: el directorio del destino ya no es el real (un componente de la
+/// ruta es ahora un enlace) o el destino es un enlace. Nada se puso en su sitio.
+pub(super) const SALIDA_DESTINO_MOVIDO: i32 = 88;
+/// Lo que `ejecutar_sudo` escribe en su salida de error, ella sola y seguida
+/// del código, cuando es su sudo (y no la orden) quien falla antes de ejecutar
+/// nada: `MAGI-SUDO 81` o `MAGI-SUDO 86`. La orden puede salir con esos
+/// números: la marca los distingue.
+const MARCA_SUDO_DEL_SCRIPT: &str = "MAGI-SUDO";
 /// Lo instalado junto al destino no tiene el SHA-256 de lo que MAGI subió (el
 /// temporal es del usuario de la conexión: alguien lo cambió), o el host no
 /// tiene con qué comprobarlo: nada se puso en su sitio.
@@ -661,8 +690,9 @@ const PLAZO_VALIDAR_SUDO: Duration = Duration::from_secs(10);
 const PLAZO_PRUEBA_CORTA: Duration = Duration::from_secs(25);
 
 /// Plazo de `escribir` por entero: el script acota cada orden con sudo a 30 s
-/// (validar, `install`, `mv` y, si algo falla, `rm`).
-pub(super) const PLAZO_ESCRIBIR: Duration = Duration::from_secs(130);
+/// (validar a 10 s; `install`, `sha256sum` de lo instalado, `chmod`,
+/// `sha256sum` del original, `mv` y, si algo falla, `rm`).
+pub(super) const PLAZO_ESCRIBIR: Duration = Duration::from_secs(230);
 
 /// Tope de la contraseña de sudo que se manda al host: una línea corta.
 const MAX_CLAVE_BYTES: usize = 1024;
@@ -714,6 +744,13 @@ pub(super) fn error_de_sudo(codigo: i32) -> ErrorPuerta {
             CodigoError::FalloRemoto,
             "sudo falló en el host por una causa que MAGI no reconoce. No se ejecutó nada.",
         ),
+        SALIDA_SUDO_NO_COMPARTE => ErrorPuerta::nuevo(
+            CodigoError::FalloRemoto,
+            "sudo aceptó la contraseña, pero ese host no deja reutilizarla para ejecutar la orden \
+             (¿timestamp_timeout=0 en sudoers?), y MAGI nunca le pasa la contraseña a una orden. \
+             No se ejecutó nada: avisa a la persona (que la ejecute ella, o que sudo deje reutilizar \
+             su credencial en ese host).",
+        ),
         SALIDA_PLAZO | SALIDA_PLAZO_KILL => ErrorPuerta::nuevo(
             CodigoError::PlazoAgotado,
             "El host tardó demasiado en responder a sudo. Prueba más tarde.",
@@ -728,6 +765,19 @@ pub(super) fn error_de_sudo(codigo: i32) -> ErrorPuerta {
             "El host devolvió un fallo al usar sudo. Avisa a la persona.",
         ),
     }
+}
+
+/// El error de un `ejecutar_sudo` cuyo sudo falló antes de ejecutar la orden: el
+/// script salió con 81 o con 86 y escribió, ella sola, `MAGI-SUDO <código>` en
+/// su salida de error. Una orden que acaba con esos números sin esa marca es una
+/// orden que terminó, no un fallo de sudo.
+fn fallo_de_sudo_del_script(codigo: Option<i32>, stderr: &[u8]) -> Option<ErrorPuerta> {
+    let codigo = codigo?;
+    if !matches!(codigo, SALIDA_SUDO_FALLO | SALIDA_SUDO_NO_COMPARTE) {
+        return None;
+    }
+    let marca = format!("{MARCA_SUDO_DEL_SCRIPT} {codigo}\n");
+    (stderr == marca.as_bytes()).then(|| error_de_sudo(codigo))
 }
 
 /// Corre una suborden de `agentes.sh` que no ejecuta órdenes del agente (sus
@@ -841,12 +891,15 @@ fn argv_invalido(mensaje: &str) -> ErrorPuerta {
 }
 
 /// `ejecutar` con sudo, ya aprobado: la orden es una lista de argumentos y va a
-/// `sudo -S -p '' -- <orden> <argumentos>` (nunca `sudo sh -c`), con `timeout`
-/// por fuera y `LC_ALL=C`, y la contraseña, si hace falta, por la entrada
-/// estándar tras el script. Antes se prueba la contraseña UNA vez
-/// (`sudo_validar`): si sudo la rechaza no se ejecuta nada ni se reintenta. Un
-/// plazo de 1 a 600 s cubre la red, el canal y la orden (la prueba de la
-/// contraseña va aparte, con sus 10 s).
+/// `sudo -n -- <orden> <argumentos>` (nunca `sudo sh -c`), con `timeout` por
+/// fuera, `LC_ALL=C` y **la entrada estándar en `/dev/null`**: la contraseña,
+/// si hace falta, va por la entrada estándar tras el script, la lee solo
+/// `sudo -S -v` (que autentica en el mismo proceso que luego lanza la orden) y
+/// nunca llega a la orden, ni aunque sudo no la lea (una regla NOPASSWD, una
+/// credencial vigente). Antes se prueba la contraseña UNA vez (`sudo_validar`,
+/// que dice con claridad por qué falla): si sudo la rechaza no se ejecuta nada
+/// ni se reintenta. Un plazo de 1 a 600 s cubre la red, el canal y la orden (la
+/// prueba de la contraseña va aparte, con sus 10 s).
 pub(super) async fn ejecutar_con_sudo(
     estado: &Estado,
     peticion: &PeticionRemota,
@@ -1485,16 +1538,23 @@ fn error_de_suborden(motivo: &str) -> ErrorPuerta {
 
 /// El privilegio del host para la pista del script: el que ya se averiguó (la
 /// vista Servicios lo comparte) o, la primera vez, el que da la suborden
-/// `privilegio`. Sin contraseña de sudo: si no se puede saber, `sin_sudo`.
+/// `privilegio`. Sin contraseña de sudo.
+///
+/// Si no se puede saber (plazo, canal que no abre, salida que no se entiende)
+/// devuelve el error y **no guarda nada**: la próxima vez se vuelve a intentar.
+/// Un `sin_sudo` inventado por un fallo pasajero quedaría en la caché compartida
+/// (la que usa también la vista Servicios) hasta reiniciar el servidor, y toda
+/// acción de unidades daría «no puede usar sudo». Solo se guarda lo que el host
+/// ha dicho, incluido un `sin_sudo` verdadero.
 pub(super) async fn privilegio_del_host(
     estado: &Estado,
     tomada: &ConexionTomada,
     host: &Host,
-) -> nucleo::Privilegio {
+) -> Result<nucleo::Privilegio, ErrorPuerta> {
     if let Some(privilegio) = estado.lock().await.servicios.privilegio_opt(host.id) {
-        return privilegio;
+        return Ok(privilegio);
     }
-    let salida = ejecutar_suborden_en(
+    let salida = match ejecutar_suborden_en(
         tomada,
         estado,
         host,
@@ -1503,15 +1563,28 @@ pub(super) async fn privilegio_del_host(
         PLAZO_PRIVILEGIO,
         TOPE_PRIVILEGIO,
     )
-    .await;
-    let privilegio = match salida {
-        Ok(salida) => nucleo::lectura::privilegio(&salida.texto())
-            .map(|(_, privilegio)| privilegio)
-            .unwrap_or(nucleo::Privilegio::SinSudo),
-        Err(_) => {
-            // Sin pista no se guarda nada: la próxima vez se vuelve a intentar.
+    .await
+    {
+        Ok(salida) => salida,
+        Err(motivo) => {
             debug!("no se averiguó el privilegio de un host para la puerta de agentes");
-            return nucleo::Privilegio::SinSudo;
+            return Err(error_de_suborden(&motivo));
+        }
+    };
+    let privilegio = match nucleo::lectura::privilegio(&salida.texto()) {
+        Ok((_, privilegio)) => privilegio,
+        Err(_) => {
+            // Una salida que no se entiende no es «sin sudo»: es «no se sabe».
+            debug!("el host no dio un privilegio legible para la puerta de agentes");
+            return Err(if salida.codigo.is_none() {
+                ErrorPuerta::nuevo(CodigoError::HostInalcanzable, MENSAJE_INALCANZABLE)
+            } else {
+                ErrorPuerta::nuevo(
+                    CodigoError::FalloRemoto,
+                    "El host no dijo con qué privilegios entra MAGI y no se puede comprobar si \
+                     la acción es posible. Prueba más tarde.",
+                )
+            });
         }
     };
     estado
@@ -1519,7 +1592,7 @@ pub(super) async fn privilegio_del_host(
         .await
         .servicios
         .recordar_privilegio(host.id, privilegio);
-    privilegio
+    Ok(privilegio)
 }
 
 /// `servicios`: servicios, timers y contenedores del host, como la vista
@@ -2006,6 +2079,7 @@ mod pruebas {
             (SALIDA_FALLO_MV, CodigoError::FalloRemoto),
             (SALIDA_HASH_DISTINTO, CodigoError::FalloRemoto),
             (SALIDA_SIN_HASH, CodigoError::FalloRemoto),
+            (SALIDA_SUDO_NO_COMPARTE, CodigoError::FalloRemoto),
             (1, CodigoError::FalloRemoto),
         ];
         for (codigo, esperado) in casos {
@@ -2016,6 +2090,47 @@ mod pruebas {
             for prohibido in ["192.0.2.", "/home/", "usuario@", "secreta"] {
                 assert!(!error.mensaje.contains(prohibido), "{}", error.mensaje);
             }
+        }
+    }
+
+    #[test]
+    fn un_fallo_de_sudo_del_script_solo_lo_es_con_su_codigo_y_su_marca() {
+        // El de verdad: 81 u 86 y la marca, ella sola.
+        for codigo in [SALIDA_SUDO_FALLO, SALIDA_SUDO_NO_COMPARTE] {
+            let marca = format!("MAGI-SUDO {codigo}\n");
+            let error = fallo_de_sudo_del_script(Some(codigo), marca.as_bytes())
+                .unwrap_or_else(|| panic!("{codigo}"));
+            assert_eq!(error.codigo, CodigoError::FalloRemoto);
+            assert!(
+                error.mensaje.contains("No se ejecutó nada"),
+                "{}",
+                error.mensaje
+            );
+        }
+        // El 86 explica que el host no deja reutilizar la credencial y que la
+        // contraseña no se le da a una orden.
+        let error = fallo_de_sudo_del_script(Some(86), b"MAGI-SUDO 86\n").unwrap();
+        assert!(
+            error.mensaje.contains("no deja reutilizarla"),
+            "{}",
+            error.mensaje
+        );
+        assert!(error.mensaje.contains("nunca le pasa la contraseña"));
+        // Una orden que acaba con ese número es una orden que terminó: sin la marca
+        // (o con la marca mezclada con lo que escribió la orden) no es un fallo.
+        for (codigo, salida) in [
+            (Some(86), &b""[..]),
+            (Some(81), &b"un error de la orden\n"[..]),
+            (Some(86), &b"MAGI-SUDO 86\notra cosa\n"[..]),
+            (Some(86), &b"MAGI-SUDO 81\n"[..]),
+            (Some(0), &b"MAGI-SUDO 86\n"[..]),
+            (Some(7), &b"MAGI-SUDO 86\n"[..]),
+            (None, &b"MAGI-SUDO 86\n"[..]),
+        ] {
+            assert!(
+                fallo_de_sudo_del_script(codigo, salida).is_none(),
+                "{codigo:?} {salida:?}"
+            );
         }
     }
 

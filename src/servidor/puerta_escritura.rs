@@ -30,28 +30,46 @@
 //!
 //! Antes de escribir se repite todo lo de arriba (ruta real, clasificación,
 //! fichero actual): si el destino ya no es el mismo, o el fichero tiene otro
-//! tamaño, fecha, SHA-256, modo o dueño, `cambiado` y **no se escribe nada**.
+//! tamaño, fecha, SHA-256, modo o dueño, `cambiado` y **no se escribe nada**. Y
+//! se repite **otra vez, justo antes de sustituir** (la subida o la instalación
+//! con sudo pueden tardar segundos y otro puede tocar el destino mientras): sin
+//! sudo, la ruta real, el tipo, los atributos y el SHA-256 del destino (o que
+//! siga sin existir si es nuevo); con sudo, `agentes.sh escribir` recibe el
+//! SHA-256 del original (o `-` si no existía) y lo comprueba con sudo antes de
+//! su `mv`.
 //!
 //! - **Sin sudo:** un temporal junto al destino (`<destino>.magi-nuevo-<id>`,
 //!   creado en exclusiva y en 600), con el modo y el dueño del original
-//!   reaplicados (un fichero nuevo, con el modo por defecto del usuario remoto),
-//!   y el renombrador de `servidor/sftp.rs` (`posix-rename@openssh.com` o tres
-//!   pasos con deshacer; nunca el `rename` de SFTP v3 sobre un destino que
-//!   existe). La sustitución es una sección que no se interrumpe: si la
-//!   petición se corta con el `rename` en marcha, termina sola y deja todo en
-//!   orden (nunca un destino ausente ni un temporal olvidado).
+//!   reaplicados (un fichero nuevo, con el modo por defecto del usuario remoto;
+//!   si no se puede conservar el dueño o el grupo, no se sustituye nada) y el
+//!   renombrador de `servidor/sftp.rs` (`posix-rename@openssh.com` o tres pasos
+//!   con deshacer; nunca el `rename` de SFTP v3 sobre un destino que existe).
+//!   Un fichero nuevo va con el `rename` de SFTP v3 de siempre, que no pisa
+//!   nada. La sustitución es una sección que no se interrumpe: si la petición se
+//!   corta con el `rename` en marcha, termina sola y deja todo en orden (nunca
+//!   un destino ausente ni un temporal olvidado); y si el destino llegó a
+//!   sustituirse tras el corte, la propia tarea lo anota en REGISTRO (la
+//!   petición ya salió como `cortada`).
 //! - **Con sudo:** el contenido sube a un temporal propio (600, en `/tmp` o, si
 //!   no sirve, en el directorio de inicio) y `agentes.sh escribir` lo instala
-//!   junto al destino con `install` y el modo y el dueño del original y lo
-//!   pone encima con `mv`, orden a orden con `sudo -S -p ''` y la contraseña por
-//!   la entrada estándar (nunca en la línea de órdenes). Un fichero nuevo queda
-//!   `root:root` en 0644. Si algo falla, el original queda como estaba.
+//!   junto al destino con `install` (en 0600, dueño y grupo del original), lo
+//!   comprueba, le pone el modo del original con `chmod` y lo pone encima con
+//!   `mv`, orden a orden con `sudo -S -p ''` y la contraseña por la entrada
+//!   estándar (nunca en la línea de órdenes). Un fichero nuevo queda `root:root`
+//!   en 0644. Si algo falla, el original queda como estaba.
+//!
+//! # Rutas protegidas por alias inverso
+//!
+//! Además de la ruta pedida, la absoluta y la real, se resuelve por SFTP la ruta
+//! real de `~/.ssh` y `/etc/sudoers.d` (si existen y son directorios, una vez en
+//! `preparar` y otra en `ejecutar`): si la real del destino cuelga de ellas
+//! (`~/.ssh -> ~/dotfiles/ssh`), es `ruta_protegida`.
 //!
 //! El temporal propio se borra en **todas** las ramas, también si la petición se
 //! corta o pasa su plazo (una guarda lo borra en segundo plano si el futuro se
 //! suelta). Nada de lo que se escribe (contenido, rutas) va al log.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use russh_sftp::client::SftpSession;
@@ -69,12 +87,14 @@ use crate::agentes::protocolo::CodigoError;
 use crate::agentes::rutas as rutas_agentes;
 use crate::protocolo::Secreto;
 
+use super::puerta::{anotar_accion, Registro};
 use super::puerta_acciones::{
     FicheroExistente, PeticionPreparada, PlanEscritura, PlanPeticion, Solicitud,
 };
 use super::puerta_exec::{
-    comprobar_escribible, correr_escribir, error_de_sudo, probar_sudo, SALIDA_FALLO_INSTALL,
-    SALIDA_FALLO_MV, SALIDA_HASH_DISTINTO, SALIDA_SIN_HASH,
+    comprobar_escribible, correr_escribir, error_de_sudo, probar_sudo, SALIDA_CAMBIADO,
+    SALIDA_DESTINO_MOVIDO, SALIDA_FALLO_INSTALL, SALIDA_FALLO_MV, SALIDA_HASH_DISTINTO,
+    SALIDA_SIN_HASH,
 };
 use super::puerta_herramientas::{clasificar_error_remoto, Estado, MENSAJE_INALCANZABLE};
 use super::puerta_sftp::{leer_hasta, tipo_de, Contexto, TipoRemoto, PLAZO_METADATOS};
@@ -145,6 +165,8 @@ const MENSAJE_NOMBRE_LARGO: &str = "El nombre del fichero es demasiado largo par
 const MENSAJE_CANAL_PERDIDO: &str =
     "El canal SFTP del host se cerró mientras MAGI escribía. No se tocó el fichero: repite la petición.";
 const MENSAJE_CORTADA: &str = "La persona cortó la petición.";
+const MENSAJE_SIN_DUENO_NI_GRUPO: &str = "No se puede conservar el dueño y el grupo del fichero sin sudo (el usuario con el que MAGI entra en el host no pertenece a su grupo). No se escribió nada y el original queda como estaba: pide la escritura con sudo o que la haga la persona.";
+const MENSAJE_RUTA_MOVIDA: &str = "La ruta del destino cambió en el host mientras MAGI escribía (un directorio de la ruta o el propio fichero es ahora un enlace). No se escribió nada: vuelve a pedirlo para que la persona vea un diff nuevo.";
 
 fn invalida(mensaje: &str) -> ErrorPuerta {
     ErrorPuerta::nuevo(CodigoError::PeticionInvalida, mensaje)
@@ -415,6 +437,62 @@ fn comprobar_ruta(
     Ok(())
 }
 
+/// Las raíces protegidas que son directorios y existen, con su ruta REAL en el
+/// host (`realpath`): si `~/.ssh` es un enlace a `~/dotfiles/ssh`, escribir en
+/// `~/dotfiles/ssh/config` es escribir en `~/.ssh`, y ni la ruta pedida ni su
+/// real llevan un componente `.ssh`. Una vez por llamada, con el plazo de los
+/// metadatos por cada consulta.
+async fn raices_protegidas_reales(contexto: &Contexto<'_>) -> Result<Vec<String>, ErrorPuerta> {
+    let mut reales = Vec::new();
+    for raiz in rutas_agentes::RAICES_PROTEGIDAS_CON_ALIAS {
+        // `~/…` con el directorio de inicio con el que se abrió el canal (no se
+        // vuelve a preguntar al host: un host que no lo dijera no dejaría
+        // escribir nada). Sin un inicio absoluto, esa raíz solo se protege por
+        // su nombre, como siempre.
+        let absoluta = match raiz.strip_prefix("~/") {
+            Some(resto) => {
+                let inicio = contexto.inicio.trim_end_matches('/');
+                if !inicio.starts_with('/') {
+                    continue;
+                }
+                format!("{inicio}/{resto}")
+            }
+            None => (*raiz).to_string(),
+        };
+        let Some(real) = contexto
+            .consultar(PLAZO_METADATOS, contexto.sesion.canonicalize(absoluta))
+            .await?
+        else {
+            continue;
+        };
+        let atributos = contexto
+            .consultar(PLAZO_METADATOS, contexto.sesion.metadata(real.clone()))
+            .await?;
+        if atributos
+            .is_some_and(|atributos| tipo_de(atributos.permissions) == TipoRemoto::Directorio)
+        {
+            reales.push(real);
+        }
+    }
+    Ok(reales)
+}
+
+/// `ruta_protegida` si la ruta real del destino cuelga de una raíz protegida
+/// (por un alias inverso: véase [`raices_protegidas_reales`]).
+async fn comprobar_raices_protegidas(
+    contexto: &Contexto<'_>,
+    real: &str,
+) -> Result<(), ErrorPuerta> {
+    let raices = raices_protegidas_reales(contexto).await?;
+    if rutas_agentes::cuelga_de_raiz_protegida(real, &raices) {
+        return Err(ErrorPuerta::nuevo(
+            CodigoError::RutaProtegida,
+            MENSAJE_PROTEGIDA,
+        ));
+    }
+    Ok(())
+}
+
 /// La ruta real: la del propio fichero si existe (siguiendo enlaces) o la de su
 /// directorio más el nombre si no. `bool`: si el fichero existe.
 async fn resolver_destino(
@@ -562,6 +640,7 @@ async fn inspeccionar(
     let absoluta = contexto.ruta_absoluta(ruta).await?;
     let (real, existe) = resolver_destino(contexto, &absoluta).await?;
     comprobar_ruta(peticion, ruta, &absoluta, &real)?;
+    comprobar_raices_protegidas(contexto, &real).await?;
     if !existe && !crear {
         return Err(ErrorPuerta::nuevo(
             CodigoError::NoExiste,
@@ -793,7 +872,7 @@ pub(super) async fn ejecutar(
     if plan.con_sudo {
         escribir_con_sudo(&contexto, estado, peticion, plan, sudo.as_ref(), cancelar).await?;
     } else {
-        escribir_por_sftp(&contexto, plan, cancelar).await?;
+        escribir_por_sftp(&contexto, peticion, plan, cancelar).await?;
     }
     // La contraseña, si la hubo, se suelta aquí en todas las ramas.
     drop(sudo);
@@ -828,10 +907,135 @@ async fn verificar_sin_cambios(
     }
 }
 
+/// ¿Conserva el temporal el dueño y el grupo del original? El `chown` por SFTP
+/// falla sin avisar si el usuario de la conexión no pertenece al grupo del
+/// fichero: lo que se renombraría encima tendría otro grupo.
+fn conserva_dueno_y_grupo(
+    existente: &FicheroExistente,
+    uid: Option<u32>,
+    gid: Option<u32>,
+) -> bool {
+    uid == Some(existente.uid) && gid == Some(existente.gid)
+}
+
+/// Un error de `leer_existente` que dice que el fichero ya no es lo que era
+/// (otro tipo, no es texto, creció…) es un cambio; los demás (red, plazo) siguen
+/// siendo lo que son.
+fn como_cambio_si_ya_no_es_lo_que_era(error: ErrorPuerta) -> ErrorPuerta {
+    match error.codigo {
+        CodigoError::PeticionInvalida | CodigoError::DemasiadoGrande | CodigoError::NoExiste => {
+            cambiado()
+        }
+        _ => error,
+    }
+}
+
+/// Lo último antes de sustituir el destino (el temporal ya está subido y con su
+/// dueño y su modo: lo que se tarda en eso es la ventana en la que otro puede
+/// tocar el fichero): la ruta real sigue siendo ella misma (ningún directorio de
+/// la ruta es ahora un enlace) y el destino sigue como lo leyó MAGI (tipo,
+/// atributos y SHA-256) o, si es nuevo, sigue sin existir. Si no, `cambiado`.
+async fn verificar_antes_de_sustituir(
+    contexto: &Contexto<'_>,
+    plan: &PlanEscritura,
+) -> Result<(), ErrorPuerta> {
+    let real = contexto
+        .consultar(
+            PLAZO_METADATOS,
+            contexto.sesion.canonicalize(plan.real.clone()),
+        )
+        .await?;
+    if real.as_deref() != Some(plan.real.as_str()) {
+        return Err(ErrorPuerta::nuevo(
+            CodigoError::Cambiado,
+            MENSAJE_RUTA_MOVIDA,
+        ));
+    }
+    let vista = contexto
+        .consultar(
+            PLAZO_METADATOS,
+            contexto.sesion.symlink_metadata(plan.real.clone()),
+        )
+        .await?;
+    match (&plan.existente, vista) {
+        (None, None) => Ok(()),
+        (Some(antes), Some(atributos)) => {
+            // Un enlace (o cualquier otra cosa) donde había un fichero normal.
+            if tipo_de(atributos.permissions) != TipoRemoto::Fichero {
+                return Err(cambiado());
+            }
+            let ahora = leer_existente(contexto, &plan.real)
+                .await
+                .map_err(como_cambio_si_ya_no_es_lo_que_era)?;
+            if ahora.datos == *antes {
+                Ok(())
+            } else {
+                Err(cambiado())
+            }
+        }
+        _ => Err(cambiado()),
+    }
+}
+
+/// Solo para las pruebas: tras renombrar un destino con ese nombre, la tarea de
+/// sustitución espera este tiempo antes de acabar (simula un renombrado lento:
+/// el efecto ya se produjo cuando llega el corte).
+static RETARDO_TRAS_RENOMBRAR_DE_PRUEBAS: Mutex<Option<(String, Duration)>> = Mutex::new(None);
+
+/// Fija (o quita, con `None`) el retardo de pruebas de la sustitución de los
+/// destinos que se llamen `nombre`. Solo para tests.
+#[doc(hidden)]
+pub fn fijar_retardo_tras_renombrar_de_pruebas(retardo: Option<(&str, Duration)>) {
+    if let Ok(mut guardado) = RETARDO_TRAS_RENOMBRAR_DE_PRUEBAS.lock() {
+        *guardado = retardo.map(|(nombre, espera)| (nombre.to_string(), espera));
+    }
+}
+
+fn retardo_de_pruebas(real: &str) -> Option<Duration> {
+    let guardado = RETARDO_TRAS_RENOMBRAR_DE_PRUEBAS.lock().ok()?;
+    let (nombre, espera) = guardado.as_ref()?;
+    (nombre == nombre_de(real)).then_some(*espera)
+}
+
+/// Anota en REGISTRO una escritura que se hizo después de que la petición se
+/// cortara (la petición ya salió como `cortada`: el efecto se produjo igual y
+/// REGISTRO anota cuando el efecto se ha producido).
+async fn anotar_escritura_tras_el_corte(
+    estado: &Estado,
+    peticion: &PeticionRemota,
+    ruta: String,
+    bytes: u64,
+    sha256: String,
+) {
+    let registro = Registro {
+        herramienta: "escribir_fichero",
+        host: Some(peticion.host.nombre.clone()),
+        objetivo: ruta,
+        nivel: None,
+        aprobacion: "aprobada",
+        estado: "hecha_tras_corte",
+        codigo: "-".to_string(),
+        ms: 0,
+        bytes: 0,
+        tapados: 0,
+        sudo: Some(false),
+        escritura: Some((bytes, sha256)),
+    };
+    anotar_accion(
+        estado,
+        &peticion.agente,
+        Some(peticion.host.id),
+        true,
+        registro,
+    )
+    .await;
+}
+
 /// Sin sudo: temporal junto al destino, modo y dueño del original y el
 /// renombrador de `sftp.rs`.
 async fn escribir_por_sftp(
     contexto: &Contexto<'_>,
+    peticion: &PeticionRemota,
     plan: &PlanEscritura,
     cancelar: &CancellationToken,
 ) -> Result<(), ErrorPuerta> {
@@ -850,8 +1054,9 @@ async fn escribir_por_sftp(
         subir(contexto, &temporal, plan.contenido.as_bytes(), permisos).await?;
         if let Some(existente) = &plan.existente {
             // El dueño primero (cambiarlo puede quitar los bits setuid), el modo
-            // después. El dueño es el mismo (si no, se habría ido por sudo): lo
-            // que puede no dejar es el grupo, y no es un fallo.
+            // después. El dueño es el mismo (si no, se habría ido por sudo); el
+            // grupo puede no dejarse cambiar (el usuario no es de ese grupo): el
+            // `chown` falla sin avisar, así que después se comprueba.
             let dueno = FileAttributes {
                 uid: Some(existente.uid),
                 gid: Some(existente.gid),
@@ -872,26 +1077,70 @@ async fn escribir_por_sftp(
                     contexto.sesion.set_metadata(temporal.clone(), modo),
                 )
                 .await?;
+            let puesto = contexto
+                .consultar(PLAZO_METADATOS, contexto.sesion.metadata(temporal.clone()))
+                .await?
+                .ok_or_else(|| fallo_remoto(MENSAJE_CANAL_PERDIDO))?;
+            if !conserva_dueno_y_grupo(existente, puesto.uid, puesto.gid) {
+                return Err(fallo_remoto(MENSAJE_SIN_DUENO_NI_GRUPO));
+            }
         }
         if cancelar.is_cancelled() {
             return Err(ErrorPuerta::nuevo(CodigoError::Cortada, MENSAJE_CORTADA));
         }
+        // Lo último antes de sustituir: que el destino siga como estaba.
+        verificar_antes_de_sustituir(contexto, plan).await?;
+        if cancelar.is_cancelled() {
+            return Err(ErrorPuerta::nuevo(CodigoError::Cortada, MENSAJE_CORTADA));
+        }
         // La sustitución no se interrumpe: en tres pasos, soltarla a medias
-        // dejaría el destino ausente y el original apartado.
+        // dejaría el destino ausente y el original apartado. Si se corta con
+        // ella en marcha, la tarea sigue sola y, si el destino llega a
+        // sustituirse, lo anota en REGISTRO (la petición ya salió `cortada`).
         let sesion = contexto.sesion.clone();
         let renombrador = auxiliares.renombrador.clone();
         let real = plan.real.clone();
         let origen = temporal.clone();
+        let es_nuevo = plan.existente.is_none();
+        let estado = contexto.estado.clone();
+        let peticion_tarea = peticion.clone();
+        let ruta = plan.ruta.clone();
+        let bytes = plan.contenido.len() as u64;
+        let sha256 = plan.sha256_nuevo.clone();
+        let cancelar_tarea = cancelar.clone();
         let tarea = tokio::spawn(async move {
-            let hecho = renombrador.renombrar_sobre(&sesion, &origen, &real).await;
+            // Un fichero nuevo va con el `rename` de siempre, que no pisa nada
+            // (en OpenSSH es `link()` + `unlink()`); uno existente, con el
+            // renombrador que sustituye.
+            let hecho = if es_nuevo {
+                sftp::renombrar(&sesion, &origen, &real).await
+            } else {
+                renombrador.renombrar_sobre(&sesion, &origen, &real).await
+            };
             if hecho.is_err() {
                 let _ = timeout(PLAZO_BORRAR, sesion.remove_file(origen)).await;
             }
-            hecho
+            if let Some(espera) = retardo_de_pruebas(&real) {
+                tokio::time::sleep(espera).await;
+            }
+            if hecho.is_ok() && cancelar_tarea.is_cancelled() {
+                anotar_escritura_tras_el_corte(&estado, &peticion_tarea, ruta, bytes, sha256).await;
+            }
+            // Un fichero nuevo que no se pudo renombrar porque ya existe: alguien
+            // lo creó mientras tanto.
+            let existe_ahora = if hecho.is_err() && es_nuevo {
+                timeout(PLAZO_METADATOS, sesion.symlink_metadata(real.clone()))
+                    .await
+                    .is_ok_and(|vista| vista.is_ok())
+            } else {
+                false
+            };
+            (hecho, existe_ahora)
         });
         match tarea.await {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(motivo)) => Err(clasificar_error_remoto(&motivo)),
+            Ok((Ok(()), _)) => Ok(()),
+            Ok((Err(_), true)) => Err(cambiado()),
+            Ok((Err(motivo), false)) => Err(clasificar_error_remoto(&motivo)),
             Err(_) => Err(fallo_remoto(MENSAJE_CANAL_PERDIDO)),
         }
     }
@@ -956,6 +1205,12 @@ async fn escribir_con_sudo(
         if cancelar.is_cancelled() {
             return Err(ErrorPuerta::nuevo(CodigoError::Cortada, MENSAJE_CORTADA));
         }
+        // El SHA-256 del original (o `-` si no existía): el script comprueba con
+        // sudo, justo antes del `mv`, que el destino sigue siendo ese.
+        let sha256_original = plan
+            .existente
+            .as_ref()
+            .map_or_else(|| "-".to_string(), |existente| existente.sha256.clone());
         let datos = [
             temporal.clone(),
             plan.real.clone(),
@@ -964,12 +1219,18 @@ async fn escribir_con_sudo(
             gid.to_string(),
             id.clone(),
             plan.sha256_nuevo.clone(),
+            sha256_original,
         ];
         match correr_escribir(estado, peticion, &datos, clave).await? {
             Some(0) => Ok(()),
             Some(SALIDA_FALLO_INSTALL) => Err(fallo_remoto(
-                "El host no pudo instalar el fichero nuevo junto al destino (¿sin espacio o sin permiso?). \
-                 El original queda como estaba.",
+                "El host no pudo instalar el fichero nuevo junto al destino ni darle su modo (¿sin espacio \
+                 o sin permiso?). El original queda como estaba.",
+            )),
+            Some(SALIDA_CAMBIADO) => Err(cambiado()),
+            Some(SALIDA_DESTINO_MOVIDO) => Err(ErrorPuerta::nuevo(
+                CodigoError::Cambiado,
+                MENSAJE_RUTA_MOVIDA,
             )),
             Some(SALIDA_FALLO_MV) => Err(fallo_remoto(
                 "El host no pudo poner el fichero nuevo en su sitio. El original queda como estaba.",
@@ -1277,6 +1538,52 @@ mod pruebas {
             cabecera_de(None, &nombres, false, None),
             "nuevo · modo por defecto del usuario"
         );
+    }
+
+    #[test]
+    fn el_dueno_y_el_grupo_se_conservan_solo_si_los_dos_coinciden() {
+        let e = existente(0o640, 1000, 33);
+        assert!(conserva_dueno_y_grupo(&e, Some(1000), Some(33)));
+        // El `chown` no pudo cambiar el grupo (el usuario no es de él): se queda
+        // con el del usuario, y eso no es conservar.
+        assert!(!conserva_dueno_y_grupo(&e, Some(1000), Some(1000)));
+        assert!(!conserva_dueno_y_grupo(&e, Some(1001), Some(33)));
+        // El host no dijo el dueño o el grupo: no se sabe, no se conserva.
+        assert!(!conserva_dueno_y_grupo(&e, None, Some(33)));
+        assert!(!conserva_dueno_y_grupo(&e, Some(1000), None));
+        assert!(!conserva_dueno_y_grupo(&e, None, None));
+    }
+
+    #[test]
+    fn un_fichero_que_ya_no_es_lo_que_era_es_un_cambio_y_un_fallo_de_red_sigue_siendolo() {
+        for codigo in [
+            CodigoError::PeticionInvalida,
+            CodigoError::DemasiadoGrande,
+            CodigoError::NoExiste,
+        ] {
+            let error = como_cambio_si_ya_no_es_lo_que_era(ErrorPuerta::nuevo(codigo, "x"));
+            assert_eq!(error.codigo, CodigoError::Cambiado, "{codigo:?}");
+        }
+        for codigo in [
+            CodigoError::HostInalcanzable,
+            CodigoError::PlazoAgotado,
+            CodigoError::FalloRemoto,
+        ] {
+            let error = como_cambio_si_ya_no_es_lo_que_era(ErrorPuerta::nuevo(codigo, "x"));
+            assert_eq!(error.codigo, codigo);
+        }
+    }
+
+    #[test]
+    fn el_retardo_de_pruebas_solo_afecta_al_destino_que_se_nombra() {
+        fijar_retardo_tras_renombrar_de_pruebas(Some(("lento.conf", Duration::from_millis(7))));
+        assert_eq!(
+            retardo_de_pruebas("/etc/lento.conf"),
+            Some(Duration::from_millis(7))
+        );
+        assert_eq!(retardo_de_pruebas("/etc/otro.conf"), None);
+        fijar_retardo_tras_renombrar_de_pruebas(None);
+        assert_eq!(retardo_de_pruebas("/etc/lento.conf"), None);
     }
 
     #[test]

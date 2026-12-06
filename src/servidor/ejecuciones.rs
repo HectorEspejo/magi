@@ -741,6 +741,11 @@ async fn ejecutar_en_host(
         (id_solicitud, salida)
     };
     let tomada = tokio::select! {
+        biased;
+        _ = plan.token.cancelled() => {
+            finalizar(estado, id, indice, EstadoHostEjecucion::Cancelado, None, None).await;
+            return;
+        }
         tomada = conexiones::conexion_para_canal(
             estado,
             host,
@@ -752,10 +757,6 @@ async fn ejecutar_en_host(
             },
             UsoCanal::Subsistema,
         ) => tomada,
-        _ = plan.token.cancelled() => {
-            finalizar(estado, id, indice, EstadoHostEjecucion::Cancelado, None, None).await;
-            return;
-        }
     };
     let tomada = match tomada {
         Ok(tomada) => tomada,
@@ -826,17 +827,26 @@ pub(super) async fn ejecutar_exec(
     token: &CancellationToken,
     salida: &SalidaHost,
 ) -> FinExec {
+    // Con la cancelación y otra cosa listas a la vez gana la cancelación
+    // (`biased;`, con ella primero): lo cortado no se ejecuta.
     let apertura = handle.clone();
     let canal = tokio::select! {
+        biased;
+        _ = token.cancelled() => return FinExec::Cancelado,
         canal = conexiones::abrir_con_plazo(PLAZO_CANAL, async move {
             apertura.channel_open_session().await
         }) => canal,
-        _ = token.cancelled() => return FinExec::Cancelado,
     };
     let mut canal = match canal {
         Ok(canal) => canal,
         Err(motivo) => return FinExec::Fallo(format!("no se pudo abrir el canal: {motivo}")),
     };
+    // Cortado mientras se abría el canal (un viaje de ida y vuelta): se cierra sin
+    // enviar la orden. Es la última comprobación antes del `exec`.
+    if token.is_cancelled() {
+        let _ = tokio::time::timeout(Duration::from_secs(5), canal.close()).await;
+        return FinExec::Cancelado;
+    }
     let limite = tokio::time::Instant::now() + plazo;
     let trabajo = async {
         canal
@@ -865,6 +875,8 @@ pub(super) async fn ejecutar_exec(
         Ok((codigo, senal))
     };
     let desenlace = tokio::select! {
+        biased;
+        _ = token.cancelled() => FinExec::Cancelado,
         resultado = tokio::time::timeout_at(limite, trabajo) => match resultado {
             Ok(Ok((Some(codigo), _))) => FinExec::Codigo(codigo),
             Ok(Ok((None, Some(senal)))) => FinExec::Senal(senal),
@@ -872,7 +884,6 @@ pub(super) async fn ejecutar_exec(
             Ok(Err(fin)) => fin,
             Err(_) => FinExec::Tiempo,
         },
-        _ = token.cancelled() => FinExec::Cancelado,
     };
     let _ = tokio::time::timeout(Duration::from_secs(5), canal.close()).await;
     desenlace

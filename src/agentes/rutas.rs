@@ -82,6 +82,13 @@
 //!   protegidos.
 //! - **Todo componente** que empiece por `authorized_keys` protege, no solo el
 //!   nombre final: `/etc/ssh/authorized_keys/usuario` es un fichero de claves.
+//! - **Alias inverso.** Las protegidas se detectan por el nombre, y un enlace
+//!   las deja alcanzables por otro nombre: con `~/.ssh -> ~/dotfiles/ssh`, la
+//!   ruta `~/dotfiles/ssh/config` no lleva ningún componente `.ssh`. Quien
+//!   escribe resuelve en el host la ruta real de las raíces de
+//!   [`RAICES_PROTEGIDAS_CON_ALIAS`] (`realpath`, solo si son directorios) y
+//!   pregunta con [`cuelga_de_raiz_protegida`] si la real de lo que se escribe
+//!   cuelga de alguna.
 
 use std::borrow::Cow;
 
@@ -347,6 +354,48 @@ pub fn es_sensible(ruta: &str, patrones_adicionales: &[String]) -> bool {
 pub fn es_protegida(ruta: &str) -> bool {
     // Los patrones solo deciden lo sensible: aquí no hacen falta.
     clasificar_ruta(ruta, false, &GlobSet::empty()).protegida
+}
+
+/// Directorios protegidos que otro nombre puede alcanzar si son (o cuelgan de)
+/// un enlace: `~/.ssh` (los gestores de dotfiles lo enlazan a `~/dotfiles/ssh`)
+/// y `/etc/sudoers.d`. Con `~/` se resuelve con el home del host. Quien escribe
+/// resuelve su ruta real en el host y usa [`cuelga_de_raiz_protegida`].
+pub const RAICES_PROTEGIDAS_CON_ALIAS: &[&str] = &["~/.ssh", "/etc/sudoers.d"];
+
+/// Los componentes (plegados) de una ruta real absoluta, con la forma tal cual y
+/// también sin los caracteres que algunos sistemas de ficheros ignoran.
+fn componentes_reales(ruta: &str) -> Vec<Vec<String>> {
+    let mut formas = vec![ruta.to_string()];
+    let sin_ignorados = quitar_ignorados(ruta);
+    if sin_ignorados != ruta {
+        formas.push(sin_ignorados.into_owned());
+    }
+    formas
+        .iter()
+        .filter_map(|forma| match analizar(forma, true) {
+            Ok((true, partes)) => Some(partes.into_iter().map(plegar).collect()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `true` si la ruta real `real` es una de las raíces (ya resueltas con
+/// `realpath` en el host) o cuelga de ella: se escribe en un directorio
+/// protegido por otro nombre. Una ruta que no se pueda analizar no cuelga de
+/// nada (quien llama la ha clasificado antes: una real irregular ya sale como la
+/// más restrictiva); una raíz vacía (`/`) se ignora.
+pub fn cuelga_de_raiz_protegida(real: &str, raices_reales: &[String]) -> bool {
+    let candidatas = componentes_reales(real);
+    raices_reales.iter().any(|raiz| {
+        componentes_reales(raiz)
+            .into_iter()
+            .filter(|raiz| !raiz.is_empty())
+            .any(|raiz| {
+                candidatas
+                    .iter()
+                    .any(|candidata| candidata.starts_with(&raiz))
+            })
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -2552,5 +2601,71 @@ mod pruebas {
         // Y con patrones adicionales enormes y de más.
         let enormes: Vec<String> = (0..50_000).map(|i| format!("x{i}*")).collect();
         let _ = clasificar("/srv/app/x1", None, &enormes);
+    }
+
+    // ------------------------------------------------ alias inverso (escritura[8])
+
+    fn raices(lista: &[&str]) -> Vec<String> {
+        lista.iter().map(|ruta| (*ruta).to_string()).collect()
+    }
+
+    #[test]
+    fn lo_que_cuelga_de_una_raiz_protegida_resuelta_es_protegido_aunque_no_lleve_ssh() {
+        // `~/.ssh -> ~/dotfiles/ssh`: la real de la raíz es `/home/usuario/dotfiles/ssh`.
+        let reales = raices(&["/home/usuario/dotfiles/ssh", "/etc/sudoers.d"]);
+        for real in [
+            "/home/usuario/dotfiles/ssh/config",
+            "/home/usuario/dotfiles/ssh/rc",
+            "/home/usuario/dotfiles/ssh/sub/dir/fichero",
+            // La propia raíz.
+            "/home/usuario/dotfiles/ssh",
+            // Mayúsculas y minúsculas no cuentan (macOS).
+            "/Home/Usuario/DotFiles/SSH/config",
+            "/etc/sudoers.d/90-agente",
+        ] {
+            assert!(cuelga_de_raiz_protegida(real, &reales), "{real}");
+        }
+        // Un invisible no esconde la raíz.
+        assert!(cuelga_de_raiz_protegida(
+            "/home/usuario/dot\u{200b}files/ssh/config",
+            &reales
+        ));
+    }
+
+    #[test]
+    fn lo_que_no_cuelga_de_ninguna_raiz_no_lo_es() {
+        let reales = raices(&["/home/usuario/dotfiles/ssh"]);
+        for real in [
+            "/home/usuario/dotfiles/ssh-otro/config",
+            "/home/usuario/dotfiles/ssh2",
+            "/home/usuario/dotfiles",
+            "/home/usuario/dotfiles/zsh/rc",
+            "/etc/hosts",
+            "/",
+        ] {
+            assert!(!cuelga_de_raiz_protegida(real, &reales), "{real}");
+        }
+        // Sin raíces (no hay `~/.ssh` o no es un directorio): nada.
+        assert!(!cuelga_de_raiz_protegida("/home/usuario/x", &[]));
+        // Una raíz vacía (`/`) no protege el mundo entero, y la basura no cuelga.
+        assert!(!cuelga_de_raiz_protegida(
+            "/home/usuario/x",
+            &raices(&["/"])
+        ));
+        assert!(!cuelga_de_raiz_protegida("relativa/x", &reales));
+        assert!(!cuelga_de_raiz_protegida("/a/../b", &raices(&["/b"])));
+        assert!(!cuelga_de_raiz_protegida(
+            "/home/usuario/x",
+            &raices(&["relativa"])
+        ));
+    }
+
+    #[test]
+    fn las_raices_con_alias_son_directorios_conocidos() {
+        assert_eq!(RAICES_PROTEGIDAS_CON_ALIAS, ["~/.ssh", "/etc/sudoers.d"]);
+        for raiz in RAICES_PROTEGIDAS_CON_ALIAS {
+            // Por nombre ya son protegidas: el alias inverso solo añade otras rutas.
+            assert!(es_protegida(&format!("{raiz}/algo")), "{raiz}");
+        }
     }
 }

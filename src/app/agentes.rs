@@ -30,7 +30,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use crate::agentes::claves::{self, ClaveGenerada};
 use crate::agentes::config_claude;
 use crate::agentes::peticiones::{InfoActividadAgente, InfoPeticionAgente};
-use crate::agentes::protocolo::EstadoPeticion;
+use crate::agentes::protocolo::{CodigoError, EstadoPeticion};
 use crate::almacen::agentes::{Agente, DestinoPermiso, PermisoAgente};
 use crate::app::portapapeles::ParaQue;
 use crate::modelo::ResultadoRegistro;
@@ -218,8 +218,13 @@ pub struct EstadoAgentes {
     pub generador: GeneradorClave,
     siguiente_peticion: u64,
     salidas: HashMap<u64, SalidaPedida>,
-    /// Cortes en vuelo: `peticion_id` y cuántos permisos se retiraron.
-    cortes: HashMap<u64, usize>,
+    /// Cortes en vuelo: `peticion_id` y cuántos permisos se retiraron o, si no
+    /// se pudieron retirar, por qué (el error no se pierde ni se da por Ok).
+    cortes: HashMap<u64, Result<usize, String>>,
+    /// Peticiones que esta ventana aprobó con una contraseña de sudo y aún no
+    /// han terminado: petición y host. Si el host la rechaza después, la
+    /// contraseña se olvida de la memoria de Servicios.
+    con_sudo_en_vuelo: HashMap<u64, i64>,
 }
 
 impl Default for EstadoAgentes {
@@ -242,6 +247,7 @@ impl Default for EstadoAgentes {
             siguiente_peticion: TRAMO_VISTA,
             salidas: HashMap::new(),
             cortes: HashMap::new(),
+            con_sudo_en_vuelo: HashMap::new(),
         }
     }
 }
@@ -262,17 +268,34 @@ pub fn limpiar(texto: &str) -> String {
         .collect()
 }
 
-fn es_marca_peligrosa(caracter: char) -> bool {
+/// Marcas que no son de control pero reordenan, esconden texto o no se ven:
+/// ancho cero, dirección (bidi), separadores de línea y párrafo, orden de
+/// bytes, anotaciones interlineales, etiquetas, selectores de variación,
+/// guion blando, el unificador de grafemas y los rellenos en blanco (hangul,
+/// jemer y braille). Es la única lista de la vista: el diálogo de aprobación
+/// (`ui::agentes_aprobacion::sanear_linea`) y el resto la usan.
+pub(crate) fn es_marca_peligrosa(caracter: char) -> bool {
     matches!(
         caracter,
-        '\u{061C}'
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{061C}'
+            | '\u{115F}'
+            | '\u{1160}'
+            | '\u{17B4}'
+            | '\u{17B5}'
             | '\u{180E}'
             | '\u{200B}'..='\u{200F}'
             | '\u{2028}'..='\u{202E}'
             | '\u{2060}'..='\u{206F}'
+            | '\u{2800}'
+            | '\u{3164}'
+            | '\u{FE00}'..='\u{FE0F}'
             | '\u{FEFF}'
+            | '\u{FFA0}'
             | '\u{FFF9}'..='\u{FFFB}'
             | '\u{E0000}'..='\u{E007F}'
+            | '\u{E0100}'..='\u{E01EF}'
     )
 }
 
@@ -328,6 +351,25 @@ impl EstadoAgentes {
     #[must_use]
     pub fn es_de_la_vista(&self, peticion_id: u64) -> bool {
         self.salidas.contains_key(&peticion_id) || self.cortes.contains_key(&peticion_id)
+    }
+
+    /// Apunta una petición aprobada con contraseña de sudo (acotado: si se
+    /// acumulan sin terminar, se olvidan las más viejas de golpe).
+    pub(crate) fn apuntar_aprobacion_con_sudo(&mut self, peticion: u64, host_id: i64) {
+        if self.con_sudo_en_vuelo.len() >= TOPE_ACTIVIDAD {
+            self.con_sudo_en_vuelo.clear();
+        }
+        self.con_sudo_en_vuelo.insert(peticion, host_id);
+    }
+
+    /// Cuántas peticiones están sin terminar (pendientes de aprobar o en
+    /// curso): lo que se cancelaría al apagar el servidor.
+    #[must_use]
+    pub fn sin_terminar(&self) -> usize {
+        self.peticiones
+            .iter()
+            .filter(|peticion| !peticion.estado.es_final())
+            .count()
     }
 
     /// Las peticiones que esperan aprobación, en el orden del servidor.
@@ -487,6 +529,7 @@ impl EstadoAgentes {
         self.peticiones.clear();
         self.actividad.clear();
         self.salidas.clear();
+        self.con_sudo_en_vuelo.clear();
         self.reanclar_peticiones();
         self.reanclar_actividad();
     }
@@ -517,6 +560,21 @@ pub fn texto_del_corte(permisos: usize, pendientes: u32, en_curso: u32) -> Strin
         format!("{permisos} permisos retirados")
     };
     format!("Cortado: {pendientes_texto}, {en_curso} en curso · {permisos_texto}")
+}
+
+/// «NO se retiraron los permisos: disco lleno · cortado: 2 pendientes, 1 en
+/// curso»: el corte cuyos permisos no se pudieron retirar. Lo primero que se
+/// lee es lo que falló: los permisos siguen vigentes.
+#[must_use]
+pub fn texto_del_corte_sin_permisos(motivo: &str, pendientes: u32, en_curso: u32) -> String {
+    let pendientes_texto = if pendientes == 1 {
+        "1 pendiente".to_string()
+    } else {
+        format!("{pendientes} pendientes")
+    };
+    format!(
+        "NO se retiraron los permisos: {motivo} · cortado: {pendientes_texto}, {en_curso} en curso"
+    )
 }
 
 /// «14:02» si es hoy y «07/12 14:02» si es otro día, en la hora de este equipo.
@@ -611,23 +669,66 @@ impl App {
         self.agentes.reanclar_permisos(&ahora);
     }
 
-    /// El servidor ha caído (o se ha apagado): lo que decían sus listas ya no
-    /// vale. Un corte que esperaba su respuesta se anota igualmente, porque los
-    /// permisos sí se retiraron.
-    pub(crate) fn agentes_servidor_caido(&mut self) {
-        let cortes: Vec<usize> = self.agentes.cortes.drain().map(|(_, n)| n).collect();
-        for permisos in cortes {
-            self.anotar(
-                crate::registro::AGENTES_CORTADOS,
-                None,
-                None,
-                &format!(
-                    "{permisos} permisos retirados · sin respuesta del servidor: lo pendiente y \
-                     lo que corría se cortó con él"
-                ),
-                ResultadoRegistro::Ok,
-            );
+    /// Las líneas del diálogo APAGAR SERVIDOR: lo que se pierde. Las peticiones
+    /// de agente pendientes o en curso (la `Bienvenida` las trae) se cancelan
+    /// con el servidor.
+    #[must_use]
+    pub(crate) fn lineas_de_apagar_servidor(&self) -> Vec<String> {
+        let mut lineas = vec![format!(
+            "Se cerrarán {} sesión(es) y el servidor se apagará.",
+            self.pestanas.len()
+        )];
+        let peticiones = self.agentes.sin_terminar();
+        if peticiones > 0 {
+            lineas.push(format!(
+                "{peticiones} petición(es) de agente: se cancelarán."
+            ));
         }
+        lineas
+    }
+
+    /// El servidor ha caído (o se ha apagado): lo que decían sus listas ya no
+    /// vale y lo que esperaba su respuesta (las aprobaciones abiertas y los
+    /// cortes en vuelo) tampoco. Un corte que esperaba su respuesta se anota
+    /// igualmente: Ok si los permisos se retiraron y Error, con su motivo, si no.
+    pub(crate) fn agentes_servidor_caido(&mut self) {
+        let cortes: Vec<Result<usize, String>> = self
+            .agentes
+            .cortes
+            .drain()
+            .map(|(_, cortes)| cortes)
+            .collect();
+        for retirados in cortes {
+            match retirados {
+                Ok(permisos) => self.anotar(
+                    crate::registro::AGENTES_CORTADOS,
+                    None,
+                    None,
+                    &format!(
+                        "{permisos} permisos retirados · sin respuesta del servidor: lo \
+                         pendiente y lo que corría se cortó con él"
+                    ),
+                    ResultadoRegistro::Ok,
+                ),
+                Err(motivo) => {
+                    self.anotar(
+                        crate::registro::AGENTES_CORTADOS,
+                        None,
+                        None,
+                        &format!(
+                            "no se pudieron retirar los permisos: {motivo} · sin respuesta del \
+                             servidor: lo pendiente y lo que corría se cortó con él"
+                        ),
+                        ResultadoRegistro::Error,
+                    );
+                    self.mensaje(format!("NO se retiraron los permisos: {motivo}"), true);
+                }
+            }
+        }
+        // Las aprobaciones y deliberaciones de peticiones de agente eran de la
+        // conexión que se fue: los ids de petición vuelven a empezar en el
+        // servidor nuevo y `Ctrl+K` aprobaría una petición que no se vio.
+        self.cerrar_aprobaciones_de_agentes("el servidor cayó", false);
         self.agentes.olvidar_lo_del_servidor();
         self.agentes.sin_servidor = true;
         self.sucio = true;
@@ -748,9 +849,53 @@ impl App {
             .map(actividad_de_fuera)
             .collect();
         actividad.sort_by_key(|fila| (fila.epoca, fila.id));
+        // Lo que esta ventana aprobó con sudo y ya terminó: si el host la
+        // rechazó, la contraseña no vale y no se sigue ofreciendo.
+        for fila in &actividad {
+            if fila.estado.es_final() {
+                let codigo = matches!(
+                    fila.estado,
+                    EstadoPeticion::Fallida | EstadoPeticion::Denegada
+                )
+                .then_some(fila.resumen.as_str());
+                self.terminada_con_sudo(fila.id, codigo);
+            }
+        }
         self.agentes.actividad = actividad;
         self.agentes.reanclar_actividad();
         self.sucio = true;
+    }
+
+    /// Una petición que esta ventana aprobó con contraseña de sudo ha terminado
+    /// (la respuesta a la resolución o su fila de actividad). Si falló con
+    /// `sin_permiso_en_host` o `necesita_sudo`, el host no aceptó la
+    /// contraseña: se olvida la de la memoria de Servicios para que no se
+    /// reenvíe en cada aprobación (y acumule fallos de PAM). `codigo` es el
+    /// texto del código de error, si lo hay.
+    pub(crate) fn terminada_con_sudo(&mut self, peticion: u64, codigo: Option<&str>) {
+        let Some(host_id) = self.agentes.con_sudo_en_vuelo.remove(&peticion) else {
+            return;
+        };
+        let rechazada = codigo.is_some_and(|codigo| {
+            codigo == CodigoError::SinPermisoEnHost.como_texto()
+                || codigo == CodigoError::NecesitaSudo.como_texto()
+        });
+        if !rechazada {
+            return;
+        }
+        self.servicios.olvidar_sudo(host_id);
+        let host = self
+            .hosts
+            .iter()
+            .find(|host| host.id == host_id)
+            .map_or_else(|| format!("host #{host_id}"), |host| limpiar(&host.nombre));
+        self.mensaje(
+            format!(
+                "{host} rechazó lo aprobado con sudo (sin permiso o contraseña no válida): la \
+                 contraseña se olvidó de la memoria y se pedirá otra vez"
+            ),
+            true,
+        );
     }
 
     fn salida_de_agente_recibida(
@@ -795,20 +940,42 @@ impl App {
     }
 
     fn cortados_recibidos(&mut self, peticion_id: u64, pendientes: u32, en_curso: u32) {
-        let Some(permisos) = self.agentes.cortes.remove(&peticion_id) else {
+        let Some(retirados) = self.agentes.cortes.remove(&peticion_id) else {
             return;
         };
-        self.anotar(
-            crate::registro::AGENTES_CORTADOS,
-            None,
-            None,
-            &format!(
-                "{permisos} permisos retirados · {pendientes} pendientes y {en_curso} en curso \
-                 cortadas"
-            ),
-            ResultadoRegistro::Ok,
-        );
-        self.mensaje(texto_del_corte(permisos, pendientes, en_curso), false);
+        match retirados {
+            Ok(permisos) => {
+                self.anotar(
+                    crate::registro::AGENTES_CORTADOS,
+                    None,
+                    None,
+                    &format!(
+                        "{permisos} permisos retirados · {pendientes} pendientes y {en_curso} en \
+                         curso cortadas"
+                    ),
+                    ResultadoRegistro::Ok,
+                );
+                self.mensaje(texto_del_corte(permisos, pendientes, en_curso), false);
+            }
+            Err(motivo) => {
+                // Lo pendiente se cortó, pero los permisos siguen vigentes: el
+                // agente conserva el acceso. Se dice y se anota como un fallo.
+                self.anotar(
+                    crate::registro::AGENTES_CORTADOS,
+                    None,
+                    None,
+                    &format!(
+                        "no se pudieron retirar los permisos: {motivo} · {pendientes} pendientes \
+                         y {en_curso} en curso cortadas"
+                    ),
+                    ResultadoRegistro::Error,
+                );
+                self.mensaje(
+                    texto_del_corte_sin_permisos(&motivo, pendientes, en_curso),
+                    true,
+                );
+            }
+        }
     }
 
     fn error_de_agentes(&mut self, peticion_id: u64, mensaje: &str) {
@@ -818,26 +985,49 @@ impl App {
                 format!("no se pudo pedir lo que vio el agente: {mensaje}"),
                 true,
             );
-        } else if let Some(permisos) = self.agentes.cortes.remove(&peticion_id) {
-            // Los permisos sí se retiraron: eso queda dicho aunque el servidor
-            // no haya podido cortar lo demás.
-            self.anotar(
-                crate::registro::AGENTES_CORTADOS,
-                None,
-                None,
-                &format!(
-                    "{permisos} permisos retirados · el servidor no pudo cortar lo pendiente: \
-                     {mensaje}"
-                ),
-                ResultadoRegistro::Error,
-            );
-            self.mensaje(
-                format!(
-                    "permisos retirados ({permisos}), pero el servidor no pudo cortar lo \
-                     pendiente: {mensaje}"
-                ),
-                true,
-            );
+        } else if let Some(retirados) = self.agentes.cortes.remove(&peticion_id) {
+            match retirados {
+                Ok(permisos) => {
+                    // Los permisos sí se retiraron: eso queda dicho aunque el
+                    // servidor no haya podido cortar lo demás.
+                    self.anotar(
+                        crate::registro::AGENTES_CORTADOS,
+                        None,
+                        None,
+                        &format!(
+                            "{permisos} permisos retirados · el servidor no pudo cortar lo \
+                             pendiente: {mensaje}"
+                        ),
+                        ResultadoRegistro::Error,
+                    );
+                    self.mensaje(
+                        format!(
+                            "permisos retirados ({permisos}), pero el servidor no pudo cortar lo \
+                             pendiente: {mensaje}"
+                        ),
+                        true,
+                    );
+                }
+                Err(motivo) => {
+                    self.anotar(
+                        crate::registro::AGENTES_CORTADOS,
+                        None,
+                        None,
+                        &format!(
+                            "no se pudieron retirar los permisos: {motivo} · el servidor no pudo \
+                             cortar lo pendiente: {mensaje}"
+                        ),
+                        ResultadoRegistro::Error,
+                    );
+                    self.mensaje(
+                        format!(
+                            "NO se retiraron los permisos: {motivo} · y el servidor no pudo \
+                             cortar lo pendiente: {mensaje}"
+                        ),
+                        true,
+                    );
+                }
+            }
         }
     }
 
@@ -1512,46 +1702,81 @@ impl App {
     /// servidor caído, los permisos se retiran igual y no hay nada que cortar.
     /// Es el freno de emergencia: se intenta todo aunque algo falle.
     fn cortar_todo_agentes(&mut self) {
-        let retirados = match self.almacen.cortar_permisos_agentes() {
-            Ok(retirados) => retirados,
-            Err(error) => {
-                self.mensaje(
-                    format!("no se pudieron retirar los permisos: {error}"),
-                    true,
-                );
-                0
+        // El resultado se conserva: si los permisos no se pudieron retirar, el
+        // agente sigue con acceso y nada de lo que se diga después puede
+        // parecer que el corte salió bien.
+        let retirados: Result<usize, String> = self
+            .almacen
+            .cortar_permisos_agentes()
+            .map_err(|error| texto_de_fuera(&error.to_string()));
+        self.recargar_agentes();
+        let plural = |permisos: usize| {
+            if permisos == 1 {
+                "1 permiso retirado".to_string()
+            } else {
+                format!("{permisos} permisos retirados")
             }
         };
-        self.recargar_agentes();
         if !self.servidor_de_agentes_vivo() {
-            self.anotar(
-                crate::registro::AGENTES_CORTADOS,
-                None,
-                None,
-                &format!("{retirados} permisos retirados · sin conexión con el servidor"),
-                ResultadoRegistro::Ok,
-            );
-            self.mensaje(
-                format!(
-                    "Cortado: {} · sin conexión con el servidor: no hay nada pendiente que cortar",
-                    if retirados == 1 {
-                        "1 permiso retirado".to_string()
-                    } else {
-                        format!("{retirados} permisos retirados")
-                    }
-                ),
-                false,
-            );
+            match retirados {
+                Ok(retirados) => {
+                    self.anotar(
+                        crate::registro::AGENTES_CORTADOS,
+                        None,
+                        None,
+                        &format!("{retirados} permisos retirados · sin conexión con el servidor"),
+                        ResultadoRegistro::Ok,
+                    );
+                    self.mensaje(
+                        format!(
+                            "Cortado: {} · sin conexión con el servidor: no hay nada pendiente \
+                             que cortar",
+                            plural(retirados)
+                        ),
+                        false,
+                    );
+                }
+                Err(motivo) => {
+                    self.anotar(
+                        crate::registro::AGENTES_CORTADOS,
+                        None,
+                        None,
+                        &format!(
+                            "no se pudieron retirar los permisos: {motivo} · sin conexión con el \
+                             servidor"
+                        ),
+                        ResultadoRegistro::Error,
+                    );
+                    self.mensaje(
+                        format!(
+                            "NO se retiraron los permisos: {motivo} · sin conexión con el \
+                             servidor: no hay nada pendiente que cortar"
+                        ),
+                        true,
+                    );
+                }
+            }
             return;
         }
         let peticion_id = self.agentes.nueva_peticion();
         if self.agentes.cortes.len() >= TOPE_EN_VUELO {
             self.agentes.cortes.clear();
         }
+        let aviso = match &retirados {
+            // El error no se pisa con «cortando…»: se queda en rojo hasta que
+            // conteste el servidor, y entonces se repite con lo que cortó.
+            Err(motivo) => Some(format!(
+                "NO se retiraron los permisos: {motivo} · cortando lo pendiente…"
+            )),
+            Ok(_) => None,
+        };
         self.agentes.cortes.insert(peticion_id, retirados);
         self.servidor
             .enviar(MensajeCliente::CortarAgentes { peticion_id });
-        self.mensaje("cortando…", false);
+        match aviso {
+            Some(aviso) => self.mensaje(aviso, true),
+            None => self.mensaje("cortando…", false),
+        }
     }
 
     // ------------------------------------------ lo que vio el agente
@@ -1703,6 +1928,40 @@ mod pruebas {
         assert_eq!(limpiar("a\u{200b}b"), "a\u{fffd}b");
         assert_eq!(limpiar("a\nb"), "a\u{fffd}b");
         assert_eq!(limpiar("ñandú · ✓"), "ñandú · ✓");
+    }
+
+    #[test]
+    fn limpiar_y_el_dialogo_de_aprobacion_comparten_la_lista_de_marcas() {
+        // Una por familia: lo que antes solo neutralizaba una de las dos.
+        for marca in [
+            '\u{ad}',
+            '\u{34f}',
+            '\u{2060}',
+            '\u{2064}',
+            '\u{206a}',
+            '\u{206f}',
+            '\u{2800}',
+            '\u{3164}',
+            '\u{ffa0}',
+            '\u{fe00}',
+            '\u{fe0f}',
+            '\u{fff9}',
+            '\u{fffb}',
+            '\u{e0000}',
+            '\u{e0041}',
+            '\u{e007f}',
+            '\u{e0100}',
+            '\u{e01ef}',
+        ] {
+            let texto = format!("a{marca}b");
+            assert_eq!(limpiar(&texto), "a\u{fffd}b", "U+{:04X}", u32::from(marca));
+            assert_eq!(
+                crate::ui::agentes_aprobacion::sanear_linea(&texto, false),
+                "a\u{fffd}b",
+                "U+{:04X}",
+                u32::from(marca)
+            );
+        }
     }
 
     #[test]

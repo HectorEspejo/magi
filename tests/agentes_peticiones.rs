@@ -2737,3 +2737,375 @@ async fn en_termux_con_una_ventana_o_con_la_api_apagada_no_sale_aviso() {
         "Termux:API apagada en este servidor: no se vuelve a probar"
     );
 }
+
+// ===================================================================
+// Correcciones del sprint 2 tras la revisión adversarial (pista del ciclo de
+// vida y del servidor): tramo, ritmo de REGISTRO, apagado, consulta de
+// `magi sincronizar` y la `X` sobre lo que va en vuelo.
+// ===================================================================
+
+/// Un `sudo` falso lento: tarda `espera_seg` segundos en decir que vale sin
+/// contraseña (lo que la preparación de una orden con sudo espera).
+fn sudo_lento(espera_seg: &str) -> tempfile::TempDir {
+    let carpeta = tempfile::tempdir().unwrap();
+    let ruta = carpeta.path().join("sudo");
+    std::fs::write(&ruta, format!("#!/bin/sh\nsleep {espera_seg}\nexit 0\n")).unwrap();
+    std::fs::set_permissions(&ruta, std::fs::Permissions::from_mode(0o755)).unwrap();
+    carpeta
+}
+
+/// [ciclo 1] Una llamada con aprobación no espera más que su tramo: lo que
+/// tarda la preparación (aquí, un `sudo -n` lento) se descuenta del tramo, no se
+/// suma a otro entero. Con el tramo de 50 s eran ~100 s y el cliente (que corta
+/// a los 65 s) se quedaba sin el id de una petición ya pendiente y aprobable.
+#[tokio::test]
+async fn una_llamada_con_aprobacion_no_espera_mas_que_su_tramo_aunque_la_preparacion_tarde() {
+    let falsos = sudo_lento("1.5");
+    let mut banco = Banco::con_opciones(
+        NivelAgente::Shell,
+        OpcionesEscenario {
+            hosts: 1,
+            sftp: true,
+            config: Some(config_de_pruebas()),
+            binarios: Some(falsos.path().to_path_buf()),
+            ..OpcionesEscenario::default()
+        },
+    )
+    .await;
+    con_gancho(&banco.escenario, tramo(2000));
+    let id = banco.siguiente_id();
+    let inicio = Instant::now();
+    let respuesta = banco
+        .puerta
+        .pedir(MensajePuertaCliente::Ejecutar {
+            id,
+            host: "prueba-1".into(),
+            orden: None,
+            argv: Some(vec!["true".into()]),
+            sudo: true,
+            plazo_seg: Some(30),
+        })
+        .await;
+    let tardo = inicio.elapsed();
+    match respuesta {
+        MensajePuertaServidor::Pendiente { estado, .. } => {
+            assert_eq!(estado, EstadoPeticion::Pendiente);
+        }
+        otro => panic!("se esperaba Pendiente y llegó {otro:?}"),
+    }
+    assert!(
+        tardo >= Duration::from_millis(1400),
+        "la preparación sí tardó (el sudo falso es lento): {tardo:?}"
+    );
+    assert!(
+        tardo < Duration::from_millis(2900),
+        "la llamada pasó de su tramo de 2 s (1,5 s de preparación y otro tramo entero): {tardo:?}"
+    );
+}
+
+/// Un agente que abre una conexión, deja `por_conexion` órdenes libres
+/// pendientes y la cierra, `ciclos` veces. Espera a que el servidor suelte
+/// cada tanda antes de la siguiente (para no recibir `ocupado`).
+async fn conectar_pedir_y_cerrar(banco: &mut Banco, ciclos: usize, por_conexion: u64) {
+    let rutas = banco.escenario.rutas().clone();
+    let clave = banco.agente.clave.clone();
+    for ciclo in 0..ciclos {
+        let mut puerta = Puerta::conectada(&rutas, &clave).await;
+        for n in 1..=por_conexion {
+            puerta
+                .enviar(&libre(n, "prueba-1", &format!("echo ciclo{ciclo}-{n}")))
+                .await;
+        }
+        for _ in 0..por_conexion {
+            match puerta.leer().await.expect("respuesta") {
+                MensajePuertaServidor::Pendiente { estado, .. } => {
+                    assert_eq!(estado, EstadoPeticion::Pendiente);
+                }
+                otro => panic!("se esperaba Pendiente y llegó {otro:?}"),
+            }
+        }
+        banco.lista_con(por_conexion as usize).await;
+        drop(puerta);
+        banco.lista_con(0).await;
+    }
+}
+
+/// [ciclo 3] Conectar, pedir ocho y cerrar, en bucle, no llena REGISTRO: lo que
+/// no llegó a ejecutarse (aquí, las pendientes que cancela el cierre de la
+/// conexión) lleva el mismo límite por agente y minuto que las denegaciones; lo
+/// que de verdad se ejecuta se anota siempre.
+#[tokio::test]
+async fn conectar_pedir_ocho_y_cerrar_en_bucle_no_inunda_registro() {
+    let mut banco = Banco::nuevo(NivelAgente::Shell).await;
+    con_gancho(&banco.escenario, tramo(60));
+    // 12 ciclos de 8 son 96 pendientes canceladas: sin límite, 96 filas.
+    conectar_pedir_y_cerrar(&mut banco, 12, 8).await;
+    let cumplida = banco
+        .escenario
+        .hasta(Duration::from_secs(15), |e| {
+            acciones_con(e, "aprobación cancelada").len() >= 30
+        })
+        .await;
+    assert!(cumplida, "{:?}", banco.escenario.registro());
+    // Y no sale ninguna más: el resto se cuenta, no se anota una a una.
+    banco.escenario.escuchar(Duration::from_millis(700)).await;
+    assert_eq!(
+        acciones_con(&banco.escenario, "aprobación cancelada").len(),
+        30,
+        "ni una fila más por agente y minuto: {:?}",
+        banco.escenario.registro()
+    );
+
+    // Lo que de verdad se ejecuta se anota siempre, aunque se haya pasado el tope.
+    let peticion = banco.pendiente("echo ejecutada-tras-la-inundacion").await;
+    assert_eq!(
+        banco.aprobar(peticion).await.estado,
+        EstadoPeticion::EnCurso
+    );
+    assert!(matches!(
+        banco.hasta_el_final(peticion).await,
+        MensajePuertaServidor::Resultado {
+            estado: EstadoPeticion::Hecha,
+            ..
+        }
+    ));
+    let fila = &acciones_con(&banco.escenario, "ejecutada-tras-la-inundacion")[0];
+    assert!(
+        fila.contains("aprobación aprobada · hecha · código 0"),
+        "{fila}"
+    );
+}
+
+/// [ciclo 3] Al terminar la ventana sale una sola fila de resumen con el
+/// recuento exacto de lo que no se anotó, y la siguiente ventana vuelve a
+/// anotar de una en una.
+#[tokio::test]
+async fn lo_que_no_llego_a_ejecutarse_y_pasa_del_limite_sale_en_un_resumen_con_su_recuento() {
+    let mut banco = Banco::nuevo(NivelAgente::Shell).await;
+    con_gancho(
+        &banco.escenario,
+        GanchoPruebas {
+            tramo: Duration::from_millis(60),
+            ventana_registro: Duration::from_secs(5),
+            ..GanchoPruebas::default()
+        },
+    );
+    // 5 ciclos de 8 son 40 canceladas: 30 filas y 10 suprimidas.
+    conectar_pedir_y_cerrar(&mut banco, 5, 8).await;
+    let con_resumen = banco
+        .escenario
+        .hasta(Duration::from_secs(20), |e| {
+            acciones_con(e, "resumen de peticiones sin ejecutar").len() == 1
+        })
+        .await;
+    assert!(con_resumen, "{:?}", banco.escenario.registro());
+    let resumen = &acciones_con(&banco.escenario, "resumen de peticiones sin ejecutar")[0];
+    assert!(resumen.starts_with("agente claude · "), "{resumen}");
+    assert!(resumen.contains("10 filas más suprimidas"), "{resumen}");
+    assert_eq!(
+        acciones_con(&banco.escenario, "aprobación cancelada").len(),
+        30
+    );
+}
+
+/// La entrada estándar del proceso en `/dev/null` mientras viva (y la de antes
+/// al soltarse): lo que `magi servidor parar` lee cuando pregunta.
+struct EntradaNula {
+    guardada: std::os::fd::RawFd,
+}
+
+impl EntradaNula {
+    fn nueva() -> Self {
+        use std::os::fd::AsRawFd as _;
+        let nulo = std::fs::File::open("/dev/null").expect("abriendo /dev/null");
+        let guardada = nix::unistd::dup(0).expect("guardando la entrada estándar");
+        nix::unistd::dup2(nulo.as_raw_fd(), 0).expect("poniendo /dev/null");
+        Self { guardada }
+    }
+}
+
+impl Drop for EntradaNula {
+    fn drop(&mut self) {
+        let _ = nix::unistd::dup2(self.guardada, 0);
+        let _ = nix::unistd::close(self.guardada);
+    }
+}
+
+/// [ciclo 0] `magi servidor parar` (sin `--si`) cuenta las peticiones de agente:
+/// con una pendiente pregunta, y sin respuesta (la entrada en `/dev/null`) no
+/// apaga el servidor ni cancela nada.
+#[tokio::test]
+async fn parar_el_servidor_con_peticiones_de_agente_vivas_pregunta_y_sin_respuesta_no_lo_apaga() {
+    let mut banco = Banco::nuevo(NivelAgente::Shell).await;
+    let peticion = banco.pendiente("echo sigue-pendiente").await;
+    banco.lista_con(1).await;
+    let rutas = banco.escenario.rutas().clone();
+    let codigo = {
+        let _entrada = EntradaNula::nueva();
+        magi::servidor::parar_cli(&rutas, false)
+            .await
+            .expect("parar_cli no debe fallar")
+    };
+    assert_eq!(
+        codigo, 0,
+        "no parar porque la persona no contestó no es un error"
+    );
+    // El servidor sigue y la petición también: ni se canceló ni se anotó.
+    assert!(!banco.escenario.tarea_magi.is_finished());
+    let (_ventana, bienvenida, _) = ventana_nueva(&rutas).await;
+    match bienvenida {
+        MensajeServidor::Bienvenida {
+            peticiones_agente, ..
+        } => {
+            assert_eq!(peticiones_agente.len(), 1);
+            assert_eq!(peticiones_agente[0].id, peticion);
+            assert_eq!(peticiones_agente[0].estado, EstadoPeticion::Pendiente);
+        }
+        otro => panic!("{otro:?}"),
+    }
+    assert!(acciones_con(&banco.escenario, "cancelada").is_empty());
+    // Con `--si` sí se apaga: la petición se cancela y se anota.
+    assert_eq!(
+        magi::servidor::parar_cli(&rutas, true)
+            .await
+            .expect("parar"),
+        0
+    );
+}
+
+/// [ciclo 4] La consulta de `magi sincronizar` cuenta por host lo que los
+/// agentes tienen pendiente o en curso, para que un borrado importado se aplace.
+#[tokio::test]
+async fn la_consulta_de_sincronizar_cuenta_las_peticiones_de_agente_de_cada_host() {
+    use magi::servidor::{consultar_trabajo, ConsultaServidor};
+    let mut banco = Banco::nuevo(NivelAgente::Shell).await;
+    let host = banco.escenario.hosts[0];
+    let rutas = banco.escenario.rutas().clone();
+    let plazo = Duration::from_secs(5);
+
+    // Sin nada, el host no tiene trabajo.
+    match consultar_trabajo(&rutas, plazo).await {
+        ConsultaServidor::Trabajo(hosts) => assert!(hosts.is_empty(), "{hosts:?}"),
+        otra => panic!("{otra:?}"),
+    }
+    // Una pendiente y otra aprobada que corre: dos peticiones en el host.
+    let pendiente = banco.pendiente("echo espera-aprobacion").await;
+    let corre = banco.pendiente("sleep 5").await;
+    assert_eq!(banco.aprobar(corre).await.estado, EstadoPeticion::EnCurso);
+    banco.lista_con(2).await;
+    match consultar_trabajo(&rutas, plazo).await {
+        ConsultaServidor::Trabajo(hosts) => {
+            assert_eq!(hosts.len(), 1, "{hosts:?}");
+            assert_eq!(hosts[&host].agentes, 2, "{hosts:?}");
+            assert!(hosts[&host].hay());
+            assert_eq!(hosts[&host].describir(), "2 petición(es) de agente");
+        }
+        otra => panic!("{otra:?}"),
+    }
+    // Lo resuelto ya no cuenta.
+    assert_eq!(
+        banco
+            .resolver(pendiente, DecisionAgente::Rechazar, None, None, None)
+            .await
+            .estado,
+        EstadoPeticion::Rechazada
+    );
+    assert_eq!(banco.cortar().await, (0, 1));
+    banco.lista_con(0).await;
+    match consultar_trabajo(&rutas, plazo).await {
+        ConsultaServidor::Trabajo(hosts) => assert!(hosts.is_empty(), "{hosts:?}"),
+        otra => panic!("{otra:?}"),
+    }
+}
+
+/// [ciclo 4] Una orden de lectura larga no sale en la lista de las ventanas, pero
+/// sigue siendo trabajo vivo en su host: la consulta no puede decir «sin
+/// trabajo». La actividad solo trae el nombre del host, no su id: ante la duda,
+/// `Fallo` (todos los borrados se aplazan).
+#[tokio::test]
+async fn una_orden_de_lectura_en_marcha_impide_decir_que_no_hay_trabajo() {
+    use magi::servidor::{consultar_trabajo, ConsultaServidor};
+    let mut banco = Banco::nuevo(NivelAgente::Mirar).await;
+    con_gancho(
+        &banco.escenario,
+        GanchoPruebas {
+            tramo: Duration::from_millis(300),
+            retardo: Duration::from_secs(20),
+            ..GanchoPruebas::default()
+        },
+    );
+    let id = banco.siguiente_id();
+    assert!(matches!(
+        banco.puerta.pedir(libre(id, "prueba-1", "uname -s")).await,
+        MensajePuertaServidor::Pendiente {
+            estado: EstadoPeticion::EnCurso,
+            ..
+        }
+    ));
+    let rutas = banco.escenario.rutas().clone();
+    match consultar_trabajo(&rutas, Duration::from_secs(5)).await {
+        ConsultaServidor::Fallo(motivo) => {
+            assert!(motivo.contains("petición(es) de agente"), "{motivo}");
+        }
+        otra => panic!("se esperaba Fallo y llegó {otra:?}"),
+    }
+}
+
+/// [ciclo 5] `X` corta también lo que va en vuelo y no pasa por el registro de
+/// peticiones (aquí, listar un directorio en un host lento): el agente no
+/// recibe el contenido tras el corte, recibe `cortada`, y enseguida.
+#[tokio::test]
+async fn x_corta_una_lectura_en_vuelo_y_el_agente_no_recibe_su_resultado() {
+    let mut banco = Banco::nuevo(NivelAgente::Mirar).await;
+    con_gancho(
+        &banco.escenario,
+        GanchoPruebas {
+            tramo: Duration::from_secs(20),
+            retardo: Duration::from_millis(2500),
+            ..GanchoPruebas::default()
+        },
+    );
+    let id = banco.siguiente_id();
+    let inicio = Instant::now();
+    banco
+        .puerta
+        .enviar(&MensajePuertaCliente::ListarDirectorio {
+            id,
+            host: "prueba-1".into(),
+            ruta: "/tmp".into(),
+        })
+        .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    // No hay nada en el registro de peticiones que cortar...
+    assert_eq!(banco.cortar().await, (0, 0));
+    // ...pero el agente no recibe el directorio.
+    match banco.puerta.esperar_id(id).await {
+        MensajePuertaServidor::Error {
+            codigo, mensaje, ..
+        } => {
+            assert_eq!(codigo, CodigoError::Cortada, "{mensaje}");
+            assert!(mensaje.contains("cortó"), "{mensaje}");
+        }
+        otro => panic!("el agente recibió algo tras la X: {otro:?}"),
+    }
+    assert!(
+        inicio.elapsed() < Duration::from_millis(2200),
+        "la lectura no se cortó, esperó a su final: {:?}",
+        inicio.elapsed()
+    );
+    // Una llamada nueva, después del corte, vuelve a funcionar.
+    con_gancho(&banco.escenario, tramo(5000));
+    let id = banco.siguiente_id();
+    match banco
+        .puerta
+        .pedir(MensajePuertaCliente::ListarDirectorio {
+            id,
+            host: "prueba-1".into(),
+            ruta: "/tmp".into(),
+        })
+        .await
+    {
+        MensajePuertaServidor::Directorio { .. } => {}
+        otro => panic!("{otro:?}"),
+    }
+}

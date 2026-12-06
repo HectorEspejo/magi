@@ -1308,6 +1308,277 @@ async fn con_podman_nunca_se_usa_sudo_ni_se_pide_la_contrasena() {
     );
 }
 
+// ------------------------------------- privilegio del host (caché compartida)
+
+/// Un `id` falso delante del real: la primera vez que se llama (la suborden
+/// `privilegio` del script lo usa) hace lo que diga `modo` y consume su marcador;
+/// después, el `id` de verdad. `dormir_seg` solo vale con `modo = "dormir"`.
+fn id_que_falla_una_vez(falsos: &BinariosFalsos, modo: &str, dormir_seg: u32) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let estado = falsos.estado().display().to_string();
+    let guion = format!(
+        "#!/bin/sh\n\
+         if [ -e '{estado}/id_falla' ]; then\n\
+         \trm -f '{estado}/id_falla'\n\
+         \tcase '{modo}' in\n\
+         \t\tdormir) sleep {dormir_seg} ;;\n\
+         \tesac\n\
+         \t[ '{modo}' = dormir ] || exit 1\n\
+         fi\n\
+         exec /usr/bin/id \"$@\"\n"
+    );
+    let ruta = falsos.ruta().join("id");
+    std::fs::write(&ruta, guion).expect("id falso");
+    std::fs::set_permissions(&ruta, std::fs::Permissions::from_mode(0o755)).expect("permisos");
+    falsos.escribir("id_falla", "");
+}
+
+/// Hallazgo servicio[2]: `preparar_accion` guardaba en la caché compartida de
+/// privilegios el `MAGI_PRIV` del listado, que solo repite la pista; y
+/// `privilegio_del_host` cacheaba `sin_sudo` si la salida existía pero no se
+/// entendía. Un fallo pasajero dejaba el host «sin sudo» hasta reiniciar el
+/// servidor. Ahora el fallo es un error de esa petición y no se guarda nada.
+#[tokio::test]
+async fn una_salida_que_no_se_entiende_al_averiguar_el_privilegio_no_deja_el_host_sin_sudo() {
+    let mut banco = Banco::con_estado(NivelAgente::Operar, |falsos| {
+        id_que_falla_una_vez(falsos, "falla", 0);
+    })
+    .await;
+    // Una petición pendiente contesta al cabo del tramo, y la preparación (el listado
+    // del host) tiene que caber en él: 5 s, para no esperar 25 s ni quedarse corto
+    // con la máquina cargada.
+    banco.tramo(5_000);
+    // La primera petición no puede saber con qué privilegios se entra: error del
+    // host, no «sin permiso».
+    let (codigo, mensaje) = error_completo(&banco.pedir_accion("nginx.service", "recargar").await);
+    assert_ne!(codigo, CodigoError::SinPermisoEnHost, "{mensaje}");
+    assert_eq!(codigo, CodigoError::FalloRemoto, "{mensaje}");
+    assert!(mensaje.contains("privilegios"), "{mensaje}");
+    banco.lista_con(0).await;
+    // Con el host ya sano (y sudo sin contraseña), la segunda va bien.
+    let peticion = banco.accion_pendiente("nginx.service", "recargar").await;
+    let lista = banco.lista_con(1).await;
+    assert_eq!(lista[0].sudo, NecesidadSudo::SinClave, "{lista:?}");
+    let _ = peticion;
+}
+
+/// El mismo hallazgo con el fallo que describía la revisión: el `id` tarda más
+/// que el plazo de la suborden `privilegio` (10 s), solo la primera vez.
+#[tokio::test]
+async fn un_plazo_agotado_al_averiguar_el_privilegio_no_deja_el_host_sin_sudo() {
+    let mut banco = Banco::con_estado(NivelAgente::Operar, |falsos| {
+        id_que_falla_una_vez(falsos, "dormir", 13);
+    })
+    .await;
+    banco.tramo(5_000);
+    let (codigo, mensaje) = error_completo(&banco.pedir_accion("nginx.service", "recargar").await);
+    assert_eq!(codigo, CodigoError::PlazoAgotado, "{mensaje}");
+    banco.lista_con(0).await;
+    // La segunda petición, con el `id` ya rápido, no hereda un `sin_sudo`
+    // inventado por la primera.
+    let peticion = banco.accion_pendiente("nginx.service", "recargar").await;
+    let lista = banco.lista_con(1).await;
+    assert_eq!(lista[0].sudo, NecesidadSudo::SinClave, "{lista:?}");
+    // Y la acción se puede aprobar y se ejecuta con sudo.
+    banco.falsos.escribir("accion_estado", "active");
+    assert_eq!(
+        banco.aprobar(peticion).await.estado,
+        EstadoPeticion::EnCurso
+    );
+    let (estado, datos, texto, _) = resultado_de(&banco.hasta_el_final(peticion).await);
+    assert_eq!(estado, EstadoPeticion::Hecha, "{texto}");
+    assert_eq!(datos["resultado"], "hecho", "{texto}");
+}
+
+/// La vista Servicios tenía el mismo defecto: si no averiguaba el privilegio, listaba
+/// con la pista por defecto y guardaba el `MAGI_PRIV` del listado (su eco) en la
+/// caché compartida. El agente que venía después se encontraba el host sin sudo.
+#[tokio::test]
+async fn un_listado_de_la_vista_sin_privilegio_averiguado_no_envenena_la_cache_del_agente() {
+    let mut banco = Banco::con_estado(NivelAgente::Operar, |falsos| {
+        id_que_falla_una_vez(falsos, "falla", 0);
+    })
+    .await;
+    banco.tramo(5_000);
+    let peticion_vista = magi::protocolo::RANGO_SERVICIOS + 7;
+    let host = banco.host();
+    banco
+        .escenario
+        .enviar(&MensajeCliente::ListarServicios {
+            peticion_id: peticion_vista,
+            host_id: host,
+            sudo: None,
+        })
+        .await;
+    let respuesta = banco
+        .escenario
+        .esperar(|mensaje| {
+            matches!(
+                mensaje,
+                MensajeServidor::Servicios { peticion_id: id, .. } if *id == peticion_vista
+            )
+        })
+        .await;
+    assert!(
+        matches!(respuesta, MensajeServidor::Servicios { .. }),
+        "{respuesta:?}"
+    );
+    // El `id` ya funciona: el agente averigua el privilegio de verdad y puede usar sudo.
+    let _ = banco.accion_pendiente("nginx.service", "recargar").await;
+    let lista = banco.lista_con(1).await;
+    assert_eq!(lista[0].sudo, NecesidadSudo::SinClave, "{lista:?}");
+}
+
+// ------------------------------------------- deliberación de unidades del host
+
+/// Hallazgo servicio[3]: la regla de la vista pide deliberación por verbo (parar,
+/// reiniciar, desactivar), y `arrancar systemd-poweroff.service` apagaba el host
+/// con un simple «aprobar». Para un agente, las unidades que tocan el host entero
+/// deliberan con cualquier acción.
+#[tokio::test]
+async fn arrancar_una_unidad_que_apaga_el_host_delibera() {
+    let mut banco = Banco::con_estado(NivelAgente::Operar, |falsos| {
+        falsos.unidad(
+            "systemd-poweroff.service",
+            &[
+                ("ActiveState", "inactive"),
+                ("SubState", "dead"),
+                ("Type", "oneshot"),
+                ("Result", "success"),
+                ("UnitFileState", "static"),
+                ("CanReload", "no"),
+            ],
+        );
+        falsos.escribir("accion_estado", "active");
+    })
+    .await;
+    caso_de_accion(
+        &mut banco,
+        Esperado {
+            objetivo: "systemd-poweroff.service",
+            accion: "arrancar",
+            delibera: true,
+            estado_final: Some("active"),
+            llamada: "systemctl start systemd-poweroff.service",
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn activar_o_reiniciar_una_unidad_que_apaga_el_host_tambien_delibera() {
+    let mut banco = Banco::con_estado(NivelAgente::Operar, |falsos| {
+        falsos.unidad(
+            "systemd-reboot.service",
+            &[
+                ("ActiveState", "inactive"),
+                ("SubState", "dead"),
+                ("Type", "oneshot"),
+                ("Result", "success"),
+                ("UnitFileState", "disabled"),
+                ("CanReload", "no"),
+            ],
+        );
+        falsos.unidad(
+            "systemd-halt.service",
+            &[
+                ("ActiveState", "active"),
+                ("SubState", "running"),
+                ("UnitFileState", "enabled"),
+            ],
+        );
+    })
+    .await;
+    banco.tramo(5_000);
+    // Una unidad corriente sigue con la regla de la vista: arrancar no delibera.
+    let _ = banco.accion_pendiente("copia.service", "arrancar").await;
+    let lista = banco.lista_con(1).await;
+    assert!(!lista[0].delibera, "{lista:?}");
+    // Las del host entero, con el verbo que sea.
+    for (indice, (objetivo, accion)) in [
+        ("systemd-reboot.service", "arrancar"),
+        ("systemd-reboot.service", "activar"),
+        ("systemd-halt.service", "reiniciar"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let peticion = banco.accion_pendiente(objetivo, accion).await;
+        let lista = banco.lista_con(indice + 2).await;
+        let info = lista
+            .iter()
+            .find(|info| info.id == peticion)
+            .expect("la petición está en la lista");
+        assert!(info.delibera, "{objetivo} {accion}: {info:?}");
+        let detalle = banco.detalle(peticion).await.expect("detalle");
+        assert!(detalle.plan.is_some(), "{objetivo} {accion}");
+        // Sin deliberación no se aprueba, y no se toca el host.
+        let sin = banco.aprobar(peticion).await;
+        assert_eq!(sin.estado, EstadoPeticion::Pendiente, "{sin:?}");
+        assert!(
+            !banco
+                .llamadas()
+                .contains(&format!("systemctl start {objetivo}"))
+                && !banco
+                    .llamadas()
+                    .contains(&format!("systemctl enable {objetivo}"))
+                && !banco
+                    .llamadas()
+                    .contains(&format!("systemctl restart {objetivo}")),
+            "{}",
+            banco.llamadas()
+        );
+    }
+}
+
+// ------------------------------------------- mensajes para el agente
+
+/// Hallazgo servicio[4]: el mensaje de la vista, «dale la contraseña de sudo con
+/// «!»», llegaba al agente tal cual (y un agente podía acabar pidiendo la
+/// contraseña a la persona). Ahora el agente recibe un texto pensado para él.
+#[tokio::test]
+async fn el_mensaje_de_sudo_de_la_vista_no_llega_al_agente() {
+    let mut banco = Banco::con_estado(NivelAgente::Operar, |falsos| {
+        falsos.escribir("sudo_modo", "con_clave");
+        falsos.escribir("sudo_clave", &clave_de_sudo());
+    })
+    .await;
+    // Se fuerza lo que dice la preparación sobre sudo (como cuando la caché de
+    // privilegio cambia entre preparar y ejecutar): el script llega sin contraseña
+    // y sale con `ERROR sin_privilegio`.
+    puerta::fijar_gancho_de_pruebas(
+        banco.escenario.rutas(),
+        Some(GanchoPruebas {
+            tramo: Duration::from_millis(5_000),
+            sudo: Some(NecesidadSudo::No),
+            ..GanchoPruebas::default()
+        }),
+    );
+    let peticion = banco.accion_pendiente("extra.service", "arrancar").await;
+    assert_eq!(
+        banco.aprobar(peticion).await.estado,
+        EstadoPeticion::EnCurso
+    );
+    let (estado, datos, texto, _) = resultado_de(&banco.hasta_el_final(peticion).await);
+    assert_eq!(estado, EstadoPeticion::Hecha, "{texto}");
+    assert_eq!(datos["resultado"], "error", "{texto}");
+    assert!(!banco.llamadas().contains("systemctl start"));
+    // Nada de la vista: ni la tecla `!`, ni «dale la contraseña».
+    for lo_que_llega in [texto.as_str(), format!("{datos}").as_str()] {
+        assert!(!lo_que_llega.contains("«!»"), "{lo_que_llega}");
+        assert!(
+            !lo_que_llega.contains("dale la contraseña"),
+            "{lo_que_llega}"
+        );
+        assert!(!lo_que_llega.contains("dale"), "{lo_que_llega}");
+    }
+    // Y sí lo que se espera de un agente.
+    assert!(
+        texto.contains("sudo con contraseña") && texto.contains("avisa a la persona"),
+        "{texto}"
+    );
+}
+
 // ------------------------------------------- comprobación de configuración
 
 #[tokio::test]
@@ -2067,9 +2338,10 @@ async fn las_variables_hostiles_viajan_escapadas_y_el_host_las_recibe_como_un_ar
     snippet_en(&banco, "eco", "printf '%s|' {{v}}", false);
     for valor in [
         "a b; $(echo EXPANDIDO) `echo EXPANDIDO` '\"",
-        "linea1\nlinea2",
         "&& echo EXPANDIDO #",
-        "--opcion=x",
+        // Un «-» que no va el primero no es una opción: va tal cual.
+        "opcion=--x",
+        "a-b --opcion=x",
         "*",
         "\\",
         "ñandú ☃",
@@ -2090,7 +2362,7 @@ async fn las_variables_hostiles_viajan_escapadas_y_el_host_las_recibe_como_un_ar
         let comando = banco.comandos().last().cloned().unwrap();
         assert!(comando.starts_with("printf '%s|' "), "{comando}");
         // Lo que lleva algo que el shell interpretaría va entre comillas; lo que
-        // no (`--opcion=x`) va tal cual.
+        // no (`opcion=--x`) va tal cual.
         if valor
             .chars()
             .any(|c| !(c.is_ascii_alphanumeric() || "-=_.,:/@%+".contains(c)))
@@ -2101,6 +2373,136 @@ async fn las_variables_hostiles_viajan_escapadas_y_el_host_las_recibe_como_un_ar
     // Un valor sin nada especial va sin comillas.
     let _ = banco.lanzar_snippet("eco", &[("v", "simple")]).await;
     assert_eq!(banco.comandos().last().unwrap(), "printf '%s|' simple");
+}
+
+/// Hallazgo servicio[0] de la revisión del sprint 2: un valor con salto de línea
+/// rompe el escapado dentro de un comentario `#` o del cuerpo de un heredoc de
+/// delimitador entre comillas, y la segunda línea corría como una orden SIN que
+/// nadie aprobara nada (un snippet no crítico se ejecuta sin que la persona vea el
+/// comando). Ahora se rechaza antes de ejecutar y el fichero marcador no existe.
+#[tokio::test]
+async fn un_valor_con_salto_de_linea_no_ejecuta_nada_en_un_comentario_ni_en_un_heredoc() {
+    let mut banco = Banco::nuevo(NivelAgente::Operar).await;
+    let marca = banco
+        .escenario
+        .entorno
+        ._temporal
+        .path()
+        .join("MARCA_INYECCION");
+    let marca_texto = marca.display().to_string();
+    snippet_en(
+        &banco,
+        "comentado",
+        "echo hecho # motivo: {{motivo}}",
+        false,
+    );
+    snippet_en(
+        &banco,
+        "heredoc",
+        "cat <<'EOF'\nservidor {{motivo}}\nEOF",
+        false,
+    );
+    let hostiles = [
+        format!("x\ntouch {marca_texto} ; echo '"),
+        format!("EOF\ntouch {marca_texto}\nEOF"),
+        format!("x\rtouch {marca_texto}"),
+        format!("x\u{2028}touch {marca_texto}"),
+        format!("x\u{2029}touch {marca_texto}"),
+        format!("x\u{85}touch {marca_texto}"),
+        "\n".to_string(),
+        "a\tb".to_string(),
+        "a\u{1b}[2Jb".to_string(),
+        "a\u{7f}b".to_string(),
+        "a\u{1}b".to_string(),
+    ];
+    for nombre in ["comentado", "heredoc"] {
+        for valor in &hostiles {
+            let (codigo, mensaje) = error_completo(
+                &banco
+                    .lanzar_snippet(nombre, &[("motivo", valor.as_str())])
+                    .await,
+            );
+            assert_eq!(codigo, CodigoError::PeticionInvalida, "{nombre} {valor:?}");
+            assert!(
+                mensaje.contains("«motivo»") && mensaje.contains("caracteres de control"),
+                "{mensaje}"
+            );
+            // El mensaje no repite el valor ni la ruta del marcador.
+            assert!(!mensaje.contains("MARCA_INYECCION"), "{mensaje}");
+            assert!(
+                !marca.exists(),
+                "el valor {valor:?} ejecutó una orden en el host ({nombre})"
+            );
+        }
+    }
+    // Ni un solo `exec` llegó al host y no quedó nada pendiente.
+    assert!(
+        banco.comandos().is_empty(),
+        "no se ejecutó nada: {:?}",
+        banco.comandos()
+    );
+    banco.lista_con(0).await;
+    // Con un valor de una sola línea, los dos snippets funcionan.
+    let (estado, _, texto, _) = resultado_de(
+        &banco
+            .lanzar_snippet("comentado", &[("motivo", "mantenimiento")])
+            .await,
+    );
+    assert_eq!(estado, EstadoPeticion::Hecha, "{texto}");
+    assert!(texto.contains("hecho"), "{texto}");
+    let (estado, datos, texto, _) = resultado_de(
+        &banco
+            .lanzar_snippet("heredoc", &[("motivo", "web-01")])
+            .await,
+    );
+    assert_eq!(estado, EstadoPeticion::Hecha, "{texto}");
+    assert!(
+        datos["salida"]
+            .as_str()
+            .unwrap()
+            .contains("servidor web-01"),
+        "{texto}"
+    );
+    assert!(!marca.exists());
+}
+
+/// Hallazgo servicio[1]: un valor que empieza por «-» llega sin comillas y la
+/// herramienta del snippet lo lee como una opción propia (`tar
+/// --checkpoint-action=exec=…`). Se rechaza; es más estricto que el escritorio a
+/// propósito (aquí escribe un agente no fiable y nadie ve el comando).
+#[tokio::test]
+async fn un_valor_que_empieza_por_guion_se_rechaza_sin_ejecutar_nada() {
+    let mut banco = Banco::nuevo(NivelAgente::Operar).await;
+    snippet_en(&banco, "copiar", "printf '%s|' {{dir}}", false);
+    for valor in [
+        "--checkpoint-action=exec=sh x.sh",
+        "-esh /tmp/x",
+        "--opcion=x",
+        "-x",
+        "-",
+    ] {
+        let (codigo, mensaje) =
+            error_completo(&banco.lanzar_snippet("copiar", &[("dir", valor)]).await);
+        assert_eq!(codigo, CodigoError::PeticionInvalida, "{valor:?}");
+        assert!(
+            mensaje.contains("«dir»") && mensaje.contains("«-»"),
+            "{mensaje}"
+        );
+        assert!(!mensaje.contains("checkpoint"), "{mensaje}");
+    }
+    assert!(
+        banco.comandos().is_empty(),
+        "no se ejecutó nada: {:?}",
+        banco.comandos()
+    );
+    // Con el «-» en otro sitio, sí.
+    let (estado, datos, texto, _) =
+        resultado_de(&banco.lanzar_snippet("copiar", &[("dir", "a-b")]).await);
+    assert_eq!(estado, EstadoPeticion::Hecha, "{texto}");
+    assert!(
+        datos["salida"].as_str().unwrap().contains("a-b|"),
+        "{texto}"
+    );
 }
 
 #[tokio::test]

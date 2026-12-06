@@ -95,6 +95,7 @@ use tokio_util::codec::FramedRead;
 use crate::agentes::peticiones::{InfoPeticionAgente, NecesidadSudo};
 use crate::agentes::protocolo::EstadoPeticion;
 use crate::almacen::agentes::{Agente, DestinoPermiso, PermisoAgente};
+use crate::app::agentes::es_marca_peligrosa;
 use crate::config::Rutas;
 use crate::modelo::{Grupo, Host, ResultadoRegistro};
 use crate::protocolo::{
@@ -229,7 +230,8 @@ pub struct LecturaAlmacen {
 /// Un texto que llega de fuera (la base, el servidor), listo para pintar: sin
 /// caracteres de control ni marcas que reordenan o esconden texto (cada uno se
 /// cambia por U+FFFD, uno por uno para no descolocar columnas), el tabulador
-/// como espacio y con tope.
+/// como espacio y con tope. La lista de marcas es la única de la vista Agentes
+/// (`app::agentes::es_marca_peligrosa`).
 #[must_use]
 pub fn limpio(texto: &str) -> String {
     texto
@@ -241,23 +243,6 @@ pub fn limpio(texto: &str) -> String {
             caracter => caracter,
         })
         .collect()
-}
-
-/// Marcas que no son de control pero reordenan o esconden texto: ancho cero,
-/// dirección (bidi), separadores de línea y párrafo, orden de bytes,
-/// anotaciones interlineales y etiquetas.
-fn es_marca_peligrosa(caracter: char) -> bool {
-    matches!(
-        caracter,
-        '\u{061C}'
-            | '\u{180E}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{2028}'..='\u{202E}'
-            | '\u{2060}'..='\u{206F}'
-            | '\u{FEFF}'
-            | '\u{FFF9}'..='\u{FFFB}'
-            | '\u{E0000}'..='\u{E007F}'
-    )
 }
 
 /// Los segundos Unix de una fecha ISO 8601 (la que guarda el almacén).
@@ -1234,6 +1219,30 @@ mod pruebas {
         assert_eq!(limpio("a\u{202E}b\u{200B}c"), "a\u{FFFD}b\u{FFFD}c");
         assert_eq!(limpio("a\nb\r"), "a\u{FFFD}b\u{FFFD}");
         assert_eq!(limpio("a\u{9b}b"), "a\u{FFFD}b", "el CSI de 8 bits");
+        // Una por familia de la lista única (`app::agentes::es_marca_peligrosa`).
+        for marca in [
+            '\u{00AD}',
+            '\u{034F}',
+            '\u{115F}',
+            '\u{1160}',
+            '\u{17B4}',
+            '\u{17B5}',
+            '\u{2060}',
+            '\u{2800}',
+            '\u{3164}',
+            '\u{FE0F}',
+            '\u{FFA0}',
+            '\u{FFF9}',
+            '\u{E0020}',
+            '\u{E0100}',
+        ] {
+            assert_eq!(
+                limpio(&format!("a{marca}b")),
+                "a\u{FFFD}b",
+                "U+{:04X} sale como marca",
+                marca as u32
+            );
+        }
         assert_eq!(limpio("normal ñandú ✓"), "normal ñandú ✓");
         let largo = "x".repeat(TOPE_TEXTO * 3);
         assert_eq!(limpio(&largo).chars().count(), TOPE_TEXTO);

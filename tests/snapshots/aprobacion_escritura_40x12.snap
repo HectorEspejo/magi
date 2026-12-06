@@ -11,5 +11,5 @@ source: tests/redimensionado/arnes.rs
 ││   +++ b/etc/nginx/sites-available/ ││
 ││ Ctrl+K aprobar   x rechazar        ││
 ││ ↑↓ mover   Esc luego               ││
-└└─────────────────────────── ↑↓ 1/66 ┘┘
+└└────────────────────────── ↑↓ 1/126 ┘┘
  ↵ ssh  r sondear  ⇥ detalle  ? más

@@ -6,10 +6,10 @@ source: tests/redimensionado/arnes.rs
 ││ web-01:/etc/nginx/sites-available/ ││
 ││ app.conf                           ││
 ││ Cambios:                           ││
+││ ↪ ass http://127.0.0.1:8080; }     ││
 ││        location /ruta-60 { proxy_p ││
 ││ ↪ ass http://127.0.0.1:8080; }     ││
-││                                    ││
 ││ Ctrl+K aprobar   x rechazar        ││
 ││ ↑↓ mover   Esc luego               ││
-└└────────────────────────── ↑↓ 66/66 ┘┘
+└└──────────────────────── ↑↓ 126/126 ┘┘
  ↵ ssh  r sondear  ⇥ detalle  ? más

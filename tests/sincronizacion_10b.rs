@@ -907,6 +907,8 @@ fn el_trabajo_se_agrupa_por_host_con_el_criterio_de_la_tui() {
         &[],
         &[temporal(11)],
         &[escritorio(12)],
+        // Sin peticiones de agente (las cuenta la prueba de los agentes).
+        &[],
     );
     let con_trabajo: Vec<i64> = hosts.keys().copied().collect();
     assert_eq!(con_trabajo, vec![1, 3, 5, 8, 9, 11, 12], "{hosts:?}");

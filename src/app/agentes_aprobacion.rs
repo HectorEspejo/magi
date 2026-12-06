@@ -318,7 +318,8 @@ pub struct DialogoAprobacion {
     pub fase: FaseAprobacion,
     /// Lo que enseña el diálogo, tal como llegó (nunca se relee).
     pub detalle: Option<Box<DetallePeticionAgente>>,
-    /// Primera línea visible de la orden, el diff o el comando.
+    /// Primer renglón visible de la orden, el diff o el comando (un renglón es
+    /// una fila de pantalla: una línea larga ocupa varios).
     pub desplazamiento: usize,
     /// Líneas de la orden, el diff o el comando (se cuentan una vez).
     pub lineas: usize,
@@ -554,7 +555,72 @@ impl App {
                 self.peticiones_vistas(lista);
                 false
             }
+            // Un servidor (o una conexión) nuevo: sus ids de petición vuelven a
+            // empezar y nada de lo que estaba abierto es de él.
+            MensajeServidor::Bienvenida { .. } => {
+                self.cerrar_aprobaciones_de_agentes("conexión nueva con el servidor", true);
+                false
+            }
             _ => false,
+        }
+    }
+
+    /// Cierra todo lo que esperaba a una petición de agente de la conexión
+    /// anterior: los diálogos de aprobación (el de arriba y los de la pila) y la
+    /// deliberación MAGI de una petición de agente. Los ids de petición del
+    /// servidor vuelven a empezar con cada proceso: un diálogo que sobreviviera
+    /// aprobaría con `Ctrl+K` una petición nueva con el mismo id que nadie ha
+    /// visto. La fila de DELIBERACIONES de una aprobación que ya iba en vuelo
+    /// («aprobando…») se cierra como Error: el servidor que la iba a ejecutar ya
+    /// no está. Una deliberación aún abierta no tiene fila (se crea con
+    /// `Ctrl+K`). Con `restaurar`, lo que había debajo del de arriba vuelve a la
+    /// vista; sin él (al caer el servidor), el diálogo de SERVIDOR CAÍDO ocupará
+    /// su sitio y lo de la pila vuelve al cerrarlo.
+    pub(crate) fn cerrar_aprobaciones_de_agentes(&mut self, motivo: &str, restaurar: bool) {
+        let mut cerradas = 0usize;
+        let mut filas: Vec<DeliberacionLanzada> = Vec::new();
+        let recoger = |dialogo: Box<DialogoAprobacion>, filas: &mut Vec<DeliberacionLanzada>| {
+            if dialogo.fase == FaseAprobacion::Aprobando {
+                filas.extend(dialogo.deliberacion);
+            }
+        };
+        if matches!(self.dialogo, Some(Dialogo::Aprobacion(_))) {
+            if let Some(Dialogo::Aprobacion(dialogo)) = self.dialogo.take() {
+                recoger(dialogo, &mut filas);
+                cerradas += 1;
+            }
+        }
+        for dialogo in std::mem::take(&mut self.pila_dialogos) {
+            match dialogo {
+                Dialogo::Aprobacion(dialogo) => {
+                    recoger(dialogo, &mut filas);
+                    cerradas += 1;
+                }
+                otro => self.pila_dialogos.push(otro),
+            }
+        }
+        if matches!(
+            self.deliberacion.as_ref().map(|abierta| &abierta.plan),
+            Some(PlanDeliberado::Agente(_))
+        ) {
+            self.deliberacion = None;
+            cerradas += 1;
+        }
+        for fila in &filas {
+            self.cerrar_deliberacion(fila, crate::deliberacion::EjecucionResultado::Error);
+        }
+        if cerradas > 0 {
+            self.mensaje(
+                format!(
+                    "{motivo}: se cerraron las aprobaciones de agente que estaban abiertas; \
+                     vuelve a revisarlas en la vista Agentes (F11)"
+                ),
+                true,
+            );
+            if restaurar {
+                self.restaurar_dialogo_apilado();
+            }
+            self.sucio = true;
         }
     }
 
@@ -759,6 +825,10 @@ impl App {
         }
         // La aprobación es una acción: cuenta como uso de la contraseña de sudo.
         let _ = self.servicios_sudo_accion(plan.detalle.host_id);
+        if plan.sudo.is_some() {
+            self.agentes
+                .apuntar_aprobacion_con_sudo(plan.peticion, plan.detalle.host_id);
+        }
         let espera = nueva_peticion();
         self.servidor
             .enviar(MensajeCliente::ResolverPeticionAgente {
@@ -801,6 +871,12 @@ impl App {
             .map(|detalle| (detalle.agente.clone(), detalle.host.clone()))
             .unwrap_or_default();
         let (texto, error) = texto_de_resolucion(aprobaba, &agente, &host, peticion, resolucion);
+        // Si ya terminó (denegada o fallida al momento), la contraseña de sudo con
+        // la que se aprobó tampoco sigue en memoria si el host la rechazó.
+        if resolucion.estado.es_final() {
+            let codigo = resolucion.codigo.map(|codigo| codigo.como_texto());
+            self.terminada_con_sudo(peticion, codigo);
+        }
         // Una aprobación deliberada que el servidor no llevó a cabo: la fila de
         // DELIBERACIONES no la cerraría nadie.
         let en_marcha = matches!(
@@ -842,9 +918,22 @@ impl App {
         let Some(sitio) = self.sitio_aprobacion(|dialogo| dialogo.espera == Some(espera)) else {
             return true;
         };
-        let cargando = self
-            .quitar_aprobacion(sitio)
+        let quitado = self.quitar_aprobacion(sitio);
+        let cargando = quitado
+            .as_ref()
             .is_some_and(|dialogo| dialogo.fase == FaseAprobacion::Cargando);
+        // Una aprobación deliberada a la que el servidor contesta con un error
+        // no se ejecutó: su fila de DELIBERACIONES no la cerraría nadie más.
+        if let Some(dialogo) = &quitado {
+            if dialogo.fase == FaseAprobacion::Aprobando {
+                if let Some(deliberacion) = &dialogo.deliberacion {
+                    self.cerrar_deliberacion(
+                        deliberacion,
+                        crate::deliberacion::EjecucionResultado::Cancelada,
+                    );
+                }
+            }
+        }
         let mensaje = para_barra(mensaje);
         self.mensaje(
             if cargando {
@@ -1046,6 +1135,20 @@ impl App {
         let Some(detalle) = dialogo.detalle.as_ref() else {
             return;
         };
+        // Lo mismo si la cabecera (una ruta o un host larguísimos del agente)
+        // ocupa todo el diálogo y la orden, el diff o el comando no llega a
+        // pintarse: el pintado solo registra su ventana si se ve.
+        let con_region = detalle.orden.is_some()
+            || detalle.ruta.is_some()
+            || detalle.diff.is_some()
+            || detalle.comando.is_some();
+        if con_region && self.disposicion.lista(Lista::Modal).is_none() {
+            self.mensaje(
+                "no se ve lo que se aprueba (la cabecera ocupa todo el diálogo): amplía la ventana",
+                true,
+            );
+            return;
+        }
         let (host_id, host) = (detalle.host_id, detalle.host.clone());
         match detalle.sudo {
             NecesidadSudo::No | NecesidadSudo::SinClave => self.enviar_aprobacion(dialogo, None),
@@ -1097,6 +1200,10 @@ impl App {
             return;
         }
         let espera = nueva_peticion();
+        if let (Some(_), Some(detalle)) = (&sudo, dialogo.detalle.as_deref()) {
+            self.agentes
+                .apuntar_aprobacion_con_sudo(dialogo.peticion, detalle.host_id);
+        }
         self.servidor
             .enviar(MensajeCliente::ResolverPeticionAgente {
                 peticion_id: espera,
@@ -1149,6 +1256,18 @@ impl App {
                 .iter()
                 .any(|info| info.id == id && info.estado == EstadoPeticion::Pendiente)
         };
+        // La petición que el diálogo enseña sigue siendo ella y no otra que
+        // reutiliza el número (los ids vuelven a empezar con cada servidor):
+        // mismo host, misma herramienta y misma fecha de creación.
+        let sigue_siendo = |detalle: &DetallePeticionAgente| {
+            lista.iter().any(|info| {
+                info.id == detalle.peticion
+                    && info.estado == EstadoPeticion::Pendiente
+                    && info.host_id == detalle.host_id
+                    && info.herramienta == detalle.herramienta
+                    && info.creada_epoca == detalle.creada_epoca
+            })
+        };
         let ya_no = |dialogo: &DialogoAprobacion| {
             matches!(
                 dialogo.fase,
@@ -1156,7 +1275,10 @@ impl App {
                     | FaseAprobacion::Motivo
                     | FaseAprobacion::PideSudo
                     | FaseAprobacion::Lectura
-            ) && !pendiente(dialogo.peticion)
+            ) && match dialogo.detalle.as_deref() {
+                Some(detalle) => !sigue_siendo(detalle),
+                None => !pendiente(dialogo.peticion),
+            }
         };
         // Cada vuelta quita uno; el diálogo quitado ya no cuenta.
         while let Some(sitio) = self.sitio_aprobacion(ya_no) {
@@ -1184,7 +1306,7 @@ impl App {
             );
         }
         let deliberada = match self.deliberacion.as_ref().map(|abierta| &abierta.plan) {
-            Some(PlanDeliberado::Agente(plan)) if !pendiente(plan.peticion) => {
+            Some(PlanDeliberado::Agente(plan)) if !sigue_siendo(&plan.detalle) => {
                 Some((plan.agente.clone(), plan.detalle.host.clone()))
             }
             _ => None,
