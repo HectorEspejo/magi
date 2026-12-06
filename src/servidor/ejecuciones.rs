@@ -808,7 +808,7 @@ async fn ejecutar_en_host(
 
 /// Cómo acabó un `exec`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum FinExec {
+pub(super) enum FinExec {
     Codigo(i32),
     Senal(String),
     Tiempo,
@@ -819,7 +819,7 @@ enum FinExec {
 /// Canal `exec` con stdout y stderr separados, hasta el cierre del canal (el
 /// código llega tras el EOF de los datos), con plazo y cancelación. El canal
 /// se cierra siempre de forma explícita: en russh no se cierra al soltarse.
-async fn ejecutar_exec(
+pub(super) async fn ejecutar_exec(
     handle: &Arc<Handle<Cliente>>,
     comando: &str,
     plazo: Duration,

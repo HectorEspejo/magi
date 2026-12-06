@@ -8,6 +8,7 @@
 pub mod avisos;
 pub mod claves;
 pub mod cli;
+pub mod cli_gestion;
 pub mod cliente_puerta;
 pub mod config_claude;
 pub mod herramientas;

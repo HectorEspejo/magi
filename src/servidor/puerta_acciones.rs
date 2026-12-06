@@ -15,10 +15,8 @@
 //!    falta, la contraseña de sudo, que llega en `Zeroizing` y nunca sale de
 //!    aquí hacia el agente, el log ni REGISTRO.
 //!
-//! CONTRATO-S2-ACCIONES: el dispatch y los tipos los fija el coordinador. Las
-//! pistas de escritura (`puerta_escritura`, y el sudo de `puerta_orden`) y de
-//! acciones de servicio y snippets (`puerta_servicio`) completan sus módulos
-//! sin cambiar estas firmas.
+//! Este módulo solo reparte: cada herramienta vive en su módulo
+//! (`puerta_orden`, `puerta_escritura` y `puerta_servicio`).
 
 use std::time::Duration;
 
@@ -33,9 +31,6 @@ use super::{puerta_escritura, puerta_orden, puerta_servicio};
 
 /// Lo que pide el agente y necesita aprobación (la parte de la petición de la
 /// puerta que ya pasó la evaluación y cuyos argumentos están validados).
-// CONTRATO-S2-ACCIONES: lo leen las pistas de escritura, sudo, servicios y snippets; se
-// quita cuando lo usen.
-#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub(super) enum Solicitud {
     /// `ejecutar` libre (en *shell*) o con sudo: texto, o lista de argumentos
@@ -77,9 +72,6 @@ pub(super) struct FicheroExistente {
 }
 
 /// Lo que hará una escritura aprobada, fijado al prepararla.
-// CONTRATO-S2-ACCIONES: lo leen las pistas de escritura, sudo, servicios y snippets; se
-// quita cuando lo usen.
-#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub(super) struct PlanEscritura {
     /// La ruta pedida (normalizada) y la real (`realpath`, o la del directorio
@@ -97,9 +89,6 @@ pub(super) struct PlanEscritura {
 }
 
 /// Lo que hará una orden libre aprobada.
-// CONTRATO-S2-ACCIONES: lo leen las pistas de escritura, sudo, servicios y snippets; se
-// quita cuando lo usen.
-#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub(super) struct PlanOrden {
     pub orden: Option<String>,
@@ -109,9 +98,6 @@ pub(super) struct PlanOrden {
 }
 
 /// Lo que hará una acción de servicio aprobada.
-// CONTRATO-S2-ACCIONES: lo leen las pistas de escritura, sudo, servicios y snippets; se
-// quita cuando lo usen.
-#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub(super) struct PlanServicio {
     pub objetivo: Objetivo,
@@ -119,9 +105,6 @@ pub(super) struct PlanServicio {
 }
 
 /// Lo que hará un snippet aprobado (o que no necesitaba aprobación).
-// CONTRATO-S2-ACCIONES: lo leen las pistas de escritura, sudo, servicios y snippets; se
-// quita cuando lo usen.
-#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub(super) struct PlanSnippet {
     pub snippet_id: i64,
@@ -130,12 +113,12 @@ pub(super) struct PlanSnippet {
     /// `shell-escape`): lo que se ejecutará, sin releer SNIPPETS.
     pub comando: String,
     pub critico: bool,
+    /// El plazo del snippet (`SNIPPETS.timeout_seg`, de 5 a 3600 s), fijado con
+    /// el comando: la ejecución tampoco relee SNIPPETS para saberlo.
+    pub timeout_seg: u32,
 }
 
 /// El plan fijado de una petición.
-// CONTRATO-S2-ACCIONES: lo leen las pistas de escritura, sudo, servicios y snippets; se
-// quita cuando lo usen.
-#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub(super) enum PlanPeticion {
     Orden(PlanOrden),

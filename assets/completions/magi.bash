@@ -19,6 +19,9 @@ _magi() {
             magi,agente)
                 cmd="magi__subcmd__agente"
                 ;;
+            magi,agentes)
+                cmd="magi__subcmd__agentes"
+                ;;
             magi,autocompletado)
                 cmd="magi__subcmd__autocompletado"
                 ;;
@@ -163,8 +166,23 @@ _magi() {
             magi__subcmd__agente__subcmd__help,snippets)
                 cmd="magi__subcmd__agente__subcmd__help__subcmd__snippets"
                 ;;
+            magi__subcmd__agentes,cortar)
+                cmd="magi__subcmd__agentes__subcmd__cortar"
+                ;;
+            magi__subcmd__agentes,help)
+                cmd="magi__subcmd__agentes__subcmd__help"
+                ;;
+            magi__subcmd__agentes__subcmd__help,cortar)
+                cmd="magi__subcmd__agentes__subcmd__help__subcmd__cortar"
+                ;;
+            magi__subcmd__agentes__subcmd__help,help)
+                cmd="magi__subcmd__agentes__subcmd__help__subcmd__help"
+                ;;
             magi__subcmd__help,agente)
                 cmd="magi__subcmd__help__subcmd__agente"
+                ;;
+            magi__subcmd__help,agentes)
+                cmd="magi__subcmd__help__subcmd__agentes"
                 ;;
             magi__subcmd__help,autocompletado)
                 cmd="magi__subcmd__help__subcmd__autocompletado"
@@ -264,6 +282,9 @@ _magi() {
                 ;;
             magi__subcmd__help__subcmd__agente,snippets)
                 cmd="magi__subcmd__help__subcmd__agente__subcmd__snippets"
+                ;;
+            magi__subcmd__help__subcmd__agentes,cortar)
+                cmd="magi__subcmd__help__subcmd__agentes__subcmd__cortar"
                 ;;
             magi__subcmd__help__subcmd__llavero,borrar)
                 cmd="magi__subcmd__help__subcmd__llavero__subcmd__borrar"
@@ -407,7 +428,7 @@ _magi() {
 
     case "${cmd}" in
         magi)
-            opts="-h -V --servidor --help --version importar exportar sondear registro servidor conectar sesion sesiones tunel tuneles snippets sincronizaciones sincronizar diagnostico llavero termux mcp agente autocompletado man help"
+            opts="-h -V --servidor --help --version importar exportar sondear registro servidor conectar sesion sesiones tunel tuneles snippets sincronizaciones sincronizar diagnostico llavero termux mcp agente agentes autocompletado man help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 1 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -850,6 +871,76 @@ _magi() {
             COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
             return 0
             ;;
+        magi__subcmd__agentes)
+            opts="-h --json --help cortar help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        magi__subcmd__agentes__subcmd__cortar)
+            opts="-h --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        magi__subcmd__agentes__subcmd__help)
+            opts="cortar help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        magi__subcmd__agentes__subcmd__help__subcmd__cortar)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        magi__subcmd__agentes__subcmd__help__subcmd__help)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
         magi__subcmd__autocompletado)
             opts="-h --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
@@ -907,7 +998,7 @@ _magi() {
             return 0
             ;;
         magi__subcmd__help)
-            opts="importar exportar sondear registro servidor conectar sesion sesiones tunel tuneles snippets sincronizaciones sincronizar diagnostico llavero termux mcp agente autocompletado man help"
+            opts="importar exportar sondear registro servidor conectar sesion sesiones tunel tuneles snippets sincronizaciones sincronizar diagnostico llavero termux mcp agente agentes autocompletado man help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -1103,6 +1194,34 @@ _magi() {
             return 0
             ;;
         magi__subcmd__help__subcmd__agente__subcmd__snippets)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        magi__subcmd__help__subcmd__agentes)
+            opts="cortar"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        magi__subcmd__help__subcmd__agentes__subcmd__cortar)
             opts=""
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )

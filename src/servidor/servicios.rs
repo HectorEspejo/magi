@@ -120,7 +120,7 @@ pub struct Suscripcion {
 /// `peticion_id`. Cada ventana numera sus peticiones desde el mismo rango, así
 /// que dos ventanas pueden repetir el id: el cliente forma parte de la clave
 /// (como en los escritorios de la Fase 12).
-type ClaveServicio = (u32, u64);
+pub(super) type ClaveServicio = (u32, u64);
 
 /// Estado en memoria del servidor para la vista Servicios.
 #[derive(Default)]
@@ -357,6 +357,93 @@ pub async fn cliente_desconectado(estado: &Arc<Mutex<EstadoServidor>>, cliente_i
 /// sentidos (T62).
 pub fn deliberacion_usada(estado: &EstadoServidor, deliberacion_id: i64) -> bool {
     estado.servicios.deliberacion_usada(deliberacion_id)
+}
+
+/// Por qué no se pudo anotar la acción de un agente entre las acciones en curso.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RechazoAccion {
+    /// El servidor se está apagando.
+    Apagando,
+    /// Hay otra acción en curso sobre ese objetivo (una sola por objetivo,
+    /// sea de la vista o de un agente).
+    Ocupado,
+}
+
+/// ¿Hay una acción en curso sobre ese objetivo de ese host (de la vista o de
+/// un agente)? Lo mira la puerta de los agentes antes de dejar una petición
+/// pendiente.
+pub(super) fn hay_accion_en_curso(
+    estado: &EstadoServidor,
+    host_id: i64,
+    objetivo: &Objetivo,
+) -> bool {
+    estado
+        .servicios
+        .acciones
+        .values()
+        .any(|otra| otra.info.host_id == host_id && otra.info.objetivo == *objetivo)
+}
+
+/// Anota la acción de servicio de un agente entre las acciones en curso, como
+/// si la hubiera pedido una ventana: cuenta como trabajo del servidor
+/// (`TrabajoServidor.acciones_servicio`), la vista Servicios la ve en
+/// `AccionesServicio{lista}` y nadie puede lanzar otra sobre el mismo objetivo
+/// mientras dure. La clave es `(id de su conexión de la puerta, id propio)`: el
+/// id de la conexión sale del mismo contador que el de las ventanas, así que
+/// no choca con ninguna. La deliberación que la autoriza la custodia el ciclo
+/// de vida de las peticiones, no esta anotación.
+///
+/// Se mira «ocupado» y se inserta bajo el mismo bloqueo (T27) y el cambio se
+/// difunde antes de su efecto (T40). Quien la anota la retira con
+/// [`retirar_accion_de_agente`] en todas las ramas.
+pub(super) async fn registrar_accion_de_agente(
+    estado: &Arc<Mutex<EstadoServidor>>,
+    clave: ClaveServicio,
+    info: InfoAccion,
+    espera_seg: u64,
+    cancelar: tokio_util::sync::CancellationToken,
+) -> Result<(), RechazoAccion> {
+    {
+        let mut estado_bloqueado = estado.lock().await;
+        if estado_bloqueado.apagando {
+            return Err(RechazoAccion::Apagando);
+        }
+        if hay_accion_en_curso(&estado_bloqueado, info.host_id, &info.objetivo) {
+            return Err(RechazoAccion::Ocupado);
+        }
+        estado_bloqueado.vacio_desde = None;
+        estado_bloqueado.servicios.acciones.insert(
+            clave,
+            AccionEnCurso {
+                solicitante: clave.0,
+                info,
+                espera_seg,
+                desde: Instant::now(),
+                deliberacion: None,
+                cancelar,
+            },
+        );
+    }
+    difundir_acciones(estado).await;
+    Ok(())
+}
+
+/// Retira la acción de un agente y difunde la lista. Si ya no estaba (el
+/// apagado la vació), no hace nada.
+pub(super) async fn retirar_accion_de_agente(
+    estado: &Arc<Mutex<EstadoServidor>>,
+    clave: ClaveServicio,
+) {
+    let quitada = estado
+        .lock()
+        .await
+        .servicios
+        .acciones
+        .remove(&clave)
+        .is_some();
+    if quitada {
+        difundir_acciones(estado).await;
+    }
 }
 
 /// ¿La petición pertenece al rango de la vista Servicios?
@@ -1274,7 +1361,7 @@ async fn comprobacion_propia(
 
 /// La comprobación de configuración que toca antes de una acción (§7.5): la
 /// propia sustituye a la conocida.
-async fn comprobacion_de(
+pub(super) async fn comprobacion_de(
     estado: &Arc<Mutex<EstadoServidor>>,
     host_id: i64,
     objetivo: &Objetivo,
@@ -1295,7 +1382,7 @@ async fn comprobacion_de(
 
 /// ¿La acción es posible en ese tipo de objetivo? (El estado no se mira en el
 /// servidor, §7.11; esto es solo coherencia del protocolo.)
-fn accion_valida(tipo: TipoObjetivo, accion: Accion) -> bool {
+pub(super) fn accion_valida(tipo: TipoObjetivo, accion: Accion) -> bool {
     match tipo {
         TipoObjetivo::Timer => accion == Accion::Lanzar,
         TipoObjetivo::Unidad => accion != Accion::Lanzar,
@@ -1548,68 +1635,22 @@ async fn ejecutar_accion(
     espera_seg: u64,
     cancelar: tokio_util::sync::CancellationToken,
 ) {
-    // El plazo total de una acción es `espera_seg + 30 s` e incluye la
-    // comprobación de configuración (que dentro del script tiene sus 20 s).
-    // La conexión no entra en ese plazo: los diálogos de huella, frase o
-    // contraseña no tienen plazo (regla del proyecto).
-    let plazo = Duration::from_secs(espera_seg + nucleo::limites::MARGEN_ACCION_SEG);
     let resultado = match tomar_conexion(&estado, cliente_id, &host).await {
         Ok(tomada) => {
-            let limite = tokio::time::Instant::now() + plazo;
-            let privilegio = estado.lock().await.servicios.privilegio(host.id);
-            let comando = nucleo::orden::comando(&suborden, privilegio);
-            let restante = plazo.max(Duration::from_millis(500));
-            let mut eventos = lanzar_canal(
-                tomada.handle.clone(),
-                comando,
+            let fin = correr_accion(
+                &estado,
+                (cliente_id, peticion_id),
+                &tomada,
+                &host,
+                &suborden,
                 sudo,
-                Some(restante),
-                Some(cancelar.clone()),
-                true,
-            );
-            let mut salida = SalidaCanal::default();
-            let mut pendiente = Vec::new();
-            let fin = loop {
-                if cancelar.is_cancelled() {
-                    break None;
-                }
-                match tokio::time::timeout_at(limite, eventos.recv()).await {
-                    Err(_) => {
-                        salida.tiempo = true;
-                        break Some(None);
-                    }
-                    Ok(None) => {
-                        salida.tiempo = true;
-                        break Some(None);
-                    }
-                    Ok(Some(EventoCanal::Stdout(datos))) => {
-                        salida.anadir(&datos, true, TOPE_ACCION);
-                        // Las fases que canta el script se difunden en vivo.
-                        for linea in extraer_lineas(&mut pendiente, &datos) {
-                            if let Some(fase) = nucleo::lectura::fase(&linea) {
-                                actualizar_fase(&estado, cliente_id, peticion_id, fase).await;
-                            }
-                        }
-                    }
-                    Ok(Some(EventoCanal::Stderr(datos))) => {
-                        salida.anadir(&datos, false, TOPE_ACCION);
-                    }
-                    Ok(Some(EventoCanal::Fin(desenlace))) => {
-                        salida.aplicar_fin(desenlace);
-                        break Some(Some(salida));
-                    }
-                }
-            };
+                espera_seg,
+                &cancelar,
+            )
+            .await;
             // Se suelta la conexión por identidad en todas las ramas (T34).
             tomada.soltar().await;
-            match fin {
-                None => None,
-                Some(None) => Some(Err(format!(
-                    "sin respuesta de «{}»; la orden puede seguir en el host",
-                    host.nombre
-                ))),
-                Some(Some(salida)) => Some(resultado_de_salida(&salida, &suborden)),
-            }
+            fin
         }
         Err(motivo) => Some(Err(motivo)),
     };
@@ -1619,6 +1660,87 @@ async fn ejecutar_accion(
         return;
     };
     terminar_accion(&estado, cliente_id, peticion_id, resultado).await;
+}
+
+/// Corre la suborden de una acción sobre una conexión que ya tiene quien
+/// llama (la vista la toma con sus diálogos; la puerta de los agentes, sin
+/// ellos), siguiendo las fases que canta el script (se difunden con la clave
+/// de la acción en `servicios.acciones`) y hasta el plazo de la acción.
+///
+/// El plazo total de una acción es `espera_seg + 30 s` e incluye la
+/// comprobación de configuración (que dentro del script tiene sus 20 s). La
+/// conexión no entra en ese plazo: los diálogos de huella, frase o contraseña
+/// no tienen plazo (regla del proyecto). No suelta la conexión.
+///
+/// Devuelve `None` si la cancelaron antes de que el script hablara (el efecto
+/// puede haber llegado al host), `Some(Err)` si el host no respondió a tiempo y
+/// `Some(Ok)` con lo que dijo el script (también si lo cortó una cancelación a
+/// medias: quien llama mira su token).
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn correr_accion(
+    estado: &Arc<Mutex<EstadoServidor>>,
+    clave: ClaveServicio,
+    tomada: &ConexionTomada,
+    host: &Host,
+    suborden: &nucleo::orden::Suborden,
+    sudo: Option<Secreto>,
+    espera_seg: u64,
+    cancelar: &tokio_util::sync::CancellationToken,
+) -> Option<Result<ResultadoServicio, String>> {
+    let plazo = Duration::from_secs(espera_seg + nucleo::limites::MARGEN_ACCION_SEG);
+    let limite = tokio::time::Instant::now() + plazo;
+    let privilegio = estado.lock().await.servicios.privilegio(host.id);
+    let comando = nucleo::orden::comando(suborden, privilegio);
+    let restante = plazo.max(Duration::from_millis(500));
+    let mut eventos = lanzar_canal(
+        tomada.handle.clone(),
+        comando,
+        sudo,
+        Some(restante),
+        Some(cancelar.clone()),
+        true,
+    );
+    let mut salida = SalidaCanal::default();
+    let mut pendiente = Vec::new();
+    let fin = loop {
+        if cancelar.is_cancelled() {
+            break None;
+        }
+        match tokio::time::timeout_at(limite, eventos.recv()).await {
+            Err(_) => {
+                salida.tiempo = true;
+                break Some(None);
+            }
+            Ok(None) => {
+                salida.tiempo = true;
+                break Some(None);
+            }
+            Ok(Some(EventoCanal::Stdout(datos))) => {
+                salida.anadir(&datos, true, TOPE_ACCION);
+                // Las fases que canta el script se difunden en vivo.
+                for linea in extraer_lineas(&mut pendiente, &datos) {
+                    if let Some(fase) = nucleo::lectura::fase(&linea) {
+                        actualizar_fase(estado, clave.0, clave.1, fase).await;
+                    }
+                }
+            }
+            Ok(Some(EventoCanal::Stderr(datos))) => {
+                salida.anadir(&datos, false, TOPE_ACCION);
+            }
+            Ok(Some(EventoCanal::Fin(desenlace))) => {
+                salida.aplicar_fin(desenlace);
+                break Some(Some(salida));
+            }
+        }
+    };
+    match fin {
+        None => None,
+        Some(None) => Some(Err(format!(
+            "sin respuesta de «{}»; la orden puede seguir en el host",
+            host.nombre
+        ))),
+        Some(Some(salida)) => Some(resultado_de_salida(&salida, suborden)),
+    }
 }
 
 /// El objetivo y la acción de una acción en curso, para interpretar la salida.

@@ -3309,6 +3309,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.0",
  "shell-escape",
+ "similar",
  "ssh-key",
  "subtle",
  "tempfile",

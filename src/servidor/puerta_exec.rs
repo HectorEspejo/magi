@@ -17,6 +17,15 @@
 //!   escapados. El plazo de `ejecutar` también para el proceso EN EL HOST
 //!   (`timeout -k 2`, o, en un host sin un `timeout` que sirva, un vigilante de
 //!   `sh` dentro de `agentes.sh`): lo que vence sale con 124.
+//! - **`ejecutar` con sudo** (`ejecutar_con_sudo`, tras la aprobación de la
+//!   persona) y lo que necesita `escribir_fichero` con sudo (`probar_sudo`,
+//!   `comprobar_escribible`, `correr_escribir`): subórdenes de `agentes.sh` que
+//!   reciben la contraseña de sudo DESPUÉS del script, por la entrada estándar
+//!   del `exec` y nunca en la línea de órdenes ni en el entorno. Para eso van con
+//!   otro arranque (`ARRANQUE_CON_ENTRADA`) que lee el script solo hasta su marca
+//!   y deja el resto de la entrada, la contraseña, para el script. Se valida con
+//!   `sudo_validar` UNA vez antes de ejecutar nada: una contraseña mala no
+//!   ejecuta ni reintenta.
 //! - **`servicios`** usa `servicios.sh` y la lógica de la Fase 13 (órdenes,
 //!   lectura y límites del núcleo) con la conexión de la puerta, sin sudo con
 //!   contraseña (en *mirar* nunca se pide: la contraseña es siempre `None`).
@@ -47,14 +56,17 @@ use tracing::debug;
 
 use magi_nucleo::flota::{aplicar_metricas, comando_de_sondeo, evaluar, parsear, EstadoFlota};
 use magi_nucleo::servicios as nucleo;
-use magi_nucleo::terminal::tmux::ARRANQUE;
+use magi_nucleo::terminal::tmux::{linea_de_exec, ARRANQUE};
+use zeroize::Zeroizing;
 
 use crate::agentes::herramientas::{ErrorPuerta, PeticionRemota, RespuestaHerramienta};
 use crate::agentes::ordenes_lectura::es_orden_de_lectura;
+use crate::agentes::peticiones::NecesidadSudo;
 use crate::agentes::protocolo::CodigoError;
 use crate::agentes::salida::{salida_para_agente, Origen, SalidaParaAgente};
 use crate::conexion::cliente::Cliente;
 use crate::modelo::{servicios_de, Host, Sondeo};
+use crate::protocolo::Secreto;
 
 use super::conexiones::{ConexionTomada, UsoCanal};
 use super::puerta_herramientas::{
@@ -71,6 +83,18 @@ pub const SCRIPT_AGENTES: &str = include_str!("../../crates/magi-nucleo/scripts/
 
 /// Lo que ve el script en `$0`.
 const PROGRAMA: &str = "magi-agentes";
+
+/// El arranque de las subórdenes que reciben la contraseña de sudo después del
+/// script (`sudo_validar`, `ejecutar_sudo` y `escribir`). A diferencia de
+/// `ARRANQUE` (que hace `cat` hasta el fin de la entrada, y se llevaría la
+/// contraseña con el script), lee línea a línea hasta la marca `#MAGI-FIN` y
+/// deja el resto de la entrada sin leer: `read` no pasa de su línea en una
+/// tubería. Sale con 70, sin ejecutar nada, si la entrada acaba sin la marca.
+/// El salto de línea se obtiene con `printf` para no meter uno suelto en la
+/// línea de órdenes del `exec`.
+pub const ARRANQUE_CON_ENTRADA: &str = "N=$(printf '\\nx'); N=${N%x}; S=; \
+while IFS= read -r L || [ -n \"$L\" ]; do S=$S$L$N; [ \"$L\" = '#MAGI-FIN' ] && break; done; \
+case $S in *\"#MAGI-FIN$N\") eval \"$S\" ;; *) exit 70 ;; esac";
 
 /// Lo que se guarda de cada flujo de una orden (stdout y stderr por separado).
 const TOPE_FLUJO: usize = 4 * 1024 * 1024;
@@ -256,22 +280,44 @@ impl Drop for CanalVigilado {
     }
 }
 
+/// Qué va por la entrada estándar del `exec` además del script.
+#[derive(Clone, Copy)]
+pub(super) enum EntradaScript<'a> {
+    /// Solo el script, con el arranque de siempre (que lo lee entero): la orden
+    /// no recibe nada por su entrada estándar.
+    Ninguna,
+    /// El script y, tras su marca, la contraseña de sudo si la hay (una sola
+    /// línea), con `ARRANQUE_CON_ENTRADA`. Con `None` no se manda ninguna línea,
+    /// pero el arranque es el mismo.
+    Clave(Option<&'a Secreto>),
+}
+
 /// Qué se ejecuta en el canal.
 enum OrdenCanal<'a> {
     /// `agentes.sh`: los argumentos completos (`sh -c <arranque> magi-agentes
-    /// <suborden> <datos…>`) y el script por la entrada estándar.
-    Script(&'a [String]),
+    /// <suborden> <datos…>`) y el script por la entrada estándar. Con
+    /// `EntradaScript::Clave`, los argumentos llevan `ARRANQUE_CON_ENTRADA`.
+    Script(&'a [String], EntradaScript<'a>),
     /// Una línea de órdenes tal cual, sin entrada estándar (el sondeo de
     /// Flota, que ya viene entrecomillada por el núcleo).
     Linea(&'a str),
 }
 
-/// Los argumentos de una suborden de `agentes.sh`.
-fn argumentos_de_script(suborden: &str, datos: &[String]) -> Vec<String> {
+/// Los argumentos de una suborden de `agentes.sh`: con el arranque que el script
+/// pide según la entrada que lleve.
+fn argumentos_de_script(
+    suborden: &str,
+    datos: &[String],
+    entrada: EntradaScript<'_>,
+) -> Vec<String> {
+    let arranque = match entrada {
+        EntradaScript::Ninguna => ARRANQUE,
+        EntradaScript::Clave(_) => ARRANQUE_CON_ENTRADA,
+    };
     let mut argumentos = vec![
         "sh".to_string(),
         "-c".to_string(),
-        ARRANQUE.to_string(),
+        arranque.to_string(),
         PROGRAMA.to_string(),
         suborden.to_string(),
     ];
@@ -319,10 +365,13 @@ async fn ejecutar_en_canal(
 
 async fn lanzar(canal: &mut Channel<Msg>, orden: &OrdenCanal<'_>) -> Result<(), FalloCanal> {
     match orden {
-        OrdenCanal::Script(argumentos) => {
+        OrdenCanal::Script(argumentos, EntradaScript::Ninguna) => {
             lanzar_exec_con_entrada(canal, argumentos, Some(SCRIPT_AGENTES))
                 .await
                 .map_err(|_| FalloCanal::SinEntrada)
+        }
+        OrdenCanal::Script(argumentos, EntradaScript::Clave(clave)) => {
+            lanzar_con_clave(canal, argumentos, *clave).await
         }
         OrdenCanal::Linea(linea) => {
             canal
@@ -333,6 +382,40 @@ async fn lanzar(canal: &mut Channel<Msg>, orden: &OrdenCanal<'_>) -> Result<(), 
             Ok(())
         }
     }
+}
+
+/// Lanza el `exec` con el script por la entrada estándar y, tras él, la
+/// contraseña de sudo (una línea) si la hay; después, el fin de la entrada. El
+/// script acaba siempre en salto de línea (el arranque lee por líneas). La
+/// contraseña se construye en un `Zeroizing` y no se escribe en ningún log; la
+/// copia que pasa al canal no se puede borrar de lo que ya tenga la red.
+async fn lanzar_con_clave(
+    canal: &mut Channel<Msg>,
+    argumentos: &[String],
+    clave: Option<&Secreto>,
+) -> Result<(), FalloCanal> {
+    canal
+        .exec(true, linea_de_exec(argumentos).into_bytes())
+        .await
+        .map_err(|_| FalloCanal::SinEntrada)?;
+    let mut script = SCRIPT_AGENTES.as_bytes().to_vec();
+    if !script.ends_with(b"\n") {
+        script.push(b'\n');
+    }
+    canal
+        .data_bytes(script)
+        .await
+        .map_err(|_| FalloCanal::SinEntrada)?;
+    if let Some(clave) = clave {
+        let mut linea = Zeroizing::new(Vec::with_capacity(clave.como_str().len() + 1));
+        linea.extend_from_slice(clave.como_str().as_bytes());
+        linea.push(b'\n');
+        let escrito = canal.data_bytes(linea.to_vec()).await;
+        drop(linea);
+        escrito.map_err(|_| FalloCanal::SinEntrada)?;
+    }
+    let _ = canal.eof().await;
+    Ok(())
 }
 
 /// Lee el canal hasta su cierre: stdout y stderr por separado, con tope, y el
@@ -415,13 +498,46 @@ pub(super) async fn ejecutar_texto(
     plazo: Duration,
 ) -> Resultado {
     let segundos = plazo_en_segundos(plazo);
-    let argumentos = argumentos_de_script("ejecutar", &[segundos.to_string(), orden.to_string()]);
+    let argumentos = argumentos_de_script(
+        "ejecutar",
+        &[segundos.to_string(), orden.to_string()],
+        EntradaScript::Ninguna,
+    );
     let tomada = tomar_conexion(estado, peticion, UsoCanal::Subsistema).await?;
-    let inicio = Instant::now();
-    let limite = inicio + Duration::from_secs(segundos) + MARGEN_PLAZO_REMOTO;
-    let resultado =
-        ejecutar_en_canal(&tomada.handle, OrdenCanal::Script(&argumentos), limite).await;
+    let resultado = correr_orden(
+        &tomada,
+        peticion,
+        &argumentos,
+        EntradaScript::Ninguna,
+        segundos,
+        MARGEN_PLAZO_REMOTO,
+    )
+    .await;
     tomada.soltar().await;
+    resultado
+}
+
+/// Corre una orden del agente (`ejecutar` o `ejecutar_sudo`) en la conexión
+/// tomada de quien llama (que la suelta ella) y arma la respuesta. Un código
+/// distinto de 0 no es un error de la herramienta: la orden terminó. Lo son el
+/// plazo vencido (124 con el plazo cumplido, o el canal sin cerrar a tiempo) y
+/// el canal cortado sin código de salida.
+async fn correr_orden(
+    tomada: &ConexionTomada,
+    peticion: &PeticionRemota,
+    argumentos: &[String],
+    entrada: EntradaScript<'_>,
+    segundos: u64,
+    margen: Duration,
+) -> Resultado {
+    let inicio = Instant::now();
+    let limite = inicio + Duration::from_secs(segundos) + margen;
+    let resultado = ejecutar_en_canal(
+        &tomada.handle,
+        OrdenCanal::Script(argumentos, entrada),
+        limite,
+    )
+    .await;
     let duracion = inicio.elapsed();
     let captura = resultado.map_err(|fallo| fallo.como_error(&mensaje_plazo_orden(segundos)))?;
 
@@ -519,6 +635,271 @@ fn armar_respuesta_de_orden(
         codigo_salida: codigo,
         tapados,
     }
+}
+
+// --------------------------------------------------------------------- sudo
+
+/// Códigos de `agentes.sh` de las subórdenes con sudo.
+const SALIDA_CLAVE_RECHAZADA: i32 = 80;
+const SALIDA_SUDO_FALLO: i32 = 81;
+/// Los de `escribir`: `install` o `mv` fallaron (el original queda como estaba).
+pub(super) const SALIDA_FALLO_INSTALL: i32 = 82;
+pub(super) const SALIDA_FALLO_MV: i32 = 83;
+/// Lo instalado junto al destino no tiene el SHA-256 de lo que MAGI subió (el
+/// temporal es del usuario de la conexión: alguien lo cambió), o el host no
+/// tiene con qué comprobarlo: nada se puso en su sitio.
+pub(super) const SALIDA_HASH_DISTINTO: i32 = 84;
+pub(super) const SALIDA_SIN_HASH: i32 = 85;
+/// Argumento inválido (no debería pasar: Rust ya validó lo mismo).
+const SALIDA_USO: i32 = 64;
+
+/// Lo que cuesta, en el host, probar la contraseña con `sudo -S -p '' -v`.
+const PLAZO_VALIDAR_SUDO: Duration = Duration::from_secs(10);
+
+/// Plazo de las pruebas cortas (`sudo_n`, `escribible`): el script ya acota su
+/// `sudo` a 10 s; esto cubre la red, el canal y el arranque.
+const PLAZO_PRUEBA_CORTA: Duration = Duration::from_secs(25);
+
+/// Plazo de `escribir` por entero: el script acota cada orden con sudo a 30 s
+/// (validar, `install`, `mv` y, si algo falla, `rm`).
+pub(super) const PLAZO_ESCRIBIR: Duration = Duration::from_secs(130);
+
+/// Tope de la contraseña de sudo que se manda al host: una línea corta.
+const MAX_CLAVE_BYTES: usize = 1024;
+
+/// La contraseña de sudo viaja como una sola línea por la entrada estándar: sin
+/// saltos de línea ni NUL (partirían la línea o la cortarían) y de tamaño
+/// razonable. La persona la teclea en un diálogo, así que esto solo frena un
+/// cliente que mande otra cosa.
+fn comprobar_clave(clave: Option<&Secreto>) -> Result<(), ErrorPuerta> {
+    let Some(clave) = clave else {
+        return Ok(());
+    };
+    let texto = clave.como_str();
+    if texto.len() > MAX_CLAVE_BYTES || texto.contains(['\n', '\r', '\0']) {
+        return Err(ErrorPuerta::nuevo(
+            CodigoError::PeticionInvalida,
+            "La contraseña de sudo no es válida para MAGI (lleva saltos de línea o es demasiado larga). \
+             No se ejecutó nada.",
+        ));
+    }
+    Ok(())
+}
+
+/// El error de un código de salida de las subórdenes con sudo, con mensajes
+/// constantes (nada del host, y nunca la contraseña).
+pub(super) fn error_de_sudo(codigo: i32) -> ErrorPuerta {
+    match codigo {
+        SALIDA_NECESITA_SUDO => ErrorPuerta::nuevo(
+            CodigoError::NecesitaSudo,
+            "sudo pide ahora una contraseña y MAGI no la tiene. No se ejecutó nada: la persona tiene \
+             que aprobar la petición otra vez, dando la contraseña de sudo.",
+        ),
+        SALIDA_CLAVE_RECHAZADA => ErrorPuerta::nuevo(
+            CodigoError::FalloRemoto,
+            "sudo rechazó la contraseña que dio la persona. No se ejecutó nada y MAGI no reintenta: \
+             avisa a la persona.",
+        ),
+        SALIDA_SIN_PERMISO => ErrorPuerta::nuevo(
+            CodigoError::SinPermisoEnHost,
+            "sudo no deja al usuario con el que MAGI entra en ese host hacer eso (no está en sudoers \
+             o no puede ejecutar ese comando). No se ejecutó nada.",
+        ),
+        SALIDA_SIN_HERRAMIENTA => ErrorPuerta::nuevo(
+            CodigoError::SinPermisoEnHost,
+            "El host no tiene sudo (o le falta alguna herramienta que MAGI necesita para usarlo), así \
+             que no se puede hacer eso con privilegios. No se ejecutó nada.",
+        ),
+        SALIDA_SUDO_FALLO => ErrorPuerta::nuevo(
+            CodigoError::FalloRemoto,
+            "sudo falló en el host por una causa que MAGI no reconoce. No se ejecutó nada.",
+        ),
+        SALIDA_PLAZO | SALIDA_PLAZO_KILL => ErrorPuerta::nuevo(
+            CodigoError::PlazoAgotado,
+            "El host tardó demasiado en responder a sudo. Prueba más tarde.",
+        ),
+        SALIDA_SIN_SCRIPT => ErrorPuerta::nuevo(CodigoError::FalloRemoto, MENSAJE_SIN_SCRIPT),
+        SALIDA_USO => ErrorPuerta::nuevo(
+            CodigoError::FalloRemoto,
+            "El host no aceptó los argumentos que MAGI le mandó. No se ejecutó nada.",
+        ),
+        _ => ErrorPuerta::nuevo(
+            CodigoError::FalloRemoto,
+            "El host devolvió un fallo al usar sudo. Avisa a la persona.",
+        ),
+    }
+}
+
+/// Corre una suborden de `agentes.sh` que no ejecuta órdenes del agente (sus
+/// códigos de salida son los del script) en la conexión tomada de quien llama, y
+/// devuelve su código. `None` si el canal se cerró sin decirlo: una caída, nunca
+/// «terminada». El plazo cubre la apertura, el envío y la lectura.
+async fn correr_suborden(
+    tomada: &ConexionTomada,
+    suborden: &str,
+    datos: &[String],
+    entrada: EntradaScript<'_>,
+    plazo: Duration,
+) -> Result<Option<i32>, ErrorPuerta> {
+    let argumentos = argumentos_de_script(suborden, datos, entrada);
+    let limite = Instant::now() + plazo;
+    let captura = ejecutar_en_canal(
+        &tomada.handle,
+        OrdenCanal::Script(&argumentos, entrada),
+        limite,
+    )
+    .await
+    .map_err(|fallo| {
+        fallo.como_error("El host no respondió a tiempo a esa operación. Prueba más tarde.")
+    })?;
+    Ok(captura.codigo_final())
+}
+
+/// `sudo -n true` en el host: ¿hará falta la contraseña? Con el código del script:
+/// 0 vale sin contraseña (`SinClave`) y 77 hace falta (`ConClave`); lo demás
+/// (sin sudo, sudo no deja, plazo…) es un error con su mensaje. Nunca pide ni
+/// manda una contraseña.
+pub(super) async fn probar_sudo(
+    estado: &Estado,
+    peticion: &PeticionRemota,
+) -> Result<NecesidadSudo, ErrorPuerta> {
+    let tomada = tomar_conexion(estado, peticion, UsoCanal::Subsistema).await?;
+    let resultado = correr_suborden(
+        &tomada,
+        "sudo_n",
+        &[],
+        EntradaScript::Ninguna,
+        PLAZO_PRUEBA_CORTA,
+    )
+    .await;
+    tomada.soltar().await;
+    match resultado? {
+        Some(0) => Ok(NecesidadSudo::SinClave),
+        Some(SALIDA_NECESITA_SUDO) => Ok(NecesidadSudo::ConClave),
+        Some(codigo) => Err(error_de_sudo(codigo)),
+        None => Err(ErrorPuerta::nuevo(
+            CodigoError::HostInalcanzable,
+            MENSAJE_INALCANZABLE,
+        )),
+    }
+}
+
+/// ¿Puede el usuario de la conexión crear y renombrar ficheros en el
+/// directorio? Lo dice el propio host (`test -w` y `-x`: cuenta los grupos, las
+/// ACL y los sistemas de ficheros de solo lectura). `Ok(None)` si no se pudo
+/// preguntar: quien llama decide qué hacer en la duda.
+pub(super) async fn comprobar_escribible(
+    estado: &Estado,
+    peticion: &PeticionRemota,
+    directorio: &str,
+) -> Result<Option<bool>, ErrorPuerta> {
+    let tomada = tomar_conexion(estado, peticion, UsoCanal::Subsistema).await?;
+    let resultado = correr_suborden(
+        &tomada,
+        "escribible",
+        &[directorio.to_string()],
+        EntradaScript::Ninguna,
+        PLAZO_PRUEBA_CORTA,
+    )
+    .await;
+    tomada.soltar().await;
+    Ok(match resultado? {
+        Some(0) => Some(true),
+        Some(1) => Some(false),
+        _ => None,
+    })
+}
+
+/// `agentes.sh escribir`: con la contraseña de sudo (si hace falta) tras el
+/// script. Devuelve el código de salida del script (0: escrito); el que llama
+/// traduce los de `escribir` (66, 82 y 83 además de los de sudo). Una
+/// contraseña mala sale con 80 sin tocar nada.
+pub(super) async fn correr_escribir(
+    estado: &Estado,
+    peticion: &PeticionRemota,
+    datos: &[String],
+    clave: Option<&Secreto>,
+) -> Result<Option<i32>, ErrorPuerta> {
+    comprobar_clave(clave)?;
+    let tomada = tomar_conexion(estado, peticion, UsoCanal::Subsistema).await?;
+    let resultado = correr_suborden(
+        &tomada,
+        "escribir",
+        datos,
+        EntradaScript::Clave(clave),
+        PLAZO_ESCRIBIR,
+    )
+    .await;
+    tomada.soltar().await;
+    resultado
+}
+
+/// El que `ejecutar` con sudo no admite: lo que MAGI no acepta como argumentos
+/// de una orden con sudo.
+fn argv_invalido(mensaje: &str) -> ErrorPuerta {
+    ErrorPuerta::nuevo(CodigoError::PeticionInvalida, mensaje)
+}
+
+/// `ejecutar` con sudo, ya aprobado: la orden es una lista de argumentos y va a
+/// `sudo -S -p '' -- <orden> <argumentos>` (nunca `sudo sh -c`), con `timeout`
+/// por fuera y `LC_ALL=C`, y la contraseña, si hace falta, por la entrada
+/// estándar tras el script. Antes se prueba la contraseña UNA vez
+/// (`sudo_validar`): si sudo la rechaza no se ejecuta nada ni se reintenta. Un
+/// plazo de 1 a 600 s cubre la red, el canal y la orden (la prueba de la
+/// contraseña va aparte, con sus 10 s).
+pub(super) async fn ejecutar_con_sudo(
+    estado: &Estado,
+    peticion: &PeticionRemota,
+    argv: &[String],
+    plazo: Duration,
+    clave: Option<&Secreto>,
+) -> Resultado {
+    if argv.is_empty()
+        || argv.first().is_none_or(String::is_empty)
+        || argv.iter().any(|argumento| argumento.contains('\0'))
+    {
+        return Err(argv_invalido(
+            "«argv» lleva de 1 a 64 argumentos, sin NUL y con la orden como primero.",
+        ));
+    }
+    comprobar_clave(clave)?;
+    let segundos = plazo_en_segundos(plazo);
+    let mut datos = vec![segundos.to_string()];
+    datos.extend(argv.iter().cloned());
+    let argumentos = argumentos_de_script("ejecutar_sudo", &datos, EntradaScript::Clave(clave));
+    let tomada = tomar_conexion(estado, peticion, UsoCanal::Subsistema).await?;
+    let resultado = async {
+        match correr_suborden(
+            &tomada,
+            "sudo_validar",
+            &[],
+            EntradaScript::Clave(clave),
+            PLAZO_VALIDAR_SUDO + PLAZO_PRUEBA_CORTA,
+        )
+        .await?
+        {
+            Some(0) => {}
+            Some(codigo) => return Err(error_de_sudo(codigo)),
+            None => {
+                return Err(ErrorPuerta::nuevo(
+                    CodigoError::HostInalcanzable,
+                    MENSAJE_INALCANZABLE,
+                ))
+            }
+        }
+        correr_orden(
+            &tomada,
+            peticion,
+            &argumentos,
+            EntradaScript::Clave(clave),
+            segundos,
+            MARGEN_PLAZO_REMOTO,
+        )
+        .await
+    }
+    .await;
+    tomada.soltar().await;
+    resultado
 }
 
 // --------------------------------------------------------------------- logs
@@ -724,11 +1105,15 @@ pub(super) async fn logs(
     if matches!(destino, ObjetivoLog::Contenedor(_)) {
         datos.push(motores);
     }
-    let argumentos = argumentos_de_script("logs", &datos);
+    let argumentos = argumentos_de_script("logs", &datos, EntradaScript::Ninguna);
     let tomada = tomar_conexion(estado, peticion, UsoCanal::Servicios).await?;
     let limite = Instant::now() + PLAZO_LOGS;
-    let resultado =
-        ejecutar_en_canal(&tomada.handle, OrdenCanal::Script(&argumentos), limite).await;
+    let resultado = ejecutar_en_canal(
+        &tomada.handle,
+        OrdenCanal::Script(&argumentos, EntradaScript::Ninguna),
+        limite,
+    )
+    .await;
     tomada.soltar().await;
     let captura = resultado.map_err(|fallo| {
         fallo.como_error(
@@ -1484,9 +1869,163 @@ mod pruebas {
         assert_eq!(SCRIPT_AGENTES.matches(MARCA_FIN).count(), 1);
     }
 
+    /// Ejecuta `sh -c <arranque> magi-agentes <argumentos>` con esa entrada y
+    /// devuelve (salida estándar, código).
+    fn correr_arranque(arranque: &str, argumentos: &[&str], entrada: &str) -> (String, i32) {
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+        let mut hijo = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(arranque)
+            .arg("magi-agentes")
+            .args(argumentos)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("lanzando sh");
+        let mut tuberia = hijo.stdin.take().expect("entrada");
+        let entrada = entrada.to_string();
+        let escritor = std::thread::spawn(move || {
+            let _ = tuberia.write_all(entrada.as_bytes());
+        });
+        let salida = hijo.wait_with_output().expect("esperando a sh");
+        let _ = escritor.join();
+        (
+            String::from_utf8_lossy(&salida.stdout).to_string(),
+            salida.status.code().unwrap_or(-1),
+        )
+    }
+
+    #[test]
+    fn el_arranque_con_entrada_deja_para_el_script_lo_que_va_tras_la_marca() {
+        // Un «script» que lee la primera línea de lo que queda y la enseña.
+        let script = "IFS= read -r CLAVE || CLAVE=\nprintf 'clave=[%s] arg=[%s]\\n' \"$CLAVE\" \"$1\"\n#MAGI-FIN\n";
+        let (salida, codigo) = correr_arranque(
+            ARRANQUE_CON_ENTRADA,
+            &["suborden"],
+            &format!("{script}la clave con \\ y espacios \n"),
+        );
+        assert_eq!(codigo, 0);
+        assert_eq!(
+            salida,
+            "clave=[la clave con \\ y espacios ] arg=[suborden]\n"
+        );
+        // Sin nada tras la marca, el script lee vacío.
+        let (salida, codigo) = correr_arranque(ARRANQUE_CON_ENTRADA, &["x"], script);
+        assert_eq!((salida.as_str(), codigo), ("clave=[] arg=[x]\n", 0));
+        // Solo lee la primera línea: lo demás no es suyo.
+        let script_dos = "IFS= read -r UNO || UNO=\nIFS= read -r DOS || DOS=\nprintf '%s|%s\\n' \"$UNO\" \"$DOS\"\n#MAGI-FIN\n";
+        let (salida, _) =
+            correr_arranque(ARRANQUE_CON_ENTRADA, &[], &format!("{script_dos}a\nb\n"));
+        assert_eq!(salida, "a|b\n");
+    }
+
+    #[test]
+    fn el_arranque_con_entrada_no_ejecuta_nada_si_el_script_no_llega_entero() {
+        let (salida, codigo) =
+            correr_arranque(ARRANQUE_CON_ENTRADA, &[], "echo ejecutado\n#MAGI-FI");
+        assert_eq!((salida.as_str(), codigo), ("", 70));
+        let (salida, codigo) = correr_arranque(ARRANQUE_CON_ENTRADA, &[], "echo ejecutado\n");
+        assert_eq!((salida.as_str(), codigo), ("", 70));
+        let (salida, codigo) = correr_arranque(ARRANQUE_CON_ENTRADA, &[], "");
+        assert_eq!((salida.as_str(), codigo), ("", 70));
+        // La marca en medio de una línea no cuenta: tiene que ser una línea entera.
+        let (salida, codigo) = correr_arranque(
+            ARRANQUE_CON_ENTRADA,
+            &[],
+            "echo uno # #MAGI-FIN\necho dos\n#MAGI-FIN\n",
+        );
+        assert_eq!((salida.as_str(), codigo), ("uno\ndos\n", 0));
+    }
+
+    #[test]
+    fn el_arranque_con_entrada_admite_una_marca_final_sin_salto_de_linea() {
+        let (salida, codigo) = correr_arranque(ARRANQUE_CON_ENTRADA, &[], "echo hecho\n#MAGI-FIN");
+        assert_eq!((salida.as_str(), codigo), ("hecho\n", 0));
+    }
+
+    #[test]
+    fn el_arranque_con_entrada_pasa_tal_cual_comillas_dolares_y_acentos_del_script() {
+        let script = "echo \"él dijo: 'hola' \\$HOME $((1+2))\"\n#MAGI-FIN\n";
+        let (salida, codigo) = correr_arranque(ARRANQUE_CON_ENTRADA, &[], script);
+        assert_eq!(codigo, 0);
+        assert_eq!(salida, "él dijo: 'hola' $HOME 3\n");
+    }
+
+    #[test]
+    fn los_argumentos_con_clave_llevan_el_arranque_que_no_se_lleva_la_contrasena() {
+        let clave = Secreto::nuevo("no-importa");
+        let argumentos =
+            argumentos_de_script("sudo_validar", &[], EntradaScript::Clave(Some(&clave)));
+        assert_eq!(
+            argumentos[..4],
+            ["sh", "-c", ARRANQUE_CON_ENTRADA, "magi-agentes"]
+        );
+        assert_eq!(argumentos[4..], ["sudo_validar"]);
+        // La línea de órdenes del host no lleva el script ni la contraseña, y
+        // cabe en una sola línea (el salto va escrito, no suelto).
+        let linea = linea_de_exec(&argumentos);
+        assert!(!linea.contains('\n'), "{linea}");
+        assert!(!linea.contains("no-importa"), "{linea}");
+        assert!(!linea.contains("hacer_escribir"), "{linea}");
+        assert!(linea.len() < 500, "{} bytes", linea.len());
+        // El de siempre sigue siendo el de siempre.
+        let normal = argumentos_de_script(
+            "ejecutar",
+            &["5".into(), "ls".into()],
+            EntradaScript::Ninguna,
+        );
+        assert_eq!(normal[2], ARRANQUE);
+    }
+
+    #[test]
+    fn la_contrasena_de_sudo_no_admite_saltos_de_linea_ni_nul_ni_tamanos_absurdos() {
+        assert!(comprobar_clave(None).is_ok());
+        assert!(comprobar_clave(Some(&Secreto::nuevo("una clave con espacios \\ y ñ"))).is_ok());
+        for mala in ["a\nb", "a\rb", "a\0b", &"x".repeat(MAX_CLAVE_BYTES + 1)] {
+            let error = comprobar_clave(Some(&Secreto::nuevo(mala))).unwrap_err();
+            assert_eq!(error.codigo, CodigoError::PeticionInvalida);
+            assert!(!error.mensaje.contains("a\nb"), "{}", error.mensaje);
+        }
+    }
+
+    #[test]
+    fn los_codigos_de_sudo_dan_su_error_sin_datos_del_inventario_ni_la_contrasena() {
+        let casos = [
+            (SALIDA_NECESITA_SUDO, CodigoError::NecesitaSudo),
+            (SALIDA_CLAVE_RECHAZADA, CodigoError::FalloRemoto),
+            (SALIDA_SIN_PERMISO, CodigoError::SinPermisoEnHost),
+            (SALIDA_SIN_HERRAMIENTA, CodigoError::SinPermisoEnHost),
+            (SALIDA_SUDO_FALLO, CodigoError::FalloRemoto),
+            (SALIDA_PLAZO, CodigoError::PlazoAgotado),
+            (SALIDA_PLAZO_KILL, CodigoError::PlazoAgotado),
+            (SALIDA_SIN_SCRIPT, CodigoError::FalloRemoto),
+            (SALIDA_USO, CodigoError::FalloRemoto),
+            (SALIDA_FALLO_INSTALL, CodigoError::FalloRemoto),
+            (SALIDA_FALLO_MV, CodigoError::FalloRemoto),
+            (SALIDA_HASH_DISTINTO, CodigoError::FalloRemoto),
+            (SALIDA_SIN_HASH, CodigoError::FalloRemoto),
+            (1, CodigoError::FalloRemoto),
+        ];
+        for (codigo, esperado) in casos {
+            let error = error_de_sudo(codigo);
+            // 82 y 83 los traduce `escribir_fichero` con su propio mensaje; aquí
+            // caen en el genérico.
+            assert_eq!(error.codigo, esperado, "código {codigo}");
+            for prohibido in ["192.0.2.", "/home/", "usuario@", "secreta"] {
+                assert!(!error.mensaje.contains(prohibido), "{}", error.mensaje);
+            }
+        }
+    }
+
     #[test]
     fn los_argumentos_del_script_llevan_el_arranque_y_los_datos_aparte() {
-        let argumentos = argumentos_de_script("ejecutar", &["60".to_string(), "uname -a".into()]);
+        let argumentos = argumentos_de_script(
+            "ejecutar",
+            &["60".to_string(), "uname -a".into()],
+            EntradaScript::Ninguna,
+        );
         assert_eq!(argumentos[..4], ["sh", "-c", ARRANQUE, "magi-agentes"]);
         assert_eq!(argumentos[4..], ["ejecutar", "60", "uname -a"]);
         // La línea de órdenes del host no lleva el script.

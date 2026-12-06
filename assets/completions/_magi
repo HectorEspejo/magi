@@ -657,6 +657,55 @@ esac
     ;;
 esac
 ;;
+(agentes)
+_arguments "${_arguments_options[@]}" : \
+'--json[Escribe la lista en JSON (agentes, permisos y peticiones, estas últimas null si no se pudo preguntar al servidor)]' \
+'-h[Print help (see more with '\''--help'\'')]' \
+'--help[Print help (see more with '\''--help'\'')]' \
+":: :_magi__subcmd__agentes_commands" \
+"*::: :->agentes" \
+&& ret=0
+
+    case $state in
+    (agentes)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:magi-agentes-command-$line[1]:"
+        case $line[1] in
+            (cortar)
+_arguments "${_arguments_options[@]}" : \
+'-h[Print help (see more with '\''--help'\'')]' \
+'--help[Print help (see more with '\''--help'\'')]' \
+&& ret=0
+;;
+(help)
+_arguments "${_arguments_options[@]}" : \
+":: :_magi__subcmd__agentes__subcmd__help_commands" \
+"*::: :->help" \
+&& ret=0
+
+    case $state in
+    (help)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:magi-agentes-help-command-$line[1]:"
+        case $line[1] in
+            (cortar)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(help)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+        esac
+    ;;
+esac
+;;
+        esac
+    ;;
+esac
+;;
 (autocompletado)
 _arguments "${_arguments_options[@]}" : \
 '-h[Print help]' \
@@ -934,6 +983,26 @@ _arguments "${_arguments_options[@]}" : \
     ;;
 esac
 ;;
+(agentes)
+_arguments "${_arguments_options[@]}" : \
+":: :_magi__subcmd__help__subcmd__agentes_commands" \
+"*::: :->agentes" \
+&& ret=0
+
+    case $state in
+    (agentes)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:magi-help-agentes-command-$line[1]:"
+        case $line[1] in
+            (cortar)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+        esac
+    ;;
+esac
+;;
 (autocompletado)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
@@ -976,6 +1045,7 @@ _magi_commands() {
 'termux:Utilidades de Termux\: la fila de teclas y un aviso de prueba' \
 'mcp:El servidor MCP de MAGI por stdio, para agentes de IA (lo arranca el agente)' \
 'agente:Usa los hosts de MAGI como un agente de IA, por la línea de órdenes' \
+'agentes:Fichas de los agentes de IA, permisos vigentes y peticiones pendientes; «cortar» es el freno de emergencia' \
 'autocompletado:Escribe el script de autocompletado de la shell en la salida estándar' \
 'man:Escribe la página man de MAGI en la salida estándar' \
 'help:Print this message or the help of the given subcommand(s)' \
@@ -1157,6 +1227,37 @@ _magi__subcmd__agente__subcmd__snippets_commands() {
     local commands; commands=()
     _describe -t commands 'magi agente snippets commands' commands "$@"
 }
+(( $+functions[_magi__subcmd__agentes_commands] )) ||
+_magi__subcmd__agentes_commands() {
+    local commands; commands=(
+'cortar:Corta todo\: retira los permisos vigentes y corta lo pendiente y lo que corre, sin pedir confirmación' \
+'help:Print this message or the help of the given subcommand(s)' \
+    )
+    _describe -t commands 'magi agentes commands' commands "$@"
+}
+(( $+functions[_magi__subcmd__agentes__subcmd__cortar_commands] )) ||
+_magi__subcmd__agentes__subcmd__cortar_commands() {
+    local commands; commands=()
+    _describe -t commands 'magi agentes cortar commands' commands "$@"
+}
+(( $+functions[_magi__subcmd__agentes__subcmd__help_commands] )) ||
+_magi__subcmd__agentes__subcmd__help_commands() {
+    local commands; commands=(
+'cortar:Corta todo\: retira los permisos vigentes y corta lo pendiente y lo que corre, sin pedir confirmación' \
+'help:Print this message or the help of the given subcommand(s)' \
+    )
+    _describe -t commands 'magi agentes help commands' commands "$@"
+}
+(( $+functions[_magi__subcmd__agentes__subcmd__help__subcmd__cortar_commands] )) ||
+_magi__subcmd__agentes__subcmd__help__subcmd__cortar_commands() {
+    local commands; commands=()
+    _describe -t commands 'magi agentes help cortar commands' commands "$@"
+}
+(( $+functions[_magi__subcmd__agentes__subcmd__help__subcmd__help_commands] )) ||
+_magi__subcmd__agentes__subcmd__help__subcmd__help_commands() {
+    local commands; commands=()
+    _describe -t commands 'magi agentes help help commands' commands "$@"
+}
 (( $+functions[_magi__subcmd__autocompletado_commands] )) ||
 _magi__subcmd__autocompletado_commands() {
     local commands; commands=()
@@ -1198,6 +1299,7 @@ _magi__subcmd__help_commands() {
 'termux:Utilidades de Termux\: la fila de teclas y un aviso de prueba' \
 'mcp:El servidor MCP de MAGI por stdio, para agentes de IA (lo arranca el agente)' \
 'agente:Usa los hosts de MAGI como un agente de IA, por la línea de órdenes' \
+'agentes:Fichas de los agentes de IA, permisos vigentes y peticiones pendientes; «cortar» es el freno de emergencia' \
 'autocompletado:Escribe el script de autocompletado de la shell en la salida estándar' \
 'man:Escribe la página man de MAGI en la salida estándar' \
 'help:Print this message or the help of the given subcommand(s)' \
@@ -1287,6 +1389,18 @@ _magi__subcmd__help__subcmd__agente__subcmd__snippet_commands() {
 _magi__subcmd__help__subcmd__agente__subcmd__snippets_commands() {
     local commands; commands=()
     _describe -t commands 'magi help agente snippets commands' commands "$@"
+}
+(( $+functions[_magi__subcmd__help__subcmd__agentes_commands] )) ||
+_magi__subcmd__help__subcmd__agentes_commands() {
+    local commands; commands=(
+'cortar:Corta todo\: retira los permisos vigentes y corta lo pendiente y lo que corre, sin pedir confirmación' \
+    )
+    _describe -t commands 'magi help agentes commands' commands "$@"
+}
+(( $+functions[_magi__subcmd__help__subcmd__agentes__subcmd__cortar_commands] )) ||
+_magi__subcmd__help__subcmd__agentes__subcmd__cortar_commands() {
+    local commands; commands=()
+    _describe -t commands 'magi help agentes cortar commands' commands "$@"
 }
 (( $+functions[_magi__subcmd__help__subcmd__autocompletado_commands] )) ||
 _magi__subcmd__help__subcmd__autocompletado_commands() {

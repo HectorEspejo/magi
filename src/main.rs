@@ -174,6 +174,35 @@ enum Comando {
         #[command(subcommand)]
         orden: magi::agentes::cli::OrdenAgente,
     },
+    /// Fichas de los agentes de IA, permisos vigentes y peticiones pendientes;
+    /// «cortar» es el freno de emergencia.
+    ///
+    /// Sin subórden, lista tres cosas: las fichas de los agentes (con el
+    /// prefijo de su clave, nunca la clave), los permisos vigentes con lo que
+    /// les falta para caducar y las peticiones que esperan tu aprobación o
+    /// corren ahora. Las fichas y los permisos se leen de este equipo; las
+    /// peticiones se piden al servidor de sesiones, sin arrancarlo nunca: si no
+    /// está en marcha dice «el servidor no está arrancado: sin peticiones que
+    /// mostrar» y no es un error. Las aprobaciones se dan en MAGI (F11), nunca
+    /// aquí.
+    ///
+    /// «magi agentes cortar» hace lo mismo que X en la vista Agentes, sin
+    /// pedir confirmación: retira todos los permisos vigentes y corta lo
+    /// pendiente y lo que corre. Solo quita acceso; no borra ninguna ficha.
+    ///
+    /// Ninguna de las dos habla con la puerta de los agentes ni usa la clave de
+    /// ningún agente. Códigos de salida: 0; 1 si no se pudo leer la base de
+    /// datos o, al listar, el servidor está en marcha y no contestó; «cortar»
+    /// sale con 1 solo si no pudo retirar los permisos.
+    #[command(args_conflicts_with_subcommands = true)]
+    Agentes {
+        #[command(subcommand)]
+        orden: Option<magi::agentes::cli_gestion::OrdenAgentes>,
+        /// Escribe la lista en JSON (agentes, permisos y peticiones, estas
+        /// últimas null si no se pudo preguntar al servidor).
+        #[arg(long)]
+        json: bool,
+    },
     /// Escribe el script de autocompletado de la shell en la salida estándar.
     Autocompletado {
         /// Shell del script: bash, zsh o fish.
@@ -458,6 +487,17 @@ fn main() -> anyhow::Result<()> {
                 .build()
                 .context("creando el runtime de tokio")?;
             let codigo = runtime.block_on(sesiones_cli(&rutas, json))?;
+            std::process::exit(codigo);
+        }
+        Some(Comando::Agentes { orden, json }) => {
+            // Por el socket de siempre y sin arrancar el servidor; nunca por la
+            // puerta de los agentes (Fase 18, §5.5).
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .context("creando el runtime de tokio")?;
+            let codigo =
+                runtime.block_on(magi::agentes::cli_gestion::ejecutar(&rutas, orden, json))?;
             std::process::exit(codigo);
         }
         Some(Comando::Llavero { comando }) => {

@@ -135,13 +135,13 @@ const PLAZO_TOTAL: Duration = Duration::from_secs(40);
 /// Abrir (o reabrir) el canal SFTP del host.
 const PLAZO_ABRIR: Duration = Duration::from_secs(20);
 /// Un `stat`, un `realpath` o un `opendir`.
-const PLAZO_METADATOS: Duration = Duration::from_secs(10);
+pub(super) const PLAZO_METADATOS: Duration = Duration::from_secs(10);
 /// Recorrer un directorio.
 const PLAZO_LISTADO: Duration = Duration::from_secs(10);
 /// Leer la ventana de un fichero.
-const PLAZO_LECTURA: Duration = Duration::from_secs(30);
+pub(super) const PLAZO_LECTURA: Duration = Duration::from_secs(30);
 /// Cerrar un manejador o un fichero.
-const PLAZO_CIERRE: Duration = Duration::from_secs(2);
+pub(super) const PLAZO_CIERRE: Duration = Duration::from_secs(2);
 /// Abrir un canal raw solo para listar un directorio (canal, subsistema y
 /// saludo).
 const PLAZO_ABRIR_RAW: Duration = Duration::from_secs(10);
@@ -179,7 +179,7 @@ const MENSAJE_PAQUETE_DESMEDIDO: &str = "El host mandó una respuesta SFTP desme
 // ----------------------------------------------------------- contexto y plazos
 
 /// Lo que se sabe de un fallo antes de convertirlo en error de la puerta.
-enum Fallo {
+pub(super) enum Fallo {
     /// La fase pasó su plazo.
     Plazo,
     /// El texto del error de SFTP o de la lectura (nunca llega al agente).
@@ -267,24 +267,30 @@ fn clasificar_fallo(fallo: &Fallo) -> (ErrorPuerta, Retirada) {
     (error, retirada)
 }
 
-/// El canal SFTP del host y el plazo total de la herramienta.
-struct Contexto<'a> {
-    estado: &'a Estado,
-    host_id: i64,
-    limite: Instant,
-    sesion: Arc<SftpSession>,
+/// El canal SFTP del host y el plazo total de la herramienta. Lo usa también
+/// `escribir_fichero` (`puerta_escritura`), con las mismas reglas de plazos y de
+/// retirada del canal.
+pub(super) struct Contexto<'a> {
+    pub(super) estado: &'a Estado,
+    pub(super) host_id: i64,
+    pub(super) limite: Instant,
+    pub(super) sesion: Arc<SftpSession>,
+    /// El directorio de inicio del usuario con el que MAGI entra en el host.
+    pub(super) inicio: String,
 }
 
 /// Lo que se saca del canal SFTP registrado del host además de la sesión.
-struct Auxiliares {
+pub(super) struct Auxiliares {
     /// El segundo canal (el del renombrador), con el canal raw si el host
     /// anuncia `posix-rename@openssh.com`.
-    renombrador: Arc<Renombrador>,
-    nombres: Arc<MapaNombres>,
+    pub(super) renombrador: Arc<Renombrador>,
+    pub(super) nombres: Arc<MapaNombres>,
     /// La conexión del canal: para abrir un canal raw solo para listar.
     conexion: Arc<Handle<Cliente>>,
     /// La marca de paquete desmedido del canal (se comparte con el raw nuevo).
     paquete_desmedido: Arc<AtomicBool>,
+    /// Usuario con el que autenticó la conexión y su uid en el host.
+    pub(super) uid_conexion: Option<u32>,
 }
 
 impl<'a> Contexto<'a> {
@@ -292,15 +298,18 @@ impl<'a> Contexto<'a> {
     /// acaba de fallar de una forma que no cambia sola no se vuelve a intentar
     /// durante unos segundos (`puerta_herramientas::TTL_FALLO`): el cerrojo del
     /// host no se mantiene ocupado por un agente que insiste.
-    async fn abrir(estado: &'a Estado, peticion: &PeticionRemota) -> Result<Self, ErrorPuerta> {
+    pub(super) async fn abrir(
+        estado: &'a Estado,
+        peticion: &PeticionRemota,
+    ) -> Result<Self, ErrorPuerta> {
         let host_id = peticion.host.id;
         if let Some(error) = fallo_reciente(estado, host_id).await {
             return Err(error);
         }
         let limite = Instant::now() + PLAZO_TOTAL;
         let apertura = sftp::asegurar(estado, host_id, peticion.puerta_id, ModoSftp::Comprobacion);
-        let sesion = match timeout_at(fase(limite, PLAZO_ABRIR), apertura).await {
-            Ok(Ok((sesion, _inicio))) => sesion,
+        let (sesion, inicio) = match timeout_at(fase(limite, PLAZO_ABRIR), apertura).await {
+            Ok(Ok((sesion, inicio))) => (sesion, inicio),
             Ok(Err(motivo)) => {
                 let error = error_de_apertura(&motivo);
                 recordar_fallo(estado, host_id, &error).await;
@@ -318,12 +327,13 @@ impl<'a> Contexto<'a> {
             host_id,
             limite,
             sesion,
+            inicio,
         })
     }
 
     /// Convierte un fallo en el error de la puerta y, si el canal se cayó o
     /// quedó atascado, lo retira para que el siguiente intento lo reabra.
-    async fn traducir(&self, fallo: Fallo) -> ErrorPuerta {
+    pub(super) async fn traducir(&self, fallo: Fallo) -> ErrorPuerta {
         let (mut error, retirada) = clasificar_fallo(&fallo);
         match retirada {
             Retirada::No => {}
@@ -343,7 +353,7 @@ impl<'a> Contexto<'a> {
     }
 
     /// Una fase de red con plazo y traducción de su error.
-    async fn fase<T, E: std::fmt::Display>(
+    pub(super) async fn fase<T, E: std::fmt::Display>(
         &self,
         maximo: Duration,
         futuro: impl Future<Output = Result<T, E>>,
@@ -356,7 +366,7 @@ impl<'a> Contexto<'a> {
 
     /// Pasa `~/…` a absoluta con el home del usuario remoto
     /// (`canonicalize(".")`). Una ruta absoluta se queda como está.
-    async fn ruta_absoluta(&self, ruta: &str) -> Result<String, ErrorPuerta> {
+    pub(super) async fn ruta_absoluta(&self, ruta: &str) -> Result<String, ErrorPuerta> {
         if ruta.starts_with('/') {
             return Ok(ruta.to_owned());
         }
@@ -380,7 +390,7 @@ impl<'a> Contexto<'a> {
 
     /// El canal raw, los nombres y la conexión del canal del host (nada si ya
     /// no está registrado).
-    async fn auxiliares(&self) -> Option<Auxiliares> {
+    pub(super) async fn auxiliares(&self) -> Option<Auxiliares> {
         let bloqueado = self.estado.lock().await;
         let canal = bloqueado.sftp.get(&self.host_id)?;
         if !Arc::ptr_eq(&canal.sesion, &self.sesion) {
@@ -391,7 +401,26 @@ impl<'a> Contexto<'a> {
             nombres: canal.nombres.clone(),
             conexion: canal.conexion.handle.clone(),
             paquete_desmedido: canal.paquete_desmedido.clone(),
+            uid_conexion: canal.uid_conexion,
         })
+    }
+
+    /// Una consulta que puede decir «no existe» sin ser un fallo: `Ok(None)`
+    /// cuando el host contesta `NoSuchFile`. Cualquier otro fallo o el plazo
+    /// se traducen como en el resto de fases.
+    pub(super) async fn consultar<T>(
+        &self,
+        maximo: Duration,
+        futuro: impl Future<Output = Result<T, ErrorSftp>>,
+    ) -> Result<Option<T>, ErrorPuerta> {
+        match timeout_at(fase(self.limite, maximo), futuro).await {
+            Ok(Ok(valor)) => Ok(Some(valor)),
+            Ok(Err(ErrorSftp::Status(estado))) if estado.status_code == StatusCode::NoSuchFile => {
+                Ok(None)
+            }
+            Ok(Err(error)) => Err(self.traducir(Fallo::Remoto(error.to_string())).await),
+            Err(_) => Err(self.traducir(Fallo::Plazo).await),
+        }
     }
 }
 
@@ -412,7 +441,7 @@ fn unir_home(home: &str, resto: &str) -> Option<String> {
 /// y compañía miran bits sueltos y toman un socket o un dispositivo de bloques
 /// por un directorio: aquí se compara el campo entero.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TipoRemoto {
+pub(super) enum TipoRemoto {
     Fichero,
     Directorio,
     Enlace,
@@ -422,7 +451,7 @@ enum TipoRemoto {
     Desconocido,
 }
 
-fn tipo_de(modo: Option<u32>) -> TipoRemoto {
+pub(super) fn tipo_de(modo: Option<u32>) -> TipoRemoto {
     let Some(modo) = modo else {
         return TipoRemoto::Desconocido;
     };
@@ -1112,6 +1141,24 @@ async fn leer_ventana(
         }
         Err(fallo) => Err(contexto.traducir(fallo).await),
     }
+}
+
+/// Los bytes de un fichero desde el principio, hasta `tope` (con el canal raw si
+/// lo hay: se piden al host exactamente esos bytes). Lo usa `escribir_fichero`
+/// para leer el fichero actual (y volver a leerlo antes de escribir).
+pub(super) async fn leer_hasta(
+    contexto: &Contexto<'_>,
+    real: &str,
+    tope: usize,
+) -> Result<Vec<u8>, ErrorPuerta> {
+    let auxiliares = contexto.auxiliares().await;
+    let con_raw = auxiliares.as_ref().and_then(|aux| {
+        aux.renombrador
+            .canal_raw()
+            .map(|raw| (&aux.renombrador, raw))
+    });
+    let ventana = leer_ventana(contexto, con_raw, real, 0, tope, 0).await?;
+    Ok(ventana.bytes)
 }
 
 /// Los bytes por el canal raw: `open`, `read` con lo que falta y `close`, con

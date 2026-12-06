@@ -37,12 +37,59 @@
 #       seguir), con <motores> en orden de preferencia («docker,podman»).
 #   Las dos prueban sin sudo y, solo si hace falta permiso, UNA vez con «sudo -n»
 #   (nunca piden contraseña).
+#   sudo_n
+#       ¿Vale «sudo -n true»? (Sin contraseña: nunca la pide.) Sale con 0 si vale
+#       (o si ya se es root), 77 si hace falta contraseña, 69 si sudo no deja a
+#       ese usuario, 78 si no hay sudo, 81 si falla por otra causa y 124 si pasó
+#       su plazo (10 s).
+#   escribible <directorio>
+#       Sale con 0 si el usuario de la conexión puede entrar en el directorio y
+#       crear y renombrar ficheros en él (test -d, -w y -x del propio host:
+#       cuenta los grupos, las ACL y los sistemas de ficheros de solo lectura) y
+#       con 1 si no.
+#   sudo_validar
+#       Lee la primera línea de lo que queda en la entrada estándar tras el
+#       script (la contraseña de sudo; vacía o sin línea = sin contraseña) y la
+#       prueba UNA sola vez con «sudo -S -p '' -v». Sale con 0 si vale (o si ya se
+#       es root), 80 si sudo la rechaza (sin reintentar), 77 si hace falta una y
+#       no se dio, 69 si sudo no deja a ese usuario, 78 si no hay sudo, 81 si
+#       falla por otra causa y 124 si pasó su plazo (10 s). No ejecuta nada más.
+#   ejecutar_sudo <plazo_seg> <orden> [<argumento>…]
+#       Como «ejecutar», pero la orden es una lista de argumentos (nunca texto
+#       para un shell): corre «sudo -S -p '' -- <orden> <argumentos>» bajo el
+#       mismo plazo, con LC_ALL=C y con «timeout» por fuera de sudo (o, sin un
+#       timeout que sirva, bajo el vigilante de «ejecutar»). Lee la contraseña
+#       como «sudo_validar» y se la da a sudo por su entrada estándar, nunca en
+#       una línea de órdenes ni en el entorno. Sale con el código de la orden
+#       (124 si venció el plazo). MAGI llama antes a «sudo_validar»: la
+#       contraseña mala nunca llega a ejecutar nada.
+#   escribir <temporal> <destino> <modo> <propietario> <grupo> <id> <sha256>
+#       Sustituye <destino> por el fichero <temporal> (que ya subió MAGI, 600 y
+#       de su usuario, con el nombre «.magi-agente-<id>») con sudo, ORDEN A
+#       ORDEN: «install -m <modo> -o <propietario> -g <grupo> <temporal>
+#       <destino>.magi-nuevo-<id>», la comprobación de que lo instalado tiene el
+#       <sha256> que MAGI calculó (el temporal es del usuario de la conexión: si
+#       alguien lo cambió entre la subida y el «install», lo que se instala no es
+#       lo que la persona aprobó) y «mv -f <destino>.magi-nuevo-<id> <destino>».
+#       Lee la contraseña como «sudo_validar» (y la prueba antes, una sola vez).
+#       Si algo falla, borra el fichero «.magi-nuevo-<id>» y el original queda
+#       como estaba; el temporal propio se borra siempre al terminar (también si
+#       se corta el canal).
+#   Las tres últimas necesitan la contraseña DESPUÉS del script: MAGI las manda
+#   con otro arranque que lee el script solo hasta su marca (la última línea) y
+#   deja el resto de la entrada estándar sin leer, para que la lea el script.
 #
-# Códigos de salida: 0 bien; 64 argumento inválido; 66 el objetivo no existe;
-# 69 sin permiso (ni con sudo -n); 70 el arranque no recibió el script entero
-# (lo da el arranque); 77 sudo pide contraseña; 78 falta journalctl, docker o
-# podman; 79 el motor de contenedores no responde (demonio parado o sin
-# socket); 124 una comprobación previa pasó su plazo. Los de «ejecutar» son los
+# Códigos de salida: 0 bien; 64 argumento inválido; 66 el objetivo no existe
+# (en «escribir», el temporal o el directorio del destino); 69 sin permiso (ni
+# con sudo -n; en las de sudo, sudo no deja a ese usuario); 70 el arranque no
+# recibió el script entero (lo da el arranque); 77 sudo pide contraseña (y no se
+# dio); 78 falta journalctl, docker o podman (en las de sudo, falta sudo);
+# 79 el motor de contenedores no responde (demonio parado o sin socket);
+# 80 sudo rechazó la contraseña; 81 sudo falló por otra causa; 82 falló
+# «install» (el original queda como estaba); 83 falló «mv» (idem); 84 lo
+# instalado no tiene el SHA-256 esperado (nada se puso en su sitio); 85 el host
+# no tiene sha256sum ni shasum, así que no se puede comprobar (nada se puso en
+# su sitio); 124 una comprobación previa pasó su plazo. Los de «ejecutar» y «ejecutar_sudo» son los
 # de la orden.
 #
 # Solo «permission denied» (o equivalente) es un problema de permisos: un motor
@@ -58,11 +105,23 @@ SALIDA_SIN_PERMISO=69
 SALIDA_NECESITA_SUDO=77
 SALIDA_SIN_HERRAMIENTA=78
 SALIDA_MOTOR_CAIDO=79
+SALIDA_CLAVE_RECHAZADA=80
+SALIDA_SUDO_FALLO=81
+SALIDA_FALLO_INSTALL=82
+SALIDA_FALLO_MV=83
+SALIDA_HASH_DISTINTO=84
+SALIDA_SIN_HASH=85
 SALIDA_PLAZO=124
 
-# Plazo de la lectura de un log, y de cada comprobación previa, en el host.
+# Plazo de la lectura de un log, y de cada comprobación previa, en el host. Y el
+# de cada orden con sudo de «escribir» (install, mv, rm).
 PLAZO_LECTURA=30
 PLAZO_COMPROBACION=10
+PLAZO_ORDEN_SUDO=30
+
+# Un salto de línea en una variable (no se escribe suelto en ningún argumento).
+NL='
+'
 
 rechazar() {
     printf 'uso: agentes.sh %s\n' "$1" >&2
@@ -70,7 +129,7 @@ rechazar() {
 }
 
 uso() {
-    rechazar 'ejecutar|logs [argumentos]'
+    rechazar 'ejecutar|ejecutar_sudo|logs|sudo_n|sudo_validar|escribible|escribir [argumentos]'
 }
 
 # numero_valido <texto> <mínimo> <máximo>: solo dígitos, sin ceros a la
@@ -183,6 +242,145 @@ probar_sudo() {
     return 1
 }
 
+# ------------------------------------------------- argumentos y contraseña
+
+# Ruta absoluta de un fichero o directorio: empieza por «/», sin saltos de línea,
+# sin «//», sin componentes «.» ni «..», sin barra final (salvo la raíz) y de
+# 4096 caracteres como mucho.
+ruta_absoluta_valida() {
+    [ "$1" = / ] && return 0
+    case "$1" in
+        /*) ;;
+        *) return 1 ;;
+    esac
+    case "$1" in
+        *"$NL"*|*//*|*/|*/.|*/./*|*/..|*/../*) return 1 ;;
+    esac
+    [ "${#1}" -le 4096 ]
+}
+
+# Modo en octal de 3 o 4 cifras.
+modo_valido() {
+    case "$1" in
+        ''|*[!01234567]*) return 1 ;;
+    esac
+    [ "${#1}" -ge 3 ] && [ "${#1}" -le 4 ]
+}
+
+# uid o gid: solo cifras, sin ceros a la izquierda y de 10 como mucho.
+id_numerico_valido() {
+    case "$1" in
+        ''|*[!0123456789]*|0?*) return 1 ;;
+    esac
+    [ "${#1}" -le 10 ] && [ "$1" -le 4294967295 ]
+}
+
+# SHA-256 en hexadecimal minúscula: 64 caracteres.
+sha256_valido() {
+    case "$1" in
+        ''|*[!0123456789abcdef]*) return 1 ;;
+    esac
+    [ "${#1}" -eq 64 ]
+}
+
+# Identificador de una escritura: de 8 a 32 letras o cifras.
+identificador_valido() {
+    case "$1" in
+        ''|*[!abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789]*) return 1 ;;
+    esac
+    [ "${#1}" -ge 8 ] && [ "${#1}" -le 32 ]
+}
+
+hay_sudo() {
+    command -v sudo >/dev/null 2>&1
+}
+
+soy_root() {
+    [ "$(id -u 2>/dev/null)" = 0 ]
+}
+
+# La contraseña de sudo: la primera línea de lo que queda de la entrada estándar
+# tras el script (vacía si no hay). Solo vive en esta variable del shell: nunca
+# en un argumento, en el entorno ni en el disco.
+CLAVE=
+leer_clave() {
+    IFS= read -r CLAVE || :
+}
+
+# La contraseña (si la hay) por la salida estándar, para la entrada de sudo.
+dar_clave() {
+    if [ -n "$CLAVE" ]; then
+        printf '%s\n' "$CLAVE"
+    fi
+    return 0
+}
+
+# Qué dijo sudo al fallar (con LC_ALL=C), en FALLO_SUDO: rechazada (la
+# contraseña dada no vale), pide_clave (hace falta y no se dio), no_permitido
+# (sudo no deja a ese usuario) u otro. Sin contraseña, todo lo que huele a
+# autenticación es «pide_clave».
+FALLO_SUDO=otro
+clasificar_fallo_sudo() {
+    case "$1" in
+        *"incorrect password attempt"*|*"Sorry, try again"*|*"no password was provided"*|*"password is required"*|*"a terminal is required"*|*"no tty present"*|*"password is needed"*)
+            if [ -n "$CLAVE" ]; then
+                FALLO_SUDO=rechazada
+            else
+                FALLO_SUDO=pide_clave
+            fi
+            ;;
+        *"not in the sudoers"*|*"not allowed to"*|*"may not run sudo"*|*"is not allowed"*)
+            FALLO_SUDO=no_permitido
+            ;;
+        *)
+            FALLO_SUDO=otro
+            ;;
+    esac
+}
+
+# salir_por_fallo_de_sudo <código> <texto> [<salida por defecto>]: sale con el
+# código que corresponde a un sudo que falló (plazo, contraseña, permiso) o, si
+# no es de sudo, con el que se dé (por defecto, 81). No devuelve.
+salir_por_fallo_de_sudo() {
+    case "$1" in
+        124|137) exit "$SALIDA_PLAZO" ;;
+    esac
+    clasificar_fallo_sudo "$2"
+    case "$FALLO_SUDO" in
+        rechazada) exit "$SALIDA_CLAVE_RECHAZADA" ;;
+        pide_clave) exit "$SALIDA_NECESITA_SUDO" ;;
+        no_permitido) exit "$SALIDA_SIN_PERMISO" ;;
+    esac
+    exit "${3:-$SALIDA_SUDO_FALLO}"
+}
+
+# validar_sudo: prueba la contraseña UNA vez con «sudo -S -p '' -v» (si no hay
+# contraseña, vale que sudo no la pida). Sin reintentos: una contraseña mala no
+# se repite. Sale del script si no vale; devuelve si vale (o si ya se es root).
+validar_sudo() {
+    if soy_root; then
+        return 0
+    fi
+    hay_sudo || exit "$SALIDA_SIN_HERRAMIENTA"
+    avisos=$(dar_clave | ( LC_ALL=C; export LC_ALL; con_plazo "$PLAZO_COMPROBACION" sudo -S -p '' -v 2>&1 >/dev/null ))
+    codigo=$?
+    [ "$codigo" -eq 0 ] && return 0
+    salir_por_fallo_de_sudo "$codigo" "$avisos"
+}
+
+# sudo_orden <plazo> <orden…>: «sudo -S -p '' -- <orden…>» con la contraseña (si
+# la hay) por la entrada estándar de sudo, LC_ALL=C y el plazo por fuera de
+# sudo. Orden a orden, nunca «sudo sh -c». Si ya se es root, sin sudo.
+sudo_orden() {
+    plazo_sudo=$1
+    shift
+    if soy_root; then
+        con_plazo "$plazo_sudo" "$@"
+    else
+        dar_clave | ( LC_ALL=C; export LC_ALL; con_plazo "$plazo_sudo" sudo -S -p '' -- "$@" )
+    fi
+}
+
 # ---------------------------------------------------------------- ejecutar
 
 # hijos_de <pid>: los hijos directos del proceso, uno por línea (con ps; sin ps,
@@ -227,9 +425,15 @@ abandonar_ejecucion() {
     exit 143
 }
 
-# ejecutar_con_vigilante <plazo> <orden>: sin un timeout que sirva en el host.
-# La orden corre en segundo plano (con la entrada estándar en /dev/null, como
-# todo trabajo asíncrono de sh sin control de trabajos) y un subshell vigilante
+# Cómo se lanza la orden bajo el vigilante: «texto» (sh -c <orden>), «sudo»
+# (sudo -S -p '' -- <orden> <argumentos>, con la contraseña por su entrada) o
+# «directo» (<orden> <argumentos>, sin sudo: ya se es root).
+MODO_ORDEN=texto
+
+# ejecutar_con_vigilante <plazo> <orden> [<argumento>…]: sin un timeout que
+# sirva en el host. La orden corre en segundo plano (con la entrada estándar en
+# /dev/null, como todo trabajo asíncrono de sh sin control de trabajos; la de
+# sudo recibe la contraseña por su propia tubería) y un subshell vigilante
 # duerme el plazo: si la orden sigue viva, apunta el vencimiento en una marca,
 # manda TERM a ella y a sus descendientes y, 2 s después, KILL a los que
 # sigan. El vigilante no toca la salida del script (va a /dev/null: no
@@ -237,9 +441,20 @@ abandonar_ejecucion() {
 # acaba antes de tiempo.
 ejecutar_con_vigilante() {
     plazo=$1
+    shift
     MARCA_PLAZO=$(mktemp 2>/dev/null) || MARCA_PLAZO=
     trap abandonar_ejecucion HUP INT TERM
-    sh -c "$2" &
+    case "$MODO_ORDEN" in
+        sudo)
+            ( dar_clave | ( LC_ALL=C; export LC_ALL; exec sudo -S -p '' -- "$@" ) ) &
+            ;;
+        directo)
+            ( exec "$@" ) &
+            ;;
+        *)
+            sh -c "$1" &
+            ;;
+    esac
     ORDEN_PID=$!
     (
         dormido=
@@ -301,6 +516,153 @@ hacer_ejecutar() {
         simple) exec timeout "$1" sh -c "$2" ;;
         *) ejecutar_con_vigilante "$1" "$2" ;;
     esac
+}
+
+# ejecutar_sudo <plazo> <orden> [<argumento>…]: la orden y sus argumentos van
+# tal cual a sudo (nunca por un shell), con la contraseña por la entrada
+# estándar de sudo. El código de salida es el de la orden. Ya se es root: sin
+# sudo.
+hacer_ejecutar_sudo() {
+    plazo=${1:-}
+    [ "$#" -ge 1 ] && shift
+    numero_valido "$plazo" 1 600 || rechazar 'ejecutar_sudo <plazo de 1 a 600 s> <orden> [<argumento>…]'
+    [ "$#" -ge 1 ] && [ -n "$1" ] || rechazar 'ejecutar_sudo <plazo de 1 a 600 s> <orden> [<argumento>…]'
+    leer_clave
+    if soy_root; then
+        MODO_ORDEN=directo
+    else
+        hay_sudo || exit "$SALIDA_SIN_HERRAMIENTA"
+        MODO_ORDEN=sudo
+    fi
+    case "$TIMEOUT:$MODO_ORDEN" in
+        con_kill:sudo)
+            dar_clave | ( LC_ALL=C; export LC_ALL; exec timeout -k 2 "$plazo" sudo -S -p '' -- "$@" )
+            exit "$?"
+            ;;
+        simple:sudo)
+            dar_clave | ( LC_ALL=C; export LC_ALL; exec timeout "$plazo" sudo -S -p '' -- "$@" )
+            exit "$?"
+            ;;
+        con_kill:directo) exec timeout -k 2 "$plazo" "$@" ;;
+        simple:directo) exec timeout "$plazo" "$@" ;;
+        *) ejecutar_con_vigilante "$plazo" "$@" ;;
+    esac
+}
+
+# sudo_n: ¿vale «sudo -n true»? Nunca pide la contraseña.
+hacer_sudo_n() {
+    if soy_root; then
+        exit 0
+    fi
+    hay_sudo || exit "$SALIDA_SIN_HERRAMIENTA"
+    CLAVE=
+    avisos=$( ( LC_ALL=C; export LC_ALL; con_plazo "$PLAZO_COMPROBACION" sudo -n -- true 2>&1 >/dev/null ) )
+    codigo=$?
+    [ "$codigo" -eq 0 ] && exit 0
+    salir_por_fallo_de_sudo "$codigo" "$avisos"
+}
+
+# sudo_validar: la contraseña, una sola vez; no ejecuta nada más.
+hacer_sudo_validar() {
+    leer_clave
+    validar_sudo
+    exit 0
+}
+
+# escribible <directorio>: ¿puede el usuario de la conexión crear y renombrar
+# ficheros ahí? Lo dice el propio host (permisos, grupos, ACL, solo lectura).
+hacer_escribible() {
+    ruta_absoluta_valida "$1" || rechazar 'escribible <directorio absoluto>'
+    if [ -d "$1" ] && [ -w "$1" ] && [ -x "$1" ]; then
+        exit 0
+    fi
+    exit 1
+}
+
+# ---------------------------------------------------------------- escribir
+
+# Lo que limpia «escribir» al terminar, por la vía que sea (también con HUP,
+# INT, TERM o PIPE): el «.magi-nuevo-<id>» junto al destino, si llegó a
+# crearse (hace falta sudo para borrarlo: lo creó root), y el temporal propio.
+TEMPORAL=
+NUEVO=
+NUEVO_CREADO=no
+
+limpiar_escritura() {
+    if [ "$NUEVO_CREADO" = si ] && [ -n "$NUEVO" ]; then
+        sudo_orden "$PLAZO_ORDEN_SUDO" rm -f -- "$NUEVO" >/dev/null 2>&1
+    fi
+    if [ -n "$TEMPORAL" ]; then
+        rm -f -- "$TEMPORAL" >/dev/null 2>&1
+    fi
+    return 0
+}
+
+# sha256_de_instalado <ruta>: el SHA-256 (hexadecimal minúsculas) de un fichero
+# que solo puede leer root, con sudo y orden a orden. Sale con 2 si el host no
+# tiene con qué calcularlo y con 1 si sudo o la orden fallan.
+sha256_de_instalado() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        resumen=$(sudo_orden "$PLAZO_ORDEN_SUDO" sha256sum -- "$1" 2>/dev/null) || return 1
+    elif command -v shasum >/dev/null 2>&1; then
+        resumen=$(sudo_orden "$PLAZO_ORDEN_SUDO" shasum -a 256 -- "$1" 2>/dev/null) || return 1
+    else
+        return 2
+    fi
+    printf '%s\n' "${resumen%% *}"
+}
+
+# escribir <temporal> <destino> <modo> <propietario> <grupo> <id> <sha256>
+hacer_escribir() {
+    [ "$#" -eq 7 ] || rechazar 'escribir <temporal> <destino> <modo> <propietario> <grupo> <id> <sha256>'
+    identificador_valido "$6" || rechazar 'escribir: el id no es válido'
+    ruta_absoluta_valida "$1" || rechazar 'escribir: el temporal no es válido'
+    case "$1" in
+        */".magi-agente-$6") ;;
+        *) rechazar 'escribir: el temporal no es uno de MAGI' ;;
+    esac
+    ruta_absoluta_valida "$2" || rechazar 'escribir: el destino no es válido'
+    [ "$2" != / ] || rechazar 'escribir: el destino no es válido'
+    modo_valido "$3" || rechazar 'escribir: el modo es octal de 3 o 4 cifras'
+    id_numerico_valido "$4" || rechazar 'escribir: el propietario es un uid'
+    id_numerico_valido "$5" || rechazar 'escribir: el grupo es un gid'
+    sha256_valido "$7" || rechazar 'escribir: el SHA-256 son 64 cifras hexadecimales en minúsculas'
+    destino=$2
+    nombre=${destino##*/}
+    [ "${#nombre}" -le 200 ] || rechazar 'escribir: el nombre del destino es demasiado largo'
+    directorio=${destino%/*}
+    [ -n "$directorio" ] || directorio=/
+    # Desde aquí, lo que se limpie es lo nuestro.
+    TEMPORAL=$1
+    NUEVO="$destino.magi-nuevo-$6"
+    trap limpiar_escritura EXIT
+    trap 'exit 143' HUP INT TERM PIPE
+    [ -f "$TEMPORAL" ] && [ ! -L "$TEMPORAL" ] || exit "$SALIDA_NO_EXISTE"
+    [ -d "$directorio" ] || exit "$SALIDA_NO_EXISTE"
+    leer_clave
+    validar_sudo
+    NUEVO_CREADO=si
+    salida=$(sudo_orden "$PLAZO_ORDEN_SUDO" install -m "$3" -o "$4" -g "$5" -- "$TEMPORAL" "$NUEVO" 2>&1)
+    codigo=$?
+    if [ "$codigo" -ne 0 ]; then
+        salir_por_fallo_de_sudo "$codigo" "$salida" "$SALIDA_FALLO_INSTALL"
+    fi
+    # Lo que se va a poner en su sitio es lo que MAGI subió y la persona aprobó.
+    obtenido=$(sha256_de_instalado "$NUEVO")
+    codigo=$?
+    case "$codigo" in
+        0) ;;
+        2) exit "$SALIDA_SIN_HASH" ;;
+        *) exit "$SALIDA_FALLO_INSTALL" ;;
+    esac
+    [ "$obtenido" = "$7" ] || exit "$SALIDA_HASH_DISTINTO"
+    salida=$(sudo_orden "$PLAZO_ORDEN_SUDO" mv -f -- "$NUEVO" "$destino" 2>&1)
+    codigo=$?
+    if [ "$codigo" -ne 0 ]; then
+        salir_por_fallo_de_sudo "$codigo" "$salida" "$SALIDA_FALLO_MV"
+    fi
+    NUEVO_CREADO=no
+    exit 0
 }
 
 # ---------------------------------------------------------------- logs
@@ -503,6 +865,23 @@ case "$SUBORDEN:$#" in
     logs:6)
         [ "$2" = contenedor ] || rechazar 'logs contenedor <nombre> <líneas> <desde|-> <motores>'
         hacer_logs "$2" "$3" "$4" "$5" "$6"
+        ;;
+    ejecutar_sudo:*)
+        shift
+        hacer_ejecutar_sudo "$@"
+        ;;
+    sudo_n:1)
+        hacer_sudo_n
+        ;;
+    sudo_validar:1)
+        hacer_sudo_validar
+        ;;
+    escribible:2)
+        hacer_escribible "$2"
+        ;;
+    escribir:8)
+        shift
+        hacer_escribir "$@"
         ;;
     *)
         uso

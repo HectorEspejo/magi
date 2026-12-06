@@ -2496,8 +2496,8 @@ async fn cada_peticion_hostil_del_agente_da_su_error_sin_dejar_nada_a_medias() {
         }
     }
     assert!(ultima_lista(&banco.escenario).is_empty());
-    // Escribir y lanzar un snippet aún no tienen su pista: llegan hasta
-    // `preparar` y fallan como acción terminada (no quedan pendientes).
+    // Escribir un fichero que no existe, sin `crear`, llega hasta `preparar` y
+    // falla como error de la herramienta (no queda pendiente).
     let id = banco.siguiente_id();
     let respuesta = banco
         .puerta
@@ -2506,7 +2506,9 @@ async fn cada_peticion_hostil_del_agente_da_su_error_sin_dejar_nada_a_medias() {
             host: "prueba-1".into(),
             ruta: "/tmp/magi-prueba-peticiones".into(),
             contenido: "x".into(),
-            crear: true,
+            // Sin `crear` y sin fichero, `preparar` da `no_existe` (la pista de
+            // escritura ya existe): no queda pendiente.
+            crear: false,
         })
         .await;
     assert!(

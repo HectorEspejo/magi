@@ -1,40 +1,1305 @@
-//! `escribir_fichero` (informe de la Fase 18, §4.4 y §7.7): diff en el
+//! `escribir_fichero` (informe de la Fase 18, §4.4, §7.4 y §7.7): diff en el
 //! servidor, comprobación de que el fichero no cambió, escritura con el
 //! renombrador de `sftp.rs` o con sudo por `agentes.sh`.
 //!
-//! CONTRATO-S2-ACCIONES: la completa la pista de escritura y sudo.
-// CONTRATO-S2-ACCIONES: se quita cuando el ciclo de vida de las peticiones use todo esto.
-#![allow(dead_code)]
+//! # Preparar (`preparar`, antes de dejar la petición pendiente)
+//!
+//! 1. La ruta (absoluta o `~/…`, ya normalizada y sin `..`) se resuelve por SFTP:
+//!    `symlink_metadata` y `realpath`. Un enlace se escribe sobre su destino
+//!    real (un enlace roto se rechaza); un fichero que no existe lleva el
+//!    `realpath` de su directorio más su nombre. Con `crear` falso y sin
+//!    fichero, o sin el directorio, `no_existe` (MAGI no crea directorios).
+//! 2. La ruta pedida, la absoluta y la **real** se clasifican (`rutas::clasificar_ambas`):
+//!    una protegida da `ruta_protegida` (también con aprobación), y una sensible
+//!    sin permiso, `fichero_sensible`. Esto va antes de leer nada.
+//! 3. El fichero actual, si existe: solo un fichero normal, de texto UTF-8 y de
+//!    hasta 1 MiB. Se guardan tamaño, fecha, modo, dueño y grupo y su SHA-256.
+//! 4. El diff unificado (`similar`, tres líneas de contexto) se calcula aquí
+//!    contra el actual; un fichero nuevo se enseña entero como añadido. Hasta
+//!    2 MiB, y que quepa en el mensaje del detalle: **la persona ve el diff
+//!    entero o la petición no pasa** (un diff recortado se podría aprobar sin
+//!    haberlo visto).
+//! 5. Con sudo o sin él: el usuario de la conexión escribe si es el dueño del
+//!    fichero (si no, se perdería el dueño al sustituirlo) y puede crear y
+//!    renombrar en el directorio. Por modo y dueño se decide cuando se puede;
+//!    si depende de los grupos del usuario, lo dice el propio host (`test -w`,
+//!    suborden `escribible`). Con sudo, `sudo -n true` fija si hará falta la
+//!    contraseña.
+//!
+//! # Ejecutar (`ejecutar`, tras aprobar y volver a evaluar)
+//!
+//! Antes de escribir se repite todo lo de arriba (ruta real, clasificación,
+//! fichero actual): si el destino ya no es el mismo, o el fichero tiene otro
+//! tamaño, fecha, SHA-256, modo o dueño, `cambiado` y **no se escribe nada**.
+//!
+//! - **Sin sudo:** un temporal junto al destino (`<destino>.magi-nuevo-<id>`,
+//!   creado en exclusiva y en 600), con el modo y el dueño del original
+//!   reaplicados (un fichero nuevo, con el modo por defecto del usuario remoto),
+//!   y el renombrador de `servidor/sftp.rs` (`posix-rename@openssh.com` o tres
+//!   pasos con deshacer; nunca el `rename` de SFTP v3 sobre un destino que
+//!   existe). La sustitución es una sección que no se interrumpe: si la
+//!   petición se corta con el `rename` en marcha, termina sola y deja todo en
+//!   orden (nunca un destino ausente ni un temporal olvidado).
+//! - **Con sudo:** el contenido sube a un temporal propio (600, en `/tmp` o, si
+//!   no sirve, en el directorio de inicio) y `agentes.sh escribir` lo instala
+//!   junto al destino con `install` y el modo y el dueño del original y lo
+//!   pone encima con `mv`, orden a orden con `sudo -S -p ''` y la contraseña por
+//!   la entrada estándar (nunca en la línea de órdenes). Un fichero nuevo queda
+//!   `root:root` en 0644. Si algo falla, el original queda como estaba.
+//!
+//! El temporal propio se borra en **todas** las ramas, también si la petición se
+//! corta o pasa su plazo (una guarda lo borra en segundo plano si el futuro se
+//! suelta). Nada de lo que se escribe (contenido, rutas) va al log.
 
+use std::sync::Arc;
+use std::time::Duration;
+
+use russh_sftp::client::SftpSession;
+use russh_sftp::protocol::{FileAttributes, OpenFlags};
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use similar::TextDiff;
+use tokio::io::AsyncWriteExt as _;
+use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
 use crate::agentes::herramientas::{ErrorPuerta, PeticionRemota, RespuestaHerramienta};
+use crate::agentes::peticiones::{DetallePeticionAgente, NecesidadSudo};
 use crate::agentes::protocolo::CodigoError;
+use crate::agentes::rutas as rutas_agentes;
 use crate::protocolo::Secreto;
 
-use super::puerta_acciones::{PeticionPreparada, PlanEscritura, Solicitud};
-use super::puerta_herramientas::Estado;
+use super::puerta_acciones::{
+    FicheroExistente, PeticionPreparada, PlanEscritura, PlanPeticion, Solicitud,
+};
+use super::puerta_exec::{
+    comprobar_escribible, correr_escribir, error_de_sudo, probar_sudo, SALIDA_FALLO_INSTALL,
+    SALIDA_FALLO_MV, SALIDA_HASH_DISTINTO, SALIDA_SIN_HASH,
+};
+use super::puerta_herramientas::{clasificar_error_remoto, Estado, MENSAJE_INALCANZABLE};
+use super::puerta_sftp::{leer_hasta, tipo_de, Contexto, TipoRemoto, PLAZO_METADATOS};
+use super::sftp::{self, MapaNombres};
 
-fn sin_implementar() -> ErrorPuerta {
-    ErrorPuerta::nuevo(CodigoError::FalloRemoto, "escribir_fichero sin implementar")
+// ------------------------------------------------------------------ límites
+
+/// El contenido nuevo y el fichero actual: hasta 1 MiB de texto.
+pub(super) const MAX_CONTENIDO_BYTES: usize = 1024 * 1024;
+
+/// El diff entero que ve la persona: hasta 2 MiB.
+const MAX_DIFF_BYTES: usize = 2 * 1024 * 1024;
+
+/// Lo que pesa el diff en el mensaje del detalle (escapado en JSON y con los
+/// caracteres de control cambiados por `�`, como lo deja el ciclo de vida de las
+/// peticiones): por encima, el ciclo de vida lo recortaría y la persona
+/// aprobaría un diff que no ha visto entero. El mensaje máximo es 4 MiB.
+const MAX_DIFF_EN_PANTALLA: usize = 3 * 1024 * 1024;
+
+/// Un nombre de fichero más largo que esto no admite el sufijo del temporal
+/// (255 bytes por nombre en casi todos los sistemas de ficheros).
+const MAX_NOMBRE_BYTES: usize = 200;
+
+/// Lo más que se tarda en calcular el diff: con dos ficheros de 1 MiB en los que
+/// todo cambia, el algoritmo de Myers es cuadrático. Pasado el plazo, `similar`
+/// da un diff válido pero menos fino (lo que queda se enseña como cambiado).
+const PLAZO_DIFF: Duration = Duration::from_secs(2);
+
+/// Subir el contenido (hasta 1 MiB) al temporal.
+const PLAZO_SUBIDA: Duration = Duration::from_secs(30);
+
+/// Borrar un temporal (en segundo plano o al terminar).
+const PLAZO_BORRAR: Duration = Duration::from_secs(5);
+
+/// El directorio del temporal propio de una escritura con sudo; si no sirve
+/// (no existe, sin sitio), el directorio de inicio del usuario.
+const DIRECTORIO_TEMPORAL_SUDO: &str = "/tmp";
+
+/// Modo con el que MAGI crea un fichero nuevo con sudo (y su dueño, `root:root`).
+const MODO_NUEVO_CON_SUDO: u32 = 0o644;
+
+// ------------------------------------------------------------------ mensajes
+
+const MENSAJE_PROTEGIDA: &str = "Esa ruta está protegida (claves SSH, sudoers, cuentas del sistema): ningún agente la escribe. Pide a la persona que lo haga ella desde MAGI.";
+const MENSAJE_SENSIBLE: &str = "Esa ruta, o el fichero al que apunta, es sensible (claves, secretos, .env…) y tu permiso no incluye «sensibles». Pide a la persona que te dé ese permiso o que lo escriba ella.";
+const MENSAJE_CAMBIADO: &str = "El fichero cambió desde que se calculó el diff: MAGI no escribió nada. Vuelve a pedirlo para que la persona vea un diff nuevo.";
+const MENSAJE_CAMBIA_AL_LEER: &str =
+    "El fichero está cambiando mientras MAGI lo lee. Espera a que se quede quieto y vuelve a pedirlo.";
+const MENSAJE_DEMASIADO_GRANDE: &str =
+    "El fichero actual pasa de 1 MiB: MAGI solo sustituye ficheros de texto de hasta 1 MiB.";
+const MENSAJE_NO_ES_TEXTO: &str = "El fichero actual no es texto UTF-8 (o lleva bytes NUL): MAGI solo sustituye ficheros de texto, y así la persona puede ver el diff.";
+const MENSAJE_DIFF_GRANDE: &str = "El cambio es demasiado grande para que la persona lo revise entero (el diff pasa de 2 MiB). Trocéalo en cambios más pequeños.";
+const MENSAJE_CONTENIDO_NO_ES_TEXTO: &str =
+    "El contenido lleva caracteres NUL: MAGI solo escribe texto.";
+const MENSAJE_CONTENIDO_GRANDE: &str =
+    "El contenido pasa de 1 MiB. Trocéalo en ficheros más pequeños.";
+const MENSAJE_ENLACE_ROTO: &str = "Esa ruta es un enlace roto (apunta a algo que no existe): MAGI no escribe a través de él. Escribe en la ruta de destino del enlace.";
+const MENSAJE_ES_DIRECTORIO: &str = "Esa ruta es un directorio, no un fichero.";
+const MENSAJE_NO_REGULAR: &str = "Esa ruta no es un fichero normal (es una tubería, un dispositivo, un socket u otra cosa): MAGI no la escribe.";
+const MENSAJE_SIN_DIRECTORIO: &str = "El directorio de esa ruta no existe y MAGI no crea directorios. Pide a la persona que lo cree o escribe en uno que exista.";
+const MENSAJE_NO_EXISTE_Y_NO_CREAR: &str =
+    "El fichero no existe y «crear» es falso: MAGI solo sustituye ficheros que ya existen. Pon «crear» a cierto para crearlo.";
+const MENSAJE_TIPO_DESCONOCIDO: &str =
+    "El host no dijo de qué tipo es esa ruta, así que MAGI no se arriesga a escribirla.";
+const MENSAJE_SIN_DUENO: &str =
+    "El host no dijo quién es el dueño del fichero, así que MAGI no puede conservarlo al sustituirlo.";
+const MENSAJE_NOMBRE_LARGO: &str = "El nombre del fichero es demasiado largo para escribirlo con seguridad (MAGI le añade un sufijo temporal).";
+const MENSAJE_CANAL_PERDIDO: &str =
+    "El canal SFTP del host se cerró mientras MAGI escribía. No se tocó el fichero: repite la petición.";
+const MENSAJE_CORTADA: &str = "La persona cortó la petición.";
+
+fn invalida(mensaje: &str) -> ErrorPuerta {
+    ErrorPuerta::nuevo(CodigoError::PeticionInvalida, mensaje)
 }
+
+fn fallo_remoto(mensaje: &str) -> ErrorPuerta {
+    ErrorPuerta::nuevo(CodigoError::FalloRemoto, mensaje)
+}
+
+fn cambiado() -> ErrorPuerta {
+    ErrorPuerta::nuevo(CodigoError::Cambiado, MENSAJE_CAMBIADO)
+}
+
+// -------------------------------------------------------------- lo que se mira
+
+/// El directorio donde vive (o vivirá) el fichero.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DirectorioDestino {
+    uid: Option<u32>,
+    /// Los bits de permiso (`0o7777`).
+    modo: u32,
+}
+
+/// El fichero actual: lo que se guarda para compararlo y su texto para el diff.
+#[derive(Debug)]
+struct Existente {
+    datos: FicheroExistente,
+    texto: String,
+}
+
+/// El destino de una escritura tal como está ahora en el host.
+#[derive(Debug)]
+struct Destino {
+    /// La ruta real (`realpath`), o la del directorio más el nombre si el
+    /// fichero aún no existe.
+    real: String,
+    /// La ruta absoluta pedida (con el home resuelto), antes de seguir enlaces.
+    absoluta: String,
+    existente: Option<Existente>,
+    directorio: DirectorioDestino,
+}
+
+/// SHA-256 en hexadecimal minúscula.
+fn sha256_hex(bytes: &[u8]) -> String {
+    let resumen = Sha256::digest(bytes);
+    let mut hex = String::with_capacity(64);
+    for byte in resumen.iter() {
+        hex.push(char::from_digit(u32::from(byte >> 4), 16).unwrap_or('0'));
+        hex.push(char::from_digit(u32::from(byte & 0x0f), 16).unwrap_or('0'));
+    }
+    hex
+}
+
+/// ¿Es texto que MAGI escribe o sustituye? UTF-8 sin NUL.
+fn es_texto(texto: &str) -> bool {
+    !texto.contains('\0')
+}
+
+/// El nombre de un fichero (lo que cuelga de su directorio).
+fn nombre_de(ruta: &str) -> &str {
+    ruta.rsplit('/').next().unwrap_or(ruta)
+}
+
+/// El nombre del temporal junto al destino. `None` si el nombre no admite el
+/// sufijo.
+fn nombre_temporal(real: &str, id: &str) -> Option<String> {
+    (nombre_de(real).len() <= MAX_NOMBRE_BYTES).then(|| format!("{real}.magi-nuevo-{id}"))
+}
+
+/// Un identificador corto y único para los temporales de una escritura: 12 cifras
+/// hexadecimales aleatorias.
+fn nuevo_id() -> String {
+    uuid::Uuid::new_v4()
+        .simple()
+        .to_string()
+        .chars()
+        .take(12)
+        .collect()
+}
+
+/// El modo en octal sin ceros de más (`644`, `4755`).
+fn modo_octal(modo: u32) -> String {
+    format!("{:o}", modo & 0o7777)
+}
+
+// --------------------------------------------------------------------- diff
+
+/// El diff unificado (tres líneas de contexto) del fichero actual al contenido
+/// nuevo. Sin fichero actual, el contenido entero como añadido.
+fn diff_unificado(ruta: &str, antes: Option<&str>, despues: &str) -> String {
+    let (viejo, nombre_viejo) = match antes {
+        Some(antes) => (antes, format!("{ruta} (actual)")),
+        None => ("", "/dev/null".to_string()),
+    };
+    let nombre_nuevo = match antes {
+        Some(_) => format!("{ruta} (nuevo contenido)"),
+        None => format!("{ruta} (fichero nuevo)"),
+    };
+    let diff = TextDiff::configure()
+        .timeout(PLAZO_DIFF)
+        .diff_lines(viejo, despues);
+    let texto = diff
+        .unified_diff()
+        .context_radius(3)
+        .header(&nombre_viejo, &nombre_nuevo)
+        .to_string();
+    if texto.is_empty() {
+        format!(
+            "--- {nombre_viejo}\n+++ {nombre_nuevo}\n(sin cambios: el contenido es idéntico al actual)\n"
+        )
+    } else {
+        texto
+    }
+}
+
+/// Lo que pesa un texto en el mensaje del detalle: sus bytes, con los
+/// caracteres de control (menos el salto de línea y el tabulador) como los tres
+/// de `�`, y el escapado de JSON de las comillas, las barras y los saltos.
+fn peso_en_pantalla(texto: &str) -> usize {
+    texto
+        .chars()
+        .map(|caracter| match caracter {
+            '\n' => 2,
+            '\t' => 2,
+            '"' | '\\' => 2,
+            c if c.is_control() => 3,
+            c => c.len_utf8(),
+        })
+        .sum()
+}
+
+/// El diff listo para el detalle, o `demasiado_grande` si la persona no podría
+/// verlo entero.
+fn diff_revisable(ruta: &str, antes: Option<&str>, despues: &str) -> Result<String, ErrorPuerta> {
+    let diff = diff_unificado(ruta, antes, despues);
+    if diff.len() > MAX_DIFF_BYTES || peso_en_pantalla(&diff) > MAX_DIFF_EN_PANTALLA {
+        return Err(ErrorPuerta::nuevo(
+            CodigoError::DemasiadoGrande,
+            MENSAJE_DIFF_GRANDE,
+        ));
+    }
+    Ok(diff)
+}
+
+// ----------------------------------------------------------- ¿hace falta sudo?
+
+/// Lo que se sabe de si el usuario de la conexión puede escribir.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DecisionSudo {
+    /// Puede: sin sudo.
+    No,
+    /// No puede: con sudo.
+    Si,
+    /// Depende de los grupos del usuario o no se sabe quién es: lo dice el host.
+    Duda,
+}
+
+/// Decide si hace falta sudo con el dueño y el modo del fichero y del directorio
+/// y el uid del usuario de la conexión. Sustituir un fichero es crear un temporal
+/// en su directorio y renombrarlo encima: pide poder escribir y entrar en el
+/// directorio; y, para no perder el dueño, ser el dueño del fichero (salvo
+/// root, que puede dar el dueño que quiera).
+fn decidir_sudo(
+    existente: Option<&FicheroExistente>,
+    directorio: &DirectorioDestino,
+    uid_conexion: Option<u32>,
+) -> DecisionSudo {
+    if uid_conexion == Some(0) {
+        return DecisionSudo::No;
+    }
+    let Some(uid) = uid_conexion else {
+        return DecisionSudo::Duda;
+    };
+    if existente.is_some_and(|existente| existente.uid != uid) {
+        return DecisionSudo::Si;
+    }
+    if directorio.uid == Some(uid) {
+        // Dueño del directorio: mandan los bits del dueño y solo ellos.
+        return if directorio.modo & 0o300 == 0o300 {
+            DecisionSudo::No
+        } else {
+            DecisionSudo::Si
+        };
+    }
+    if directorio.modo & 0o003 == 0o003 {
+        DecisionSudo::No
+    } else if directorio.modo & 0o030 == 0o030 {
+        // El grupo puede, y no se sabe si el usuario está en él.
+        DecisionSudo::Duda
+    } else {
+        DecisionSudo::Si
+    }
+}
+
+// ----------------------------------------------------------------- cabecera
+
+fn nombre_de_dueno(nombres: &MapaNombres, uid: u32) -> String {
+    nombres
+        .usuario(uid)
+        .map_or_else(|| uid.to_string(), str::to_string)
+}
+
+fn nombre_de_grupo(nombres: &MapaNombres, gid: u32) -> String {
+    nombres
+        .grupo(gid)
+        .map_or_else(|| gid.to_string(), str::to_string)
+}
+
+/// La cabecera del diálogo: modo y dueño, si irá con sudo y a dónde apunta un
+/// enlace. Ejemplo: `644 root:root · con sudo`.
+fn cabecera_de(
+    existente: Option<&FicheroExistente>,
+    nombres: &MapaNombres,
+    con_sudo: bool,
+    enlace_a: Option<&str>,
+) -> String {
+    let mut partes = Vec::new();
+    match existente {
+        Some(existente) => partes.push(format!(
+            "{} {}:{}",
+            modo_octal(existente.modo),
+            nombre_de_dueno(nombres, existente.uid),
+            nombre_de_grupo(nombres, existente.gid)
+        )),
+        None if con_sudo => partes.push(format!(
+            "nuevo · {} {}:{}",
+            modo_octal(MODO_NUEVO_CON_SUDO),
+            nombre_de_dueno(nombres, 0),
+            nombre_de_grupo(nombres, 0)
+        )),
+        None => partes.push("nuevo · modo por defecto del usuario".to_string()),
+    }
+    if con_sudo {
+        partes.push("con sudo".to_string());
+    }
+    if let Some(destino) = enlace_a {
+        partes.push(format!("enlace a {destino}"));
+    }
+    partes.join(" · ")
+}
+
+// ------------------------------------------------------------- la inspección
+
+/// La ruta pedida, la absoluta y la real contra las rutas protegidas y los
+/// ficheros sensibles: un enlace no es una vía de escape.
+fn comprobar_ruta(
+    peticion: &PeticionRemota,
+    ruta: &str,
+    absoluta: &str,
+    real: &str,
+) -> Result<(), ErrorPuerta> {
+    let por_pedida =
+        rutas_agentes::clasificar_ambas(ruta, Some(real), &peticion.patrones_sensibles);
+    let por_absoluta =
+        rutas_agentes::clasificar_ambas(absoluta, Some(real), &peticion.patrones_sensibles);
+    if por_pedida.protegida || por_absoluta.protegida {
+        return Err(ErrorPuerta::nuevo(
+            CodigoError::RutaProtegida,
+            MENSAJE_PROTEGIDA,
+        ));
+    }
+    if (por_pedida.sensible || por_absoluta.sensible) && !peticion.sensibles {
+        return Err(ErrorPuerta::nuevo(
+            CodigoError::FicheroSensible,
+            MENSAJE_SENSIBLE,
+        ));
+    }
+    Ok(())
+}
+
+/// La ruta real: la del propio fichero si existe (siguiendo enlaces) o la de su
+/// directorio más el nombre si no. `bool`: si el fichero existe.
+async fn resolver_destino(
+    contexto: &Contexto<'_>,
+    absoluta: &str,
+) -> Result<(String, bool), ErrorPuerta> {
+    let nombre = nombre_de(absoluta);
+    if absoluta == "/" || nombre.is_empty() {
+        return Err(invalida(MENSAJE_ES_DIRECTORIO));
+    }
+    let existe = contexto
+        .consultar(
+            PLAZO_METADATOS,
+            contexto.sesion.symlink_metadata(absoluta.to_owned()),
+        )
+        .await?
+        .is_some();
+    if existe {
+        let real = contexto
+            .consultar(
+                PLAZO_METADATOS,
+                contexto.sesion.canonicalize(absoluta.to_owned()),
+            )
+            .await?;
+        // Un enlace roto: el `realpath` de OpenSSH da la ruta a la que apunta
+        // aunque no exista. No se escribe a través de él.
+        return match real {
+            Some(real) => {
+                let hay = contexto
+                    .consultar(PLAZO_METADATOS, contexto.sesion.metadata(real.clone()))
+                    .await?
+                    .is_some();
+                if hay {
+                    Ok((real, true))
+                } else {
+                    Err(invalida(MENSAJE_ENLACE_ROTO))
+                }
+            }
+            None => Err(invalida(MENSAJE_ENLACE_ROTO)),
+        };
+    }
+    let padre = sftp::padre(absoluta);
+    let real_padre = contexto
+        .consultar(PLAZO_METADATOS, contexto.sesion.canonicalize(padre))
+        .await?;
+    match real_padre {
+        Some(real_padre) => Ok((sftp::join(&real_padre, nombre), false)),
+        None => Err(ErrorPuerta::nuevo(
+            CodigoError::NoExiste,
+            MENSAJE_SIN_DIRECTORIO,
+        )),
+    }
+}
+
+/// Los atributos del directorio de `real`. Tiene que existir y ser un
+/// directorio.
+async fn atributos_del_directorio(
+    contexto: &Contexto<'_>,
+    real: &str,
+) -> Result<DirectorioDestino, ErrorPuerta> {
+    let padre = sftp::padre(real);
+    let atributos = contexto
+        .consultar(PLAZO_METADATOS, contexto.sesion.metadata(padre))
+        .await?;
+    match atributos {
+        Some(atributos) if tipo_de(atributos.permissions) == TipoRemoto::Directorio => {
+            Ok(DirectorioDestino {
+                uid: atributos.uid,
+                modo: atributos.permissions.unwrap_or(0) & 0o7777,
+            })
+        }
+        _ => Err(ErrorPuerta::nuevo(
+            CodigoError::NoExiste,
+            MENSAJE_SIN_DIRECTORIO,
+        )),
+    }
+}
+
+/// Lee el fichero actual: texto UTF-8 de hasta 1 MiB, con su SHA-256 y los
+/// datos con los que se comprobará que no cambió.
+async fn leer_existente(contexto: &Contexto<'_>, real: &str) -> Result<Existente, ErrorPuerta> {
+    let atributos = contexto
+        .consultar(PLAZO_METADATOS, contexto.sesion.metadata(real.to_owned()))
+        .await?
+        .ok_or_else(cambiado)?;
+    match tipo_de(atributos.permissions) {
+        TipoRemoto::Fichero => {}
+        TipoRemoto::Directorio => return Err(invalida(MENSAJE_ES_DIRECTORIO)),
+        TipoRemoto::Desconocido => return Err(fallo_remoto(MENSAJE_TIPO_DESCONOCIDO)),
+        _ => return Err(invalida(MENSAJE_NO_REGULAR)),
+    }
+    let (Some(uid), Some(gid)) = (atributos.uid, atributos.gid) else {
+        return Err(fallo_remoto(MENSAJE_SIN_DUENO));
+    };
+    if atributos.size.unwrap_or(0) > MAX_CONTENIDO_BYTES as u64 {
+        return Err(ErrorPuerta::nuevo(
+            CodigoError::DemasiadoGrande,
+            MENSAJE_DEMASIADO_GRANDE,
+        ));
+    }
+    let bytes = leer_hasta(contexto, real, MAX_CONTENIDO_BYTES + 1).await?;
+    if bytes.len() > MAX_CONTENIDO_BYTES {
+        return Err(ErrorPuerta::nuevo(
+            CodigoError::DemasiadoGrande,
+            MENSAJE_DEMASIADO_GRANDE,
+        ));
+    }
+    let sha256 = sha256_hex(&bytes);
+    let tamano = bytes.len() as u64;
+    let texto = String::from_utf8(bytes).map_err(|_| invalida(MENSAJE_NO_ES_TEXTO))?;
+    if !es_texto(&texto) {
+        return Err(invalida(MENSAJE_NO_ES_TEXTO));
+    }
+    // Una segunda mirada: si mientras se leía cambió, no se fía de lo leído.
+    let despues = contexto
+        .consultar(PLAZO_METADATOS, contexto.sesion.metadata(real.to_owned()))
+        .await?
+        .ok_or_else(cambiado)?;
+    if despues.size != atributos.size || despues.mtime != atributos.mtime {
+        return Err(fallo_remoto(MENSAJE_CAMBIA_AL_LEER));
+    }
+    Ok(Existente {
+        datos: FicheroExistente {
+            tamano,
+            mtime: i64::from(atributos.mtime.unwrap_or(0)),
+            sha256,
+            modo: atributos.permissions.unwrap_or(0) & 0o7777,
+            uid,
+            gid,
+        },
+        texto,
+    })
+}
+
+/// Mira el destino en el host: la ruta real y su clasificación (antes de leer
+/// nada), el fichero actual y el directorio. Con `crear` falso, un fichero que
+/// no existe da `no_existe`; con `crear` cierto no es un error (al comprobar que
+/// nada cambió, quien llama compara con lo que vio al preparar).
+async fn inspeccionar(
+    contexto: &Contexto<'_>,
+    peticion: &PeticionRemota,
+    ruta: &str,
+    crear: bool,
+) -> Result<Destino, ErrorPuerta> {
+    let absoluta = contexto.ruta_absoluta(ruta).await?;
+    let (real, existe) = resolver_destino(contexto, &absoluta).await?;
+    comprobar_ruta(peticion, ruta, &absoluta, &real)?;
+    if !existe && !crear {
+        return Err(ErrorPuerta::nuevo(
+            CodigoError::NoExiste,
+            MENSAJE_NO_EXISTE_Y_NO_CREAR,
+        ));
+    }
+    let directorio = atributos_del_directorio(contexto, &real).await?;
+    let existente = if existe {
+        Some(leer_existente(contexto, &real).await?)
+    } else {
+        None
+    };
+    Ok(Destino {
+        real,
+        absoluta,
+        existente,
+        directorio,
+    })
+}
+
+// ------------------------------------------------------------------ preparar
 
 /// Mira el fichero actual, calcula el diff y fija el plan.
 pub(super) async fn preparar(
-    _estado: &Estado,
-    _peticion: &PeticionRemota,
-    _solicitud: &Solicitud,
+    estado: &Estado,
+    peticion: &PeticionRemota,
+    solicitud: &Solicitud,
 ) -> Result<PeticionPreparada, ErrorPuerta> {
-    Err(sin_implementar())
+    let Solicitud::Escribir {
+        ruta,
+        contenido,
+        crear,
+    } = solicitud
+    else {
+        return Err(invalida("Petición no válida."));
+    };
+    if contenido.len() > MAX_CONTENIDO_BYTES {
+        return Err(ErrorPuerta::nuevo(
+            CodigoError::DemasiadoGrande,
+            MENSAJE_CONTENIDO_GRANDE,
+        ));
+    }
+    if !es_texto(contenido) {
+        return Err(invalida(MENSAJE_CONTENIDO_NO_ES_TEXTO));
+    }
+
+    let contexto = Contexto::abrir(estado, peticion).await?;
+    let destino = inspeccionar(&contexto, peticion, ruta, *crear).await?;
+    if nombre_temporal(&destino.real, "000000000000").is_none() {
+        return Err(invalida(MENSAJE_NOMBRE_LARGO));
+    }
+    // El diff es cálculo puro (con plazo): fuera del hilo del servidor.
+    let diff = {
+        let (ruta, antes, despues) = (
+            ruta.clone(),
+            destino.existente.as_ref().map(|e| e.texto.clone()),
+            contenido.clone(),
+        );
+        tokio::task::spawn_blocking(move || diff_revisable(&ruta, antes.as_deref(), &despues))
+            .await
+            .map_err(|_| fallo_remoto("MAGI no pudo calcular el diff. Repite la petición."))??
+    };
+    let auxiliares = contexto.auxiliares().await;
+    let uid_conexion = auxiliares.as_ref().and_then(|aux| aux.uid_conexion);
+    let nombres = auxiliares
+        .map(|aux| aux.nombres)
+        .unwrap_or_else(|| Arc::new(MapaNombres::default()));
+    // Se suelta el canal SFTP compartido: lo que sigue usa el pool de conexiones.
+    drop(contexto);
+
+    let existente_datos = destino.existente.as_ref().map(|e| &e.datos);
+    let mut decision = decidir_sudo(existente_datos, &destino.directorio, uid_conexion);
+    if decision == DecisionSudo::Duda {
+        // Depende de los grupos del usuario: lo dice el host. Si no se puede
+        // preguntar, se intenta sin sudo (y un permiso denegado saldrá claro).
+        decision = match comprobar_escribible(estado, peticion, &sftp::padre(&destino.real)).await {
+            Ok(Some(false)) => DecisionSudo::Si,
+            _ => DecisionSudo::No,
+        };
+    }
+    let con_sudo = decision == DecisionSudo::Si;
+    let necesidad = if con_sudo {
+        probar_sudo(estado, peticion).await?
+    } else {
+        NecesidadSudo::No
+    };
+
+    let enlace_a = (destino.real != destino.absoluta).then_some(destino.real.as_str());
+    let cabecera = cabecera_de(existente_datos, &nombres, con_sudo, enlace_a);
+    let sha256_nuevo = sha256_hex(contenido.as_bytes());
+    let detalle = DetallePeticionAgente {
+        peticion: 0,
+        agente: String::new(),
+        host_id: peticion.host.id,
+        host: peticion.host.nombre.clone(),
+        herramienta: "escribir_fichero".to_string(),
+        nivel: String::new(),
+        creada_epoca: 0,
+        caduca_epoca: 0,
+        sudo: necesidad,
+        orden: None,
+        plazo_seg: None,
+        ruta: Some(ruta.clone()),
+        cabecera: Some(cabecera),
+        diff: Some(diff),
+        bytes_antes: existente_datos.map(|datos| datos.tamano),
+        bytes_despues: Some(contenido.len() as u64),
+        sha256_actual: existente_datos.map(|datos| datos.sha256.clone()),
+        objetivo: None,
+        accion: None,
+        snippet: None,
+        comando: None,
+        plan: None,
+    };
+    let plan = PlanEscritura {
+        ruta: ruta.clone(),
+        real: destino.real.clone(),
+        contenido: contenido.clone(),
+        crear: *crear,
+        existente: destino.existente.map(|existente| existente.datos),
+        con_sudo,
+        sha256_nuevo,
+    };
+    Ok(PeticionPreparada {
+        plan: PlanPeticion::Escritura(plan),
+        herramienta: "escribir_fichero",
+        resumen: ruta.clone(),
+        detalle,
+        sudo: necesidad,
+        deliberacion: None,
+        sin_aprobacion: false,
+    })
 }
+
+// ------------------------------------------------------------- el temporal
+
+/// Borra un temporal remoto por SFTP en todas las ramas: a mano con `borrar` en
+/// el camino normal y, si el futuro se suelta con el temporal a medias
+/// (cancelación, plazo de la herramienta), desde una tarea en segundo plano. El
+/// nombre lleva un identificador aleatorio de 48 bits creado con la guarda: no
+/// puede ser el de un fichero ajeno.
+struct GuardaTemporal {
+    sesion: Arc<SftpSession>,
+    ruta: Option<String>,
+}
+
+impl GuardaTemporal {
+    fn nueva(sesion: Arc<SftpSession>, ruta: String) -> Self {
+        Self {
+            sesion,
+            ruta: Some(ruta),
+        }
+    }
+
+    /// El temporal ya no existe (se renombró): nada que borrar.
+    fn desarmar(mut self) {
+        self.ruta = None;
+    }
+
+    /// Borra el temporal ahora, con plazo. Que no exista no es un fallo.
+    async fn borrar(mut self) {
+        if let Some(ruta) = self.ruta.take() {
+            let _ = timeout(PLAZO_BORRAR, self.sesion.remove_file(ruta)).await;
+        }
+    }
+}
+
+impl Drop for GuardaTemporal {
+    fn drop(&mut self) {
+        let Some(ruta) = self.ruta.take() else {
+            return;
+        };
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let sesion = self.sesion.clone();
+        runtime.spawn(async move {
+            let _ = timeout(PLAZO_BORRAR, sesion.remove_file(ruta)).await;
+        });
+    }
+}
+
+/// Sube el contenido a `ruta`: creada en exclusiva (si existe, falla: nunca
+/// pisa nada) y, si se dan, con esos permisos desde el principio. Con plazo.
+async fn subir(
+    contexto: &Contexto<'_>,
+    ruta: &str,
+    contenido: &[u8],
+    permisos: Option<u32>,
+) -> Result<(), ErrorPuerta> {
+    let atributos = FileAttributes {
+        permissions: permisos,
+        ..FileAttributes::default()
+    };
+    let abrir = contexto.sesion.open_with_flags_and_attributes(
+        ruta.to_owned(),
+        OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE,
+        atributos,
+    );
+    let mut fichero = contexto.fase(PLAZO_METADATOS, abrir).await?;
+    let escribir = async {
+        fichero.write_all(contenido).await?;
+        fichero.shutdown().await
+    };
+    let resultado = contexto.fase(PLAZO_SUBIDA, escribir).await;
+    // Si algo falló, el fichero se cierra al soltarse.
+    drop(fichero);
+    resultado
+}
+
+// ------------------------------------------------------------------ ejecutar
 
 /// Escribe lo aprobado, tras comprobar que el fichero no cambió.
 pub(super) async fn ejecutar(
-    _estado: &Estado,
-    _peticion: &PeticionRemota,
-    _plan: &PlanEscritura,
-    _sudo: Option<Secreto>,
-    _cancelar: &CancellationToken,
+    estado: &Estado,
+    peticion: &PeticionRemota,
+    plan: &PlanEscritura,
+    sudo: Option<Secreto>,
+    cancelar: &CancellationToken,
 ) -> Result<RespuestaHerramienta, ErrorPuerta> {
-    Err(sin_implementar())
+    if cancelar.is_cancelled() {
+        return Err(ErrorPuerta::nuevo(CodigoError::Cortada, MENSAJE_CORTADA));
+    }
+    let contexto = Contexto::abrir(estado, peticion).await?;
+    verificar_sin_cambios(&contexto, peticion, plan).await?;
+    if cancelar.is_cancelled() {
+        return Err(ErrorPuerta::nuevo(CodigoError::Cortada, MENSAJE_CORTADA));
+    }
+    if plan.con_sudo {
+        escribir_con_sudo(&contexto, estado, peticion, plan, sudo.as_ref(), cancelar).await?;
+    } else {
+        escribir_por_sftp(&contexto, plan, cancelar).await?;
+    }
+    // La contraseña, si la hubo, se suelta aquí en todas las ramas.
+    drop(sudo);
+    Ok(respuesta_de_escritura(plan))
+}
+
+/// Repite lo de `preparar` con lo que hay ahora en el host y lo compara con el
+/// plan: si el destino, el fichero (tamaño, fecha, SHA-256, modo, dueño) o su
+/// existencia no son los mismos, `cambiado` y no se escribe nada. La
+/// clasificación de la ruta se vuelve a hacer con el permiso de ahora.
+async fn verificar_sin_cambios(
+    contexto: &Contexto<'_>,
+    peticion: &PeticionRemota,
+    plan: &PlanEscritura,
+) -> Result<(), ErrorPuerta> {
+    // Un plan que no puede crear y no tiene fichero no debería existir: no se
+    // escribe.
+    if !plan.crear && plan.existente.is_none() {
+        return Err(ErrorPuerta::nuevo(
+            CodigoError::NoExiste,
+            MENSAJE_NO_EXISTE_Y_NO_CREAR,
+        ));
+    }
+    let ahora = inspeccionar(contexto, peticion, &plan.ruta, true).await?;
+    if ahora.real != plan.real {
+        return Err(cambiado());
+    }
+    match (&plan.existente, &ahora.existente) {
+        (None, None) => Ok(()),
+        (Some(antes), Some(ahora)) if *antes == ahora.datos => Ok(()),
+        _ => Err(cambiado()),
+    }
+}
+
+/// Sin sudo: temporal junto al destino, modo y dueño del original y el
+/// renombrador de `sftp.rs`.
+async fn escribir_por_sftp(
+    contexto: &Contexto<'_>,
+    plan: &PlanEscritura,
+    cancelar: &CancellationToken,
+) -> Result<(), ErrorPuerta> {
+    let auxiliares = contexto
+        .auxiliares()
+        .await
+        .ok_or_else(|| fallo_remoto(MENSAJE_CANAL_PERDIDO))?;
+    let temporal =
+        nombre_temporal(&plan.real, &nuevo_id()).ok_or_else(|| invalida(MENSAJE_NOMBRE_LARGO))?;
+    let guarda = GuardaTemporal::nueva(contexto.sesion.clone(), temporal.clone());
+
+    let resultado = async {
+        // Nace en 600 si hay original (el contenido nunca está más abierto de lo
+        // que estaba); un fichero nuevo, con el modo por defecto del usuario.
+        let permisos = plan.existente.as_ref().map(|_| 0o600);
+        subir(contexto, &temporal, plan.contenido.as_bytes(), permisos).await?;
+        if let Some(existente) = &plan.existente {
+            // El dueño primero (cambiarlo puede quitar los bits setuid), el modo
+            // después. El dueño es el mismo (si no, se habría ido por sudo): lo
+            // que puede no dejar es el grupo, y no es un fallo.
+            let dueno = FileAttributes {
+                uid: Some(existente.uid),
+                gid: Some(existente.gid),
+                ..FileAttributes::default()
+            };
+            let _ = timeout(
+                PLAZO_METADATOS,
+                contexto.sesion.set_metadata(temporal.clone(), dueno),
+            )
+            .await;
+            let modo = FileAttributes {
+                permissions: Some(existente.modo & 0o7777),
+                ..FileAttributes::default()
+            };
+            contexto
+                .fase(
+                    PLAZO_METADATOS,
+                    contexto.sesion.set_metadata(temporal.clone(), modo),
+                )
+                .await?;
+        }
+        if cancelar.is_cancelled() {
+            return Err(ErrorPuerta::nuevo(CodigoError::Cortada, MENSAJE_CORTADA));
+        }
+        // La sustitución no se interrumpe: en tres pasos, soltarla a medias
+        // dejaría el destino ausente y el original apartado.
+        let sesion = contexto.sesion.clone();
+        let renombrador = auxiliares.renombrador.clone();
+        let real = plan.real.clone();
+        let origen = temporal.clone();
+        let tarea = tokio::spawn(async move {
+            let hecho = renombrador.renombrar_sobre(&sesion, &origen, &real).await;
+            if hecho.is_err() {
+                let _ = timeout(PLAZO_BORRAR, sesion.remove_file(origen)).await;
+            }
+            hecho
+        });
+        match tarea.await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(motivo)) => Err(clasificar_error_remoto(&motivo)),
+            Err(_) => Err(fallo_remoto(MENSAJE_CANAL_PERDIDO)),
+        }
+    }
+    .await;
+    match resultado {
+        Ok(()) => {
+            guarda.desarmar();
+            Ok(())
+        }
+        Err(error) => {
+            guarda.borrar().await;
+            Err(error)
+        }
+    }
+}
+
+/// Con sudo: el contenido sube a un temporal propio y `agentes.sh escribir` lo
+/// instala junto al destino y lo pone encima, orden a orden con sudo.
+async fn escribir_con_sudo(
+    contexto: &Contexto<'_>,
+    estado: &Estado,
+    peticion: &PeticionRemota,
+    plan: &PlanEscritura,
+    clave: Option<&Secreto>,
+    cancelar: &CancellationToken,
+) -> Result<(), ErrorPuerta> {
+    if nombre_temporal(&plan.real, "000000000000").is_none() {
+        return Err(invalida(MENSAJE_NOMBRE_LARGO));
+    }
+    let id = nuevo_id();
+    let (modo, uid, gid) = match &plan.existente {
+        Some(existente) => (existente.modo & 0o7777, existente.uid, existente.gid),
+        None => (MODO_NUEVO_CON_SUDO, 0, 0),
+    };
+
+    // El temporal propio: en /tmp o, si no sirve, en el directorio de inicio.
+    let mut candidatos = vec![format!("{DIRECTORIO_TEMPORAL_SUDO}/.magi-agente-{id}")];
+    let inicio = contexto.inicio.trim_end_matches('/');
+    if inicio.starts_with('/') && !inicio.contains(['\n', '\r', '\0']) {
+        candidatos.push(format!("{inicio}/.magi-agente-{id}"));
+    }
+    let mut subido: Option<(String, GuardaTemporal)> = None;
+    let mut ultimo_error = fallo_remoto(MENSAJE_CANAL_PERDIDO);
+    for candidato in candidatos {
+        let guarda = GuardaTemporal::nueva(contexto.sesion.clone(), candidato.clone());
+        match subir(contexto, &candidato, plan.contenido.as_bytes(), Some(0o600)).await {
+            Ok(()) => {
+                subido = Some((candidato, guarda));
+                break;
+            }
+            Err(error) => {
+                guarda.borrar().await;
+                ultimo_error = error;
+            }
+        }
+    }
+    let Some((temporal, guarda)) = subido else {
+        return Err(ultimo_error);
+    };
+
+    let resultado = async {
+        if cancelar.is_cancelled() {
+            return Err(ErrorPuerta::nuevo(CodigoError::Cortada, MENSAJE_CORTADA));
+        }
+        let datos = [
+            temporal.clone(),
+            plan.real.clone(),
+            format!("{modo:04o}"),
+            uid.to_string(),
+            gid.to_string(),
+            id.clone(),
+            plan.sha256_nuevo.clone(),
+        ];
+        match correr_escribir(estado, peticion, &datos, clave).await? {
+            Some(0) => Ok(()),
+            Some(SALIDA_FALLO_INSTALL) => Err(fallo_remoto(
+                "El host no pudo instalar el fichero nuevo junto al destino (¿sin espacio o sin permiso?). \
+                 El original queda como estaba.",
+            )),
+            Some(SALIDA_FALLO_MV) => Err(fallo_remoto(
+                "El host no pudo poner el fichero nuevo en su sitio. El original queda como estaba.",
+            )),
+            Some(SALIDA_HASH_DISTINTO) => Err(ErrorPuerta::nuevo(
+                CodigoError::Cambiado,
+                "Lo que MAGI iba a instalar con sudo ya no era lo que subió (alguien cambió su temporal \
+                 en el host). No se escribió nada: vuelve a pedirlo.",
+            )),
+            Some(SALIDA_SIN_HASH) => Err(fallo_remoto(
+                "El host no tiene sha256sum ni shasum, así que MAGI no puede comprobar lo que instala \
+                 con sudo y no escribe nada.",
+            )),
+            Some(66) => Err(fallo_remoto(
+                "El directorio del destino o el temporal de MAGI ya no existen en el host. No se escribió nada.",
+            )),
+            Some(codigo) => Err(error_de_sudo(codigo)),
+            None => Err(ErrorPuerta::nuevo(
+                CodigoError::HostInalcanzable,
+                MENSAJE_INALCANZABLE,
+            )),
+        }
+    }
+    .await;
+    // El script ya lo borra; esto cubre el camino en que no llegó a correr.
+    guarda.borrar().await;
+    resultado
+}
+
+/// La respuesta al agente: ruta, bytes, SHA-256 y si fue con sudo.
+fn respuesta_de_escritura(plan: &PlanEscritura) -> RespuestaHerramienta {
+    let bytes = plan.contenido.len();
+    let creado = plan.existente.is_none();
+    let texto = format!(
+        "fichero {}: {} · {bytes} bytes · SHA-256 {}{}\n",
+        if creado { "creado" } else { "escrito" },
+        plan.ruta,
+        plan.sha256_nuevo,
+        if plan.con_sudo { " · con sudo" } else { "" },
+    );
+    RespuestaHerramienta {
+        datos: json!({
+            "ruta": plan.ruta,
+            "bytes": bytes,
+            "sha256": plan.sha256_nuevo,
+            "con_sudo": plan.con_sudo,
+            "creado": creado,
+        }),
+        bytes_devueltos: texto.len(),
+        tapados: 0,
+        texto,
+        codigo_salida: None,
+    }
+}
+
+// ----------------------------------------------------------------- pruebas
+
+#[cfg(test)]
+mod pruebas {
+    use super::*;
+
+    fn existente(modo: u32, uid: u32, gid: u32) -> FicheroExistente {
+        FicheroExistente {
+            tamano: 10,
+            mtime: 1_800_000_000,
+            sha256: "ab".repeat(32),
+            modo,
+            uid,
+            gid,
+        }
+    }
+
+    fn directorio(modo: u32, uid: u32) -> DirectorioDestino {
+        DirectorioDestino {
+            uid: Some(uid),
+            modo,
+        }
+    }
+
+    #[test]
+    fn el_sha256_va_en_hexadecimal_minuscula() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn un_fichero_nuevo_se_ensena_entero_como_anadido() {
+        let diff = diff_unificado("/etc/app.conf", None, "uno\ndos\n");
+        assert!(
+            diff.starts_with("--- /dev/null\n+++ /etc/app.conf (fichero nuevo)\n"),
+            "{diff}"
+        );
+        assert!(diff.contains("@@ -0,0 +1,2 @@"), "{diff}");
+        assert!(diff.contains("\n+uno\n+dos\n"), "{diff}");
+        assert!(!diff.contains("\n-"), "{diff}");
+    }
+
+    #[test]
+    fn el_diff_de_un_cambio_lleva_tres_lineas_de_contexto() {
+        let antes: String = (1..=20).map(|n| format!("linea {n}\n")).collect();
+        let despues = antes.replace("linea 10\n", "LINEA DIEZ\n");
+        let diff = diff_unificado("/etc/app.conf", Some(&antes), &despues);
+        assert!(
+            diff.starts_with("--- /etc/app.conf (actual)\n+++ /etc/app.conf (nuevo contenido)\n"),
+            "{diff}"
+        );
+        assert!(diff.contains("@@ -7,7 +7,7 @@"), "{diff}");
+        assert!(diff.contains("-linea 10\n+LINEA DIEZ\n"), "{diff}");
+        // Tres de contexto por cada lado y ninguna más.
+        assert!(diff.contains(" linea 7\n"));
+        assert!(diff.contains(" linea 13\n"));
+        assert!(!diff.contains(" linea 6\n"));
+        assert!(!diff.contains(" linea 14\n"));
+    }
+
+    #[test]
+    fn un_diff_sin_cambios_lo_dice() {
+        let diff = diff_unificado("/etc/app.conf", Some("igual\n"), "igual\n");
+        assert!(diff.contains("sin cambios"), "{diff}");
+    }
+
+    #[test]
+    fn un_fichero_sin_salto_de_linea_final_lo_marca() {
+        let diff = diff_unificado("/etc/app.conf", Some("a\nb"), "a\nc");
+        assert!(diff.contains("No newline at end of file"), "{diff}");
+    }
+
+    #[test]
+    fn el_texto_nuevo_en_utf8_va_entero() {
+        let diff = diff_unificado("/etc/app.conf", Some("año\n"), "año ñandú ✓\n");
+        assert!(diff.contains("-año\n+año ñandú ✓\n"), "{diff}");
+    }
+
+    #[test]
+    fn un_diff_que_la_persona_no_veria_entero_no_pasa() {
+        // Todas las líneas cambian, con casi 1 MiB por cada lado: el diff pasa
+        // de 2 MiB.
+        let antes: String = (0..130_000).map(|n| format!("x{n}\n")).collect();
+        let despues: String = (0..130_000).map(|n| format!("y{n}\n")).collect();
+        assert!(antes.len() <= MAX_CONTENIDO_BYTES && despues.len() <= MAX_CONTENIDO_BYTES);
+        let error = diff_revisable("/f", Some(&antes), &despues).unwrap_err();
+        assert_eq!(error.codigo, CodigoError::DemasiadoGrande);
+        // Un cambio normal pasa.
+        assert!(diff_revisable("/f", Some("a\n"), "b\n").is_ok());
+    }
+
+    #[test]
+    fn el_peso_en_pantalla_cuenta_el_escapado_y_los_controles() {
+        assert_eq!(peso_en_pantalla("abc"), 3);
+        assert_eq!(peso_en_pantalla("a\nb"), 4);
+        assert_eq!(peso_en_pantalla("\"\\"), 4);
+        assert_eq!(peso_en_pantalla("\u{1}"), 3);
+        assert_eq!(peso_en_pantalla("ñ"), 2);
+    }
+
+    #[test]
+    fn el_nombre_del_temporal_cuelga_del_destino_y_tiene_tope() {
+        assert_eq!(
+            nombre_temporal("/etc/nginx/app.conf", "0123456789ab").as_deref(),
+            Some("/etc/nginx/app.conf.magi-nuevo-0123456789ab")
+        );
+        let largo = format!("/tmp/{}", "x".repeat(MAX_NOMBRE_BYTES + 1));
+        assert_eq!(nombre_temporal(&largo, "0123456789ab"), None);
+        let justo = format!("/tmp/{}", "x".repeat(MAX_NOMBRE_BYTES));
+        assert!(nombre_temporal(&justo, "0123456789ab").is_some());
+    }
+
+    #[test]
+    fn los_identificadores_son_doce_cifras_hexadecimales_y_no_se_repiten() {
+        let uno = nuevo_id();
+        let otro = nuevo_id();
+        assert_eq!(uno.len(), 12);
+        assert!(uno.chars().all(|c| c.is_ascii_hexdigit()), "{uno}");
+        assert_ne!(uno, otro);
+    }
+
+    #[test]
+    fn el_texto_con_nul_no_es_texto() {
+        assert!(es_texto("hola\n"));
+        assert!(!es_texto("ho\0la"));
+    }
+
+    #[test]
+    fn el_modo_sale_en_octal_sin_ceros_de_mas() {
+        assert_eq!(modo_octal(0o644), "644");
+        assert_eq!(modo_octal(0o100_644), "644");
+        assert_eq!(modo_octal(0o4755), "4755");
+        assert_eq!(modo_octal(0o600), "600");
+    }
+
+    #[test]
+    fn root_nunca_necesita_sudo() {
+        let e = existente(0o644, 1000, 1000);
+        assert_eq!(
+            decidir_sudo(Some(&e), &directorio(0o755, 0), Some(0)),
+            DecisionSudo::No
+        );
+    }
+
+    #[test]
+    fn sin_saber_quien_es_el_usuario_se_pregunta_al_host() {
+        assert_eq!(
+            decidir_sudo(None, &directorio(0o755, 0), None),
+            DecisionSudo::Duda
+        );
+    }
+
+    #[test]
+    fn un_fichero_de_otro_usuario_va_con_sudo_aunque_el_directorio_se_pueda_escribir() {
+        let e = existente(0o664, 33, 33);
+        assert_eq!(
+            decidir_sudo(Some(&e), &directorio(0o777, 1000), Some(1000)),
+            DecisionSudo::Si
+        );
+    }
+
+    #[test]
+    fn en_su_propio_directorio_y_con_su_propio_fichero_no_hace_falta() {
+        let e = existente(0o644, 1000, 1000);
+        assert_eq!(
+            decidir_sudo(Some(&e), &directorio(0o755, 1000), Some(1000)),
+            DecisionSudo::No
+        );
+        assert_eq!(
+            decidir_sudo(None, &directorio(0o700, 1000), Some(1000)),
+            DecisionSudo::No
+        );
+    }
+
+    #[test]
+    fn un_directorio_propio_sin_escritura_pide_sudo_aunque_el_grupo_o_los_otros_puedan() {
+        // Mandan los bits del dueño y solo ellos.
+        assert_eq!(
+            decidir_sudo(None, &directorio(0o577, 1000), Some(1000)),
+            DecisionSudo::Si
+        );
+        assert_eq!(
+            decidir_sudo(None, &directorio(0o600, 1000), Some(1000)),
+            DecisionSudo::Si
+        );
+    }
+
+    #[test]
+    fn un_directorio_de_root_sin_escritura_para_otros_pide_sudo() {
+        let e = existente(0o644, 1000, 1000);
+        assert_eq!(
+            decidir_sudo(Some(&e), &directorio(0o755, 0), Some(1000)),
+            DecisionSudo::Si
+        );
+        assert_eq!(
+            decidir_sudo(None, &directorio(0o750, 0), Some(1000)),
+            DecisionSudo::Si
+        );
+    }
+
+    #[test]
+    fn un_directorio_para_todos_no_pide_sudo_y_uno_de_grupo_se_pregunta() {
+        assert_eq!(
+            decidir_sudo(None, &directorio(0o1777, 0), Some(1000)),
+            DecisionSudo::No
+        );
+        assert_eq!(
+            decidir_sudo(None, &directorio(0o775, 0), Some(1000)),
+            DecisionSudo::Duda
+        );
+        // Escribible por todos pero sin poder entrar: no sirve.
+        assert_eq!(
+            decidir_sudo(None, &directorio(0o702, 0), Some(1000)),
+            DecisionSudo::Si
+        );
+    }
+
+    #[test]
+    fn la_cabecera_dice_modo_dueno_sudo_y_enlace() {
+        let nombres = MapaNombres::desde_textos(
+            "root:x:0:0:root:/root:/bin/sh\nusuario:x:1000:1000::/home/usuario:/bin/sh\n",
+            "root:x:0:\nusuario:x:1000:\n",
+        );
+        let e = existente(0o644, 0, 0);
+        assert_eq!(
+            cabecera_de(Some(&e), &nombres, true, None),
+            "644 root:root · con sudo"
+        );
+        let e = existente(0o640, 1000, 1000);
+        assert_eq!(
+            cabecera_de(Some(&e), &nombres, false, Some("/srv/real.conf")),
+            "640 usuario:usuario · enlace a /srv/real.conf"
+        );
+        let e = existente(0o600, 4242, 4243);
+        assert_eq!(
+            cabecera_de(Some(&e), &nombres, false, None),
+            "600 4242:4243"
+        );
+        assert_eq!(
+            cabecera_de(None, &nombres, true, None),
+            "nuevo · 644 root:root · con sudo"
+        );
+        assert_eq!(
+            cabecera_de(None, &nombres, false, None),
+            "nuevo · modo por defecto del usuario"
+        );
+    }
+
+    #[test]
+    fn la_respuesta_lleva_ruta_bytes_sha_y_sudo() {
+        let plan = PlanEscritura {
+            ruta: "/etc/app.conf".into(),
+            real: "/etc/app.conf".into(),
+            contenido: "hola\n".into(),
+            crear: true,
+            existente: None,
+            con_sudo: true,
+            sha256_nuevo: sha256_hex(b"hola\n"),
+        };
+        let respuesta = respuesta_de_escritura(&plan);
+        assert_eq!(respuesta.datos["ruta"], "/etc/app.conf");
+        assert_eq!(respuesta.datos["bytes"], 5);
+        assert_eq!(respuesta.datos["sha256"], sha256_hex(b"hola\n"));
+        assert_eq!(respuesta.datos["con_sudo"], true);
+        assert_eq!(respuesta.datos["creado"], true);
+        assert!(respuesta.texto.contains("fichero creado: /etc/app.conf"));
+        assert!(respuesta.texto.contains("con sudo"));
+        assert_eq!(respuesta.bytes_devueltos, respuesta.texto.len());
+        assert_eq!(respuesta.tapados, 0);
+        assert_eq!(respuesta.codigo_salida, None);
+    }
 }
