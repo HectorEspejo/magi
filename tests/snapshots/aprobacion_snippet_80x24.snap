@@ -1,0 +1,27 @@
+---
+source: tests/redimensionado/arnes.rs
+---
+┌ MAGI · FLOTA ────────────────────────────────────────── 0 hosts · 0 nominal ─┐
+│  HOSTS                                                            ⇥ detalle  │
+│  ──────────────────────────────────────────────────────────────────────────  │
+│  Sin hosts: pulsa n en Hosts o I para importar                               │
+│┌ APROBAR · claude · lanzar_snippet ─────────────────────────────────────────┐│
+││                                                                            ││
+││  Host    web-01                      Nivel   operar                        ││
+││  Snippet limpiar-logs                                                      ││
+││  ────────────────────────────────────────────────────────────────────────  ││
+││  Comando:                                                                  ││
+││    journalctl --vacuum-time=7d && docker system prune -f                   ││
+││                                                                            ││
+││                                                                            ││
+││  ────────────────────────────────────────────────────────────────────────  ││
+││  Pedida hace 1 min · caduca en 9 min                                       ││
+││  Ctrl+K aprobar   x rechazar con motivo   ↑↓ PgUp PgDn desplazar           ││
+││  Esc más tarde                                                             ││
+││                                                                            ││
+│└────────────────────────────────────────────────────────────────────────────┘│
+│                                                                              │
+│                                                                              │
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
+ ↵ ssh  r sondear  ⇥ detalle  R todos  a auto  e editar  / filtrar  ? más

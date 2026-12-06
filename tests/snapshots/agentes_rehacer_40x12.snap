@@ -1,0 +1,15 @@
+---
+source: tests/redimensionado/vistas_r.rs
+---
+┌ MAGI · AGENTES ──────────────────────┐
+│┌ REHACER LA CLAVE ──────────────────┐│
+││                                    ││
+││ ¿Rehacer la clave de «claude»?     ││
+││ La anterior deja de valer al       ││
+││ momento: lo que la use fallará en  ││
+││ su siguiente llamada.              ││
+││ La nueva se enseña una sola vez.   ││
+││                                    ││
+││ s confirmar   n / esc cancelar     ││
+└└────────────────────────────────────┘┘
+ ⇥ bloque  n nuevo  p permiso  ? más

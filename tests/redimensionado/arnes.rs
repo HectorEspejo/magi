@@ -341,6 +341,10 @@ impl AppPrueba {
             Lista::VistaPrevia,
             Lista::Modal,
             Lista::Ayuda,
+            Lista::AgentesPeticiones,
+            Lista::AgentesFichas,
+            Lista::AgentesPermisos,
+            Lista::AgentesActividad,
         ] {
             if let Some(ventana) = disposicion.lista(lista) {
                 assert!(

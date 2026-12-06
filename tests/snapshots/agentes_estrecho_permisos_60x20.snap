@@ -1,0 +1,23 @@
+---
+source: tests/redimensionado/vistas_r.rs
+---
+┌ MAGI · AGENTES ──────────────────────────────────────────┐
+│ PERMISOS DE claude ─────────────────────────────── ⇥ 3/4 │
+│▸ shell  web-01                          hasta 01/01 18:00│
+│  mirar  grupo produccion          sens. hasta 02/01 10:00│
+│  operar etiq. staging                   caducado         │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+└──────────────────────────────────────────────────────────┘
+ ⚠ 2 peticiones de agentes · F11  ⇥ bloque  X cortar  ? más

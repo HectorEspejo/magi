@@ -1,0 +1,15 @@
+---
+source: tests/redimensionado/arnes.rs
+---
+┌ MAGI · FLOTA ── 0 hosts · 0 nominal ─┐
+│┌ APROBAR · claude · escribir_fiche… ┐│
+││ web-01:/etc/nginx/sites-available/ ││
+││ app.conf                           ││
+││ Cambios:                           ││
+││   --- a/etc/nginx/sites-available/ ││
+││ ↪ app.conf                         ││
+││   +++ b/etc/nginx/sites-available/ ││
+││ Ctrl+K aprobar   x rechazar        ││
+││ ↑↓ mover   Esc luego               ││
+└└─────────────────────────── ↑↓ 1/66 ┘┘
+ ↵ ssh  r sondear  ⇥ detalle  ? más

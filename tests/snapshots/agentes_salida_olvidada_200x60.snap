@@ -1,0 +1,63 @@
+---
+source: tests/redimensionado/vistas_r.rs
+---
+┌ MAGI · AGENTES ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
+│ PETICIONES · 2 ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────│
+│▸⚠ claude web-01 ejecutar         systemctl restart nginx                                                                                                                                    hace NN s│
+│ ⚠ claude db-01  escribir_fichero /etc/postgresql/16/main/postgresql.conf                                                                                                                    hace NN m│
+│ AGENTES · 2 ────────────────────────────────────────────────────────────────────────────│ PERMISOS DE claude ────────────────────────────────────────────────────────────────────────────────────────│
+│▸● claude   2 permisos   NN s   magi_ag_AAAA Claude Code en el portátil                  │▸ shell  web-01                                                                            hasta 01/01 18:00│
+│ ○ opencode sin permisos —      magi_ag_BBBB                                             │  mirar  grupo produccion                                                            sens. hasta 02/01 10:00│
+│                                                                                         │  operar etiq. staging                                                                     caducado         │
+│ ACTIVIDAD · 5 ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────│
+│▸ HH:MM:SS claude web-01 leer_fichero /etc/nginx/nginx.conf                                                                                                                        ✓ 3,1 KiB   310 ms │
+│  HH:MM:SS claude web-01 ejecutar     df -h                                                                                                                                        ✓ 0 · 0,2 s 200 ms │
+│  HH:MM:SS claude db-01  logs         postgresql                                                                                                                                   ✓ 200 lín.  1,4 s  │
+│  HH:MM:SS claude web-01 ejecutar     systemctl restart nginx                                                                                                                      ⚠ pendiente        │
+│  HH:MM:SS claude db-01  leer_fichero /srv/app/.env                                                                                                                                ✕ sensible  5 ms   │
+│                                                                                                                                                                                                      │
+│                                                                                                                                                                                                      │
+│                                                                                                                                                                                                      │
+│                                                                                                                                                                                                      │
+│                                                                                                                                                                                                      │
+│                                                                                                                                                                                                      │
+│                                                                                                                                                                                                      │
+│                                                                                                                                                                                                      │
+│                                                                                                                                                                                                      │
+│                                                                                                                                                                                                      │
+│                                                 ┌ LO QUE VIO EL AGENTE ────────────────────────────────────────────────────────────────────────────┐                                                 │
+│                                                 │                                                                                                  │                                                 │
+│                                                 │  claude · web-01 · leer_fichero                                                                  │                                                 │
+│                                                 │  /etc/nginx/nginx.conf                                                                           │                                                 │
+│                                                 │                                                                                                  │                                                 │
+│                                                 │  La salida ya no está en memoria.                                                                │                                                 │
+│                                                 │  El servidor guarda lo que vio cada agente una hora (las últimas 200 peticiones) y nunca lo      │                                                 │
+│                                                 │  escribe en disco.                                                                               │                                                 │
+│                                                 │                                                                                                  │                                                 │
+│                                                 │  ↑↓ PgUp PgDn desplazar   esc cerrar                                                             │                                                 │
+│                                                 │                                                                                                  │                                                 │
+│                                                 └──────────────────────────────────────────────────────────────────────────────────────────────────┘                                                 │
+│                                                                                                                                                                                                      │
+│                                                                                                                                                                                                      │
+│                                                                                                                                                                                                      │
+│                                                                                                                                                                                                      │
+│                                                                                                                                                                                                      │
+│                                                                                                                                                                                                      │
+│                                                                                                                                                                                                      │
+│                                                                                                                                                                                                      │
+│                                                                                                                                                                                                      │
+│                                                                                                                                                                                                      │
+│                                                                                                                                                                                                      │
+│                                                                                                                                                                                                      │
+│                                                                                                                                                                                                      │
+│                                                                                                                                                                                                      │
+│                                                                                                                                                                                                      │
+│                                                                                                                                                                                                      │
+│                                                                                                                                                                                                      │
+│                                                                                                                                                                                                      │
+│                                                                                                                                                                                                      │
+│                                                                                                                                                                                                      │
+│                                                                                                                                                                                                      │
+│                                                                                                                                                                                                      │
+└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+ ⚠ 2 peticiones de agentes · claude en web-01 · F11  ↵ lo que vio  n nuevo  p permiso  X cortar  / filtrar  ↓↑ mover  q volver  ? ayuda

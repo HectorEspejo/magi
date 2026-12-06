@@ -1,0 +1,15 @@
+---
+source: tests/redimensionado/arnes.rs
+---
+┌ MAGI · FLOTA ── 0 hosts · 0 nominal ─┐
+│┌ APROBAR · claude · escribir_fiche… ┐│
+││ web-01:/etc/nginx/sites-available/ ││
+││ app.conf                           ││
+││ Cambios:                           ││
+││        location /ruta-01 { proxy_p ││
+││ ↪ ass http://127.0.0.1:8080; }     ││
+││        location /ruta-02 { proxy_p ││
+││ Ctrl+K aprobar   x rechazar        ││
+││ ↑↓ mover   Esc luego               ││
+└└─────────────────────────── ↑↓ 4/66 ┘┘
+ ↵ ssh  r sondear  ⇥ detalle  ? más

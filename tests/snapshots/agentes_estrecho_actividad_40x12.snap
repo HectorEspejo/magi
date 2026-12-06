@@ -1,0 +1,15 @@
+---
+source: tests/redimensionado/vistas_r.rs
+---
+┌ MAGI · AGENTES ──────────────────────┐
+│ ACTIVIDAD · 5 ──────────────── ⇥ 4/4 │
+│  claude web-01 /etc/ngin… ✓ 3,1 KiB  │
+│  claude web-01 df -h      ✓ 0 · 0,2 s│
+│  claude db-01  postgresql ✓ 200 lín. │
+│  claude web-01 systemctl… ⚠ pendiente│
+│▸ claude db-01  /srv/app/… ✕ sensible │
+│                                      │
+│                                      │
+│                                      │
+└──────────────────────────────────────┘
+ ⚠ 2  ⇥ bloque  ↵ lo que vio  ? más

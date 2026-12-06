@@ -2262,6 +2262,9 @@ pub enum AccionDialogo {
     },
     /// Acciones confirmadas de las sesiones persistentes (Fase 16).
     Persistentes(AccionPersistentes),
+    /// Acciones confirmadas de la vista Agentes (Fase 18): rehacer la clave y
+    /// retirar una ficha.
+    Agentes(agentes::AccionAgentes),
     /// Acciones confirmadas de la vista Snippets (Fase 6).
     Snippets(AccionSnippets),
     /// Lanzamiento de snippets (Fase 6): `p` con más de cinco hosts.
@@ -2364,6 +2367,9 @@ pub enum EntradaTextoAccion {
 pub enum Dialogo {
     /// Aprobación de una petición de agente (Fase 18, §6.4 y §6.5).
     Aprobacion(Box<agentes_aprobacion::DialogoAprobacion>),
+    /// Diálogos de la vista Agentes (Fase 18): nuevo agente y su clave, dar un
+    /// permiso y lo que vio el agente.
+    Agentes(Box<agentes::DialogoAgentes>),
     /// Diálogos de las sesiones persistentes (Fase 16): nueva, ficha,
     /// renombrar, terminar, borrar y limpiar.
     Persistentes(DialogoPersistentes),
@@ -2581,6 +2587,7 @@ impl Dialogo {
             }
             Dialogo::Persistentes(dialogo) => dialogo.pegar_texto(texto),
             Dialogo::Aprobacion(dialogo) => dialogo.pegar_texto(texto),
+            Dialogo::Agentes(dialogo) => dialogo.pegar_texto(texto),
             Dialogo::Llavero(dialogo) => dialogo.pegar_texto(texto),
             Dialogo::ExportarRegistro { estado } => {
                 estado.campo.insertar_texto(texto);
@@ -2730,6 +2737,8 @@ pub enum AccionPaleta {
     SondearHost(i64),
     SondearTodos,
     IrAFlota,
+    /// Paleta: ir a la vista AGENTES (`F11`, que en Termux no llega).
+    IrAAgentes,
     OlvidarContrasena(i64),
     /// Fase 12: olvidar la huella del certificado de un escritorio.
     OlvidarHuella(i64),
@@ -3765,6 +3774,7 @@ impl App {
         if let Some(inicio) = inicio(Lista::Ayuda) {
             self.desplazamiento_ayuda = inicio;
         }
+        self.sincronizar_agentes(disposicion);
     }
 
     /// Disposición del último pintado.
@@ -3880,6 +3890,14 @@ impl App {
             Evento::Redimension(cols, filas) => self.geometria.registrar((cols, filas), ahora),
             Evento::Pegado(texto) => {
                 self.sucio = true;
+                // El filtro de la vista Agentes (Fase 18) es un campo más.
+                if self.dialogo.is_none()
+                    && self.paleta.is_none()
+                    && !self.ayuda
+                    && self.pegar_en_filtro_agentes(&texto)
+                {
+                    return;
+                }
                 self.despachar_pegado(texto);
             }
             Evento::Raton(raton) => {
@@ -4015,6 +4033,7 @@ impl App {
     fn tick(&mut self) {
         self.tick_sincronizacion();
         self.tick_servicios();
+        self.tick_agentes();
         self.tick_llavero();
         self.tick_termux();
         // Las aperturas de sesiones persistentes que nunca recibieron pestaña
@@ -4833,7 +4852,19 @@ impl App {
 
     /// Mensajes del servidor de sesiones que no resuelve la tarea de lectura.
     fn evento_servidor(&mut self, mensaje: protocolo::MensajeServidor) {
+        // Las aprobaciones de agente (Fase 18) van las primeras: sus
+        // `SudoComprobado` y `Error` llevan ids propios, y Servicios consume todos
+        // los `SudoComprobado`; y la lista de peticiones la mira antes de que la
+        // vista la consuma.
+        if self.evento_aprobacion_agente(&mensaje) {
+            return;
+        }
         if self.evento_servicios(&mensaje) {
+            return;
+        }
+        // Los agentes de IA (Fase 18): las peticiones y la actividad, y lo que
+        // piden la vista y los diálogos de aprobación.
+        if self.evento_agentes(&mensaje) {
             return;
         }
         // Las sesiones persistentes van antes que el terminal: la terminación de
@@ -5194,8 +5225,9 @@ impl App {
             | protocolo::MensajeServidor::TmuxTerminada { .. }
             | protocolo::MensajeServidor::Portapapeles { .. }
             | protocolo::MensajeServidor::PortapapelesPedido { .. } => {}
-            // CONTRATO-S2-UI: las completa la pista de la vista Agentes
-            // (`evento_agentes`); hasta entonces las ventanas las ignoran.
+            // Los de los agentes de IA (Fase 18) los resuelven `evento_agentes`
+            // y `evento_aprobacion_agente`; lo que no reclama nadie (la
+            // respuesta de algo que ya no está en vuelo) se descarta.
             protocolo::MensajeServidor::PeticionesAgente { .. }
             | protocolo::MensajeServidor::ActividadAgentes { .. }
             | protocolo::MensajeServidor::DetallePeticion { .. }
@@ -5642,6 +5674,9 @@ impl App {
         self.peticiones_servicio.clear();
         // Sesiones persistentes: su lista y lo que estaba en vuelo (Fase 16).
         self.persistentes_servidor_caido();
+        // Agentes de IA (Fase 18): sus peticiones y su actividad eran del
+        // servidor; la barra no puede seguir diciendo que hay peticiones.
+        self.agentes_servidor_caido();
         // Las peticiones de escritorio en vuelo y sus enlaces ya no valen.
         self.peticiones_escritorio.clear();
         self.aperturas_escritorio.clear();
@@ -7033,6 +7068,11 @@ impl App {
             accion: AccionPaleta::IrAFlota,
         });
         entradas.push(EntradaPaleta {
+            etiqueta: "agentes de IA (F11)".to_string(),
+            categoria: "agentes",
+            accion: AccionPaleta::IrAAgentes,
+        });
+        entradas.push(EntradaPaleta {
             etiqueta: "ir a identidades".to_string(),
             categoria: "acción",
             accion: AccionPaleta::IrAIdentidades,
@@ -7260,6 +7300,10 @@ impl App {
                     Some(AccionPaleta::IrAFlota) => {
                         self.paleta = None;
                         self.ir_a_vista(Vista::Flota);
+                    }
+                    Some(AccionPaleta::IrAAgentes) => {
+                        self.paleta = None;
+                        self.ir_a_vista(Vista::Agentes);
                     }
                     Some(AccionPaleta::OlvidarContrasena(id)) => {
                         let id = *id;
@@ -7534,6 +7578,7 @@ impl App {
             Vista::Sincronizacion => self.ir_a_sincronizacion(),
             Vista::Conflictos => self.ir_a_conflictos(),
             Vista::Servicios => self.abrir_servicios(None),
+            Vista::Agentes => self.abrir_agentes(),
         }
     }
 
@@ -9280,6 +9325,12 @@ impl App {
                 self.abrir_servicios(None);
                 return;
             }
+            // Agentes de IA (Fase 18). En Termux `F11` no llega: `prefijo a` y
+            // la paleta.
+            KeyCode::F(11) => {
+                self.ir_a_vista(Vista::Agentes);
+                return;
+            }
             KeyCode::Char('p') if tecla.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.abrir_paleta();
                 return;
@@ -9292,6 +9343,7 @@ impl App {
         if tecla.code == KeyCode::Char('?')
             && match self.vista {
                 Vista::Transferencias | Vista::Sesiones => true,
+                Vista::Agentes => !self.agentes.filtrando,
                 Vista::Servicios => {
                     !self.servicios.filtro_activo
                         && self
@@ -9327,6 +9379,7 @@ impl App {
             Vista::Sincronizacion => self.tecla_sincronizacion(tecla),
             Vista::Conflictos => self.tecla_conflictos(tecla),
             Vista::Servicios => self.tecla_servicios(tecla),
+            Vista::Agentes => self.tecla_agentes(tecla),
         }
     }
 
@@ -9456,6 +9509,7 @@ impl App {
                 // se pueda leer lo que va a hacer.
                 | Dialogo::TeclasTermux(_)
         ) || matches!(dialogo, Dialogo::Llavero(llavero) if llavero.es_informativo())
+            || matches!(dialogo, Dialogo::Agentes(agentes) if agentes.es_informativo())
     }
 
     /// ↑ ↓ PgUp PgDn sobre un diálogo informativo: mueven su desplazamiento
@@ -9488,6 +9542,7 @@ impl App {
         };
         match dialogo {
             Dialogo::Aprobacion(dialogo) => self.tecla_dialogo_aprobacion(dialogo, tecla),
+            Dialogo::Agentes(dialogo) => self.tecla_dialogo_agentes(*dialogo, tecla),
             Dialogo::Persistentes(dialogo) => self.tecla_dialogo_persistentes(dialogo, tecla),
             Dialogo::Llavero(dialogo) => self.tecla_dialogo_llavero(dialogo, tecla),
             Dialogo::TeclasTermux(dialogo) => self.tecla_dialogo_de_teclas(dialogo, tecla),
@@ -11748,6 +11803,7 @@ impl App {
                 self.terminar_tmux(host_id, servidor, nombre);
             }
             AccionDialogo::Persistentes(accion) => self.ejecutar_accion_persistentes(accion),
+            AccionDialogo::Agentes(accion) => self.ejecutar_accion_agentes(accion),
             AccionDialogo::Snippets(accion) => self.ejecutar_accion_snippets(accion),
             AccionDialogo::Lanzar(accion) => self.ejecutar_accion_lanzar(accion),
             AccionDialogo::Resultados(accion) => self.ejecutar_accion_resultados(accion),
@@ -11826,6 +11882,7 @@ impl App {
                 self.pila_dialogos
                     .retain(|dialogo| !matches!(dialogo, Dialogo::Escritorio(_)));
                 self.pestana_activa = None;
+                self.agentes_servidor_caido();
                 self.servidor = cliente::Cliente::sin_servidor();
                 self.servidor_pid = None;
                 self.servidor_desde = None;
@@ -11888,6 +11945,7 @@ impl App {
                     Vista::Snippets => self.ir_a_snippets(),
                     Vista::Resultados => self.ir_a_resultados(),
                     Vista::Servicios => self.abrir_servicios(None),
+                    Vista::Agentes => self.abrir_agentes(),
                     _ => self.vista = vista,
                 }
             }

@@ -18,6 +18,7 @@ pub mod puerta_escritura;
 pub mod puerta_exec;
 pub mod puerta_herramientas;
 pub mod puerta_orden;
+pub mod puerta_peticiones;
 pub mod puerta_servicio;
 pub mod puerta_sftp;
 pub mod servicios;
@@ -207,6 +208,11 @@ pub struct EstadoServidor {
             crate::agentes::herramientas::ErrorPuerta,
         ),
     >,
+    /// Las peticiones de agente (Fase 18): pendientes y en curso, lo que se
+    /// guarda de las terminadas para `esperar` y la actividad. Todo en memoria.
+    /// Las pendientes y las en curso son trabajo del servidor
+    /// (`TrabajoServidor.agentes`).
+    pub peticiones_agentes: puerta_peticiones::Peticiones,
 }
 
 impl EstadoServidor {
@@ -267,8 +273,8 @@ impl EstadoServidor {
             escritorios: self.escritorios.cuenta(),
             acciones_servicio: self.servicios.cuantas_acciones(),
             tuneles_temporales: tuneles_temporales::cuenta(self),
-            // CONTRATO-S2-SERVIDOR: peticiones de agente pendientes o en curso.
-            agentes: 0,
+            // Peticiones de agente pendientes o en curso (Fase 18).
+            agentes: self.peticiones_agentes.cuenta(),
         }
     }
 }
@@ -417,6 +423,7 @@ pub async fn arrancar_con(
         puertas: HashMap::new(),
         puerta_control: Arc::new(puerta::ControlPuerta::default()),
         puerta_fallos: HashMap::new(),
+        peticiones_agentes: puerta_peticiones::Peticiones::default(),
     }));
 
     // La puerta para agentes (Fase 18): su socket propio, después del de
@@ -454,8 +461,11 @@ pub async fn arrancar_con(
     tokio::spawn(revisar_sesiones(estado.clone()));
     tokio::spawn(ejecuciones::revisar(estado.clone()));
     tokio::spawn(escritorios::revisar(estado.clone()));
+    tokio::spawn(puerta_peticiones::revisar(estado.clone()));
     if termux.is_some() {
         tokio::spawn(android::reconciliar(estado.clone()));
+        // Los avisos de Android de las peticiones de agente (Fase 18).
+        tokio::spawn(puerta_peticiones::revisar_termux(estado.clone()));
     }
     if let Some(avisos) = estado.lock().await.escritorios.tomar_avisos() {
         tokio::spawn(escritorios::bucle_avisos(estado.clone(), avisos));
@@ -710,7 +720,10 @@ async fn revisar_inactividad(estado: Arc<tokio::sync::Mutex<EstadoServidor>>) {
                 || estado_bloqueado.transferencias.hay_vivas()
                 || tuneles::hay_activos(&estado_bloqueado)
                 || estado_bloqueado.ejecuciones.hay_en_curso()
-                || estado_bloqueado.servicios.hay_acciones();
+                || estado_bloqueado.servicios.hay_acciones()
+                // Una petición de agente pendiente o en curso no se pierde por
+                // inactividad (caduca sola o la resuelve la persona).
+                || estado_bloqueado.peticiones_agentes.hay_vivas();
             if !ocupado {
                 match estado_bloqueado.vacio_desde {
                     None => {
@@ -832,6 +845,9 @@ async fn apagar_limpio(estado: &Arc<tokio::sync::Mutex<EstadoServidor>>) {
     // con el servidor (§3.7). Los dos se anotan antes de soltar la red.
     escritura_varios::apagar(estado).await;
     tuneles_temporales::apagar(estado).await;
+    // Las peticiones de agentes que quedan (pendientes y en curso) se cancelan
+    // y se anotan antes de soltar la red.
+    puerta_peticiones::apagar(&mut *estado.lock().await);
     let tuneles = tuneles::retirar_todos(estado, "el servidor se apaga").await;
     let (conexiones, rutas, recursos_escritorios) = {
         let mut estado_bloqueado = estado.lock().await;
@@ -891,7 +907,14 @@ async fn apagar_limpio(estado: &Arc<tokio::sync::Mutex<EstadoServidor>>) {
     // el plazo de su orden más 3 s: no alarga el apagado más que eso.
     let cierre_termux = {
         let estado = estado.clone();
-        tokio::spawn(async move { android::terminar(&estado).await })
+        tokio::spawn(async move {
+            // Los avisos de Android de las peticiones de agente (ya canceladas)
+            // se retiran a la vez que los de las sesiones.
+            tokio::join!(
+                android::terminar(&estado),
+                puerta_peticiones::retirar_avisos_al_apagar(&estado)
+            );
+        })
     };
     let red = async {
         let mut tareas: Vec<tokio::task::JoinHandle<()>> = tuneles
@@ -1080,6 +1103,9 @@ async fn encolar_servicios(
 /// puede adelantarla, y es síncrona a propósito para que no pueda volver a
 /// separarse del registro con un `await`.
 fn enviar_bienvenida(estado_bloqueado: &mut EstadoServidor, cliente_id: u32) {
+    // La actividad de los agentes (Fase 18) se calcula antes de tomar al
+    // cliente: poda lo que pasó su hora.
+    let actividad_agentes = estado_bloqueado.peticiones_agentes.lista_actividad();
     let Some(cliente) = estado_bloqueado.clientes.get(&cliente_id) else {
         return;
     };
@@ -1095,10 +1121,19 @@ fn enviar_bienvenida(estado_bloqueado: &mut EstadoServidor, cliente_id: u32) {
         ejecuciones: estado_bloqueado.ejecuciones.info(),
         acciones_servicio: estado_bloqueado.servicios.acciones(),
         tuneles_temporales: tuneles_temporales::lista(estado_bloqueado),
-        // CONTRATO-S2-SERVIDOR: la lista real de peticiones pendientes.
-        peticiones_agente: Vec::new(),
+        peticiones_agente: estado_bloqueado.peticiones_agentes.lista(),
     };
     difusion::enviar(cliente, mensaje);
+    // La actividad de los agentes va detrás de la Bienvenida, en el mismo
+    // bloqueo, cuando hay alguna (otra difusión completa, T27).
+    if !actividad_agentes.is_empty() {
+        difusion::enviar(
+            cliente,
+            MensajeServidor::ActividadAgentes {
+                lista: actividad_agentes,
+            },
+        );
+    }
     // La lista de escritorios va detrás de la Bienvenida cuando hay alguna
     // sesión: es una difusión completa más, como la de sesiones (T27). Sin
     // escritorios no se manda nada: la ventana arranca con la lista vacía.
@@ -1751,23 +1786,105 @@ async fn manejar_mensaje(
             sesiones::mover(estado, sesion_id, posicion).await;
         }
         // ------------------------------------------------- agentes de IA (v11)
-        // CONTRATO-S2-SERVIDOR: las completa la pista del ciclo de vida de las
-        // peticiones (`puerta_peticiones`). Hasta entonces contestan «sin
-        // implementar» para que una ventana nunca se quede esperando.
-        MensajeCliente::PedirDetallePeticion { peticion_id, .. }
-        | MensajeCliente::ResolverPeticionAgente { peticion_id, .. }
-        | MensajeCliente::PedirSalidaAgente { peticion_id, .. }
-        | MensajeCliente::CortarAgentes { peticion_id } => {
+        MensajeCliente::PedirDetallePeticion {
+            peticion_id,
+            peticion,
+        } => {
+            let estado_bloqueado = estado.lock().await;
+            let detalle = puerta_peticiones::detalle(&estado_bloqueado, peticion);
+            if let Some(cliente) = estado_bloqueado.clientes.get(&cliente_id) {
+                difusion::enviar(
+                    cliente,
+                    MensajeServidor::DetallePeticion {
+                        peticion_id,
+                        detalle,
+                    },
+                );
+            }
+        }
+        MensajeCliente::PedirSalidaAgente {
+            peticion_id,
+            peticion,
+        } => {
+            let mut estado_bloqueado = estado.lock().await;
+            let (texto, truncado, tapados) =
+                puerta_peticiones::salida_vista(&mut estado_bloqueado, peticion);
+            if let Some(cliente) = estado_bloqueado.clientes.get(&cliente_id) {
+                difusion::enviar(
+                    cliente,
+                    MensajeServidor::SalidaAgente {
+                        peticion_id,
+                        peticion,
+                        texto,
+                        truncado,
+                        tapados,
+                    },
+                );
+            }
+        }
+        MensajeCliente::CortarAgentes { peticion_id } => {
+            let (pendientes, en_curso) = {
+                let mut estado_bloqueado = estado.lock().await;
+                puerta_peticiones::cortar(&mut estado_bloqueado)
+            };
+            // Las filas de lo cortado ya están encoladas: con la barrera, quien
+            // lea REGISTRO al recibir la respuesta las encuentra.
+            confirmar_escritura(estado).await;
             let estado_bloqueado = estado.lock().await;
             if let Some(cliente) = estado_bloqueado.clientes.get(&cliente_id) {
                 difusion::enviar(
                     cliente,
-                    MensajeServidor::Error {
-                        mensaje: "las peticiones de agente aún no están disponibles".to_string(),
-                        peticion_id: Some(peticion_id),
+                    MensajeServidor::AgentesCortados {
+                        peticion_id,
+                        pendientes,
+                        en_curso,
                     },
                 );
             }
+        }
+        // Resolver puede esperar a otra ventana que resuelve la misma petición,
+        // leer la base de datos y validar la deliberación: va en su propia
+        // tarea, para no parar los mensajes de esta ventana (la petición tiene
+        // su propio cerrojo, así que el orden entre ventanas no importa).
+        MensajeCliente::ResolverPeticionAgente {
+            peticion_id,
+            peticion,
+            decision,
+            motivo,
+            sudo,
+            deliberacion,
+        } => {
+            let estado_tarea = estado.clone();
+            tokio::spawn(async move {
+                let resolucion = puerta_peticiones::resolver(
+                    &estado_tarea,
+                    puerta_peticiones::Resolucion {
+                        peticion,
+                        decision,
+                        motivo,
+                        sudo,
+                        deliberacion,
+                    },
+                )
+                .await;
+                let estado_bloqueado = estado_tarea.lock().await;
+                let Some(cliente) = estado_bloqueado.clientes.get(&cliente_id) else {
+                    // La ventana ya no está: lo resuelto, resuelto queda.
+                    return;
+                };
+                let mensaje = match resolucion {
+                    Some(resolucion) => MensajeServidor::PeticionAgenteResuelta {
+                        peticion_id,
+                        peticion,
+                        resolucion,
+                    },
+                    None => MensajeServidor::Error {
+                        mensaje: "esa petición de agente ya no existe".to_string(),
+                        peticion_id: Some(peticion_id),
+                    },
+                };
+                difusion::enviar(cliente, mensaje);
+            });
         }
         // El saludo ya se consumió en `tarea_conexion`.
         MensajeCliente::Hola { .. } => {

@@ -936,7 +936,8 @@ async fn el_nivel_manda_y_una_orden_de_lectura_cabe_en_mirar() {
         "{respuesta:?}"
     );
     // Con operar sigue sin caber una orden libre; con shell, sí, y pide
-    // aprobación (llega en el sprint 2).
+    // aprobación: queda pendiente (el ciclo de las peticiones tiene sus
+    // pruebas en `agentes_peticiones`).
     let operar = sembrar(
         rutas,
         "operador",
@@ -959,17 +960,24 @@ async fn el_nivel_manda_y_una_orden_de_lectura_cabe_en_mirar() {
         &[DestinoPermiso::Host(escenario.hosts[0])],
     );
     let mut puerta_shell = Puerta::conectada(rutas, &shell.clave).await;
+    con_gancho(
+        &escenario,
+        GanchoPruebas {
+            tramo: Duration::from_millis(300),
+            ..GanchoPruebas::default()
+        },
+    )
+    .await;
     match puerta_shell
         .pedir(ejecutar(1, "prueba-1", "systemctl restart nginx"))
         .await
     {
-        MensajePuertaServidor::Error {
-            codigo: CodigoError::FalloRemoto,
-            mensaje,
-            ..
-        } => assert!(mensaje.contains("sprint 2"), "{mensaje}"),
-        otro => panic!("se esperaba el aviso del sprint 2 y llegó {otro:?}"),
+        MensajePuertaServidor::Pendiente { estado, .. } => {
+            assert_eq!(estado, magi::agentes::protocolo::EstadoPeticion::Pendiente);
+        }
+        otro => panic!("se esperaba Pendiente y llegó {otro:?}"),
     }
+    puerta::fijar_gancho_de_pruebas(escenario.rutas(), None);
     // Esperar y cancelar una petición que no existe.
     assert_eq!(
         puerta_shell

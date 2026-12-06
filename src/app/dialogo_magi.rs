@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
-use crossterm::event::{KeyCode, KeyEvent};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use magi_nucleo::deliberacion::salud::{self, DecisionSalud};
 use magi_nucleo::deliberacion::{
@@ -21,10 +21,11 @@ use magi_nucleo::deliberacion::{
     ResultadoDeliberacion, Trabajo, Veredicto,
 };
 
-use crate::deliberacion::estado::{consenso, AccionMaquina, Consenso, MaquinaDeliberacion};
+use crate::agentes::peticiones::DetallePeticionAgente;
+use crate::deliberacion::estado::{consenso, AccionMaquina, Consenso, Fase, MaquinaDeliberacion};
 use crate::deliberacion::{self, LimitesDeConfig, ProveedoresEscritorio};
 use crate::modelo::{Host, ResultadoRegistro};
-use crate::protocolo::DeliberacionLanzada;
+use crate::protocolo::{DeliberacionLanzada, Objetivo, Secreto, TipoObjetivo};
 use crate::snippets::MotivoDeliberacion;
 use crate::ui::disposicion::Lista;
 
@@ -79,9 +80,103 @@ impl PlanServicio {
     }
 }
 
+/// Una petición de agente que ya deliberaba (Fase 18): snippet crítico, acción de
+/// servicio que deja algo parado o host con verificaciones. Lleva lo que la
+/// deliberación MAGI necesita y lo que hará falta al aprobarla, fijado al abrir
+/// (T33).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlanAgente {
+    /// El id de la petición de agente (rango 2^50).
+    pub peticion: u64,
+    pub agente: String,
+    /// El texto exacto que el servidor espera en `DELIBERACIONES.accion`.
+    pub accion: String,
+    pub hosts: Vec<(i64, String)>,
+    pub snippet_id: Option<i64>,
+    /// La contraseña de sudo ya comprobada, si la petición la necesita. En el
+    /// depurado sale como `***` y nunca llega al agente.
+    pub sudo: Option<Secreto>,
+    /// En una acción de servicio, su objetivo: MELCHIOR-1 no cuenta su estado y
+    /// el diálogo avisa de las unidades críticas.
+    pub objetivo: Option<Objetivo>,
+    /// Lo que enseñó el servidor de la petición: la orden entera, el diff o el
+    /// comando para `v`, y el diálogo «aprobando…».
+    pub detalle: Box<DetallePeticionAgente>,
+}
+
+impl PlanAgente {
+    /// El plan de una petición cuyo detalle trae `plan`; `None` si no lo trae.
+    pub fn desde_detalle(detalle: DetallePeticionAgente, sudo: Option<Secreto>) -> Option<Self> {
+        let plan = detalle.plan.clone()?;
+        let hosts = if plan.hosts.is_empty() {
+            vec![(detalle.host_id, detalle.host.clone())]
+        } else {
+            plan.hosts
+        };
+        Some(Self {
+            peticion: detalle.peticion,
+            agente: detalle.agente.clone(),
+            accion: plan.accion,
+            hosts,
+            snippet_id: plan.snippet_id,
+            sudo,
+            objetivo: detalle.objetivo.as_deref().and_then(objetivo_de_detalle),
+            detalle: Box::new(detalle),
+        })
+    }
+
+    /// Lo que `v` enseña en la deliberación, si la acción en una línea no lo
+    /// dice todo: la orden entera, el diff o el comando.
+    pub fn pista_detalle(&self) -> Option<&'static str> {
+        if self.detalle.orden.is_some() {
+            Some("la orden entera")
+        } else if self.detalle.diff.is_some() {
+            Some("el diff")
+        } else if self.detalle.comando.is_some() {
+            Some("el comando")
+        } else {
+            None
+        }
+    }
+}
+
+/// El objetivo de una acción de servicio tal como lo escribe el servidor en el
+/// detalle: «<tipo> <nombre>» (`unidad nginx.service`, `contenedor web`...).
+/// Cualquier otra forma no es un objetivo conocido.
+fn objetivo_de_detalle(texto: &str) -> Option<Objetivo> {
+    let (tipo, nombre) = texto.trim().split_once(' ')?;
+    let tipo = TipoObjetivo::desde_texto(tipo)?;
+    let nombre = nombre.trim();
+    if nombre.is_empty()
+        || nombre.len() > 255
+        || nombre
+            .chars()
+            .any(|caracter| caracter.is_control() || caracter.is_whitespace())
+    {
+        return None;
+    }
+    Some(Objetivo {
+        tipo,
+        nombre: nombre.to_string(),
+    })
+}
+
+/// Los servicios que MELCHIOR-1 no cuenta al deliberar una acción sobre un
+/// objetivo: él mismo y, si es un timer, el servicio que lanza.
+fn excluir_de_salud(objetivo: &Objetivo) -> Vec<String> {
+    let mut nombres = vec![objetivo.nombre.clone()];
+    if objetivo.tipo == magi_nucleo::servicios::TipoObjetivo::Timer {
+        if let Some(base) = objetivo.nombre.strip_suffix(".timer") {
+            nombres.push(format!("{base}.service"));
+        }
+    }
+    nombres
+}
+
 /// Lo que se delibera: la ejecución de un snippet (F6), una sincronización de
-/// directorio (F8) o una acción sobre un servicio o contenedor (Fase 13).
-/// Fijado al abrir la deliberación (T33).
+/// directorio (F8), una acción sobre un servicio o contenedor (Fase 13), la
+/// escritura en varios paneles (F15) o una petición de agente (F18). Fijado al
+/// abrir la deliberación (T33).
 #[derive(Debug, Clone, PartialEq)]
 pub enum PlanDeliberado {
     Snippet(PlanEjecucion),
@@ -94,6 +189,16 @@ pub enum PlanDeliberado {
         sesiones: Vec<u32>,
         hosts: Vec<(i64, String)>,
     },
+    /// Una petición de agente que ya deliberaba (Fase 18). Al aprobar, entrega
+    /// la deliberación a `ResolverPeticionAgente`. Solo en el escritorio (R135):
+    /// el plan del núcleo, el del móvil, no la lleva.
+    Agente(PlanAgente),
+}
+
+impl From<PlanAgente> for PlanDeliberado {
+    fn from(plan: PlanAgente) -> Self {
+        PlanDeliberado::Agente(plan)
+    }
 }
 
 impl From<PlanServicio> for PlanDeliberado {
@@ -126,6 +231,7 @@ impl PlanDeliberado {
             PlanDeliberado::EscrituraVarios { hosts, .. } => {
                 format!("escritura en varios: {}", nombres_unicos(hosts).join(" · "))
             }
+            PlanDeliberado::Agente(plan) => plan.accion.clone(),
         }
     }
 
@@ -140,6 +246,7 @@ impl PlanDeliberado {
             // El servidor valida `hosts_json` como el conjunto de hosts de las
             // pestañas, sin repetir y ordenado por id.
             PlanDeliberado::EscrituraVarios { hosts, .. } => hosts_por_id(hosts),
+            PlanDeliberado::Agente(plan) => plan.hosts.clone(),
         }
     }
 
@@ -147,6 +254,7 @@ impl PlanDeliberado {
     pub fn snippet_id(&self) -> Option<i64> {
         match self {
             PlanDeliberado::Snippet(plan) => Some(plan.snippet_id),
+            PlanDeliberado::Agente(plan) => plan.snippet_id,
             PlanDeliberado::Sincronizacion(_)
             | PlanDeliberado::Servicio(_)
             | PlanDeliberado::EscrituraVarios { .. } => None,
@@ -187,6 +295,11 @@ impl PlanDeliberado {
                 if ascii { "->" } else { "→" },
                 nombres_unicos(hosts).join(" · ")
             ),
+            PlanDeliberado::Agente(plan) => format!(
+                "{} pide: {}",
+                plan.agente,
+                crate::ui::disposicion::adaptar(&plan.accion, ascii)
+            ),
         }
     }
 
@@ -218,6 +331,11 @@ impl PlanDeliberado {
                 if ascii { "->" } else { "→" },
                 sesiones.len()
             ),
+            PlanDeliberado::Agente(plan) => format!(
+                "{}: {}",
+                plan.agente,
+                crate::ui::disposicion::adaptar(&plan.accion, ascii)
+            ),
         }
     }
 
@@ -225,6 +343,7 @@ impl PlanDeliberado {
     pub fn objetivo_servicio(&self) -> Option<&magi_nucleo::servicios::Objetivo> {
         match self {
             PlanDeliberado::Servicio(plan) => Some(&plan.objetivo),
+            PlanDeliberado::Agente(plan) => plan.objetivo.as_ref(),
             _ => None,
         }
     }
@@ -370,23 +489,25 @@ impl App {
             self.mensaje("ya hay una deliberación MAGI abierta", true);
             return;
         }
-        // En una acción de servicio, MELCHIOR-1 no cuenta el estado del propio
-        // objetivo (§7.2): ni el sondeo viejo ni el nuevo que se haga ahora.
+        // En una acción de servicio (también la de un agente), MELCHIOR-1 no
+        // cuenta el estado del propio objetivo (§7.2): ni el sondeo viejo ni el
+        // nuevo que se haga ahora.
         let excluir: Vec<String> = match &plan {
-            PlanDeliberado::Servicio(plan) => {
-                let mut nombres = vec![plan.objetivo.nombre.clone()];
-                if plan.objetivo.tipo == magi_nucleo::servicios::TipoObjetivo::Timer {
-                    if let Some(base) = plan.objetivo.nombre.strip_suffix(".timer") {
-                        nombres.push(format!("{base}.service"));
-                    }
-                }
-                nombres
-            }
+            PlanDeliberado::Servicio(plan) => excluir_de_salud(&plan.objetivo),
+            PlanDeliberado::Agente(plan) => plan
+                .objetivo
+                .as_ref()
+                .map(excluir_de_salud)
+                .unwrap_or_default(),
             _ => Vec::new(),
         };
         // Aviso de unidad crítica para la línea roja del diálogo (Fase 13).
         let critica = match &plan {
             PlanDeliberado::Servicio(plan) => self.servicios_critica(plan.host_id, &plan.objetivo),
+            PlanDeliberado::Agente(plan) => plan
+                .objetivo
+                .as_ref()
+                .and_then(|objetivo| self.servicios_critica(plan.detalle.host_id, objetivo)),
             _ => None,
         };
         let verificaciones = match self.almacen.verificaciones_por_host() {
@@ -549,6 +670,27 @@ impl App {
     /// recorren los hosts y `PgUp` `PgDn` los pasan de página en página
     /// (las filas que se ven en el último pintado).
     pub(super) fn tecla_deliberacion(&mut self, tecla: KeyEvent) {
+        // Fase 18: `v` enseña la orden entera, el diff o el comando de lo que se
+        // delibera (la acción en una línea no lo dice todo), salvo mientras se
+        // escribe el motivo de un forzado.
+        if tecla.code == KeyCode::Char('v') && !tecla.modifiers.contains(KeyModifiers::CONTROL) {
+            let detalle = self
+                .deliberacion
+                .as_ref()
+                .and_then(|abierta| match &abierta.plan {
+                    PlanDeliberado::Agente(plan)
+                        if abierta.maquina.fase != Fase::Motivo
+                            && plan.pista_detalle().is_some() =>
+                    {
+                        Some((*plan.detalle).clone())
+                    }
+                    _ => None,
+                });
+            if let Some(detalle) = detalle {
+                self.ver_detalle_agente(detalle);
+                return;
+            }
+        }
         let ventana = self.disposicion.lista(Lista::DeliberacionHosts);
         let pagina = self.disposicion.filas(Lista::DeliberacionHosts) as i64;
         let Some(abierta) = self.deliberacion.as_mut() else {
@@ -635,6 +777,11 @@ impl App {
                             sesiones,
                             deliberacion.map(|deliberacion| deliberacion.id),
                         );
+                    }
+                    // Fase 18: la aprobación de la petición de agente lleva la
+                    // deliberación; el servidor la recomprueba.
+                    PlanDeliberado::Agente(plan) => {
+                        self.resolver_agente_deliberado(plan, deliberacion);
                     }
                 }
             }
@@ -740,5 +887,152 @@ impl App {
             motivos.push(MotivoDeliberacion::Critico);
         }
         self.abrir_deliberacion(plan, motivos);
+    }
+}
+
+#[cfg(test)]
+mod pruebas {
+    use super::*;
+    use crate::agentes::peticiones::{NecesidadSudo, PlanDeliberacionAgente};
+
+    fn detalle(
+        objetivo: Option<&str>,
+        plan: Option<PlanDeliberacionAgente>,
+    ) -> DetallePeticionAgente {
+        DetallePeticionAgente {
+            peticion: 1 << 50,
+            agente: "claude".to_string(),
+            host_id: 7,
+            host: "web-01".to_string(),
+            herramienta: "accion_servicio".to_string(),
+            nivel: "operar".to_string(),
+            creada_epoca: 1,
+            caduca_epoca: 601,
+            sudo: NecesidadSudo::No,
+            orden: None,
+            plazo_seg: None,
+            ruta: None,
+            cabecera: None,
+            diff: None,
+            bytes_antes: None,
+            bytes_despues: None,
+            sha256_actual: None,
+            objetivo: objetivo.map(str::to_string),
+            accion: None,
+            snippet: None,
+            comando: None,
+            plan,
+        }
+    }
+
+    fn plan_de(accion: &str, hosts: Vec<(i64, String)>) -> PlanDeliberacionAgente {
+        PlanDeliberacionAgente {
+            accion: accion.to_string(),
+            hosts,
+            snippet_id: Some(3),
+        }
+    }
+
+    #[test]
+    fn el_objetivo_del_detalle_es_tipo_y_nombre_o_nada() {
+        let unidad = objetivo_de_detalle("unidad nginx.service").expect("unidad");
+        assert_eq!(unidad.nombre, "nginx.service");
+        assert_eq!(unidad.tipo, TipoObjetivo::Unidad);
+        assert_eq!(
+            objetivo_de_detalle("  contenedor web  ").map(|o| o.tipo),
+            Some(TipoObjetivo::Contenedor)
+        );
+        for malo in [
+            "",
+            "nginx.service",
+            "cosa nginx",
+            "unidad",
+            "unidad ",
+            "unidad a b",
+            "unidad ng\u{1b}inx",
+            "unidad a\tb",
+        ] {
+            assert!(objetivo_de_detalle(malo).is_none(), "{malo:?}");
+        }
+        assert!(objetivo_de_detalle(&format!("unidad {}", "x".repeat(256))).is_none());
+    }
+
+    #[test]
+    fn un_timer_excluye_tambien_el_servicio_que_lanza() {
+        let timer = Objetivo {
+            tipo: TipoObjetivo::Timer,
+            nombre: "backup.timer".to_string(),
+        };
+        assert_eq!(
+            excluir_de_salud(&timer),
+            vec!["backup.timer", "backup.service"]
+        );
+        assert_eq!(
+            excluir_de_salud(&Objetivo::unidad("nginx.service")),
+            vec!["nginx.service"]
+        );
+    }
+
+    #[test]
+    fn el_plan_de_un_agente_sale_del_detalle_y_solo_si_trae_plan() {
+        assert!(PlanAgente::desde_detalle(detalle(None, None), None).is_none());
+        let plan = PlanAgente::desde_detalle(
+            detalle(
+                Some("unidad nginx.service"),
+                Some(plan_de(
+                    "reiniciar nginx.service → web-01",
+                    vec![(7, "web-01".to_string())],
+                )),
+            ),
+            Some(Secreto::nuevo("no-sale")),
+        )
+        .expect("plan");
+        assert_eq!(plan.peticion, 1 << 50);
+        assert_eq!(plan.snippet_id, Some(3));
+        assert_eq!(
+            plan.objetivo.as_ref().map(|o| o.nombre.as_str()),
+            Some("nginx.service")
+        );
+        // Los hosts vacíos caen al host de la petición.
+        let sin_hosts =
+            PlanAgente::desde_detalle(detalle(None, Some(plan_de("ejecutar", Vec::new()))), None)
+                .expect("plan");
+        assert_eq!(sin_hosts.hosts, vec![(7, "web-01".to_string())]);
+        // El depurado no enseña la contraseña de sudo.
+        let depurado = format!("{:?}", PlanDeliberado::Agente(plan));
+        assert!(!depurado.contains("no-sale"), "{depurado}");
+    }
+
+    #[test]
+    fn el_plan_de_un_agente_dice_su_accion_sus_hosts_y_su_snippet() {
+        let plan = PlanDeliberado::from(
+            PlanAgente::desde_detalle(
+                detalle(
+                    None,
+                    Some(plan_de(
+                        "reiniciar nginx.service → web-01",
+                        vec![(7, "web-01".to_string())],
+                    )),
+                ),
+                None,
+            )
+            .expect("plan"),
+        );
+        // Lo que va a DELIBERACIONES es el texto del servidor, tal cual.
+        assert_eq!(plan.accion(), "reiniciar nginx.service → web-01");
+        assert_eq!(plan.hosts(), vec![(7, "web-01".to_string())]);
+        assert_eq!(plan.snippet_id(), Some(3));
+        assert_eq!(
+            plan.accion_visible(false),
+            "claude pide: reiniciar nginx.service → web-01"
+        );
+        // En ASCII, sin glifos Unicode (la flecha del texto del servidor también).
+        assert!(plan.accion_visible(true).is_ascii());
+        assert!(plan.accion_compacta(true).is_ascii());
+        assert_eq!(
+            plan.accion_compacta(false),
+            "claude: reiniciar nginx.service → web-01"
+        );
+        assert!(plan.objetivo_servicio().is_none());
     }
 }

@@ -197,7 +197,11 @@ fn peticion_de_respuesta(mensaje: &MensajeServidor) -> Option<u64> {
         } => *peticion_id,
         _ => return None,
     };
-    (peticion_id >= RANGO_ESPERAS).then_some(peticion_id)
+    // Solo el rango de las esperas: los de arriba (terminal, agentes y las
+    // aprobaciones de la ventana) los resuelve la aplicación como eventos.
+    (RANGO_ESPERAS..crate::protocolo::RANGO_TERMINAL)
+        .contains(&peticion_id)
+        .then_some(peticion_id)
 }
 
 /// Rechazo del saludo por otra versión de protocolo, leído del JSON
@@ -900,6 +904,38 @@ mod pruebas {
         .await
         .expect("la petición se quedó esperando");
         assert_eq!(respuesta.unwrap_err(), FalloPeticion::ServidorCaido);
+    }
+
+    /// Solo las respuestas del rango de las esperas van a quien espera: lo de
+    /// arriba (terminal, agentes, aprobaciones de la ventana) llega a la
+    /// aplicación como evento, también el `Error` de esas peticiones.
+    #[test]
+    fn solo_el_rango_de_las_esperas_se_entrega_a_quien_espera() {
+        use crate::protocolo::{RANGO_AGENTES, RANGO_TERMINAL};
+        let error = |peticion_id| MensajeServidor::Error {
+            mensaje: "no".into(),
+            peticion_id: Some(peticion_id),
+        };
+        assert_eq!(
+            peticion_de_respuesta(&error(RANGO_ESPERAS)),
+            Some(RANGO_ESPERAS)
+        );
+        assert_eq!(
+            peticion_de_respuesta(&error(RANGO_TERMINAL - 1)),
+            Some(RANGO_TERMINAL - 1)
+        );
+        for fuera in [0, RANGO_ESPERAS - 1, RANGO_TERMINAL, RANGO_AGENTES, 1 << 51] {
+            assert_eq!(peticion_de_respuesta(&error(fuera)), None, "{fuera}");
+        }
+        let detalle = |peticion_id| MensajeServidor::DetallePeticion {
+            peticion_id,
+            detalle: None,
+        };
+        assert_eq!(peticion_de_respuesta(&detalle(1 << 51)), None);
+        assert_eq!(
+            peticion_de_respuesta(&detalle(RANGO_ESPERAS + 7)),
+            Some(RANGO_ESPERAS + 7)
+        );
     }
 
     /// Una espera abandonada (plazo vencido) no se queda en el mapa.

@@ -1,0 +1,63 @@
+---
+source: tests/redimensionado/vistas_r.rs
+---
+┌ MAGI · AGENTES ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
+│ PETICIONES · 2 ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────│
+│▸⚠ claude web-01 ejecutar         systemctl restart nginx                                                                                                                                    hace NN s│
+│ ⚠ claude db-01  escribir_fichero /etc/postgresql┌ LO QUE VIO EL AGENTE ────────────────────────────────────────────────────────────────────────────┐                                        hace NN m│
+│ AGENTES · 2 ────────────────────────────────────│                                                                                                  │─────────────────────────────────────────────────│
+│▸● claude   2 permisos   NN s   magi_ag_AAAA Clau│  claude · web-01 · ejecutar                                                                      │                                hasta 01/01 18:00│
+│ ○ opencode sin permisos —      magi_ag_BBBB     │  df -h                                                                                           │                          sens. hasta 02/01 10:00│
+│                                                 │                                                                                                  │                                caducado         │
+│ ACTIVIDAD · 5 ──────────────────────────────────│  Filesystem      Size  Used Avail Use% Mounted on                                                │─────────────────────────────────────────────────│
+│  HH:MM:SS claude web-01 leer_fichero /etc/nginx/│  /dev/vda1         20G   1G   20G   1% /srv/datos-1                                              │                              ✓ 3,1 KiB   310 ms │
+│▸ HH:MM:SS claude web-01 ejecutar     df -h      │  /dev/vda2         20G   2G   20G   2% /srv/datos-2                                              │                              ✓ 0 · 0,2 s 200 ms │
+│  HH:MM:SS claude db-01  logs         postgresql │  /dev/vda3         20G   3G   19G   3% /srv/datos-3                                              │                              ✓ 200 lín.  1,4 s  │
+│  HH:MM:SS claude web-01 ejecutar     systemctl r│  /dev/vda4         20G   4G   19G   4% /srv/datos-4                                              │                              ⚠ pendiente        │
+│  HH:MM:SS claude db-01  leer_fichero /srv/app/.e│  /dev/vda5         20G   5G   19G   5% /srv/datos-5                                              │                              ✕ sensible  5 ms   │
+│                                                 │  /dev/vda6         20G   6G   18G   6% /srv/datos-6                                              │                                                 │
+│                                                 │  /dev/vda7         20G   7G   18G   7% /srv/datos-7                                              │                                                 │
+│                                                 │  /dev/vda8         20G   8G   18G   8% /srv/datos-8                                              │                                                 │
+│                                                 │  /dev/vda9         20G   9G   17G   9% /srv/datos-9                                              │                                                 │
+│                                                 │  /dev/vda10        20G  10G   17G  10% /srv/datos-10                                             │                                                 │
+│                                                 │  /dev/vda11        20G  11G   17G  11% /srv/datos-11                                             │                                                 │
+│                                                 │  /dev/vda12        20G  12G   16G  12% /srv/datos-12                                             │                                                 │
+│                                                 │  /dev/vda13        20G  13G   16G  13% /srv/datos-13                                             │                                                 │
+│                                                 │  /dev/vda14        20G  14G   16G  14% /srv/datos-14                                             │                                                 │
+│                                                 │  /dev/vda15        20G  15G   15G  15% /srv/datos-15                                             │                                                 │
+│                                                 │  /dev/vda16        20G  16G   15G  16% /srv/datos-16                                             │                                                 │
+│                                                 │  /dev/vda17        20G  17G   15G  17% /srv/datos-17                                             │                                                 │
+│                                                 │  /dev/vda18        20G  18G   14G  18% /srv/datos-18                                             │                                                 │
+│                                                 │  /dev/vda19        20G  19G   14G  19% /srv/datos-19                                             │                                                 │
+│                                                 │  /dev/vda20        20G  20G   14G  20% /srv/datos-20                                             │                                                 │
+│                                                 │  /dev/vda21        20G  21G   13G  21% /srv/datos-21                                             │                                                 │
+│                                                 │  /dev/vda22        20G  22G   13G  22% /srv/datos-22                                             │                                                 │
+│                                                 │  /dev/vda23        20G  23G   13G  23% /srv/datos-23                                             │                                                 │
+│                                                 │  /dev/vda24        20G  24G   12G  24% /srv/datos-24                                             │                                                 │
+│                                                 │  /dev/vda25        20G  25G   12G  25% /srv/datos-25                                             │                                                 │
+│                                                 │  /dev/vda26        20G  26G   12G  26% /srv/datos-26                                             │                                                 │
+│                                                 │  /dev/vda27        20G  27G   11G  27% /srv/datos-27                                             │                                                 │
+│                                                 │  /dev/vda28        20G  28G   11G  28% /srv/datos-28                                             │                                                 │
+│                                                 │  /dev/vda29        20G  29G   11G  29% /srv/datos-29                                             │                                                 │
+│                                                 │  /dev/vda30        20G  30G   10G  30% /srv/datos-30                                             │                                                 │
+│                                                 │  /dev/vda31        20G  31G   10G  31% /srv/datos-31                                             │                                                 │
+│                                                 │  /dev/vda32        20G  32G   10G  32% /srv/datos-32                                             │                                                 │
+│                                                 │  /dev/vda33        20G  33G    9G  33% /srv/datos-33                                             │                                                 │
+│                                                 │  /dev/vda34        20G  34G    9G  34% /srv/datos-34                                             │                                                 │
+│                                                 │  /dev/vda35        20G  35G    9G  35% /srv/datos-35                                             │                                                 │
+│                                                 │  /dev/vda36        20G  36G    8G  36% /srv/datos-36                                             │                                                 │
+│                                                 │  /dev/vda37        20G  37G    8G  37% /srv/datos-37                                             │                                                 │
+│                                                 │  /dev/vda38        20G  38G    8G  38% /srv/datos-38                                             │                                                 │
+│                                                 │  /dev/vda39        20G  39G    7G  39% /srv/datos-39                                             │                                                 │
+│                                                 │  /dev/vda40        20G  40G    7G  40% /srv/datos-40                                             │                                                 │
+│                                                 │  token: ⟦tapado: token de GitHub⟧                                                                │                                                 │
+│                                                 │                                                                                                  │                                                 │
+│                                                 │  recortada: se ve el principio y el final · 1 secreto tapado                                     │                                                 │
+│                                                 │                                                                                                  │                                                 │
+│                                                 │  ↑↓ PgUp PgDn desplazar   esc cerrar                                                             │                                                 │
+│                                                 │                                                                                                  │                                                 │
+│                                                 └──────────────────────────────────────────────────────────────────────────────────────────────────┘                                                 │
+│                                                                                                                                                                                                      │
+│                                                                                                                                                                                                      │
+└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+ ⚠ 2 peticiones de agentes · claude en web-01 · F11  ↵ lo que vio  n nuevo  p permiso  X cortar  / filtrar  ↓↑ mover  q volver  ? ayuda

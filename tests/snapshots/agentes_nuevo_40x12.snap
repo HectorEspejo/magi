@@ -1,0 +1,15 @@
+---
+source: tests/redimensionado/vistas_r.rs
+---
+┌ MAGI · AGENTES ──────────────────────┐
+│┌ NUEVO AGENTE ──────────────────────┐│
+││ Nombre     [ gemini ]              ││
+││ Nota       [ Un agente de prueba┃  ││
+││            ]                       ││
+││ a-z, 0-9 y guiones (32 como        ││
+││ mucho).                            ││
+││ Después, su clave: una sola vez.   ││
+││                                    ││
+││ ↵ crear   ⇥ campo   esc cancelar   ││
+└└────────────────────────────────────┘┘
+ ⇥ bloque  ↵ revisar  X cortar  ? más

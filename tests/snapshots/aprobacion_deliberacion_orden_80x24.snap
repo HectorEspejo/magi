@@ -1,0 +1,27 @@
+---
+source: tests/redimensionado/arnes.rs
+---
+┌ MAGI · FLOTA ────────────────────────────────────────── 0 hosts · 0 nominal ─┐
+│  HOSTS                                                            ⇥ detalle  │
+│  ──────────────────────────────────────────────────────────────────────────  │
+│  Sin hosts: pulsa n en Hosts o I para importar                               │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│               ┌ DELIBERACIÓN MAGI ─ claude: ejecutar en web… ┐               │
+│               │         M-1 salud   B-2 backup  C-3 tests    │               │
+│               │ v para ver la orden entera                   │               │
+│               │ web-01  —           —           —            │               │
+│               │ CONSENSO 0/0 ██████████                      │               │
+│               │ ▸ APROBADO · sin comprobaciones              │               │
+│               │ ctrl+k ejecutar  esc cancelar  ? ayuda       │               │
+│               └──────────────────────────────────────────────┘               │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
+ ↵ ssh  r sondear  ⇥ detalle  R todos  a auto  e editar  / filtrar  ? más

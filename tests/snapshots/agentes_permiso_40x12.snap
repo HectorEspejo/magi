@@ -1,0 +1,15 @@
+---
+source: tests/redimensionado/vistas_r.rs
+---
+┌ MAGI · AGENTES ──────────────────────┐
+│┌ DAR PERMISO A claude ──────────────┐│
+││            etiqueta ]  2 marcados  ││
+││    [x] db-01         host          ││
+││    [ ] web-01        host          ││
+││  ▸ [x] web-02                      ││
+││  host · sin-agentes                ││
+││                                    ││
+││ espacio marcar   ⇥ campo   ↵ dar   ││
+││ esc cancelar                       ││
+└└────────────────────────────── 4/21 ┘┘
+ ⇥ bloque  n nuevo  p permiso  ? más

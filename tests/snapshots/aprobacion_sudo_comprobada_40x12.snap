@@ -1,0 +1,15 @@
+---
+source: tests/redimensionado/arnes.rs
+---
+┌ MAGI · FLOTA ── 0 hosts · 0 nominal ─┐
+│┌ APROBAR · claude · ejecutar ───────┐│
+││ web-01 · shell · sudo sí · 60 s    ││
+││ Orden:                             ││
+││   sudo -- systemctl restart nginx  ││
+││                                    ││
+││                                    ││
+││ sudo  ✓ contraseña comprobada      ││
+││ Ctrl+K aprobar   x rechazar        ││
+││ ↑↓ mover   Esc luego               ││
+└└────────────────────────────────────┘┘
+ contraseña de sudo comprobada para web…

@@ -1,0 +1,15 @@
+---
+source: tests/redimensionado/vistas_r.rs
+---
+┌ MAGI · AGENTES ──────────────────────┐
+│┌ DAR PERMISO A claude ──────────────┐│
+││            ( ) shell               ││
+││ Destinos   [ ┃host, grupo o        ││
+││            etiqueta ]              ││
+││  ▸ [ ] db-01         host          ││
+││ ✕ marca al menos un destino        ││
+││ (espacio)                          ││
+││ espacio marcar   ⇥ campo   ↵ dar   ││
+││ esc cancelar                       ││
+└└────────────────────────────── 2/22 ┘┘
+ ⇥ bloque  n nuevo  p permiso  ? más

@@ -30,8 +30,11 @@
 //! - **Herramientas.** `hosts` y `snippets` se resuelven aquí, solo con la base
 //!   de datos; `estado_host`, `listar_directorio`, `leer_fichero`, `logs`,
 //!   `servicios` y `ejecutar` con una orden de lectura van a
-//!   `puerta_herramientas`. Lo que pide aprobación (y `lanzar_snippet`) se
-//!   evalúa entero y responde «llega en el sprint 2» (CONTRATO-S2-APROBACIONES).
+//!   `puerta_herramientas`. Lo que pide aprobación (y `lanzar_snippet`) pasa al
+//!   ciclo de vida de las peticiones (`puerta_peticiones`): queda pendiente,
+//!   avisa a las ventanas y se ejecuta al aprobarla la persona. `esperar` y
+//!   `cancelar` también son suyos. Toda herramienta que termina deja su fila en
+//!   la actividad (lo que vio el agente, en memoria).
 //! - **Límites.** Operaciones a la vez por agente (suma de todas sus
 //!   conexiones) = `[agentes] simultaneas`; la que no cabe recibe `ocupado`.
 //!   Ninguna llamada espera más de [`TRAMO_ESPERA_SEG`]. Al cerrarse la
@@ -86,8 +89,9 @@
 //!   `demasiado_grande` (§5.2), no se acota en silencio.
 //! - **`plazo_seg` de `ejecutar`** va de 1 a 600 (§7.14); por defecto,
 //!   `[agentes] plazo_orden_seg`. Pero ninguna llamada espera más de 50 s: si
-//!   la orden no termina en el tramo, `plazo_agotado`
-//!   (CONTRATO-S2-APROBACIONES: con `esperar` será `Pendiente{en_curso}`).
+//!   la orden no termina en el tramo, la llamada contesta `Pendiente{en_curso}`
+//!   y la orden sigue corriendo (muere con la conexión del agente, salvo que
+//!   la haya aprobado la persona); el agente sigue con `esperar`.
 //!
 //! # REGISTRO
 //!
@@ -156,7 +160,9 @@ use crate::protocolo::{codificar, decodificar, Secreto, LINEA_MAXIMA};
 use crate::snippets::Snippet;
 
 use super::sesiones::DecisionDialogo;
-use super::{puerta_herramientas as herramientas, EstadoServidor, OrdenBd};
+use super::{
+    puerta_herramientas as herramientas, puerta_peticiones as peticiones, EstadoServidor, OrdenBd,
+};
 
 type Estado = Arc<tokio::sync::Mutex<EstadoServidor>>;
 
@@ -197,17 +203,17 @@ const MAX_HOST_BYTES: usize = 255;
 /// (el objetivo se tapa y se recorta sobre este prefijo: el coste no depende de
 /// lo largo que lo mande el agente). Deja margen sobre el tope guardado para no
 /// partir un secreto en el corte.
-const MIRADO_REGISTRO_BYTES: usize = 8 * 1024;
+pub(super) const MIRADO_REGISTRO_BYTES: usize = 8 * 1024;
 /// Peticiones de una conexión que pueden estar tramitándose a la vez (leyendo
 /// la base de datos o ejecutando): un cliente desbocado no llena el servidor
 /// de tareas.
 const MAX_TAREAS_POR_CONEXION: usize = 32;
 /// Tope del objetivo que se anota en REGISTRO.
-const MAX_OBJETIVO_REGISTRO: usize = 1024;
+pub(super) const MAX_OBJETIVO_REGISTRO: usize = 1024;
 /// Tope del nombre de host que se anota tal como lo pidió el agente.
 const MAX_HOST_REGISTRO: usize = 128;
 /// Los ids de las peticiones de agente viven en su rango (2^50).
-const PRIMERA_PETICION: u64 = 1 << 50;
+pub(super) const PRIMERA_PETICION: u64 = 1 << 50;
 /// `ejecutar`: tope de la orden (texto o argumentos juntos).
 const MAX_ORDEN_BYTES: usize = 16 * 1024;
 /// `ejecutar`: argumentos como mucho.
@@ -288,7 +294,7 @@ impl std::fmt::Debug for ConexionPuerta {
 }
 
 /// Un hueco de operación: se libera al soltarlo, también si la tarea muere.
-struct Hueco(Arc<AtomicUsize>);
+pub(super) struct Hueco(Arc<AtomicUsize>);
 
 impl Drop for Hueco {
     fn drop(&mut self) {
@@ -297,7 +303,7 @@ impl Drop for Hueco {
 }
 
 /// Resultado de pedir un hueco.
-enum PideHueco {
+pub(super) enum PideHueco {
     Concedido(Hueco),
     /// Ya hay tantas operaciones como permite `[agentes] simultaneas`.
     Lleno(usize),
@@ -305,19 +311,29 @@ enum PideHueco {
     SinConexion,
 }
 
+/// Operaciones en marcha de un agente: las de todas sus conexiones y las que ya
+/// aprobó la persona y siguen corriendo (estas viven en el registro de
+/// peticiones: sobreviven a la conexión que las pidió y por eso no cuentan en
+/// el `en_vuelo` de ninguna).
+pub(super) fn en_marcha_del_agente(estado: &EstadoServidor, agente_id: i64) -> usize {
+    let de_conexiones: usize = estado
+        .puertas
+        .values()
+        .filter(|otra| otra.agente_id == agente_id)
+        .map(|otra| otra.en_vuelo.load(Ordering::SeqCst))
+        .sum();
+    de_conexiones + estado.peticiones_agentes.aprobadas_en_curso(agente_id)
+}
+
 /// Pide un hueco para el agente de esa conexión: la suma de las operaciones de
-/// todas sus conexiones tiene que ser menor que `limite`. Se llama con el
-/// estado bloqueado, así que dos peticiones a la vez no se cuelan las dos.
-fn reservar_hueco(estado: &EstadoServidor, puerta_id: u32, limite: usize) -> PideHueco {
+/// todas sus conexiones (y de lo aprobado que sigue corriendo) tiene que ser
+/// menor que `limite`. Se llama con el estado bloqueado, así que dos peticiones
+/// a la vez no se cuelan las dos.
+pub(super) fn reservar_hueco(estado: &EstadoServidor, puerta_id: u32, limite: usize) -> PideHueco {
     let Some(conexion) = estado.puertas.get(&puerta_id) else {
         return PideHueco::SinConexion;
     };
-    let en_marcha: usize = estado
-        .puertas
-        .values()
-        .filter(|otra| otra.agente_id == conexion.agente_id)
-        .map(|otra| otra.en_vuelo.load(Ordering::SeqCst))
-        .sum();
+    let en_marcha = en_marcha_del_agente(estado, conexion.agente_id);
     if en_marcha >= limite {
         return PideHueco::Lleno(limite);
     }
@@ -703,6 +719,17 @@ pub struct GanchoPruebas {
     /// su primer mensaje después del saludo: se prueba que la limpieza no
     /// depende de que nada falle.
     pub panico_en_conexion: bool,
+    /// Sustituye a `[agentes] espera_aprobacion_min` (`Duration::ZERO` deja el
+    /// de la configuración): las pruebas de caducidad no esperan minutos.
+    pub caducidad: Duration,
+    /// Sustituye a la ráfaga de 10 s del aviso del escritorio
+    /// (`Duration::ZERO` deja la de siempre).
+    pub ventana_avisos: Duration,
+    /// Fuerza lo que la preparación de una petición dice sobre sudo (`None`
+    /// deja lo que diga): el sudo con contraseña lo completa otra pista, y así
+    /// se prueba aquí que la contraseña llega solo en la resolución y no queda
+    /// en ningún sitio.
+    pub sudo: Option<crate::agentes::peticiones::NecesidadSudo>,
 }
 
 static HAY_GANCHOS: AtomicBool = AtomicBool::new(false);
@@ -754,7 +781,7 @@ fn marca_de(rutas: &Rutas) -> Option<Arc<AtomicUsize>> {
         .cloned()
 }
 
-fn gancho_de(rutas: &Rutas) -> Option<GanchoPruebas> {
+pub(super) fn gancho_de(rutas: &Rutas) -> Option<GanchoPruebas> {
     if !HAY_GANCHOS.load(Ordering::Relaxed) {
         return None;
     }
@@ -938,7 +965,7 @@ fn error_sin_id(codigo: CodigoError, mensaje: &str) -> MensajePuertaServidor {
     }
 }
 
-fn error_con_id(id: u64, error: &ErrorPuerta) -> MensajePuertaServidor {
+pub(super) fn error_con_id(id: u64, error: &ErrorPuerta) -> MensajePuertaServidor {
     MensajePuertaServidor::Error {
         id: Some(id),
         codigo: error.codigo,
@@ -1196,6 +1223,9 @@ async fn limpiar_conexion(estado: &Estado, puerta_id: u32) {
     estado_bloqueado
         .pendientes
         .retain(|_, pendiente| pendiente.solicitante != puerta_id);
+    // Sus peticiones pendientes pasan a canceladas; lo que corre sin haber
+    // pedido aprobación se cancela, y lo aprobado termina con su plazo.
+    peticiones::conexion_cerrada(&mut estado_bloqueado, puerta_id);
 }
 
 /// Comprueba versión y clave y, si valen, registra la conexión y manda la
@@ -1501,7 +1531,7 @@ fn id_de(mensaje: &MensajePuertaCliente) -> Option<u64> {
     }
 }
 
-fn herramienta_de(mensaje: &MensajePuertaCliente) -> Option<Herramienta> {
+pub(super) fn herramienta_de(mensaje: &MensajePuertaCliente) -> Option<Herramienta> {
     use MensajePuertaCliente as M;
     Some(match mensaje {
         M::Hosts { .. } => Herramienta::Hosts,
@@ -1521,7 +1551,7 @@ fn herramienta_de(mensaje: &MensajePuertaCliente) -> Option<Herramienta> {
     })
 }
 
-fn nombre_herramienta(herramienta: Herramienta) -> &'static str {
+pub(super) fn nombre_herramienta(herramienta: Herramienta) -> &'static str {
     match herramienta {
         Herramienta::Hosts => "hosts",
         Herramienta::EstadoHost => "estado_host",
@@ -1540,7 +1570,7 @@ fn nombre_herramienta(herramienta: Herramienta) -> &'static str {
 }
 
 /// El host (por nombre) al que va una petición, si va a alguno.
-fn host_de(mensaje: &MensajePuertaCliente) -> Option<&str> {
+pub(super) fn host_de(mensaje: &MensajePuertaCliente) -> Option<&str> {
     use MensajePuertaCliente as M;
     match mensaje {
         M::EstadoHost { host, .. }
@@ -1572,7 +1602,7 @@ fn es_orden_de_lectura(mensaje: &MensajePuertaCliente) -> bool {
 /// Lo que se anota como objetivo de una petición (sin tapar ni recortar a lo
 /// que se guarda, pero acotado a lo que se mira: lo largo que lo mande el agente
 /// no cuesta más).
-fn objetivo_de(mensaje: &MensajePuertaCliente, ruta: Option<&str>) -> String {
+pub(super) fn objetivo_de(mensaje: &MensajePuertaCliente, ruta: Option<&str>) -> String {
     let mut objetivo = objetivo_completo(mensaje, ruta);
     let fin = prefijo_de(&objetivo, MIRADO_REGISTRO_BYTES).len();
     objetivo.truncate(fin);
@@ -1614,7 +1644,7 @@ fn mensaje_agente_retirado() -> &'static str {
 /// Los errores cuyo texto es fijo: no dependen de lo que pidió el agente. En
 /// particular `host_no_disponible` dice **siempre lo mismo**, exista el host o
 /// no (D479).
-fn error_fijo(codigo: CodigoError) -> ErrorPuerta {
+pub(super) fn error_fijo(codigo: CodigoError) -> ErrorPuerta {
     let mensaje = match codigo {
         CodigoError::ClaveNoValida => mensaje_clave_no_valida(),
         CodigoError::AgenteRetirado => mensaje_agente_retirado(),
@@ -1644,37 +1674,28 @@ fn error_nivel(requisito: Requisito, cobertura: Cobertura) -> ErrorPuerta {
     )
 }
 
-fn invalida(mensaje: impl Into<String>) -> ErrorPuerta {
+pub(super) fn invalida(mensaje: impl Into<String>) -> ErrorPuerta {
     ErrorPuerta::nuevo(CodigoError::PeticionInvalida, mensaje)
-}
-
-fn error_aprobaciones() -> ErrorPuerta {
-    // CONTRATO-S2-APROBACIONES: aquí entra la petición pendiente, el aviso a
-    // las ventanas y la ejecución tras la aprobación.
-    ErrorPuerta::nuevo(
-        CodigoError::FalloRemoto,
-        "Las aprobaciones llegan en el sprint 2: de momento esta herramienta no está disponible.",
-    )
 }
 
 // ------------------------------------------------------------- evaluación
 
 /// Qué más hay que leer de la base de datos además de lo de siempre.
 #[derive(Clone, Copy, Default)]
-struct Necesita {
-    snippets: bool,
-    sondeos: bool,
+pub(super) struct Necesita {
+    pub(super) snippets: bool,
+    pub(super) sondeos: bool,
 }
 
 /// Lo que se lee de las tablas para evaluar una petición, todo de una vez
 /// para que la evaluación y la respuesta vean lo mismo.
-struct Lectura {
-    ficha: Option<Agente>,
-    permisos: Vec<PermisoAgente>,
-    hosts: Vec<Host>,
-    grupos: Vec<Grupo>,
-    snippets: Vec<Snippet>,
-    sondeos: HashMap<i64, Sondeo>,
+pub(super) struct Lectura {
+    pub(super) ficha: Option<Agente>,
+    pub(super) permisos: Vec<PermisoAgente>,
+    pub(super) hosts: Vec<Host>,
+    pub(super) grupos: Vec<Grupo>,
+    pub(super) snippets: Vec<Snippet>,
+    pub(super) sondeos: HashMap<i64, Sondeo>,
 }
 
 fn leer_almacen(
@@ -1710,7 +1731,11 @@ fn leer_almacen(
 }
 
 /// Lee las tablas en el momento, sin bloquear el runtime y sin escribir.
-async fn leer(estado: &Estado, agente_id: i64, necesita: Necesita) -> Result<Lectura, ErrorPuerta> {
+pub(super) async fn leer(
+    estado: &Estado,
+    agente_id: i64,
+    necesita: Necesita,
+) -> Result<Lectura, ErrorPuerta> {
     let lectura = estado.lock().await.lectura.clone();
     let hecha = tokio::task::spawn_blocking(move || {
         let almacen = lectura.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1738,12 +1763,12 @@ async fn leer(estado: &Estado, agente_id: i64, necesita: Necesita) -> Result<Lec
 
 /// Una petición que no pasó la evaluación.
 #[derive(Debug)]
-struct Denegacion {
-    error: ErrorPuerta,
+pub(super) struct Denegacion {
+    pub(super) error: ErrorPuerta,
     /// El host, si existía y el agente lo ve (para la fila de REGISTRO).
-    host_id: Option<i64>,
+    pub(super) host_id: Option<i64>,
     /// El nivel que el agente tiene en ese host.
-    nivel: Option<NivelAgente>,
+    pub(super) nivel: Option<NivelAgente>,
 }
 
 impl Denegacion {
@@ -1772,21 +1797,21 @@ impl Denegacion {
 }
 
 /// Lo que dejó pasar la evaluación.
-#[derive(Debug)]
-struct Admision {
-    herramienta: Herramienta,
-    host: Option<Host>,
-    nivel: Option<NivelAgente>,
-    sensibles: bool,
-    requisito: Requisito,
+#[derive(Debug, Clone)]
+pub(super) struct Admision {
+    pub(super) herramienta: Herramienta,
+    pub(super) host: Option<Host>,
+    pub(super) nivel: Option<NivelAgente>,
+    pub(super) sensibles: bool,
+    pub(super) requisito: Requisito,
     /// La ruta ya normalizada, en las herramientas con ruta.
-    ruta: Option<String>,
+    pub(super) ruta: Option<String>,
     /// `leer_fichero`: tope en KiB, ya validado.
-    tope_kib: usize,
+    pub(super) tope_kib: usize,
     /// `logs`: líneas, ya validadas.
-    lineas: u32,
+    pub(super) lineas: u32,
     /// `ejecutar`: plazo, ya validado.
-    plazo: Duration,
+    pub(super) plazo: Duration,
 }
 
 impl Admision {
@@ -1825,7 +1850,7 @@ fn texto_corto_valido(texto: &str) -> bool {
 
 /// Evalúa una petición entera (informe §7.1) sobre lo que se acaba de leer.
 /// Pura: no toca la red ni la base de datos.
-fn evaluar(
+pub(super) fn evaluar(
     lectura: &Lectura,
     hash_sesion: &str,
     mensaje: &MensajePuertaCliente,
@@ -2286,25 +2311,30 @@ fn respuesta_snippets(lectura: &Lectura, ahora: &str, tope_kib: usize) -> Respue
 // --------------------------------------------------------------- REGISTRO
 
 /// Lo que se anota de una acción (nunca la salida).
-struct Registro {
-    herramienta: &'static str,
+pub(super) struct Registro {
+    pub(super) herramienta: &'static str,
     /// El host tal como lo pidió el agente (`detalle_registro` lo limpia).
-    host: Option<String>,
+    pub(super) host: Option<String>,
     /// El objetivo sin tapar ni recortar (`detalle_registro` lo trata).
-    objetivo: String,
-    nivel: Option<NivelAgente>,
-    aprobacion: &'static str,
-    estado: &'static str,
-    codigo: String,
-    ms: u128,
-    bytes: usize,
-    tapados: usize,
+    pub(super) objetivo: String,
+    pub(super) nivel: Option<NivelAgente>,
+    pub(super) aprobacion: &'static str,
+    pub(super) estado: &'static str,
+    pub(super) codigo: String,
+    pub(super) ms: u128,
+    pub(super) bytes: usize,
+    pub(super) tapados: usize,
+    /// Si la petición usa sudo (`sudo sí` o `sudo no`). `None` en lo que no pasa
+    /// por aprobación: la fila no lleva el segmento.
+    pub(super) sudo: Option<bool>,
+    /// Una escritura hecha: bytes escritos y SHA-256 del contenido nuevo.
+    pub(super) escritura: Option<(u64, String)>,
 }
 
 /// Una cadena del inventario en una sola línea (para el `texto`, que luego pasa
 /// por `salida_para_agente`): saltos, tabuladores y demás controles pasan a
 /// espacio, para que lo que escribió una persona no pueda forjar líneas.
-fn en_una_linea(texto: &str) -> String {
+pub(super) fn en_una_linea(texto: &str) -> String {
     texto
         .chars()
         .map(|c| {
@@ -2318,7 +2348,7 @@ fn en_una_linea(texto: &str) -> String {
 }
 
 /// El principio de `texto` de hasta `max` bytes, sin partir un carácter.
-fn prefijo_de(texto: &str, max: usize) -> &str {
+pub(super) fn prefijo_de(texto: &str, max: usize) -> &str {
     if texto.len() <= max {
         return texto;
     }
@@ -2331,7 +2361,7 @@ fn prefijo_de(texto: &str, max: usize) -> &str {
 
 /// Caracteres de categoría Cf (formato: invisibles y marcas bidireccionales).
 /// `char` no trae la categoría general de Unicode: es la lista completa de Cf.
-fn es_formato_unicode(c: char) -> bool {
+pub(super) fn es_formato_unicode(c: char) -> bool {
     matches!(
         u32::from(c),
         0x00AD
@@ -2380,7 +2410,7 @@ fn caracter_para_registro(c: char) -> char {
 /// partir uno; el prefijo deja margen sobre lo que se guarda), se sustituyen los
 /// caracteres que podrían forjar un segmento (ver [`caracter_para_registro`]) y
 /// se recorta a `max` bytes, con `…` si faltó algo.
-fn texto_libre_para_registro(texto: &str, max: usize) -> String {
+pub(super) fn texto_libre_para_registro(texto: &str, max: usize) -> String {
     let mirado = prefijo_de(texto, MIRADO_REGISTRO_BYTES);
     let cortado = mirado.len() < texto.len();
     let tapado = tapar::tapar(mirado).texto;
@@ -2392,7 +2422,7 @@ fn texto_libre_para_registro(texto: &str, max: usize) -> String {
 }
 
 /// Recorta a `max` bytes como mucho, en una frontera de carácter y con «…».
-fn recortar(texto: &str, max: usize) -> String {
+pub(super) fn recortar(texto: &str, max: usize) -> String {
     if texto.len() <= max {
         return texto.to_string();
     }
@@ -2408,7 +2438,7 @@ fn recortar(texto: &str, max: usize) -> String {
 /// texto libre que puso el agente (host y objetivo): así lo que escribe no puede
 /// empujar fuera de la pantalla ni suplantar nada de lo real, y ni siquiera
 /// puede traer un separador de segmentos (ver [`caracter_para_registro`]).
-fn detalle_registro(agente: &str, registro: &Registro) -> String {
+pub(super) fn detalle_registro(agente: &str, registro: &Registro) -> String {
     let mut partes = vec![
         format!("agente {agente}"),
         registro.herramienta.to_string(),
@@ -2423,6 +2453,13 @@ fn detalle_registro(agente: &str, registro: &Registro) -> String {
         format!("{} B", registro.bytes),
         format!("tapados {}", registro.tapados),
     ];
+    if let Some(sudo) = registro.sudo {
+        partes.push(format!("sudo {}", if sudo { "sí" } else { "no" }));
+    }
+    if let Some((bytes, sha256)) = &registro.escritura {
+        // Solo cifras y hexadecimal: nada que haya escrito el agente.
+        partes.push(format!("escritos {bytes} B · sha256 {sha256}"));
+    }
     if let Some(host) = &registro.host {
         partes.push(format!(
             "host «{}»",
@@ -2440,45 +2477,57 @@ fn detalle_registro(agente: &str, registro: &Registro) -> String {
 
 /// Anota `agente_accion` por el hilo escritor y espera a que esté escrita:
 /// quien lea REGISTRO al recibir la respuesta la encuentra.
-async fn anotar_accion(
+pub(super) async fn anotar_accion(
     estado: &Estado,
     agente: &str,
     host_id: Option<i64>,
     ok: bool,
     registro: Registro,
 ) {
-    let detalle = detalle_registro(agente, &registro);
     let bd = estado.lock().await.bd.clone();
+    encolar_accion(&bd, agente, host_id, ok, &registro);
+    super::confirmar_escritura(estado).await;
+}
+
+/// Encola la fila `agente_accion` en el hilo escritor, sin esperar a que esté
+/// escrita (con el estado bloqueado: el que la necesite escrita pasa después
+/// por `confirmar_escritura`).
+pub(super) fn encolar_accion(
+    bd: &std::sync::mpsc::Sender<OrdenBd>,
+    agente: &str,
+    host_id: Option<i64>,
+    ok: bool,
+    registro: &Registro,
+) {
     let _ = bd.send(OrdenBd::Anotar {
         tipo: crate::registro::AGENTE_ACCION.to_string(),
         host_id,
         identidad_id: None,
-        detalle,
+        detalle: detalle_registro(agente, registro),
         resultado: if ok {
             ResultadoRegistro::Ok
         } else {
             ResultadoRegistro::Error
         },
     });
-    super::confirmar_escritura(estado).await;
 }
 
 // ------------------------------------------------------------- tramitación
 
 /// Datos de la conexión que una petición necesita, copiados del estado.
-struct DatosConexion {
-    agente_id: i64,
-    agente: String,
-    hash_clave: String,
-    prefijo_clave: String,
-    cliente: ClientePuerta,
-    config: SeccionAgentes,
-    patrones_sensibles: Vec<String>,
-    rutas: Rutas,
-    control: Arc<ControlPuerta>,
+pub(super) struct DatosConexion {
+    pub(super) agente_id: i64,
+    pub(super) agente: String,
+    pub(super) hash_clave: String,
+    pub(super) prefijo_clave: String,
+    pub(super) cliente: ClientePuerta,
+    pub(super) config: SeccionAgentes,
+    pub(super) patrones_sensibles: Vec<String>,
+    pub(super) rutas: Rutas,
+    pub(super) control: Arc<ControlPuerta>,
 }
 
-async fn datos_de_conexion(estado: &Estado, puerta_id: u32) -> Option<DatosConexion> {
+pub(super) async fn datos_de_conexion(estado: &Estado, puerta_id: u32) -> Option<DatosConexion> {
     let estado_bloqueado = estado.lock().await;
     let conexion = estado_bloqueado.puertas.get(&puerta_id)?;
     Some(DatosConexion {
@@ -2491,6 +2540,56 @@ async fn datos_de_conexion(estado: &Estado, puerta_id: u32) -> Option<DatosConex
         patrones_sensibles: estado_bloqueado.config.archivos.avisar.clone(),
         rutas: estado_bloqueado.rutas.clone(),
         control: estado_bloqueado.puerta_control.clone(),
+    })
+}
+
+/// Lo que vale de nuevo una petición que se aprueba: la evaluación entera, con
+/// el inventario y la configuración de ahora.
+pub(super) struct Reevaluada {
+    pub(super) admision: Admision,
+    pub(super) hosts: HashMap<i64, Host>,
+    pub(super) patrones: Vec<String>,
+}
+
+/// Por qué no se pudo volver a evaluar una petición.
+pub(super) enum FalloReevaluacion {
+    /// La evaluación de nuevo no vale: el código que daría una petición nueva.
+    Denegada(ErrorPuerta),
+    /// No se pudo leer la base de datos (no se deniega: se reintenta).
+    Lectura,
+}
+
+/// Vuelve a evaluar entera una petición que esperaba aprobación (informe §7.1 y
+/// §4.3), leyendo las tablas en el momento: ficha y clave de la sesión que la
+/// pidió, permiso vigente, host `ssh` cubierto y sin `sin-agentes`, nivel y
+/// ruta. Es la misma evaluación de una petición nueva, no una copia.
+pub(super) async fn reevaluar(
+    estado: &Estado,
+    agente_id: i64,
+    hash_clave: &str,
+    mensaje: &MensajePuertaCliente,
+) -> Result<Reevaluada, FalloReevaluacion> {
+    let (config, patrones) = {
+        let estado_bloqueado = estado.lock().await;
+        (
+            estado_bloqueado.config.agentes.clone(),
+            estado_bloqueado.config.archivos.avisar.clone(),
+        )
+    };
+    let necesita = Necesita {
+        snippets: matches!(mensaje, MensajePuertaCliente::LanzarSnippet { .. }),
+        sondeos: false,
+    };
+    let lectura = leer(estado, agente_id, necesita)
+        .await
+        .map_err(|_| FalloReevaluacion::Lectura)?;
+    let ahora = crate::modelo::fecha_ahora();
+    let admision = evaluar(&lectura, hash_clave, mensaje, &config, &patrones, &ahora)
+        .map_err(|denegacion| FalloReevaluacion::Denegada(denegacion.error))?;
+    Ok(Reevaluada {
+        hosts: lectura.hosts.iter().map(|h| (h.id, h.clone())).collect(),
+        admision,
+        patrones,
     })
 }
 
@@ -2571,6 +2670,10 @@ async fn tramitar(
         }
     };
     let tope_salida = datos.config.tope_salida_kib_efectivo();
+    let gancho = gancho_de(&datos.rutas);
+    let tramo = gancho
+        .filter(|gancho| !gancho.tramo.is_zero())
+        .map_or(Duration::from_secs(TRAMO_ESPERA_SEG), |gancho| gancho.tramo);
 
     // 2. Lo que se resuelve aquí, solo con la base de datos.
     match admision.herramienta {
@@ -2610,36 +2713,62 @@ async fn tramitar(
                 .await,
             );
         }
-        Herramienta::Esperar | Herramienta::Cancelar => {
-            // CONTRATO-S2-APROBACIONES: aquí entra el registro de peticiones
-            // propias (esperar otros 50 s, cancelar una pendiente).
-            return Some(error_con_id(
-                id,
-                &ErrorPuerta::nuevo(
-                    CodigoError::PeticionDesconocida,
-                    "No hay ninguna petición tuya con ese id (ya terminó, caducó o no es tuya).",
-                ),
-            ));
+        // De una petición propia: la espera o la cancela el registro de
+        // peticiones (otros 50 s como mucho; solo una pendiente se cancela).
+        Herramienta::Esperar => {
+            let MensajePuertaCliente::Esperar { peticion, .. } = &mensaje else {
+                return Some(error_con_id(id, &invalida("Petición no válida.")));
+            };
+            return Some(
+                peticiones::esperar(estado, datos.agente_id, token, id, *peticion, tramo).await,
+            );
+        }
+        Herramienta::Cancelar => {
+            let MensajePuertaCliente::Cancelar { peticion, .. } = &mensaje else {
+                return Some(error_con_id(id, &invalida("Petición no válida.")));
+            };
+            return Some(peticiones::cancelar(estado, datos.agente_id, id, *peticion).await);
         }
         _ => {}
     }
 
-    // 3. Lo que pide aprobación (y lanzar_snippet): evaluado entero, pero se
-    // contesta que llega en el sprint 2. Ni ocupa hueco ni se anota: no se
-    // ejecuta nada.
-    // CONTRATO-S2-APROBACIONES: petición pendiente, aviso a las ventanas,
-    // tope de 8 pendientes y ejecución tras la aprobación.
-    let remota = matches!(
+    // 3. Lo que pide aprobación (y `lanzar_snippet`) pasa al ciclo de vida de
+    // las peticiones (`puerta_peticiones`): la prepara en el host, la deja
+    // pendiente, avisa a las ventanas y espera el tramo.
+    let Some(host) = admision.host.clone() else {
+        return Some(error_con_id(id, &invalida("Petición sin host.")));
+    };
+    let peticion = PeticionRemota {
+        puerta_id,
+        agente: datos.agente.clone(),
+        host,
+        hosts: lectura.hosts.iter().map(|h| (h.id, h.clone())).collect(),
+        config: datos.config.clone(),
+        sensibles: admision.sensibles,
+        patrones_sensibles: datos.patrones_sensibles.clone(),
+    };
+    let con_aprobacion = matches!(
         admision.herramienta,
-        Herramienta::EstadoHost
-            | Herramienta::ListarDirectorio
-            | Herramienta::LeerFichero
-            | Herramienta::Logs
-            | Herramienta::Servicios
+        Herramienta::EscribirFichero | Herramienta::AccionServicio | Herramienta::LanzarSnippet
     ) || (admision.herramienta == Herramienta::Ejecutar
-        && !admision.requisito.aprobacion);
-    if !remota {
-        return Some(error_con_id(id, &error_aprobaciones()));
+        && admision.requisito.aprobacion);
+    if con_aprobacion {
+        return Some(
+            peticiones::tramitar_con_aprobacion(peticiones::Entrada {
+                estado,
+                datos: &datos,
+                puerta_id,
+                token,
+                id,
+                mensaje: &mensaje,
+                admision: &admision,
+                host_pedido,
+                peticion,
+                tramo,
+                inicio,
+            })
+            .await,
+        );
     }
 
     // 4. Un hueco de los que permite `[agentes] simultaneas`.
@@ -2665,23 +2794,46 @@ async fn tramitar(
         PideHueco::SinConexion => return None,
     };
 
-    // 5. Ejecutar, con el tramo como plazo y cancelable.
-    let Some(host) = admision.host.clone() else {
-        return Some(error_con_id(id, &invalida("Petición sin host.")));
-    };
-    let peticion = PeticionRemota {
-        puerta_id,
-        agente: datos.agente.clone(),
-        host,
-        hosts: lectura.hosts.iter().map(|h| (h.id, h.clone())).collect(),
-        config: datos.config.clone(),
-        sensibles: admision.sensibles,
-        patrones_sensibles: datos.patrones_sensibles.clone(),
-    };
-    let gancho = gancho_de(&datos.rutas);
-    let tramo = gancho
-        .filter(|gancho| !gancho.tramo.is_zero())
-        .map_or(Duration::from_secs(TRAMO_ESPERA_SEG), |gancho| gancho.tramo);
+    // 5a. `ejecutar` con una orden de lectura puede tardar más que el tramo
+    // (hasta 600 s): corre en su propia tarea y, si no termina en el tramo, la
+    // llamada contesta `Pendiente{en_curso}` y el agente sigue con `esperar`.
+    if admision.herramienta == Herramienta::Ejecutar {
+        let trabajo = {
+            let estado = estado.clone();
+            let mensaje = mensaje.clone();
+            let peticion = peticion.clone();
+            let admision = admision.clone();
+            Box::pin(async move {
+                if let Some(gancho) = gancho {
+                    aplicar_gancho(&estado, &peticion, gancho).await?;
+                }
+                ejecutar_remota(&estado, &mensaje, &peticion, &admision).await
+            })
+        };
+        return Some(
+            peticiones::ejecutar_lectura(
+                peticiones::Entrada {
+                    estado,
+                    datos: &datos,
+                    puerta_id,
+                    token,
+                    id,
+                    mensaje: &mensaje,
+                    admision: &admision,
+                    host_pedido,
+                    peticion,
+                    tramo,
+                    inicio,
+                },
+                hueco,
+                trabajo,
+            )
+            .await,
+        );
+    }
+
+    // 5b. Las demás de lectura tienen plazos propios por debajo del tramo: se
+    // esperan aquí, con el tramo como tope y cancelables.
     let trabajo = async {
         if let Some(gancho) = gancho {
             aplicar_gancho(estado, &peticion, gancho).await?;
@@ -2694,8 +2846,6 @@ async fn tramitar(
             "La conexión con el agente se cerró.",
         )),
         hecho = tokio::time::timeout(tramo, trabajo) => hecho.unwrap_or_else(|_| {
-            // CONTRATO-S2-APROBACIONES: con `esperar`, esto será
-            // `Pendiente{en_curso}` y la orden seguirá corriendo.
             Err(ErrorPuerta::nuevo(
                 CodigoError::PlazoAgotado,
                 format!(
@@ -2726,17 +2876,17 @@ async fn tramitar(
 }
 
 /// Una herramienta que llegó a ejecutarse, con su resultado.
-struct Terminada<'a> {
-    admision: &'a Admision,
-    host_pedido: Option<String>,
-    objetivo: String,
-    inicio: Instant,
-    resultado: Result<RespuestaHerramienta, ErrorPuerta>,
+pub(super) struct Terminada<'a> {
+    pub(super) admision: &'a Admision,
+    pub(super) host_pedido: Option<String>,
+    pub(super) objetivo: String,
+    pub(super) inicio: Instant,
+    pub(super) resultado: Result<RespuestaHerramienta, ErrorPuerta>,
 }
 
 /// Anota la acción (hecha o fallida), espera a que esté escrita y arma la
 /// respuesta. Va por este camino todo lo que se ejecutó.
-async fn terminar(
+pub(super) async fn terminar(
     estado: &Estado,
     id: u64,
     datos: &DatosConexion,
@@ -2768,6 +2918,21 @@ async fn terminar(
             0,
         ),
     };
+    // La actividad (lo que vio el agente, en memoria) y el id de la petición,
+    // el mismo que lleva el `Resultado` de `ejecutar` y que sirve a la vista
+    // Agentes para pedir su salida.
+    let peticion = {
+        let mut estado_bloqueado = estado.lock().await;
+        peticiones::registrar_simple(
+            &mut estado_bloqueado,
+            &datos.agente,
+            nombre_herramienta(admision.herramienta),
+            admision.host.as_ref().map(|host| host.nombre.as_str()),
+            &objetivo,
+            &resultado,
+            inicio.elapsed(),
+        )
+    };
     anotar_accion(
         estado,
         &datos.agente,
@@ -2784,11 +2949,13 @@ async fn terminar(
             ms: inicio.elapsed().as_millis(),
             bytes,
             tapados,
+            sudo: None,
+            escritura: None,
         },
     )
     .await;
     match resultado {
-        Ok(respuesta) => mensaje_de_respuesta(id, admision.herramienta, respuesta),
+        Ok(respuesta) => mensaje_de_respuesta(id, peticion, admision.herramienta, respuesta),
         Err(error) => error_con_id(id, &error),
     }
 }
@@ -2841,6 +3008,8 @@ async fn denegar(
                 ms: inicio.elapsed().as_millis(),
                 bytes: 0,
                 tapados: 0,
+                sudo: None,
+                escritura: None,
             },
         )
         .await;
@@ -2931,6 +3100,7 @@ async fn anotar_resumen(estado: &Estado, agente: &str, suprimidas: u32) {
 /// La respuesta de cada herramienta, con el mensaje que le toca.
 fn mensaje_de_respuesta(
     id: u64,
+    peticion: u64,
     herramienta: Herramienta,
     respuesta: RespuestaHerramienta,
 ) -> MensajePuertaServidor {
@@ -2952,7 +3122,7 @@ fn mensaje_de_respuesta(
         // con un resultado y su id de petición, en el rango 2^50.
         _ => MensajePuertaServidor::Resultado {
             id,
-            peticion: nueva_peticion_id(),
+            peticion,
             estado: EstadoPeticion::Hecha,
             texto,
             datos,
@@ -2962,7 +3132,7 @@ fn mensaje_de_respuesta(
 }
 
 /// Llama a la herramienta remota que toca. Ya pasó la evaluación.
-async fn ejecutar_remota(
+pub(super) async fn ejecutar_remota(
     estado: &Estado,
     mensaje: &MensajePuertaCliente,
     peticion: &PeticionRemota,
@@ -3001,7 +3171,7 @@ async fn ejecutar_remota(
 
 /// El gancho de pruebas: retardo y, si se pide, una conexión no interactiva al
 /// host como la que harán las herramientas remotas.
-async fn aplicar_gancho(
+pub(super) async fn aplicar_gancho(
     estado: &Estado,
     peticion: &PeticionRemota,
     gancho: GanchoPruebas,
@@ -3942,6 +4112,8 @@ mod pruebas {
             ms: 84,
             bytes: 312,
             tapados: 0,
+            sudo: None,
+            escritura: None,
         };
         assert_eq!(
             detalle_registro("claude", &registro),
@@ -3978,6 +4150,8 @@ mod pruebas {
             ms: 1,
             bytes: 0,
             tapados: 0,
+            sudo: None,
+            escritura: None,
         };
         let detalle = detalle_registro("claude", &registro);
         // Lo real va primero y completo; lo del agente, después.

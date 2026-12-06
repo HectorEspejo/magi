@@ -97,6 +97,11 @@ fn comprobacion_visible(deliberacion: &DeliberacionAbierta) -> Option<String> {
             .comprobacion
             .as_ref()
             .map(|comprobacion| format!("Antes de {}: {comprobacion}", plan.accion.texto())),
+        // Una petición de agente: la acción en una línea no dice la orden
+        // entera ni el diff, que enseña `v` (Fase 18).
+        PlanDeliberado::Agente(plan) => plan
+            .pista_detalle()
+            .map(|pista| format!("v para ver {pista}")),
         _ => None,
     }
 }

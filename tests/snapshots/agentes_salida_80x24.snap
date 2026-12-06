@@ -1,0 +1,27 @@
+---
+source: tests/redimensionado/vistas_r.rs
+---
+┌ MAGI · AGENTES ──────────────────────────────────────────────────────────────┐
+│┌ LO QUE VIO EL AGENTE ──────────────────────────────────────────────────────┐│
+││  claude · web-01 · ejecutar                                                ││
+││  df -h                                                                     ││
+││  Filesystem      Size  Used Avail Use% Mounted on                          ││
+││  /dev/vda1         20G   1G   20G   1% /srv/datos-1                        ││
+││  /dev/vda2         20G   2G   20G   2% /srv/datos-2                        ││
+││  /dev/vda3         20G   3G   19G   3% /srv/datos-3                        ││
+││  /dev/vda4         20G   4G   19G   4% /srv/datos-4                        ││
+││  /dev/vda5         20G   5G   19G   5% /srv/datos-5                        ││
+││  /dev/vda6         20G   6G   18G   6% /srv/datos-6                        ││
+││  /dev/vda7         20G   7G   18G   7% /srv/datos-7                        ││
+││  /dev/vda8         20G   8G   18G   8% /srv/datos-8                        ││
+││  /dev/vda9         20G   9G   17G   9% /srv/datos-9                        ││
+││  /dev/vda10        20G  10G   17G  10% /srv/datos-10                       ││
+││  /dev/vda11        20G  11G   17G  11% /srv/datos-11                       ││
+││  /dev/vda12        20G  12G   16G  12% /srv/datos-12                       ││
+││  /dev/vda13        20G  13G   16G  13% /srv/datos-13                       ││
+││  /dev/vda14        20G  14G   16G  14% /srv/datos-14                       ││
+││  /dev/vda15        20G  15G   15G  15% /srv/datos-15                       ││
+││                                                                            ││
+││  ↑↓ PgUp PgDn desplazar   esc cerrar                                       ││
+└└─────────────────────────────────────────────────────────────────── ↑↓ 1/28 ┘┘
+ ⚠ 2 peticiones de agentes · F11  ↵ lo que vio  n nuevo  X cortar  ? más

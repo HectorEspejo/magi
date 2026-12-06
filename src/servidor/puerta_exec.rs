@@ -1101,7 +1101,7 @@ fn error_de_suborden(motivo: &str) -> ErrorPuerta {
 /// El privilegio del host para la pista del script: el que ya se averiguó (la
 /// vista Servicios lo comparte) o, la primera vez, el que da la suborden
 /// `privilegio`. Sin contraseña de sudo: si no se puede saber, `sin_sudo`.
-async fn privilegio_del_host(
+pub(super) async fn privilegio_del_host(
     estado: &Estado,
     tomada: &ConexionTomada,
     host: &Host,

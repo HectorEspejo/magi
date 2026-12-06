@@ -59,6 +59,10 @@ pub fn dibujar(marco: &mut Frame, area: Rect, app: &App, disp: &mut Disposicion)
             ajustar(&format!(" {glifo}{}", mensaje.texto), ancho, tema),
             Style::default().fg(color),
         ))
+    } else if let Some(variantes) = aviso_peticiones_agentes(app) {
+        // Hay peticiones de agentes esperando tu aprobación (Fase 18): se ven
+        // desde cualquier vista, también la de Sesión, con los atajos detrás.
+        linea_con_atencion(app, disponible, disp, &variantes)
     } else if let Some(variantes) = aviso_atencion(app) {
         // Una sesión persistente pide atención (Fase 16): se ve desde
         // cualquier vista, con los atajos importantes detrás.
@@ -293,6 +297,46 @@ fn linea_atajos(app: &App, ancho: u16, disp: &Disposicion) -> Line<'static> {
     }
     spans.extend(cola);
     Line::from(spans)
+}
+
+/// El aviso de las peticiones de agentes pendientes (Fase 18, §6.1), de la
+/// frase más completa a la más corta, o `None` si no hay ninguna. Dice cuántas
+/// son y, de la primera, solo el agente y el host: ni la orden ni la ruta
+/// (T140). Sale de la última lista del servidor, así que se quita solo cuando
+/// ya no hay nada que aprobar.
+fn aviso_peticiones_agentes(app: &App) -> Option<Vec<String>> {
+    let pendientes = app.agentes.pendientes();
+    let primera = pendientes.first()?;
+    let cuantas = pendientes.len();
+    let aviso = "⚠";
+    let punto = app.tema.glifos.punto_medio;
+    let (todas, una) = if cuantas == 1 {
+        (
+            "1 petición de agentes".to_string(),
+            "1 petición".to_string(),
+        )
+    } else {
+        (
+            format!("{cuantas} peticiones de agentes"),
+            format!("{cuantas} peticiones"),
+        )
+    };
+    let variantes = vec![
+        format!(
+            "{aviso} {todas} {punto} {} en {} {punto} F11",
+            primera.agente, primera.host
+        ),
+        format!("{aviso} {todas} {punto} F11"),
+        format!("{aviso} {una} {punto} F11"),
+        format!("{aviso} {cuantas} {punto} F11"),
+        format!("{aviso} {cuantas}"),
+    ];
+    Some(
+        variantes
+            .into_iter()
+            .map(|texto| disposicion::adaptar(&texto, app.tema.ascii))
+            .collect(),
+    )
 }
 
 /// El aviso de atención de las sesiones persistentes (D335), de la frase más
@@ -707,6 +751,8 @@ pub fn atajos(app: &App, disp: &Disposicion) -> Vec<Atajo> {
             }
             atajos
         }
+        // Los atajos son los del bloque con el foco (Fase 18).
+        Vista::Agentes => crate::ui::agentes::atajos(app, disp),
         // La vista Sesión lleva su propia barra de estado.
         Vista::Sesion => vec![],
     };

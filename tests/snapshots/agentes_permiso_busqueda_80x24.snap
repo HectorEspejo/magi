@@ -1,0 +1,27 @@
+---
+source: tests/redimensionado/vistas_r.rs
+---
+┌ MAGI · AGENTES ──────────────────────────────────────────────────────────────┐
+│ PETICIONES · 0 ──────────────────────────────────────────────────────────────│
+│  sin peticiones                                                              │
+│ AGENTES · 2 ───────────────────────│ PERMISOS DE claude ─────────────────────│
+│▸●┌ DAR PERMISO A claude ──────────────────────────────────────────────────┐00│
+│ ○│                                                                        │00│
+│  │  Nivel      (•) mirar   ( ) operar   ( ) shell                         │  │
+│ A│  Destinos   [ produccion┃ ]                                            │──│
+│  │           ▸ [ ] produccion        grupo · 3 hosts (1 sin-agentes)      │  │
+│  │             sin-agentes: el agente no verá ese host.                   │  │
+│  │  Duración   ( ) 1 h  (•) 8 h  ( ) 24 h  ( ) 7 días                     │  │
+│  │  Sensibles  [ ] puede leer .env*, *.pem, *.key, id_*…                  │  │
+│  │                                                                        │  │
+│  │  mirar: solo lee ficheros, logs, servicios y estado, y órdenes de      │  │
+│  │  lectura. No cambia nada en el host.                                   │  │
+│  │  Lo que lea sale hacia el proveedor de su modelo.                      │  │
+│  │                                                                        │  │
+│  │  espacio marcar   ⇥ campo   ↵ dar   esc cancelar                       │  │
+│  │                                                                        │  │
+│  └────────────────────────────────────────────────────────────────────────┘  │
+│                                                                              │
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
+ n nuevo  p permiso  R rehacer clave  D retirar  ↵ permisos  X cortar  ? más

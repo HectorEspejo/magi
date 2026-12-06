@@ -6,8 +6,6 @@
 //! escritura y sudo la completa: `argv` con sudo orden a orden (`sudo -S -p ''`,
 //! nunca `sudo sh -c`), la contraseña por la entrada estándar y la comprobación
 //! previa de `sudo -n`.
-// CONTRATO-S2-ACCIONES: se quita cuando el ciclo de vida de las peticiones use todo esto.
-#![allow(dead_code)]
 
 use std::time::Duration;
 

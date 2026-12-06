@@ -1,0 +1,15 @@
+---
+source: tests/redimensionado/vistas_r.rs
+---
+┌ MAGI · AGENTES ──────────────────────┐
+│┌ CLAVE NUEVA ───────────────────────┐│
+││ Agente     claude                  ││
+││ Clave nueva (la anterior ya no     ││
+││ vale; solo se enseña ahora):       ││
+││ magi_ag_EJEMPLO0000000000000000000 ││
+││ 00000000000000000                  ││
+││ c  copiar para Claude Code         ││
+││                                    ││
+││ c Claude   g genérico   esc cerrar ││
+└└──────────────────────────── ↑↓ 1/6 ┘┘
+ clave de «claude» rehecha: la anterior…

@@ -5,6 +5,7 @@
 //! secretos y salida saneada. La puerta vive en el servidor
 //! (`servidor/puerta.rs`); aquí está lo que no depende de la red.
 
+pub mod avisos;
 pub mod claves;
 pub mod cli;
 pub mod cliente_puerta;

@@ -133,6 +133,7 @@ pub fn minimo_vista(vista: Vista) -> Tamano {
         Vista::Resultados => Tamano::new(60, 14),
         Vista::Sincronizacion | Vista::Conflictos => Tamano::new(50, 12),
         Vista::Servicios => MINIMO_GLOBAL,
+        Vista::Agentes => MINIMO_AGENTES,
         Vista::Flota | Vista::Hosts | Vista::Sesiones => MINIMO_GLOBAL,
     }
 }
@@ -154,6 +155,7 @@ pub fn nombre_vista(vista: Vista) -> &'static str {
         Vista::Sincronizacion => "Sincronización",
         Vista::Conflictos => "Conflictos",
         Vista::Servicios => "Servicios",
+        Vista::Agentes => "Agentes",
     }
 }
 
@@ -251,11 +253,25 @@ pub const ESTRECHO_LLAVERO: u16 = 44;
 pub const MINIMO_TECLAS_TERMUX: Tamano = Tamano::new(40, 12);
 pub const ESTRECHO_TECLAS_TERMUX: u16 = 44;
 
+/// Vista AGENTES (Fase 18, `F11`): con este tamaño se ve un bloque entero con su
+/// cabecera. Por debajo de `ESTRECHO_AGENTES` columnas se ve un bloque cada vez
+/// (`Tab` cambia de bloque) y la barra se queda en «⚠ 2 · F11»; por encima, los
+/// tres bloques (peticiones, agentes con sus permisos y actividad) a la vez.
+pub const MINIMO_AGENTES: Tamano = Tamano::new(40, 12);
+pub const ESTRECHO_AGENTES: u16 = 80;
+/// Diálogos de la vista Agentes (nuevo agente y su clave, dar permiso y lo que
+/// vio el agente): con este tamaño se ven enteros (el cuerpo sigue al campo con
+/// foco o se desplaza); por debajo de `ESTRECHO_DIALOGO_AGENTES` los textos de
+/// ayuda se acortan.
+pub const MINIMO_DIALOGO_AGENTES: Tamano = Tamano::new(40, 12);
+pub const ESTRECHO_DIALOGO_AGENTES: u16 = 60;
+
 /// Mínimo que declara el diálogo abierto, si es de los que lo declaran.
 pub fn minimo_dialogo(dialogo: &crate::app::Dialogo) -> Option<Minimo> {
     use crate::app::Dialogo;
     match dialogo {
         Dialogo::Aprobacion(dialogo) => Some(crate::ui::agentes_aprobacion::minimo(dialogo)),
+        Dialogo::Agentes(dialogo) => Some(crate::ui::agentes::minimo(dialogo)),
         Dialogo::Persistentes(dialogo) => Some(crate::ui::persistentes::minimo(dialogo)),
         Dialogo::Llavero(dialogo) => Some(crate::ui::llavero::minimo(dialogo)),
         Dialogo::TeclasTermux(dialogo) => Some(crate::ui::termux_teclas::minimo(dialogo)),
@@ -661,6 +677,14 @@ pub enum Lista {
     ServiciosDetalle,
     /// Líneas del panel de logs de Servicios (Fase 13).
     ServiciosLogs,
+    /// Peticiones pendientes de la vista Agentes (Fase 18).
+    AgentesPeticiones,
+    /// Fichas de agente de la vista Agentes.
+    AgentesFichas,
+    /// Permisos del agente elegido en la vista Agentes.
+    AgentesPermisos,
+    /// Actividad en vivo de la vista Agentes.
+    AgentesActividad,
 }
 
 /// Lo que se ve de una lista en el último pintado.

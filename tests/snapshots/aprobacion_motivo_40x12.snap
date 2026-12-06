@@ -1,0 +1,15 @@
+---
+source: tests/redimensionado/arnes.rs
+---
+┌ MAGI · FLOTA ── 0 hosts · 0 nominal ─┐
+│┌ APROBAR · claude · ejecutar ───────┐│
+││ web-01 · shell · sudo no · 60 s    ││
+││ El agente recibe el motivo tal     ││
+││ cual (opcional): «usa reload, no   ││
+││ restart».                          ││
+││ Motivo [ usa reload, no restart┃ ] ││
+││ 22/500                             ││
+││ ↵ rechazar   Esc volver            ││
+│└────────────────────────────────────┘│
+└──────────────────────────────────────┘
+ ↵ ssh  r sondear  ⇥ detalle  ? más

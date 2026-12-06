@@ -1,0 +1,27 @@
+---
+source: tests/redimensionado/vistas_r.rs
+---
+┌ MAGI · AGENTES ──────────────────────────────────────────────────────────────┐
+│ PETICIONES · 0 ──────────────────────────────── sin conexión con el servidor │
+│  sin conexión con el servidor de sesiones: no se sabe de peticiones          │
+│ AGENTES · 2 ───────────────────────│ PERMISOS DE claude ─────────────────────│
+│▸● claude   2 permisos   —          │▸ shell  web-01         hasta 01/01 18:00│
+│ ○ opencode sin permisos —          │  mirar  grupo p… sens. hasta 02/01 10:00│
+│                                    │  operar etiq. s…       caducado         │
+│ ACTIVIDAD · 0 ───────────────────────────────── sin conexión con el servidor │
+│  sin conexión con el servidor de sesiones                                    │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
+ ↵ revisar  n nuevo  p permiso  X cortar  / filtrar  q volver  ? más

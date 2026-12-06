@@ -1,0 +1,1942 @@
+//! Pruebas de los diálogos de aprobación de las peticiones de agente (Fase 18,
+//! informe §4.3, §6.4, §6.5, §7.8 y §7.14) sin hilos, red ni servidor:
+//! `App::de_prueba` y el bucle real sobre un `TestBackend`. Se inyectan los
+//! mensajes del servidor con el `peticion_id` que la ventana acaba de enviar.
+//!
+//! Cubren: `↵` no aprueba y `Ctrl+K` sí, una sola vez; `x` con y sin motivo;
+//! `Esc` deja la petición pendiente; el diálogo se apila sobre otro y deja al de
+//! debajo intacto; el id y los datos fijados (T33); la contraseña de sudo
+//! (buena, mala con tres intentos, en memoria, sin memoria) y que nunca sale en
+//! el depurado, en el pintado ni en lo enviado salvo donde debe; la deliberación
+//! MAGI de lo que ya deliberaba (aprobar, forzar y cancelar); y lo hostil: la
+//! petición que desaparece, el detalle vacío, las respuestas sin dueño, la doble
+//! resolución y el texto del agente con caracteres de control.
+
+use std::time::{Duration, Instant};
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::backend::TestBackend;
+use ratatui::Terminal;
+use zeroize::Zeroizing;
+
+use magi::agentes::protocolo::{CodigoError, EstadoPeticion};
+use magi::app::agentes_aprobacion::{DialogoAprobacion, FaseAprobacion, RANGO_APROBACIONES};
+use magi::app::dialogo_magi::PlanDeliberado;
+use magi::app::servicios::MemoriaSudo;
+use magi::app::{App, Dialogo, Evento};
+use magi::config::{Config, Rutas};
+use magi::modelo::{DatosHost, Origen, ResultadoSondeo, Sondeo};
+use magi::protocolo::{
+    ComprobacionSudo, DecisionAgente, DeliberacionLanzada, DetallePeticionAgente,
+    InfoPeticionAgente, MensajeCliente, MensajeServidor, NecesidadSudo, PlanDeliberacionAgente,
+    ResolucionAgente, RANGO_AGENTES,
+};
+use magi::tema::Tema;
+use magi_nucleo::deliberacion::{DatosVerificaciones, EjecucionResultado, ResultadoDeliberacion};
+
+// ---------------------------------------------------------------- arnés
+
+struct Prueba {
+    app: App,
+    terminal: Terminal<TestBackend>,
+    enviados: tokio::sync::mpsc::UnboundedReceiver<MensajeCliente>,
+    _temporal: tempfile::TempDir,
+}
+
+impl Prueba {
+    fn nueva(cols: u16, filas: u16) -> Self {
+        Self::con_config(cols, filas, |_| {})
+    }
+
+    fn con_config(cols: u16, filas: u16, tocar: impl FnOnce(&mut Config)) -> Self {
+        let temporal = tempfile::Builder::new()
+            .prefix("magiapr")
+            .tempdir()
+            .expect("directorio temporal");
+        let raiz = temporal.path().to_path_buf();
+        let rutas = Rutas {
+            datos: raiz.join("datos"),
+            config: raiz.join("config"),
+            estado: raiz.join("estado"),
+            hogar: raiz.join("hogar"),
+            runtime: raiz.join("runtime"),
+        };
+        let mut config = Config::default();
+        tocar(&mut config);
+        let almacen = magi::almacen::abrir(&rutas.base_datos()).expect("almacén");
+        for nombre in ["web-01", "db-01"] {
+            almacen
+                .crear_host(
+                    &DatosHost {
+                        nombre: nombre.to_string(),
+                        direccion: "192.0.2.10".to_string(),
+                        ..DatosHost::default()
+                    },
+                    Origen::Manual,
+                )
+                .expect("host de prueba");
+        }
+        let (mut app, enviados) =
+            App::de_prueba(rutas, config, Tema::respaldo(), almacen).expect("app de prueba");
+        let mut terminal = Terminal::new(TestBackend::new(cols, filas)).expect("terminal");
+        app.iniciar_pintado(&mut terminal).expect("pintado");
+        Self {
+            app,
+            terminal,
+            enviados,
+            _temporal: temporal,
+        }
+    }
+
+    fn host_id(&self, nombre: &str) -> i64 {
+        self.app
+            .hosts
+            .iter()
+            .find(|host| host.nombre == nombre)
+            .map(|host| host.id)
+            .unwrap_or_else(|| panic!("host {nombre} no sembrado"))
+    }
+
+    /// La terminal cambia de tamaño y se aplica (agrupado 50 ms).
+    fn redimensionar(&mut self, cols: u16, filas: u16) {
+        self.terminal.backend_mut().resize(cols, filas);
+        let ahora = Instant::now();
+        self.app
+            .procesar_en(Evento::Redimension(cols, filas), ahora);
+        self.app
+            .paso(&mut self.terminal, ahora + Duration::from_millis(60))
+            .expect("paso");
+    }
+
+    fn pintar(&mut self) {
+        self.app
+            .paso(&mut self.terminal, Instant::now())
+            .expect("paso");
+    }
+
+    fn tecla(&mut self, codigo: KeyCode) {
+        self.tecla_con(codigo, KeyModifiers::NONE);
+    }
+
+    fn tecla_con(&mut self, codigo: KeyCode, modificadores: KeyModifiers) {
+        self.app
+            .procesar(Evento::Tecla(KeyEvent::new(codigo, modificadores)));
+        self.pintar();
+    }
+
+    fn ctrl_k(&mut self) {
+        self.tecla_con(KeyCode::Char('k'), KeyModifiers::CONTROL);
+    }
+
+    fn escribir(&mut self, texto: &str) {
+        for caracter in texto.chars() {
+            self.tecla(KeyCode::Char(caracter));
+        }
+    }
+
+    fn pegar(&mut self, texto: &str) {
+        self.app.procesar(Evento::Pegado(texto.to_string()));
+        self.pintar();
+    }
+
+    fn servidor(&mut self, mensaje: MensajeServidor) {
+        self.app.procesar(Evento::Servidor(mensaje));
+        self.pintar();
+    }
+
+    fn drenar(&mut self) -> Vec<MensajeCliente> {
+        let mut mensajes = Vec::new();
+        while let Ok(mensaje) = self.enviados.try_recv() {
+            mensajes.push(mensaje);
+        }
+        mensajes
+    }
+
+    fn texto(&self) -> String {
+        let buffer = self.terminal.backend().buffer();
+        let mut lineas = Vec::new();
+        for y in 0..buffer.area.height {
+            let mut linea = String::new();
+            for x in 0..buffer.area.width {
+                linea.push_str(buffer[(x, y)].symbol());
+            }
+            lineas.push(linea.trim_end().to_string());
+        }
+        lineas.join("\n")
+    }
+
+    /// El diálogo de aprobación que está arriba, si lo es.
+    fn aprobacion(&self) -> Option<&DialogoAprobacion> {
+        match &self.app.dialogo {
+            Some(Dialogo::Aprobacion(dialogo)) => Some(dialogo),
+            _ => None,
+        }
+    }
+
+    fn fase(&self) -> Option<FaseAprobacion> {
+        self.aprobacion().map(|dialogo| dialogo.fase)
+    }
+
+    fn mensaje(&self) -> String {
+        self.app
+            .mensaje
+            .as_ref()
+            .map(|mensaje| mensaje.texto.clone())
+            .unwrap_or_default()
+    }
+
+    /// Pide la revisión de una petición y contesta el detalle que se da.
+    /// Devuelve el `peticion_id` de la espera.
+    fn abrir(&mut self, peticion: u64, detalle: DetallePeticionAgente) -> u64 {
+        let espera = self.pedir(peticion);
+        self.servidor(MensajeServidor::DetallePeticion {
+            peticion_id: espera,
+            detalle: Some(detalle),
+        });
+        espera
+    }
+
+    /// Pide la revisión y devuelve el `peticion_id` con el que pidió el detalle.
+    fn pedir(&mut self, peticion: u64) -> u64 {
+        self.app.revisar_peticion_agente(peticion);
+        self.pintar();
+        self.drenar()
+            .into_iter()
+            .find_map(|mensaje| match mensaje {
+                MensajeCliente::PedirDetallePeticion {
+                    peticion_id,
+                    peticion: pedida,
+                } if pedida == peticion => Some(peticion_id),
+                _ => None,
+            })
+            .expect("la ventana pidió el detalle")
+    }
+}
+
+// ------------------------------------------------------------- piezas
+
+fn agente(n: u64) -> u64 {
+    RANGO_AGENTES + n
+}
+
+fn ahora() -> i64 {
+    chrono::Utc::now().timestamp()
+}
+
+fn base(
+    peticion: u64,
+    host_id: i64,
+    herramienta: &str,
+    sudo: NecesidadSudo,
+) -> DetallePeticionAgente {
+    DetallePeticionAgente {
+        peticion,
+        agente: "claude".to_string(),
+        host_id,
+        host: "web-01".to_string(),
+        herramienta: herramienta.to_string(),
+        nivel: "shell".to_string(),
+        creada_epoca: ahora() - 100,
+        caduca_epoca: ahora() + 500,
+        sudo,
+        orden: None,
+        plazo_seg: None,
+        ruta: None,
+        cabecera: None,
+        diff: None,
+        bytes_antes: None,
+        bytes_despues: None,
+        sha256_actual: None,
+        objetivo: None,
+        accion: None,
+        snippet: None,
+        comando: None,
+        plan: None,
+    }
+}
+
+fn orden(peticion: u64, host_id: i64, texto: &str, sudo: NecesidadSudo) -> DetallePeticionAgente {
+    DetallePeticionAgente {
+        orden: Some(texto.to_string()),
+        plazo_seg: Some(60),
+        ..base(peticion, host_id, "ejecutar", sudo)
+    }
+}
+
+fn escritura(peticion: u64, host_id: i64, diff: &str) -> DetallePeticionAgente {
+    DetallePeticionAgente {
+        ruta: Some("/etc/nginx/sites-available/app.conf".to_string()),
+        cabecera: Some("644 root:root · con sudo".to_string()),
+        diff: Some(diff.to_string()),
+        bytes_antes: Some(1229),
+        bytes_despues: Some(1331),
+        sha256_actual: Some(
+            "4f9c0a1b2c3d4e5f60718293a4b5c6d7e8f9a0b1c2d3e4f5061728394a5be21a".to_string(),
+        ),
+        ..base(peticion, host_id, "escribir_fichero", NecesidadSudo::No)
+    }
+}
+
+fn servicio(peticion: u64, host_id: i64) -> DetallePeticionAgente {
+    DetallePeticionAgente {
+        objetivo: Some("unidad nginx.service".to_string()),
+        accion: Some("reiniciar".to_string()),
+        nivel: "operar".to_string(),
+        ..base(peticion, host_id, "accion_servicio", NecesidadSudo::No)
+    }
+}
+
+fn snippet(peticion: u64, host_id: i64) -> DetallePeticionAgente {
+    DetallePeticionAgente {
+        snippet: Some("limpiar-logs".to_string()),
+        comando: Some("journalctl --vacuum-time=7d".to_string()),
+        nivel: "operar".to_string(),
+        ..base(peticion, host_id, "lanzar_snippet", NecesidadSudo::No)
+    }
+}
+
+fn con_plan(mut detalle: DetallePeticionAgente, accion: &str) -> DetallePeticionAgente {
+    detalle.plan = Some(PlanDeliberacionAgente {
+        accion: accion.to_string(),
+        hosts: vec![(detalle.host_id, detalle.host.clone())],
+        snippet_id: None,
+    });
+    detalle
+}
+
+fn info(id: u64, host_id: i64, estado: EstadoPeticion) -> InfoPeticionAgente {
+    InfoPeticionAgente {
+        id,
+        agente: "claude".to_string(),
+        host_id,
+        host: "web-01".to_string(),
+        herramienta: "ejecutar".to_string(),
+        nivel: "shell".to_string(),
+        resumen: "systemctl restart nginx".to_string(),
+        creada_epoca: ahora() - 100,
+        caduca_epoca: ahora() + 500,
+        delibera: false,
+        sudo: NecesidadSudo::No,
+        estado,
+    }
+}
+
+fn lista(infos: Vec<InfoPeticionAgente>) -> MensajeServidor {
+    MensajeServidor::PeticionesAgente { lista: infos }
+}
+
+/// Una contraseña de prueba armada por trozos (no es de nadie).
+fn clave_de_prueba() -> String {
+    format!("{}{}", "Hunter2-", "dos-trozos")
+}
+
+struct Resolucion {
+    peticion_id: u64,
+    peticion: u64,
+    decision: DecisionAgente,
+    motivo: Option<String>,
+    sudo: Option<String>,
+    deliberacion: Option<DeliberacionLanzada>,
+}
+
+fn resoluciones(mensajes: &[MensajeCliente]) -> Vec<Resolucion> {
+    mensajes
+        .iter()
+        .filter_map(|mensaje| match mensaje {
+            MensajeCliente::ResolverPeticionAgente {
+                peticion_id,
+                peticion,
+                decision,
+                motivo,
+                sudo,
+                deliberacion,
+            } => Some(Resolucion {
+                peticion_id: *peticion_id,
+                peticion: *peticion,
+                decision: *decision,
+                motivo: motivo.clone(),
+                sudo: sudo.as_ref().map(|sudo| sudo.como_str().to_string()),
+                deliberacion: deliberacion.clone(),
+            }),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `(peticion_id, host_id, contraseña)` de cada `ComprobarSudo`.
+fn comprobaciones(mensajes: &[MensajeCliente]) -> Vec<(u64, i64, String)> {
+    mensajes
+        .iter()
+        .filter_map(|mensaje| match mensaje {
+            MensajeCliente::ComprobarSudo {
+                peticion_id,
+                host_id,
+                contrasena,
+            } => Some((*peticion_id, *host_id, contrasena.como_str().to_string())),
+            _ => None,
+        })
+        .collect()
+}
+
+fn aprobada(peticion_id: u64, peticion: u64) -> MensajeServidor {
+    MensajeServidor::PeticionAgenteResuelta {
+        peticion_id,
+        peticion,
+        resolucion: ResolucionAgente {
+            estado: EstadoPeticion::EnCurso,
+            codigo: None,
+            mensaje: None,
+        },
+    }
+}
+
+fn sudo_ok(peticion_id: u64) -> MensajeServidor {
+    MensajeServidor::SudoComprobado {
+        peticion_id,
+        resultado: ComprobacionSudo::Ok,
+    }
+}
+
+// ------------------------------------------------- ↵ no aprueba, Ctrl+K sí
+
+#[test]
+fn intro_no_aprueba_y_ctrl_k_si_una_sola_vez() {
+    let mut prueba = Prueba::nueva(80, 24);
+    let host = prueba.host_id("web-01");
+    let id = agente(1);
+    prueba.abrir(
+        id,
+        orden(id, host, "systemctl restart nginx", NecesidadSudo::No),
+    );
+    assert_eq!(prueba.fase(), Some(FaseAprobacion::Revisando));
+    let texto = prueba.texto();
+    assert!(texto.contains("APROBAR"), "{texto}");
+    assert!(texto.contains("systemctl restart nginx"), "{texto}");
+    assert!(texto.contains("Ctrl+K"), "{texto}");
+
+    // ↵ no aprueba (ni nada parecido).
+    prueba.tecla(KeyCode::Enter);
+    prueba.tecla(KeyCode::Char(' '));
+    prueba.tecla(KeyCode::Char('y'));
+    assert!(
+        resoluciones(&prueba.drenar()).is_empty(),
+        "solo Ctrl+K aprueba"
+    );
+    assert_eq!(prueba.fase(), Some(FaseAprobacion::Revisando));
+
+    // Ctrl+K aprueba, y una vez: el diálogo queda «aprobando…».
+    prueba.ctrl_k();
+    let enviados = prueba.drenar();
+    let resueltas = resoluciones(&enviados);
+    assert_eq!(resueltas.len(), 1, "una sola resolución: {enviados:?}");
+    assert_eq!(resueltas[0].peticion, id);
+    assert_eq!(resueltas[0].decision, DecisionAgente::Aprobar);
+    assert_eq!(resueltas[0].motivo, None);
+    assert_eq!(resueltas[0].sudo, None);
+    assert_eq!(resueltas[0].deliberacion, None);
+    assert!(resueltas[0].peticion_id >= RANGO_APROBACIONES);
+    assert_eq!(prueba.fase(), Some(FaseAprobacion::Aprobando));
+    assert!(prueba.texto().contains("aprobando"), "{}", prueba.texto());
+
+    // Ninguna otra tecla de aprobar mientras espera.
+    for _ in 0..4 {
+        prueba.ctrl_k();
+        prueba.tecla(KeyCode::Enter);
+        prueba.tecla(KeyCode::Char('x'));
+    }
+    assert!(prueba.drenar().is_empty(), "no se vuelve a enviar nada");
+    assert_eq!(prueba.fase(), Some(FaseAprobacion::Aprobando));
+
+    // La respuesta cierra el diálogo y lo dice en la barra.
+    let espera = resueltas[0].peticion_id;
+    prueba.servidor(aprobada(espera, id));
+    assert!(prueba.app.dialogo.is_none());
+    assert!(
+        prueba.mensaje().contains("aprobada"),
+        "{}",
+        prueba.mensaje()
+    );
+    assert!(!prueba.app.mensaje.as_ref().unwrap().error);
+
+    // Una segunda respuesta (doble resolución) no hace nada ni abre nada.
+    prueba.app.mensaje = None;
+    prueba.servidor(aprobada(espera, id));
+    assert!(prueba.app.dialogo.is_none());
+    assert!(prueba.mensaje().is_empty());
+    assert!(prueba.drenar().is_empty());
+}
+
+#[test]
+fn ctrl_k_con_mayuscula_y_repeticion_tampoco_envian_dos_veces() {
+    let mut prueba = Prueba::nueva(80, 24);
+    let host = prueba.host_id("web-01");
+    let id = agente(2);
+    prueba.abrir(id, orden(id, host, "uptime", NecesidadSudo::No));
+    prueba.tecla_con(KeyCode::Char('K'), KeyModifiers::CONTROL);
+    prueba.tecla_con(
+        KeyCode::Char('k'),
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+    );
+    assert_eq!(resoluciones(&prueba.drenar()).len(), 1);
+}
+
+// ------------------------------------------------------------ rechazar
+
+#[test]
+fn x_rechaza_con_un_motivo_que_llega_tal_cual() {
+    let mut prueba = Prueba::nueva(80, 24);
+    let host = prueba.host_id("web-01");
+    let id = agente(3);
+    prueba.abrir(
+        id,
+        orden(id, host, "systemctl restart nginx", NecesidadSudo::No),
+    );
+    prueba.tecla(KeyCode::Char('x'));
+    assert_eq!(prueba.fase(), Some(FaseAprobacion::Motivo));
+    assert!(prueba.texto().contains("Motivo"), "{}", prueba.texto());
+    prueba.escribir("usa reload, no restart");
+    // Ctrl+K no aprueba desde el motivo.
+    prueba.ctrl_k();
+    assert!(prueba.drenar().is_empty());
+    prueba.tecla(KeyCode::Enter);
+    let resueltas = resoluciones(&prueba.drenar());
+    assert_eq!(resueltas.len(), 1);
+    assert_eq!(resueltas[0].decision, DecisionAgente::Rechazar);
+    assert_eq!(
+        resueltas[0].motivo.as_deref(),
+        Some("usa reload, no restart")
+    );
+    assert_eq!(resueltas[0].sudo, None);
+    assert_eq!(prueba.fase(), Some(FaseAprobacion::Rechazando));
+    // Ya no admite otra resolución.
+    prueba.tecla(KeyCode::Enter);
+    prueba.ctrl_k();
+    assert!(prueba.drenar().is_empty());
+
+    prueba.servidor(MensajeServidor::PeticionAgenteResuelta {
+        peticion_id: resueltas[0].peticion_id,
+        peticion: id,
+        resolucion: ResolucionAgente {
+            estado: EstadoPeticion::Rechazada,
+            codigo: None,
+            mensaje: None,
+        },
+    });
+    assert!(prueba.app.dialogo.is_none());
+    assert!(
+        prueba.mensaje().contains("rechazada"),
+        "{}",
+        prueba.mensaje()
+    );
+}
+
+#[test]
+fn el_motivo_es_opcional() {
+    let mut prueba = Prueba::nueva(80, 24);
+    let host = prueba.host_id("web-01");
+    let id = agente(4);
+    prueba.abrir(id, orden(id, host, "id", NecesidadSudo::No));
+    prueba.tecla(KeyCode::Char('x'));
+    prueba.escribir("   ");
+    prueba.tecla(KeyCode::Enter);
+    let resueltas = resoluciones(&prueba.drenar());
+    assert_eq!(resueltas.len(), 1);
+    assert_eq!(resueltas[0].decision, DecisionAgente::Rechazar);
+    assert_eq!(resueltas[0].motivo, None, "sin texto no hay motivo");
+}
+
+#[test]
+fn esc_en_el_motivo_vuelve_sin_rechazar_y_el_motivo_tiene_tope() {
+    let mut prueba = Prueba::nueva(80, 24);
+    let host = prueba.host_id("web-01");
+    let id = agente(5);
+    prueba.abrir(id, orden(id, host, "id", NecesidadSudo::No));
+    prueba.tecla(KeyCode::Char('x'));
+    prueba.escribir("no");
+    prueba.tecla(KeyCode::Esc);
+    assert_eq!(prueba.fase(), Some(FaseAprobacion::Revisando));
+    assert!(prueba.drenar().is_empty());
+
+    // Hasta 500 caracteres, también al pegar, y sin saltos de línea.
+    prueba.tecla(KeyCode::Char('x'));
+    let largo = "a".repeat(700);
+    prueba.pegar(&largo);
+    prueba.escribir("zzz");
+    prueba.tecla(KeyCode::Enter);
+    let resueltas = resoluciones(&prueba.drenar());
+    let motivo = resueltas[0].motivo.clone().expect("hay motivo");
+    assert_eq!(motivo.chars().count(), 500, "tope de 500 caracteres");
+    // Lo escrito antes de volver con Esc se conserva.
+    assert!(motivo.starts_with("no"));
+    assert!(motivo.chars().skip(2).all(|caracter| caracter == 'a'));
+}
+
+#[test]
+fn esc_deja_la_peticion_pendiente_y_se_puede_volver_a_abrir() {
+    let mut prueba = Prueba::nueva(80, 24);
+    let host = prueba.host_id("web-01");
+    let id = agente(6);
+    prueba.abrir(id, orden(id, host, "id", NecesidadSudo::No));
+    prueba.tecla(KeyCode::Esc);
+    assert!(prueba.app.dialogo.is_none());
+    assert!(prueba.drenar().is_empty(), "Esc no resuelve nada");
+    // Otra vez desde la lista: vuelve a pedir el detalle.
+    prueba.abrir(id, orden(id, host, "id", NecesidadSudo::No));
+    assert_eq!(prueba.fase(), Some(FaseAprobacion::Revisando));
+}
+
+#[test]
+fn la_misma_peticion_no_se_abre_dos_veces() {
+    let mut prueba = Prueba::nueva(80, 24);
+    let host = prueba.host_id("web-01");
+    let id = agente(7);
+    prueba.abrir(id, orden(id, host, "id", NecesidadSudo::No));
+    prueba.app.revisar_peticion_agente(id);
+    prueba.pintar();
+    assert!(prueba.drenar().is_empty(), "no pide el detalle otra vez");
+    assert!(prueba.mensaje().contains("ya está abierta"));
+    // Un solo Esc la cierra: no había otro debajo.
+    prueba.tecla(KeyCode::Esc);
+    assert!(prueba.app.dialogo.is_none());
+}
+
+#[test]
+fn sin_servidor_no_se_abre_nada() {
+    let mut prueba = Prueba::nueva(80, 24);
+    prueba.app.servidor_caido = true;
+    prueba.app.revisar_peticion_agente(agente(8));
+    prueba.pintar();
+    assert!(prueba.app.dialogo.is_none());
+    assert!(prueba.drenar().is_empty());
+    assert!(prueba.app.mensaje.as_ref().is_some_and(|m| m.error));
+}
+
+// -------------------------------------------------------------- pila (T48)
+
+#[test]
+fn el_dialogo_se_apila_sobre_otro_y_al_cerrarse_vuelve_el_de_debajo() {
+    let mut prueba = Prueba::nueva(80, 24);
+    let host = prueba.host_id("web-01");
+    // Un diálogo del servidor ya abierto (una huella).
+    prueba.servidor(MensajeServidor::HuellaDesconocida {
+        sesion_id: 7,
+        host: "web-01".to_string(),
+        tipo_clave: "ed25519".to_string(),
+        huella: "SHA256:abc".to_string(),
+    });
+    assert!(matches!(
+        prueba.app.dialogo,
+        Some(Dialogo::HuellaServidor { .. })
+    ));
+    let id = agente(9);
+    prueba.abrir(id, orden(id, host, "id", NecesidadSudo::No));
+    assert!(
+        matches!(prueba.app.dialogo, Some(Dialogo::Aprobacion(_))),
+        "arriba"
+    );
+    // Una huella nueva se apila encima del diálogo de aprobación, sin pisarlo.
+    prueba.servidor(MensajeServidor::HuellaDesconocida {
+        sesion_id: 8,
+        host: "db-01".to_string(),
+        tipo_clave: "ed25519".to_string(),
+        huella: "SHA256:def".to_string(),
+    });
+    assert!(matches!(
+        prueba.app.dialogo,
+        Some(Dialogo::HuellaServidor { sesion_id: 8, .. })
+    ));
+    // Al cerrar la de arriba, vuelve la aprobación con sus datos; al cerrarla,
+    // la primera huella, intacta.
+    prueba.tecla(KeyCode::Esc);
+    assert_eq!(prueba.fase(), Some(FaseAprobacion::Revisando));
+    prueba.tecla(KeyCode::Esc);
+    assert!(
+        matches!(
+            prueba.app.dialogo,
+            Some(Dialogo::HuellaServidor { sesion_id: 7, .. })
+        ),
+        "vuelve el de debajo"
+    );
+}
+
+#[test]
+fn una_peticion_que_desaparece_con_el_dialogo_tapado_lo_quita_de_la_pila_sin_tocar_lo_demas() {
+    let mut prueba = Prueba::nueva(80, 24);
+    let host = prueba.host_id("web-01");
+    let id = agente(10);
+    prueba.abrir(id, orden(id, host, "id", NecesidadSudo::No));
+    prueba.servidor(MensajeServidor::HuellaDesconocida {
+        sesion_id: 9,
+        host: "db-01".to_string(),
+        tipo_clave: "ed25519".to_string(),
+        huella: "SHA256:def".to_string(),
+    });
+    // La petición se resolvió en otra ventana: la lista ya no la trae.
+    prueba.servidor(lista(vec![]));
+    assert!(
+        prueba.mensaje().contains("ya no está pendiente"),
+        "{}",
+        prueba.mensaje()
+    );
+    // La huella sigue intacta arriba; al cerrarla no queda nada debajo.
+    assert!(matches!(
+        prueba.app.dialogo,
+        Some(Dialogo::HuellaServidor { sesion_id: 9, .. })
+    ));
+    prueba.tecla(KeyCode::Esc);
+    assert!(
+        prueba.app.dialogo.is_none(),
+        "la aprobación ya no estaba en la pila"
+    );
+}
+
+// ----------------------------------------------------- datos fijados (T33)
+
+#[test]
+fn el_dialogo_no_relee_lo_que_cambia_la_lista_ni_acepta_otro_detalle() {
+    let mut prueba = Prueba::nueva(80, 24);
+    let host = prueba.host_id("web-01");
+    let id = agente(11);
+    let espera = prueba.abrir(
+        id,
+        orden(id, host, "systemctl restart nginx", NecesidadSudo::No),
+    );
+    // Llega la lista con la misma petición, ahora con otro resumen.
+    let mut distinta = info(id, host, EstadoPeticion::Pendiente);
+    distinta.resumen = "rm -rf /srv/datos".to_string();
+    distinta.sudo = NecesidadSudo::ConClave;
+    prueba.servidor(lista(vec![distinta]));
+    // Y un segundo detalle con la misma espera, con otra orden.
+    prueba.servidor(MensajeServidor::DetallePeticion {
+        peticion_id: espera,
+        detalle: Some(orden(
+            id,
+            host,
+            "rm -rf /srv/datos",
+            NecesidadSudo::ConClave,
+        )),
+    });
+    let texto = prueba.texto();
+    assert!(texto.contains("systemctl restart nginx"), "{texto}");
+    assert!(!texto.contains("rm -rf"), "{texto}");
+    // Aprobar usa lo que se vio: sin sudo.
+    prueba.ctrl_k();
+    let resueltas = resoluciones(&prueba.drenar());
+    assert_eq!(resueltas.len(), 1);
+    assert_eq!(resueltas[0].peticion, id);
+    assert_eq!(resueltas[0].sudo, None);
+}
+
+#[test]
+fn un_detalle_de_otra_peticion_o_sin_dueno_no_abre_nada() {
+    let mut prueba = Prueba::nueva(80, 24);
+    let host = prueba.host_id("web-01");
+    // Sin ningún diálogo: una respuesta de mi rango se descarta; una ajena, no.
+    prueba.servidor(MensajeServidor::DetallePeticion {
+        peticion_id: RANGO_APROBACIONES + 12345,
+        detalle: Some(orden(agente(1), host, "id", NecesidadSudo::No)),
+    });
+    assert!(prueba.app.dialogo.is_none());
+
+    // Con un diálogo cargando: el detalle de otra petición lo cierra sin abrir
+    // nada con eso.
+    let id = agente(12);
+    let espera = prueba.pedir(id);
+    prueba.servidor(MensajeServidor::DetallePeticion {
+        peticion_id: espera,
+        detalle: Some(orden(agente(99), host, "rm -rf /", NecesidadSudo::No)),
+    });
+    assert!(prueba.app.dialogo.is_none());
+    assert!(
+        prueba.mensaje().contains("otra petición"),
+        "{}",
+        prueba.mensaje()
+    );
+}
+
+#[test]
+fn un_detalle_vacio_dice_que_la_peticion_ya_no_existe() {
+    let mut prueba = Prueba::nueva(80, 24);
+    let id = agente(13);
+    let espera = prueba.pedir(id);
+    assert_eq!(prueba.fase(), Some(FaseAprobacion::Cargando));
+    assert!(prueba.texto().contains("leyendo"), "{}", prueba.texto());
+    prueba.servidor(MensajeServidor::DetallePeticion {
+        peticion_id: espera,
+        detalle: None,
+    });
+    assert!(prueba.app.dialogo.is_none());
+    assert!(
+        prueba.mensaje().contains("ya no existe"),
+        "{}",
+        prueba.mensaje()
+    );
+}
+
+#[test]
+fn esc_mientras_carga_cierra_y_la_respuesta_tardia_se_descarta() {
+    let mut prueba = Prueba::nueva(80, 24);
+    let host = prueba.host_id("web-01");
+    let id = agente(14);
+    let espera = prueba.pedir(id);
+    prueba.tecla(KeyCode::Char('x'));
+    prueba.ctrl_k();
+    assert_eq!(
+        prueba.fase(),
+        Some(FaseAprobacion::Cargando),
+        "cargando no admite más que Esc"
+    );
+    prueba.tecla(KeyCode::Esc);
+    assert!(prueba.app.dialogo.is_none());
+    prueba.servidor(MensajeServidor::DetallePeticion {
+        peticion_id: espera,
+        detalle: Some(orden(id, host, "id", NecesidadSudo::No)),
+    });
+    assert!(prueba.app.dialogo.is_none(), "ya no estaba en vuelo");
+    assert!(prueba.drenar().is_empty());
+}
+
+// ------------------------------------------------------------ la lista
+
+#[test]
+fn si_otra_ventana_la_aprueba_el_dialogo_lo_dice_y_se_cierra() {
+    let mut prueba = Prueba::nueva(80, 24);
+    let host = prueba.host_id("web-01");
+    let id = agente(15);
+    prueba.abrir(id, orden(id, host, "id", NecesidadSudo::No));
+    prueba.servidor(lista(vec![info(id, host, EstadoPeticion::EnCurso)]));
+    assert!(prueba.app.dialogo.is_none());
+    assert!(
+        prueba.mensaje().contains("otra ventana"),
+        "{}",
+        prueba.mensaje()
+    );
+    assert!(prueba.drenar().is_empty());
+}
+
+#[test]
+fn la_lista_con_la_peticion_pendiente_no_cierra_el_dialogo() {
+    let mut prueba = Prueba::nueva(80, 24);
+    let host = prueba.host_id("web-01");
+    let id = agente(16);
+    prueba.abrir(id, orden(id, host, "id", NecesidadSudo::No));
+    prueba.servidor(lista(vec![
+        info(agente(1), host, EstadoPeticion::Pendiente),
+        info(id, host, EstadoPeticion::Pendiente),
+    ]));
+    assert_eq!(prueba.fase(), Some(FaseAprobacion::Revisando));
+}
+
+#[test]
+fn mientras_aprueba_la_lista_sin_la_peticion_no_cierra_el_dialogo() {
+    let mut prueba = Prueba::nueva(80, 24);
+    let host = prueba.host_id("web-01");
+    let id = agente(17);
+    prueba.abrir(id, orden(id, host, "id", NecesidadSudo::No));
+    prueba.ctrl_k();
+    let espera = resoluciones(&prueba.drenar())[0].peticion_id;
+    // La lista llega antes que la respuesta (el servidor difunde primero).
+    prueba.servidor(lista(vec![]));
+    assert_eq!(prueba.fase(), Some(FaseAprobacion::Aprobando));
+    // La respuesta trae la razón.
+    prueba.servidor(MensajeServidor::PeticionAgenteResuelta {
+        peticion_id: espera,
+        peticion: id,
+        resolucion: ResolucionAgente {
+            estado: EstadoPeticion::EnCurso,
+            codigo: None,
+            mensaje: Some("ya resuelta en otra ventana".to_string()),
+        },
+    });
+    assert!(prueba.app.dialogo.is_none());
+    assert!(
+        prueba.mensaje().contains("ya resuelta en otra ventana"),
+        "{}",
+        prueba.mensaje()
+    );
+}
+
+#[test]
+fn una_aprobacion_denegada_dice_su_codigo_y_su_mensaje() {
+    let mut prueba = Prueba::nueva(80, 24);
+    let host = prueba.host_id("web-01");
+    let id = agente(18);
+    prueba.abrir(id, orden(id, host, "id", NecesidadSudo::No));
+    prueba.ctrl_k();
+    let espera = resoluciones(&prueba.drenar())[0].peticion_id;
+    prueba.servidor(MensajeServidor::PeticionAgenteResuelta {
+        peticion_id: espera,
+        peticion: id,
+        resolucion: ResolucionAgente {
+            estado: EstadoPeticion::Denegada,
+            codigo: Some(CodigoError::SinPermiso),
+            mensaje: Some("el permiso se retiró".to_string()),
+        },
+    });
+    let mensaje = prueba.app.mensaje.clone().expect("mensaje");
+    assert!(mensaje.error);
+    assert!(
+        mensaje.texto.contains("el permiso se retiró"),
+        "{}",
+        mensaje.texto
+    );
+    assert!(mensaje.texto.contains("sin_permiso"), "{}", mensaje.texto);
+    assert!(prueba.app.dialogo.is_none());
+}
+
+#[test]
+fn un_error_del_servidor_a_la_resolucion_cierra_y_lo_dice() {
+    let mut prueba = Prueba::nueva(80, 24);
+    let host = prueba.host_id("web-01");
+    let id = agente(19);
+    prueba.abrir(id, orden(id, host, "id", NecesidadSudo::No));
+    prueba.ctrl_k();
+    let espera = resoluciones(&prueba.drenar())[0].peticion_id;
+    prueba.servidor(MensajeServidor::Error {
+        mensaje: "no se pudo resolver".to_string(),
+        peticion_id: Some(espera),
+    });
+    assert!(prueba.app.dialogo.is_none());
+    assert!(
+        prueba.mensaje().contains("no se pudo resolver"),
+        "{}",
+        prueba.mensaje()
+    );
+}
+
+#[test]
+fn esc_mientras_espera_la_respuesta_no_suelta_la_resolucion() {
+    let mut prueba = Prueba::nueva(80, 24);
+    let host = prueba.host_id("web-01");
+    let id = agente(20);
+    prueba.abrir(id, orden(id, host, "id", NecesidadSudo::No));
+    prueba.ctrl_k();
+    prueba.drenar();
+    prueba.tecla(KeyCode::Esc);
+    assert_eq!(
+        prueba.fase(),
+        Some(FaseAprobacion::Aprobando),
+        "aún dentro del plazo"
+    );
+}
+
+// ---------------------------------------------------------------- sudo
+
+#[test]
+fn sudo_con_clave_buena_se_comprueba_y_solo_entonces_se_aprueba() {
+    let mut prueba = Prueba::nueva(80, 24);
+    let host = prueba.host_id("web-01");
+    let id = agente(21);
+    let clave = clave_de_prueba();
+    prueba.abrir(
+        id,
+        orden(
+            id,
+            host,
+            "sudo -- systemctl restart nginx",
+            NecesidadSudo::ConClave,
+        ),
+    );
+    let texto = prueba.texto();
+    assert!(texto.contains("Contraseña de sudo"), "{texto}");
+    assert!(texto.contains("no la verá el agente"), "{texto}");
+    // El foco empieza en el campo: se puede escribir sin más.
+    prueba.escribir(&clave);
+    let texto = prueba.texto();
+    assert!(
+        !texto.contains(&clave),
+        "la contraseña no se pinta: {texto}"
+    );
+    assert!(texto.contains('•'), "{texto}");
+    // Ctrl+K con la contraseña sin comprobar la comprueba primero y no aprueba.
+    prueba.ctrl_k();
+    let enviados = prueba.drenar();
+    assert!(
+        resoluciones(&enviados).is_empty(),
+        "no aprueba antes de comprobar"
+    );
+    let comprobadas = comprobaciones(&enviados);
+    assert_eq!(comprobadas.len(), 1);
+    assert_eq!(comprobadas[0].1, host);
+    assert_eq!(comprobadas[0].2, clave);
+    assert!(prueba.texto().contains("comprobando"), "{}", prueba.texto());
+    // Otro Ctrl+K mientras comprueba no manda otra comprobación.
+    prueba.ctrl_k();
+    assert!(prueba.drenar().is_empty());
+    // Sale bien: se aprueba sola, con la contraseña dentro de la resolución.
+    prueba.servidor(sudo_ok(comprobadas[0].0));
+    let resueltas = resoluciones(&prueba.drenar());
+    assert_eq!(resueltas.len(), 1);
+    assert_eq!(resueltas[0].decision, DecisionAgente::Aprobar);
+    assert_eq!(resueltas[0].sudo.as_deref(), Some(clave.as_str()));
+    assert_eq!(prueba.fase(), Some(FaseAprobacion::Aprobando));
+    // Se guardó en la memoria de Servicios, como allí.
+    assert!(prueba.app.servicios.memoria_sudo.contains_key(&host));
+    // Y el diálogo ya no guarda copia: el depurado no la enseña.
+    let depurado = format!("{:?}", prueba.aprobacion().expect("diálogo"));
+    assert!(!depurado.contains(&clave), "{depurado}");
+}
+
+#[test]
+fn con_intro_se_comprueba_la_contrasena_y_luego_ctrl_k_aprueba() {
+    let mut prueba = Prueba::nueva(80, 24);
+    let host = prueba.host_id("web-01");
+    let id = agente(22);
+    let clave = clave_de_prueba();
+    prueba.abrir(id, orden(id, host, "sudo -- id", NecesidadSudo::ConClave));
+    prueba.escribir(&clave);
+    prueba.tecla(KeyCode::Enter);
+    let enviados = prueba.drenar();
+    assert!(
+        resoluciones(&enviados).is_empty(),
+        "↵ no aprueba: comprueba"
+    );
+    let comprobadas = comprobaciones(&enviados);
+    assert_eq!(comprobadas.len(), 1);
+    prueba.servidor(sudo_ok(comprobadas[0].0));
+    assert!(
+        resoluciones(&prueba.drenar()).is_empty(),
+        "comprobada, pero sin aprobar"
+    );
+    assert!(prueba.texto().contains("comprobada"), "{}", prueba.texto());
+    prueba.ctrl_k();
+    let resueltas = resoluciones(&prueba.drenar());
+    assert_eq!(resueltas.len(), 1);
+    assert_eq!(resueltas[0].sudo.as_deref(), Some(clave.as_str()));
+}
+
+#[test]
+fn una_clave_mala_deja_reintentar_hasta_tres_veces_y_luego_bloquea() {
+    let mut prueba = Prueba::nueva(80, 24);
+    let host = prueba.host_id("web-01");
+    let id = agente(23);
+    prueba.abrir(id, orden(id, host, "sudo -- id", NecesidadSudo::ConClave));
+    for intento in 1..=3u8 {
+        prueba.escribir("incorrecta");
+        prueba.tecla(KeyCode::Enter);
+        let comprobadas = comprobaciones(&prueba.drenar());
+        assert_eq!(comprobadas.len(), 1, "intento {intento}");
+        prueba.servidor(MensajeServidor::SudoComprobado {
+            peticion_id: comprobadas[0].0,
+            resultado: ComprobacionSudo::Rechazada,
+        });
+        let texto = prueba.texto();
+        if intento < 3 {
+            assert!(
+                texto.contains(&format!("intento {intento} de 3")),
+                "intento {intento}: {texto}"
+            );
+        } else {
+            assert!(texto.contains("3 veces"), "{texto}");
+        }
+    }
+    // Bloqueado: ni Ctrl+K ni teclear comprueban o aprueban más.
+    prueba.escribir("otra");
+    prueba.tecla(KeyCode::Enter);
+    prueba.ctrl_k();
+    let enviados = prueba.drenar();
+    assert!(comprobaciones(&enviados).is_empty());
+    assert!(resoluciones(&enviados).is_empty());
+    // Pero se puede rechazar.
+    prueba.tecla(KeyCode::Char('x'));
+    prueba.tecla(KeyCode::Enter);
+    let resueltas = resoluciones(&prueba.drenar());
+    assert_eq!(resueltas.len(), 1);
+    assert_eq!(resueltas[0].decision, DecisionAgente::Rechazar);
+}
+
+#[test]
+fn si_el_usuario_no_puede_usar_sudo_no_se_aprueba_y_se_olvida_la_memoria() {
+    let mut prueba = Prueba::nueva(80, 24);
+    let host = prueba.host_id("web-01");
+    let id = agente(24);
+    prueba.abrir(id, orden(id, host, "sudo -- id", NecesidadSudo::ConClave));
+    prueba.escribir("lo-que-sea");
+    prueba.tecla(KeyCode::Enter);
+    let comprobadas = comprobaciones(&prueba.drenar());
+    prueba.servidor(MensajeServidor::SudoComprobado {
+        peticion_id: comprobadas[0].0,
+        resultado: ComprobacionSudo::SinSudo,
+    });
+    assert!(
+        prueba.texto().contains("no puede usar sudo"),
+        "{}",
+        prueba.texto()
+    );
+    prueba.ctrl_k();
+    assert!(resoluciones(&prueba.drenar()).is_empty());
+    assert!(!prueba.app.servicios.memoria_sudo.contains_key(&host));
+}
+
+#[test]
+fn con_la_clave_en_memoria_no_se_pide_y_se_usa() {
+    let mut prueba = Prueba::nueva(80, 24);
+    let host = prueba.host_id("web-01");
+    let id = agente(25);
+    let clave = clave_de_prueba();
+    prueba.app.servicios.memoria_sudo.insert(
+        host,
+        MemoriaSudo {
+            contrasena: Zeroizing::new(clave.clone()),
+            ultimo_uso: Instant::now(),
+        },
+    );
+    prueba.abrir(id, orden(id, host, "sudo -- id", NecesidadSudo::ConClave));
+    let texto = prueba.texto();
+    assert!(texto.contains("en memoria"), "{texto}");
+    assert!(
+        !texto.contains("Contraseña de sudo"),
+        "no pide nada: {texto}"
+    );
+    prueba.ctrl_k();
+    let enviados = prueba.drenar();
+    assert!(
+        comprobaciones(&enviados).is_empty(),
+        "no hace falta comprobar"
+    );
+    let resueltas = resoluciones(&enviados);
+    assert_eq!(resueltas.len(), 1);
+    assert_eq!(resueltas[0].sudo.as_deref(), Some(clave.as_str()));
+}
+
+#[test]
+fn si_la_memoria_caduca_antes_de_aprobar_se_vuelve_a_pedir() {
+    let mut prueba = Prueba::nueva(80, 24);
+    let host = prueba.host_id("web-01");
+    let id = agente(26);
+    prueba.app.servicios.memoria_sudo.insert(
+        host,
+        MemoriaSudo {
+            contrasena: Zeroizing::new(clave_de_prueba()),
+            ultimo_uso: Instant::now(),
+        },
+    );
+    prueba.abrir(id, orden(id, host, "sudo -- id", NecesidadSudo::ConClave));
+    // Entre que se abre y se aprueba, se olvida (Servicios la soltó).
+    prueba.app.servicios.olvidar_sudo(host);
+    prueba.ctrl_k();
+    assert!(
+        resoluciones(&prueba.drenar()).is_empty(),
+        "sin contraseña no se aprueba"
+    );
+    let texto = prueba.texto();
+    assert!(texto.contains("caducó"), "{texto}");
+    assert!(texto.contains("Contraseña de sudo"), "{texto}");
+}
+
+#[test]
+fn sin_memoria_configurada_la_clave_comprobada_sirve_para_esta_aprobacion() {
+    let mut prueba = Prueba::con_config(80, 24, |config| config.servicios.sudo_memoria_min = 0);
+    let host = prueba.host_id("web-01");
+    let id = agente(27);
+    let clave = clave_de_prueba();
+    prueba.abrir(id, orden(id, host, "sudo -- id", NecesidadSudo::ConClave));
+    prueba.escribir(&clave);
+    prueba.tecla(KeyCode::Enter);
+    let comprobadas = comprobaciones(&prueba.drenar());
+    prueba.servidor(sudo_ok(comprobadas[0].0));
+    prueba.ctrl_k();
+    let resueltas = resoluciones(&prueba.drenar());
+    assert_eq!(resueltas.len(), 1);
+    assert_eq!(resueltas[0].sudo.as_deref(), Some(clave.as_str()));
+}
+
+#[test]
+fn con_sudo_n_valido_no_se_pide_nada_y_el_dialogo_lo_dice() {
+    let mut prueba = Prueba::nueva(80, 24);
+    let host = prueba.host_id("web-01");
+    let id = agente(28);
+    prueba.abrir(id, orden(id, host, "sudo -- id", NecesidadSudo::SinClave));
+    let texto = prueba.texto();
+    assert!(texto.contains("no hace falta contraseña"), "{texto}");
+    assert!(!texto.contains("Contraseña de sudo"), "{texto}");
+    prueba.ctrl_k();
+    let enviados = prueba.drenar();
+    assert!(comprobaciones(&enviados).is_empty());
+    let resueltas = resoluciones(&enviados);
+    assert_eq!(resueltas.len(), 1);
+    assert_eq!(resueltas[0].sudo, None);
+}
+
+#[test]
+fn x_escribe_en_el_campo_de_la_clave_y_tab_cambia_el_foco() {
+    let mut prueba = Prueba::nueva(80, 24);
+    let host = prueba.host_id("web-01");
+    let id = agente(29);
+    prueba.abrir(id, orden(id, host, "sudo -- id", NecesidadSudo::ConClave));
+    // Con el foco en la contraseña, una `x` es un carácter de la contraseña.
+    prueba.tecla(KeyCode::Char('x'));
+    assert_eq!(prueba.fase(), Some(FaseAprobacion::Revisando));
+    assert!(prueba.aprobacion().unwrap().sudo.foco);
+    // Tab pasa el foco a la petición: ahora `x` rechaza.
+    prueba.tecla(KeyCode::Tab);
+    assert!(!prueba.aprobacion().unwrap().sudo.foco);
+    prueba.tecla(KeyCode::Char('x'));
+    assert_eq!(prueba.fase(), Some(FaseAprobacion::Motivo));
+}
+
+#[test]
+fn pegar_va_a_la_clave_y_sus_saltos_de_linea_no_entran() {
+    let mut prueba = Prueba::nueva(80, 24);
+    let host = prueba.host_id("web-01");
+    let id = agente(30);
+    let clave = clave_de_prueba();
+    prueba.abrir(id, orden(id, host, "sudo -- id", NecesidadSudo::ConClave));
+    prueba.pegar(&format!("{clave}\n"));
+    prueba.tecla(KeyCode::Enter);
+    let comprobadas = comprobaciones(&prueba.drenar());
+    assert_eq!(comprobadas.len(), 1);
+    assert_eq!(comprobadas[0].2, clave, "sin el salto de línea del final");
+}
+
+#[test]
+fn la_clave_solo_aparece_donde_debe() {
+    let mut prueba = Prueba::nueva(80, 24);
+    let host = prueba.host_id("web-01");
+    let id = agente(31);
+    let clave = clave_de_prueba();
+    let mut todo = Vec::new();
+    let mut pantallas = String::new();
+    prueba.abrir(id, orden(id, host, "sudo -- id", NecesidadSudo::ConClave));
+    todo.extend(prueba.drenar());
+    prueba.escribir(&clave);
+    pantallas.push_str(&prueba.texto());
+    prueba.tecla(KeyCode::Enter);
+    pantallas.push_str(&prueba.texto());
+    let enviados = prueba.drenar();
+    let comprobadas = comprobaciones(&enviados);
+    todo.extend(enviados);
+    prueba.servidor(sudo_ok(comprobadas[0].0));
+    pantallas.push_str(&prueba.texto());
+    // El depurado del diálogo (con la clave comprobada dentro) tampoco.
+    let depurado = format!("{:?}", prueba.aprobacion().expect("diálogo"));
+    assert!(!depurado.contains(&clave), "{depurado}");
+    prueba.ctrl_k();
+    pantallas.push_str(&prueba.texto());
+    let enviados = prueba.drenar();
+    todo.extend(enviados);
+
+    assert!(!pantallas.contains(&clave), "la clave salió en pantalla");
+    for mensaje in &todo {
+        let depurado = format!("{mensaje:?}");
+        assert!(
+            !depurado.contains(&clave),
+            "el depurado de {mensaje:?} enseña la clave"
+        );
+        let json = serde_json::to_string(mensaje).expect("json");
+        let permitido = matches!(
+            mensaje,
+            MensajeCliente::ComprobarSudo { .. }
+                | MensajeCliente::ResolverPeticionAgente {
+                    decision: DecisionAgente::Aprobar,
+                    ..
+                }
+        );
+        assert_eq!(
+            json.contains(&clave),
+            permitido,
+            "la clave solo viaja en ComprobarSudo y en la aprobación: {depurado}"
+        );
+    }
+    // Y la clave sí llegó donde debía: la comprobación y la aprobación.
+    let con_clave = todo
+        .iter()
+        .filter(|mensaje| serde_json::to_string(mensaje).unwrap().contains(&clave))
+        .count();
+    assert_eq!(con_clave, 2);
+}
+
+// ----------------------------------------------- formas del diálogo
+
+#[test]
+fn la_escritura_enseña_la_cabecera_y_el_diff_coloreado_y_se_desplaza() {
+    let mut prueba = Prueba::nueva(100, 30);
+    let host = prueba.host_id("web-01");
+    let id = agente(32);
+    let mut diff = String::from("@@ -1,300 +1,301 @@ server {\n");
+    for n in 1..=300 {
+        if n == 150 {
+            diff.push_str("-    client_max_body_size 1m;\n+    client_max_body_size 20m;\n");
+        } else {
+            diff.push_str(&format!("     linea {n:03}\n"));
+        }
+    }
+    diff.push_str("+FIN-DEL-DIFF\n");
+    prueba.abrir(id, escritura(id, host, &diff));
+    let texto = prueba.texto();
+    assert!(
+        texto.contains("web-01:/etc/nginx/sites-available/app.conf"),
+        "{texto}"
+    );
+    assert!(texto.contains("644 root:root"), "{texto}");
+    assert!(texto.contains("1,2 KiB"), "{texto}");
+    assert!(texto.contains("4f9c"), "{texto}");
+    assert!(texto.contains("@@ -1,300"), "{texto}");
+    assert!(!texto.contains("FIN-DEL-DIFF"), "el final aún no se ve");
+    assert!(prueba.aprobacion().unwrap().lineas > 300);
+
+    // ↓ y PgDn mueven el diff.
+    prueba.tecla(KeyCode::Down);
+    assert_eq!(prueba.aprobacion().unwrap().desplazamiento, 1);
+    prueba.tecla(KeyCode::PageDown);
+    assert!(prueba.aprobacion().unwrap().desplazamiento > 5);
+    prueba.tecla(KeyCode::PageUp);
+    prueba.tecla(KeyCode::Up);
+    // End baja hasta el final; más abajo no se pasa.
+    prueba.tecla(KeyCode::End);
+    let texto = prueba.texto();
+    assert!(texto.contains("FIN-DEL-DIFF"), "{texto}");
+    let al_final = prueba.aprobacion().unwrap().desplazamiento;
+    prueba.tecla(KeyCode::Down);
+    prueba.tecla(KeyCode::PageDown);
+    assert_eq!(prueba.aprobacion().unwrap().desplazamiento, al_final);
+    prueba.tecla(KeyCode::Home);
+    assert_eq!(prueba.aprobacion().unwrap().desplazamiento, 0);
+    // Mientras tanto nada se aprobó.
+    assert!(resoluciones(&prueba.drenar()).is_empty());
+}
+
+#[test]
+fn un_diff_enorme_se_pinta_sin_pintarlo_entero() {
+    let mut prueba = Prueba::nueva(120, 40);
+    let host = prueba.host_id("web-01");
+    let id = agente(33);
+    // ≈ 2 MiB de diff.
+    let mut diff = String::with_capacity(2 * 1024 * 1024);
+    let mut n = 0;
+    while diff.len() < 2 * 1024 * 1024 {
+        diff.push_str(&format!(
+            "+línea {n:06} de un fichero muy largo y repetido {}\n",
+            "x".repeat(24)
+        ));
+        n += 1;
+    }
+    prueba.abrir(id, escritura(id, host, &diff));
+    let inicio = Instant::now();
+    for _ in 0..10 {
+        prueba.tecla(KeyCode::PageDown);
+    }
+    prueba.tecla(KeyCode::End);
+    assert!(
+        inicio.elapsed().as_secs() < 20,
+        "pintar un diff grande no puede ser proporcional a su tamaño: {:?}",
+        inicio.elapsed()
+    );
+    assert!(prueba.texto().contains(&format!("línea {:06}", n - 1)));
+}
+
+#[test]
+fn una_linea_larguisima_se_parte_sin_perder_nada() {
+    let mut prueba = Prueba::nueva(80, 24);
+    let host = prueba.host_id("web-01");
+    let id = agente(34);
+    let larga = format!("echo {} FIN-DE-LA-ORDEN", "abc ".repeat(60));
+    prueba.abrir(id, orden(id, host, &larga, NecesidadSudo::No));
+    let texto = prueba.texto();
+    assert!(
+        texto.contains("FIN-DE-LA-ORDEN"),
+        "la orden se ve entera: {texto}"
+    );
+}
+
+#[test]
+fn lo_que_manda_el_agente_con_caracteres_de_control_no_llega_a_la_terminal() {
+    let mut prueba = Prueba::nueva(80, 24);
+    let host = prueba.host_id("web-01");
+    let id = agente(35);
+    let hostil = "ls\u{1b}[2J\u{1b}]52;c;AAAA\u{7}\r\nrm\u{202e}gnp.txt \u{7f}\u{85}\u{200b}fin";
+    let mut detalle = orden(id, host, hostil, NecesidadSudo::No);
+    detalle.agente = "cl\u{1b}[31maude".to_string();
+    detalle.host = "web\u{7}-01".to_string();
+    prueba.abrir(id, detalle);
+    let buffer = prueba.terminal.backend().buffer().clone();
+    for y in 0..buffer.area.height {
+        for x in 0..buffer.area.width {
+            let simbolo = buffer[(x, y)].symbol();
+            assert!(
+                !simbolo.chars().any(|caracter| caracter.is_control()
+                    || ('\u{202a}'..='\u{202e}').contains(&caracter)
+                    || caracter == '\u{200b}'),
+                "carácter peligroso en ({x},{y}): {simbolo:?}"
+            );
+        }
+    }
+    let texto = prueba.texto();
+    assert!(texto.contains('␛'), "el escape se ve como símbolo: {texto}");
+    assert!(texto.contains("fin"), "{texto}");
+}
+
+#[test]
+fn la_accion_de_servicio_y_el_snippet_enseñan_lo_que_se_aprueba() {
+    let mut prueba = Prueba::nueva(80, 24);
+    let host = prueba.host_id("web-01");
+    let id = agente(36);
+    prueba.abrir(id, servicio(id, host));
+    let texto = prueba.texto();
+    assert!(texto.contains("accion_servicio"), "{texto}");
+    assert!(texto.contains("reiniciar"), "{texto}");
+    assert!(texto.contains("nginx.service"), "{texto}");
+    prueba.tecla(KeyCode::Esc);
+
+    let id = agente(37);
+    prueba.abrir(id, snippet(id, host));
+    let texto = prueba.texto();
+    assert!(texto.contains("limpiar-logs"), "{texto}");
+    assert!(texto.contains("journalctl --vacuum-time=7d"), "{texto}");
+    prueba.ctrl_k();
+    assert_eq!(resoluciones(&prueba.drenar()).len(), 1);
+}
+
+#[test]
+fn a_40_por_12_se_usa_y_se_aprueba_con_la_clave() {
+    let mut prueba = Prueba::nueva(40, 12);
+    let host = prueba.host_id("web-01");
+    let id = agente(38);
+    let clave = clave_de_prueba();
+    prueba.abrir(
+        id,
+        orden(
+            id,
+            host,
+            "sudo -- systemctl restart nginx",
+            NecesidadSudo::ConClave,
+        ),
+    );
+    let texto = prueba.texto();
+    assert!(texto.contains("systemctl restart nginx"), "{texto}");
+    assert!(texto.contains("Ctrl+K"), "{texto}");
+    assert!(texto.contains("Clave sudo"), "{texto}");
+    prueba.escribir(&clave);
+    prueba.tecla(KeyCode::Enter);
+    let comprobadas = comprobaciones(&prueba.drenar());
+    prueba.servidor(sudo_ok(comprobadas[0].0));
+    prueba.ctrl_k();
+    assert_eq!(resoluciones(&prueba.drenar()).len(), 1);
+}
+
+// ---------------------------------------------------- la deliberación MAGI
+
+fn verificar_salud(prueba: &mut Prueba, host_id: i64) {
+    prueba
+        .app
+        .almacen
+        .guardar_verificaciones(
+            host_id,
+            &DatosVerificaciones {
+                salud: true,
+                ..DatosVerificaciones::default()
+            },
+        )
+        .expect("verificaciones");
+}
+
+fn sondeo(host_id: i64, resultado: ResultadoSondeo) -> Sondeo {
+    Sondeo {
+        host_id,
+        fecha: (chrono::Utc::now() - chrono::Duration::seconds(30))
+            .format("%Y-%m-%dT%H:%M:%S+00:00")
+            .to_string(),
+        resultado,
+        nucleos: Some(8),
+        carga_1m: Some(0.5),
+        carga_5m: Some(0.4),
+        carga_15m: Some(0.3),
+        mem_total_kb: Some(8_000_000),
+        mem_disponible_kb: Some(6_000_000),
+        disco_total_kb: Some(100_000_000),
+        disco_usado_kb: Some(20_000_000),
+        uptime_seg: Some(100_000),
+        error: (resultado == ResultadoSondeo::Error).then(|| "sin respuesta".to_string()),
+        ..Sondeo::default()
+    }
+}
+
+#[test]
+fn lo_que_delibera_abre_la_deliberacion_en_lugar_del_dialogo() {
+    let mut prueba = Prueba::nueva(120, 40);
+    let host = prueba.host_id("web-01");
+    verificar_salud(&mut prueba, host);
+    prueba
+        .app
+        .procesar(Evento::Sondeo(sondeo(host, ResultadoSondeo::Ok)));
+    let id = agente(40);
+    let accion = "reiniciar nginx.service → web-01";
+    prueba.abrir(id, con_plan(servicio(id, host), accion));
+    assert!(prueba.app.dialogo.is_none(), "no hay diálogo de aprobación");
+    let abierta = prueba.app.deliberacion.as_ref().expect("deliberación");
+    let PlanDeliberado::Agente(plan) = &abierta.plan else {
+        panic!("el plan debía ser de un agente");
+    };
+    assert_eq!(plan.peticion, id);
+    assert_eq!(abierta.plan.accion(), accion);
+    assert_eq!(abierta.plan.hosts(), vec![(host, "web-01".to_string())]);
+    // Con sus tres comprobaciones y su plazo: MELCHIOR-1 (salud) con sondeo
+    // reciente aprueba al momento; las otras dos no están activas.
+    assert!(
+        abierta.filas[0].salud.aprueba(),
+        "{:?}",
+        abierta.filas[0].salud
+    );
+    assert!(abierta
+        .motivos
+        .iter()
+        .any(|motivo| motivo.contains("claude")));
+    let texto = prueba.texto();
+    assert!(texto.contains("DELIBERACIÓN MAGI"), "{texto}");
+    assert!(texto.contains("claude pide"), "{texto}");
+    assert!(texto.contains("MELCHIOR-1"), "{texto}");
+    assert!(texto.contains("BALTHASAR-2"), "{texto}");
+    assert!(texto.contains("CASPER-3"), "{texto}");
+    // ↵ no ejecuta.
+    prueba.tecla(KeyCode::Enter);
+    assert!(resoluciones(&prueba.drenar()).is_empty());
+    assert!(prueba.app.deliberacion.is_some());
+
+    // Ctrl+K: crea la fila de DELIBERACIONES y aprueba con ella, una vez.
+    prueba.ctrl_k();
+    assert!(prueba.app.deliberacion.is_none());
+    let enviados = prueba.drenar();
+    let resueltas = resoluciones(&enviados);
+    assert_eq!(resueltas.len(), 1, "{enviados:?}");
+    assert_eq!(resueltas[0].decision, DecisionAgente::Aprobar);
+    assert_eq!(resueltas[0].peticion, id);
+    let lanzada = resueltas[0]
+        .deliberacion
+        .clone()
+        .expect("lleva la deliberación");
+    assert!(!lanzada.forzada);
+    assert!(lanzada.id > 0);
+    let fila = prueba
+        .app
+        .almacen
+        .obtener_deliberacion(lanzada.id)
+        .expect("fila");
+    assert_eq!(fila.accion, accion);
+    assert_eq!(fila.resultado, ResultadoDeliberacion::Aprobada);
+    assert_eq!(fila.hosts, vec![(host, "web-01".to_string())]);
+    assert_eq!(
+        fila.ejecucion_resultado, None,
+        "la cierra el servidor al terminar"
+    );
+    assert_eq!(prueba.fase(), Some(FaseAprobacion::Aprobando));
+    // Una segunda Ctrl+K no aprueba otra vez.
+    prueba.ctrl_k();
+    assert!(prueba.drenar().is_empty());
+
+    // El servidor la lleva a cabo: el diálogo se cierra y la fila queda como está.
+    prueba.servidor(aprobada(resueltas[0].peticion_id, id));
+    assert!(prueba.app.dialogo.is_none());
+    assert_eq!(
+        prueba
+            .app
+            .almacen
+            .obtener_deliberacion(lanzada.id)
+            .unwrap()
+            .ejecucion_resultado,
+        None
+    );
+}
+
+#[test]
+fn si_el_servidor_deniega_la_aprobacion_deliberada_su_fila_se_cierra() {
+    let mut prueba = Prueba::nueva(120, 40);
+    let host = prueba.host_id("web-01");
+    let id = agente(41);
+    prueba.abrir(id, con_plan(snippet(id, host), "limpiar-logs → web-01"));
+    prueba.ctrl_k();
+    let resuelta = resoluciones(&prueba.drenar()).remove(0);
+    let lanzada = resuelta.deliberacion.clone().expect("deliberación");
+    prueba.servidor(MensajeServidor::PeticionAgenteResuelta {
+        peticion_id: resuelta.peticion_id,
+        peticion: id,
+        resolucion: ResolucionAgente {
+            estado: EstadoPeticion::Denegada,
+            codigo: Some(CodigoError::SinPermiso),
+            mensaje: Some("el permiso se retiró".to_string()),
+        },
+    });
+    assert!(prueba.mensaje().contains("sin_permiso"));
+    assert_eq!(
+        prueba
+            .app
+            .almacen
+            .obtener_deliberacion(lanzada.id)
+            .unwrap()
+            .ejecucion_resultado,
+        Some(EjecucionResultado::Cancelada),
+        "nada se ejecutó: nadie más cerraría la fila"
+    );
+}
+
+#[test]
+fn bloqueada_se_fuerza_con_motivo_y_el_motivo_viaja_con_la_deliberacion() {
+    let mut prueba = Prueba::nueva(120, 40);
+    let host = prueba.host_id("web-01");
+    verificar_salud(&mut prueba, host);
+    // El host está caído: MELCHIOR-1 rechaza y la deliberación se bloquea.
+    prueba
+        .app
+        .procesar(Evento::Sondeo(sondeo(host, ResultadoSondeo::Error)));
+    let id = agente(42);
+    prueba.abrir(
+        id,
+        con_plan(servicio(id, host), "parar nginx.service → web-01"),
+    );
+    let abierta = prueba.app.deliberacion.as_ref().expect("deliberación");
+    assert!(!abierta.filas[0].salud.aprueba());
+    // Bloqueada: Ctrl+K no hace nada.
+    prueba.ctrl_k();
+    assert!(resoluciones(&prueba.drenar()).is_empty());
+    assert!(prueba.app.deliberacion.is_some());
+    // Forzar pide un motivo.
+    prueba.tecla(KeyCode::Char('f'));
+    prueba.escribir("el host está caído justo por eso: hay que reiniciar");
+    prueba.ctrl_k();
+    let resueltas = resoluciones(&prueba.drenar());
+    assert_eq!(resueltas.len(), 1);
+    let lanzada = resueltas[0].deliberacion.clone().expect("deliberación");
+    assert!(lanzada.forzada);
+    assert_eq!(
+        lanzada.motivo.as_deref(),
+        Some("el host está caído justo por eso: hay que reiniciar")
+    );
+    let fila = prueba.app.almacen.obtener_deliberacion(lanzada.id).unwrap();
+    assert_eq!(fila.resultado, ResultadoDeliberacion::Forzada);
+    assert!(fila.bloqueada);
+}
+
+#[test]
+fn cancelar_la_deliberacion_la_registra_y_deja_la_peticion_pendiente() {
+    let mut prueba = Prueba::nueva(120, 40);
+    let host = prueba.host_id("web-01");
+    let id = agente(43);
+    prueba.abrir(
+        id,
+        con_plan(servicio(id, host), "reiniciar nginx.service → web-01"),
+    );
+    assert!(prueba.app.deliberacion.is_some());
+    prueba.tecla(KeyCode::Esc);
+    assert!(prueba.app.deliberacion.is_none());
+    assert!(
+        resoluciones(&prueba.drenar()).is_empty(),
+        "cancelar no resuelve la petición: sigue pendiente"
+    );
+    assert!(
+        prueba.mensaje().contains("cancelada"),
+        "{}",
+        prueba.mensaje()
+    );
+    // Se puede volver a revisarla.
+    prueba.abrir(
+        id,
+        con_plan(servicio(id, host), "reiniciar nginx.service → web-01"),
+    );
+    assert!(prueba.app.deliberacion.is_some());
+}
+
+#[test]
+fn si_la_peticion_desaparece_se_cierra_tambien_su_deliberacion() {
+    let mut prueba = Prueba::nueva(120, 40);
+    let host = prueba.host_id("web-01");
+    let id = agente(44);
+    prueba.abrir(
+        id,
+        con_plan(servicio(id, host), "reiniciar nginx.service → web-01"),
+    );
+    assert!(prueba.app.deliberacion.is_some());
+    prueba.servidor(lista(vec![]));
+    assert!(prueba.app.deliberacion.is_none());
+    assert!(
+        prueba.mensaje().contains("deliberación cerrada"),
+        "{}",
+        prueba.mensaje()
+    );
+    // La de otra petición no se toca.
+    let otra = agente(45);
+    prueba.abrir(
+        otra,
+        con_plan(servicio(otra, host), "reiniciar nginx.service → web-01"),
+    );
+    prueba.servidor(lista(vec![info(otra, host, EstadoPeticion::Pendiente)]));
+    assert!(prueba.app.deliberacion.is_some());
+}
+
+#[test]
+fn no_se_abre_una_segunda_deliberacion_encima_de_otra() {
+    let mut prueba = Prueba::nueva(120, 40);
+    let host = prueba.host_id("web-01");
+    let id = agente(46);
+    prueba.abrir(
+        id,
+        con_plan(servicio(id, host), "reiniciar nginx.service → web-01"),
+    );
+    let otra = agente(47);
+    prueba.abrir(
+        otra,
+        con_plan(servicio(otra, host), "parar nginx.service → web-01"),
+    );
+    // La primera sigue; la segunda quedó pendiente con su aviso.
+    let abierta = prueba.app.deliberacion.as_ref().expect("deliberación");
+    let PlanDeliberado::Agente(plan) = &abierta.plan else {
+        panic!("plan de agente");
+    };
+    assert_eq!(plan.peticion, id);
+    assert!(
+        prueba.mensaje().contains("ya hay una deliberación"),
+        "{}",
+        prueba.mensaje()
+    );
+    assert!(prueba.app.dialogo.is_none());
+}
+
+#[test]
+fn la_deliberacion_de_una_orden_deja_ver_la_orden_entera_con_v() {
+    let mut prueba = Prueba::nueva(120, 40);
+    let host = prueba.host_id("web-01");
+    let id = agente(48);
+    let mut detalle = orden(
+        id,
+        host,
+        "systemctl restart nginx && echo FIN-ENTERA",
+        NecesidadSudo::No,
+    );
+    detalle = con_plan(detalle, "ejecutar en web-01");
+    prueba.abrir(id, detalle);
+    assert!(
+        prueba.texto().contains("v para ver la orden entera"),
+        "{}",
+        prueba.texto()
+    );
+    prueba.tecla(KeyCode::Char('v'));
+    assert_eq!(prueba.fase(), Some(FaseAprobacion::Lectura));
+    assert!(prueba.texto().contains("FIN-ENTERA"), "{}", prueba.texto());
+    // Desde la lectura no se aprueba ni se rechaza nada.
+    prueba.ctrl_k();
+    prueba.tecla(KeyCode::Char('x'));
+    prueba.tecla(KeyCode::Enter);
+    assert!(resoluciones(&prueba.drenar()).is_empty());
+    assert_eq!(prueba.fase(), Some(FaseAprobacion::Lectura));
+    // Esc vuelve a la deliberación, intacta.
+    prueba.tecla(KeyCode::Esc);
+    assert!(prueba.app.dialogo.is_none());
+    assert!(prueba.app.deliberacion.is_some());
+    // Esc cancela la deliberación (y deja la petición pendiente).
+    prueba.tecla(KeyCode::Esc);
+    assert!(prueba.app.deliberacion.is_none());
+}
+
+#[test]
+fn en_el_motivo_de_un_forzado_la_v_es_una_letra() {
+    let mut prueba = Prueba::nueva(120, 40);
+    let host = prueba.host_id("web-01");
+    verificar_salud(&mut prueba, host);
+    prueba
+        .app
+        .procesar(Evento::Sondeo(sondeo(host, ResultadoSondeo::Error)));
+    let id = agente(51);
+    let detalle = con_plan(
+        orden(id, host, "systemctl restart nginx", NecesidadSudo::No),
+        "ejecutar en web-01",
+    );
+    prueba.abrir(id, detalle);
+    prueba.tecla(KeyCode::Char('f'));
+    prueba.tecla(KeyCode::Char('v'));
+    assert!(
+        prueba.app.dialogo.is_none(),
+        "v no abre el detalle al escribir el motivo"
+    );
+    assert_eq!(
+        prueba
+            .app
+            .deliberacion
+            .as_ref()
+            .unwrap()
+            .maquina
+            .motivo
+            .texto,
+        "v"
+    );
+}
+
+#[test]
+fn la_deliberacion_con_clave_pide_la_clave_antes_y_la_lleva_dentro() {
+    let mut prueba = Prueba::nueva(120, 40);
+    let host = prueba.host_id("web-01");
+    let id = agente(49);
+    let clave = clave_de_prueba();
+    let mut detalle = servicio(id, host);
+    detalle.sudo = NecesidadSudo::ConClave;
+    prueba.abrir(id, con_plan(detalle, "reiniciar nginx.service → web-01"));
+    // Primero la contraseña de sudo: aún no hay deliberación.
+    assert_eq!(prueba.fase(), Some(FaseAprobacion::PideSudo));
+    assert!(prueba.app.deliberacion.is_none());
+    assert!(prueba.texto().contains("delibera"), "{}", prueba.texto());
+    // Ctrl+K no aprueba nada desde este paso.
+    prueba.ctrl_k();
+    assert!(prueba.drenar().is_empty());
+    prueba.escribir(&clave);
+    prueba.tecla(KeyCode::Enter);
+    let comprobadas = comprobaciones(&prueba.drenar());
+    assert_eq!(comprobadas.len(), 1);
+    assert_eq!(comprobadas[0].2, clave);
+    prueba.servidor(sudo_ok(comprobadas[0].0));
+    // Comprobada: se abre la deliberación y el diálogo de la clave se va.
+    assert!(prueba.app.dialogo.is_none());
+    let abierta = prueba.app.deliberacion.as_ref().expect("deliberación");
+    let depurado = format!("{:?}", abierta.plan);
+    assert!(
+        !depurado.contains(&clave),
+        "el depurado del plan no enseña la clave"
+    );
+    prueba.ctrl_k();
+    let resueltas = resoluciones(&prueba.drenar());
+    assert_eq!(resueltas.len(), 1);
+    assert_eq!(resueltas[0].sudo.as_deref(), Some(clave.as_str()));
+    assert!(resueltas[0].deliberacion.is_some());
+}
+
+#[test]
+fn la_deliberacion_con_la_clave_en_memoria_no_la_pide() {
+    let mut prueba = Prueba::nueva(120, 40);
+    let host = prueba.host_id("web-01");
+    let id = agente(50);
+    let clave = clave_de_prueba();
+    prueba.app.servicios.memoria_sudo.insert(
+        host,
+        MemoriaSudo {
+            contrasena: Zeroizing::new(clave.clone()),
+            ultimo_uso: Instant::now(),
+        },
+    );
+    let mut detalle = servicio(id, host);
+    detalle.sudo = NecesidadSudo::ConClave;
+    prueba.abrir(id, con_plan(detalle, "reiniciar nginx.service → web-01"));
+    assert!(prueba.app.deliberacion.is_some());
+    assert!(prueba.app.dialogo.is_none());
+    prueba.ctrl_k();
+    let enviados = prueba.drenar();
+    assert!(comprobaciones(&enviados).is_empty());
+    let resueltas = resoluciones(&enviados);
+    assert_eq!(resueltas[0].sudo.as_deref(), Some(clave.as_str()));
+}
+
+// ---------------------------------------------- lo que no es de nadie
+
+#[test]
+fn las_respuestas_sin_dueno_se_descartan_sin_abrir_ni_cerrar_nada() {
+    let mut prueba = Prueba::nueva(80, 24);
+    let host = prueba.host_id("web-01");
+    let id = agente(60);
+    prueba.abrir(id, orden(id, host, "id", NecesidadSudo::No));
+    // Una resolución y una comprobación de sudo que nadie pidió, y un error
+    // con un id de mi rango que ya no está en vuelo.
+    prueba.servidor(aprobada(RANGO_APROBACIONES + 999, id));
+    prueba.servidor(sudo_ok(RANGO_APROBACIONES + 998));
+    prueba.servidor(MensajeServidor::Error {
+        mensaje: "viejo".to_string(),
+        peticion_id: Some(RANGO_APROBACIONES + 997),
+    });
+    assert_eq!(
+        prueba.fase(),
+        Some(FaseAprobacion::Revisando),
+        "el diálogo sigue"
+    );
+    assert!(prueba.mensaje().is_empty(), "{}", prueba.mensaje());
+    // Una respuesta con la espera de otro diálogo tampoco lo toca.
+    let otra = agente(61);
+    prueba.servidor(aprobada(RANGO_APROBACIONES + 5, otra));
+    assert_eq!(prueba.fase(), Some(FaseAprobacion::Revisando));
+    assert!(prueba.drenar().is_empty());
+}
+
+#[test]
+fn la_comprobacion_de_servicios_sigue_siendo_de_servicios() {
+    // Un `SudoComprobado` con un id que no es de las aprobaciones pasa de largo
+    // (lo consume Servicios, que lo descarta si no lo pidió).
+    let mut prueba = Prueba::nueva(80, 24);
+    let host = prueba.host_id("web-01");
+    let id = agente(62);
+    prueba.abrir(id, orden(id, host, "sudo -- id", NecesidadSudo::ConClave));
+    prueba.servidor(MensajeServidor::SudoComprobado {
+        peticion_id: 1 << 45,
+        resultado: ComprobacionSudo::Ok,
+    });
+    assert!(!prueba.aprobacion().unwrap().sudo.comprobada());
+    assert!(!prueba.app.servicios.memoria_sudo.contains_key(&host));
+}
+
+#[test]
+fn un_error_con_la_comprobacion_de_sudo_en_vuelo_deja_reintentar() {
+    let mut prueba = Prueba::nueva(80, 24);
+    let host = prueba.host_id("web-01");
+    let id = agente(63);
+    prueba.abrir(id, orden(id, host, "sudo -- id", NecesidadSudo::ConClave));
+    prueba.escribir("algo");
+    prueba.tecla(KeyCode::Enter);
+    let comprobadas = comprobaciones(&prueba.drenar());
+    prueba.servidor(MensajeServidor::Error {
+        mensaje: "no se llega a web-01".to_string(),
+        peticion_id: Some(comprobadas[0].0),
+    });
+    assert_eq!(prueba.fase(), Some(FaseAprobacion::Revisando));
+    assert!(
+        prueba.texto().contains("no se llega a web-01"),
+        "{}",
+        prueba.texto()
+    );
+    // Se puede volver a escribir y comprobar.
+    prueba.escribir("otra");
+    prueba.tecla(KeyCode::Enter);
+    assert_eq!(comprobaciones(&prueba.drenar()).len(), 1);
+}
+
+// ------------------------------------------------ lo que no se ve
+
+#[test]
+fn con_la_ventana_bajo_el_minimo_no_se_aprueba_lo_que_no_se_ve() {
+    let mut prueba = Prueba::nueva(80, 24);
+    let host = prueba.host_id("web-01");
+    let id = agente(70);
+    prueba.abrir(
+        id,
+        orden(id, host, "systemctl restart nginx", NecesidadSudo::No),
+    );
+    // La terminal se encoge por debajo del mínimo: se ve el aviso de tamaño.
+    prueba.redimensionar(30, 10);
+    prueba.ctrl_k();
+    assert!(
+        resoluciones(&prueba.drenar()).is_empty(),
+        "no se aprueba a ciegas"
+    );
+    assert_eq!(prueba.fase(), Some(FaseAprobacion::Revisando));
+    assert!(prueba.app.mensaje.as_ref().is_some_and(|m| m.error));
+    // Rechazar sí se puede (solo quita acceso) y Esc la deja pendiente.
+    // Al volver a un tamaño con sitio, Ctrl+K aprueba.
+    prueba.redimensionar(80, 24);
+    prueba.ctrl_k();
+    assert_eq!(resoluciones(&prueba.drenar()).len(), 1);
+}
+
+#[test]
+fn los_mensajes_del_servidor_no_llevan_caracteres_de_control_a_la_barra() {
+    let mut prueba = Prueba::nueva(80, 24);
+    let host = prueba.host_id("web-01");
+    let id = agente(71);
+    let mut detalle = orden(id, host, "id", NecesidadSudo::No);
+    detalle.agente = "cl\u{1b}[31maude".to_string();
+    prueba.abrir(id, detalle);
+    prueba.ctrl_k();
+    let espera = resoluciones(&prueba.drenar())[0].peticion_id;
+    prueba.servidor(MensajeServidor::PeticionAgenteResuelta {
+        peticion_id: espera,
+        peticion: id,
+        resolucion: ResolucionAgente {
+            estado: EstadoPeticion::Denegada,
+            codigo: Some(CodigoError::SinPermiso),
+            mensaje: Some("\u{1b}]52;c;AAAA\u{7}el permiso se retiró".to_string()),
+        },
+    });
+    let texto = prueba.mensaje();
+    assert!(!texto.chars().any(|c| c.is_control()), "{texto:?}");
+    assert!(texto.contains("el permiso se retiró"), "{texto:?}");
+}

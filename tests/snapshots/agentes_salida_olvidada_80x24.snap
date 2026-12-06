@@ -1,0 +1,27 @@
+---
+source: tests/redimensionado/vistas_r.rs
+---
+┌ MAGI · AGENTES ──────────────────────────────────────────────────────────────┐
+│ PETICIONES · 2 ──────────────────────────────────────────────────────────────│
+│▸⚠ claude web-01 ejecutar         systemctl restart nginx            hace NN s│
+│ ⚠ claude db-01  escribir_fichero /etc/postgresql/16/main/postgresq… hace NN m│
+│ AGENTES · 2 ───────────────────────│ PERMISOS DE claude ─────────────────────│
+│▸● claude   2 permisos   NN s       │▸ shell  web-01         hasta 01/01 18:00│
+│┌ LO QUE VIO EL AGENTE ──────────────────────────────────────────────────────┐│
+││                                                                            ││
+││  claude · web-01 · leer_fichero                                            ││
+││  /etc/nginx/nginx.conf                                                     ││
+││                                                                            ││
+││  La salida ya no está en memoria.                                          ││
+││  El servidor guarda lo que vio cada agente una hora (las últimas 200       ││
+││  peticiones) y nunca lo escribe en disco.                                  ││
+││                                                                            ││
+││  ↑↓ PgUp PgDn desplazar   esc cerrar                                       ││
+││                                                                            ││
+│└────────────────────────────────────────────────────────────────────────────┘│
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
+ ⚠ 2 peticiones de agentes · F11  ↵ lo que vio  n nuevo  X cortar  ? más
