@@ -1,0 +1,43 @@
+---
+source: tests/agentes_config.rs
+expression: bloque
+---
+# 1) El servidor MCP de MAGI en Claude Code, para todos tus proyectos:
+claude mcp add --scope user --transport stdio \
+  --env MAGI_AGENTE_CLAVE=magi_ag_EjemploDeClaveDePruebas0123456789abcdefghij \
+  magi -- magi mcp
+
+# 2) Fusiona esto con tu ~/.claude/settings.json:
+{
+  "sandbox": {
+    "enabled": true,
+    "failIfUnavailable": true,
+    "allowUnsandboxedCommands": false,
+    "credentials": {
+      "files": [
+        {
+          "path": "~/.ssh",
+          "mode": "deny"
+        }
+      ]
+    },
+    "filesystem": {
+      "denyRead": [
+        "/Users/usuario/Library/Application Support/org.4d3.magi",
+        "/Users/usuario/Library/Caches/org.4d3.magi/magi",
+        "/private/tmp/com.apple.launchd.AbCdEf/Listeners"
+      ]
+    },
+    "network": {
+      "allowUnixSockets": [
+        "/Users/usuario/Library/Caches/org.4d3.magi/magi-agentes/agentes.sock"
+      ]
+    }
+  },
+  "env": {
+    "MAGI_AGENTE_CLAVE": "magi_ag_EjemploDeClaveDePruebas0123456789abcdefghij"
+  }
+}
+
+# 3) Reinicia Claude Code: /mcp debe enseñar «magi». Pide al agente que ejecute
+#    «magi agente comprobar» en su terminal y que te diga lo que sale.

@@ -581,6 +581,13 @@ _arguments "${_arguments_options[@]}" : \
 ':peticion -- El número de la petición:_default' \
 && ret=0
 ;;
+(comprobar)
+_arguments "${_arguments_options[@]}" : \
+'--json[Escribe el resultado en JSON (el mismo contenido estructurado que MCP) en lugar del texto]' \
+'-h[Print help (see more with '\''--help'\'')]' \
+'--help[Print help (see more with '\''--help'\'')]' \
+&& ret=0
+;;
 (help)
 _arguments "${_arguments_options[@]}" : \
 ":: :_magi__subcmd__agente__subcmd__help_commands" \
@@ -645,6 +652,10 @@ _arguments "${_arguments_options[@]}" : \
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
+(comprobar)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
 (help)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
@@ -678,6 +689,68 @@ _arguments "${_arguments_options[@]}" : \
 '--help[Print help (see more with '\''--help'\'')]' \
 && ret=0
 ;;
+(config)
+_arguments "${_arguments_options[@]}" : \
+'-h[Print help (see more with '\''--help'\'')]' \
+'--help[Print help (see more with '\''--help'\'')]' \
+":: :_magi__subcmd__agentes__subcmd__config_commands" \
+"*::: :->config" \
+&& ret=0
+
+    case $state in
+    (config)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:magi-agentes-config-command-$line[1]:"
+        case $line[1] in
+            (claude)
+_arguments "${_arguments_options[@]}" : \
+'--si[No preguntar\: rehace la clave sin pedir confirmación]' \
+'-h[Print help (see more with '\''--help'\'')]' \
+'--help[Print help (see more with '\''--help'\'')]' \
+':nombre -- Nombre del agente\: el que enseña «magi agentes» (de 1 a 32 caracteres\: letras minúsculas sin acentos, cifras y guiones):_default' \
+&& ret=0
+;;
+(generica)
+_arguments "${_arguments_options[@]}" : \
+'--si[No preguntar\: rehace la clave sin pedir confirmación]' \
+'-h[Print help (see more with '\''--help'\'')]' \
+'--help[Print help (see more with '\''--help'\'')]' \
+':nombre -- Nombre del agente\: el que enseña «magi agentes» (de 1 a 32 caracteres\: letras minúsculas sin acentos, cifras y guiones):_default' \
+&& ret=0
+;;
+(help)
+_arguments "${_arguments_options[@]}" : \
+":: :_magi__subcmd__agentes__subcmd__config__subcmd__help_commands" \
+"*::: :->help" \
+&& ret=0
+
+    case $state in
+    (help)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:magi-agentes-config-help-command-$line[1]:"
+        case $line[1] in
+            (claude)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(generica)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(help)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+        esac
+    ;;
+esac
+;;
+        esac
+    ;;
+esac
+;;
 (help)
 _arguments "${_arguments_options[@]}" : \
 ":: :_magi__subcmd__agentes__subcmd__help_commands" \
@@ -693,6 +766,30 @@ _arguments "${_arguments_options[@]}" : \
             (cortar)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
+;;
+(config)
+_arguments "${_arguments_options[@]}" : \
+":: :_magi__subcmd__agentes__subcmd__help__subcmd__config_commands" \
+"*::: :->config" \
+&& ret=0
+
+    case $state in
+    (config)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:magi-agentes-help-config-command-$line[1]:"
+        case $line[1] in
+            (claude)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(generica)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+        esac
+    ;;
+esac
 ;;
 (help)
 _arguments "${_arguments_options[@]}" : \
@@ -979,6 +1076,10 @@ _arguments "${_arguments_options[@]}" : \
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
+(comprobar)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
         esac
     ;;
 esac
@@ -998,6 +1099,30 @@ _arguments "${_arguments_options[@]}" : \
             (cortar)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
+;;
+(config)
+_arguments "${_arguments_options[@]}" : \
+":: :_magi__subcmd__help__subcmd__agentes__subcmd__config_commands" \
+"*::: :->config" \
+&& ret=0
+
+    case $state in
+    (config)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:magi-help-agentes-config-command-$line[1]:"
+        case $line[1] in
+            (claude)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(generica)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+        esac
+    ;;
+esac
 ;;
         esac
     ;;
@@ -1068,6 +1193,7 @@ _magi__subcmd__agente_commands() {
 'snippet:Lanza un snippet de MAGI en un host' \
 'esperar:Sigue esperando una petición propia que quedó pendiente o en curso' \
 'cancelar:Retira una petición propia que está pendiente de aprobación' \
+'comprobar:Comprueba el aislamiento del sandbox del agente (no usa la puerta para lo demás)' \
 'help:Print this message or the help of the given subcommand(s)' \
     )
     _describe -t commands 'magi agente commands' commands "$@"
@@ -1076,6 +1202,11 @@ _magi__subcmd__agente_commands() {
 _magi__subcmd__agente__subcmd__cancelar_commands() {
     local commands; commands=()
     _describe -t commands 'magi agente cancelar commands' commands "$@"
+}
+(( $+functions[_magi__subcmd__agente__subcmd__comprobar_commands] )) ||
+_magi__subcmd__agente__subcmd__comprobar_commands() {
+    local commands; commands=()
+    _describe -t commands 'magi agente comprobar commands' commands "$@"
 }
 (( $+functions[_magi__subcmd__agente__subcmd__ejecutar_commands] )) ||
 _magi__subcmd__agente__subcmd__ejecutar_commands() {
@@ -1113,6 +1244,7 @@ _magi__subcmd__agente__subcmd__help_commands() {
 'snippet:Lanza un snippet de MAGI en un host' \
 'esperar:Sigue esperando una petición propia que quedó pendiente o en curso' \
 'cancelar:Retira una petición propia que está pendiente de aprobación' \
+'comprobar:Comprueba el aislamiento del sandbox del agente (no usa la puerta para lo demás)' \
 'help:Print this message or the help of the given subcommand(s)' \
     )
     _describe -t commands 'magi agente help commands' commands "$@"
@@ -1121,6 +1253,11 @@ _magi__subcmd__agente__subcmd__help_commands() {
 _magi__subcmd__agente__subcmd__help__subcmd__cancelar_commands() {
     local commands; commands=()
     _describe -t commands 'magi agente help cancelar commands' commands "$@"
+}
+(( $+functions[_magi__subcmd__agente__subcmd__help__subcmd__comprobar_commands] )) ||
+_magi__subcmd__agente__subcmd__help__subcmd__comprobar_commands() {
+    local commands; commands=()
+    _describe -t commands 'magi agente help comprobar commands' commands "$@"
 }
 (( $+functions[_magi__subcmd__agente__subcmd__help__subcmd__ejecutar_commands] )) ||
 _magi__subcmd__agente__subcmd__help__subcmd__ejecutar_commands() {
@@ -1231,9 +1368,53 @@ _magi__subcmd__agente__subcmd__snippets_commands() {
 _magi__subcmd__agentes_commands() {
     local commands; commands=(
 'cortar:Corta todo\: retira los permisos vigentes y corta lo pendiente y lo que corre, sin pedir confirmación' \
+'config:Rehace la clave de un agente y escribe el bloque de configuración para conectarlo' \
 'help:Print this message or the help of the given subcommand(s)' \
     )
     _describe -t commands 'magi agentes commands' commands "$@"
+}
+(( $+functions[_magi__subcmd__agentes__subcmd__config_commands] )) ||
+_magi__subcmd__agentes__subcmd__config_commands() {
+    local commands; commands=(
+'claude:Bloque para Claude Code\: la orden «claude mcp add --scope user» y los ajustes del sandbox para ~/.claude/settings.json' \
+'generica:Bloque «mcpServers» genérico para otros clientes MCP' \
+'help:Print this message or the help of the given subcommand(s)' \
+    )
+    _describe -t commands 'magi agentes config commands' commands "$@"
+}
+(( $+functions[_magi__subcmd__agentes__subcmd__config__subcmd__claude_commands] )) ||
+_magi__subcmd__agentes__subcmd__config__subcmd__claude_commands() {
+    local commands; commands=()
+    _describe -t commands 'magi agentes config claude commands' commands "$@"
+}
+(( $+functions[_magi__subcmd__agentes__subcmd__config__subcmd__generica_commands] )) ||
+_magi__subcmd__agentes__subcmd__config__subcmd__generica_commands() {
+    local commands; commands=()
+    _describe -t commands 'magi agentes config generica commands' commands "$@"
+}
+(( $+functions[_magi__subcmd__agentes__subcmd__config__subcmd__help_commands] )) ||
+_magi__subcmd__agentes__subcmd__config__subcmd__help_commands() {
+    local commands; commands=(
+'claude:Bloque para Claude Code\: la orden «claude mcp add --scope user» y los ajustes del sandbox para ~/.claude/settings.json' \
+'generica:Bloque «mcpServers» genérico para otros clientes MCP' \
+'help:Print this message or the help of the given subcommand(s)' \
+    )
+    _describe -t commands 'magi agentes config help commands' commands "$@"
+}
+(( $+functions[_magi__subcmd__agentes__subcmd__config__subcmd__help__subcmd__claude_commands] )) ||
+_magi__subcmd__agentes__subcmd__config__subcmd__help__subcmd__claude_commands() {
+    local commands; commands=()
+    _describe -t commands 'magi agentes config help claude commands' commands "$@"
+}
+(( $+functions[_magi__subcmd__agentes__subcmd__config__subcmd__help__subcmd__generica_commands] )) ||
+_magi__subcmd__agentes__subcmd__config__subcmd__help__subcmd__generica_commands() {
+    local commands; commands=()
+    _describe -t commands 'magi agentes config help generica commands' commands "$@"
+}
+(( $+functions[_magi__subcmd__agentes__subcmd__config__subcmd__help__subcmd__help_commands] )) ||
+_magi__subcmd__agentes__subcmd__config__subcmd__help__subcmd__help_commands() {
+    local commands; commands=()
+    _describe -t commands 'magi agentes config help help commands' commands "$@"
 }
 (( $+functions[_magi__subcmd__agentes__subcmd__cortar_commands] )) ||
 _magi__subcmd__agentes__subcmd__cortar_commands() {
@@ -1244,9 +1425,28 @@ _magi__subcmd__agentes__subcmd__cortar_commands() {
 _magi__subcmd__agentes__subcmd__help_commands() {
     local commands; commands=(
 'cortar:Corta todo\: retira los permisos vigentes y corta lo pendiente y lo que corre, sin pedir confirmación' \
+'config:Rehace la clave de un agente y escribe el bloque de configuración para conectarlo' \
 'help:Print this message or the help of the given subcommand(s)' \
     )
     _describe -t commands 'magi agentes help commands' commands "$@"
+}
+(( $+functions[_magi__subcmd__agentes__subcmd__help__subcmd__config_commands] )) ||
+_magi__subcmd__agentes__subcmd__help__subcmd__config_commands() {
+    local commands; commands=(
+'claude:Bloque para Claude Code\: la orden «claude mcp add --scope user» y los ajustes del sandbox para ~/.claude/settings.json' \
+'generica:Bloque «mcpServers» genérico para otros clientes MCP' \
+    )
+    _describe -t commands 'magi agentes help config commands' commands "$@"
+}
+(( $+functions[_magi__subcmd__agentes__subcmd__help__subcmd__config__subcmd__claude_commands] )) ||
+_magi__subcmd__agentes__subcmd__help__subcmd__config__subcmd__claude_commands() {
+    local commands; commands=()
+    _describe -t commands 'magi agentes help config claude commands' commands "$@"
+}
+(( $+functions[_magi__subcmd__agentes__subcmd__help__subcmd__config__subcmd__generica_commands] )) ||
+_magi__subcmd__agentes__subcmd__help__subcmd__config__subcmd__generica_commands() {
+    local commands; commands=()
+    _describe -t commands 'magi agentes help config generica commands' commands "$@"
 }
 (( $+functions[_magi__subcmd__agentes__subcmd__help__subcmd__cortar_commands] )) ||
 _magi__subcmd__agentes__subcmd__help__subcmd__cortar_commands() {
@@ -1322,6 +1522,7 @@ _magi__subcmd__help__subcmd__agente_commands() {
 'snippet:Lanza un snippet de MAGI en un host' \
 'esperar:Sigue esperando una petición propia que quedó pendiente o en curso' \
 'cancelar:Retira una petición propia que está pendiente de aprobación' \
+'comprobar:Comprueba el aislamiento del sandbox del agente (no usa la puerta para lo demás)' \
     )
     _describe -t commands 'magi help agente commands' commands "$@"
 }
@@ -1329,6 +1530,11 @@ _magi__subcmd__help__subcmd__agente_commands() {
 _magi__subcmd__help__subcmd__agente__subcmd__cancelar_commands() {
     local commands; commands=()
     _describe -t commands 'magi help agente cancelar commands' commands "$@"
+}
+(( $+functions[_magi__subcmd__help__subcmd__agente__subcmd__comprobar_commands] )) ||
+_magi__subcmd__help__subcmd__agente__subcmd__comprobar_commands() {
+    local commands; commands=()
+    _describe -t commands 'magi help agente comprobar commands' commands "$@"
 }
 (( $+functions[_magi__subcmd__help__subcmd__agente__subcmd__ejecutar_commands] )) ||
 _magi__subcmd__help__subcmd__agente__subcmd__ejecutar_commands() {
@@ -1394,8 +1600,27 @@ _magi__subcmd__help__subcmd__agente__subcmd__snippets_commands() {
 _magi__subcmd__help__subcmd__agentes_commands() {
     local commands; commands=(
 'cortar:Corta todo\: retira los permisos vigentes y corta lo pendiente y lo que corre, sin pedir confirmación' \
+'config:Rehace la clave de un agente y escribe el bloque de configuración para conectarlo' \
     )
     _describe -t commands 'magi help agentes commands' commands "$@"
+}
+(( $+functions[_magi__subcmd__help__subcmd__agentes__subcmd__config_commands] )) ||
+_magi__subcmd__help__subcmd__agentes__subcmd__config_commands() {
+    local commands; commands=(
+'claude:Bloque para Claude Code\: la orden «claude mcp add --scope user» y los ajustes del sandbox para ~/.claude/settings.json' \
+'generica:Bloque «mcpServers» genérico para otros clientes MCP' \
+    )
+    _describe -t commands 'magi help agentes config commands' commands "$@"
+}
+(( $+functions[_magi__subcmd__help__subcmd__agentes__subcmd__config__subcmd__claude_commands] )) ||
+_magi__subcmd__help__subcmd__agentes__subcmd__config__subcmd__claude_commands() {
+    local commands; commands=()
+    _describe -t commands 'magi help agentes config claude commands' commands "$@"
+}
+(( $+functions[_magi__subcmd__help__subcmd__agentes__subcmd__config__subcmd__generica_commands] )) ||
+_magi__subcmd__help__subcmd__agentes__subcmd__config__subcmd__generica_commands() {
+    local commands; commands=()
+    _describe -t commands 'magi help agentes config generica commands' commands "$@"
 }
 (( $+functions[_magi__subcmd__help__subcmd__agentes__subcmd__cortar_commands] )) ||
 _magi__subcmd__help__subcmd__agentes__subcmd__cortar_commands() {

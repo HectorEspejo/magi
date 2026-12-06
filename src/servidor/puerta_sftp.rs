@@ -116,8 +116,8 @@ use crate::agentes::herramientas::{ErrorPuerta, PeticionRemota, RespuestaHerrami
 use crate::agentes::protocolo::CodigoError;
 use crate::agentes::rutas as rutas_agentes;
 use crate::agentes::salida::{
-    salida_para_agente, salida_para_agente_con_contexto, Origen, CONTEXTO_ANTES_BYTES,
-    CONTEXTO_DESPUES_BYTES,
+    salida_para_agente, salida_para_agente_con_contexto, salida_para_agente_con_extras, Origen,
+    CONTEXTO_ANTES_BYTES, CONTEXTO_DESPUES_BYTES,
 };
 
 use crate::conexion::cliente::Cliente;
@@ -930,14 +930,18 @@ fn armar_listado(
     let truncado = hay_mas || !exploracion.completa;
 
     let contenido = lineas.join("\n");
-    let salida = salida_para_agente(
+    // Los nombres ya salieron saneados y tapados de `sanear_entrada`: su cuenta
+    // se suma aquí para que la línea de resumen del texto diga lo mismo que los
+    // datos.
+    let salida = salida_para_agente_con_extras(
         host,
         Origen::Directorio,
         contenido.as_bytes(),
         tope_salida_kib,
+        saneador.tapados,
+        saneador.neutralizados,
     );
-    let tapados = salida.tapados + saneador.tapados;
-    let neutralizados = salida.neutralizados + saneador.neutralizados;
+    let (tapados, neutralizados) = (salida.tapados, salida.neutralizados);
 
     let mut cabecera = format!("listado de {ruta}: {devueltas} entradas, por nombre");
     if hay_mas {

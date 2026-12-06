@@ -35,7 +35,7 @@ pub(super) type Resultado = Result<RespuestaHerramienta, ErrorPuerta>;
 /// usuarios, puertos, rutas de claves ni identidades.
 pub(super) const MENSAJE_HUELLA: &str = "La huella de ese host no está aceptada en MAGI, o ha cambiado. Pide a la persona que se conecte una vez al host desde MAGI y la revise.";
 pub(super) const MENSAJE_FRASE: &str = "La clave de ese host necesita su frase y MAGI no puede pedirla desde aquí. Pide a la persona que la cargue en su agente SSH o que se conecte una vez al host desde MAGI.";
-pub(super) const MENSAJE_CREDENCIALES: &str = "MAGI no tiene credenciales válidas para ese host (la contraseña no está en el llavero o no vale). Pide a la persona que se conecte una vez al host desde MAGI.";
+pub(super) const MENSAJE_CREDENCIALES: &str = "MAGI no tiene credenciales válidas para ese host (la contraseña no está en el llavero, no vale, o la línea de órdenes no llega al llavero). Usa las herramientas MCP o pide a la persona que se conecte una vez al host desde MAGI.";
 pub(super) const MENSAJE_INALCANZABLE: &str =
     "El host no responde ahora mismo. No insistas: prueba más tarde o avisa a la persona.";
 pub(super) const MENSAJE_FALLO_CONEXION: &str =

@@ -549,6 +549,11 @@ fn main() -> anyhow::Result<()> {
 fn atender_sin_entorno(cli: &Cli) -> anyhow::Result<Option<i32>> {
     match &cli.comando {
         Some(Comando::Diagnostico) => Ok(Some(magi::diagnostico::ejecutar()?)),
+        // `magi agente comprobar` (Fase 18): no abre log, configuración ni base
+        // de datos y no crea la puerta (que quitaría la clave del entorno).
+        Some(Comando::Agente { orden }) if orden.es_comprobar() => {
+            Ok(Some(magi::agentes::comprobar::ejecutar(orden.json())))
+        }
         Some(Comando::Autocompletado { shell }) => {
             imprimir_autocompletado(*shell)?;
             Ok(Some(0))

@@ -85,6 +85,9 @@ _magi() {
             magi__subcmd__agente,cancelar)
                 cmd="magi__subcmd__agente__subcmd__cancelar"
                 ;;
+            magi__subcmd__agente,comprobar)
+                cmd="magi__subcmd__agente__subcmd__comprobar"
+                ;;
             magi__subcmd__agente,ejecutar)
                 cmd="magi__subcmd__agente__subcmd__ejecutar"
                 ;;
@@ -127,6 +130,9 @@ _magi() {
             magi__subcmd__agente__subcmd__help,cancelar)
                 cmd="magi__subcmd__agente__subcmd__help__subcmd__cancelar"
                 ;;
+            magi__subcmd__agente__subcmd__help,comprobar)
+                cmd="magi__subcmd__agente__subcmd__help__subcmd__comprobar"
+                ;;
             magi__subcmd__agente__subcmd__help,ejecutar)
                 cmd="magi__subcmd__agente__subcmd__help__subcmd__ejecutar"
                 ;;
@@ -166,17 +172,47 @@ _magi() {
             magi__subcmd__agente__subcmd__help,snippets)
                 cmd="magi__subcmd__agente__subcmd__help__subcmd__snippets"
                 ;;
+            magi__subcmd__agentes,config)
+                cmd="magi__subcmd__agentes__subcmd__config"
+                ;;
             magi__subcmd__agentes,cortar)
                 cmd="magi__subcmd__agentes__subcmd__cortar"
                 ;;
             magi__subcmd__agentes,help)
                 cmd="magi__subcmd__agentes__subcmd__help"
                 ;;
+            magi__subcmd__agentes__subcmd__config,claude)
+                cmd="magi__subcmd__agentes__subcmd__config__subcmd__claude"
+                ;;
+            magi__subcmd__agentes__subcmd__config,generica)
+                cmd="magi__subcmd__agentes__subcmd__config__subcmd__generica"
+                ;;
+            magi__subcmd__agentes__subcmd__config,help)
+                cmd="magi__subcmd__agentes__subcmd__config__subcmd__help"
+                ;;
+            magi__subcmd__agentes__subcmd__config__subcmd__help,claude)
+                cmd="magi__subcmd__agentes__subcmd__config__subcmd__help__subcmd__claude"
+                ;;
+            magi__subcmd__agentes__subcmd__config__subcmd__help,generica)
+                cmd="magi__subcmd__agentes__subcmd__config__subcmd__help__subcmd__generica"
+                ;;
+            magi__subcmd__agentes__subcmd__config__subcmd__help,help)
+                cmd="magi__subcmd__agentes__subcmd__config__subcmd__help__subcmd__help"
+                ;;
+            magi__subcmd__agentes__subcmd__help,config)
+                cmd="magi__subcmd__agentes__subcmd__help__subcmd__config"
+                ;;
             magi__subcmd__agentes__subcmd__help,cortar)
                 cmd="magi__subcmd__agentes__subcmd__help__subcmd__cortar"
                 ;;
             magi__subcmd__agentes__subcmd__help,help)
                 cmd="magi__subcmd__agentes__subcmd__help__subcmd__help"
+                ;;
+            magi__subcmd__agentes__subcmd__help__subcmd__config,claude)
+                cmd="magi__subcmd__agentes__subcmd__help__subcmd__config__subcmd__claude"
+                ;;
+            magi__subcmd__agentes__subcmd__help__subcmd__config,generica)
+                cmd="magi__subcmd__agentes__subcmd__help__subcmd__config__subcmd__generica"
                 ;;
             magi__subcmd__help,agente)
                 cmd="magi__subcmd__help__subcmd__agente"
@@ -247,6 +283,9 @@ _magi() {
             magi__subcmd__help__subcmd__agente,cancelar)
                 cmd="magi__subcmd__help__subcmd__agente__subcmd__cancelar"
                 ;;
+            magi__subcmd__help__subcmd__agente,comprobar)
+                cmd="magi__subcmd__help__subcmd__agente__subcmd__comprobar"
+                ;;
             magi__subcmd__help__subcmd__agente,ejecutar)
                 cmd="magi__subcmd__help__subcmd__agente__subcmd__ejecutar"
                 ;;
@@ -283,8 +322,17 @@ _magi() {
             magi__subcmd__help__subcmd__agente,snippets)
                 cmd="magi__subcmd__help__subcmd__agente__subcmd__snippets"
                 ;;
+            magi__subcmd__help__subcmd__agentes,config)
+                cmd="magi__subcmd__help__subcmd__agentes__subcmd__config"
+                ;;
             magi__subcmd__help__subcmd__agentes,cortar)
                 cmd="magi__subcmd__help__subcmd__agentes__subcmd__cortar"
+                ;;
+            magi__subcmd__help__subcmd__agentes__subcmd__config,claude)
+                cmd="magi__subcmd__help__subcmd__agentes__subcmd__config__subcmd__claude"
+                ;;
+            magi__subcmd__help__subcmd__agentes__subcmd__config,generica)
+                cmd="magi__subcmd__help__subcmd__agentes__subcmd__config__subcmd__generica"
                 ;;
             magi__subcmd__help__subcmd__llavero,borrar)
                 cmd="magi__subcmd__help__subcmd__llavero__subcmd__borrar"
@@ -442,7 +490,7 @@ _magi() {
             return 0
             ;;
         magi__subcmd__agente)
-            opts="-h --help hosts estado listar leer logs servicios snippets ejecutar escribir servicio snippet esperar cancelar help"
+            opts="-h --help hosts estado listar leer logs servicios snippets ejecutar escribir servicio snippet esperar cancelar comprobar help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -456,6 +504,20 @@ _magi() {
             return 0
             ;;
         magi__subcmd__agente__subcmd__cancelar)
+            opts="-h --json --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        magi__subcmd__agente__subcmd__comprobar)
             opts="-h --json --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
@@ -530,7 +592,7 @@ _magi() {
             return 0
             ;;
         magi__subcmd__agente__subcmd__help)
-            opts="hosts estado listar leer logs servicios snippets ejecutar escribir servicio snippet esperar cancelar help"
+            opts="hosts estado listar leer logs servicios snippets ejecutar escribir servicio snippet esperar cancelar comprobar help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -544,6 +606,20 @@ _magi() {
             return 0
             ;;
         magi__subcmd__agente__subcmd__help__subcmd__cancelar)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        magi__subcmd__agente__subcmd__help__subcmd__comprobar)
             opts=""
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
@@ -872,8 +948,106 @@ _magi() {
             return 0
             ;;
         magi__subcmd__agentes)
-            opts="-h --json --help cortar help"
+            opts="-h --json --help cortar config help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        magi__subcmd__agentes__subcmd__config)
+            opts="-h --help claude generica help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        magi__subcmd__agentes__subcmd__config__subcmd__claude)
+            opts="-h --si --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        magi__subcmd__agentes__subcmd__config__subcmd__generica)
+            opts="-h --si --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        magi__subcmd__agentes__subcmd__config__subcmd__help)
+            opts="claude generica help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        magi__subcmd__agentes__subcmd__config__subcmd__help__subcmd__claude)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 5 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        magi__subcmd__agentes__subcmd__config__subcmd__help__subcmd__generica)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 5 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        magi__subcmd__agentes__subcmd__config__subcmd__help__subcmd__help)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 5 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
             fi
@@ -900,8 +1074,50 @@ _magi() {
             return 0
             ;;
         magi__subcmd__agentes__subcmd__help)
-            opts="cortar help"
+            opts="cortar config help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        magi__subcmd__agentes__subcmd__help__subcmd__config)
+            opts="claude generica"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        magi__subcmd__agentes__subcmd__help__subcmd__config__subcmd__claude)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 5 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        magi__subcmd__agentes__subcmd__help__subcmd__config__subcmd__generica)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 5 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
             fi
@@ -1012,7 +1228,7 @@ _magi() {
             return 0
             ;;
         magi__subcmd__help__subcmd__agente)
-            opts="hosts estado listar leer logs servicios snippets ejecutar escribir servicio snippet esperar cancelar"
+            opts="hosts estado listar leer logs servicios snippets ejecutar escribir servicio snippet esperar cancelar comprobar"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -1026,6 +1242,20 @@ _magi() {
             return 0
             ;;
         magi__subcmd__help__subcmd__agente__subcmd__cancelar)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        magi__subcmd__help__subcmd__agente__subcmd__comprobar)
             opts=""
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
@@ -1208,8 +1438,50 @@ _magi() {
             return 0
             ;;
         magi__subcmd__help__subcmd__agentes)
-            opts="cortar"
+            opts="cortar config"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        magi__subcmd__help__subcmd__agentes__subcmd__config)
+            opts="claude generica"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        magi__subcmd__help__subcmd__agentes__subcmd__config__subcmd__claude)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 5 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        magi__subcmd__help__subcmd__agentes__subcmd__config__subcmd__generica)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 5 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
             fi

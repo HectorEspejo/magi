@@ -243,6 +243,27 @@ pub enum OrdenAgente {
         #[command(flatten)]
         salida: OpcionesSalida,
     },
+    /// Comprueba el aislamiento del sandbox del agente (no usa la puerta para
+    /// lo demás).
+    ///
+    /// Se ejecuta DENTRO del sandbox del agente, en su Bash. Dice qué se
+    /// alcanza desde ahí: ~/.ssh, las carpetas de MAGI (magi.db y config.toml),
+    /// el socket de siempre (servidor.sock), el bus de sesión (por donde se
+    /// llega al llavero del sistema) y el agente SSH (SSH_AUTH_SOCK). La
+    /// última línea es solo informativa: dice si se llega a la puerta de los
+    /// agentes (y, con MAGI_AGENTE_CLAVE, si acepta la clave); en Linux, con
+    /// el filtro de sockets del sandbox, no llegar es lo normal y el agente
+    /// usa MCP.
+    ///
+    /// No necesita el inventario ni el servidor, no lee el contenido de ningún
+    /// fichero y no escribe en ningún socket (solo conecta y cierra; a la
+    /// puerta, con clave, le manda el saludo). Cada conexión tiene un plazo
+    /// de 2 s. Sale con 0 si no hay nada mal y con 1 si hay alguna comprobación
+    /// mala; fuera del sandbox lo normal es 1.
+    Comprobar {
+        #[command(flatten)]
+        salida: OpcionesSalida,
+    },
 }
 
 /// `clave=valor` de `--var`: la clave no puede ser vacía; el valor sí.
@@ -270,7 +291,8 @@ impl OrdenAgente {
             | Self::Servicio { salida, .. }
             | Self::Snippet { salida, .. }
             | Self::Esperar { salida, .. }
-            | Self::Cancelar { salida, .. } => *salida,
+            | Self::Cancelar { salida, .. }
+            | Self::Comprobar { salida } => *salida,
         }
     }
 
@@ -284,6 +306,14 @@ impl OrdenAgente {
     #[must_use]
     pub fn permite_vacio(&self) -> bool {
         matches!(self, Self::Escribir { vacio: true, .. })
+    }
+
+    /// ¿Es `comprobar`? No habla con la puerta para lo demás: `main` lo
+    /// atiende con `comprobar::ejecutar` sin crear ninguna `Puerta` (crearla
+    /// quita `MAGI_AGENTE_CLAVE` del entorno).
+    #[must_use]
+    pub fn es_comprobar(&self) -> bool {
+        matches!(self, Self::Comprobar { .. })
     }
 
     /// La petición a la puerta. `contenido` es el de la entrada estándar, solo
@@ -375,6 +405,11 @@ impl OrdenAgente {
             },
             Self::Esperar { peticion, .. } => Peticion::Esperar { peticion },
             Self::Cancelar { peticion, .. } => Peticion::Cancelar { peticion },
+            // `comprobar` no es una petición a la puerta: `ejecutar_orden` la
+            // atiende antes de llegar aquí y `main` ni crea la puerta.
+            Self::Comprobar { .. } => {
+                unreachable!("«comprobar» no es una petición a la puerta")
+            }
         }
     }
 }
@@ -673,6 +708,21 @@ pub async fn ejecutar_orden(
     puerta: &Puerta,
     entorno: &mut Entorno<'_>,
 ) -> i32 {
+    // `comprobar` no pide nada a la puerta: lo atiende `main` antes de crearla.
+    // Llegar aquí sería un error de quien llama, no algo que pueda pedir un
+    // agente.
+    if orden.es_comprobar() {
+        let salida = Salida {
+            codigo: SALIDA_ERROR,
+            salida_estandar: String::new(),
+            salida_error: aviso_de_error(
+                "peticion_invalida",
+                "«comprobar» no usa la puerta: se atiende con «magi agente comprobar».",
+            ),
+        };
+        escribir_salida(entorno, &salida);
+        return salida.codigo;
+    }
     let contenido = if matches!(orden, OrdenAgente::Escribir { .. }) {
         match leer_contenido(entorno, orden.permite_vacio()) {
             Ok(contenido) => Some(contenido),
@@ -975,8 +1025,8 @@ mod pruebas {
         assert!(no_parsea(&["estado"]), "falta el host");
         assert!(no_parsea(&["esperar", "no-es-un-numero"]));
         assert!(no_parsea(&["inventada"]));
-        // `comprobar` es de otro sprint: aquí no existe.
-        assert!(no_parsea(&["comprobar"]));
+        // Una orden que se parece a `comprobar` no es `comprobar`.
+        assert!(no_parsea(&["comprobando"]));
     }
 
     #[test]
@@ -1685,6 +1735,66 @@ mod pruebas {
         let clave = clave_de_prueba();
         assert!(!banco.salida().contains(clave.como_str()));
         assert!(!banco.errores().contains(clave.como_str()));
+    }
+
+    // ---------------------------------------------------------- comprobar
+
+    #[test]
+    fn comprobar_se_lee_con_y_sin_json_y_no_admite_nada_mas() {
+        let sin = orden(&["comprobar"]);
+        assert!(sin.es_comprobar());
+        assert!(!sin.json());
+        assert!(orden(&["comprobar", "--json"]).json());
+        // Las demás no lo son.
+        assert!(!orden(&["hosts"]).es_comprobar());
+        assert!(!orden(&["esperar", "3"]).es_comprobar());
+        // Sin argumentos ni órdenes de más.
+        assert!(no_parsea(&["comprobar", "web-01"]));
+        assert!(no_parsea(&["comprobar", "--sudo"]));
+        assert!(no_parsea(&["comprobar", "--", "ls"]));
+    }
+
+    #[tokio::test]
+    async fn comprobar_no_es_una_peticion_y_no_toca_la_puerta() {
+        // Si algo lo manda a `ejecutar_orden`, dice que no es cosa suya y sale
+        // con 1, sin conectar ni mandar el saludo (que lleva la clave).
+        let falso = arrancar(bienvenida(), manejador_de_ejemplo());
+        let puerta = cliente(&falso, ClientePuerta::Cli);
+        for argumentos in [&["comprobar"][..], &["comprobar", "--json"][..]] {
+            let mut banco = Banco::nuevo(b"");
+            let codigo = banco.correr(&orden(argumentos), &puerta).await;
+            assert_eq!(codigo, SALIDA_ERROR);
+            assert_eq!(banco.salida(), "");
+            assert!(
+                banco.errores().contains("no usa la puerta"),
+                "{}",
+                banco.errores()
+            );
+        }
+        assert!(falso.saludos().is_empty(), "se mandó el Hola con la clave");
+        assert!(falso.peticiones().is_empty());
+    }
+
+    #[test]
+    fn comprobar_figura_en_la_ayuda_de_magi_agente() {
+        use clap::CommandFactory as _;
+        let comando = Envoltorio::command();
+        let subcomando = comando
+            .find_subcommand("comprobar")
+            .expect("falta la subórden comprobar");
+        let ayuda = subcomando.clone().render_long_help().to_string();
+        for texto in [
+            "sandbox",
+            "~/.ssh",
+            "servidor.sock",
+            "bus de sesión",
+            "SSH_AUTH_SOCK",
+            "MAGI_AGENTE_CLAVE",
+            "--json",
+            "Sale con 0",
+        ] {
+            assert!(ayuda.contains(texto), "falta «{texto}» en:\n{ayuda}");
+        }
     }
 
     #[tokio::test]

@@ -1,88 +1,1023 @@
 //! Los bloques de configuración que MAGI da para conectar un agente (informe de
-//! la Fase 18, §7.11): el de Claude Code y el genérico (`mcpServers`). MAGI no
-//! escribe la configuración de Claude Code ni la de otras aplicaciones: da el
-//! bloque y la persona lo aplica.
+//! la Fase 18, §7.11, D473 y R210): el de Claude Code y el genérico
+//! (`mcpServers`). MAGI no escribe la configuración de Claude Code ni la de
+//! otras aplicaciones: da el bloque y la persona lo aplica.
 //!
-//! CONTRATO-S3-CONFIG: lo completa el sprint 3 (el bloque de Claude Code con los
-//! ajustes del sandbox y su instantánea). Hoy solo dan lo mínimo que necesita el
-//! diálogo de nuevo agente: la orden de registro y el bloque `mcpServers`, con
-//! la clave y el directorio de ejecución ya resueltos.
+//! # El bloque de Claude Code
+//!
+//! Tres pasos, con las rutas ya resueltas y en absoluto (el sandbox no expande
+//! variables):
+//!
+//! 1. La orden `claude mcp add --scope user --transport stdio --env
+//!    MAGI_AGENTE_CLAVE=… magi -- magi mcp`. En Linux lleva además `--env
+//!    XDG_RUNTIME_DIR=<padre del directorio de ejecución de MAGI>`: un
+//!    anfitrión MCP que no la pasa calcula `/tmp/magi-agentes-<uid>`, no
+//!    encuentra la puerta del servidor que sí corre y arranca un segundo
+//!    servidor sobre la misma `magi.db` (decisión del sprint 1, que el ejemplo
+//!    del informe no recoge). Solo se pone cuando el directorio de ejecución
+//!    sale de ella (`<XDG_RUNTIME_DIR>/magi`); con el de reserva
+//!    (`/tmp/magi-<uid>`) el agente calcula el mismo sin ayuda, y en macOS
+//!    MAGI no la lee.
+//! 2. El JSON de ajustes para `~/.claude/settings.json`: el sandbox activado y
+//!    sin arrancar sin él ni reintentar fuera, `~/.ssh` negado como credencial
+//!    y `filesystem.denyRead` con las carpetas de MAGI (datos, configuración,
+//!    estado y ejecución), el bus de sesión (de `DBUS_SESSION_BUS_ADDRESS`,
+//!    solo si es `unix:path=`), las carpetas de control del llavero (`keyring` y
+//!    `gcr`, solo si existen) y el agente SSH (`SSH_AUTH_SOCK`). Sin duplicados
+//!    y siempre en ese orden.
+//! 3. Reiniciar Claude Code y pedir al agente que ejecute `magi agente
+//!    comprobar`.
+//!
+//! **Linux no abre sockets Unix al sandbox** (D473): con el filtro seccomp de
+//! Claude Code no se llega a ninguno, y `allowAllUnixSockets` reabriría el
+//! socket de siempre. El agente usa MCP. **macOS** sí tiene lista por ruta:
+//! el bloque añade `sandbox.network.allowUnixSockets` con el socket de la
+//! puerta y `env.MAGI_AGENTE_CLAVE`, para que `magi agente` funcione dentro, y
+//! las rutas de macOS salen de `Rutas` (`ProjectDirs`).
+//!
+//! # El bloque genérico
+//!
+//! Solo el JSON `mcpServers` (el diálogo lo copia tal cual); los consejos de
+//! aislamiento los escribe la orden `magi agentes config generica` por la
+//! salida de errores ([`CONSEJO_GENERICO`]).
+//!
+//! # Lo puro y lo del proceso
+//!
+//! Las funciones `*_con` son puras: la plataforma y el entorno (bus de sesión,
+//! agente SSH y qué carpetas del llavero existen) entran en un
+//! [`EntornoConfig`], para probar los dos sistemas desde Linux. Las de siempre
+//! ([`bloque_claude`] y [`bloque_generico`], que usa el diálogo de nuevo
+//! agente) lo toman del proceso con [`EntornoConfig::del_proceso`].
+//!
+//! Las claves de ajustes son las de la documentación de Claude Code de
+//! diciembre de 2026. Si Claude Code las cambia (R210), el cambio va aquí, con
+//! su instantánea (`tests/agentes_config.rs`), y en el manual.
+
+use std::path::{Path, PathBuf};
+
+use serde::Serialize;
 
 use crate::rutas::Rutas;
 
-/// El bloque de Claude Code para un agente: la orden `claude mcp add` con la
-/// clave y el directorio de ejecución del servidor en el entorno.
-#[must_use]
-pub fn bloque_claude(_nombre: &str, clave: &str, rutas: &Rutas) -> String {
-    format!(
-        "claude mcp add --scope user --transport stdio \\\n  --env MAGI_AGENTE_CLAVE={clave} \\\n  --env XDG_RUNTIME_DIR={} \\\n  magi -- magi mcp\n",
-        runtime_para_el_agente(rutas)
-    )
+/// El nombre con que el bloque registra el servidor MCP en el agente.
+pub const NOMBRE_SERVIDOR_MCP: &str = "magi";
+
+/// La variable de entorno con la clave del agente.
+pub const VARIABLE_CLAVE: &str = "MAGI_AGENTE_CLAVE";
+
+/// Los consejos del bloque genérico (informe, §7.11): `magi agentes config
+/// generica` los escribe por la salida de errores, para que la estándar siga
+/// siendo JSON puro y se pueda redirigir a un fichero.
+pub const CONSEJO_GENERICO: [&str; 3] = [
+    "Aísla al agente para que no pueda leer ~/.ssh ni las carpetas de MAGI",
+    "(datos, configuración, estado y ejecución) ni llegar al socket de siempre (servidor.sock).",
+    "Compruébalo desde dentro, en el terminal del agente, con «magi agente comprobar».",
+];
+
+/// Lo más largo que se acepta de una dirección del bus o de una ruta que llega
+/// del entorno: lo que pase de aquí no es una ruta de verdad.
+const TOPE_TEXTO_DE_ENTORNO: usize = 4096;
+
+/// El sistema para el que se genera el bloque.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Plataforma {
+    /// Linux (también Termux y WSL2): el sandbox no filtra sockets Unix por
+    /// ruta.
+    Linux,
+    /// macOS: Seatbelt sí admite una lista de sockets por ruta.
+    MacOs,
 }
 
-/// El bloque genérico `mcpServers` para otros clientes MCP.
-#[must_use]
-pub fn bloque_generico(_nombre: &str, clave: &str, rutas: &Rutas) -> String {
-    let documento = serde_json::json!({
-        "mcpServers": {
-            "magi": {
-                "command": "magi",
-                "args": ["mcp"],
-                "env": {
-                    "MAGI_AGENTE_CLAVE": clave,
-                    "XDG_RUNTIME_DIR": runtime_para_el_agente(rutas),
-                }
-            }
+impl Plataforma {
+    /// La de este binario.
+    #[must_use]
+    pub const fn actual() -> Self {
+        if cfg!(target_os = "macos") {
+            Self::MacOs
+        } else {
+            Self::Linux
         }
-    });
-    let mut texto = serde_json::to_string_pretty(&documento).unwrap_or_default();
+    }
+}
+
+/// Lo que el bloque necesita saber del equipo además de las [`Rutas`]: la
+/// plataforma y lo que dice el entorno. Es un dato, no un acceso: así las
+/// funciones `*_con` son puras.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EntornoConfig {
+    pub plataforma: Plataforma,
+    /// `DBUS_SESSION_BUS_ADDRESS`, tal cual está en el entorno.
+    pub bus_sesion: Option<String>,
+    /// `SSH_AUTH_SOCK`, tal cual está en el entorno.
+    pub agente_ssh: Option<String>,
+    /// Las carpetas de control del llavero que existen (de las candidatas de
+    /// [`carpetas_de_llavero`]); una que no está aquí no se deniega.
+    pub carpetas_llavero: Vec<PathBuf>,
+}
+
+impl EntornoConfig {
+    /// Un entorno sin nada: sin bus, sin agente SSH y sin carpetas del
+    /// llavero.
+    #[must_use]
+    pub fn vacio(plataforma: Plataforma) -> Self {
+        Self {
+            plataforma,
+            bus_sesion: None,
+            agente_ssh: None,
+            carpetas_llavero: Vec::new(),
+        }
+    }
+
+    /// El de este proceso: la plataforma del binario, las variables del
+    /// entorno y las carpetas del llavero que existen de verdad.
+    #[must_use]
+    pub fn del_proceso(rutas: &Rutas) -> Self {
+        let plataforma = Plataforma::actual();
+        Self {
+            plataforma,
+            bus_sesion: variable_de_entorno("DBUS_SESSION_BUS_ADDRESS"),
+            agente_ssh: variable_de_entorno("SSH_AUTH_SOCK"),
+            carpetas_llavero: carpetas_de_llavero(rutas, plataforma)
+                .into_iter()
+                .filter(|carpeta| carpeta.is_dir())
+                .collect(),
+        }
+    }
+}
+
+/// Una variable de entorno como texto, o `None` si falta, está vacía o no es
+/// UTF-8 (no cabe en un JSON).
+fn variable_de_entorno(nombre: &str) -> Option<String> {
+    std::env::var_os(nombre)
+        .and_then(|valor| valor.into_string().ok())
+        .filter(|valor| !valor.is_empty())
+}
+
+// ------------------------------------------------------------------ las rutas
+
+/// El directorio de ejecución del usuario (`XDG_RUNTIME_DIR`), si el de MAGI
+/// sale de él (`<XDG_RUNTIME_DIR>/magi`). Con el de reserva
+/// (`/tmp/magi-<uid>`) no hay tal cosa: su padre es `/tmp` y no es de nadie.
+fn runtime_del_usuario(rutas: &Rutas) -> Option<PathBuf> {
+    let runtime = rutas.dir_runtime();
+    if runtime.file_name() != Some(std::ffi::OsStr::new("magi")) {
+        return None;
+    }
+    runtime
+        .parent()
+        .filter(|padre| !padre.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+}
+
+/// Las carpetas por donde se llega al llavero del sistema (`gnome-keyring`,
+/// `gcr`), junto al directorio de ejecución del usuario. Son las candidatas:
+/// solo se deniegan las que existen. En macOS no hay ninguna (Seatbelt no
+/// llega al Llavero de macOS).
+#[must_use]
+pub fn carpetas_de_llavero(rutas: &Rutas, plataforma: Plataforma) -> Vec<PathBuf> {
+    match (plataforma, runtime_del_usuario(rutas)) {
+        (Plataforma::Linux, Some(usuario)) => {
+            vec![usuario.join("keyring"), usuario.join("gcr")]
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Lo que se pasa como `XDG_RUNTIME_DIR` al servidor MCP: el directorio de
+/// ejecución del usuario, solo en Linux y solo si el de MAGI sale de él.
+fn runtime_para_el_agente(rutas: &Rutas, plataforma: Plataforma) -> Option<String> {
+    if plataforma == Plataforma::MacOs {
+        return None;
+    }
+    runtime_del_usuario(rutas).map(|ruta| ruta.display().to_string())
+}
+
+/// ¿Es un texto que puede ser una ruta absoluta de verdad? Empieza por `/`,
+/// sin caracteres de control (un salto de línea en el entorno no entra en el
+/// bloque) y con tope.
+fn ruta_absoluta_valida(texto: &str) -> Option<String> {
+    (texto.starts_with('/')
+        && texto.len() <= TOPE_TEXTO_DE_ENTORNO
+        && !texto.chars().any(char::is_control))
+    .then(|| texto.to_string())
+}
+
+/// Deshace los `%hh` de un valor de dirección de D-Bus. `None` si un `%` no va
+/// seguido de dos cifras hexadecimales o si el resultado no es UTF-8.
+fn desescapar_dbus(valor: &str) -> Option<String> {
+    let bytes = valor.as_bytes();
+    let mut resultado = Vec::with_capacity(bytes.len());
+    let mut indice = 0;
+    while indice < bytes.len() {
+        if bytes[indice] == b'%' {
+            let cifras = bytes.get(indice + 1..indice + 3)?;
+            let alto = char::from(cifras[0]).to_digit(16)?;
+            let bajo = char::from(cifras[1]).to_digit(16)?;
+            resultado.push(u8::try_from(alto * 16 + bajo).ok()?);
+            indice += 3;
+        } else {
+            resultado.push(bytes[indice]);
+            indice += 1;
+        }
+    }
+    String::from_utf8(resultado).ok()
+}
+
+/// Los sockets del bus de sesión que dice una `DBUS_SESSION_BUS_ADDRESS`: solo
+/// los de `unix:path=` (sin la parte `,guid=…` ni ninguna otra). Un socket
+/// abstracto (`unix:abstract=`), `unix:runtime=yes` o cualquier otro
+/// transporte no tienen ruta que negar y no salen.
+fn rutas_del_bus(direccion: &str) -> Vec<String> {
+    if direccion.len() > TOPE_TEXTO_DE_ENTORNO {
+        return Vec::new();
+    }
+    let mut rutas = Vec::new();
+    for una in direccion.split(';') {
+        let Some(parametros) = una.strip_prefix("unix:") else {
+            continue;
+        };
+        let ruta = parametros
+            .split(',')
+            .find_map(|par| par.strip_prefix("path="))
+            .and_then(desescapar_dbus)
+            .and_then(|ruta| ruta_absoluta_valida(&ruta));
+        if let Some(ruta) = ruta {
+            rutas.push(ruta);
+        }
+    }
+    rutas
+}
+
+/// Todo lo que el sandbox no debe poder leer (`filesystem.denyRead`), en este
+/// orden y sin duplicados: las carpetas de MAGI (datos, configuración, estado
+/// y ejecución), el bus de sesión, las carpetas de control del llavero que
+/// existen y el agente SSH.
+#[must_use]
+pub fn rutas_denegadas(rutas: &Rutas, entorno: &EntornoConfig) -> Vec<String> {
+    let mut lista: Vec<String> = Vec::new();
+    let mut anadir = |ruta: String| {
+        if !ruta.is_empty() && !lista.contains(&ruta) {
+            lista.push(ruta);
+        }
+    };
+    for ruta in [&rutas.datos, &rutas.config, &rutas.estado] {
+        anadir(ruta.display().to_string());
+    }
+    anadir(rutas.dir_runtime().display().to_string());
+    if let Some(direccion) = &entorno.bus_sesion {
+        for ruta in rutas_del_bus(direccion) {
+            anadir(ruta);
+        }
+    }
+    for carpeta in carpetas_de_llavero(rutas, entorno.plataforma) {
+        if entorno.carpetas_llavero.contains(&carpeta) {
+            anadir(carpeta.display().to_string());
+        }
+    }
+    if let Some(ruta) = entorno.agente_ssh.as_deref().and_then(ruta_absoluta_valida) {
+        anadir(ruta);
+    }
+    lista
+}
+
+// --------------------------------------------------------- los ajustes (JSON)
+
+/// El JSON para `~/.claude/settings.json`. Los campos van en el orden en que
+/// se serializan: el bloque es estable, y su instantánea lo vigila.
+#[derive(Serialize)]
+struct Ajustes {
+    sandbox: AjustesSandbox,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    env: Option<EntornoDeAjustes>,
+}
+
+#[derive(Serialize)]
+struct AjustesSandbox {
+    #[serde(rename = "enabled")]
+    activado: bool,
+    #[serde(rename = "failIfUnavailable")]
+    fallar_si_no_hay: bool,
+    #[serde(rename = "allowUnsandboxedCommands")]
+    permitir_fuera_del_sandbox: bool,
+    credentials: Credenciales,
+    filesystem: SistemaDeFicheros,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    network: Option<Red>,
+}
+
+#[derive(Serialize)]
+struct Credenciales {
+    files: Vec<FicheroDeCredencial>,
+}
+
+#[derive(Serialize)]
+struct FicheroDeCredencial {
+    path: &'static str,
+    mode: &'static str,
+}
+
+#[derive(Serialize)]
+struct SistemaDeFicheros {
+    #[serde(rename = "denyRead")]
+    denegar_lectura: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct Red {
+    #[serde(rename = "allowUnixSockets")]
+    sockets_unix_permitidos: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct EntornoDeAjustes {
+    #[serde(rename = "MAGI_AGENTE_CLAVE")]
+    clave: String,
+}
+
+/// Los ajustes del sandbox para `~/.claude/settings.json`, como JSON con
+/// sangría y un salto de línea al final.
+#[must_use]
+pub fn ajustes_de_claude(clave: &str, rutas: &Rutas, entorno: &EntornoConfig) -> String {
+    let macos = entorno.plataforma == Plataforma::MacOs;
+    let ajustes = Ajustes {
+        sandbox: AjustesSandbox {
+            activado: true,
+            fallar_si_no_hay: true,
+            permitir_fuera_del_sandbox: false,
+            credentials: Credenciales {
+                // Con `~`, como el ejemplo del informe (§7.11).
+                files: vec![FicheroDeCredencial {
+                    path: "~/.ssh",
+                    mode: "deny",
+                }],
+            },
+            filesystem: SistemaDeFicheros {
+                denegar_lectura: rutas_denegadas(rutas, entorno),
+            },
+            // Solo macOS: en Linux no se abre ningún socket Unix (D473).
+            network: macos.then(|| Red {
+                sockets_unix_permitidos: vec![crate::servidor::puerta::ruta_puerta(rutas)
+                    .display()
+                    .to_string()],
+            }),
+        },
+        env: macos.then(|| EntornoDeAjustes {
+            clave: clave.to_string(),
+        }),
+    };
+    en_json(&ajustes)
+}
+
+/// Serializa con sangría y un salto de línea al final. Estas estructuras no
+/// pueden fallar al serializarse; si algún día fallaran, el bloque saldría
+/// vacío y la orden lo diría antes de dar la clave por buena.
+fn en_json(valor: &impl Serialize) -> String {
+    let mut texto = serde_json::to_string_pretty(valor).unwrap_or_default();
     texto.push('\n');
     texto
 }
 
-/// El directorio de ejecución que debe ver el agente: el padre del directorio
-/// del servidor (`XDG_RUNTIME_DIR`), para que `magi mcp` encuentre la puerta del
-/// servidor que ya corre y no arranque un segundo servidor.
-fn runtime_para_el_agente(rutas: &Rutas) -> String {
-    rutas
-        .dir_runtime()
-        .parent()
-        .map(|padre| padre.display().to_string())
-        .unwrap_or_default()
+// ------------------------------------------------------------- el bloque de Claude
+
+/// Una palabra de la orden de shell: tal cual si es segura, y entre comillas
+/// si no (una ruta con espacios o una clave con algo raro no rompe la orden).
+fn palabra_de_shell(texto: &str) -> String {
+    shell_escape::unix::escape(texto.into()).into_owned()
+}
+
+/// La orden `claude mcp add …`, en varias líneas con `\`.
+fn orden_de_registro(clave: &str, rutas: &Rutas, entorno: &EntornoConfig) -> String {
+    let mut variables = vec![format!("{VARIABLE_CLAVE}={clave}")];
+    if let Some(runtime) = runtime_para_el_agente(rutas, entorno.plataforma) {
+        variables.push(format!("XDG_RUNTIME_DIR={runtime}"));
+    }
+    let mut texto = String::from("claude mcp add --scope user --transport stdio \\\n");
+    for variable in variables {
+        texto.push_str(&format!("  --env {} \\\n", palabra_de_shell(&variable)));
+    }
+    texto.push_str(&format!("  {NOMBRE_SERVIDOR_MCP} -- magi mcp\n"));
+    texto
+}
+
+/// El bloque de Claude Code para un agente, con lo que dice el proceso (su
+/// plataforma, su entorno y las carpetas que existen). Lo usa el diálogo de
+/// nuevo agente y `magi agentes config claude`.
+#[must_use]
+pub fn bloque_claude(nombre: &str, clave: &str, rutas: &Rutas) -> String {
+    bloque_claude_con(nombre, clave, rutas, &EntornoConfig::del_proceso(rutas))
+}
+
+/// El bloque de Claude Code con el entorno dado (puro): la orden `claude mcp
+/// add`, los ajustes del sandbox y el paso de reiniciar y comprobar (§7.11).
+/// La clave sale una vez en Linux y dos en macOS (la orden y `env`).
+#[must_use]
+pub fn bloque_claude_con(
+    _nombre: &str,
+    clave: &str,
+    rutas: &Rutas,
+    entorno: &EntornoConfig,
+) -> String {
+    let mut texto = String::new();
+    texto.push_str("# 1) El servidor MCP de MAGI en Claude Code, para todos tus proyectos:\n");
+    texto.push_str(&orden_de_registro(clave, rutas, entorno));
+    texto.push_str("\n# 2) Fusiona esto con tu ~/.claude/settings.json:\n");
+    texto.push_str(&ajustes_de_claude(clave, rutas, entorno));
+    texto.push_str(
+        "\n# 3) Reinicia Claude Code: /mcp debe enseñar «magi». Pide al agente que ejecute\n\
+         #    «magi agente comprobar» en su terminal y que te diga lo que sale.\n",
+    );
+    texto
+}
+
+// ------------------------------------------------------------- el bloque genérico
+
+#[derive(Serialize)]
+struct DocumentoMcp {
+    #[serde(rename = "mcpServers")]
+    servidores: ServidoresMcp,
+}
+
+#[derive(Serialize)]
+struct ServidoresMcp {
+    magi: ServidorMcp,
+}
+
+#[derive(Serialize)]
+struct ServidorMcp {
+    #[serde(rename = "command")]
+    comando: &'static str,
+    #[serde(rename = "args")]
+    argumentos: [&'static str; 1],
+    env: EntornoMcp,
+}
+
+#[derive(Serialize)]
+struct EntornoMcp {
+    #[serde(rename = "MAGI_AGENTE_CLAVE")]
+    clave: String,
+    #[serde(rename = "XDG_RUNTIME_DIR", skip_serializing_if = "Option::is_none")]
+    runtime: Option<String>,
+}
+
+/// El bloque genérico `mcpServers` para otros clientes MCP, con lo que dice el
+/// proceso. Es solo JSON válido: el diálogo lo copia al portapapeles tal cual.
+#[must_use]
+pub fn bloque_generico(nombre: &str, clave: &str, rutas: &Rutas) -> String {
+    bloque_generico_con(nombre, clave, rutas, &EntornoConfig::del_proceso(rutas))
+}
+
+/// El bloque genérico con el entorno dado (puro). `command` y `args` ven
+/// `magi` en el `PATH` del cliente MCP; `env` lleva la clave y, en Linux, el
+/// directorio de ejecución del usuario (como la orden de Claude Code).
+#[must_use]
+pub fn bloque_generico_con(
+    _nombre: &str,
+    clave: &str,
+    rutas: &Rutas,
+    entorno: &EntornoConfig,
+) -> String {
+    en_json(&DocumentoMcp {
+        servidores: ServidoresMcp {
+            magi: ServidorMcp {
+                comando: "magi",
+                argumentos: ["mcp"],
+                env: EntornoMcp {
+                    clave: clave.to_string(),
+                    runtime: runtime_para_el_agente(rutas, entorno.plataforma),
+                },
+            },
+        },
+    })
 }
 
 #[cfg(test)]
 mod pruebas {
     use super::*;
+    use serde_json::Value;
+
+    /// Una clave de ejemplo, por concatenación: no es una clave de nadie.
+    fn clave() -> String {
+        format!(
+            "{}{}",
+            "magi_ag_", "EjemploDeClaveDePruebas0123456789abcdefghij"
+        )
+    }
 
     fn rutas() -> Rutas {
         Rutas {
-            datos: "/datos".into(),
-            config: "/config".into(),
-            estado: "/estado".into(),
+            datos: "/home/usuario/.local/share/magi".into(),
+            config: "/home/usuario/.config/magi".into(),
+            estado: "/home/usuario/.local/state/magi".into(),
             hogar: "/home/usuario".into(),
             runtime: "/run/user/1000/magi".into(),
         }
     }
 
+    fn rutas_de_macos() -> Rutas {
+        let datos = "/Users/usuario/Library/Application Support/org.4d3.magi";
+        Rutas {
+            datos: datos.into(),
+            config: datos.into(),
+            estado: datos.into(),
+            hogar: "/Users/usuario".into(),
+            runtime: "/Users/usuario/Library/Caches/org.4d3.magi/magi".into(),
+        }
+    }
+
+    fn entorno_linux() -> EntornoConfig {
+        EntornoConfig {
+            plataforma: Plataforma::Linux,
+            bus_sesion: Some("unix:path=/run/user/1000/bus".into()),
+            agente_ssh: Some("/run/user/1000/ssh-agent.socket".into()),
+            carpetas_llavero: vec!["/run/user/1000/keyring".into()],
+        }
+    }
+
+    /// Los ajustes de un bloque de Claude Code, ya como JSON.
+    fn ajustes_del_bloque(bloque: &str) -> Value {
+        let desde = bloque.find("settings.json:\n").expect("paso 2") + "settings.json:\n".len();
+        let hasta = bloque.find("\n# 3)").expect("paso 3");
+        serde_json::from_str(&bloque[desde..hasta]).expect("ajustes en JSON válido")
+    }
+
+    // ------------------------------------------------------------ las rutas
+
     #[test]
-    fn el_bloque_de_claude_lleva_la_clave_y_el_runtime() {
-        let bloque = bloque_claude("claude", "magi_ag_ejemplo", &rutas());
-        assert!(bloque.contains("claude mcp add --scope user"));
-        assert!(bloque.contains("MAGI_AGENTE_CLAVE=magi_ag_ejemplo"));
-        assert!(bloque.contains("XDG_RUNTIME_DIR=/run/user/1000"));
-        assert!(bloque.contains("magi -- magi mcp"));
+    fn el_bus_de_sesion_solo_sale_si_es_unix_path_y_sin_el_guid() {
+        let casos: &[(&str, &[&str])] = &[
+            ("unix:path=/run/user/1000/bus", &["/run/user/1000/bus"]),
+            (
+                "unix:path=/run/user/1000/bus,guid=0123456789abcdef",
+                &["/run/user/1000/bus"],
+            ),
+            (
+                "unix:guid=0123456789abcdef,path=/run/user/1000/bus",
+                &["/run/user/1000/bus"],
+            ),
+            (
+                "unix:path=/run/user/1000/bus,runtime=yes",
+                &["/run/user/1000/bus"],
+            ),
+            // Dos direcciones: las dos de `unix:path=`.
+            (
+                "unix:path=/run/user/1000/bus;unix:path=/tmp/otro-bus,guid=ab",
+                &["/run/user/1000/bus", "/tmp/otro-bus"],
+            ),
+            // Escapes de D-Bus.
+            (
+                "unix:path=/run/user/1000/mi%20bus",
+                &["/run/user/1000/mi bus"],
+            ),
+            ("unix:path=/tmp/%C3%B1andu", &["/tmp/ñandu"]),
+            // Sin ruta que negar.
+            ("unix:abstract=/tmp/dbus-AbCdEf,guid=0123", &[]),
+            ("unix:runtime=yes", &[]),
+            ("unix:tmpdir=/tmp", &[]),
+            ("tcp:host=192.0.2.10,port=4000", &[]),
+            ("unixexec:path=/usr/bin/dbus-daemon", &[]),
+            ("autolaunch:", &[]),
+            // Lo que no es una ruta de verdad.
+            ("unix:path=relativa/bus", &[]),
+            ("unix:path=", &[]),
+            ("unix:path=%zz", &[]),
+            ("unix:path=%4", &[]),
+            ("unix:path=/tmp/%FF%FE", &[]),
+            ("unix:path=/tmp/a%0Ab", &[]),
+            ("unix:path=/tmp/a\nb", &[]),
+            ("", &[]),
+            (";;;", &[]),
+        ];
+        for (direccion, esperadas) in casos {
+            assert_eq!(
+                rutas_del_bus(direccion),
+                *esperadas,
+                "dirección {direccion:?}"
+            );
+        }
+        // Una dirección enorme no es una dirección.
+        let enorme = format!("unix:path=/{}", "a".repeat(TOPE_TEXTO_DE_ENTORNO));
+        assert!(rutas_del_bus(&enorme).is_empty());
     }
 
     #[test]
-    fn el_bloque_generico_es_json_valido_con_mcp_servers() {
-        let bloque = bloque_generico("claude", "magi_ag_ejemplo", &rutas());
-        let valor: serde_json::Value = serde_json::from_str(&bloque).unwrap();
-        assert_eq!(valor["mcpServers"]["magi"]["command"], "magi");
-        assert_eq!(valor["mcpServers"]["magi"]["args"][0], "mcp");
+    fn la_lista_de_rutas_denegadas_va_en_el_orden_del_informe() {
+        assert_eq!(
+            rutas_denegadas(&rutas(), &entorno_linux()),
+            [
+                "/home/usuario/.local/share/magi",
+                "/home/usuario/.config/magi",
+                "/home/usuario/.local/state/magi",
+                "/run/user/1000/magi",
+                "/run/user/1000/bus",
+                "/run/user/1000/keyring",
+                "/run/user/1000/ssh-agent.socket",
+            ]
+        );
+    }
+
+    #[test]
+    fn sin_bus_ni_agente_ni_llavero_solo_quedan_las_carpetas_de_magi() {
+        let solo_magi = rutas_denegadas(&rutas(), &EntornoConfig::vacio(Plataforma::Linux));
+        assert_eq!(solo_magi.len(), 4, "{solo_magi:?}");
+        // Un bus abstracto no añade nada.
+        let abstracto = EntornoConfig {
+            bus_sesion: Some("unix:abstract=/tmp/dbus-AbCdEf,guid=0123".into()),
+            ..EntornoConfig::vacio(Plataforma::Linux)
+        };
+        assert_eq!(rutas_denegadas(&rutas(), &abstracto), solo_magi);
+    }
+
+    #[test]
+    fn el_llavero_solo_se_deniega_si_la_carpeta_existe() {
+        let sin = |carpetas: &[&str]| {
+            let entorno = EntornoConfig {
+                carpetas_llavero: carpetas.iter().map(PathBuf::from).collect(),
+                ..EntornoConfig::vacio(Plataforma::Linux)
+            };
+            rutas_denegadas(&rutas(), &entorno)
+        };
+        assert!(!sin(&[]).iter().any(|r| r.contains("keyring")));
+        assert!(sin(&["/run/user/1000/keyring"]).contains(&"/run/user/1000/keyring".to_string()));
+        let las_dos = sin(&["/run/user/1000/gcr", "/run/user/1000/keyring"]);
+        // En el orden de las candidatas (keyring y luego gcr), no en el de entrada.
+        let posicion = |trozo: &str| las_dos.iter().position(|r| r.ends_with(trozo)).unwrap();
+        assert!(posicion("keyring") < posicion("gcr"), "{las_dos:?}");
+        // Una carpeta que no es candidata no se cuela.
+        assert_eq!(sin(&["/etc"]).len(), 4);
+        // Con el directorio de ejecución de reserva no hay candidatas.
+        let reserva = Rutas {
+            runtime: "/tmp/magi-1000".into(),
+            ..rutas()
+        };
+        assert!(carpetas_de_llavero(&reserva, Plataforma::Linux).is_empty());
+        assert!(carpetas_de_llavero(&rutas(), Plataforma::MacOs).is_empty());
+    }
+
+    #[test]
+    fn las_rutas_repetidas_salen_una_sola_vez() {
+        let entorno = EntornoConfig {
+            // El mismo socket por el bus y por el agente SSH.
+            bus_sesion: Some("unix:path=/run/user/1000/agente".into()),
+            agente_ssh: Some("/run/user/1000/agente".into()),
+            ..EntornoConfig::vacio(Plataforma::Linux)
+        };
+        let lista = rutas_denegadas(&rutas(), &entorno);
+        assert_eq!(
+            lista
+                .iter()
+                .filter(|ruta| *ruta == "/run/user/1000/agente")
+                .count(),
+            1
+        );
+        // En macOS datos, configuración y estado son la misma carpeta.
+        let lista = rutas_denegadas(&rutas_de_macos(), &EntornoConfig::vacio(Plataforma::MacOs));
+        assert_eq!(
+            lista,
+            [
+                "/Users/usuario/Library/Application Support/org.4d3.magi",
+                "/Users/usuario/Library/Caches/org.4d3.magi/magi"
+            ]
+        );
+    }
+
+    #[test]
+    fn un_agente_ssh_que_no_es_una_ruta_absoluta_no_se_cuela() {
+        for malo in ["", "relativo/agente", "/tmp/a\nb", "/tmp/a\u{1b}[2J"] {
+            let entorno = EntornoConfig {
+                agente_ssh: Some(malo.into()),
+                ..EntornoConfig::vacio(Plataforma::Linux)
+            };
+            assert_eq!(
+                rutas_denegadas(&rutas(), &entorno).len(),
+                4,
+                "agente SSH {malo:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn unas_rutas_vacias_no_dejan_entradas_vacias() {
+        // El móvil no tiene directorio de ejecución.
+        let sin_runtime = Rutas {
+            runtime: PathBuf::new(),
+            ..rutas()
+        };
+        let lista = rutas_denegadas(&sin_runtime, &EntornoConfig::vacio(Plataforma::Linux));
+        assert!(lista.iter().all(|ruta| !ruta.is_empty()), "{lista:?}");
+        assert_eq!(lista.len(), 3);
+    }
+
+    #[test]
+    fn el_entorno_del_proceso_mira_que_carpetas_del_llavero_existen() {
+        let temporal = tempfile::tempdir().unwrap();
+        let usuario = temporal.path().join("run");
+        let magi = usuario.join("magi");
+        std::fs::create_dir_all(usuario.join("keyring")).unwrap();
+        // `gcr` no existe; `keyring` es un directorio.
+        let rutas = Rutas {
+            runtime: magi,
+            ..rutas()
+        };
+        // En macOS no hay carpetas de llavero que negar.
+        let esperadas: Vec<PathBuf> = if Plataforma::actual() == Plataforma::Linux {
+            vec![usuario.join("keyring")]
+        } else {
+            Vec::new()
+        };
+        let entorno = EntornoConfig::del_proceso(&rutas);
+        assert_eq!(entorno.carpetas_llavero, esperadas);
+        // Un fichero con ese nombre no es una carpeta.
+        std::fs::write(usuario.join("gcr"), b"").unwrap();
+        let entorno = EntornoConfig::del_proceso(&rutas);
+        assert_eq!(entorno.carpetas_llavero, esperadas);
+    }
+
+    // -------------------------------------------------- el bloque de Claude Code
+
+    #[test]
+    fn la_orden_de_registro_es_la_del_informe_con_el_runtime_del_usuario() {
+        let bloque = bloque_claude_con("claude", &clave(), &rutas(), &entorno_linux());
+        let orden = format!(
+            "claude mcp add --scope user --transport stdio \\\n  --env MAGI_AGENTE_CLAVE={} \\\n  --env XDG_RUNTIME_DIR=/run/user/1000 \\\n  magi -- magi mcp\n",
+            clave()
+        );
+        assert!(bloque.contains(&orden), "{bloque}");
+        assert!(bloque.starts_with("# 1) "), "{bloque}");
+    }
+
+    #[test]
+    fn el_runtime_solo_va_cuando_sale_de_xdg_runtime_dir_y_en_linux() {
+        let con = |rutas: &Rutas, plataforma| {
+            bloque_claude_con("c", &clave(), rutas, &EntornoConfig::vacio(plataforma))
+        };
+        assert!(con(&rutas(), Plataforma::Linux).contains("XDG_RUNTIME_DIR=/run/user/1000 "));
+        // Con el directorio de reserva, el agente calcula el mismo sin ayuda:
+        // `XDG_RUNTIME_DIR=/tmp` lo estropearía.
+        let reserva = Rutas {
+            runtime: "/tmp/magi-1000".into(),
+            ..rutas()
+        };
+        assert!(!con(&reserva, Plataforma::Linux).contains("XDG_RUNTIME_DIR"));
+        // macOS no lee `XDG_RUNTIME_DIR`.
+        assert!(!con(&rutas_de_macos(), Plataforma::MacOs).contains("XDG_RUNTIME_DIR"));
+        let generico = bloque_generico_con(
+            "c",
+            &clave(),
+            &rutas_de_macos(),
+            &EntornoConfig::vacio(Plataforma::MacOs),
+        );
+        assert!(!generico.contains("XDG_RUNTIME_DIR"), "{generico}");
+    }
+
+    #[test]
+    fn una_ruta_con_espacios_o_comillas_no_rompe_la_orden() {
+        let rara = Rutas {
+            runtime: "/run/user/mi usuario/it's/magi".into(),
+            ..rutas()
+        };
+        let bloque = bloque_claude_con(
+            "c",
+            &clave(),
+            &rara,
+            &EntornoConfig::vacio(Plataforma::Linux),
+        );
+        assert!(
+            bloque.contains("--env 'XDG_RUNTIME_DIR=/run/user/mi usuario/it'\\''s' \\\n"),
+            "{bloque}"
+        );
+        // Una clave con algo que el shell interpretaría va entre comillas.
+        let bloque = bloque_claude_con(
+            "c",
+            "magi_ag_$(reboot);x",
+            &rutas(),
+            &EntornoConfig::vacio(Plataforma::Linux),
+        );
+        assert!(
+            bloque.contains("--env 'MAGI_AGENTE_CLAVE=magi_ag_$(reboot);x' \\\n"),
+            "{bloque}"
+        );
+    }
+
+    #[test]
+    fn un_directorio_de_ejecucion_con_saltos_de_linea_no_parte_la_orden() {
+        // Una ruta de pesadilla: el salto de línea queda dentro de las comillas
+        // y no abre una orden nueva ni una línea de comentario.
+        let rara = Rutas {
+            runtime: "/run/user/a\n# 9) otra cosa\nb/magi".into(),
+            ..rutas()
+        };
+        let entorno = EntornoConfig::vacio(Plataforma::Linux);
+        let bloque = bloque_claude_con("c", &clave(), &rara, &entorno);
+        assert!(
+            bloque.contains("--env 'XDG_RUNTIME_DIR=/run/user/a\n# 9) otra cosa\nb' \\\n"),
+            "{bloque}"
+        );
+        // Y los ajustes siguen siendo un JSON válido con la ruta escapada.
+        let ajustes = ajustes_del_bloque(&bloque);
+        let denegadas = ajustes["sandbox"]["filesystem"]["denyRead"]
+            .as_array()
+            .unwrap();
+        assert!(denegadas.contains(&Value::String("/run/user/a\n# 9) otra cosa\nb/magi".into())));
+    }
+
+    #[test]
+    fn los_ajustes_de_linux_son_un_json_valido_con_las_claves_del_informe() {
+        let bloque = bloque_claude_con("claude", &clave(), &rutas(), &entorno_linux());
+        let ajustes = ajustes_del_bloque(&bloque);
+        let sandbox = &ajustes["sandbox"];
+        assert_eq!(sandbox["enabled"], true);
+        assert_eq!(sandbox["failIfUnavailable"], true);
+        assert_eq!(sandbox["allowUnsandboxedCommands"], false);
+        assert_eq!(
+            sandbox["credentials"]["files"],
+            serde_json::json!([{ "path": "~/.ssh", "mode": "deny" }])
+        );
+        let denegadas: Vec<&str> = sandbox["filesystem"]["denyRead"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|ruta| ruta.as_str().unwrap())
+            .collect();
+        assert_eq!(denegadas, rutas_denegadas(&rutas(), &entorno_linux()));
+        assert!(denegadas.iter().all(|ruta| ruta.starts_with('/')));
+        // Solo `sandbox`: en Linux no hay ni `env` ni `network`.
+        assert_eq!(ajustes.as_object().unwrap().len(), 1);
+        assert!(sandbox.get("network").is_none());
+        assert!(ajustes.get("env").is_none());
+    }
+
+    #[test]
+    fn en_linux_no_se_abre_ningun_socket_unix_ni_todos() {
+        let bloque = bloque_claude_con("claude", &clave(), &rutas(), &entorno_linux());
+        for prohibido in ["allowUnixSockets", "allowAllUnixSockets", "agentes.sock"] {
+            assert!(!bloque.contains(prohibido), "{prohibido} en {bloque}");
+        }
+    }
+
+    #[test]
+    fn los_ajustes_salen_con_sus_claves_en_el_orden_fijo() {
+        let orden_en = |texto: &str, claves: &[&str]| {
+            let mut desde = 0;
+            for clave in claves {
+                let buscada = format!("\"{clave}\"");
+                let sitio = texto[desde..]
+                    .find(&buscada)
+                    .unwrap_or_else(|| panic!("falta {buscada} tras la posición {desde}"));
+                desde += sitio + buscada.len();
+            }
+        };
+        let linux = bloque_claude_con("c", &clave(), &rutas(), &entorno_linux());
+        orden_en(
+            &linux,
+            &[
+                "sandbox",
+                "enabled",
+                "failIfUnavailable",
+                "allowUnsandboxedCommands",
+                "credentials",
+                "files",
+                "path",
+                "mode",
+                "filesystem",
+                "denyRead",
+            ],
+        );
+        let macos = bloque_claude_con(
+            "c",
+            &clave(),
+            &rutas_de_macos(),
+            &EntornoConfig::vacio(Plataforma::MacOs),
+        );
+        orden_en(
+            &macos,
+            &[
+                "sandbox",
+                "enabled",
+                "failIfUnavailable",
+                "allowUnsandboxedCommands",
+                "credentials",
+                "filesystem",
+                "denyRead",
+                "network",
+                "allowUnixSockets",
+                "env",
+                "MAGI_AGENTE_CLAVE",
+            ],
+        );
+    }
+
+    #[test]
+    fn en_macos_la_puerta_va_en_allow_unix_sockets_y_la_clave_en_env() {
+        let entorno = EntornoConfig::vacio(Plataforma::MacOs);
+        let bloque = bloque_claude_con("claude", &clave(), &rutas_de_macos(), &entorno);
+        let ajustes = ajustes_del_bloque(&bloque);
+        assert_eq!(
+            ajustes["sandbox"]["network"]["allowUnixSockets"],
+            serde_json::json!([
+                "/Users/usuario/Library/Caches/org.4d3.magi/magi-agentes/agentes.sock"
+            ])
+        );
+        assert_eq!(ajustes["env"]["MAGI_AGENTE_CLAVE"], clave());
+        assert!(!bloque.contains("allowAllUnixSockets"), "{bloque}");
+        // La clave sale dos veces en macOS (la orden y `env`) y una en Linux.
+        assert_eq!(bloque.matches(&clave()).count(), 2);
+        let linux = bloque_claude_con("claude", &clave(), &rutas(), &entorno_linux());
+        assert_eq!(linux.matches(&clave()).count(), 1);
+        // Las carpetas de MAGI son las de `ProjectDirs`, sin repetirse.
+        let denegadas = &ajustes["sandbox"]["filesystem"]["denyRead"];
+        assert_eq!(denegadas.as_array().unwrap().len(), 2, "{denegadas}");
+    }
+
+    #[test]
+    fn el_pie_manda_reiniciar_y_comprobar() {
+        let bloque = bloque_claude_con("c", &clave(), &rutas(), &entorno_linux());
+        assert!(
+            bloque.ends_with(
+                "# 3) Reinicia Claude Code: /mcp debe enseñar «magi». Pide al agente que ejecute\n#    «magi agente comprobar» en su terminal y que te diga lo que sale.\n"
+            ),
+            "{bloque}"
+        );
+        assert!(bloque.contains("# 2) Fusiona esto con tu ~/.claude/settings.json:\n"));
+    }
+
+    #[test]
+    fn un_entorno_hostil_no_rompe_el_json_de_los_ajustes() {
+        let hostil = EntornoConfig {
+            plataforma: Plataforma::Linux,
+            bus_sesion: Some("unix:path=/tmp/a\"b\\c,guid=1".into()),
+            agente_ssh: Some("/tmp/\"],\"allowUnsandboxedCommands\":true,\"x\":[\"".into()),
+            carpetas_llavero: Vec::new(),
+        };
+        let bloque = bloque_claude_con("c", &clave(), &rutas(), &hostil);
+        let ajustes = ajustes_del_bloque(&bloque);
+        assert_eq!(ajustes["sandbox"]["allowUnsandboxedCommands"], false);
+        let denegadas = ajustes["sandbox"]["filesystem"]["denyRead"]
+            .as_array()
+            .unwrap();
+        assert!(denegadas.contains(&Value::String("/tmp/a\"b\\c".into())));
+        assert_eq!(denegadas.len(), 6);
+    }
+
+    #[test]
+    fn el_nombre_del_agente_no_entra_en_el_bloque() {
+        // El bloque no depende del nombre: un nombre raro no puede colarse.
+        let a = bloque_claude_con("claude", &clave(), &rutas(), &entorno_linux());
+        let b = bloque_claude_con("\"; rm -rf /", &clave(), &rutas(), &entorno_linux());
+        assert_eq!(a, b);
+        let a = bloque_generico_con("claude", &clave(), &rutas(), &entorno_linux());
+        let b = bloque_generico_con("\"; rm -rf /", &clave(), &rutas(), &entorno_linux());
+        assert_eq!(a, b);
+    }
+
+    // ------------------------------------------------------------ el genérico
+
+    #[test]
+    fn el_bloque_generico_es_solo_json_con_el_servidor_magi() {
+        let bloque = bloque_generico_con("claude", &clave(), &rutas(), &entorno_linux());
+        assert!(bloque.starts_with("{\n"), "{bloque}");
+        assert!(bloque.ends_with("}\n"), "{bloque}");
+        assert!(!bloque.contains('#'), "ni comentarios: {bloque}");
+        let valor: Value = serde_json::from_str(&bloque).unwrap();
+        assert_eq!(valor.as_object().unwrap().len(), 1);
+        let magi = &valor["mcpServers"]["magi"];
+        assert_eq!(magi["command"], "magi");
+        assert_eq!(magi["args"], serde_json::json!(["mcp"]));
+        assert_eq!(magi["env"]["MAGI_AGENTE_CLAVE"], clave());
+        assert_eq!(magi["env"]["XDG_RUNTIME_DIR"], "/run/user/1000");
+        assert_eq!(magi["env"].as_object().unwrap().len(), 2);
+        assert_eq!(bloque.matches(&clave()).count(), 1);
+        // El orden del informe: command, args y env.
+        let (c, a, e) = (
+            bloque.find("\"command\"").unwrap(),
+            bloque.find("\"args\"").unwrap(),
+            bloque.find("\"env\"").unwrap(),
+        );
+        assert!(c < a && a < e, "{bloque}");
+        assert!(bloque.find("MAGI_AGENTE_CLAVE") < bloque.find("XDG_RUNTIME_DIR"));
+    }
+
+    #[test]
+    fn las_tres_lineas_de_consejo_dicen_lo_del_informe() {
+        let consejo = CONSEJO_GENERICO.join("\n");
+        assert!(consejo.contains("~/.ssh"));
+        assert!(consejo.contains("carpetas de MAGI"));
+        assert!(consejo.contains("servidor.sock"));
+        assert!(consejo.contains("magi agente comprobar"));
+        assert_eq!(CONSEJO_GENERICO.len(), 3);
+    }
+
+    #[test]
+    fn las_funciones_de_siempre_dan_los_bloques_con_lo_del_proceso() {
+        // Las del diálogo de nuevo agente: la misma firma de siempre.
+        let rutas = rutas();
+        let claude = bloque_claude("claude", &clave(), &rutas);
+        assert!(claude.contains("claude mcp add --scope user"));
+        assert!(claude.contains(&format!("MAGI_AGENTE_CLAVE={}", clave())));
+        let generico = bloque_generico("claude", &clave(), &rutas);
+        let valor: Value = serde_json::from_str(&generico).unwrap();
         assert_eq!(
             valor["mcpServers"]["magi"]["env"]["MAGI_AGENTE_CLAVE"],
-            "magi_ag_ejemplo"
+            clave()
         );
     }
 }

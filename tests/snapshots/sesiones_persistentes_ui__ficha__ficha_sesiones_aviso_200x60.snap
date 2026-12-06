@@ -36,16 +36,16 @@ source: tests/sesiones_persistentes_ui/ficha.rs
 │                                         [ ] Permitir que el host copie al portapapeles  (OSC 52; leerlo, nunca)                                                                                      │
 │                                         Espacio marca · Tab siguiente · Ctrl+S guardar                                                                                                               │
 │                                                                                                                                                                                                      │
+│                                        AGENTES                                                                                                                                                       │
+│                                         [ ] Nunca para agentes (etiqueta sin-agentes)                                                                                                                │
+│                                             ningún agente tiene permiso sobre este host                                                                                                              │
+│                                         Espacio marca · Tab siguiente · Ctrl+S guardar                                                                                                               │
+│                                                                                                                                                                                                      │
 │                                         TÚNELES                                                                                                       n nuevo                                        │
 │                                           aún no hay túneles: n para crear uno                                                                                                                       │
 │                                         COMPROBACIONES                                                                                                n nueva                                        │
 │                                           aún no hay comprobaciones propias: n para crear una                                                                                                        │
 │                                       ┌ SERVICIOS (systemd, una por línea) ──────────────────────┐┌ OPCIONES EXTRA (ssh_config, una por línea) ──────────────┐                                       │
-│                                       │                                                          ││                                                          │                                       │
-│                                       │                                                          ││                                                          │                                       │
-│                                       │                                                          ││                                                          │                                       │
-│                                       │                                                          ││                                                          │                                       │
-│                                       │                                                          ││                                                          │                                       │
 │                                       │                                                          ││                                                          │                                       │
 │                                       │                                                          ││                                                          │                                       │
 │                                       │                                                          ││                                                          │                                       │

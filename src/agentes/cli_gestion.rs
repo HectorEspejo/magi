@@ -15,8 +15,17 @@
 //!   (con 5 s de plazo) y anota `agentes_cortados` en REGISTRO cuando el efecto
 //!   ya se produjo. Sin servidor, o sin respuesta, los permisos se retiran
 //!   igual y lo dice.
+//! - **`magi agentes config claude|generica <nombre> [--si]`**: rehace la
+//!   clave del agente (tras confirmarlo en el terminal; `--si` no pregunta) y
+//!   escribe en la salida estándar el bloque de configuración para conectarlo
+//!   (informe §5.5 y §7.11, en `config_claude.rs`). La clave anterior deja de
+//!   valer al momento y la nueva solo sale dentro del bloque, por la salida
+//!   estándar: nunca por la de errores, ni al log, ni a REGISTRO (que anota
+//!   `agente_clave_cambiada` con el prefijo, cuando la clave ya está
+//!   cambiada). No habla con el servidor ni con la puerta, y tampoco lee
+//!   `MAGI_AGENTE_CLAVE`: la puerta recompara el hash en cada petición.
 //!
-//! Las dos órdenes hablan con el servidor por el socket de siempre
+//! `magi agentes` y `cortar` hablan con el servidor por el socket de siempre
 //! (`servidor.sock`, protocolo de las ventanas) y **nunca por la puerta de los
 //! agentes ni con la clave de ningún agente**: aunque `MAGI_AGENTE_CLAVE`
 //! esté en el entorno, ni se lee. Nada de lo que llega del servidor se pinta sin
@@ -30,6 +39,8 @@
 //! | `magi agentes` | 1 | No se pudo leer `magi.db`, o hay servidor y no se le pudo preguntar (otra versión, sin respuesta en 5 s) |
 //! | `magi agentes cortar` | 0 | Se retiraron los permisos (también si no había ninguno; si el servidor no respondió, lo dice en la salida de error) |
 //! | `magi agentes cortar` | 1 | No se pudieron retirar los permisos |
+//! | `magi agentes config …` | 0 | Se rehízo la clave y se escribió el bloque |
+//! | `magi agentes config …` | 1 | Cualquier otra cosa: nombre no válido, agente inexistente o retirado, sin terminal y sin `--si`, respuesta que no es «s», base de datos no disponible o no se pudo escribir el bloque (en este último caso la clave YA se rehízo y lo dice) |
 //!
 //! # Salida JSON de `magi agentes --json`
 //!
@@ -83,7 +94,7 @@ use std::collections::HashMap;
 use std::io::Write as _;
 use std::time::Duration;
 
-use clap::Subcommand;
+use clap::{Args, Subcommand};
 use serde::Serialize;
 use tokio::io::AsyncWriteExt as _;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
@@ -91,12 +102,16 @@ use tokio::net::UnixStream;
 use tokio::time::Instant;
 use tokio_stream::StreamExt as _;
 use tokio_util::codec::FramedRead;
+use zeroize::Zeroizing;
 
+use crate::agentes::claves::{self, ClaveGenerada};
+use crate::agentes::config_claude::{self, EntornoConfig, CONSEJO_GENERICO};
 use crate::agentes::peticiones::{InfoPeticionAgente, NecesidadSudo};
 use crate::agentes::protocolo::EstadoPeticion;
 use crate::almacen::agentes::{Agente, DestinoPermiso, PermisoAgente};
 use crate::app::agentes::es_marca_peligrosa;
 use crate::config::Rutas;
+use crate::llavero_cli::{Consola, ConsolaTerminal, ErrorEntrada};
 use crate::modelo::{Grupo, Host, ResultadoRegistro};
 use crate::protocolo::{
     self, LinesCodec, MensajeCliente, MensajeServidor, RANGO_AGENTES, VERSION_PROTOCOLO,
@@ -139,10 +154,73 @@ pub enum OrdenAgentes {
     /// salida 0 si retiró los permisos (aunque no hubiera ninguno), 1 si no
     /// pudo.
     Cortar,
-    // CONTRATO-S3-CONFIG: aquí se añade la subórden `config claude|generica
-    // <nombre> [--si]` (informe §5.5 y §7.11) como una variante más de este
-    // enum, con sus argumentos. Hay que completar el `match` de `ejecutar` y
-    // quitar este comentario.
+    /// Rehace la clave de un agente y escribe el bloque de configuración para
+    /// conectarlo.
+    ///
+    /// Es lo que da la vista Agentes (F11) al crear un agente o al rehacer su
+    /// clave con R, desde la línea de órdenes: la clave solo se ve una vez, así
+    /// que cada vez que la necesites se rehace. «claude» escribe la orden
+    /// «claude mcp add» y los ajustes del sandbox para ~/.claude/settings.json;
+    /// «generica» escribe el bloque «mcpServers» que entienden casi todos los
+    /// clientes MCP. MAGI no escribe la configuración de ninguna otra
+    /// aplicación: tú aplicas el bloque.
+    ///
+    /// Rehacer la clave es inmediato: la anterior deja de valer en su siguiente
+    /// petición, también para un agente que esté conectado ahora. Por eso
+    /// pregunta antes en el terminal («¿Seguir? [s/N]»); con --si no pregunta, y
+    /// sin terminal y sin --si no hace nada y sale con 1. La clave sale solo
+    /// dentro del bloque, por la salida estándar (si la rediriges a un fichero,
+    /// que no lo lea nadie más, y bórralo al aplicarlo): nunca por la salida de
+    /// errores, ni al log, ni al registro, que anota «agente_clave_cambiada» con
+    /// su prefijo. MAGI no guarda la clave y no se puede volver a ver.
+    ///
+    /// Códigos de salida: 0 si escribió el bloque; 1 en cualquier otro caso
+    /// (nombre no válido, agente inexistente o retirado, sin terminal y sin
+    /// --si, una respuesta que no es «s», la base de datos no disponible o no
+    /// se pudo escribir en la salida estándar; en este último caso la clave ya
+    /// se rehízo y lo dice).
+    Config {
+        #[command(subcommand)]
+        para: ParaConfig,
+    },
+}
+
+/// Para qué aplicación es el bloque de `magi agentes config`.
+#[derive(Debug, Clone, Subcommand, PartialEq, Eq)]
+pub enum ParaConfig {
+    /// Bloque para Claude Code: la orden «claude mcp add --scope user» y los
+    /// ajustes del sandbox para ~/.claude/settings.json.
+    ///
+    /// Los ajustes activan el sandbox sin arrancar sin él ni reintentar fuera, y
+    /// le niegan ~/.ssh, las carpetas de MAGI, el bus de sesión, las carpetas
+    /// de control del llavero que existan y el agente SSH. En Linux no se abre
+    /// ningún socket Unix: el agente usa MCP. En macOS se añade la puerta de
+    /// los agentes a «allowUnixSockets» y la clave a «env», para que «magi
+    /// agente» funcione dentro. Después de aplicarlo, reinicia Claude Code y
+    /// pide al agente que ejecute «magi agente comprobar».
+    Claude(ArgumentosConfig),
+    /// Bloque «mcpServers» genérico para otros clientes MCP.
+    ///
+    /// Por la salida estándar sale solo el JSON (redirigible a un fichero); los
+    /// tres consejos de aislamiento (que el agente no lea ~/.ssh ni las
+    /// carpetas de MAGI ni llegue al socket de siempre, y que lo compruebe con
+    /// «magi agente comprobar») salen por la salida de errores.
+    Generica(ArgumentosConfig),
+}
+
+/// Los argumentos de `magi agentes config claude|generica`.
+#[derive(Debug, Clone, Args, PartialEq, Eq)]
+pub struct ArgumentosConfig {
+    /// Nombre del agente: el que enseña «magi agentes» (de 1 a 32 caracteres:
+    /// letras minúsculas sin acentos, cifras y guiones).
+    #[arg(value_name = "NOMBRE")]
+    pub nombre: String,
+    /// No preguntar: rehace la clave sin pedir confirmación.
+    ///
+    /// Sin esta opción la orden pregunta en el terminal; sin terminal no hace
+    /// nada.
+    #[arg(long)]
+    pub si: bool,
 }
 
 // ------------------------------------------------------------------ el modelo
@@ -1013,7 +1091,10 @@ pub async fn ejecutar(
     match orden {
         None => listar(rutas, json_pedido).await,
         Some(OrdenAgentes::Cortar) => Ok(cortar(rutas).await),
-        // CONTRATO-S3-CONFIG: aquí va `Some(OrdenAgentes::Config { .. })`.
+        // Sin red: solo la base de datos y el terminal. Lo que espera a la
+        // persona (la respuesta) bloquea este hilo, y no hay nada más que
+        // atender.
+        Some(OrdenAgentes::Config { para }) => Ok(escribir_config(rutas, &para)),
     }
 }
 
@@ -1080,6 +1161,254 @@ async fn cortar(rutas: &Rutas) -> i32 {
         let _ = almacen.cerrar();
     }
     i32::from(retirados.is_err())
+}
+
+// ----------------------------------------------------------------- la config
+
+/// ¿Es una respuesta afirmativa a «¿Seguir? [s/N]»? Solo «s», «si» y «sí», sin
+/// importar mayúsculas ni espacios alrededor. Cualquier otra cosa, incluida la
+/// línea vacía (la «N» mayúscula del aviso), es que no.
+fn es_afirmativa(respuesta: &str) -> bool {
+    matches!(respuesta.trim().to_lowercase().as_str(), "s" | "si" | "sí")
+}
+
+/// Un nombre que llega de fuera, listo para un mensaje: saneado y recortado
+/// (puede ser cualquier cosa que alguien haya escrito en la línea de órdenes).
+fn nombre_para_mensaje(nombre: &str) -> String {
+    recortar(&limpio(nombre), 40)
+}
+
+/// La salida estándar como un `File` sobre un duplicado de su descriptor, y
+/// solo si se puede escribir en ella. La `Stdout` de Rust da por buena (en
+/// silencio) cualquier escritura que falle con «descriptor no válido»: una
+/// salida abierta solo para leer (`1<&0`) se tragaría la clave sin ningún error,
+/// y la clave no se vuelve a ver. Con el `File` el fallo es real, y mirar el
+/// modo de acceso antes evita rehacer la clave para nada.
+fn salida_estandar() -> Result<std::fs::File, String> {
+    use nix::fcntl::{fcntl, FcntlArg, OFlag};
+    use std::os::fd::{AsFd as _, AsRawFd as _};
+
+    let duplicado = std::io::stdout()
+        .as_fd()
+        .try_clone_to_owned()
+        .map_err(|error| format!("la salida estándar no está abierta ({error})"))?;
+    let banderas = fcntl(duplicado.as_raw_fd(), FcntlArg::F_GETFL)
+        .map_err(|error| format!("no se pudo mirar la salida estándar ({error})"))?;
+    if OFlag::from_bits_truncate(banderas) & OFlag::O_ACCMODE == OFlag::O_RDONLY {
+        return Err("la salida estándar no está abierta para escribir".to_string());
+    }
+    Ok(std::fs::File::from(duplicado))
+}
+
+/// `magi agentes config claude|generica <nombre> [--si]` con el terminal, la
+/// salida estándar, el entorno y el generador de claves del proceso.
+fn escribir_config(rutas: &Rutas, para: &ParaConfig) -> i32 {
+    let mut consola = ConsolaTerminal;
+    // Antes de rehacer nada: una clave que no tiene dónde salir no se rehace.
+    let mut salida = match salida_estandar() {
+        Ok(salida) => salida,
+        Err(motivo) => {
+            consola.avisar(&format!(
+                "no se puede escribir el bloque: {motivo}. No se ha cambiado nada"
+            ));
+            return 1;
+        }
+    };
+    let entorno = EntornoConfig::del_proceso(rutas);
+    config_con(
+        rutas,
+        para,
+        &entorno,
+        &mut consola,
+        &mut salida,
+        &claves::generar,
+    )
+}
+
+/// El corazón de `magi agentes config`, con todo lo de fuera inyectado para
+/// probarlo sin un terminal de verdad: la `consola` (la pregunta, por la
+/// salida de errores, y los avisos), la `salida` donde va el bloque (la
+/// estándar, que puede estar redirigida a un fichero), el `entorno` de la
+/// plataforma y el `generador` de claves. Devuelve el código de salida: 0 si
+/// escribió el bloque, 1 en cualquier otro caso.
+///
+/// El orden, que importa:
+///
+/// 1. El nombre se valida antes de abrir nada, y la ficha se busca en la base
+///    (sin crearla si no existe): inexistente o retirada, error sin tocar nada.
+/// 2. Sin `--si`, se pregunta en el terminal; sin terminal, es un error de uso
+///    y no se cambia nada. Solo «s» o «si» siguen adelante.
+/// 3. Se genera la clave y se cambia en una transacción, por el `id` de la
+///    ficha que se miró antes de preguntar: si entre tanto se retiró, no se
+///    cambia nada. Si falla, no hay clave nueva ni se dice que la haya.
+/// 4. Con la clave ya cambiada, se anota `agente_clave_cambiada` en REGISTRO
+///    (solo el prefijo, nunca la clave ni su huella). Si no se puede anotar, se
+///    avisa y se sigue: la clave ya cambió y hay que entregarla.
+/// 5. El bloque, con la clave, sale por `salida` y nada más que por ahí. Si no
+///    se puede escribir, la clave YA cambió: se dice con todas las letras, y se
+///    sale con 1.
+pub fn config_con(
+    rutas: &Rutas,
+    para: &ParaConfig,
+    entorno: &EntornoConfig,
+    consola: &mut dyn Consola,
+    salida: &mut dyn std::io::Write,
+    generador: &dyn Fn() -> Result<ClaveGenerada, String>,
+) -> i32 {
+    let (generica, argumentos) = match para {
+        ParaConfig::Claude(argumentos) => (false, argumentos),
+        ParaConfig::Generica(argumentos) => (true, argumentos),
+    };
+    let nombre = argumentos.nombre.as_str();
+    let visible = nombre_para_mensaje(nombre);
+
+    // (1) El nombre y la ficha.
+    if let Err(error) = crate::almacen::agentes::validar_nombre(nombre) {
+        consola.avisar(&format!(
+            "«{visible}» no es un nombre de agente válido: {}",
+            limpio(&error.to_string())
+        ));
+        return 1;
+    }
+    let base = rutas.base_datos();
+    if !base.exists() {
+        // Sin base de datos no hay agentes; abrirla la crearía.
+        consola.avisar(&format!(
+            "no hay ningún agente llamado «{visible}»: todavía no hay ninguna ficha. Crea uno desde la TUI (F11, n)"
+        ));
+        return 1;
+    }
+    let almacen = match crate::almacen::abrir(&base) {
+        Ok(almacen) => almacen,
+        Err(error) => {
+            consola.avisar(&format!(
+                "no se pudo abrir la base de datos: {}",
+                limpio(&format!("{error:#}"))
+            ));
+            return 1;
+        }
+    };
+    let ficha = match almacen.agente_por_nombre(nombre) {
+        Ok(Some(ficha)) => ficha,
+        Ok(None) => {
+            consola.avisar(&format!(
+                "no hay ningún agente llamado «{visible}»: «magi agentes» enseña los que hay"
+            ));
+            return 1;
+        }
+        Err(error) => {
+            consola.avisar(&format!(
+                "no se pudo leer la ficha de «{visible}»: {}",
+                limpio(&format!("{error:#}"))
+            ));
+            return 1;
+        }
+    };
+    if ficha.esta_retirada() {
+        consola.avisar(&format!(
+            "«{visible}» está retirado: su ficha no se reactiva y no se le rehace la clave. Crea otro agente desde la TUI (F11, n)"
+        ));
+        return 1;
+    }
+
+    // (2) La confirmación.
+    if !argumentos.si {
+        if !consola.es_interactiva() {
+            consola.avisar(&format!(
+                "esto rehace la clave de «{visible}» y la anterior deja de valer al momento: hay que confirmarlo y aquí no hay un terminal con el que preguntar. No se ha cambiado nada. Repite la orden con --si para rehacerla sin preguntar"
+            ));
+            return 1;
+        }
+        let pregunta = format!(
+            "Esto rehace la clave de «{visible}»: la anterior deja de valer al momento. ¿Seguir? [s/N] "
+        );
+        match consola.leer_linea(&pregunta) {
+            Ok(respuesta) if es_afirmativa(&respuesta) => {}
+            Ok(_) | Err(ErrorEntrada::Cancelada) => {
+                consola.avisar("Cancelado: no se ha cambiado nada.");
+                return 1;
+            }
+            Err(ErrorEntrada::Terminal(motivo)) => {
+                consola.avisar(&format!(
+                    "no se pudo leer la respuesta ({}): no se ha cambiado nada",
+                    limpio(&motivo)
+                ));
+                return 1;
+            }
+        }
+    }
+
+    // (3) La clave nueva, en la base.
+    let nueva = match generador() {
+        Ok(nueva) => nueva,
+        Err(motivo) => {
+            consola.avisar(&format!(
+                "no se pudo generar la clave: {}. No se ha cambiado nada",
+                limpio(&motivo)
+            ));
+            return 1;
+        }
+    };
+    match almacen.cambiar_clave_agente(ficha.id, &nueva.hash, &nueva.prefijo) {
+        Ok(true) => {}
+        Ok(false) => {
+            consola.avisar(&format!(
+                "«{visible}» se ha retirado mientras tanto: no se ha cambiado nada"
+            ));
+            return 1;
+        }
+        Err(error) => {
+            consola.avisar(&format!(
+                "no se pudo cambiar la clave de «{visible}»: {}. No se ha cambiado nada",
+                limpio(&format!("{error:#}"))
+            ));
+            return 1;
+        }
+    }
+
+    // (4) REGISTRO, con el efecto ya producido y sin la clave.
+    if let Err(error) = registro::anotar(
+        almacen.conexion(),
+        registro::AGENTE_CLAVE_CAMBIADA,
+        None,
+        None,
+        &format!("{} · clave nueva {}", ficha.nombre, nueva.prefijo),
+        ResultadoRegistro::Ok,
+    ) {
+        consola.avisar(&format!(
+            "la clave ya está cambiada, pero no se pudo anotar en el registro: {}",
+            limpio(&format!("{error:#}"))
+        ));
+    }
+    // El punto de control del WAL es un lujo: no retrasa ni estropea nada.
+    let _ = almacen.cerrar();
+
+    // (5) El bloque, con la clave, solo por la salida estándar.
+    let bloque = Zeroizing::new(if generica {
+        config_claude::bloque_generico_con(&ficha.nombre, &nueva.clave, rutas, entorno)
+    } else {
+        config_claude::bloque_claude_con(&ficha.nombre, &nueva.clave, rutas, entorno)
+    });
+    if let Err(error) = salida
+        .write_all(bloque.as_bytes())
+        .and_then(|()| salida.flush())
+    {
+        consola.avisar(&format!(
+            "la clave de «{visible}» YA se ha rehecho (la anterior ya no vale) pero no se pudo escribir el bloque en la salida estándar: {}. La clave nueva no se ha guardado en ningún sitio: repite la orden para rehacerla otra vez",
+            limpio(&error.to_string())
+        ));
+        return 1;
+    }
+    if generica {
+        for linea in CONSEJO_GENERICO {
+            consola.avisar(linea);
+        }
+    }
+    consola.avisar(&format!(
+        "Clave de «{visible}» rehecha ({}…): la anterior ya no vale. MAGI no guarda la clave y no se puede volver a ver: guarda este bloque",
+        nueva.prefijo
+    ));
+    0
 }
 
 #[cfg(test)]
@@ -1584,5 +1913,326 @@ mod pruebas {
         assert_eq!(recortar("abc", 3), "abc");
         assert_eq!(recortar("abcdef", 4), "abc…");
         assert_eq!(recortar("ñandú largo", 5).chars().count(), 5);
+    }
+
+    // ------------------------------------------------------------- config
+
+    #[derive(clap::Parser)]
+    struct Analizador {
+        #[command(subcommand)]
+        orden: OrdenAgentes,
+    }
+
+    fn analizar(argumentos: &[&str]) -> Result<OrdenAgentes, clap::Error> {
+        use clap::Parser as _;
+        Analizador::try_parse_from(std::iter::once("agentes").chain(argumentos.iter().copied()))
+            .map(|analizador| analizador.orden)
+    }
+
+    fn config_de(argumentos: &[&str]) -> (bool, ArgumentosConfig) {
+        match analizar(argumentos).expect("la orden se entiende") {
+            OrdenAgentes::Config {
+                para: ParaConfig::Claude(a),
+            } => (false, a),
+            OrdenAgentes::Config {
+                para: ParaConfig::Generica(a),
+            } => (true, a),
+            otra => panic!("no es config: {otra:?}"),
+        }
+    }
+
+    #[test]
+    fn config_se_analiza_con_su_destino_su_nombre_y_el_si() {
+        let (generica, argumentos) = config_de(&["config", "claude", "web-01"]);
+        assert!(!generica);
+        assert_eq!(argumentos.nombre, "web-01");
+        assert!(!argumentos.si);
+        let (generica, argumentos) = config_de(&["config", "generica", "otro", "--si"]);
+        assert!(generica);
+        assert_eq!((argumentos.nombre.as_str(), argumentos.si), ("otro", true));
+        // `--si` también antes del nombre.
+        let (_, argumentos) = config_de(&["config", "claude", "--si", "otro"]);
+        assert_eq!((argumentos.nombre.as_str(), argumentos.si), ("otro", true));
+        // `cortar` sigue siendo `cortar`.
+        assert_eq!(analizar(&["cortar"]).unwrap(), OrdenAgentes::Cortar);
+    }
+
+    #[test]
+    fn config_rechaza_lo_que_le_falta_o_le_sobra() {
+        for mala in [
+            &["config"][..],
+            &["config", "claude"],
+            &["config", "generica"],
+            &["config", "otra", "x"],
+            &["config", "claude", "a", "b"],
+            &["config", "claude", "x", "--yes"],
+            &["config", "claude", "x", "--si=1"],
+        ] {
+            assert!(analizar(mala).is_err(), "{mala:?} no debería entenderse");
+        }
+    }
+
+    #[test]
+    fn la_ayuda_de_config_esta_en_castellano_y_dice_lo_importante() {
+        use clap::CommandFactory as _;
+        let mut orden = Analizador::command();
+        let ayuda = |orden: &mut clap::Command, camino: &[&str]| {
+            let mut actual = orden.clone();
+            for nombre in camino {
+                actual = actual
+                    .find_subcommand(nombre)
+                    .unwrap_or_else(|| panic!("falta la subórden {nombre}"))
+                    .clone();
+            }
+            actual.render_long_help().to_string()
+        };
+        let config = ayuda(&mut orden, &["config"]);
+        for debe in [
+            "Rehace la clave",
+            "la anterior deja de valer",
+            "--si",
+            "agente_clave_cambiada",
+            "Códigos de salida",
+            "claude",
+            "generica",
+        ] {
+            assert!(config.contains(debe), "falta «{debe}» en:\n{config}");
+        }
+        let claude = ayuda(&mut orden, &["config", "claude"]);
+        assert!(claude.contains("claude mcp add"), "{claude}");
+        assert!(claude.contains("NOMBRE"), "{claude}");
+        assert!(claude.contains("No preguntar"), "{claude}");
+        let generica = ayuda(&mut orden, &["config", "generica"]);
+        assert!(generica.contains("mcpServers"), "{generica}");
+        assert!(generica.contains("salida de errores"), "{generica}");
+    }
+
+    #[test]
+    fn solo_s_y_si_son_un_si() {
+        for si in [
+            "s", "S", "si", "SI", "Si", " sí ", "s\n", "sí\r\n", "\tsi\n",
+        ] {
+            assert!(es_afirmativa(si), "{si:?}");
+        }
+        for no in [
+            "",
+            "\n",
+            "n",
+            "N",
+            "no",
+            "No",
+            "y",
+            "yes",
+            "sii",
+            "s s",
+            "ss",
+            "sí, claro",
+            "1",
+            "claro",
+            "s\u{200b}",
+            "\u{1b}s",
+        ] {
+            assert!(!es_afirmativa(no), "{no:?}");
+        }
+    }
+
+    #[test]
+    fn un_nombre_hostil_sale_saneado_y_corto_en_los_mensajes() {
+        let visible = nombre_para_mensaje("a\u{1b}[2J\u{202E}b\n");
+        assert!(!visible.contains('\u{1b}') && !visible.contains('\u{202E}'));
+        assert!(!visible.contains('\n'));
+        assert_eq!(nombre_para_mensaje(&"x".repeat(5000)).chars().count(), 40);
+    }
+
+    /// Una consola de pruebas: responde con lo que se le da y apunta lo que se
+    /// le dice.
+    struct ConsolaDePrueba {
+        interactiva: bool,
+        respuestas: std::collections::VecDeque<Result<String, ErrorEntrada>>,
+        preguntas: Vec<String>,
+        avisos: Vec<String>,
+    }
+
+    impl ConsolaDePrueba {
+        fn nueva(interactiva: bool, respuestas: Vec<Result<String, ErrorEntrada>>) -> Self {
+            Self {
+                interactiva,
+                respuestas: respuestas.into(),
+                preguntas: Vec::new(),
+                avisos: Vec::new(),
+            }
+        }
+    }
+
+    impl Consola for ConsolaDePrueba {
+        fn es_interactiva(&self) -> bool {
+            self.interactiva
+        }
+        fn leer_oculto(&mut self, _: &str) -> Result<Zeroizing<String>, ErrorEntrada> {
+            Err(ErrorEntrada::Cancelada)
+        }
+        fn leer_linea(&mut self, pregunta: &str) -> Result<String, ErrorEntrada> {
+            self.preguntas.push(pregunta.to_string());
+            self.respuestas
+                .pop_front()
+                .unwrap_or(Err(ErrorEntrada::Cancelada))
+        }
+        fn decir(&mut self, _: &str) {
+            panic!("config no usa `decir`: la clave solo sale por la salida estándar");
+        }
+        fn avisar(&mut self, texto: &str) {
+            self.avisos.push(texto.to_string());
+        }
+    }
+
+    /// Un entorno aislado con la ficha `claude` sembrada. Devuelve la clave
+    /// sembrada.
+    fn montar() -> (tempfile::TempDir, Rutas, String) {
+        let temporal = tempfile::tempdir().unwrap();
+        let raiz = temporal.path();
+        let rutas = Rutas {
+            datos: raiz.join("datos"),
+            config: raiz.join("config"),
+            estado: raiz.join("estado"),
+            hogar: raiz.join("hogar"),
+            runtime: raiz.join("run").join("magi"),
+        };
+        let almacen = crate::almacen::abrir(&rutas.base_datos()).unwrap();
+        let sembrada = claves::generar().unwrap();
+        almacen
+            .crear_agente("claude", "", &sembrada.hash, &sembrada.prefijo)
+            .unwrap();
+        almacen.cerrar().unwrap();
+        (temporal, rutas, sembrada.hash.clone())
+    }
+
+    fn hash_guardado(rutas: &Rutas) -> String {
+        let almacen = crate::almacen::abrir(&rutas.base_datos()).unwrap();
+        let hash = almacen
+            .agente_por_nombre("claude")
+            .unwrap()
+            .unwrap()
+            .clave_hash;
+        almacen.cerrar().unwrap();
+        hash
+    }
+
+    fn orden_claude(si: bool) -> ParaConfig {
+        ParaConfig::Claude(ArgumentosConfig {
+            nombre: "claude".into(),
+            si,
+        })
+    }
+
+    #[test]
+    fn config_con_si_rehace_la_clave_y_solo_la_da_por_la_salida() {
+        let (_temporal, rutas, hash_viejo) = montar();
+        let mut consola = ConsolaDePrueba::nueva(false, vec![]);
+        let mut salida = Vec::new();
+        let codigo = config_con(
+            &rutas,
+            &orden_claude(true),
+            &EntornoConfig::vacio(config_claude::Plataforma::Linux),
+            &mut consola,
+            &mut salida,
+            &claves::generar,
+        );
+        assert_eq!(codigo, 0, "{:?}", consola.avisos);
+        let bloque = String::from_utf8(salida).unwrap();
+        let clave_nueva = bloque
+            .split(['=', ' ', '\n'])
+            .find(|trozo| claves::tiene_formato(trozo))
+            .expect("la clave nueva sale en el bloque")
+            .to_string();
+        assert_eq!(hash_guardado(&rutas), claves::hash_de(&clave_nueva));
+        assert_ne!(hash_guardado(&rutas), hash_viejo);
+        assert!(consola.preguntas.is_empty(), "con --si no se pregunta");
+        let avisos = consola.avisos.join("\n");
+        assert!(!avisos.contains(&clave_nueva), "{avisos}");
+        assert!(avisos.contains("rehecha"), "{avisos}");
+    }
+
+    #[test]
+    fn config_con_pregunta_y_solo_una_s_o_un_si_siguen_adelante() {
+        for (respuesta, sigue) in [
+            (Ok("s\n".to_string()), true),
+            (Ok("SI\n".to_string()), true),
+            (Ok("\n".to_string()), false),
+            (Ok("n\n".to_string()), false),
+            (Ok("no\n".to_string()), false),
+            (Ok("quizá\n".to_string()), false),
+            (Err(ErrorEntrada::Cancelada), false),
+            (Err(ErrorEntrada::Terminal("roto".into())), false),
+        ] {
+            let (_temporal, rutas, hash_viejo) = montar();
+            let mut consola = ConsolaDePrueba::nueva(true, vec![respuesta.clone()]);
+            let mut salida = Vec::new();
+            let codigo = config_con(
+                &rutas,
+                &orden_claude(false),
+                &EntornoConfig::vacio(config_claude::Plataforma::Linux),
+                &mut consola,
+                &mut salida,
+                &claves::generar,
+            );
+            assert_eq!(consola.preguntas.len(), 1, "{respuesta:?}");
+            assert!(
+                consola.preguntas[0].contains("«claude»")
+                    && consola.preguntas[0].contains("[s/N]")
+                    && consola.preguntas[0].contains("deja de valer"),
+                "{:?}",
+                consola.preguntas
+            );
+            if sigue {
+                assert_eq!(codigo, 0, "{respuesta:?}");
+                assert_ne!(hash_guardado(&rutas), hash_viejo);
+                assert!(!salida.is_empty());
+            } else {
+                assert_eq!(codigo, 1, "{respuesta:?}");
+                assert_eq!(hash_guardado(&rutas), hash_viejo, "{respuesta:?}");
+                assert!(salida.is_empty(), "sin clave nueva no sale ningún bloque");
+            }
+        }
+    }
+
+    #[test]
+    fn config_con_sin_terminal_y_sin_si_no_pregunta_ni_cambia_nada() {
+        let (_temporal, rutas, hash_viejo) = montar();
+        let mut consola = ConsolaDePrueba::nueva(false, vec![Ok("s\n".into())]);
+        let mut salida = Vec::new();
+        let codigo = config_con(
+            &rutas,
+            &orden_claude(false),
+            &EntornoConfig::vacio(config_claude::Plataforma::Linux),
+            &mut consola,
+            &mut salida,
+            &claves::generar,
+        );
+        assert_eq!(codigo, 1);
+        assert!(consola.preguntas.is_empty());
+        assert!(salida.is_empty());
+        assert_eq!(hash_guardado(&rutas), hash_viejo);
+        let avisos = consola.avisos.join("\n");
+        assert!(avisos.contains("--si"), "{avisos}");
+        assert!(avisos.contains("No se ha cambiado nada"), "{avisos}");
+    }
+
+    #[test]
+    fn config_con_un_fallo_del_generador_no_cambia_nada() {
+        let (_temporal, rutas, hash_viejo) = montar();
+        let mut consola = ConsolaDePrueba::nueva(false, vec![]);
+        let mut salida = Vec::new();
+        let codigo = config_con(
+            &rutas,
+            &orden_claude(true),
+            &EntornoConfig::vacio(config_claude::Plataforma::Linux),
+            &mut consola,
+            &mut salida,
+            &|| Err("sin aleatoriedad".to_string()),
+        );
+        assert_eq!(codigo, 1);
+        assert!(salida.is_empty());
+        assert_eq!(hash_guardado(&rutas), hash_viejo);
+        assert!(consola.avisos.join("\n").contains("sin aleatoriedad"));
     }
 }

@@ -191,6 +191,44 @@ pub fn salida_para_agente_con_contexto(
     despues: &[u8],
     tope_kib: usize,
 ) -> SalidaParaAgente {
+    armar_salida(host, origen, antes, bytes, despues, tope_kib, (0, 0))
+}
+
+/// Lo mismo que [`salida_para_agente`] para un texto que su autor ya saneó y
+/// tapó en parte (el listado de un directorio sanea cada nombre por su cuenta):
+/// `tapados_extra` y `neutralizados_extra` son lo que ya sustituyó, y se suman a
+/// lo que cuenta aquí, tanto en la línea de resumen del texto como en los campos
+/// devueltos, para que el texto y los datos digan lo mismo.
+pub fn salida_para_agente_con_extras(
+    host: &str,
+    origen: Origen,
+    bytes: &[u8],
+    tope_kib: usize,
+    tapados_extra: usize,
+    neutralizados_extra: usize,
+) -> SalidaParaAgente {
+    armar_salida(
+        host,
+        origen,
+        &[],
+        bytes,
+        &[],
+        tope_kib,
+        (tapados_extra, neutralizados_extra),
+    )
+}
+
+/// El cuerpo de las dos anteriores. `extras` son los tapados y los neutralizados
+/// que ya hizo quien llama.
+fn armar_salida(
+    host: &str,
+    origen: Origen,
+    antes: &[u8],
+    bytes: &[u8],
+    despues: &[u8],
+    tope_kib: usize,
+    extras: (usize, usize),
+) -> SalidaParaAgente {
     let recibidos = bytes.len();
 
     // 1. Captura.
@@ -205,7 +243,7 @@ pub fn salida_para_agente_con_contexto(
             .saturating_add(saneado.controles)
             .saturating_mul(100)
             > captura.len().saturating_mul(PORCENTAJE_BINARIO);
-    let neutralizados = saneado.neutralizados;
+    let neutralizados = saneado.neutralizados.saturating_add(extras.1);
 
     // 3. Tapado, antes de recortar, con el contexto saneado igual que el tramo.
     let contexto_antes = antes
@@ -222,6 +260,7 @@ pub fn salida_para_agente_con_contexto(
     };
     let tapado = tapar_con_contexto(&contexto_antes, &saneado.texto, &contexto_despues);
     drop(saneado);
+    let tapados = tapado.tapados.saturating_add(extras.0);
     let texto = tapado.texto;
 
     // 4. Topes.
@@ -244,7 +283,7 @@ pub fn salida_para_agente_con_contexto(
         } else {
             format!("{recortado} bytes")
         },
-        tapado.tapados,
+        tapados,
         if binario { "sí" } else { "no" },
     );
     let apertura = format!(
@@ -266,7 +305,7 @@ pub fn salida_para_agente_con_contexto(
         texto,
         bytes: recibidos,
         truncado: recortado > 0,
-        tapados: tapado.tapados,
+        tapados,
         neutralizados,
         binario,
     }
@@ -2192,5 +2231,34 @@ mod pruebas {
         assert!(s.truncado);
         assert!(!s.binario);
         assert_eq!(s.tapados, 0);
+    }
+
+    #[test]
+    fn lo_que_ya_tapo_quien_llama_se_suma_al_resumen_y_a_los_campos() {
+        let salida =
+            salida_para_agente_con_extras("web-01", Origen::Directorio, b"notas.txt", 16, 2, 3);
+        assert_eq!(salida.tapados, 2);
+        assert_eq!(salida.neutralizados, 3);
+        assert!(
+            salida
+                .texto
+                .contains("tapados: 2; neutralizados: 3; binario: no"),
+            "{}",
+            salida.texto
+        );
+        // Sin extras es lo de siempre.
+        let normal = salida_para_agente("web-01", Origen::Directorio, b"notas.txt", 16);
+        assert_eq!((normal.tapados, normal.neutralizados), (0, 0));
+        assert!(normal.texto.contains("tapados: 0; neutralizados: 0"));
+        // Los extras se suman a lo que cuenta la propia salida.
+        let token = ["ghp_", &"a1B2".repeat(9)].concat();
+        let con_token =
+            salida_para_agente_con_extras("web-01", Origen::Directorio, token.as_bytes(), 16, 1, 0);
+        assert_eq!(con_token.tapados, 2, "{}", con_token.texto);
+        assert!(
+            con_token.texto.contains("tapados: 2;"),
+            "{}",
+            con_token.texto
+        );
     }
 }
