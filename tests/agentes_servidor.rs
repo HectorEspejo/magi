@@ -3339,8 +3339,18 @@ async fn las_lecturas_de_un_agente_no_pasan_de_su_turno() {
     assert_eq!(ahora, 4, "el resto debía esperar su turno");
 
     drop(retenida);
-    for id in 100..120u64 {
-        let respuesta = puerta.esperar_id(id).await;
+    // Cuatro lecturas a la vez acaban en el orden que sea: se recogen las veinte
+    // respuestas sin esperar un orden (con pocos núcleos se cruzan).
+    let mut sin_responder: std::collections::HashSet<u64> = (100..120u64).collect();
+    while !sin_responder.is_empty() {
+        let respuesta = puerta.leer().await.expect("la puerta cerró la conexión");
+        let Some(id) = id_de_respuesta(&respuesta) else {
+            continue;
+        };
+        assert!(
+            sin_responder.remove(&id),
+            "respuesta repetida o ajena: {id}"
+        );
         assert_eq!(hosts_de(&respuesta), ["prueba-1"]);
     }
     let (_, maximo) = puerta::lecturas_de_la_puerta_para_pruebas(&rutas)
