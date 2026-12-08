@@ -68,7 +68,8 @@ impl ProcesoMcp {
     }
 
     /// Como [`Self::arrancar`], con un comando ya preparado (otro `PATH`, el
-    /// arranque del servidor permitido...).
+    /// arranque del servidor permitido...). Solo la usan pruebas de Linux.
+    #[cfg(target_os = "linux")]
     fn arrancar_con_comando(comando: Command, clave: Option<&str>) -> Self {
         let mut proceso = Self::lanzar_comando(comando, clave);
         let inicio = proceso.peticion(
