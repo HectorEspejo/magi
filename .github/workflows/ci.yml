@@ -93,7 +93,8 @@ jobs:
         env:
           TZ: UTC
           MAGI_SFTP_SERVER: /usr/lib/openssh/sftp-server
-        run: cargo test --workspace --locked
+        # TEMPORAL (PR de la Fase 18): ver todos los fallos de una vuelta.
+        run: cargo test --workspace --locked --no-fail-fast
 
   macos:
     name: macOS (arm64)
