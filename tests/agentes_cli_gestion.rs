@@ -1773,6 +1773,31 @@ impl Ventana {
     }
 }
 
+/// Cómo está un proceso que debía haber muerto, para el mensaje de un fallo:
+/// su `/proc/<pid>/stat` (estado `Z` es un zombi sin reaper; `S` está vivo, con su
+/// padre y su grupo de procesos) y el árbol de procesos del equipo.
+fn estado_del_proceso(pid: &str) -> String {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .unwrap_or_else(|e| format!("(sin /proc/{pid}/stat: {e})"));
+    let arbol = std::process::Command::new("ps")
+        .args(["-eo", "pid,ppid,pgid,sid,stat,args"])
+        .output()
+        .map(|salida| texto(&salida.stdout))
+        .unwrap_or_else(|e| format!("(sin ps: {e})"));
+    let relevantes: Vec<&str> = arbol
+        .lines()
+        .filter(|linea| {
+            let linea = linea.trim_start();
+            linea.starts_with("PID")
+                || linea.starts_with(&format!("{pid} "))
+                || ["timeout", "sleep", "agentes", "sh -s", "magi"]
+                    .iter()
+                    .any(|clave| linea.contains(clave))
+        })
+        .collect();
+    format!("{stat}\n{}", relevantes.join("\n"))
+}
+
 /// Espera (con plazo) a que exista un fichero con contenido y lo lee.
 async fn leer_cuando_exista(ruta: &Path) -> String {
     let fin = Instant::now() + Duration::from_secs(15);
@@ -1995,7 +2020,8 @@ async fn cortar_con_servidor_corta_la_pendiente_y_la_que_corre_y_el_proceso_remo
     while Path::new(&format!("/proc/{pid}")).exists() {
         assert!(
             Instant::now() < fin,
-            "el proceso {pid} sigue vivo tras cortar"
+            "el proceso {pid} sigue vivo tras cortar\n{}",
+            estado_del_proceso(&pid)
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }

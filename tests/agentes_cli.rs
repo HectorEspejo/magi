@@ -12,7 +12,6 @@ mod puerta_falsa;
 use std::io::Write as _;
 use std::process::{Output, Stdio};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use serde_json::{json, Value};
 
@@ -834,7 +833,7 @@ fn con_un_servidor_vivo_sin_puerta_no_se_lanza_otro_y_lo_dice() {
         "se lanzó otro servidor: dejó su log"
     );
     assert!(
-        inicio.elapsed() < Duration::from_secs(4),
+        inicio.elapsed() < std::time::Duration::from_secs(4),
         "esperó como si lanzara un servidor: {:?}",
         inicio.elapsed()
     );
