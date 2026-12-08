@@ -743,7 +743,9 @@ hacer_ejecutar_sudo() {
     plazo=${1:-}
     [ "$#" -ge 1 ] && shift
     numero_valido "$plazo" 1 600 || rechazar 'ejecutar_sudo <plazo de 1 a 600 s> <orden> [<argumento>…]'
-    [ "$#" -ge 1 ] && [ -n "$1" ] || rechazar 'ejecutar_sudo <plazo de 1 a 600 s> <orden> [<argumento>…]'
+    if [ "$#" -lt 1 ] || [ -z "$1" ]; then
+        rechazar 'ejecutar_sudo <plazo de 1 a 600 s> <orden> [<argumento>…]'
+    fi
     if soy_root; then
         MODO_ORDEN=directo
         unset CLAVE

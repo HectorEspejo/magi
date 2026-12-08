@@ -94,8 +94,18 @@ fn version_de_una_copia(ruta: &Path) -> Result<i64> {
     let resultado = (|| -> Result<i64> {
         let copia = temporal.join("magi.db");
         std::fs::copy(ruta, &copia).with_context(|| format!("copiando {}", ruta.display()))?;
-        std::fs::copy(ruta_wal(ruta), ruta_wal(&copia))
-            .with_context(|| "copiando el WAL de la base de datos")?;
+        match std::fs::copy(ruta_wal(ruta), ruta_wal(&copia)) {
+            Ok(_) => {}
+            // Otro proceso (el servidor, otra ventana) hizo el checkpoint y borró el
+            // WAL entre que se vio y se copió: ya está todo en el fichero principal,
+            // cuya cabecera, ahora sí, es la versión.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return version_de_cabecera(ruta);
+            }
+            Err(error) => {
+                return Err(error).with_context(|| "copiando el WAL de la base de datos");
+            }
+        }
         let conexion = Connection::open(&copia)
             .with_context(|| format!("abriendo la copia temporal {}", copia.display()))?;
         let version: i64 = conexion.query_row("PRAGMA user_version", [], |fila| fila.get(0))?;
@@ -731,4 +741,29 @@ pub fn aplicar(
         transaccion.commit()?;
     }
     Ok(resultado)
+}
+
+#[cfg(test)]
+mod pruebas_del_wal {
+    use super::*;
+
+    /// Regresión: si el `-wal` desaparece entre que se ve y se copia (otro proceso
+    /// hizo el checkpoint), la versión se lee del fichero principal en lugar de
+    /// fallar con «No such file or directory». Era lo que hacía fallar a dos
+    /// `magi agentes cortar` a la vez con el servidor vivo.
+    #[test]
+    fn un_wal_que_ya_no_existe_no_impide_leer_la_version() {
+        let carpeta = tempfile::tempdir().unwrap();
+        let ruta = carpeta.path().join("magi.db");
+        {
+            let conexion = Connection::open(&ruta).unwrap();
+            conexion.execute_batch("PRAGMA user_version = 11;").unwrap();
+        }
+        assert!(
+            !ruta_wal(&ruta).exists(),
+            "la prueba parte de una base sin -wal"
+        );
+
+        assert_eq!(version_de_una_copia(&ruta).unwrap(), 11);
+    }
 }

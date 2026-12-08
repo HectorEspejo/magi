@@ -2947,7 +2947,8 @@ async fn un_fichero_nuevo_que_aparece_mientras_se_sube_no_se_pisa() {
 /// Hallazgo escritura[3]: si el grupo del original es uno de los del usuario de la
 /// conexión (no el primario), se conserva. (Lo contrario, un grupo del que el
 /// usuario no es miembro, no se puede montar sin ser root: lo cubre la prueba
-/// unitaria de `conserva_dueno_y_grupo`.)
+/// unitaria de `conserva_dueno_y_grupo`.) Sin `getgroups` en `nix` para Apple.
+#[cfg(not(target_vendor = "apple"))]
 #[tokio::test]
 async fn el_grupo_secundario_del_original_se_conserva_sin_sudo() {
     let Some(mut banco) = montar(OpcionesBanco::default()).await else {
