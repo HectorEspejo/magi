@@ -2351,6 +2351,10 @@ mod pruebas {
         ));
     }
 
+    // Solo Linux: con la cola llena, `connect` a un socket Unix no bloquea ni da
+    // EAGAIN como allí; en macOS y BSD devuelve ECONNREFUSED, igual que cuando nadie
+    // escucha, y no se puede distinguir.
+    #[cfg(target_os = "linux")]
     #[test]
     fn un_socket_con_la_cola_llena_no_conecta_en_el_plazo_y_se_da_por_dudoso() {
         let temporal = tempfile::Builder::new().prefix("mc").tempdir().unwrap();

@@ -47,11 +47,29 @@ use comun::*;
 
 /// El envoltorio. `@REAL@`, `@CONTROL@` y `@ENVIADOS@` los sustituye la prueba.
 const ENVOLTORIO: &str = r#"#!/usr/bin/env python3
-import os, struct, subprocess, sys, threading
+import os, struct, subprocess, sys, threading, time
 
 REAL = "@REAL@"
 CONTROL = "@CONTROL@"
 ENVIADOS = "@ENVIADOS@"
+DIARIO = "@DIARIO@"
+
+
+def diario(texto):
+    # Una línea por suceso: solo sirve para explicar un fallo de la prueba.
+    try:
+        with open(DIARIO, "a") as f:
+            f.write("%.3f pid=%d %s\n" % (time.time(), os.getpid(), texto))
+    except OSError:
+        pass
+
+
+def salir(motivo):
+    diario("sale: " + motivo)
+    os._exit(0)
+
+
+diario("arranca con python " + sys.version.split()[0])
 
 ent = sys.stdin.buffer
 sal = sys.stdout.buffer
@@ -121,7 +139,7 @@ def gigante():
         except Exception:
             pass
     anotar(total)
-    os._exit(0)
+    salir("la inundación terminó con %d bytes" % total)
 
 
 def nombres_falsos(id_, desde, cuantos):
@@ -137,6 +155,7 @@ def nombres_falsos(id_, desde, cuantos):
 hijo = subprocess.Popen(
     [REAL], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
 )
+diario("sftp-server real arrancado con pid %d" % hijo.pid)
 pendientes = {}
 manejadores = {}
 estado = {"colgado": False, "falsos": 0}
@@ -170,6 +189,7 @@ def hacia_el_servidor():
                 if b"gigante" in ruta:
                     # En otro hilo: este sigue leyendo la entrada y, cuando el
                     # cliente cierra el canal, corta lo que se esté escribiendo.
+                    diario("empieza la inundación")
                     threading.Thread(target=gigante, daemon=True).start()
                     continue
                 if tipo == 12 and b"infinito" in ruta:
@@ -185,7 +205,7 @@ def hacia_el_servidor():
         hijo.stdin.close()
     except OSError:
         pass
-    os._exit(0)
+    salir("se cerró la entrada del cliente")
 
 
 def hacia_el_cliente():
@@ -214,19 +234,20 @@ def hacia_el_cliente():
                 (id_,) = struct.unpack_from(">I", p, 1)
                 pendientes.pop(id_, None)
         escribir(p)
-    os._exit(0)
+    salir("se cerró la salida del sftp-server real")
 
 
 threading.Thread(target=hacia_el_cliente, daemon=True).start()
 hacia_el_servidor()
 hijo.wait()
-os._exit(0)
+salir("terminó el sftp-server real")
 "#;
 
 struct Hostil {
     _directorio: tempfile::TempDir,
     control: PathBuf,
     enviados: PathBuf,
+    diario: PathBuf,
 }
 
 /// El envoltorio instalado como `MAGI_SFTP_SERVER` (una vez por proceso), o
@@ -248,11 +269,13 @@ fn hostil() -> Option<&'static Hostil> {
             let directorio = tempfile::tempdir().expect("directorio del envoltorio");
             let control = directorio.path().join("control");
             let enviados = directorio.path().join("enviados");
+            let diario = directorio.path().join("diario");
             std::fs::write(&control, "").expect("control");
             let guion = ENVOLTORIO
                 .replace("@REAL@", &real.display().to_string())
                 .replace("@CONTROL@", &control.display().to_string())
-                .replace("@ENVIADOS@", &enviados.display().to_string());
+                .replace("@ENVIADOS@", &enviados.display().to_string())
+                .replace("@DIARIO@", &diario.display().to_string());
             let ruta = directorio.path().join("sftp-server-hostil");
             std::fs::write(&ruta, guion).expect("envoltorio");
             std::fs::set_permissions(&ruta, std::fs::Permissions::from_mode(0o755))
@@ -263,6 +286,7 @@ fn hostil() -> Option<&'static Hostil> {
                 _directorio: directorio,
                 control,
                 enviados,
+                diario,
             })
         })
         .as_ref()
@@ -272,6 +296,31 @@ impl Hostil {
     /// Cómo se porta el host a partir de ahora (`""` o `sin_ext`).
     fn modo(&self, modo: &str) {
         std::fs::write(&self.control, modo).expect("escribiendo el control");
+    }
+
+    /// El diario de los envoltorios (arranques, inundaciones y salidas) y los
+    /// procesos de Python y de `sftp-server` que siguen vivos: para explicar un
+    /// fallo de la prueba en una máquina donde no se reproduce.
+    fn explicacion(&self) -> String {
+        let diario = std::fs::read_to_string(&self.diario).unwrap_or_default();
+        let procesos = std::process::Command::new("ps")
+            .args(["-eo", "pid,ppid,stat,etime,args"])
+            .output()
+            .map(|salida| String::from_utf8_lossy(&salida.stdout).to_string())
+            .unwrap_or_default();
+        let vivos: Vec<&str> = procesos
+            .lines()
+            .filter(|linea| {
+                linea.trim_start().starts_with("PID")
+                    || linea.contains("sftp-server")
+                    || linea.contains("python")
+            })
+            .collect();
+        let carga = std::fs::read_to_string("/proc/loadavg").unwrap_or_default();
+        format!(
+            "--- diario de los envoltorios\n{diario}--- procesos vivos\n{}\n--- carga: {carga}",
+            vivos.join("\n")
+        )
     }
 
     /// Lo que el envoltorio dice que escribió con un paquete desmedido.
@@ -533,7 +582,14 @@ async fn un_paquete_sftp_desmedido_corta_el_canal_con_un_error_limpio_y_sin_infl
     }
 
     // El canal cortado se retiró: el siguiente intento abre uno limpio.
-    let respuesta = bien(m.puerta.leer_fichero(&m.ruta("ok.txt"), 0).await);
+    let respuesta = m.puerta.leer_fichero(&m.ruta("ok.txt"), 0).await;
+    if let MensajePuertaServidor::Error { .. } = &respuesta {
+        panic!(
+            "el siguiente intento no abrió un canal limpio: {respuesta:?}\n{}",
+            hostil.explicacion()
+        );
+    }
+    let respuesta = bien(respuesta);
     assert_eq!(respuesta.datos["bytes_devueltos"], 5, "{}", respuesta.texto);
 }
 
