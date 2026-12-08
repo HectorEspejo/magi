@@ -171,6 +171,10 @@ política completa está en [`docs/publicar.md`](docs/publicar.md).
   pestañas de tmux, túneles temporales y sesiones persistentes) no llegaban a su
   manejador: la clasificación de respuestas esperables los recogía antes. Ya
   solo recoge las suyas.
+- **`serde_json` pasa de la 1.0.151 a la 1.0.157** por tres avisos de seguridad
+  (RUSTSEC-2026-0649, 0650 y 0659: deserializar un `RawValue` desde un `Map` se
+  saltaba la validación, un `Value` de una entrada no fiable podía desbordar la
+  pila y un error de clave `bool` podía no ser UTF-8). Solo cambia `Cargo.lock`.
 
 ## [1.6.1] - 2026-11-22
 
