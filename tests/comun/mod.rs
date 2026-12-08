@@ -371,12 +371,60 @@ impl Drop for HandlerSesion {
     }
 }
 
-/// Mata el grupo de procesos de un `exec` (el `sh -c` y lo que lance).
-fn matar_grupo(pid: u32) {
+/// Mata un `exec` del host de pruebas: su grupo de procesos (el `sh -c` y lo que
+/// lance) y todos sus descendientes.
+///
+/// El grupo no basta: `timeout`, que usa `agentes.sh`, se pone en un grupo nuevo
+/// si su padre no es el líder, y se escaparía del `killpg`. Con `bash` de `/bin/sh`
+/// no se ve (hace `exec` del último comando, y `timeout` pasa a ser el líder),
+/// pero con `dash`, el de Ubuntu y el de la CI, sí. Los descendientes se recogen
+/// antes de matar: al morir el padre, el resto pasa a colgar de init y ya no se
+/// encuentran. Sin `/proc` (macOS) solo se mata el grupo.
+pub fn matar_grupo(pid: u32) {
+    if pid <= 1 {
+        return;
+    }
+    let mut a_matar = vec![pid];
+    if let Ok(entradas) = std::fs::read_dir("/proc") {
+        let mut hijos: HashMap<u32, Vec<u32>> = HashMap::new();
+        for entrada in entradas.flatten() {
+            let Some(proceso) = entrada
+                .file_name()
+                .to_str()
+                .and_then(|nombre| nombre.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            let Ok(stat) = std::fs::read_to_string(format!("/proc/{proceso}/stat")) else {
+                continue;
+            };
+            // «pid (nombre) estado ppid …»: el nombre puede llevar espacios y paréntesis.
+            let padre = stat
+                .rsplit_once(')')
+                .and_then(|(_, resto)| resto.split_whitespace().nth(1))
+                .and_then(|campo| campo.parse::<u32>().ok());
+            if let Some(padre) = padre {
+                hijos.entry(padre).or_default().push(proceso);
+            }
+        }
+        let mut siguiente = 0;
+        while siguiente < a_matar.len() && a_matar.len() < 4096 {
+            if let Some(descendientes) = hijos.get(&a_matar[siguiente]) {
+                a_matar.extend(descendientes.iter().copied().filter(|p| *p > 1));
+            }
+            siguiente += 1;
+        }
+    }
     let _ = nix::sys::signal::killpg(
         nix::unistd::Pid::from_raw(pid as i32),
         nix::sys::signal::Signal::SIGKILL,
     );
+    for proceso in a_matar {
+        let _ = nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(proceso as i32),
+            nix::sys::signal::Signal::SIGKILL,
+        );
+    }
 }
 
 impl HandlerSesion {
