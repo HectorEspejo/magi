@@ -161,11 +161,18 @@ manejadores = {}
 estado = {"colgado": False, "falsos": 0}
 
 
+entrados = [0]
+salidos = [0]
+
+
 def hacia_el_servidor():
     while True:
         p = leer_paquete(ent)
         if p is None:
             break
+        if entrados[0] < 4:
+            entrados[0] += 1
+            diario("del cliente: tipo %d, %d bytes" % (p[0] if p else -1, len(p)))
         if estado["colgado"] or not p:
             continue
         tipo = p[0]
@@ -213,6 +220,9 @@ def hacia_el_cliente():
         p = leer_paquete(hijo.stdout)
         if p is None:
             break
+        if salidos[0] < 4:
+            salidos[0] += 1
+            diario("del sftp-server real: tipo %d, %d bytes" % (p[0] if p else -1, len(p)))
         tipo = p[0] if p else 0
         if tipo == 2 and "sin_ext" in modo():
             p = p[:5]

@@ -840,6 +840,13 @@ impl russh::server::Handler for HandlerSesion {
             .get(&u32::from(canal))
         {
             let _ = entrada.send(datos.to_vec());
+        } else if !self.shells.contains(&u32::from(canal)) {
+            // Solo se ve si la prueba falla: datos para un canal sin proceso.
+            eprintln!(
+                "[host de pruebas] {} bytes para el canal {} sin entrada",
+                datos.len(),
+                u32::from(canal)
+            );
         }
         Ok(())
     }
