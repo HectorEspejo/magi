@@ -3345,6 +3345,12 @@ fn la_clave_anterior_vencida_se_olvida_al_desbloquear_el_llavero() {
     prueba.esperar("desbloqueado", |p| {
         p.fichero.estado() == EstadoFichero::Abierto
     });
+    // El fichero figura abierto antes de que la aplicación procese el desbloqueo:
+    // se espera a su efecto (la fecha de la clave vieja fuera de la configuración),
+    // no a su causa.
+    prueba.esperar("clave anterior olvidada", |p| {
+        p.app.config.sincronizacion.clave_anterior_hasta.is_none()
+    });
     // Ahora sí: la clave vieja sale del llavero y la fecha de la
     // configuración (en memoria y en config.toml); la actual sigue.
     assert!(prueba
