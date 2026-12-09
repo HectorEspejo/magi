@@ -708,6 +708,7 @@ impl russh::server::Handler for HandlerSesion {
             let mut hijo = MataAlSoltar(hijo);
             let mut bufer = vec![0u8; 32 * 1024];
             let mut total = 0usize;
+            let mut enviados_sin_respirar = 0usize;
             let inicio = std::time::Instant::now();
             loop {
                 match salida.read(&mut bufer).await {
@@ -724,6 +725,16 @@ impl russh::server::Handler for HandlerSesion {
                             .is_err()
                         {
                             break;
+                        }
+                        // `Handle::data` no tiene contrapresión: un proceso que escribe sin
+                        // parar (el host hostil que inunda un canal) llena la cola del bucle
+                        // de la sesión, que tarda en leer del socket el cierre del canal que
+                        // lo cortaría. Un respiro cada 128 KiB (unos 128 MB/s) basta para
+                        // que lo lea y no cambia lo que se prueba.
+                        enviados_sin_respirar += leidos;
+                        if enviados_sin_respirar >= 128 * 1024 {
+                            enviados_sin_respirar = 0;
+                            tokio::time::sleep(Duration::from_millis(1)).await;
                         }
                     }
                 }

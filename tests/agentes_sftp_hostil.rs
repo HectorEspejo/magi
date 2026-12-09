@@ -342,7 +342,9 @@ impl Hostil {
                     u64::from_str_radix(tx, 16).ok()?,
                     u64::from_str_radix(rx, 16).ok()?,
                 );
-                (tx > 0 || rx > 0).then(|| {
+                // Los que escuchan (estado 0A) van siempre: dicen qué puerto es el de
+                // un servidor y, por tanto, qué extremo de cada par es el servidor.
+                (tx > 0 || rx > 0 || campos[3] == "0A").then(|| {
                     format!(
                         "local {} remoto {} estado {} tx_queue {tx} rx_queue {rx}",
                         campos[1], campos[2], campos[3]
