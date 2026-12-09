@@ -268,7 +268,17 @@ fn la_pestana_sin_visor_cuenta_la_gracia() {
     let texto = prueba.texto();
     assert!(texto.contains("ESCRITORIO"), "{texto}");
     assert!(texto.contains("sin visor"), "{texto}");
-    assert!(texto.contains("se cierra en 45 s"), "{texto}");
+    // La cuenta atrás sigue al reloj: con la máquina cargada pasa algún segundo
+    // entre abrir la pestaña y pintarla, así que no es exactamente 45.
+    let segundos = texto
+        .split("se cierra en ")
+        .nth(1)
+        .and_then(|resto| resto.split(" s").next())
+        .and_then(|numero| numero.trim().parse::<u64>().ok());
+    assert!(
+        segundos.is_some_and(|s| (40..=45).contains(&s)),
+        "se esperaba «se cierra en 40..45 s»: {texto}"
+    );
     assert!(texto.contains("1920"), "{texto}");
     assert!(texto.contains("H.264"), "{texto}");
     assert!(texto.contains("SHA256:"), "{texto}");
