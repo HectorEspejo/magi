@@ -591,6 +591,25 @@ async fn un_paquete_sftp_desmedido_corta_el_canal_con_un_error_limpio_y_sin_infl
         );
     }
 
+    // El host acaba de vaciar lo que ya había escrito antes del corte (su salida,
+    // que el host de pruebas bombea al canal): sin esperarlo, en una máquina
+    // lenta el saludo del canal siguiente compite con esa cola y pasa su plazo.
+    let mut anterior = hostil.enviados();
+    let mut quietas = 0;
+    for _ in 0..100 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let ahora = hostil.enviados();
+        if ahora == anterior {
+            quietas += 1;
+            if quietas >= 3 {
+                break;
+            }
+        } else {
+            quietas = 0;
+            anterior = ahora;
+        }
+    }
+
     // El canal cortado se retiró: el siguiente intento abre uno limpio.
     let respuesta = m.puerta.leer_fichero(&m.ruta("ok.txt"), 0).await;
     if let MensajePuertaServidor::Error { .. } = &respuesta {

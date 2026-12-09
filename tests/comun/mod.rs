@@ -686,10 +686,17 @@ impl russh::server::Handler for HandlerSesion {
         let manejador = sesion.handle();
         tokio::spawn(async move {
             let mut bufer = vec![0u8; 32 * 1024];
+            let mut total = 0usize;
+            let inicio = std::time::Instant::now();
             loop {
                 match salida.read(&mut bufer).await {
                     Ok(0) | Err(_) => break,
                     Ok(leidos) => {
+                        total += leidos;
+                        if total == leidos {
+                            // Solo se ve si la prueba falla.
+                            eprintln!("[host de pruebas] canal {canal}: primeros {leidos} bytes del sftp-server");
+                        }
                         if manejador
                             .data(canal, bufer[..leidos].to_vec())
                             .await
@@ -700,6 +707,10 @@ impl russh::server::Handler for HandlerSesion {
                     }
                 }
             }
+            eprintln!(
+                "[host de pruebas] canal {canal}: el sftp-server terminó tras {total} bytes en {:?}",
+                inicio.elapsed()
+            );
             let _ = hijo.kill().await;
         });
         Ok(())
