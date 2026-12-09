@@ -327,9 +327,34 @@ impl Hostil {
             })
             .collect();
         let carga = std::fs::read_to_string("/proc/loadavg").unwrap_or_default();
+        // Los sockets TCP con bytes sin leer o sin enviar: si el que tiene la cola
+        // de recepción llena es el del cliente, es el cliente el que no lee; si
+        // están vacías, el que no envía es el servidor.
+        let sockets: Vec<String> = std::fs::read_to_string("/proc/net/tcp")
+            .unwrap_or_default()
+            .lines()
+            .skip(1)
+            .filter_map(|linea| {
+                let campos: Vec<&str> = linea.split_whitespace().collect();
+                let colas = campos.get(4)?;
+                let (tx, rx) = colas.split_once(':')?;
+                let (tx, rx) = (
+                    u64::from_str_radix(tx, 16).ok()?,
+                    u64::from_str_radix(rx, 16).ok()?,
+                );
+                (tx > 0 || rx > 0).then(|| {
+                    format!(
+                        "local {} remoto {} estado {} tx_queue {tx} rx_queue {rx}",
+                        campos[1], campos[2], campos[3]
+                    )
+                })
+            })
+            .collect();
         format!(
-            "--- diario de los envoltorios\n{diario}--- procesos vivos\n{}\n--- carga: {carga}",
-            vivos.join("\n")
+            "--- diario de los envoltorios\n{diario}--- procesos vivos\n{}\n--- carga: {carga}--- sockets TCP con colas sin vaciar ({})\n{}\n",
+            vivos.join("\n"),
+            sockets.len(),
+            sockets.join("\n")
         )
     }
 
