@@ -331,6 +331,7 @@ impl russh::server::Server for ServidorSesion {
             programa_shell: self.programa_shell.clone(),
             entorno_extra: self.entorno_extra.clone(),
             entradas: Arc::new(Mutex::new(HashMap::new())),
+            bombeos: Arc::new(Mutex::new(HashMap::new())),
             procesos: Arc::new(Mutex::new(HashMap::new())),
             shells: HashSet::new(),
             usuario: String::new(),
@@ -345,6 +346,11 @@ pub struct HandlerSesion {
     /// pid (y grupo) del proceso de cada `exec`, para matarlo si se cierra el
     /// canal antes de que termine.
     procesos: Arc<Mutex<HashMap<u32, u32>>>,
+    /// La tarea que bombea la salida de cada `sftp-server` al canal: al cerrarse
+    /// el canal se detiene, como en un `sshd` (que no envía nada a un canal
+    /// cerrado) y para que lo que el proceso siga escribiendo no se cuele en la
+    /// sesión mientras el cliente abre otro canal.
+    bombeos: Arc<Mutex<HashMap<u32, tokio::task::AbortHandle>>>,
     /// Canales con shell (pestañas): lo que llega se registra.
     shells: HashSet<u32>,
     sftp: bool,
@@ -368,6 +374,18 @@ impl Drop for HandlerSesion {
         for (_, pid) in self.procesos.lock().expect("procesos").drain() {
             matar_grupo(pid);
         }
+        for (_, bombeo) in self.bombeos.lock().expect("bombeos").drain() {
+            bombeo.abort();
+        }
+    }
+}
+
+/// Un proceso que se mata al soltarse (también si la tarea que lo lleva se cancela).
+struct MataAlSoltar(tokio::process::Child);
+
+impl Drop for MataAlSoltar {
+    fn drop(&mut self) {
+        let _ = self.0.start_kill();
     }
 }
 
@@ -684,7 +702,10 @@ impl russh::server::Handler for HandlerSesion {
         // stdout del proceso → canal.
         let mut salida = hijo.stdout.take().expect("stdout del sftp-server");
         let manejador = sesion.handle();
-        tokio::spawn(async move {
+        let id_canal = u32::from(canal);
+        let tarea = tokio::spawn(async move {
+            // Si se cancela la tarea (se cerró el canal), el proceso muere con ella.
+            let mut hijo = MataAlSoltar(hijo);
             let mut bufer = vec![0u8; 32 * 1024];
             let mut total = 0usize;
             let inicio = std::time::Instant::now();
@@ -711,8 +732,12 @@ impl russh::server::Handler for HandlerSesion {
                 "[host de pruebas] canal {canal}: el sftp-server terminó tras {total} bytes en {:?}",
                 inicio.elapsed()
             );
-            let _ = hijo.kill().await;
+            let _ = hijo.0.kill().await;
         });
+        self.bombeos
+            .lock()
+            .expect("bombeos")
+            .insert(id_canal, tarea.abort_handle());
         Ok(())
     }
 
@@ -882,6 +907,9 @@ impl russh::server::Handler for HandlerSesion {
     ) -> Result<(), Self::Error> {
         let id = u32::from(canal);
         self.entradas.lock().expect("entradas").remove(&id);
+        if let Some(bombeo) = self.bombeos.lock().expect("bombeos").remove(&id) {
+            bombeo.abort();
+        }
         self.shells.remove(&id);
         // Un `exec` cortado (tiempo agotado, cancelación) no sigue corriendo.
         if let Some(pid) = self.procesos.lock().expect("procesos").remove(&id) {
