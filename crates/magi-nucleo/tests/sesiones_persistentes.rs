@@ -1629,13 +1629,16 @@ fn equipo_de_pruebas() -> Equipo {
     Equipo::nuevo("pruebas", "linux")
 }
 
-/// Deja la base como la de la 1.4: sin la tabla ni la columna de la
-/// migración 11 y con `user_version` 10.
+/// Deja la base como la de la 1.4: sin las tablas de agentes de la migración 12
+/// ni la tabla y la columna de la migración 11, y con `user_version` 10.
 fn dejar_como_la_version_diez(almacen: &Almacen) {
     let conexion = almacen.conexion();
     conexion
         .execute_batch(
-            "DROP TABLE SESIONES_PERSISTENTES;
+            "DROP TABLE PERMISO_DESTINOS;
+             DROP TABLE PERMISOS_AGENTE;
+             DROP TABLE AGENTES;
+             DROP TABLE SESIONES_PERSISTENTES;
              ALTER TABLE HOSTS DROP COLUMN sesiones_persistentes;",
         )
         .unwrap();
@@ -1696,7 +1699,7 @@ fn la_migracion_pasa_la_marca_de_tmux_por_el_camino_que_sube_la_version() {
 
     std::thread::sleep(std::time::Duration::from_millis(5));
     let almacen = Almacen::abrir(&ruta, &equipo, "1.5.0").unwrap();
-    assert_eq!(user_version(&almacen), 11);
+    assert_eq!(user_version(&almacen), 12);
     // El host marcado: marca nueva, versión nueva y la antigua a 0.
     assert_eq!(marcas(&almacen, marcado), (0, 1));
     assert!(almacen.obtener_host(marcado).unwrap().sesiones_persistentes);
@@ -1742,7 +1745,7 @@ fn la_migracion_pasa_la_marca_de_tmux_por_el_camino_que_sube_la_version() {
 
     // Idempotente: abrir otra vez no cambia nada ni vuelve a avisar.
     let otra_vez = Almacen::abrir(&ruta, &equipo, "1.5.0").unwrap();
-    assert_eq!(user_version(&otra_vez), 11);
+    assert_eq!(user_version(&otra_vez), 12);
     assert_eq!(marcas(&otra_vez, marcado), (0, 1));
     assert_eq!(
         fila_versionada(&otra_vez, Tabla::Hosts, marcado),
@@ -1811,7 +1814,7 @@ fn la_migracion_no_falla_por_un_host_marcado_con_datos_corruptos() {
     }
     let almacen = Almacen::abrir(&ruta, &equipo, "1.5.0")
         .expect("una fila corrupta no impide migrar ni abrir la base");
-    assert_eq!(user_version(&almacen), 11);
+    assert_eq!(user_version(&almacen), 12);
     assert_eq!(almacen.hosts_con_marca_migrada(), 2);
     for id in [roto, sano] {
         assert_eq!(marcas(&almacen, id), (0, 1));
@@ -1848,20 +1851,20 @@ fn sin_hosts_marcados_no_hay_aviso_ni_en_memoria_ni_en_disco() {
         dejar_como_la_version_diez(&almacen);
     }
     let almacen = Almacen::abrir(&ruta, &equipo, "1.5.0").unwrap();
-    assert_eq!(user_version(&almacen), 11);
+    assert_eq!(user_version(&almacen), 12);
     assert_eq!(almacen.hosts_con_marca_migrada(), 0);
     assert_eq!(almacen.aviso_de_migracion(), None);
 }
 
 #[test]
-fn una_base_nueva_se_abre_en_la_version_11_y_las_fichas_sobreviven_a_reabrirla() {
+fn una_base_nueva_se_abre_en_la_version_actual_y_las_fichas_sobreviven_a_reabrirla() {
     let directorio = tempfile::tempdir().unwrap();
     let ruta = directorio.path().join("magi.db");
     let equipo = equipo_de_pruebas();
     let (host, ficha_id, version_ficha);
     {
         let almacen = Almacen::abrir(&ruta, &equipo, "1.5.0").unwrap();
-        assert_eq!(user_version(&almacen), 11);
+        assert_eq!(user_version(&almacen), 12);
         host = crear_host(&almacen, "dev-01");
         ficha_id = almacen
             .crear_ficha(host, &datos_ficha("agente-api"))
@@ -1892,8 +1895,8 @@ fn una_base_nueva_se_abre_en_la_version_11_y_las_fichas_sobreviven_a_reabrirla()
 fn el_registro_admite_los_cuatro_tipos_de_sesiones_persistentes() {
     assert_eq!(
         registro::TIPOS.len(),
-        56,
-        "46 de antes, los cuatro de la F16 y los seis de la F17"
+        65,
+        "46 de antes, los cuatro de la F16, los seis de la F17 y los nueve de la F18"
     );
     let nuevos = [
         (
@@ -1917,7 +1920,7 @@ fn el_registro_admite_los_cuatro_tipos_de_sesiones_persistentes() {
     let mut todos: Vec<&str> = registro::TIPOS.to_vec();
     todos.sort_unstable();
     todos.dedup();
-    assert_eq!(todos.len(), 56);
+    assert_eq!(todos.len(), 65);
 
     let almacen = almacen();
     let host = crear_host(&almacen, "dev-01");

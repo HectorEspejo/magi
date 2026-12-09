@@ -249,6 +249,7 @@ mod pruebas {
         ejecuciones: u32,
     ) -> TrabajoServidor {
         TrabajoServidor {
+            agentes: 0,
             sesiones,
             transferencias,
             tuneles,

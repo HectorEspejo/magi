@@ -4,7 +4,7 @@
 
 MAGI es un gestor SSH de terminal (TUI) con estética de cabina técnica, operado por teclado, para Linux (Omarchy) y macOS, con una app Android compañera (desde la Fase 11). Cliente: ninguno; es un proyecto personal de Hector Espejo.
 Desde la Fase 9 es software libre (MIT OR Apache-2.0) y se distribuye como paquete `magi-ssh` (el comando es `magi`): AUR `magi-ssh-bin`, tap `HectorEspejo/homebrew-tap` y tarballs de GitHub Releases. El repositorio, `HectorEspejo/magi`, es público; la primera versión publicada es la 1.6.1, con macOS y Termux en pruebas y la app 0.2.0 en beta (Fase 9b).
-Stack: Rust stable, ratatui 0.30 + crossterm 0.29, tokio, russh 0.63 (`russh::keys`; no uses el crate `russh-keys`), tui-term 0.3 + vt100 0.16, rusqlite 0.40 (bundled, WAL), clap, toml + serde, directories, nucleo-matcher, zeroize, tracing + tracing-appender, chrono, unicode-normalization, anyhow + thiserror, serde_json, csv, ssh-key (fijado a la misma versión que trae russh), base64, nix (setsid/flock), security-framework (macOS), russh-sftp (`=3.0.0`, atado a russh 0.63), globset, filetime, shell-escape, ignore (gitignore), sha2, clap_complete, clap_mangen, age, hmac, hkdf, uuid, notify, qrcode, ironrdp (fijado con `=`), axum 0.8, des, flate2, regex; en desarrollo, insta (instantáneas de pintado con `TestBackend`). Releases con `dist`; licencias y avisos con `cargo-deny`.
+Stack: Rust stable, ratatui 0.30 + crossterm 0.29, tokio, russh 0.63 (`russh::keys`; no uses el crate `russh-keys`), tui-term 0.3 + vt100 0.16, rusqlite 0.40 (bundled, WAL), clap, toml + serde, directories, nucleo-matcher, zeroize, tracing + tracing-appender, chrono, unicode-normalization, anyhow + thiserror, serde_json, csv, ssh-key (fijado a la misma versión que trae russh), base64, nix (setsid/flock), security-framework (macOS), russh-sftp (`=3.0.0`, atado a russh 0.63), globset, filetime, shell-escape, ignore (gitignore), sha2, clap_complete, clap_mangen, age, hmac, hkdf, uuid, notify, qrcode, ironrdp (fijado con `=`), axum 0.8, des, flate2, regex, rmcp (fijado con `=`) y similar (desde la Fase 18); en desarrollo, insta (instantáneas de pintado con `TestBackend`). Releases con `dist`; licencias y avisos con `cargo-deny`.
 Desde la Fase 3 hay dos procesos: la TUI `magi` (cliente) y `magi --servidor` (custodia sesiones), comunicados por socket Unix con JSON por líneas.
 Desde la Fase 11 el repositorio es un workspace de Cargo: `magi-ssh` (raíz: TUI, servidor, CLI), `crates/magi-nucleo` (lo compartido: almacén, sincronización, conexión, túneles, terminal y registro) y `crates/magi-movil` (cdylib con UniFFI `=0.32.2`, la puerta hacia Kotlin). La app Android vive en `android/`: Kotlin, Jetpack Compose y Material 3, `minSdk` 30, `targetSdk` 37, NDK r30 con `cargo-ndk`, JNA, `androidx.biometric`, CameraX + ZXing, DataStore y JetBrains Mono. Se publica aparte, con etiquetas `android-vX.Y.Z`.
 Desde la Fase 12 abre escritorios remotos: RDP con IronRDP, VNC con un cliente RFB propio y voxl arrancado por SSH. Se ven en un visor web servido por `magi --servidor` solo en `127.0.0.1`: el cliente web de voxl adaptado, en `visor/` (TypeScript, generado a `visor/dist/` con esbuild).
@@ -14,6 +14,7 @@ Desde la Fase 15 la vista Sesión tiene paneles, historial con búsqueda y copia
 Desde la Fase 16 hay sesiones persistentes: viven en un tmux propio de MAGI en el host (`tmux -L magi`), se marcan al abrirlas o para todo un host, sus fichas viajan con la sincronización y se retoman desde cualquier equipo de escritorio.
 Desde la Fase 17 MAGI corre también en Android, dentro de Termux: el mismo binario compilado para `aarch64-linux-android`, con lo propio de Termux en `src/termux/`, publicado como `.deb` en cada release y con receta para TUR; allí el llavero es un fichero `age` con frase maestra.
 Desde la Fase 9c tiene web propia, `https://magi.erratia.com`: GitHub Pages desde `web/`, con el generador `crates/magi-web` y el manual en mdBook.
+Desde la Fase 18 los agentes de IA usan los hosts por una puerta del servidor de sesiones: `magi mcp` (MCP por stdio, con `rmcp`) y `magi agente`, con permisos que caducan, aprobaciones en la vista Agentes (`F11`) y sin ver nunca una credencial.
 
 ## Documentación del proyecto
 
@@ -81,8 +82,9 @@ coméntalo con el desarrollador.
   `cargo run -- exportar`, `cargo run -- sincronizaciones`,
   `cargo run -- diagnostico`, `cargo run -- autocompletado <shell>`,
   `cargo run -- man` y `cargo run -- sincronizar [estado]` (desde la Fase 10),
-  `cargo run -- sesion <nombre>` y `cargo run -- sesiones` (desde la Fase 16)
-  son subcomandos; `scripts/generar-recursos.sh` regenera `assets/`.
+  `cargo run -- sesion <nombre>` y `cargo run -- sesiones` (desde la Fase 16),
+  y `cargo run -- agentes [cortar|config …]`, `cargo run -- agente …` y
+  `cargo run -- mcp` (desde la Fase 18) son subcomandos; `scripts/generar-recursos.sh` regenera `assets/`.
   `TZ=UTC cargo test --workspace --locked` ejecuta todos los tests (el paquete
   `magi-ssh` expone `src/lib.rs` para los de `tests/`; las pruebas de pintado
   necesitan `TZ=UTC` y las de SFTP, `sftp-server` o la variable
@@ -192,7 +194,7 @@ coméntalo con el desarrollador.
 - `peticion_id` por rangos: Archivos (panel) desde 0, túneles 2^40,
   operaciones de Archivos en la `App` (edición, permisos, sincronización) 2^42,
   ejecuciones 2^44, servicios 2^45 (desde la Fase 13), escritorios 2^46 y
-  diálogos que el servidor inicia desde el visor 2^47 (desde la Fase 12), peticiones esperables del cliente 2^48 y terminal (capturas, tmux, túneles temporales y, desde la Fase 16, sesiones persistentes) 2^49 (desde la Fase 15). El contador del
+  diálogos que el servidor inicia desde el visor 2^47 (desde la Fase 12), peticiones esperables del cliente 2^48 y terminal (capturas, tmux, túneles temporales y, desde la Fase 16, sesiones persistentes) 2^49 (desde la Fase 15) y peticiones de agente 2^50 (desde la Fase 18). El contador del
   panel se reinicia al cambiar de host: lo que deba sobrevivir a eso vive en la
   `App` y usa su propio rango. Un `Hecho` que implica filas de
   `REGISTRO` se envía después de `OrdenBd::Barrera`.
@@ -201,8 +203,11 @@ coméntalo con el desarrollador.
   `PideLlavero`, que nunca abre diálogo. El usuario de auditoría sale del uid.
 - Snippets (`src/servidor/ejecuciones.rs`): el cliente resuelve destinos,
   variables (escapadas con `shell-escape`) y deliberación; el servidor recibe
-  el comando ya resuelto, lo ejecuta sin diálogos y nunca lee `SNIPPETS`. La
-  salida de comandos remotos jamás va a `REGISTRO` ni al log.
+  el comando ya resuelto, lo ejecuta sin diálogos y nunca lee `SNIPPETS`, salvo
+  la puerta de agentes (desde la Fase 18), que lee `SNIPPETS` y
+  `SNIPPET_DESTINOS` validando cada fila para resolver lo que pide un agente,
+  con el mismo código. La salida de comandos remotos jamás va a `REGISTRO` ni al
+  log.
 - Deliberación (`src/deliberacion/`): comprobaciones en paralelo con plazo duro
   de 2 s; `Ctrl+K` es la única tecla que ejecuta desde el diálogo MAGI (`↵`
   no). El servidor escribe `DELIBERACIONES.ejecucion_resultado` y las
@@ -247,7 +252,8 @@ coméntalo con el desarrollador.
   los sentidos. Para una acción nueva, añade una variante a `PlanDeliberado`.
   Desde la Fase 14 hay dos: el del núcleo (`Snippet` y `Servicio`, el que usa el
   móvil) y el del escritorio, que añade `Sincronizacion` y, desde la Fase 15,
-  `EscrituraVarios`; cambia los dos a la vez (R135).
+  `EscrituraVarios` y, desde la Fase 18, `Agente`; cambia los dos a la vez
+  (R135).
 - Tests aislados: `directories` resuelve el home por uid, así que fija
   `XDG_DATA_HOME`, `XDG_CONFIG_HOME`, `XDG_STATE_HOME` y `XDG_RUNTIME_DIR`,
   no solo `HOME`. La ruta de `XDG_RUNTIME_DIR` debe ser corta: el socket no
@@ -332,7 +338,8 @@ coméntalo con el desarrollador.
   custodiar un tipo de trabajo nuevo, los clientes anteriores preguntarán en vez
   de sustituirlo (es lo correcto).
 - MAGI no comprueba actualizaciones ni abre conexiones salientes que no sean a
-  los hosts del usuario (sin telemetría).
+  los hosts del usuario (sin telemetría). La puerta de agentes (desde la Fase 18)
+  no lo cambia: MAGI no llama a ningún modelo.
 - Sincronización del inventario (desde la Fase 10; lo común en
   `crates/magi-nucleo/src/sincronizacion/` y, en `src/sincronizacion/`, la
   pasada escritora, los equipos y el QR del escritorio): toda tabla que viaja
@@ -1090,6 +1097,73 @@ coméntalo con el desarrollador.
   `TZ=UTC cargo test -p magi-ssh --test capturas_web` comprueba las capturas y
   `scripts/generar-capturas.sh` las regenera. Antes de un PR que toque la web,
   constrúyela y pasa `magi-web comprobar`.
+- Agentes de IA (desde la Fase 18): la puerta vive en el servidor
+  (`src/servidor/puerta.rs`), con su socket propio, `magi-agentes/agentes.sock`
+  (carpeta 700 junto al directorio de ejecución), y su protocolo
+  (`src/agentes/protocolo.rs`, `VERSION_PUERTA`), que no habla el de siempre. Lo
+  demás vive en `src/agentes/` (permisos, órdenes de lectura, rutas, tapado,
+  salida, MCP, CLI, configuración generada, comprobar y avisos); la vista, en
+  `src/ui/agentes.rs`, y el almacén, en `crates/magi-nucleo/src/almacen/agentes.rs`.
+  AGENTES, PERMISOS_AGENTE y PERMISO_DESTINOS son propias del equipo: no viajan,
+  no suben versión y solo las escribe el cliente.
+- Un agente nunca ve claves, contraseñas, frases ni la contraseña de sudo: nada
+  secreto va del servidor al cliente de la puerta. Las contraseñas del llavero
+  las pide el servidor con `PideLlavero` y solo las resuelve `magi mcp`; la de
+  sudo la da la ventana que aprueba, dentro de `ResolverPeticionAgente`. El
+  agente ve nombres de host, nunca direcciones, usuarios, puertos ni
+  identidades.
+- La clave de un agente no se guarda: solo su SHA-256 y su prefijo, comparados
+  en tiempo constante; nunca va al log ni a REGISTRO (solo el prefijo). Cada
+  petición recompara el hash, así que rehacer la clave deja sin valor la
+  anterior desde su siguiente petición.
+- Cada petición de un agente se evalúa entera en el servidor, leyendo las
+  tablas en el momento (ficha, permiso vigente, host `ssh` cubierto,
+  `sin-agentes` y nivel), y otra vez al aprobarla. Un host que el agente no ve
+  da `host_no_disponible`, igual que uno que no existe. Los códigos de error de
+  la puerta son contrato (`docs/manual/agentes.md`): no los renombres ni los
+  quites.
+- Las aprobaciones se dan solo en MAGI, con `Ctrl+K`, nunca por la puerta. Lo
+  que ya delibera (snippet crítico, acción de servicio que deja algo parado,
+  host con verificaciones) va por `PlanDeliberado::Agente`. Una petición se
+  resuelve una sola vez.
+- Órdenes de lectura: solo las de la tabla fija de
+  `src/agentes/ordenes_lectura.rs`, enteras y sin caracteres de shell; lo que no
+  case es una orden de shell. No añadas órdenes que lean el contenido de
+  ficheros (`cat`, `grep`, `find`…): eso va por `leer_fichero`, con sus
+  comprobaciones.
+- Rutas de los agentes: sin `..`; los ficheros sensibles y las rutas protegidas
+  se comprueban en la ruta pedida y en la real (`realpath`). Las protegidas no
+  se escriben nunca, ni con aprobación, y su lista es fija.
+- Todo lo que vuelve a un agente pasa por `salida_para_agente`: captura con
+  tope, saneado, tapado (antes de recortar), topes y marcas de datos del host.
+  Nada de eso va al log ni a REGISTRO; la actividad vive en la memoria del
+  servidor (200 entradas, 16 MiB, una hora), y REGISTRO lleva el objetivo
+  tapado y recortado, nunca la salida.
+- Escrituras de agentes: diff en el servidor, comprobación de que el fichero no
+  cambió antes de escribir, renombrador de `sftp.rs` y permisos conservados.
+  Con sudo, `crates/magi-nucleo/scripts/agentes.sh` por la entrada estándar con
+  su marca (`#MAGI-FIN`): `install` junto al destino y `mv`, orden a orden.
+  `ejecutar` con sudo exige `argv`: nunca `sudo sh -c`.
+- Ninguna llamada de la puerta espera más de 50 s: devuelve `Pendiente` y el
+  agente sigue con `Esperar`.
+- La configuración que escribe `magi agentes config` vive en
+  `src/agentes/config_claude.rs`, con su instantánea. MAGI no escribe la
+  configuración de Claude Code ni la de otras aplicaciones: da el bloque. En
+  Linux no abre sockets Unix al sandbox (`allowAllUnixSockets` reabriría el
+  socket de siempre); el agente usa MCP.
+- Avisos del escritorio (desde la Fase 18): sin shell, con plazo y solo con el
+  agente y el host; en macOS, el texto va como argumento de `osascript` (`on run
+  argv`), nunca dentro del script.
+- `rmcp` está fijado con `=`: súbelo con `agentes_e2e` en verde y revisa
+  `cargo deny`. La puerta y `magi mcp` van solo por socket Unix y stdio: nunca
+  por HTTP ni TCP.
+- Pruebas de los agentes (sin red externa ni Claude Code real): las unitarias,
+  en sus módulos (`cargo test -p magi-ssh --lib agentes::`); las de
+  integración, con `TZ=UTC cargo test -p magi-ssh --test agentes_servidor --test
+  agentes_ui --test agentes_e2e --test redimensionado`, con el servidor SSH de
+  prueba y un cliente MCP de prueba. Lo que necesita Claude Code real va al
+  guion del informe de implementación. Si tocas `agentes.sh`, pásale
+  `shellcheck`.
 ## Al terminar una fase (o al pausar la sesión)
 
 1. Busca el archivo markdown que tenga `checklist` en el nombre correspondiente

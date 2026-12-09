@@ -21,8 +21,9 @@ use std::time::{Duration, Instant};
 use chrono::NaiveDate;
 use magi::config::{Config, Rutas};
 use magi::diagnostico::{
-    comprobar, ejecutar_en, recoger, AgenteObservado, Datos, Directorios, EquipoObservado, Estado,
-    EstadoDirectorio, ResultadoBaseDatos, ResultadoConfig, ResultadoEquipos, ServidorObservado,
+    comprobar, ejecutar_en, observar_agentes, recoger, AgenteObservado, AgentesObservados, Datos,
+    Directorios, EquipoObservado, Estado, EstadoDirectorio, HerramientaAvisos, InventarioAgentes,
+    ResultadoBaseDatos, ResultadoConfig, ResultadoEquipos, ServidorObservado,
     SincronizacionObservada,
 };
 use magi::termux::diagnostico::{
@@ -81,6 +82,16 @@ fn datos_sanos(rutas: Rutas) -> Datos {
         "SSH_AUTH_SOCK".to_string(),
         "/run/user/1000/ssh-agent.sock".to_string(),
     );
+    // La puerta para agentes (Fase 18): con herramienta de avisos y sin base
+    // de datos todavía.
+    let agentes = AgentesObservados {
+        socket: magi::servidor::puerta::ruta_puerta(&rutas),
+        avisos: HerramientaAvisos {
+            programa: "notify-send",
+            ruta: Some(PathBuf::from("/usr/bin/notify-send")),
+        },
+        inventario: InventarioAgentes::SinBaseDatos,
+    };
     Datos {
         version_app: magi::VERSION_APP.to_string(),
         protocolo: magi::protocolo::VERSION_PROTOCOLO,
@@ -96,6 +107,7 @@ fn datos_sanos(rutas: Rutas) -> Datos {
         sincronizacion: SincronizacionObservada::Desactivada,
         servidor: ServidorObservado::Apagado,
         agente: AgenteObservado::Claves(2),
+        agentes,
         binarios,
         variables,
         incluye_magi_config: true,
@@ -147,6 +159,12 @@ fn un_sistema_sano_no_tiene_avisos_ni_errores() {
             "terminal",
             "ssh_config",
             "sincronización",
+            // El bloque AGENTES (Fase 18).
+            "puerta",
+            "aviso",
+            "fichas",
+            "permisos",
+            "sin-agentes",
         ]
     );
     let (codigo, texto) = texto_de(&datos, false);
@@ -696,7 +714,15 @@ fn bloque_de(texto: &str) -> Vec<&str> {
 fn fuera_de_termux_el_diagnostico_no_tiene_bloque_ni_lineas_de_termux() {
     let datos = datos_sanos(rutas_de_prueba(Path::new("/home/usuario")));
     let informe = comprobar(&datos);
-    assert!(informe.bloques.is_empty());
+    // Solo el bloque AGENTES (Fase 18): ninguno de Termux.
+    assert_eq!(
+        informe
+            .bloques
+            .iter()
+            .map(|bloque| bloque.titulo)
+            .collect::<Vec<_>>(),
+        ["AGENTES"]
+    );
     assert!(
         informe
             .comprobaciones
@@ -713,8 +739,9 @@ fn fuera_de_termux_el_diagnostico_no_tiene_bloque_ni_lineas_de_termux() {
 }
 
 /// Fija la salida completa del diagnóstico en Linux: la Fase 17 no cambia ni
-/// una línea, ni un nombre, ni el orden, ni el ancho. (En macOS el llavero y
-/// el portapapeles son otros programas: solo se fija en Linux.)
+/// una línea, ni un nombre, ni el orden, ni el ancho, y la Fase 18 solo suma el
+/// bloque AGENTES al final. (En macOS el llavero y el portapapeles son otros
+/// programas: solo se fija en Linux.)
 #[cfg(target_os = "linux")]
 #[test]
 fn la_salida_completa_en_linux_es_la_de_siempre() {
@@ -741,7 +768,18 @@ fn la_salida_completa_en_linux_es_la_de_siempre() {
   ✓ ssh_config      ~/.ssh/config incluye magi_config
   ✓ sincronización  desactivada (sin carpeta en config.toml)
 ";
-    assert_eq!(texto, format!("{cabecera}{lineas}\n0 avisos, 0 errores\n"));
+    let agentes = "
+  AGENTES
+  ✓ puerta          /home/usuario/magi-agentes/agentes.sock · 39 bytes
+  ✓ aviso           notify-send (/usr/bin/notify-send)
+  ✓ fichas          ninguna (magi.db aún no existe)
+  ✓ permisos        ninguno (magi.db aún no existe)
+  ✓ sin-agentes     ningún host la lleva (magi.db aún no existe)
+";
+    assert_eq!(
+        texto,
+        format!("{cabecera}{lineas}{agentes}\n0 avisos, 0 errores\n")
+    );
 }
 
 #[test]
@@ -811,11 +849,19 @@ fn un_sistema_de_termux_sano_enseña_el_bloque_de_6_5() {
             "avisos",
             "segundo plano",
             "batería",
+            // El bloque AGENTES (Fase 18) va el último.
+            "puerta",
+            "aviso",
+            "fichas",
+            "permisos",
+            "sin-agentes",
         ]
     );
-    assert_eq!(informe.bloques.len(), 1);
+    assert_eq!(informe.bloques.len(), 2);
     assert_eq!(informe.bloques[0].titulo, "TERMUX");
     assert_eq!(informe.bloques[0].inicio, 14, "tras las generales");
+    assert_eq!(informe.bloques[1].titulo, "AGENTES");
+    assert_eq!(informe.bloques[1].inicio, 14 + 8, "tras el de Termux");
 
     let (codigo, texto) = texto_de(&datos, false);
     assert_eq!(codigo, 0);
@@ -2441,4 +2487,834 @@ fn una_senal_durante_la_espera_a_termux_api_mata_la_orden_y_sale_sin_informe() {
         }
         assert_eq!(escenario.dobles.llamadas("termux-battery-status").len(), 1);
     }
+}
+
+// ------------------------------------------------ el bloque AGENTES (Fase 18)
+//
+// Socket de la puerta y su longitud, herramienta de avisos, fichas, permisos
+// vigentes y etiqueta `sin-agentes`. Las tablas se leen sin modificarlas y un
+// fallo de lectura dice «sin datos», nunca «0 fichas».
+
+/// Las líneas del bloque AGENTES de la salida, desde su título hasta la línea
+/// en blanco que precede al resumen.
+fn bloque_agentes_de(texto: &str) -> Vec<&str> {
+    let mut lineas = texto.lines().skip_while(|linea| *linea != "  AGENTES");
+    assert!(lineas.next().is_some(), "falta el bloque AGENTES:\n{texto}");
+    lineas.take_while(|linea| !linea.is_empty()).collect()
+}
+
+/// La comprobación del bloque AGENTES con ese nombre.
+fn linea_agentes<'a>(
+    informe: &'a magi::diagnostico::Informe,
+    nombre: &str,
+) -> &'a magi::diagnostico::Comprobacion {
+    let inicio = informe
+        .bloques
+        .iter()
+        .find(|bloque| bloque.titulo == "AGENTES")
+        .expect("falta el bloque AGENTES")
+        .inicio;
+    informe.comprobaciones[inicio..]
+        .iter()
+        .find(|comprobacion| comprobacion.nombre == nombre)
+        .unwrap_or_else(|| panic!("falta la línea «{nombre}» del bloque AGENTES"))
+}
+
+/// Un sistema sano cuya puerta mide `longitud` bytes: el runtime es
+/// `/<relleno>/magi` y la puerta, `/<relleno>/magi-agentes/agentes.sock`.
+fn datos_con_puerta_de(longitud: usize) -> Datos {
+    let relleno = longitud - "/magi-agentes/agentes.sock".len() - 1;
+    let hogar = PathBuf::from("/home/usuario");
+    let rutas = Rutas {
+        datos: hogar.join("datos"),
+        config: hogar.join("config"),
+        estado: hogar.join("estado"),
+        runtime: PathBuf::from(format!("/{}/magi", "d".repeat(relleno))),
+        hogar,
+    };
+    let datos = datos_sanos(rutas);
+    assert_eq!(datos.agentes.socket.as_os_str().len(), longitud);
+    datos
+}
+
+#[test]
+fn el_bloque_agentes_va_aparte_y_al_final() {
+    let datos = datos_sanos(rutas_de_prueba(Path::new("/home/usuario")));
+    let informe = comprobar(&datos);
+    assert_eq!(informe.bloques.len(), 1);
+    assert_eq!(informe.bloques[0].titulo, "AGENTES");
+    assert_eq!(informe.bloques[0].inicio, 14, "tras las generales");
+    assert_eq!(informe.comprobaciones.len(), 19);
+    let (codigo, texto) = texto_de(&datos, false);
+    assert_eq!(codigo, 0);
+    // El título va tras una línea en blanco y antes del resumen.
+    assert!(
+        texto.contains("\n\n  AGENTES\n  ✓ puerta "),
+        "el bloque no va aparte:\n{texto}"
+    );
+    assert_eq!(bloque_agentes_de(&texto).len(), 5, "{texto}");
+    assert!(texto.ends_with("\n\n0 avisos, 0 errores\n"), "{texto}");
+}
+
+#[test]
+fn la_puerta_dice_su_socket_y_su_longitud() {
+    let datos = datos_sanos(rutas_de_prueba(Path::new("/home/usuario")));
+    let informe = comprobar(&datos);
+    let puerta = linea_agentes(&informe, "puerta");
+    assert_eq!(puerta.estado, Estado::Correcto);
+    assert_eq!(
+        puerta.detalle,
+        "/home/usuario/magi-agentes/agentes.sock · 39 bytes"
+    );
+    assert_eq!(puerta.arreglo, None);
+}
+
+#[test]
+fn la_puerta_avisa_cerca_del_limite_y_falla_al_pasarlo() {
+    // (longitud, estado, lo que dice)
+    let casos = [
+        (99, Estado::Correcto, "99 bytes"),
+        (100, Estado::Aviso, "100 bytes (cerca del máximo de 107)"),
+        (107, Estado::Aviso, "107 bytes (cerca del máximo de 107)"),
+        (
+            108,
+            Estado::Error,
+            "108 bytes (demasiado largo: el máximo es 107",
+        ),
+        (250, Estado::Error, "250 bytes (demasiado largo"),
+    ];
+    for (longitud, estado, texto) in casos {
+        let datos = datos_con_puerta_de(longitud);
+        let informe = comprobar(&datos);
+        let puerta = linea_agentes(&informe, "puerta");
+        assert_eq!(puerta.estado, estado, "{longitud}: {}", puerta.detalle);
+        assert!(
+            puerta.detalle.contains(texto),
+            "{longitud}: {}",
+            puerta.detalle
+        );
+        match estado {
+            Estado::Correcto => assert_eq!(puerta.arreglo, None),
+            Estado::Aviso => assert!(
+                puerta
+                    .arreglo
+                    .as_deref()
+                    .is_some_and(|arreglo| arreglo.contains("acorta XDG_RUNTIME_DIR")),
+                "{longitud}: {:?}",
+                puerta.arreglo
+            ),
+            _ => assert!(
+                puerta
+                    .arreglo
+                    .as_deref()
+                    .is_some_and(|arreglo| arreglo.contains("exporta XDG_RUNTIME_DIR")),
+                "{longitud}: {:?}",
+                puerta.arreglo
+            ),
+        }
+    }
+}
+
+#[test]
+fn una_puerta_demasiado_larga_es_un_error_y_sale_con_uno() {
+    // 108 bytes: la puerta no cabe, pero el socket del servidor (7 menos que
+    // el de la puerta) todavía sí: el código de salida es solo por la puerta.
+    let datos = datos_con_puerta_de(108);
+    let (codigo, texto) = texto_de(&datos, false);
+    assert_eq!(codigo, 1, "{texto}");
+    assert!(texto.contains("✕ puerta "), "{texto}");
+    assert!(
+        texto.contains("→ exporta XDG_RUNTIME_DIR a una ruta más corta"),
+        "{texto}"
+    );
+    assert!(texto.contains("sin la puerta para agentes"), "{texto}");
+    assert!(!texto.contains("✕ runtime"), "{texto}");
+    assert!(texto.contains("1 error"), "{texto}");
+    // Cerca del límite: un aviso y el código de siempre.
+    let (codigo, texto) = texto_de(&datos_con_puerta_de(104), false);
+    assert_eq!(codigo, 0, "{texto}");
+    assert!(texto.contains("! puerta "), "{texto}");
+    assert!(texto.contains("1 aviso, 0 errores"), "{texto}");
+}
+
+// ----------------------------------------------------- la herramienta de avisos
+
+/// Un directorio con un fichero que tiene ese nombre y ese modo.
+fn directorio_con(nombre: &str, modo: u32) -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt as _;
+    let directorio = tempfile::tempdir().expect("directorio temporal");
+    let ruta = directorio.path().join(nombre);
+    std::fs::write(&ruta, "#!/bin/sh\n").expect("escribiendo la herramienta");
+    std::fs::set_permissions(&ruta, std::fs::Permissions::from_mode(modo)).expect("permisos");
+    directorio
+}
+
+fn avisos_en(path: Option<&std::ffi::OsStr>, termux: bool) -> HerramientaAvisos {
+    let temporal = tempfile::tempdir().expect("directorio temporal");
+    observar_agentes(
+        &rutas_de_prueba(temporal.path()),
+        &ResultadoBaseDatos::NoExiste,
+        termux,
+        path,
+    )
+    .avisos
+}
+
+#[test]
+fn la_herramienta_de_avisos_se_busca_en_el_path_dado() {
+    let herramienta = magi::agentes::avisos::HERRAMIENTA;
+    // Presente y ejecutable.
+    let con = directorio_con(herramienta, 0o755);
+    let encontrada = avisos_en(Some(con.path().as_os_str()), false);
+    assert_eq!(encontrada.programa, herramienta);
+    assert_eq!(encontrada.ruta, Some(con.path().join(herramienta)));
+    // Detrás de otro directorio sin ella.
+    let vacio = tempfile::tempdir().expect("directorio temporal");
+    let path = std::env::join_paths([vacio.path(), con.path()]).expect("PATH");
+    assert_eq!(
+        avisos_en(Some(&path), false).ruta,
+        Some(con.path().join(herramienta))
+    );
+    // Ausente: un directorio sin ella, sin PATH, con el PATH vacío.
+    assert_eq!(avisos_en(Some(vacio.path().as_os_str()), false).ruta, None);
+    assert_eq!(avisos_en(None, false).ruta, None);
+    assert_eq!(avisos_en(Some(std::ffi::OsStr::new("")), false).ruta, None);
+    assert_eq!(avisos_en(Some(std::ffi::OsStr::new(":")), false).ruta, None);
+    // Un fichero que no es ejecutable no es una herramienta.
+    let sin_permiso = directorio_con(herramienta, 0o644);
+    assert_eq!(
+        avisos_en(Some(sin_permiso.path().as_os_str()), false).ruta,
+        None
+    );
+    // Ni un directorio con ese nombre.
+    let carpeta = tempfile::tempdir().expect("directorio temporal");
+    std::fs::create_dir(carpeta.path().join(herramienta)).expect("directorio");
+    assert_eq!(
+        avisos_en(Some(carpeta.path().as_os_str()), false).ruta,
+        None
+    );
+}
+
+#[test]
+fn en_termux_la_herramienta_de_avisos_es_la_de_termux() {
+    let con_termux_api = directorio_con("termux-notification", 0o755);
+    let encontrada = avisos_en(Some(con_termux_api.path().as_os_str()), true);
+    assert_eq!(encontrada.programa, "termux-notification");
+    assert_eq!(
+        encontrada.ruta,
+        Some(con_termux_api.path().join("termux-notification"))
+    );
+    // Fuera de Termux, esa orden no cuenta.
+    let fuera = avisos_en(Some(con_termux_api.path().as_os_str()), false);
+    assert_eq!(fuera.programa, magi::agentes::avisos::HERRAMIENTA);
+    assert_eq!(fuera.ruta, None);
+    // Y en Termux, `notify-send` no vale.
+    let con_notify = directorio_con("notify-send", 0o755);
+    assert_eq!(
+        avisos_en(Some(con_notify.path().as_os_str()), true).ruta,
+        None
+    );
+}
+
+#[test]
+fn con_herramienta_de_avisos_la_linea_es_correcta_y_sin_ella_es_un_aviso() {
+    let datos = datos_sanos(rutas_de_prueba(Path::new("/home/usuario")));
+    let informe = comprobar(&datos);
+    let aviso = linea_agentes(&informe, "aviso");
+    assert_eq!(aviso.estado, Estado::Correcto);
+    assert_eq!(aviso.detalle, "notify-send (/usr/bin/notify-send)");
+
+    let mut sin = datos_sanos(rutas_de_prueba(Path::new("/home/usuario")));
+    sin.agentes.avisos.ruta = None;
+    let informe = comprobar(&sin);
+    let aviso = linea_agentes(&informe, "aviso");
+    assert_eq!(aviso.estado, Estado::Aviso);
+    assert!(
+        aviso.detalle.contains("no hay notify-send en el PATH")
+            && aviso.detalle.contains("no avisará desde el escritorio"),
+        "{}",
+        aviso.detalle
+    );
+    assert_eq!(
+        aviso.arreglo.as_deref(),
+        Some("instala libnotify (notify-send)")
+    );
+    // Un aviso no cambia el código de salida.
+    let (codigo, texto) = texto_de(&sin, false);
+    assert_eq!(codigo, 0, "{texto}");
+    assert!(
+        texto.contains("! aviso           no hay notify-send en el PATH"),
+        "{texto}"
+    );
+    assert!(texto.contains("1 aviso, 0 errores"), "{texto}");
+    // macOS: osascript.
+    let mut mac = datos_sanos(rutas_de_prueba(Path::new("/home/usuario")));
+    mac.agentes.avisos = HerramientaAvisos {
+        programa: "osascript",
+        ruta: None,
+    };
+    let informe = comprobar(&mac);
+    let aviso = linea_agentes(&informe, "aviso");
+    assert_eq!(aviso.estado, Estado::Aviso);
+    assert!(aviso.detalle.contains("no hay osascript en el PATH"));
+    assert!(aviso.arreglo.as_deref().unwrap().contains("macOS"));
+}
+
+#[test]
+fn con_los_avisos_desactivados_no_hace_falta_herramienta() {
+    let mut datos = datos_sanos(rutas_de_prueba(Path::new("/home/usuario")));
+    datos.agentes.avisos.ruta = None;
+    let mut config = Config::default();
+    config.agentes.aviso_escritorio = magi::config::AvisoEscritorioAgentes::Nunca;
+    datos.config = ResultadoConfig::Valida(Box::new(config));
+    let informe = comprobar(&datos);
+    let aviso = linea_agentes(&informe, "aviso");
+    assert_eq!(aviso.estado, Estado::Correcto);
+    assert!(
+        aviso.detalle.contains("desactivados")
+            && aviso.detalle.contains("[agentes] aviso_escritorio"),
+        "{}",
+        aviso.detalle
+    );
+    assert_eq!((informe.avisos, informe.errores), (0, 0));
+}
+
+#[test]
+fn en_termux_la_linea_de_avisos_habla_de_termux_api() {
+    let mut datos = datos_termux();
+    datos.agentes.avisos = HerramientaAvisos {
+        programa: "termux-notification",
+        ruta: None,
+    };
+    let informe = comprobar(&datos);
+    let aviso = linea_agentes(&informe, "aviso");
+    assert_eq!(aviso.estado, Estado::Aviso);
+    assert!(aviso
+        .detalle
+        .contains("no hay termux-notification en el PATH"));
+    assert_eq!(
+        aviso.arreglo.as_deref(),
+        Some("instala el paquete termux-api y la app Termux:API")
+    );
+    // Con la herramienta, correcta; y con los avisos de Termux apagados, dice
+    // que lo están.
+    datos.agentes.avisos.ruta = Some(PathBuf::from(
+        "/data/data/com.termux/files/usr/bin/termux-notification",
+    ));
+    let informe = comprobar(&datos);
+    assert_eq!(linea_agentes(&informe, "aviso").estado, Estado::Correcto);
+    datos.agentes.avisos.ruta = None;
+    let mut config = Config::default();
+    config.termux.avisos = false;
+    datos.config = ResultadoConfig::Valida(Box::new(config));
+    let informe = comprobar(&datos);
+    let aviso = linea_agentes(&informe, "aviso");
+    assert_eq!(aviso.estado, Estado::Correcto);
+    assert!(aviso.detalle.contains("desactivados"), "{}", aviso.detalle);
+    // El socket de la puerta se enseña con `$TMPDIR`, como el del servidor.
+    let puerta = linea_agentes(&informe, "puerta");
+    assert!(
+        puerta
+            .detalle
+            .starts_with("$TMPDIR/magi-agentes-10234/agentes.sock"),
+        "{}",
+        puerta.detalle
+    );
+}
+
+// ------------------------------------------------- fichas, permisos y etiqueta
+
+/// Abre (creándola) la `magi.db` de `rutas`, hace `trabajo` y la cierra.
+fn con_almacen<R>(rutas: &Rutas, trabajo: impl FnOnce(&magi::almacen::Almacen) -> R) -> R {
+    std::fs::create_dir_all(&rutas.datos).expect("directorio de datos");
+    let almacen = magi::almacen::abrir(&rutas.base_datos()).expect("abriendo magi.db");
+    let resultado = trabajo(&almacen);
+    almacen.cerrar().expect("cerrando magi.db");
+    resultado
+}
+
+fn nuevo_agente(almacen: &magi::almacen::Almacen, nombre: &str) -> i64 {
+    let clave = magi::agentes::claves::generar().expect("generando la clave");
+    almacen
+        .crear_agente(nombre, "", &clave.hash, &clave.prefijo)
+        .expect("creando la ficha")
+}
+
+fn nuevo_host(almacen: &magi::almacen::Almacen, nombre: &str, etiquetas: &[&str]) -> i64 {
+    magi::almacen::hosts::crear(
+        almacen.conexion(),
+        &magi::modelo::DatosHost {
+            nombre: nombre.to_string(),
+            direccion: "192.0.2.10".to_string(),
+            usuario: Some("usuario".to_string()),
+            etiquetas: etiquetas.iter().map(ToString::to_string).collect(),
+            ..magi::modelo::DatosHost::default()
+        },
+        magi::modelo::Origen::Manual,
+    )
+    .expect("creando el host")
+}
+
+fn dar_permiso(almacen: &magi::almacen::Almacen, agente: i64, host: i64) -> i64 {
+    almacen
+        .dar_permiso_agente(
+            agente,
+            magi::almacen::agentes::NivelAgente::Mirar,
+            false,
+            &[magi::almacen::agentes::DestinoPermiso::Host(host)],
+            8,
+        )
+        .expect("dando el permiso")
+}
+
+/// La siembra de las pruebas: dos fichas activas y una retirada, cuatro
+/// permisos (dos vigentes, uno caducado y uno retirado, más el que se llevó
+/// la ficha retirada) y dos hosts con la etiqueta `sin-agentes` (uno con otras
+/// mayúsculas y espacios), de cuatro.
+fn sembrar_agentes(rutas: &Rutas) {
+    con_almacen(rutas, |almacen| {
+        let web_01 = nuevo_host(almacen, "web-01", &[]);
+        let _web_02 = nuevo_host(almacen, "web-02", &["sin-agentes"]);
+        let web_03 = nuevo_host(almacen, "web-03", &["otra"]);
+        let web_04 = nuevo_host(almacen, "web-04", &[]);
+        // Otras mayúsculas y espacios: el servidor compara recortado y en
+        // minúsculas.
+        almacen
+            .conexion()
+            .execute(
+                "INSERT INTO ETIQUETAS (nombre) VALUES ('  Sin-Agentes ')",
+                [],
+            )
+            .expect("etiqueta");
+        almacen
+            .conexion()
+            .execute(
+                "INSERT INTO HOST_ETIQUETAS (host_id, etiqueta_id) \
+                 VALUES (?1, (SELECT id FROM ETIQUETAS WHERE nombre = '  Sin-Agentes '))",
+                [web_04],
+            )
+            .expect("etiqueta del host");
+        let uno = nuevo_agente(almacen, "claude");
+        let otro = nuevo_agente(almacen, "otro");
+        let viejo = nuevo_agente(almacen, "viejo");
+        // Vigente y caducado de `claude`.
+        dar_permiso(almacen, uno, web_01);
+        let caducado = dar_permiso(almacen, uno, web_03);
+        let hace_una_hora = (chrono::Local::now() - chrono::TimeDelta::hours(1))
+            .format("%Y-%m-%dT%H:%M:%S%:z")
+            .to_string();
+        almacen
+            .conexion()
+            .execute(
+                "UPDATE PERMISOS_AGENTE SET caduca_en = ?1 WHERE id = ?2",
+                rusqlite::params![hace_una_hora, caducado],
+            )
+            .expect("caducando");
+        // Vigente y retirado de `otro`.
+        dar_permiso(almacen, otro, web_01);
+        let retirado = dar_permiso(almacen, otro, web_03);
+        assert!(almacen.retirar_permiso_agente(retirado).expect("retirando"));
+        // Un permiso de `viejo` y su ficha, retirada con él.
+        dar_permiso(almacen, viejo, web_01);
+        assert!(almacen.retirar_agente(viejo).expect("retirando la ficha"));
+    });
+}
+
+/// Los ficheros de una carpeta con su tamaño y su contenido.
+fn instantanea(carpeta: &Path) -> BTreeMap<String, Vec<u8>> {
+    std::fs::read_dir(carpeta)
+        .expect("leyendo la carpeta")
+        .map(|entrada| {
+            let entrada = entrada.expect("entrada");
+            (
+                entrada.file_name().to_string_lossy().into_owned(),
+                std::fs::read(entrada.path()).unwrap_or_default(),
+            )
+        })
+        .collect()
+}
+
+fn lineas_de_inventario(datos: &Datos) -> Vec<String> {
+    let informe = comprobar(datos);
+    ["fichas", "permisos", "sin-agentes"]
+        .iter()
+        .map(|nombre| {
+            let linea = linea_agentes(&informe, nombre);
+            format!("{}|{:?}|{}", linea.nombre, linea.estado, linea.detalle)
+        })
+        .collect()
+}
+
+#[test]
+fn las_fichas_los_permisos_y_la_etiqueta_se_cuentan_sin_tocar_la_base() {
+    let temporal = tempfile::tempdir().expect("directorio temporal");
+    let rutas = rutas_de_prueba(temporal.path());
+    sembrar_agentes(&rutas);
+    let antes = instantanea(&rutas.datos);
+    assert!(antes.contains_key("magi.db"));
+
+    let datos = recoger(rutas.clone());
+    assert_eq!(
+        datos.agentes.inventario,
+        InventarioAgentes::Leido {
+            fichas_activas: 2,
+            fichas_retiradas: 1,
+            fichas_ilegibles: 0,
+            permisos_vigentes: 2,
+            hosts_sin_agentes: 2,
+        }
+    );
+    assert_eq!(
+        lineas_de_inventario(&datos),
+        [
+            "fichas|Correcto|2 activas · 1 retirada",
+            "permisos|Correcto|2 vigentes",
+            "sin-agentes|Correcto|2 hosts la llevan: los agentes no los ven",
+        ]
+    );
+    // Ni la base ni su carpeta han cambiado: ni un byte, ni un fichero nuevo.
+    assert_eq!(
+        instantanea(&rutas.datos),
+        antes,
+        "el diagnóstico tocó magi.db"
+    );
+}
+
+#[test]
+fn con_una_sola_ficha_y_un_solo_host_el_texto_va_en_singular() {
+    let temporal = tempfile::tempdir().expect("directorio temporal");
+    let rutas = rutas_de_prueba(temporal.path());
+    con_almacen(&rutas, |almacen| {
+        let host = nuevo_host(almacen, "web-01", &["sin-agentes"]);
+        let agente = nuevo_agente(almacen, "claude");
+        dar_permiso(almacen, agente, host);
+    });
+    let datos = recoger(rutas);
+    assert_eq!(
+        lineas_de_inventario(&datos),
+        [
+            "fichas|Correcto|1 activa",
+            "permisos|Correcto|1 vigente",
+            "sin-agentes|Correcto|1 host la lleva: los agentes no lo ven",
+        ]
+    );
+}
+
+#[test]
+fn una_base_sin_agentes_dice_ninguna_y_no_sin_datos() {
+    let temporal = tempfile::tempdir().expect("directorio temporal");
+    let rutas = rutas_de_prueba(temporal.path());
+    con_almacen(&rutas, |almacen| {
+        nuevo_host(almacen, "web-01", &[]);
+    });
+    let datos = recoger(rutas);
+    assert_eq!(
+        lineas_de_inventario(&datos),
+        [
+            "fichas|Correcto|ninguna activa",
+            "permisos|Correcto|ninguno vigente",
+            "sin-agentes|Correcto|ningún host lleva la etiqueta",
+        ]
+    );
+}
+
+#[test]
+fn con_la_base_en_uso_se_leen_los_datos_del_wal_sin_crear_ni_tocar_laterales() {
+    let temporal = tempfile::tempdir().expect("directorio temporal");
+    let rutas = rutas_de_prueba(temporal.path());
+    std::fs::create_dir_all(&rutas.datos).expect("directorio de datos");
+    // El almacén se queda abierto (como con MAGI en marcha): sus datos viven
+    // en `magi.db-wal`.
+    let almacen = magi::almacen::abrir(&rutas.base_datos()).expect("abriendo magi.db");
+    let host = nuevo_host(&almacen, "web-01", &["sin-agentes"]);
+    let agente = nuevo_agente(&almacen, "claude");
+    dar_permiso(&almacen, agente, host);
+    let antes = instantanea(&rutas.datos);
+    assert!(antes.contains_key("magi.db-wal"), "{:?}", antes.keys());
+
+    let datos = recoger(rutas.clone());
+    assert_eq!(
+        lineas_de_inventario(&datos),
+        [
+            "fichas|Correcto|1 activa",
+            "permisos|Correcto|1 vigente",
+            "sin-agentes|Correcto|1 host la lleva: los agentes no lo ven",
+        ]
+    );
+    assert_eq!(
+        instantanea(&rutas.datos),
+        antes,
+        "el diagnóstico tocó la base o sus laterales"
+    );
+    drop(almacen);
+}
+
+#[test]
+fn una_fila_de_ficha_ilegible_se_cuenta_aparte_y_es_un_aviso() {
+    let temporal = tempfile::tempdir().expect("directorio temporal");
+    let rutas = rutas_de_prueba(temporal.path());
+    con_almacen(&rutas, |almacen| {
+        nuevo_agente(almacen, "claude");
+        // Una ficha escrita a mano con un nombre que MAGI no admite.
+        almacen
+            .conexion()
+            .execute(
+                "INSERT INTO AGENTES (nombre, nota, clave_hash, clave_prefijo, clave_cambiada_en, creado_en) \
+                 VALUES ('NOMBRE ROTO', '', 'x', 'y', 'z', 'z')",
+                [],
+            )
+            .expect("fila rota");
+    });
+    let datos = recoger(rutas);
+    assert!(matches!(
+        datos.agentes.inventario,
+        InventarioAgentes::Leido {
+            fichas_activas: 1,
+            fichas_ilegibles: 1,
+            ..
+        }
+    ));
+    let informe = comprobar(&datos);
+    let fichas = linea_agentes(&informe, "fichas");
+    assert_eq!(fichas.estado, Estado::Aviso);
+    assert!(
+        fichas.detalle.contains("1 activa") && fichas.detalle.contains("1 fila ilegible"),
+        "{}",
+        fichas.detalle
+    );
+}
+
+/// Con `datos_sanos` y lo que `observar_agentes` ve en esa base (que `daño`
+/// prepara), para comprobar los fallos de lectura.
+fn datos_con_base_danada(
+    dano: impl FnOnce(&Rutas),
+    base: ResultadoBaseDatos,
+) -> (Datos, tempfile::TempDir) {
+    let temporal = tempfile::tempdir().expect("directorio temporal");
+    let rutas = rutas_de_prueba(temporal.path());
+    dano(&rutas);
+    let mut datos = datos_sanos(rutas.clone());
+    // Solo cambia lo leído de la base: la herramienta de avisos sigue.
+    datos.agentes.inventario = observar_agentes(&rutas, &base, false, None).inventario;
+    (datos, temporal)
+}
+
+/// Un fallo de lectura nunca se parece a «0 fichas»: sin cifras, con el motivo,
+/// informativo (el problema de fondo ya sale en la línea `datos`).
+fn comprobar_sin_datos(datos: &Datos, motivo: &str) {
+    let informe = comprobar(datos);
+    for nombre in ["fichas", "permisos", "sin-agentes"] {
+        let linea = linea_agentes(&informe, nombre);
+        assert_eq!(linea.estado, Estado::Info, "{nombre}: {}", linea.detalle);
+        assert!(
+            linea.detalle.starts_with("sin datos (") && linea.detalle.contains(motivo),
+            "{nombre}: {}",
+            linea.detalle
+        );
+        assert!(
+            !linea.detalle.contains("ninguna") && !linea.detalle.contains("ninguno"),
+            "{nombre}: {}",
+            linea.detalle
+        );
+        assert!(
+            !linea.detalle.contains("activa") && !linea.detalle.contains("vigente"),
+            "{nombre}: parece una cifra inventada: {}",
+            linea.detalle
+        );
+    }
+    // Ni cuentan como aviso ni como error.
+    assert_eq!((informe.avisos, informe.errores), (0, 0));
+}
+
+#[test]
+fn si_no_se_puede_leer_la_base_el_bloque_dice_sin_datos() {
+    // Un fichero que no es una base de datos.
+    let (datos, _temporal) = datos_con_base_danada(
+        |rutas| {
+            std::fs::create_dir_all(&rutas.datos).expect("directorio de datos");
+            std::fs::write(rutas.base_datos(), b"esto no es SQLite, ni de lejos").expect("fichero");
+        },
+        ResultadoBaseDatos::Version(magi::almacen::migraciones::VERSION_BD),
+    );
+    assert!(
+        matches!(datos.agentes.inventario, InventarioAgentes::SinDatos(_)),
+        "{:?}",
+        datos.agentes.inventario
+    );
+    comprobar_sin_datos(&datos, "no se pudo");
+
+    // Una base sin las tablas de agentes aunque diga ser la actual.
+    let (datos, _temporal) = datos_con_base_danada(
+        |rutas| {
+            con_almacen(rutas, |almacen| {
+                almacen
+                    .conexion()
+                    .execute_batch(
+                        "PRAGMA foreign_keys = OFF;
+                         DROP TABLE PERMISO_DESTINOS;
+                         DROP TABLE PERMISOS_AGENTE;
+                         DROP TABLE AGENTES;",
+                    )
+                    .expect("quitando las tablas");
+            });
+        },
+        ResultadoBaseDatos::Version(magi::almacen::migraciones::VERSION_BD),
+    );
+    comprobar_sin_datos(&datos, "no se pudo leer AGENTES");
+
+    // Una base de otra versión: más nueva y más antigua.
+    let (datos, _temporal) = datos_con_base_danada(
+        |_| {},
+        ResultadoBaseDatos::Futura(magi::almacen::migraciones::VERSION_BD + 1),
+    );
+    comprobar_sin_datos(&datos, "más nueva que este MAGI");
+    let (datos, _temporal) = datos_con_base_danada(|_| {}, ResultadoBaseDatos::Version(11));
+    comprobar_sin_datos(&datos, "anterior a la Fase 18");
+    let (datos, _temporal) =
+        datos_con_base_danada(|_| {}, ResultadoBaseDatos::Error("x".to_string()));
+    comprobar_sin_datos(&datos, "no se pudo leer magi.db");
+}
+
+#[test]
+fn una_base_de_datos_ilegible_en_disco_no_da_cifras_de_agentes() {
+    let temporal = tempfile::tempdir().expect("directorio temporal");
+    let rutas = rutas_de_prueba(temporal.path());
+    std::fs::create_dir_all(&rutas.datos).expect("directorio de datos");
+    std::fs::write(rutas.base_datos(), vec![0xFF; 4096]).expect("fichero roto");
+    let datos = recoger(rutas);
+    assert!(matches!(datos.base_datos, ResultadoBaseDatos::Error(_)));
+    assert!(
+        matches!(datos.agentes.inventario, InventarioAgentes::SinDatos(_)),
+        "{:?}",
+        datos.agentes.inventario
+    );
+    // El error de fondo sigue saliendo en `datos`, y el bloque, sin cifras.
+    let (codigo, texto) = texto_de(&datos, false);
+    assert_eq!(codigo, 1, "{texto}");
+    assert!(texto.contains("✕ datos"), "{texto}");
+    assert!(texto.contains("· fichas          sin datos ("), "{texto}");
+}
+
+#[test]
+fn sin_base_de_datos_el_bloque_dice_que_aun_no_hay_nada() {
+    let temporal = tempfile::tempdir().expect("directorio temporal");
+    let rutas = rutas_de_prueba(temporal.path());
+    let datos = recoger(rutas.clone());
+    assert_eq!(datos.agentes.inventario, InventarioAgentes::SinBaseDatos);
+    assert_eq!(
+        datos.agentes.socket,
+        magi::servidor::puerta::ruta_puerta(&rutas)
+    );
+    let informe = comprobar(&datos);
+    for (nombre, texto) in [
+        ("fichas", "ninguna (magi.db aún no existe)"),
+        ("permisos", "ninguno (magi.db aún no existe)"),
+        (
+            "sin-agentes",
+            "ningún host la lleva (magi.db aún no existe)",
+        ),
+    ] {
+        let linea = linea_agentes(&informe, nombre);
+        assert_eq!(linea.estado, Estado::Correcto);
+        assert_eq!(linea.detalle, texto);
+    }
+}
+
+// ----------------------------------------------- el binario real, con su PATH
+
+/// `magi diagnostico` como proceso aparte en un Linux aislado: el entorno vacío,
+/// con las carpetas `XDG_*` de `rutas_aisladas` y este `PATH`.
+fn binario_con_path(raiz: &Path, path: &Path) -> std::process::Output {
+    std::process::Command::new(env!("CARGO_BIN_EXE_magi"))
+        .arg("diagnostico")
+        .env_clear()
+        .stdin(std::process::Stdio::null())
+        .env("HOME", raiz.join("h"))
+        .env("XDG_DATA_HOME", raiz.join("d"))
+        .env("XDG_CONFIG_HOME", raiz.join("c"))
+        .env("XDG_STATE_HOME", raiz.join("e"))
+        .env("XDG_RUNTIME_DIR", raiz.join("r"))
+        .env("LANG", "C.UTF-8")
+        .env("TZ", "UTC")
+        .env("PATH", path)
+        .output()
+        .expect("ejecutando magi diagnostico")
+}
+
+/// El número de avisos del resumen final («3 avisos, 0 errores»).
+fn avisos_del_resumen(texto: &str) -> usize {
+    let resumen = texto.lines().last().expect("resumen");
+    resumen
+        .split_whitespace()
+        .next()
+        .and_then(|numero| numero.parse().ok())
+        .unwrap_or_else(|| panic!("resumen ilegible: {resumen}"))
+}
+
+#[test]
+fn el_binario_enseña_el_bloque_agentes_con_su_base_y_su_path() {
+    let temporal = tempfile::Builder::new()
+        .prefix("mdg")
+        .tempdir()
+        .expect("directorio temporal");
+    let raiz = temporal.path();
+    for sub in ["h", "c", "e", "r"] {
+        std::fs::create_dir_all(raiz.join(sub)).expect("carpeta");
+    }
+    // Las rutas que calcula `directories` con esas variables.
+    let rutas = Rutas {
+        datos: raiz.join("d").join("magi"),
+        config: raiz.join("c").join("magi"),
+        estado: raiz.join("e").join("magi"),
+        hogar: raiz.join("h"),
+        runtime: raiz.join("r").join("magi"),
+    };
+    sembrar_agentes(&rutas);
+    let antes = instantanea(&rutas.datos);
+    let herramienta = magi::agentes::avisos::HERRAMIENTA;
+    let con = directorio_con(herramienta, 0o755);
+    let vacio = tempfile::tempdir().expect("directorio temporal");
+
+    // Con la herramienta de avisos en el PATH.
+    let salida = binario_con_path(raiz, con.path());
+    let texto = String::from_utf8(salida.stdout).expect("UTF-8");
+    let errores = String::from_utf8_lossy(&salida.stderr);
+    assert!(salida.status.success(), "{texto}\n{errores}");
+    let puerta = raiz.join("r").join("magi-agentes").join("agentes.sock");
+    let bloque = bloque_agentes_de(&texto);
+    assert_eq!(
+        bloque,
+        [
+            format!(
+                "  ✓ puerta          {} · {} bytes",
+                puerta.display(),
+                puerta.as_os_str().len()
+            ),
+            format!(
+                "  ✓ aviso           {herramienta} ({})",
+                con.path().join(herramienta).display()
+            ),
+            "  ✓ fichas          2 activas · 1 retirada".to_string(),
+            "  ✓ permisos        2 vigentes".to_string(),
+            "  ✓ sin-agentes     2 hosts la llevan: los agentes no los ven".to_string(),
+        ],
+        "{texto}"
+    );
+
+    // Sin ella: un aviso más, con su arreglo, y el mismo código de salida (el
+    // resto de avisos son los de un Linux sin nada instalado).
+    let avisos_con = avisos_del_resumen(&texto);
+    let salida = binario_con_path(raiz, vacio.path());
+    let texto = String::from_utf8(salida.stdout).expect("UTF-8");
+    assert!(salida.status.success(), "{texto}");
+    assert!(
+        texto.contains(&format!(
+            "  ! aviso           no hay {herramienta} en el PATH"
+        )),
+        "{texto}"
+    );
+    assert_eq!(avisos_del_resumen(&texto), avisos_con + 1, "{texto}");
+    assert!(texto.ends_with(" 0 errores\n"), "{texto}");
+    // La base, tal cual, tras las dos ejecuciones.
+    assert_eq!(instantanea(&rutas.datos), antes);
 }

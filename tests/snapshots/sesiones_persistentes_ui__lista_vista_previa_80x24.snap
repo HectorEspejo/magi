@@ -21,7 +21,7 @@ source: tests/sesiones_persistentes_ui/lista.rs
  │                                                                            │
 ─└────────────────────────────────────────────────────────────────────────────┘─
   agente-api · web-01 · libre · ! pide atención
-  servidor pid N · protocolo 10 · desde hace NN s
+  servidor pid N · protocolo 11 · desde hace NN s
 
 
  ◆ agente-api pide atención · web-01  ↵ engancharse  c compartir  ? más

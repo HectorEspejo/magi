@@ -1,6 +1,6 @@
 .ie \n(.g .ds Aq \(aq
 .el .ds Aq '
-.TH magi 1 2026-11-22 "magi 1.6.1" MAGI
+.TH magi 1 2026-12-06 "magi 1.7.0" MAGI
 .SH NOMBRE
 magi \- Gestor SSH de terminal (TUI) con estética de cabina técnica
 .SH SINOPSIS
@@ -67,6 +67,15 @@ El llavero de fichero con frase maestra de Termux: estado, cambio de frase y bor
 magi termux
 Utilidades de Termux: la fila de teclas y un aviso de prueba
 .TP
+magi mcp
+El servidor MCP de MAGI por stdio, para agentes de IA (lo arranca el agente)
+.TP
+magi agente
+Usa los hosts de MAGI como un agente de IA, por la línea de órdenes
+.TP
+magi agentes
+Fichas de los agentes de IA, permisos vigentes y peticiones pendientes; «cortar» es el freno de emergencia
+.TP
 magi autocompletado
 Escribe el script de autocompletado de la shell en la salida estándar
 .TP
@@ -76,4 +85,4 @@ Escribe la página man de MAGI en la salida estándar
 magi help
 Muestra este mensaje o la ayuda del subcomando indicado
 .SH VERSIÓN
-v1.6.1
+v1.7.0

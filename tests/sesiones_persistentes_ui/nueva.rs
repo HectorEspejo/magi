@@ -435,6 +435,7 @@ fn el_prefijo_n_de_una_pestana_abre_el_dialogo_con_el_host_de_la_pestana() {
     let mut prueba = Prueba::con_hosts(&["dev-01", "web-01"], false);
     let web = prueba.host_id("web-01");
     prueba.servidor(MensajeServidor::Bienvenida {
+        peticiones_agente: Vec::new(),
         version: magi::protocolo::VERSION_PROTOCOLO,
         version_app: "1.5.0".to_string(),
         pid: 4242,
@@ -1940,6 +1941,7 @@ fn la_lista_de_la_bienvenida_nunca_crea_fichas_de_host_marcado() {
     let mut prueba = Prueba::con_hosts(&["dev-01"], false);
     let dev = marcar_host(&mut prueba, "dev-01");
     prueba.servidor(MensajeServidor::Bienvenida {
+        peticiones_agente: Vec::new(),
         version: magi::protocolo::VERSION_PROTOCOLO,
         version_app: "1.6.1".to_string(),
         pid: 4242,

@@ -179,6 +179,16 @@ jobs:
             exit 1
           fi
           echo "excepción RUSTSEC-2026-0495 vigente hasta 2027-05-15"
+      - name: Caducidad de la excepción RUSTSEC-2026-0620
+        # Igual que las anteriores. Revisar al subir IronRDP, picky o age (el
+        # parche es curve25519-dalek 5.1.0) o si MAGI empieza a compilar con
+        # AVX-512.
+        run: |
+          if [[ "$(date -u +%Y-%m-%d)" > "2027-06-05" ]]; then
+            echo "La excepción RUSTSEC-2026-0620 caducó el 2027-06-05: revísala y renuévala." >&2
+            exit 1
+          fi
+          echo "excepción RUSTSEC-2026-0620 vigente hasta 2027-06-05"
 
   aur-plantilla:
     name: Plantilla AUR

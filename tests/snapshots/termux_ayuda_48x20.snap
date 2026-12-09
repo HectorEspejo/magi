@@ -3,7 +3,6 @@ source: tests/redimensionado/arnes.rs
 ---
 ┌ MAGI · FLOTA ────────── 7 hosts · 3 nominal ─┐
 │┌ AYUDA · FLOTA ─────────────────────────────┐│
-││  /               filtrar                   ││
 ││  a               activar o pausar el       ││
 ││                  auto-refresco             ││
 ││  !               snippets que apuntan al   ││
@@ -11,6 +10,7 @@ source: tests/redimensionado/arnes.rs
 ││  atajos          [flota.atajos]: snippet   ││
 ││                  sobre el host             ││
 ││  F8              Snippets                  ││
+││  F11             agentes de IA             ││
 ││  ⇥               alternar lista y detalle  ││
 ││                  (estrecho)                ││
 ││  Volumen arriba  + 1…9 (F1…F9) y + 0       ││
@@ -19,5 +19,5 @@ source: tests/redimensionado/arnes.rs
 ││                  esta ayuda                ││
 ││                                            ││
 ││  esc o ? para cerrar                       ││
-└└────────────────────────────────── ↑↓ 10/10 ┘┘
+└└────────────────────────────────── ↑↓ 11/11 ┘┘
  ↵ ssh  r sondear  ⇥ detalle  e editar  ? más

@@ -278,6 +278,7 @@ impl Prueba {
 
 fn bienvenida(sesiones: Vec<InfoSesion>) -> MensajeServidor {
     MensajeServidor::Bienvenida {
+        peticiones_agente: Vec::new(),
         version: magi::protocolo::VERSION_PROTOCOLO,
         version_app: "1.5.0".to_string(),
         pid: 4242,

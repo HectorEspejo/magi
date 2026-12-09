@@ -1798,8 +1798,8 @@ fn el_manual_del_repositorio_se_prepara() {
     let salida = temporal.path().join("libro");
     let informe = preparar(&carpeta, &salida).unwrap();
 
-    // Los 17 capítulos del índice, en su orden, y las demás páginas.
-    assert_eq!(informe.capitulos.len(), 17, "{:?}", informe.capitulos);
+    // Los 18 capítulos del índice, en su orden, y las demás páginas.
+    assert_eq!(informe.capitulos.len(), 18, "{:?}", informe.capitulos);
     let readme = fs::read_to_string(carpeta.join("README.md")).unwrap();
     let indice = readme
         .split("## Capítulos")
@@ -1813,13 +1813,13 @@ fn el_manual_del_repositorio_se_prepara() {
         .filter_map(|r| r.split_once(')').map(|(f, _)| f.to_string()))
         .collect();
     assert_eq!(informe.capitulos, del_indice);
-    assert_eq!(informe.ficheros.len(), 17 + 3, "{:?}", informe.ficheros);
+    assert_eq!(informe.ficheros.len(), 18 + 3, "{:?}", informe.ficheros);
     assert!(informe.ficheros.contains(&"README.md".to_string()));
     assert!(informe.ficheros.contains(&"estado.md".to_string()));
     assert!(informe.ficheros.contains(&"SUMMARY.md".to_string()));
 
     let summary = fs::read_to_string(salida.join("src/SUMMARY.md")).unwrap();
-    assert_eq!(summary.lines().count(), 2 + 17 + 1, "{summary}");
+    assert_eq!(summary.lines().count(), 2 + 18 + 1, "{summary}");
     for capitulo in &informe.capitulos {
         assert!(summary.contains(&format!("]({capitulo})\n")), "{capitulo}");
     }

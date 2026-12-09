@@ -75,6 +75,9 @@ Spanish, like the code, the comments and the interface:
 - [Inventory sync](docs/manual/sincronizacion.md)
 - [Remote desktop](docs/manual/escritorio-remoto.md) and
   [services, containers and logs](docs/manual/servicios.md)
+- [AI agents](docs/manual/agentes.md): a door for Claude Code and other agents
+  to use your hosts, with permissions that expire, approval in MAGI and no
+  credential ever shown to them
 - [Android app](docs/manual/app-android.md) and [Termux](docs/manual/termux.md)
 - [Shortcuts](docs/manual/atajos.md), [the `Include` in `~/.ssh/config`](docs/manual/ssh-config.md)
   and [security](docs/manual/seguridad.md)

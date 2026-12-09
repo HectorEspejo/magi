@@ -97,7 +97,36 @@ fn comprobacion_visible(deliberacion: &DeliberacionAbierta) -> Option<String> {
             .comprobacion
             .as_ref()
             .map(|comprobacion| format!("Antes de {}: {comprobacion}", plan.accion.texto())),
+        // Una petición de agente: la acción en una línea no dice la orden
+        // entera ni el diff, que enseña `v` (Fase 18), y hay que verlos antes
+        // de aprobar (`Ctrl+K` no aprueba sin haberlos abierto).
+        PlanDeliberado::Agente(plan) => plan.pista_detalle().map(|pista| {
+            if deliberacion.detalle_visto {
+                format!("v para ver {pista} (vista)")
+            } else {
+                format!("v para ver {pista} (obligatorio)")
+            }
+        }),
         _ => None,
+    }
+}
+
+/// ¿Falta por ver lo que se aprueba (la orden, el diff o el comando de una
+/// petición de agente)? La línea de `v` va entonces destacada.
+fn detalle_pendiente(deliberacion: &DeliberacionAbierta) -> bool {
+    matches!(&deliberacion.plan, PlanDeliberado::Agente(plan)
+        if plan.pista_detalle().is_some() && !deliberacion.detalle_visto)
+}
+
+/// El estilo de la línea de `comprobacion_visible`: tenue, o en acento y negrita
+/// si es el aviso de que falta ver el detalle antes de aprobar.
+fn estilo_de_comprobacion(deliberacion: &DeliberacionAbierta, tema: &Tema) -> Style {
+    if detalle_pendiente(deliberacion) {
+        Style::default()
+            .fg(tema.paleta.acento)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(tema.paleta.inactivo)
     }
 }
 
@@ -185,7 +214,7 @@ pub fn lineas(
     if let Some(comprobacion) = &comprobacion {
         lineas.push(Line::from(Span::styled(
             recortar(comprobacion, ancho, ascii),
-            tenue,
+            estilo_de_comprobacion(deliberacion, tema),
         )));
     }
     lineas.push(separador(ancho, tema));
@@ -516,7 +545,7 @@ fn dibujar_compacto(
     if let Some(comprobacion) = &comprobacion {
         lineas.push(Line::from(Span::styled(
             recortar(comprobacion, ancho_texto, ascii),
-            tenue,
+            estilo_de_comprobacion(deliberacion, tema),
         )));
     }
     for (indice, fila) in deliberacion

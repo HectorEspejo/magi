@@ -1,0 +1,23 @@
+---
+source: tests/redimensionado/vistas_r.rs
+---
+┌ MAGI · AGENTES ──────────────────────────────────────────┐
+│ ACTIVIDAD · 5 ──────────────────────────────────── ⇥ 4/4 │
+│  claude web-01 leer_fichero /etc/nginx/nginx… ✓ 3,1 KiB  │
+│  claude web-01 ejecutar     df -h             ✓ 0 · 0,2 s│
+│  claude db-01  logs         postgresql        ✓ 200 lín. │
+│  claude web-01 ejecutar     systemctl restar… ⚠ pendiente│
+│▸ claude db-01  leer_fichero /srv/app/.env     ✕ sensible │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+└──────────────────────────────────────────────────────────┘
+ ⚠ 2 peticiones · F11  ⇥ bloque  ↵ lo que vio  ? más

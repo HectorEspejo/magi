@@ -120,7 +120,7 @@ pub struct Suscripcion {
 /// `peticion_id`. Cada ventana numera sus peticiones desde el mismo rango, así
 /// que dos ventanas pueden repetir el id: el cliente forma parte de la clave
 /// (como en los escritorios de la Fase 12).
-type ClaveServicio = (u32, u64);
+pub(super) type ClaveServicio = (u32, u64);
 
 /// Estado en memoria del servidor para la vista Servicios.
 #[derive(Default)]
@@ -173,6 +173,12 @@ impl Servicios {
     /// El privilegio ya averiguado del host, si se conoce.
     pub fn privilegio_opt(&self, host_id: i64) -> Option<Privilegio> {
         self.privilegios.get(&host_id).copied()
+    }
+
+    /// Apunta el privilegio averiguado de un host (la puerta de los agentes lo
+    /// averigua con la misma suborden `privilegio` y lo comparte).
+    pub(super) fn recordar_privilegio(&mut self, host_id: i64, privilegio: Privilegio) {
+        self.privilegios.insert(host_id, privilegio);
     }
 
     /// El motor de contenedores del último listado de ese host.
@@ -353,6 +359,93 @@ pub fn deliberacion_usada(estado: &EstadoServidor, deliberacion_id: i64) -> bool
     estado.servicios.deliberacion_usada(deliberacion_id)
 }
 
+/// Por qué no se pudo anotar la acción de un agente entre las acciones en curso.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RechazoAccion {
+    /// El servidor se está apagando.
+    Apagando,
+    /// Hay otra acción en curso sobre ese objetivo (una sola por objetivo,
+    /// sea de la vista o de un agente).
+    Ocupado,
+}
+
+/// ¿Hay una acción en curso sobre ese objetivo de ese host (de la vista o de
+/// un agente)? Lo mira la puerta de los agentes antes de dejar una petición
+/// pendiente.
+pub(super) fn hay_accion_en_curso(
+    estado: &EstadoServidor,
+    host_id: i64,
+    objetivo: &Objetivo,
+) -> bool {
+    estado
+        .servicios
+        .acciones
+        .values()
+        .any(|otra| otra.info.host_id == host_id && otra.info.objetivo == *objetivo)
+}
+
+/// Anota la acción de servicio de un agente entre las acciones en curso, como
+/// si la hubiera pedido una ventana: cuenta como trabajo del servidor
+/// (`TrabajoServidor.acciones_servicio`), la vista Servicios la ve en
+/// `AccionesServicio{lista}` y nadie puede lanzar otra sobre el mismo objetivo
+/// mientras dure. La clave es `(id de su conexión de la puerta, id propio)`: el
+/// id de la conexión sale del mismo contador que el de las ventanas, así que
+/// no choca con ninguna. La deliberación que la autoriza la custodia el ciclo
+/// de vida de las peticiones, no esta anotación.
+///
+/// Se mira «ocupado» y se inserta bajo el mismo bloqueo (T27) y el cambio se
+/// difunde antes de su efecto (T40). Quien la anota la retira con
+/// [`retirar_accion_de_agente`] en todas las ramas.
+pub(super) async fn registrar_accion_de_agente(
+    estado: &Arc<Mutex<EstadoServidor>>,
+    clave: ClaveServicio,
+    info: InfoAccion,
+    espera_seg: u64,
+    cancelar: tokio_util::sync::CancellationToken,
+) -> Result<(), RechazoAccion> {
+    {
+        let mut estado_bloqueado = estado.lock().await;
+        if estado_bloqueado.apagando {
+            return Err(RechazoAccion::Apagando);
+        }
+        if hay_accion_en_curso(&estado_bloqueado, info.host_id, &info.objetivo) {
+            return Err(RechazoAccion::Ocupado);
+        }
+        estado_bloqueado.vacio_desde = None;
+        estado_bloqueado.servicios.acciones.insert(
+            clave,
+            AccionEnCurso {
+                solicitante: clave.0,
+                info,
+                espera_seg,
+                desde: Instant::now(),
+                deliberacion: None,
+                cancelar,
+            },
+        );
+    }
+    difundir_acciones(estado).await;
+    Ok(())
+}
+
+/// Retira la acción de un agente y difunde la lista. Si ya no estaba (el
+/// apagado la vació), no hace nada.
+pub(super) async fn retirar_accion_de_agente(
+    estado: &Arc<Mutex<EstadoServidor>>,
+    clave: ClaveServicio,
+) {
+    let quitada = estado
+        .lock()
+        .await
+        .servicios
+        .acciones
+        .remove(&clave)
+        .is_some();
+    if quitada {
+        difundir_acciones(estado).await;
+    }
+}
+
 /// ¿La petición pertenece al rango de la vista Servicios?
 pub fn peticion_del_rango(peticion_id: u64) -> bool {
     (crate::protocolo::RANGO_SERVICIOS..crate::protocolo::RANGO_ESCRITORIOS).contains(&peticion_id)
@@ -504,8 +597,9 @@ struct DesenlaceCanal {
 /// mandando lo que llega por `EventoCanal`. El canal se cierra siempre.
 ///
 /// `plazo` es el plazo de lectura (None en los logs: duran lo que la
-/// suscripción). `cancelar` cierra el canal desde fuera (PararLog o el
-/// apagado). `cerrar_entrada` manda el fin de la entrada estándar después de
+/// suscripción). `cancelar` cierra el canal desde fuera (PararLog, el apagado o
+/// la persona que corta una acción de un agente) y, si ya está cancelado antes de
+/// abrir el canal o justo antes del `exec`, la orden no se envía. `cerrar_entrada` manda el fin de la entrada estándar después de
 /// la contraseña (todo menos `logs`, que espera a que MAGI cierre el canal).
 fn lanzar_canal(
     handle: Arc<Handle<Cliente>>,
@@ -518,6 +612,20 @@ fn lanzar_canal(
     let (tx, rx) = mpsc::unbounded_channel();
     tokio::spawn(async move {
         let inicio = Instant::now();
+        let cancelada = |cancelar: &Option<tokio_util::sync::CancellationToken>| {
+            cancelar.as_ref().is_some_and(|token| token.is_cancelled())
+        };
+        let cortado = || {
+            EventoCanal::Fin(DesenlaceCanal {
+                cancelado: true,
+                ..DesenlaceCanal::default()
+            })
+        };
+        // Cancelado antes de abrir nada: no se abre ni se ejecuta.
+        if cancelada(&cancelar) {
+            let _ = tx.send(cortado());
+            return;
+        }
         let apertura = handle.clone();
         let canal = super::conexiones::abrir_con_plazo(PLAZO_CANAL, async move {
             apertura.channel_open_session().await
@@ -533,6 +641,14 @@ fn lanzar_canal(
                 return;
             }
         };
+        // Cancelado mientras se abría el canal (un viaje de ida y vuelta): se
+        // cierra sin enviar la orden. Es la última comprobación posible antes del
+        // `exec`: lo que se corta después ya está en el host.
+        if cancelada(&cancelar) {
+            let _ = tokio::time::timeout(Duration::from_secs(5), canal.close()).await;
+            let _ = tx.send(cortado());
+            return;
+        }
         if let Err(error) = canal.exec(true, comando.into_bytes()).await {
             let _ = tx.send(EventoCanal::Fin(DesenlaceCanal {
                 fallo: Some(format!("el host rechazó la orden: {error}")),
@@ -585,7 +701,9 @@ fn lanzar_canal(
                     None => std::future::pending::<()>().await,
                 }
             };
+            // `biased;`: si la cancelación y un dato están listos a la vez, gana ella.
             tokio::select! {
+                biased;
                 _ = cancelacion => {
                     desenlace.cancelado = true;
                     break;
@@ -655,16 +773,17 @@ fn lanzar_canal(
     rx
 }
 
-/// Salida acumulada de una suborden del script, acotada.
+/// Salida acumulada de una suborden del script, acotada. La puerta de los
+/// agentes (`puerta_exec`) lee de ella el texto, el código y si se cortó.
 #[derive(Default)]
-struct SalidaCanal {
+pub(super) struct SalidaCanal {
     stdout: Vec<u8>,
     stderr: Vec<u8>,
-    codigo: Option<i32>,
+    pub(super) codigo: Option<i32>,
     senal: Option<String>,
     fallo: Option<String>,
     tiempo: bool,
-    truncada: bool,
+    pub(super) truncada: bool,
 }
 
 impl SalidaCanal {
@@ -688,7 +807,7 @@ impl SalidaCanal {
         }
     }
 
-    fn texto(&self) -> String {
+    pub(super) fn texto(&self) -> String {
         String::from_utf8_lossy(&self.stdout).into_owned()
     }
 
@@ -716,55 +835,67 @@ async fn ejecutar_suborden(
     tope: usize,
 ) -> Result<SalidaCanal, String> {
     let tomada = tomar_conexion(estado, cliente_id, host).await?;
-    // El plazo de la operación empieza cuando la conexión ya está tomada (los
-    // diálogos de conexión no cuentan).
-    let resultado = async {
-        let privilegio = estado.lock().await.servicios.privilegio(host.id);
-        let comando = nucleo::orden::comando(suborden, privilegio);
-        let restante = plazo.max(Duration::from_millis(500));
-        let mut eventos = lanzar_canal(
-            tomada.handle.clone(),
-            comando,
-            contrasena.cloned(),
-            Some(restante),
-            None,
-            true,
-        );
-        let limite = tokio::time::Instant::now() + restante;
-        let mut salida = SalidaCanal::default();
-        loop {
-            match tokio::time::timeout_at(limite, eventos.recv()).await {
-                Err(_) => {
-                    salida.tiempo = true;
-                    break;
-                }
-                Ok(None) => {
-                    salida.tiempo = true;
-                    break;
-                }
-                Ok(Some(EventoCanal::Stdout(datos))) => salida.anadir(&datos, true, tope),
-                Ok(Some(EventoCanal::Stderr(datos))) => salida.anadir(&datos, false, tope),
-                Ok(Some(EventoCanal::Fin(desenlace))) => {
-                    salida.aplicar_fin(desenlace);
-                    break;
-                }
-            }
-        }
-        if salida.tiempo {
-            return Err(format!(
-                "«{}» no respondió en {} s",
-                host.nombre,
-                plazo.as_secs()
-            ));
-        }
-        if let Some(fallo) = &salida.fallo {
-            return Err(fallo.clone());
-        }
-        Ok(salida)
-    }
-    .await;
+    let resultado =
+        ejecutar_suborden_en(&tomada, estado, host, suborden, contrasena, plazo, tope).await;
     tomada.soltar().await;
     resultado
+}
+
+/// Lo mismo sobre una conexión que ya tiene quien llama (la puerta de los
+/// agentes la toma sin diálogos, con su propia política, y la suelta ella).
+/// El plazo de la operación empieza ya con la conexión tomada (los diálogos de
+/// conexión no cuentan). No suelta la conexión.
+pub(super) async fn ejecutar_suborden_en(
+    tomada: &ConexionTomada,
+    estado: &Arc<Mutex<EstadoServidor>>,
+    host: &Host,
+    suborden: &nucleo::orden::Suborden,
+    contrasena: Option<&Secreto>,
+    plazo: Duration,
+    tope: usize,
+) -> Result<SalidaCanal, String> {
+    let privilegio = estado.lock().await.servicios.privilegio(host.id);
+    let comando = nucleo::orden::comando(suborden, privilegio);
+    let restante = plazo.max(Duration::from_millis(500));
+    let mut eventos = lanzar_canal(
+        tomada.handle.clone(),
+        comando,
+        contrasena.cloned(),
+        Some(restante),
+        None,
+        true,
+    );
+    let limite = tokio::time::Instant::now() + restante;
+    let mut salida = SalidaCanal::default();
+    loop {
+        match tokio::time::timeout_at(limite, eventos.recv()).await {
+            Err(_) => {
+                salida.tiempo = true;
+                break;
+            }
+            Ok(None) => {
+                salida.tiempo = true;
+                break;
+            }
+            Ok(Some(EventoCanal::Stdout(datos))) => salida.anadir(&datos, true, tope),
+            Ok(Some(EventoCanal::Stderr(datos))) => salida.anadir(&datos, false, tope),
+            Ok(Some(EventoCanal::Fin(desenlace))) => {
+                salida.aplicar_fin(desenlace);
+                break;
+            }
+        }
+    }
+    if salida.tiempo {
+        return Err(format!(
+            "«{}» no respondió en {} s",
+            host.nombre,
+            plazo.as_secs()
+        ));
+    }
+    if let Some(fallo) = &salida.fallo {
+        return Err(fallo.clone());
+    }
+    Ok(salida)
 }
 
 /// El privilegio real del host: la primera vez se averigua con la suborden
@@ -803,6 +934,16 @@ async fn privilegio_conocido(
     Ok(privilegio)
 }
 
+/// Lo que dice la vista cuando el script sale con `ERROR sin_privilegio`: está
+/// dirigido a la persona (la tecla `!` es de la vista). Un agente no lo recibe
+/// nunca tal cual: la puerta lo traduce con [`MENSAJE_SIN_PRIVILEGIO`].
+pub(super) const MENSAJE_SIN_PRIVILEGIO: &str =
+    "sin privilegios en el host para esa orden; dale la contraseña de sudo con «!»";
+
+/// Lo mismo para `ERROR sin_permiso`.
+pub(super) const MENSAJE_SIN_PERMISO: &str =
+    "sin permiso en el host para leer eso; dale la contraseña de sudo con «!»";
+
 /// Traduce la salida de errores del script a un mensaje legible (§6).
 fn mensaje_de_error(salida: &SalidaCanal) -> String {
     let errores = salida.errores();
@@ -812,14 +953,8 @@ fn mensaje_de_error(salida: &SalidaCanal) -> String {
             return match codigo.trim() {
                 "objetivo" => "el objetivo no es válido para acciones".to_string(),
                 "privilegio" => "el privilegio del script no es válido".to_string(),
-                "sin_privilegio" => {
-                    "sin privilegios en el host para esa orden; dale la contraseña de sudo con «!»"
-                        .to_string()
-                }
-                "sin_permiso" => {
-                    "sin permiso en el host para leer eso; dale la contraseña de sudo con «!»"
-                        .to_string()
-                }
+                "sin_privilegio" => MENSAJE_SIN_PRIVILEGIO.to_string(),
+                "sin_permiso" => MENSAJE_SIN_PERMISO.to_string(),
                 otro => format!("el host devolvió «{otro}»"),
             };
         }
@@ -861,9 +996,13 @@ async fn listar(
     };
     // La pista de privilegio del script: se averigua la primera vez y se
     // guarda por host; el listado la refresca con su `MAGI_PRIV` (§7.3).
-    if let Err(motivo) = privilegio_conocido(estado, cliente_id, &host).await {
-        debug!(host_id, %motivo, "sin privilegio averiguado; se lista con sin_sudo");
-    }
+    let privilegio_averiguado = match privilegio_conocido(estado, cliente_id, &host).await {
+        Ok(_) => true,
+        Err(motivo) => {
+            debug!(host_id, %motivo, "sin privilegio averiguado; se lista con sin_sudo");
+            false
+        }
+    };
     let motores = {
         let config = estado.lock().await.config.clone();
         let preferencia: Vec<nucleo::MotorNombre> = config
@@ -912,10 +1051,15 @@ async fn listar(
             }
             {
                 let mut estado_bloqueado = estado.lock().await;
-                estado_bloqueado
-                    .servicios
-                    .privilegios
-                    .insert(host_id, listado.privilegio);
+                // El `MAGI_PRIV` del listado es el eco de la pista: si esa pista
+                // fue el `sin_sudo` por defecto (no se averiguó), guardarlo
+                // dejaría el host marcado sin sudo hasta reiniciar el servidor.
+                if privilegio_averiguado {
+                    estado_bloqueado
+                        .servicios
+                        .privilegios
+                        .insert(host_id, listado.privilegio);
+                }
                 if let Some(motor) = listado.motor.disponible() {
                     estado_bloqueado
                         .servicios
@@ -1255,7 +1399,7 @@ async fn comprobacion_propia(
 
 /// La comprobación de configuración que toca antes de una acción (§7.5): la
 /// propia sustituye a la conocida.
-async fn comprobacion_de(
+pub(super) async fn comprobacion_de(
     estado: &Arc<Mutex<EstadoServidor>>,
     host_id: i64,
     objetivo: &Objetivo,
@@ -1276,7 +1420,7 @@ async fn comprobacion_de(
 
 /// ¿La acción es posible en ese tipo de objetivo? (El estado no se mira en el
 /// servidor, §7.11; esto es solo coherencia del protocolo.)
-fn accion_valida(tipo: TipoObjetivo, accion: Accion) -> bool {
+pub(super) fn accion_valida(tipo: TipoObjetivo, accion: Accion) -> bool {
     match tipo {
         TipoObjetivo::Timer => accion == Accion::Lanzar,
         TipoObjetivo::Unidad => accion != Accion::Lanzar,
@@ -1529,68 +1673,22 @@ async fn ejecutar_accion(
     espera_seg: u64,
     cancelar: tokio_util::sync::CancellationToken,
 ) {
-    // El plazo total de una acción es `espera_seg + 30 s` e incluye la
-    // comprobación de configuración (que dentro del script tiene sus 20 s).
-    // La conexión no entra en ese plazo: los diálogos de huella, frase o
-    // contraseña no tienen plazo (regla del proyecto).
-    let plazo = Duration::from_secs(espera_seg + nucleo::limites::MARGEN_ACCION_SEG);
     let resultado = match tomar_conexion(&estado, cliente_id, &host).await {
         Ok(tomada) => {
-            let limite = tokio::time::Instant::now() + plazo;
-            let privilegio = estado.lock().await.servicios.privilegio(host.id);
-            let comando = nucleo::orden::comando(&suborden, privilegio);
-            let restante = plazo.max(Duration::from_millis(500));
-            let mut eventos = lanzar_canal(
-                tomada.handle.clone(),
-                comando,
+            let fin = correr_accion(
+                &estado,
+                (cliente_id, peticion_id),
+                &tomada,
+                &host,
+                &suborden,
                 sudo,
-                Some(restante),
-                Some(cancelar.clone()),
-                true,
-            );
-            let mut salida = SalidaCanal::default();
-            let mut pendiente = Vec::new();
-            let fin = loop {
-                if cancelar.is_cancelled() {
-                    break None;
-                }
-                match tokio::time::timeout_at(limite, eventos.recv()).await {
-                    Err(_) => {
-                        salida.tiempo = true;
-                        break Some(None);
-                    }
-                    Ok(None) => {
-                        salida.tiempo = true;
-                        break Some(None);
-                    }
-                    Ok(Some(EventoCanal::Stdout(datos))) => {
-                        salida.anadir(&datos, true, TOPE_ACCION);
-                        // Las fases que canta el script se difunden en vivo.
-                        for linea in extraer_lineas(&mut pendiente, &datos) {
-                            if let Some(fase) = nucleo::lectura::fase(&linea) {
-                                actualizar_fase(&estado, cliente_id, peticion_id, fase).await;
-                            }
-                        }
-                    }
-                    Ok(Some(EventoCanal::Stderr(datos))) => {
-                        salida.anadir(&datos, false, TOPE_ACCION);
-                    }
-                    Ok(Some(EventoCanal::Fin(desenlace))) => {
-                        salida.aplicar_fin(desenlace);
-                        break Some(Some(salida));
-                    }
-                }
-            };
+                espera_seg,
+                &cancelar,
+            )
+            .await;
             // Se suelta la conexión por identidad en todas las ramas (T34).
             tomada.soltar().await;
-            match fin {
-                None => None,
-                Some(None) => Some(Err(format!(
-                    "sin respuesta de «{}»; la orden puede seguir en el host",
-                    host.nombre
-                ))),
-                Some(Some(salida)) => Some(resultado_de_salida(&salida, &suborden)),
-            }
+            fin
         }
         Err(motivo) => Some(Err(motivo)),
     };
@@ -1600,6 +1698,92 @@ async fn ejecutar_accion(
         return;
     };
     terminar_accion(&estado, cliente_id, peticion_id, resultado).await;
+}
+
+/// Corre la suborden de una acción sobre una conexión que ya tiene quien
+/// llama (la vista la toma con sus diálogos; la puerta de los agentes, sin
+/// ellos), siguiendo las fases que canta el script (se difunden con la clave
+/// de la acción en `servicios.acciones`) y hasta el plazo de la acción.
+///
+/// El plazo total de una acción es `espera_seg + 30 s` e incluye la
+/// comprobación de configuración (que dentro del script tiene sus 20 s). La
+/// conexión no entra en ese plazo: los diálogos de huella, frase o contraseña
+/// no tienen plazo (regla del proyecto). No suelta la conexión.
+///
+/// Devuelve `None` si la cancelaron antes de que el script hablara (el efecto
+/// puede haber llegado al host), `Some(Err)` si el host no respondió a tiempo y
+/// `Some(Ok)` con lo que dijo el script (también si lo cortó una cancelación a
+/// medias: quien llama mira su token).
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn correr_accion(
+    estado: &Arc<Mutex<EstadoServidor>>,
+    clave: ClaveServicio,
+    tomada: &ConexionTomada,
+    host: &Host,
+    suborden: &nucleo::orden::Suborden,
+    sudo: Option<Secreto>,
+    espera_seg: u64,
+    cancelar: &tokio_util::sync::CancellationToken,
+) -> Option<Result<ResultadoServicio, String>> {
+    // Cortada antes de lanzar nada: no se abre el canal (`lanzar_canal` lo vuelve a
+    // mirar justo antes del `exec`).
+    if cancelar.is_cancelled() {
+        return None;
+    }
+    let plazo = Duration::from_secs(espera_seg + nucleo::limites::MARGEN_ACCION_SEG);
+    let limite = tokio::time::Instant::now() + plazo;
+    let privilegio = estado.lock().await.servicios.privilegio(host.id);
+    let comando = nucleo::orden::comando(suborden, privilegio);
+    let restante = plazo.max(Duration::from_millis(500));
+    let mut eventos = lanzar_canal(
+        tomada.handle.clone(),
+        comando,
+        sudo,
+        Some(restante),
+        Some(cancelar.clone()),
+        true,
+    );
+    let mut salida = SalidaCanal::default();
+    let mut pendiente = Vec::new();
+    let fin = loop {
+        if cancelar.is_cancelled() {
+            break None;
+        }
+        match tokio::time::timeout_at(limite, eventos.recv()).await {
+            Err(_) => {
+                salida.tiempo = true;
+                break Some(None);
+            }
+            Ok(None) => {
+                salida.tiempo = true;
+                break Some(None);
+            }
+            Ok(Some(EventoCanal::Stdout(datos))) => {
+                salida.anadir(&datos, true, TOPE_ACCION);
+                // Las fases que canta el script se difunden en vivo.
+                for linea in extraer_lineas(&mut pendiente, &datos) {
+                    if let Some(fase) = nucleo::lectura::fase(&linea) {
+                        actualizar_fase(estado, clave.0, clave.1, fase).await;
+                    }
+                }
+            }
+            Ok(Some(EventoCanal::Stderr(datos))) => {
+                salida.anadir(&datos, false, TOPE_ACCION);
+            }
+            Ok(Some(EventoCanal::Fin(desenlace))) => {
+                salida.aplicar_fin(desenlace);
+                break Some(Some(salida));
+            }
+        }
+    };
+    match fin {
+        None => None,
+        Some(None) => Some(Err(format!(
+            "sin respuesta de «{}»; la orden puede seguir en el host",
+            host.nombre
+        ))),
+        Some(Some(salida)) => Some(resultado_de_salida(&salida, suborden)),
+    }
 }
 
 /// El objetivo y la acción de una acción en curso, para interpretar la salida.
@@ -2496,5 +2680,333 @@ mod pruebas {
         assert!(servicios.deliberacion_usada(9));
         servicios.deliberaciones_en_vuelo.remove(&9);
         assert!(!servicios.deliberacion_usada(9));
+    }
+}
+
+/// Cancelación antes del `exec` (hallazgo servicio[5] de la revisión del sprint 2):
+/// una orden cortada mientras se abre el canal no puede llegar al host. Contra un
+/// servidor SSH mínimo en `127.0.0.1` que apunta los `exec` que recibe y deja a la
+/// prueba retener la apertura de un canal: el orden de los hechos lo fija la prueba,
+/// no el reloj.
+#[cfg(test)]
+mod pruebas_cancelacion {
+    use super::*;
+
+    use std::sync::Mutex as MutexStd;
+
+    use russh::server::Server as _;
+    use ssh_key::rand_core::UnwrapErr;
+    use ssh_key::{getrandom::SysRng, Algorithm, PrivateKey};
+    use tokio::net::TcpListener;
+    use tokio::sync::{Notify, Semaphore};
+    use tokio_util::sync::CancellationToken;
+
+    use super::super::ejecuciones::{ejecutar_exec, FinExec, SalidaHost};
+    use crate::conexion::cliente::Cliente;
+
+    /// Lo que ve y controla la prueba del servidor mínimo.
+    struct Observado {
+        /// Las órdenes `exec` que han llegado.
+        ordenes: MutexStd<Vec<String>>,
+        /// Se avisa cuando llega la petición de abrir un canal.
+        aperturas: Notify,
+        /// Cada apertura espera un permiso antes de aceptarse.
+        puerta: Semaphore,
+    }
+
+    struct ServidorMinimo {
+        observado: Arc<Observado>,
+    }
+
+    struct ManejadorMinimo {
+        observado: Arc<Observado>,
+    }
+
+    impl russh::server::Server for ServidorMinimo {
+        type Handler = ManejadorMinimo;
+
+        fn new_client(&mut self, _: Option<std::net::SocketAddr>) -> ManejadorMinimo {
+            ManejadorMinimo {
+                observado: self.observado.clone(),
+            }
+        }
+    }
+
+    impl russh::server::Handler for ManejadorMinimo {
+        type Error = russh::Error;
+
+        async fn auth_none(&mut self, _usuario: &str) -> Result<russh::server::Auth, Self::Error> {
+            Ok(russh::server::Auth::Accept)
+        }
+
+        async fn channel_open_session(
+            &mut self,
+            _canal: russh::Channel<russh::server::Msg>,
+            respuesta: russh::server::ChannelOpenHandle,
+            _sesion: &mut russh::server::Session,
+        ) -> Result<(), Self::Error> {
+            self.observado.aperturas.notify_one();
+            if let Ok(permiso) = self.observado.puerta.acquire().await {
+                permiso.forget();
+            }
+            respuesta.accept().await;
+            Ok(())
+        }
+
+        async fn exec_request(
+            &mut self,
+            canal: russh::ChannelId,
+            datos: &[u8],
+            sesion: &mut russh::server::Session,
+        ) -> Result<(), Self::Error> {
+            self.observado
+                .ordenes
+                .lock()
+                .expect("órdenes")
+                .push(String::from_utf8_lossy(datos).into_owned());
+            let _ = sesion.channel_success(canal);
+            let _ = sesion.exit_status_request(canal, 0);
+            let _ = sesion.eof(canal);
+            let _ = sesion.close(canal);
+            Ok(())
+        }
+    }
+
+    /// El servidor mínimo y un cliente ya autenticado contra él.
+    struct Banco {
+        observado: Arc<Observado>,
+        handle: Arc<Handle<Cliente>>,
+        _carpeta: tempfile::TempDir,
+        _servidor: tokio::task::JoinHandle<()>,
+    }
+
+    async fn montar(aperturas_libres: usize) -> Banco {
+        let observado = Arc::new(Observado {
+            ordenes: MutexStd::new(Vec::new()),
+            aperturas: Notify::new(),
+            puerta: Semaphore::new(aperturas_libres),
+        });
+        let carpeta = tempfile::tempdir().expect("carpeta");
+        let clave = PrivateKey::random(&mut UnwrapErr(SysRng), Algorithm::Ed25519).expect("clave");
+        let publica = clave.public_key().to_openssh().expect("clave pública");
+        let config = Arc::new(russh::server::Config {
+            keys: vec![clave],
+            ..Default::default()
+        });
+        let escucha = TcpListener::bind(("127.0.0.1", 0)).await.expect("escucha");
+        let puerto = escucha.local_addr().expect("dirección").port();
+        let mut servidor = ServidorMinimo {
+            observado: observado.clone(),
+        };
+        let tarea = tokio::spawn(async move {
+            let _ = servidor.run_on_socket(config, &escucha).await;
+        });
+        let known_hosts = carpeta.path().join("known_hosts");
+        std::fs::write(&known_hosts, format!("[127.0.0.1]:{puerto} {publica}\n"))
+            .expect("known_hosts");
+        let (tx, rx) = mpsc::unbounded_channel();
+        // El receptor se queda vivo en una tarea: el cliente no manda eventos si todo va bien.
+        tokio::spawn(async move {
+            let mut rx = rx;
+            while rx.recv().await.is_some() {}
+        });
+        let mut handle = russh::client::connect(
+            Arc::new(russh::client::Config::default()),
+            ("127.0.0.1", puerto),
+            Cliente::nuevo(tx, 1, "127.0.0.1", puerto, known_hosts, false),
+        )
+        .await
+        .expect("conexión");
+        let acceso = handle.authenticate_none("usuario").await.expect("acceso");
+        assert!(acceso.success(), "el servidor mínimo deja entrar");
+        Banco {
+            observado,
+            handle: Arc::new(handle),
+            _carpeta: carpeta,
+            _servidor: tarea,
+        }
+    }
+
+    impl Banco {
+        fn ordenes(&self) -> Vec<String> {
+            self.observado.ordenes.lock().expect("órdenes").clone()
+        }
+
+        /// Espera a que el servidor haya atendido todo lo que se le mandó antes: el
+        /// servidor atiende los mensajes de una conexión en orden, así que cuando
+        /// acepta un canal nuevo ya ha visto cualquier `exec` anterior.
+        async fn barrera(&self) {
+            self.observado.puerta.add_permits(1);
+            let canal = self
+                .handle
+                .channel_open_session()
+                .await
+                .expect("canal de la barrera");
+            let _ = canal.close().await;
+            // La apertura de la barrera dejó su aviso guardado: se consume.
+            self.observado.aperturas.notified().await;
+        }
+    }
+
+    /// Lo que cuenta `lanzar_canal` hasta su fin: el desenlace.
+    async fn fin_de(mut eventos: mpsc::UnboundedReceiver<EventoCanal>) -> DesenlaceCanal {
+        loop {
+            let evento = tokio::time::timeout(Duration::from_secs(20), eventos.recv())
+                .await
+                .expect("el canal no terminó en 20 s");
+            match evento {
+                Some(EventoCanal::Fin(desenlace)) => return desenlace,
+                Some(_) => {}
+                None => panic!("el canal se cerró sin `Fin`"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn sin_cancelar_la_orden_llega_al_host_y_la_prueba_ve_el_exec() {
+        // Testigo: sin esto, las demás pruebas podrían no ver nada por otra razón.
+        let banco = montar(usize::MAX >> 4).await;
+        let eventos = lanzar_canal(
+            banco.handle.clone(),
+            "echo uno".to_string(),
+            None,
+            Some(Duration::from_secs(10)),
+            Some(CancellationToken::new()),
+            true,
+        );
+        let desenlace = fin_de(eventos).await;
+        assert!(!desenlace.cancelado);
+        assert_eq!(desenlace.codigo, Some(0));
+        assert_eq!(banco.ordenes(), vec!["echo uno".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn un_canal_cortado_antes_de_abrirse_no_envia_la_orden() {
+        let banco = montar(usize::MAX >> 4).await;
+        let token = CancellationToken::new();
+        token.cancel();
+        let eventos = lanzar_canal(
+            banco.handle.clone(),
+            "touch /ruta/MARCA".to_string(),
+            None,
+            Some(Duration::from_secs(10)),
+            Some(token),
+            true,
+        );
+        let desenlace = fin_de(eventos).await;
+        assert!(desenlace.cancelado);
+        banco.barrera().await;
+        assert!(banco.ordenes().is_empty(), "{:?}", banco.ordenes());
+    }
+
+    #[tokio::test]
+    async fn un_canal_cortado_mientras_se_abre_no_envia_la_orden() {
+        // La apertura queda retenida en el servidor; se corta; se deja seguir.
+        let banco = montar(0).await;
+        let token = CancellationToken::new();
+        let eventos = lanzar_canal(
+            banco.handle.clone(),
+            "touch /ruta/MARCA".to_string(),
+            None,
+            Some(Duration::from_secs(10)),
+            Some(token.clone()),
+            true,
+        );
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            banco.observado.aperturas.notified(),
+        )
+        .await
+        .expect("el servidor no vio la apertura");
+        token.cancel();
+        banco.observado.puerta.add_permits(1);
+        let desenlace = fin_de(eventos).await;
+        assert!(desenlace.cancelado);
+        banco.barrera().await;
+        assert!(
+            banco.ordenes().is_empty(),
+            "la orden cortada llegó al host: {:?}",
+            banco.ordenes()
+        );
+    }
+
+    #[tokio::test]
+    async fn un_exec_cortado_antes_de_abrirse_no_envia_la_orden() {
+        let banco = montar(usize::MAX >> 4).await;
+        let token = CancellationToken::new();
+        token.cancel();
+        let salida = SalidaHost::default();
+        let fin = ejecutar_exec(
+            &banco.handle,
+            "touch /ruta/MARCA",
+            Duration::from_secs(10),
+            &token,
+            &salida,
+        )
+        .await;
+        assert_eq!(fin, FinExec::Cancelado);
+        banco.barrera().await;
+        assert!(banco.ordenes().is_empty(), "{:?}", banco.ordenes());
+    }
+
+    #[tokio::test]
+    async fn un_exec_cortado_mientras_se_abre_el_canal_no_envia_la_orden() {
+        let banco = montar(0).await;
+        // Se repite: es una guarda (el `select!` de la apertura ya cubría la
+        // cancelación que llega con el canal a medio abrir) y no debe depender del
+        // orden en que se atiendan los eventos.
+        for vuelta in 0..8 {
+            let token = CancellationToken::new();
+            let tarea = {
+                let (handle, token) = (banco.handle.clone(), token.clone());
+                tokio::spawn(async move {
+                    let salida = SalidaHost::default();
+                    ejecutar_exec(
+                        &handle,
+                        "touch /ruta/MARCA",
+                        Duration::from_secs(10),
+                        &token,
+                        &salida,
+                    )
+                    .await
+                })
+            };
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                banco.observado.aperturas.notified(),
+            )
+            .await
+            .expect("el servidor no vio la apertura");
+            token.cancel();
+            banco.observado.puerta.add_permits(1);
+            let fin = tokio::time::timeout(Duration::from_secs(20), tarea)
+                .await
+                .expect("el exec no terminó")
+                .expect("la tarea");
+            assert_eq!(fin, FinExec::Cancelado, "vuelta {vuelta}");
+            banco.barrera().await;
+            assert!(
+                banco.ordenes().is_empty(),
+                "vuelta {vuelta}: la orden cortada llegó al host: {:?}",
+                banco.ordenes()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn un_exec_que_no_se_corta_llega_y_termina() {
+        // El testigo del `exec`: sin cancelación, la orden llega y acaba con su código.
+        let banco = montar(usize::MAX >> 4).await;
+        let salida = SalidaHost::default();
+        let fin = ejecutar_exec(
+            &banco.handle,
+            "echo dos",
+            Duration::from_secs(10),
+            &CancellationToken::new(),
+            &salida,
+        )
+        .await;
+        assert_eq!(fin, FinExec::Codigo(0));
+        assert_eq!(banco.ordenes(), vec!["echo dos".to_string()]);
     }
 }

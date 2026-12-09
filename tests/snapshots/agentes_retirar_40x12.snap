@@ -1,0 +1,15 @@
+---
+source: tests/redimensionado/vistas_r.rs
+---
+┌ MAGI · AGENTES ──────────────────────┐
+│┌ RETIRAR LA FICHA ──────────────────┐│
+││                                    ││
+││ ¿Retirar la ficha de «claude»?     ││
+││ Es definitiva: no se reactiva y su ││
+││ nombre no se reutiliza. Se retiran ││
+││ sus permisos y sus peticiones      ││
+││ pendientes se rechazan.            ││
+││                                    ││
+││ s confirmar   n / esc cancelar     ││
+└└────────────────────────────────────┘┘
+ ⇥ bloque  n nuevo  p permiso  ? más

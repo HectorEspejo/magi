@@ -1,0 +1,15 @@
+---
+source: tests/redimensionado/vistas_r.rs
+---
+┌ MAGI · AGENTES ──────────────────────┐
+│┌ LO QUE VIO EL AGENTE ──────────────┐│
+││ claude · web-01 · ejecutar         ││
+││ df -h                              ││
+││ Filesystem      Size               ││
+││ Used Avail Use% Mounted on         ││
+││ /dev/vda1         20G   1G   20G   ││
+││ 1% /srv/datos-1                    ││
+││                                    ││
+││ ↑↓ desplazar   esc cerrar          ││
+└└─────────────────────────── ↑↓ 1/82 ┘┘
+ ⚠ 2  ⇥ bloque  ↵ lo que vio  ? más

@@ -1,0 +1,27 @@
+---
+source: tests/redimensionado/vistas_r.rs
+---
+┌ MAGI · AGENTES ──────────────────────────────────────────────────────────────┐
+│ PETICIONES · 0 ──────────────────────────────────────────────────────────────│
+│  sin peticiones                                                              │
+│ AGENTES · 0 ───────────────────────│ PERMISOS ───────────────────────────────│
+│  sin agentes: n crea uno y te da s…│  elige un agente                        │
+│ ACTIVIDAD · 0 ───────────────────────────────────────────────────────────────│
+│  sin actividad: lo que hagan los agentes sale aquí                           │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
+ ↵ revisar  n nuevo  p permiso  X cortar  / filtrar  q volver  ? más

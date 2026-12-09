@@ -1,0 +1,96 @@
+#!/bin/sh
+ESTADO="@DIR@"
+printf 'sudo %s\n' "$*" >> "$ESTADO/llamadas"
+{ printf 'LLAMADA LC_ALL=%s\n' "${LC_ALL:-}"; for a in "$@"; do printf 'ARG %s\n' "$a"; done; } >> "$ESTADO/sudo_args"
+modo=$(cat "$ESTADO/sudo_modo" 2>/dev/null || echo sin_clave)
+clave=$(cat "$ESTADO/sudo_clave" 2>/dev/null || echo secreta)
+leer=no
+validar=no
+sin_pedir=no
+while [ "$#" -gt 0 ]; do
+  case $1 in
+    -n) sin_pedir=si; shift ;;
+    -S) leer=si; shift ;;
+    -p) shift; [ "$#" -gt 0 ] && shift ;;
+    -v) validar=si; shift ;;
+    --) shift; break ;;
+    -*) shift ;;
+    *) break ;;
+  esac
+done
+if [ "$modo" = sin_sudo ]; then
+  echo "usuario1 is not in the sudoers file.  This incident will be reported." >&2
+  exit 1
+fi
+hace_falta=no
+if [ "$modo" = con_clave ]; then
+  hace_falta=si
+  if [ "$validar" = no ] && [ "$#" -gt 0 ]; then
+    for permitida in $(cat "$ESTADO/nopasswd" 2>/dev/null); do
+      [ "$permitida" = "$1" ] && hace_falta=no
+    done
+  fi
+  [ -f "$ESTADO/cred_$PPID" ] && hace_falta=no
+  [ -f "$ESTADO/credencial_global" ] && hace_falta=no
+fi
+if [ "$hace_falta" = si ]; then
+  if [ "$sin_pedir" = si ] || [ "$leer" = no ]; then
+    echo "sudo: a password is required" >&2
+    exit 1
+  fi
+  IFS= read -r intento || intento=
+  if [ "$intento" != "$clave" ]; then
+    echo "Sorry, try again." >&2
+    echo "sudo: 1 incorrect password attempt" >&2
+    exit 1
+  fi
+  [ -f "$ESTADO/sudo_sin_cache" ] || : > "$ESTADO/cred_$PPID"
+fi
+if [ "$validar" = si ]; then
+  exit 0
+fi
+if [ "$1" = sha256sum ]; then
+  ultimo=
+  for a in "$@"; do ultimo=$a; done
+  printf '%s %s\n' "$(stat -c '%a' -- "$ultimo" 2>/dev/null)" "$ultimo" >> "$ESTADO/modo_al_calcular"
+  if [ -f "$ESTADO/sha_espera" ]; then
+    sleep "$(cat "$ESTADO/sha_espera")"
+  fi
+fi
+if [ "$1" = install ]; then
+  if [ -f "$ESTADO/install_espera" ]; then
+    sleep "$(cat "$ESTADO/install_espera")"
+  fi
+  if [ -f "$ESTADO/install_cambia" ]; then
+    # Como un proceso que cambia el temporal del usuario justo antes de que root
+    # lo copie: el penúltimo argumento de install es el temporal.
+    penultimo=
+    ultimo=
+    for a in "$@"; do
+      penultimo=$ultimo
+      ultimo=$a
+    done
+    echo "contenido de otro, no el aprobado" > "$penultimo"
+  fi
+  if [ -f "$ESTADO/install_falla" ]; then
+    echo "install: cannot create regular file: No space left on device" >&2
+    exit 1
+  fi
+  shift
+  n=$#
+  while [ "$n" -gt 0 ]; do
+    a=$1
+    shift
+    n=$((n - 1))
+    case $a in
+      -o|-g) shift; n=$((n - 1)) ;;
+      *) set -- "$@" "$a" ;;
+    esac
+  done
+  exec install "$@"
+fi
+if [ "$1" = mv ] && [ -f "$ESTADO/mv_falla" ]; then
+  echo "mv: cannot move: Input/output error" >&2
+  exit 1
+fi
+exec "$@"

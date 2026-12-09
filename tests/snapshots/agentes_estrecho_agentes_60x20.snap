@@ -1,0 +1,23 @@
+---
+source: tests/redimensionado/vistas_r.rs
+---
+┌ MAGI · AGENTES ──────────────────────────────────────────┐
+│ AGENTES · 2 ────────────────────────────────────── ⇥ 2/4 │
+│▸● claude   2 permisos   NN s   magi_ag_AAAA Claude Code …│
+│ ○ opencode sin permisos —      magi_ag_BBBB              │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+└──────────────────────────────────────────────────────────┘
+ ⚠ 2 peticiones de agentes · F11  ⇥ bloque  n nuevo  ? más

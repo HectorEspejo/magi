@@ -1,0 +1,33 @@
+---
+source: tests/redimensionado/vistas_r.rs
+---
++ MAGI - AGENTES ----------------------------------------------------------------------------------+
+| PETICIONES - 2 ----------------------------------------------------------------------------------|
+|>! claude web-01 ejecutar         systemctl restart nginx                                hace NN s|
+| ! claude db-01  escribir_fichero /etc/postgresql/16/main/postgresql.conf                hace NN m|
+| AGENTES - 2 -------------------------------| PERMISOS DE claude ---------------------------------|
+|>* claude   2 permisos   NN s   magi_ag_AAAA|> shell  web-01                     hasta 01/01 18:00|
+| o opencode sin permisos -      magi_ag_BBBB|  mirar  grupo produccion     sens. hasta 02/01 10:00|
+|                                            |  operar etiq. staging              caducado         |
+| ACTIVIDAD - 5 -----------------------------------------------------------------------------------|
+|  HH:MM:SS claude web-01 leer_fichero /etc/nginx/nginx.conf                            + 3,1 KiB  |
+|  HH:MM:SS claude web-01 ejecutar     df -h                                            + 0 - 0,2 s|
+|  HH:MM:SS claude db-01  logs         postgresql                                       + 200 lín. |
+|  HH:MM:SS claude web-01 ejecutar     systemctl restart nginx                          ! pendiente|
+|> HH:MM:SS claude db-01  leer_fichero /srv/app/.env                                    x sensible |
+|                                                                                                  |
+|                                                                                                  |
+|                                                                                                  |
+|                                                                                                  |
+|                                                                                                  |
+|                                                                                                  |
+|                                                                                                  |
+|                                                                                                  |
+|                                                                                                  |
+|                                                                                                  |
+|                                                                                                  |
+|                                                                                                  |
+|                                                                                                  |
+|                                                                                                  |
++--------------------------------------------------------------------------------------------------+
+ ! 2 peticiones de agentes - claude en web-01 - F11  enter revisar  n nuevo  X cortar  ? más

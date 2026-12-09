@@ -101,6 +101,7 @@ impl Prueba {
     /// La `Bienvenida` de un servidor sin sesiones.
     fn bienvenida(&mut self) {
         self.servidor(MensajeServidor::Bienvenida {
+            peticiones_agente: Vec::new(),
             version: VERSION_PROTOCOLO,
             version_app: "1.5.0".to_string(),
             pid: 4242,
@@ -327,6 +328,7 @@ impl Prueba {
     fn entrar_en_sesion(&mut self) {
         let host = self.host_id("web-01");
         self.servidor(MensajeServidor::Bienvenida {
+            peticiones_agente: Vec::new(),
             version: VERSION_PROTOCOLO,
             version_app: "1.5.0".to_string(),
             pid: 4242,

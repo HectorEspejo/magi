@@ -93,7 +93,9 @@ fn texto_para_campo(texto: &str) -> String {
 /// consumió un campo.
 #[doc(hidden)]
 pub fn pegar_en_dialogo(dialogo: &mut Dialogo, texto: &mut String) -> bool {
-    let es_frase = matches!(dialogo, Dialogo::Llavero(llavero) if llavero.modo.es_secreto());
+    let es_frase = matches!(dialogo, Dialogo::Llavero(llavero) if llavero.modo.es_secreto())
+        // La contraseña de sudo de una aprobación de agente (Fase 18).
+        || matches!(dialogo, Dialogo::Aprobacion(aprobacion) if aprobacion.pega_secreto());
     // Siempre se borra el saneado; solo el original si es una frase (el
     // resto de los pegados no son secretos).
     let saneado = Zeroizing::new(texto_para_campo(texto));
@@ -1314,6 +1316,13 @@ impl App {
                 self.desadjuntar_paneles();
                 self.vista_previa = Some(self.vista);
                 self.vista = Vista::Sesiones;
+            }
+            // Los agentes de IA (Fase 18): la vista, desde la sesión, como `l`.
+            KeyCode::Char('a') => {
+                // Como al salir a cualquier otra vista: suelta los paneles, la
+                // escritura en varios, el historial y el ratón.
+                self.dejar_vista_sesion();
+                self.abrir_agentes();
             }
             KeyCode::Char('c') => self.abrir_paleta_conectar(),
             KeyCode::Char('x') => self.preguntar_cerrar_panel(),

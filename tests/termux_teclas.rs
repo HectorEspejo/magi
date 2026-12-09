@@ -1785,6 +1785,7 @@ impl Prueba {
             api,
         };
         prueba.evento(Evento::Servidor(MensajeServidor::Bienvenida {
+            peticiones_agente: Vec::new(),
             version: VERSION_PROTOCOLO,
             version_app: "1.6.0".to_string(),
             pid: 4242,

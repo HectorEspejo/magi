@@ -331,6 +331,7 @@ impl russh::server::Server for ServidorSesion {
             programa_shell: self.programa_shell.clone(),
             entorno_extra: self.entorno_extra.clone(),
             entradas: Arc::new(Mutex::new(HashMap::new())),
+            bombeos: Arc::new(Mutex::new(HashMap::new())),
             procesos: Arc::new(Mutex::new(HashMap::new())),
             shells: HashSet::new(),
             usuario: String::new(),
@@ -345,6 +346,11 @@ pub struct HandlerSesion {
     /// pid (y grupo) del proceso de cada `exec`, para matarlo si se cierra el
     /// canal antes de que termine.
     procesos: Arc<Mutex<HashMap<u32, u32>>>,
+    /// La tarea que bombea la salida de cada `sftp-server` al canal: al cerrarse
+    /// el canal se detiene, como en un `sshd` (que no envía nada a un canal
+    /// cerrado) y para que lo que el proceso siga escribiendo no se cuele en la
+    /// sesión mientras el cliente abre otro canal.
+    bombeos: Arc<Mutex<HashMap<u32, tokio::task::AbortHandle>>>,
     /// Canales con shell (pestañas): lo que llega se registra.
     shells: HashSet<u32>,
     sftp: bool,
@@ -368,15 +374,90 @@ impl Drop for HandlerSesion {
         for (_, pid) in self.procesos.lock().expect("procesos").drain() {
             matar_grupo(pid);
         }
+        for (_, bombeo) in self.bombeos.lock().expect("bombeos").drain() {
+            bombeo.abort();
+        }
     }
 }
 
-/// Mata el grupo de procesos de un `exec` (el `sh -c` y lo que lance).
-fn matar_grupo(pid: u32) {
+/// Un proceso que se mata al soltarse (también si la tarea que lo lleva se cancela).
+struct MataAlSoltar(tokio::process::Child);
+
+impl Drop for MataAlSoltar {
+    fn drop(&mut self) {
+        let _ = self.0.start_kill();
+    }
+}
+
+/// Mata un `exec` del host de pruebas: su grupo de procesos (el `sh -c` y lo que
+/// lance) y los descendientes que siguen en su sesión.
+///
+/// El grupo no basta: `timeout`, que usa `agentes.sh`, se pone en un grupo nuevo
+/// si su padre no es el líder, y se escaparía del `killpg`. Con `bash` de `/bin/sh`
+/// no se ve (hace `exec` del último comando, y `timeout` pasa a ser el líder),
+/// pero con `dash`, el de Ubuntu y el de la CI, sí. Cambiar de grupo no cambia de
+/// sesión; lo que se desprende a propósito con `setsid` (el `mv` de una escritura
+/// con sudo, que debe acabar aunque se corte) sí, y se respeta con todo lo que
+/// cuelga de ello. Los descendientes se recogen antes de matar: al morir el padre,
+/// el resto pasa a colgar de init y ya no se encuentran. Sin `/proc` (macOS) solo
+/// se mata el grupo.
+pub fn matar_grupo(pid: u32) {
+    if pid <= 1 {
+        return;
+    }
+    let mut a_matar = vec![pid];
+    if let Ok(entradas) = std::fs::read_dir("/proc") {
+        let mut hijos: HashMap<u32, Vec<u32>> = HashMap::new();
+        let mut sesiones: HashMap<u32, u32> = HashMap::new();
+        for entrada in entradas.flatten() {
+            let Some(proceso) = entrada
+                .file_name()
+                .to_str()
+                .and_then(|nombre| nombre.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            let Ok(stat) = std::fs::read_to_string(format!("/proc/{proceso}/stat")) else {
+                continue;
+            };
+            // «pid (nombre) estado ppid pgrp sesion …»: el nombre puede llevar
+            // espacios y paréntesis, así que se corta por el último «)».
+            let Some((_, resto)) = stat.rsplit_once(')') else {
+                continue;
+            };
+            let mut campos = resto.split_whitespace().skip(1);
+            let padre = campos.next().and_then(|c| c.parse::<u32>().ok());
+            let sesion = campos.nth(1).and_then(|c| c.parse::<u32>().ok());
+            if let (Some(padre), Some(sesion)) = (padre, sesion) {
+                hijos.entry(padre).or_default().push(proceso);
+                sesiones.insert(proceso, sesion);
+            }
+        }
+        if let Some(&sesion_del_exec) = sesiones.get(&pid) {
+            let mut siguiente = 0;
+            while siguiente < a_matar.len() && a_matar.len() < 4096 {
+                if let Some(descendientes) = hijos.get(&a_matar[siguiente]) {
+                    a_matar.extend(
+                        descendientes
+                            .iter()
+                            .copied()
+                            .filter(|p| *p > 1 && sesiones.get(p) == Some(&sesion_del_exec)),
+                    );
+                }
+                siguiente += 1;
+            }
+        }
+    }
     let _ = nix::sys::signal::killpg(
         nix::unistd::Pid::from_raw(pid as i32),
         nix::sys::signal::Signal::SIGKILL,
     );
+    for proceso in a_matar {
+        let _ = nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(proceso as i32),
+            nix::sys::signal::Signal::SIGKILL,
+        );
+    }
 }
 
 impl HandlerSesion {
@@ -621,12 +702,23 @@ impl russh::server::Handler for HandlerSesion {
         // stdout del proceso → canal.
         let mut salida = hijo.stdout.take().expect("stdout del sftp-server");
         let manejador = sesion.handle();
-        tokio::spawn(async move {
+        let id_canal = u32::from(canal);
+        let tarea = tokio::spawn(async move {
+            // Si se cancela la tarea (se cerró el canal), el proceso muere con ella.
+            let mut hijo = MataAlSoltar(hijo);
             let mut bufer = vec![0u8; 32 * 1024];
+            let mut total = 0usize;
+            let mut enviados_sin_respirar = 0usize;
+            let inicio = std::time::Instant::now();
             loop {
                 match salida.read(&mut bufer).await {
                     Ok(0) | Err(_) => break,
                     Ok(leidos) => {
+                        total += leidos;
+                        if total == leidos {
+                            // Solo se ve si la prueba falla.
+                            eprintln!("[host de pruebas] canal {canal}: primeros {leidos} bytes del sftp-server");
+                        }
                         if manejador
                             .data(canal, bufer[..leidos].to_vec())
                             .await
@@ -634,11 +726,29 @@ impl russh::server::Handler for HandlerSesion {
                         {
                             break;
                         }
+                        // `Handle::data` no tiene contrapresión: un proceso que escribe sin
+                        // parar (el host hostil que inunda un canal) llena la cola del bucle
+                        // de la sesión, que tarda en leer del socket el cierre del canal que
+                        // lo cortaría. Un respiro cada 128 KiB (unos 128 MB/s) basta para
+                        // que lo lea y no cambia lo que se prueba.
+                        enviados_sin_respirar += leidos;
+                        if enviados_sin_respirar >= 128 * 1024 {
+                            enviados_sin_respirar = 0;
+                            tokio::time::sleep(Duration::from_millis(1)).await;
+                        }
                     }
                 }
             }
-            let _ = hijo.kill().await;
+            eprintln!(
+                "[host de pruebas] canal {canal}: el sftp-server terminó tras {total} bytes en {:?}",
+                inicio.elapsed()
+            );
+            let _ = hijo.0.kill().await;
         });
+        self.bombeos
+            .lock()
+            .expect("bombeos")
+            .insert(id_canal, tarea.abort_handle());
         Ok(())
     }
 
@@ -777,6 +887,13 @@ impl russh::server::Handler for HandlerSesion {
             .get(&u32::from(canal))
         {
             let _ = entrada.send(datos.to_vec());
+        } else if !self.shells.contains(&u32::from(canal)) {
+            // Solo se ve si la prueba falla: datos para un canal sin proceso.
+            eprintln!(
+                "[host de pruebas] {} bytes para el canal {} sin entrada",
+                datos.len(),
+                u32::from(canal)
+            );
         }
         Ok(())
     }
@@ -801,6 +918,9 @@ impl russh::server::Handler for HandlerSesion {
     ) -> Result<(), Self::Error> {
         let id = u32::from(canal);
         self.entradas.lock().expect("entradas").remove(&id);
+        if let Some(bombeo) = self.bombeos.lock().expect("bombeos").remove(&id) {
+            bombeo.abort();
+        }
         self.shells.remove(&id);
         // Un `exec` cortado (tiempo agotado, cancelación) no sigue corriendo.
         if let Some(pid) = self.procesos.lock().expect("procesos").remove(&id) {

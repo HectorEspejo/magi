@@ -15,7 +15,7 @@ body:
     id: version
     attributes:
       label: "Versión (`magi --version`) / Version"
-      placeholder: "MAGI 1.6.1 · protocolo 10"
+      placeholder: "MAGI 1.7.0 · protocolo 11"
     validations:
       required: true
   - type: input

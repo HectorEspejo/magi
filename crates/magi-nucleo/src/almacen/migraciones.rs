@@ -24,8 +24,9 @@ pub const MIGRACIONES: &[&str] = &[
 /// Versión de esquema que conoce este binario (las migraciones SQL de la lista,
 /// más la 7, que necesita Rust para rellenar uuid, versión y vector, la 8 de
 /// los escritorios remotos, la 9 de los servicios de la Fase 13, la 10 del
-/// terminal de la Fase 15 y la 11 de las sesiones persistentes de la Fase 16).
-pub const VERSION_BD: i64 = MIGRACIONES.len() as i64 + 5;
+/// terminal de la Fase 15, la 11 de las sesiones persistentes de la Fase 16 y
+/// la 12 de los agentes de IA de la Fase 18).
+pub const VERSION_BD: i64 = MIGRACIONES.len() as i64 + 6;
 
 /// Rechaza una base de datos creada por una versión más nueva de MAGI: las
 /// migraciones solo van hacia delante y el fichero no se toca. Se llama antes
@@ -93,8 +94,18 @@ fn version_de_una_copia(ruta: &Path) -> Result<i64> {
     let resultado = (|| -> Result<i64> {
         let copia = temporal.join("magi.db");
         std::fs::copy(ruta, &copia).with_context(|| format!("copiando {}", ruta.display()))?;
-        std::fs::copy(ruta_wal(ruta), ruta_wal(&copia))
-            .with_context(|| "copiando el WAL de la base de datos")?;
+        match std::fs::copy(ruta_wal(ruta), ruta_wal(&copia)) {
+            Ok(_) => {}
+            // Otro proceso (el servidor, otra ventana) hizo el checkpoint y borró el
+            // WAL entre que se vio y se copió: ya está todo en el fichero principal,
+            // cuya cabecera, ahora sí, es la versión.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return version_de_cabecera(ruta);
+            }
+            Err(error) => {
+                return Err(error).with_context(|| "copiando el WAL de la base de datos");
+            }
+        }
         let conexion = Connection::open(&copia)
             .with_context(|| format!("abriendo la copia temporal {}", copia.display()))?;
         let version: i64 = conexion.query_row("PRAGMA user_version", [], |fila| fila.get(0))?;
@@ -495,6 +506,67 @@ CREATE INDEX idx_sesiones_persistentes_host ON SESIONES_PERSISTENTES(host_id);
 CREATE UNIQUE INDEX idx_sesiones_persistentes_uuid ON SESIONES_PERSISTENTES(uuid);
 "#;
 
+/// Fase 18: agentes de IA. Tres tablas propias del equipo: no viajan con la
+/// sincronización, no llevan `uuid`, `version` ni `vector` y solo las escribe el
+/// cliente (el servidor las lee, validando cada fila). La clave de un agente no
+/// se guarda en ningún sitio: solo su SHA-256 y su prefijo.
+///
+/// Las fichas de agente no se borran (baja lógica con `retirado_en`), así que
+/// `PERMISOS_AGENTE.agente_id` no lleva cascada. Los destinos de un permiso son
+/// exactamente uno de tres (host, grupo o etiqueta por su nombre), validado en
+/// código como los de SNIPPET_DESTINOS; los índices únicos parciales impiden
+/// repetir un destino, y `idx_permiso_destinos_permiso` sirve a la lectura de los
+/// destinos de un permiso (los únicos son parciales y no la cubren). Sin `CHECK`
+/// sobre `nivel` ni `retirado_por`: se validan en código.
+///
+/// Es idempotente (`IF NOT EXISTS`) y `aplicar` la ejecuta dentro de una
+/// transacción `IMMEDIATE` que vuelve a leer `user_version`: dos procesos que
+/// abren a la vez una base de la 1.6 (la ventana y el servidor, tras actualizar)
+/// no se pisan.
+const MIGRACION_12_AGENTES: &str = r#"
+CREATE TABLE IF NOT EXISTS AGENTES (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    nombre            TEXT    NOT NULL UNIQUE,
+    nota              TEXT    NOT NULL DEFAULT '',
+    clave_hash        TEXT    NOT NULL,
+    clave_prefijo     TEXT    NOT NULL,
+    clave_cambiada_en TEXT    NOT NULL,
+    creado_en         TEXT    NOT NULL,
+    retirado_en       TEXT
+);
+
+CREATE TABLE IF NOT EXISTS PERMISOS_AGENTE (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    agente_id    INTEGER NOT NULL REFERENCES AGENTES(id),
+    nivel        TEXT    NOT NULL,
+    sensibles    INTEGER NOT NULL DEFAULT 0,
+    creado_en    TEXT    NOT NULL,
+    caduca_en    TEXT    NOT NULL,
+    renovado_en  TEXT,
+    retirado_en  TEXT,
+    retirado_por TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_permisos_agente_agente ON PERMISOS_AGENTE(agente_id);
+
+CREATE TABLE IF NOT EXISTS PERMISO_DESTINOS (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    permiso_id INTEGER NOT NULL REFERENCES PERMISOS_AGENTE(id) ON DELETE CASCADE,
+    host_id    INTEGER REFERENCES HOSTS(id) ON DELETE CASCADE,
+    grupo_id   INTEGER REFERENCES GRUPOS(id) ON DELETE CASCADE,
+    etiqueta   TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_permiso_destinos_permiso ON PERMISO_DESTINOS(permiso_id);
+CREATE INDEX IF NOT EXISTS idx_permiso_destinos_host ON PERMISO_DESTINOS(host_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_permiso_destinos_host_unico
+    ON PERMISO_DESTINOS(permiso_id, host_id) WHERE host_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_permiso_destinos_grupo_unico
+    ON PERMISO_DESTINOS(permiso_id, grupo_id) WHERE grupo_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_permiso_destinos_etiqueta_unico
+    ON PERMISO_DESTINOS(permiso_id, etiqueta) WHERE etiqueta IS NOT NULL;
+"#;
+
 /// Rellena la migración 7: crea la fila de este equipo y da uuid, versión y
 /// vector a todo lo que ya existía. En las identidades el uuid es UUIDv5 de la
 /// huella; en el resto, un v4 nuevo. Se ejecuta dentro de la transacción de
@@ -655,5 +727,43 @@ pub fn aplicar(
         transaccion.pragma_update(None, "user_version", 11)?;
         transaccion.commit()?;
     }
+    if version < 12 {
+        // `IMMEDIATE` toma el bloqueo de escritura antes de mirar nada: si otro
+        // proceso ya migró mientras esperábamos, `user_version` lo dice aquí
+        // dentro (la lectura de arriba es de antes de esperar) y no se repite.
+        let transaccion =
+            conexion.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let actual: i64 = transaccion.query_row("PRAGMA user_version", [], |fila| fila.get(0))?;
+        if actual < 12 {
+            transaccion.execute_batch(MIGRACION_12_AGENTES)?;
+            transaccion.pragma_update(None, "user_version", 12)?;
+        }
+        transaccion.commit()?;
+    }
     Ok(resultado)
+}
+
+#[cfg(test)]
+mod pruebas_del_wal {
+    use super::*;
+
+    /// Regresión: si el `-wal` desaparece entre que se ve y se copia (otro proceso
+    /// hizo el checkpoint), la versión se lee del fichero principal en lugar de
+    /// fallar con «No such file or directory». Era lo que hacía fallar a dos
+    /// `magi agentes cortar` a la vez con el servidor vivo.
+    #[test]
+    fn un_wal_que_ya_no_existe_no_impide_leer_la_version() {
+        let carpeta = tempfile::tempdir().unwrap();
+        let ruta = carpeta.path().join("magi.db");
+        {
+            let conexion = Connection::open(&ruta).unwrap();
+            conexion.execute_batch("PRAGMA user_version = 11;").unwrap();
+        }
+        assert!(
+            !ruta_wal(&ruta).exists(),
+            "la prueba parte de una base sin -wal"
+        );
+
+        assert_eq!(version_de_una_copia(&ruta).unwrap(), 11);
+    }
 }

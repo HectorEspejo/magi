@@ -17,12 +17,15 @@
 use std::collections::HashMap;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::task::{ready, Context, Poll};
 use std::time::{Duration, Instant};
 
 use russh_sftp::client::{RawSftpSession, SftpSession};
 use russh_sftp::protocol::{FileAttributes, OpenFlags, Packet, StatusCode};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tracing::{info, warn};
 
 use crate::archivos::marcas::{ordenar, Entrada, TipoEntrada};
@@ -54,6 +57,161 @@ const SUBDIR_EDICIONES: &str = "ediciones";
 
 /// Sufijo de los ficheros que aún se están escribiendo.
 pub const SUFIJO_PARCIAL: &str = ".magi-parcial";
+
+// ------------------------------------------------------- paquetes acotados
+
+/// Lo más grande que MAGI acepta de un paquete SFTP del host (el valor del
+/// campo de longitud, sin contar esos 4 bytes): 4 MiB.
+///
+/// `russh-sftp` 3.0.0 lee cada paquete con un límite de `u32::MAX` y reserva
+/// `vec![0; longitud]` antes de leerlo: un host que anuncie 0xFFFFFFF0 hace que
+/// el servidor de sesiones reserve y llene hasta 4 GiB (y que aborte donde la
+/// memoria virtual está limitada, con todas las sesiones dentro). Lo que un host
+/// honrado manda de una vez es muy poco: el `sftp-server` de OpenSSH no pasa de
+/// 256 KiB por mensaje (`SFTP_MAX_MSG_LENGTH`), un bloque de lectura de MAGI es
+/// de 64 a 256 KiB y un listado de directorio llega por lotes del mismo
+/// tamaño. Con 4 MiB caben, con mucho margen, los de cualquier servidor real y
+/// lo que se puede reservar por un paquete queda acotado.
+pub const TOPE_PAQUETE_SFTP: u32 = 4 * 1024 * 1024;
+
+/// Lo que dice el error con el que se corta el flujo (constante: nada de lo que
+/// manda el host va a un mensaje).
+const MENSAJE_PAQUETE_DESMEDIDO: &str = "el host anunció un paquete SFTP desmedido";
+
+/// Un flujo SFTP que corta con un error en cuanto la cabecera de un paquete del
+/// host anuncia más de [`TOPE_PAQUETE_SFTP`] bytes, **antes** de que
+/// `russh-sftp` reserve nada. Mira solo la cabecera de cada paquete (4 bytes
+/// con la longitud, en big-endian) y deja pasar el resto tal cual; lo que se
+/// escribe hacia el host no se toca.
+///
+/// El corte lo ve `russh-sftp` como el fin de la lectura: sus peticiones en
+/// vuelo acaban con «sender dropped» y el flujo se cierra. Además deja marcado
+/// el [`Arc<AtomicBool>`] que recibe, para que quien use el canal pueda decir
+/// al usuario que la causa fue esa y no una caída.
+pub struct FlujoAcotado<S> {
+    flujo: S,
+    excedido: Arc<AtomicBool>,
+    /// Los 4 bytes de la cabecera del paquete en curso.
+    cabecera: [u8; 4],
+    /// Cuántos bytes de la cabecera se han leído del flujo.
+    leidos: usize,
+    /// Cuántos bytes de la cabecera ya se entregaron a quien lee.
+    entregados: usize,
+    /// Bytes del cuerpo del paquete en curso que faltan por pasar.
+    restante: u32,
+    /// Ya se cortó: todas las lecturas siguientes dan el mismo error.
+    cortado: bool,
+}
+
+impl<S> FlujoAcotado<S> {
+    pub fn nuevo(flujo: S, excedido: Arc<AtomicBool>) -> Self {
+        Self {
+            flujo,
+            excedido,
+            cabecera: [0; 4],
+            leidos: 0,
+            entregados: 0,
+            restante: 0,
+            cortado: false,
+        }
+    }
+}
+
+fn error_de_paquete_desmedido() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, MENSAJE_PAQUETE_DESMEDIDO)
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for FlujoAcotado<S> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        if this.cortado {
+            return Poll::Ready(Err(error_de_paquete_desmedido()));
+        }
+        loop {
+            // 1. La cabecera del paquete, del flujo y sin entregarla todavía.
+            if this.leidos < 4 {
+                let mut cabecera = ReadBuf::new(&mut this.cabecera[this.leidos..]);
+                ready!(Pin::new(&mut this.flujo).poll_read(cx, &mut cabecera))?;
+                let nuevos = cabecera.filled().len();
+                if nuevos == 0 {
+                    // Fin del flujo: quien lee lo verá como tal.
+                    return Poll::Ready(Ok(()));
+                }
+                this.leidos += nuevos;
+                if this.leidos == 4 {
+                    let longitud = u32::from_be_bytes(this.cabecera);
+                    if longitud > TOPE_PAQUETE_SFTP {
+                        this.cortado = true;
+                        this.excedido.store(true, Ordering::SeqCst);
+                        return Poll::Ready(Err(error_de_paquete_desmedido()));
+                    }
+                    this.restante = longitud;
+                }
+                continue;
+            }
+            // 2. La cabecera, ya comprobada, a quien lee (puede pedir menos de
+            //    4 bytes de una vez).
+            if this.entregados < 4 {
+                let pendiente = &this.cabecera[this.entregados..];
+                let tanto = pendiente.len().min(buf.remaining());
+                buf.put_slice(&pendiente[..tanto]);
+                this.entregados += tanto;
+                return Poll::Ready(Ok(()));
+            }
+            // 3. El cuerpo, sin pasar de lo que anunció.
+            if this.restante == 0 {
+                this.leidos = 0;
+                this.entregados = 0;
+                continue;
+            }
+            let quiere = buf.remaining().min(this.restante as usize);
+            if quiere == 0 {
+                return Poll::Ready(Ok(()));
+            }
+            let destino = buf.initialize_unfilled_to(quiere);
+            let mut trozo = ReadBuf::new(destino);
+            ready!(Pin::new(&mut this.flujo).poll_read(cx, &mut trozo))?;
+            let leidos = trozo.filled().len();
+            buf.advance(leidos);
+            this.restante -= u32::try_from(leidos).unwrap_or(this.restante);
+            return Poll::Ready(Ok(()));
+        }
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for FlujoAcotado<S> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        datos: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.get_mut().flujo).poll_write(cx, datos)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().flujo).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().flujo).poll_shutdown(cx)
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        partes: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.get_mut().flujo).poll_write_vectored(cx, partes)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.flujo.is_write_vectored()
+    }
+}
 
 /// Para qué se abre un canal SFTP.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,6 +248,9 @@ pub struct SftpHost {
     /// `/etc/passwd` remoto o, si no está, el dueño de `dir_inicio`).
     pub usuario_conexion: Option<String>,
     pub uid_conexion: Option<u32>,
+    /// El host anunció un paquete SFTP de más de [`TOPE_PAQUETE_SFTP`] y se
+    /// cortó el flujo (la comparten el canal principal y el raw).
+    pub paquete_desmedido: Arc<AtomicBool>,
 }
 
 /// Extensión de OpenSSH que renombra con `rename(2)`: sustituye el destino si
@@ -123,31 +284,23 @@ impl Renombrador {
     /// Abre el segundo canal sobre la conexión del canal principal, con los
     /// mismos plazos que este. Nunca falla: si algo sale mal (o el host no
     /// anuncia la extensión) queda el renombrado en tres pasos, y el canal
-    /// principal sigue igual.
+    /// principal sigue igual. `excedido` es la marca del canal (la comparte con
+    /// el principal): se pone si el host anuncia un paquete desmedido.
     pub async fn abrir(
         handle: Arc<russh::client::Handle<crate::conexion::cliente::Cliente>>,
+        excedido: Arc<AtomicBool>,
     ) -> Self {
-        let canal = match conexiones::abrir_con_plazo(HANDSHAKE_SFTP, async move {
-            handle.channel_open_session().await
-        })
-        .await
-        {
-            Ok(canal) => canal,
+        match abrir_canal_raw(handle, excedido).await {
+            Ok((raw, version)) if anuncia_posix_rename(&version) => Self { raw: Some(raw) },
+            Ok(_) => {
+                // Soltar el raw cierra su flujo (y con él el canal).
+                Self::sin_extension()
+            }
             Err(motivo) => {
                 warn!("sin canal para {POSIX_RENAME}: {motivo}");
-                return Self::sin_extension();
-            }
-        };
-        match tokio::time::timeout(HANDSHAKE_SFTP, canal.request_subsystem(true, "sftp")).await {
-            Ok(Ok(())) => {}
-            _ => {
-                let _ = canal.close().await;
-                warn!("sin canal para {POSIX_RENAME}: el host no dio el subsistema");
-                return Self::sin_extension();
+                Self::sin_extension()
             }
         }
-        // Desde aquí el canal va dentro del flujo, que lo cierra al soltarse.
-        Self::sobre_flujo(canal.into_stream()).await
     }
 
     /// Saluda al subsistema por un flujo ya abierto y se queda con él solo si
@@ -159,26 +312,33 @@ impl Renombrador {
     where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     {
-        let raw = RawSftpSession::new(flujo);
-        match tokio::time::timeout(HANDSHAKE_SFTP, raw.init()).await {
-            Ok(Ok(version))
-                if version
-                    .extensions
-                    .get(POSIX_RENAME)
-                    .is_some_and(|v| v == "1") =>
-            {
-                Self { raw: Some(raw) }
-            }
-            _ => {
-                // Soltar el raw cierra su flujo (y con él el canal).
-                Self::sin_extension()
-            }
+        Self::sobre_flujo_con(flujo, Arc::new(AtomicBool::new(false))).await
+    }
+
+    /// Como [`Self::sobre_flujo`], con la marca de paquete desmedido del canal.
+    #[doc(hidden)]
+    pub async fn sobre_flujo_con<S>(flujo: S, excedido: Arc<AtomicBool>) -> Self
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        match saludar_raw(flujo, excedido).await {
+            Some((raw, version)) if anuncia_posix_rename(&version) => Self { raw: Some(raw) },
+            // Soltar el raw cierra su flujo (y con él el canal).
+            _ => Self::sin_extension(),
         }
     }
 
     /// ¿Renombra con `posix-rename@openssh.com`?
     pub fn con_extension(&self) -> bool {
         self.raw.is_some()
+    }
+
+    /// El canal raw, para quien necesite el protocolo de bajo nivel que
+    /// `SftpSession` no expone: la puerta de agentes lista un directorio por
+    /// tramos con él (`opendir` y `readdir`) para no cargar en memoria uno de
+    /// un millón de entradas. Solo existe si el host anuncia la extensión.
+    pub(super) fn canal_raw(&self) -> Option<&RawSftpSession> {
+        self.raw.as_ref()
     }
 
     /// Cierra el canal raw. No espera a la red: solo corta el flujo, así que
@@ -201,6 +361,58 @@ impl Renombrador {
             None => renombrar_en_tres_pasos(sesion, de, a).await,
         }
     }
+}
+
+/// ¿Anuncia el host la extensión `posix-rename@openssh.com`?
+fn anuncia_posix_rename(version: &russh_sftp::protocol::Version) -> bool {
+    version
+        .extensions
+        .get(POSIX_RENAME)
+        .is_some_and(|valor| valor == "1")
+}
+
+/// Saluda al subsistema por un flujo ya abierto, con el plazo del saludo y el
+/// flujo acotado (un paquete desmedido lo corta). `None` si el host no
+/// contesta o contesta mal.
+async fn saludar_raw<S>(
+    flujo: S,
+    excedido: Arc<AtomicBool>,
+) -> Option<(RawSftpSession, russh_sftp::protocol::Version)>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let raw = RawSftpSession::new(FlujoAcotado::nuevo(flujo, excedido));
+    match tokio::time::timeout(HANDSHAKE_SFTP, raw.init()).await {
+        Ok(Ok(version)) => Some((raw, version)),
+        _ => None,
+    }
+}
+
+/// Abre un canal SFTP «raw» nuevo sobre la conexión: canal, subsistema y
+/// saludo, cada uno con su plazo. Lo usan el renombrador (que se queda con él
+/// si el host anuncia `posix-rename`) y `listar_directorio` de la puerta de
+/// agentes (que lo abre solo para listar). El canal se cierra al soltar la
+/// sesión.
+pub(super) async fn abrir_canal_raw(
+    handle: Arc<russh::client::Handle<crate::conexion::cliente::Cliente>>,
+    excedido: Arc<AtomicBool>,
+) -> Result<(RawSftpSession, russh_sftp::protocol::Version), String> {
+    let canal = conexiones::abrir_con_plazo(HANDSHAKE_SFTP, async move {
+        handle.channel_open_session().await
+    })
+    .await
+    .map_err(|motivo| format!("sin canal SFTP raw: {motivo}"))?;
+    match tokio::time::timeout(HANDSHAKE_SFTP, canal.request_subsystem(true, "sftp")).await {
+        Ok(Ok(())) => {}
+        _ => {
+            let _ = canal.close().await;
+            return Err("el host no dio el subsistema".to_string());
+        }
+    }
+    // Desde aquí el canal va dentro del flujo, que lo cierra al soltarse.
+    saludar_raw(canal.into_stream(), excedido)
+        .await
+        .ok_or_else(|| "el host no saludó al subsistema".to_string())
 }
 
 /// `posix-rename@openssh.com`: los datos son las dos rutas como cadenas SSH y
@@ -597,6 +809,7 @@ pub async fn asegurar(
                 nombres,
                 usuario_conexion,
                 uid_conexion,
+                paquete_desmedido,
             } = abierto;
             info!(
                 host = %host.nombre,
@@ -622,6 +835,7 @@ pub async fn asegurar(
                     nombres: Arc::new(nombres),
                     usuario_conexion: Some(usuario_conexion),
                     uid_conexion,
+                    paquete_desmedido,
                 },
             );
             drop(estado_bloqueado);
@@ -697,17 +911,99 @@ pub async fn canal_abierto(
 /// El canal de un host dejó de funcionar: se quita y sus transferencias pasan
 /// a error, porque el siguiente `AbrirSftp` lo volverá a abrir.
 pub async fn perdido(estado: &Arc<tokio::sync::Mutex<EstadoServidor>>, host_id: i64) {
-    let canal = estado.lock().await.sftp.remove(&host_id);
-    let Some(canal) = canal else {
-        return;
+    retirar_canal(estado, host_id, None, true).await;
+}
+
+/// Lo mismo que [`perdido`], pero solo si el canal registrado es `sesion` (el
+/// que vio fallar quien llama): si otra operación ya lo sustituyó por uno nuevo,
+/// ese no se toca. Devuelve si retiró algo.
+pub async fn perdido_el_canal(
+    estado: &Arc<tokio::sync::Mutex<EstadoServidor>>,
+    host_id: i64,
+    sesion: &Arc<SftpSession>,
+) -> bool {
+    retirar_canal(estado, host_id, Some(sesion), true).await
+}
+
+/// Una operación ya iniciada en el canal de `sesion` no contestó a tiempo (un
+/// `sftp-server` bloqueado en un fichero de NFS o de FUSE colgado atiende una
+/// petición cada vez: todas las demás esperan detrás): se retira el canal para
+/// que el siguiente intento abra uno limpio, en vez de dejarlo atascado para
+/// quien venga después, el agente o la vista Archivos.
+///
+/// A diferencia de [`perdido`], **no rompe lo que otra ventana esté haciendo**:
+/// con transferencias vivas en el host no retira nada (el canal está en uso y
+/// esas transferencias llevan su propio plazo por bloque), y solo retira el
+/// canal que vio fallar quien llama, nunca uno que ya lo sustituyó. Devuelve si
+/// retiró algo.
+pub async fn retirar_por_plazo(
+    estado: &Arc<tokio::sync::Mutex<EstadoServidor>>,
+    host_id: i64,
+    sesion: &Arc<SftpSession>,
+) -> bool {
+    retirar_canal(estado, host_id, Some(sesion), false).await
+}
+
+/// Si el último canal del host cortó el flujo por un paquete desmedido.
+pub async fn tuvo_paquete_desmedido(
+    estado: &Arc<tokio::sync::Mutex<EstadoServidor>>,
+    host_id: i64,
+    sesion: &Arc<SftpSession>,
+) -> bool {
+    estado.lock().await.sftp.get(&host_id).is_some_and(|canal| {
+        Arc::ptr_eq(&canal.sesion, sesion) && canal.paquete_desmedido.load(Ordering::SeqCst)
+    })
+}
+
+/// ¿Se retira el canal? Solo si es el que vio fallar quien llama (otra
+/// operación pudo sustituirlo por uno nuevo) y, si la retirada no es por una
+/// conexión caída, solo si el host no tiene transferencias vivas: el canal está
+/// en uso, y esas transferencias llevan su propio plazo por bloque (retirarlo
+/// las rompería por un plazo que no es suyo).
+fn se_retira(es_el_mismo: bool, aborta_transferencias: bool, transferencias_vivas: bool) -> bool {
+    es_el_mismo && (aborta_transferencias || !transferencias_vivas)
+}
+
+/// Quita el canal del host y lo cierra. Con `solo_el` se retira únicamente si
+/// el canal registrado es esa sesión; sin `aborta_transferencias`, tampoco si el
+/// host tiene transferencias vivas. Devuelve si lo retiró.
+async fn retirar_canal(
+    estado: &Arc<tokio::sync::Mutex<EstadoServidor>>,
+    host_id: i64,
+    solo_el: Option<&Arc<SftpSession>>,
+    aborta_transferencias: bool,
+) -> bool {
+    let canal = {
+        let mut bloqueado = estado.lock().await;
+        let es_el_mismo = solo_el.is_none_or(|sesion| {
+            bloqueado
+                .sftp
+                .get(&host_id)
+                .is_some_and(|canal| Arc::ptr_eq(&canal.sesion, sesion))
+        });
+        let transferencias_vivas = bloqueado.transferencias.vivas_del_host(host_id);
+        if !se_retira(es_el_mismo, aborta_transferencias, transferencias_vivas) {
+            return false;
+        }
+        bloqueado.sftp.remove(&host_id)
     };
-    warn!(host = %canal.host_nombre, "se perdió el canal SFTP");
+    let Some(canal) = canal else {
+        return false;
+    };
+    if aborta_transferencias {
+        warn!(host = %canal.host_nombre, "se perdió el canal SFTP");
+    } else {
+        warn!(host = %canal.host_nombre, "se retira el canal SFTP: una operación no contestó a tiempo");
+    }
     canal.renombrador.cerrar();
     canal.conexion.soltar().await;
-    super::transferencias::caida(estado, host_id).await;
+    if aborta_transferencias {
+        super::transferencias::caida(estado, host_id).await;
+    }
     // Sin canal SFTP: si no le queda ninguna pestaña, sus túneles automáticos
     // se paran.
     super::tuneles::canales_cambiaron(estado, host_id).await;
+    true
 }
 
 /// Lo que deja `abrir`: el canal principal y lo que se averigua al abrirlo.
@@ -719,6 +1015,7 @@ struct CanalNuevo {
     nombres: MapaNombres,
     usuario_conexion: String,
     uid_conexion: Option<u32>,
+    paquete_desmedido: Arc<AtomicBool>,
 }
 
 /// Toma la conexión del host (del pool, o una nueva que queda en él) y abre el
@@ -773,18 +1070,19 @@ async fn abrir(
     // Un host sin subsistema `sftp` no falla al pedirlo: simplemente no
     // contesta al saludo del protocolo. Por eso hay plazo, como en DNS/TCP.
     // Desde aquí el canal va dentro del flujo, que lo cierra al soltarse.
-    let sesion =
-        match tokio::time::timeout(HANDSHAKE_SFTP, SftpSession::new(canal.into_stream())).await {
-            Ok(Ok(sesion)) => sesion,
-            Ok(Err(error)) => {
-                conexion.soltar().await;
-                return Err(format!("el host no ofrece SFTP ({error})"));
-            }
-            Err(_) => {
-                conexion.soltar().await;
-                return Err("el host no ofrece SFTP".to_string());
-            }
-        };
+    let paquete_desmedido = Arc::new(AtomicBool::new(false));
+    let flujo = FlujoAcotado::nuevo(canal.into_stream(), paquete_desmedido.clone());
+    let sesion = match tokio::time::timeout(HANDSHAKE_SFTP, SftpSession::new(flujo)).await {
+        Ok(Ok(sesion)) => sesion,
+        Ok(Err(error)) => {
+            conexion.soltar().await;
+            return Err(format!("el host no ofrece SFTP ({error})"));
+        }
+        Err(_) => {
+            conexion.soltar().await;
+            return Err("el host no ofrece SFTP".to_string());
+        }
+    };
     // El directorio de inicio del usuario remoto es el punto de partida.
     let inicio_real = match tokio::time::timeout(HANDSHAKE_SFTP, sesion.canonicalize(".")).await {
         Ok(Ok(dir)) => Some(dir),
@@ -792,7 +1090,7 @@ async fn abrir(
     };
     // El renombrador y los nombres, a la vez: cada uno con su plazo.
     let (renombrador, nombres) = tokio::join!(
-        Renombrador::abrir(conexion.handle.clone()),
+        Renombrador::abrir(conexion.handle.clone(), paquete_desmedido.clone()),
         leer_nombres(&sesion)
     );
     // El mismo usuario con el que autentica la conexión (`autenticar`).
@@ -821,6 +1119,7 @@ async fn abrir(
         nombres,
         usuario_conexion,
         uid_conexion,
+        paquete_desmedido,
     })
 }
 
@@ -2126,6 +2425,206 @@ usuario:x:1000:1000::/home/usuario:/bin/bash";
             )
             .await
             .is_err());
+    }
+
+    // ---------------------------------------------- paquetes acotados (F18)
+
+    fn marca() -> Arc<AtomicBool> {
+        Arc::new(AtomicBool::new(false))
+    }
+
+    /// Un paquete SFTP: longitud en big-endian y cuerpo.
+    fn paquete(cuerpo: &[u8]) -> Vec<u8> {
+        let mut bytes = (cuerpo.len() as u32).to_be_bytes().to_vec();
+        bytes.extend_from_slice(cuerpo);
+        bytes
+    }
+
+    #[tokio::test]
+    async fn el_flujo_acotado_deja_pasar_los_paquetes_normales_tal_cual() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let mut enviado = paquete(b"abc");
+        enviado.extend(paquete(b""));
+        enviado.extend(paquete(&[7u8; 1000]));
+        enviado.extend(paquete(b"fin"));
+        // Lecturas de 1 byte, de 3 y de 4096: la cabecera puede pedirse a
+        // trozos y el resultado es siempre el mismo.
+        for trozo in [1usize, 3, 4096] {
+            let (mut servidor, cliente) = tokio::io::duplex(64 * 1024);
+            let excedido = marca();
+            let mut flujo = FlujoAcotado::nuevo(cliente, excedido.clone());
+            let escritor = {
+                let enviado = enviado.clone();
+                tokio::spawn(async move {
+                    servidor.write_all(&enviado).await.unwrap();
+                    servidor.shutdown().await.unwrap();
+                })
+            };
+            let mut recibido = Vec::new();
+            let mut bufer = vec![0u8; trozo];
+            loop {
+                let leidos = flujo.read(&mut bufer).await.unwrap();
+                if leidos == 0 {
+                    break;
+                }
+                recibido.extend_from_slice(&bufer[..leidos]);
+            }
+            escritor.await.unwrap();
+            assert_eq!(recibido, enviado, "lecturas de {trozo} bytes");
+            assert!(!excedido.load(Ordering::SeqCst));
+        }
+    }
+
+    #[tokio::test]
+    async fn el_flujo_acotado_corta_un_paquete_desmedido_antes_de_leer_su_cuerpo() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        for trozo in [1usize, 2, 4, 64] {
+            let (mut servidor, cliente) = tokio::io::duplex(64 * 1024);
+            let excedido = marca();
+            let mut flujo = FlujoAcotado::nuevo(cliente, excedido.clone());
+            // La cabecera de 0xFFFFFFF0 y, detrás, lo que sea.
+            let mut hostil = 0xFFFF_FFF0u32.to_be_bytes().to_vec();
+            hostil.extend(vec![0u8; 1024]);
+            servidor.write_all(&hostil).await.unwrap();
+            let mut bufer = vec![0u8; trozo];
+            let error = loop {
+                match flujo.read(&mut bufer).await {
+                    Ok(0) => panic!("el flujo acabó sin dar el error"),
+                    Ok(_) => {}
+                    Err(error) => break error,
+                }
+            };
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+            assert_eq!(error.to_string(), MENSAJE_PAQUETE_DESMEDIDO);
+            assert!(excedido.load(Ordering::SeqCst), "lecturas de {trozo}");
+            // Y el error se queda: nada del cuerpo pasa después.
+            assert!(flujo.read(&mut bufer).await.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn el_flujo_acotado_acepta_justo_el_tope_y_corta_un_byte_mas() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let (mut servidor, cliente) = tokio::io::duplex(64);
+        let excedido = marca();
+        let mut flujo = FlujoAcotado::nuevo(cliente, excedido.clone());
+        servidor
+            .write_all(&TOPE_PAQUETE_SFTP.to_be_bytes())
+            .await
+            .unwrap();
+        assert_eq!(flujo.read_u32().await.unwrap(), TOPE_PAQUETE_SFTP);
+        assert!(!excedido.load(Ordering::SeqCst));
+
+        let (mut servidor, cliente) = tokio::io::duplex(64);
+        let excedido = marca();
+        let mut flujo = FlujoAcotado::nuevo(cliente, excedido.clone());
+        servidor
+            .write_all(&(TOPE_PAQUETE_SFTP + 1).to_be_bytes())
+            .await
+            .unwrap();
+        assert!(flujo.read_u32().await.is_err());
+        assert!(excedido.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn el_flujo_acotado_no_toca_lo_que_se_escribe() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let (mut servidor, cliente) = tokio::io::duplex(1024);
+        let mut flujo = FlujoAcotado::nuevo(cliente, marca());
+        flujo.write_all(b"peticion").await.unwrap();
+        flujo.flush().await.unwrap();
+        let mut recibido = [0u8; 8];
+        servidor.read_exact(&mut recibido).await.unwrap();
+        assert_eq!(&recibido, b"peticion");
+    }
+
+    /// Un «host» SFTP hostil: contesta al saludo y, a la primera petición, con
+    /// la cabecera de un paquete de 0xFFFFFFF0 bytes seguida de ceros (hasta
+    /// `tope` bytes, para no inflar nada si la protección faltara). Devuelve
+    /// cuántos ceros llegó a escribir.
+    async fn host_hostil(mut servidor: tokio::io::DuplexStream, tope: usize) -> usize {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        // INIT del cliente y nuestro VERSION 3 sin extensiones.
+        let largo = servidor.read_u32().await.unwrap();
+        let mut init = vec![0u8; largo as usize];
+        servidor.read_exact(&mut init).await.unwrap();
+        servidor
+            .write_all(&paquete(&[2, 0, 0, 0, 3]))
+            .await
+            .unwrap();
+        // La primera petición de verdad.
+        let largo = servidor.read_u32().await.unwrap();
+        let mut peticion = vec![0u8; largo as usize];
+        servidor.read_exact(&mut peticion).await.unwrap();
+        // Cabecera hostil (tipo NAME) y ceros.
+        servidor
+            .write_all(&0xFFFF_FFF0u32.to_be_bytes())
+            .await
+            .unwrap();
+        servidor.write_all(&[104]).await.unwrap();
+        let mut escritos = 0;
+        let ceros = vec![0u8; 64 * 1024];
+        while escritos < tope {
+            if servidor.write_all(&ceros).await.is_err() {
+                break;
+            }
+            escritos += ceros.len();
+        }
+        escritos
+    }
+
+    #[tokio::test]
+    async fn una_sesion_sftp_sobre_un_host_hostil_falla_enseguida_y_sin_reservar_gigas() {
+        let (servidor, cliente) = tokio::io::duplex(256 * 1024);
+        let hostil = tokio::spawn(host_hostil(servidor, 64 * 1024 * 1024));
+        let excedido = marca();
+        let flujo = FlujoAcotado::nuevo(cliente, excedido.clone());
+        let sesion = tokio::time::timeout(Duration::from_secs(5), SftpSession::new(flujo))
+            .await
+            .expect("el saludo")
+            .expect("sesión SFTP");
+        // `realpath` es la primera petición: la respuesta es el paquete de 4 GiB.
+        let inicio = Instant::now();
+        let resultado =
+            tokio::time::timeout(Duration::from_secs(5), sesion.canonicalize(".")).await;
+        let error = resultado
+            .expect("tardó más de 5 s: el lector se quedó leyendo el paquete")
+            .expect_err("un paquete de 4 GiB no puede dar una respuesta");
+        assert!(
+            inicio.elapsed() < Duration::from_secs(3),
+            "{:?}",
+            inicio.elapsed()
+        );
+        let texto = error.to_string().to_lowercase();
+        assert!(
+            texto.contains("sender dropped") || texto.contains("closed"),
+            "{texto}"
+        );
+        assert!(excedido.load(Ordering::SeqCst), "la marca debía ponerse");
+        // El «host» no llegó a escribir ni el tope: el flujo se cortó.
+        let escritos = hostil.await.unwrap();
+        assert!(
+            escritos < 16 * 1024 * 1024,
+            "el host escribió {escritos} bytes: nadie dejó de leer"
+        );
+    }
+
+    #[test]
+    fn un_plazo_no_retira_un_canal_con_transferencias_vivas_ni_uno_que_ya_cambio() {
+        // (es el mismo canal, aborta transferencias, transferencias vivas)
+        // Una conexión caída retira el canal aunque haya transferencias (ya no
+        // tienen dónde seguir) y las pasa a error.
+        assert!(se_retira(true, true, true));
+        assert!(se_retira(true, true, false));
+        // Un plazo solo lo retira si nadie lo está usando para transferir.
+        assert!(se_retira(true, false, false));
+        assert!(!se_retira(true, false, true), "rompería una transferencia");
+        // Y nunca un canal nuevo que sustituyó al que vio fallar quien llama.
+        for aborta in [true, false] {
+            for vivas in [true, false] {
+                assert!(!se_retira(false, aborta, vivas));
+            }
+        }
     }
 
     /// Un host que corta el subsistema en el saludo deja el renombrador en

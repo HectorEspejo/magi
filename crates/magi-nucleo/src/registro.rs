@@ -123,7 +123,34 @@ pub const LLAVERO_APARTADO: &str = "llavero_apartado";
 /// la copia, o «no existía»).
 pub const TERMUX_TECLAS_INSTALADAS: &str = "termux_teclas_instaladas";
 
-pub const TIPOS: [&str; 56] = [
+// Fase 18: agentes de IA (§3, «Registro»). Solo metadatos: nombre y prefijo de
+// la clave, nivel, destinos y caducidad; nunca la clave, la salida de lo que
+// vio el agente ni la orden sin tapar (T44).
+/// Se creó la ficha de un agente (nombre y prefijo de su clave).
+pub const AGENTE_CREADO: &str = "agente_creado";
+/// Se rehízo la clave de un agente (nombre y prefijo nuevo).
+pub const AGENTE_CLAVE_CAMBIADA: &str = "agente_clave_cambiada";
+/// Se retiró la ficha de un agente (nombre).
+pub const AGENTE_RETIRADO: &str = "agente_retirado";
+/// Se dio un permiso a un agente (agente, nivel, destinos, caducidad y
+/// «sensibles»).
+pub const PERMISO_AGENTE_DADO: &str = "permiso_agente_dado";
+/// Se renovó un permiso (agente, permiso y caducidad nueva).
+pub const PERMISO_AGENTE_RENOVADO: &str = "permiso_agente_renovado";
+/// Se retiró un permiso con `x` (agente y permiso).
+pub const PERMISO_AGENTE_RETIRADO: &str = "permiso_agente_retirado";
+/// Corte de todos los agentes con `X` o `magi agentes cortar` (permisos
+/// retirados y peticiones pendientes y en curso cortadas).
+pub const AGENTES_CORTADOS: &str = "agentes_cortados";
+/// Lo anota el servidor al terminar una petición de un agente: agente,
+/// herramienta, host, objetivo tapado y recortado, nivel, aprobación,
+/// resultado, código de salida, duración, bytes y tapados; nunca la salida.
+pub const AGENTE_ACCION: &str = "agente_accion";
+/// Una conexión a la puerta con una clave que no vale (prefijo si lo tiene;
+/// como mucho una por minuto).
+pub const AGENTE_CLAVE_RECHAZADA: &str = "agente_clave_rechazada";
+
+pub const TIPOS: [&str; 65] = [
     CONEXION_ABIERTA,
     CONEXION_FALLIDA,
     HUELLA_ACEPTADA,
@@ -180,10 +207,19 @@ pub const TIPOS: [&str; 56] = [
     LLAVERO_DESBLOQUEO_FALLIDO,
     LLAVERO_APARTADO,
     TERMUX_TECLAS_INSTALADAS,
+    AGENTE_CREADO,
+    AGENTE_CLAVE_CAMBIADA,
+    AGENTE_RETIRADO,
+    PERMISO_AGENTE_DADO,
+    PERMISO_AGENTE_RENOVADO,
+    PERMISO_AGENTE_RETIRADO,
+    AGENTES_CORTADOS,
+    AGENTE_ACCION,
+    AGENTE_CLAVE_RECHAZADA,
 ];
 
 /// Filtros rápidos de la vista Registro (`t` cicla por ellos).
-pub const FILTROS: [(&str, &[&str]); 10] = [
+pub const FILTROS: [(&str, &[&str]); 11] = [
     ("todos", &[]),
     (
         "conexiones",
@@ -241,6 +277,20 @@ pub const FILTROS: [(&str, &[&str]); 10] = [
         ],
     ),
     ("servicios", &[SERVICIO_ACCION]),
+    (
+        "agentes",
+        &[
+            AGENTE_CREADO,
+            AGENTE_CLAVE_CAMBIADA,
+            AGENTE_RETIRADO,
+            PERMISO_AGENTE_DADO,
+            PERMISO_AGENTE_RENOVADO,
+            PERMISO_AGENTE_RETIRADO,
+            AGENTES_CORTADOS,
+            AGENTE_ACCION,
+            AGENTE_CLAVE_RECHAZADA,
+        ],
+    ),
 ];
 
 #[derive(Debug, Clone, Default)]
@@ -367,10 +417,51 @@ mod pruebas {
             "archivos",
             "snippets",
             "servicios",
+            "agentes",
             "todos",
         ] {
             filtro.ciclo_tipo();
             assert_eq!(filtro.etiqueta_tipo(), etiqueta);
+        }
+    }
+
+    #[test]
+    fn los_tipos_de_la_fase_18_estan_admitidos_y_en_su_filtro() {
+        let nuevos = [
+            (AGENTE_CREADO, "agente_creado"),
+            (AGENTE_CLAVE_CAMBIADA, "agente_clave_cambiada"),
+            (AGENTE_RETIRADO, "agente_retirado"),
+            (PERMISO_AGENTE_DADO, "permiso_agente_dado"),
+            (PERMISO_AGENTE_RENOVADO, "permiso_agente_renovado"),
+            (PERMISO_AGENTE_RETIRADO, "permiso_agente_retirado"),
+            (AGENTES_CORTADOS, "agentes_cortados"),
+            (AGENTE_ACCION, "agente_accion"),
+            (AGENTE_CLAVE_RECHAZADA, "agente_clave_rechazada"),
+        ];
+        let filtro_agentes = FILTROS
+            .iter()
+            .find(|(nombre, _)| *nombre == "agentes")
+            .map(|(_, tipos)| *tipos)
+            .expect("el filtro «agentes» existe");
+        assert_eq!(filtro_agentes.len(), nuevos.len());
+        for (constante, texto) in nuevos {
+            assert_eq!(constante, texto);
+            assert!(TIPOS.contains(&constante), "{texto} no está en TIPOS");
+            assert!(filtro_agentes.contains(&constante), "{texto} sin filtro");
+        }
+    }
+
+    #[test]
+    fn los_tipos_no_se_repiten_y_cada_filtro_solo_usa_tipos_admitidos() {
+        let mut todos: Vec<&str> = TIPOS.to_vec();
+        todos.sort_unstable();
+        let total = todos.len();
+        todos.dedup();
+        assert_eq!(todos.len(), total, "hay tipos repetidos");
+        for (nombre, tipos) in FILTROS {
+            for tipo in tipos {
+                assert!(TIPOS.contains(tipo), "el filtro {nombre} usa {tipo}");
+            }
         }
     }
 }

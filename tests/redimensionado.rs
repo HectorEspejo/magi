@@ -56,6 +56,12 @@ mod vistas_p;
 // Fase 17: el diálogo FILA DE TECLAS DE TERMUX.
 #[path = "redimensionado/vistas_q.rs"]
 mod vistas_q;
+// Fase 18: la vista Agentes, la barra de peticiones y sus diálogos.
+#[path = "redimensionado/vistas_r.rs"]
+mod vistas_r;
+// Fase 18: los diálogos de aprobación de las peticiones de agente.
+#[path = "redimensionado/vistas_s.rs"]
+mod vistas_s;
 
 #[path = "redimensionado/remoto.rs"]
 mod remoto;

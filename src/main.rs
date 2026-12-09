@@ -145,6 +145,64 @@ enum Comando {
         #[command(subcommand)]
         comando: ComandoTermux,
     },
+    /// El servidor MCP de MAGI por stdio, para agentes de IA (lo arranca el
+    /// agente).
+    ///
+    /// Lo arranca el agente (Claude Code u otro cliente MCP), no tú. Da al
+    /// agente trece herramientas (hosts, estado_host, listar_directorio,
+    /// leer_fichero, logs, servicios, snippets, ejecutar, escribir_fichero,
+    /// accion_servicio, lanzar_snippet, esperar y cancelar) sobre la puerta del
+    /// servidor de sesiones, con la clave de MAGI_AGENTE_CLAVE. Lo que cambia
+    /// algo espera tu aprobación en MAGI; el agente nunca ve claves ni
+    /// contraseñas. Por stdout solo sale JSON-RPC. Sin MAGI_AGENTE_CLAVE sale
+    /// con código 1 y dice cómo configurarla («magi agentes config»).
+    Mcp,
+    /// Usa los hosts de MAGI como un agente de IA, por la línea de órdenes.
+    ///
+    /// Habla con la puerta del servidor de sesiones (la misma que «magi mcp»)
+    /// con la clave de MAGI_AGENTE_CLAVE. Es para agentes sin MCP y para
+    /// scripts: mismos permisos y misma salida (--json).
+    ///
+    /// Códigos de salida: 0, o el de la orden remota en «ejecutar» y «snippet»;
+    /// 75 si la petición sigue pendiente o en curso (el número va en la salida
+    /// de error: sigue con «esperar»); 77 si se deniega, se rechaza, caduca, se
+    /// cancela o se corta; 1 en errores de uso o de conexión. 75 y 77 también
+    /// pueden ser el código de la orden remota: entonces la salida de error lo
+    /// aclara («código de salida de la orden remota»), y con --json no hay
+    /// ambigüedad. Una orden que MAGI cortó sin código de salida sale con 1.
+    Agente {
+        #[command(subcommand)]
+        orden: magi::agentes::cli::OrdenAgente,
+    },
+    /// Fichas de los agentes de IA, permisos vigentes y peticiones pendientes;
+    /// «cortar» es el freno de emergencia.
+    ///
+    /// Sin subórden, lista tres cosas: las fichas de los agentes (con el
+    /// prefijo de su clave, nunca la clave), los permisos vigentes con lo que
+    /// les falta para caducar y las peticiones que esperan tu aprobación o
+    /// corren ahora. Las fichas y los permisos se leen de este equipo; las
+    /// peticiones se piden al servidor de sesiones, sin arrancarlo nunca: si no
+    /// está en marcha dice «el servidor no está arrancado: sin peticiones que
+    /// mostrar» y no es un error. Las aprobaciones se dan en MAGI (F11), nunca
+    /// aquí.
+    ///
+    /// «magi agentes cortar» hace lo mismo que X en la vista Agentes, sin
+    /// pedir confirmación: retira todos los permisos vigentes y corta lo
+    /// pendiente y lo que corre. Solo quita acceso; no borra ninguna ficha.
+    ///
+    /// Ninguna de las dos habla con la puerta de los agentes ni usa la clave de
+    /// ningún agente. Códigos de salida: 0; 1 si no se pudo leer la base de
+    /// datos o, al listar, el servidor está en marcha y no contestó; «cortar»
+    /// sale con 1 solo si no pudo retirar los permisos.
+    #[command(args_conflicts_with_subcommands = true)]
+    Agentes {
+        #[command(subcommand)]
+        orden: Option<magi::agentes::cli_gestion::OrdenAgentes>,
+        /// Escribe la lista en JSON (agentes, permisos y peticiones, estas
+        /// últimas null si no se pudo preguntar al servidor).
+        #[arg(long)]
+        json: bool,
+    },
     /// Escribe el script de autocompletado de la shell en la salida estándar.
     Autocompletado {
         /// Shell del script: bash, zsh o fish.
@@ -236,7 +294,7 @@ enum ComandoRegistro {
 }
 
 fn main() -> anyhow::Result<()> {
-    let cli = Cli::parse();
+    let cli = parsear_argumentos();
     // Diagnóstico, autocompletado y página man no pueden tocar las rutas ni
     // el log: el diagnóstico no escribe nada y los otros dos solo imprimen.
     // Se despachan antes de descubrir rutas y abrir el log (Fase 9).
@@ -244,6 +302,11 @@ fn main() -> anyhow::Result<()> {
         std::process::exit(codigo);
     }
     let rutas = magi::config::descubrir_rutas()?;
+    // `magi mcp` y `magi agente` (Fase 18) no abren el log ni la configuración:
+    // el agente puede no poder leer la carpeta de estado de MAGI.
+    if let Some(codigo) = atender_agentes(&cli, &rutas)? {
+        std::process::exit(codigo);
+    }
     let log_servidor = cli.servidor;
     let _guardia_log = iniciar_log(
         &rutas,
@@ -426,6 +489,17 @@ fn main() -> anyhow::Result<()> {
             let codigo = runtime.block_on(sesiones_cli(&rutas, json))?;
             std::process::exit(codigo);
         }
+        Some(Comando::Agentes { orden, json }) => {
+            // Por el socket de siempre y sin arrancar el servidor; nunca por la
+            // puerta de los agentes (Fase 18, §5.5).
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .context("creando el runtime de tokio")?;
+            let codigo =
+                runtime.block_on(magi::agentes::cli_gestion::ejecutar(&rutas, orden, json))?;
+            std::process::exit(codigo);
+        }
         Some(Comando::Llavero { comando }) => {
             let orden = match comando {
                 ComandoLlavero::Estado => magi::llavero_cli::OrdenLlavero::Estado,
@@ -446,6 +520,10 @@ fn main() -> anyhow::Result<()> {
         Some(Comando::Diagnostico) | Some(Comando::Autocompletado { .. }) | Some(Comando::Man) => {
             // Se atienden al principio, antes de descubrir rutas y abrir el log.
             unreachable!("los subcomandos sin entorno se despachan al principio")
+        }
+        Some(Comando::Mcp) | Some(Comando::Agente { .. }) => {
+            // Se atienden tras descubrir las rutas, antes de abrir el log.
+            unreachable!("los comandos de agentes se despachan antes del log")
         }
         None => {
             app::instalar_hook_panico();
@@ -471,6 +549,11 @@ fn main() -> anyhow::Result<()> {
 fn atender_sin_entorno(cli: &Cli) -> anyhow::Result<Option<i32>> {
     match &cli.comando {
         Some(Comando::Diagnostico) => Ok(Some(magi::diagnostico::ejecutar()?)),
+        // `magi agente comprobar` (Fase 18): no abre log, configuración ni base
+        // de datos y no crea la puerta (que quitaría la clave del entorno).
+        Some(Comando::Agente { orden }) if orden.es_comprobar() => {
+            Ok(Some(magi::agentes::comprobar::ejecutar(orden.json())))
+        }
         Some(Comando::Autocompletado { shell }) => {
             imprimir_autocompletado(*shell)?;
             Ok(Some(0))
@@ -478,6 +561,85 @@ fn atender_sin_entorno(cli: &Cli) -> anyhow::Result<Option<i32>> {
         Some(Comando::Man) => {
             imprimir_man()?;
             Ok(Some(0))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Lee los argumentos. clap sale con código 2 en los errores de uso, pero
+/// `magi agente` los da con código 1 (informe de la Fase 18, §5.5, para que el
+/// agente distinga uso o conexión de 75 y 77); el resto de órdenes siguen con
+/// el comportamiento de clap.
+fn parsear_argumentos() -> Cli {
+    match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(error) => {
+            let es_agente = std::env::args().nth(1).as_deref() == Some("agente");
+            if es_agente && error.use_stderr() {
+                let _ = error.print();
+                std::process::exit(1);
+            }
+            error.exit()
+        }
+    }
+}
+
+/// Atiende `magi mcp` y `magi agente …`: no abren el log, la configuración ni
+/// la base de datos, solo hablan con la puerta del servidor de sesiones.
+/// Devuelve su código de salida si era uno de ellos.
+fn atender_agentes(cli: &Cli, rutas: &Rutas) -> anyhow::Result<Option<i32>> {
+    if cli.servidor {
+        return Ok(None);
+    }
+    match &cli.comando {
+        Some(Comando::Mcp) => {
+            // Sin clave de agente no hay nada que servir: sale con 1 y dice cómo
+            // configurarla, sin arrancar el servidor MCP ni tocar el socket.
+            if magi::agentes::cliente_puerta::clave_de_entorno().is_none() {
+                eprint!("{}", magi::agentes::mcp::MENSAJE_SIN_CLAVE);
+                return Ok(Some(1));
+            }
+            // `magi mcp` no abre log: stdout es solo JSON-RPC y lo que
+            // devuelven las herramientas (datos de los hosts) no va a ningún
+            // log; con un suscriptor, `RUST_LOG=debug` volcaría los mensajes
+            // de `rmcp` enteros.
+            //
+            // La puerta se crea antes del runtime: toma la clave y la quita
+            // del entorno (ningún hijo, como el llavero, la hereda), y eso solo
+            // es seguro mientras el proceso no tiene más hilos.
+            let puerta = std::sync::Arc::new(
+                magi::agentes::cliente_puerta::Puerta::desde_entorno(
+                    rutas,
+                    magi::agentes::protocolo::ClientePuerta::Mcp,
+                )
+                .con_llavero(magi::llavero::del_equipo(rutas)),
+            );
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .context("creando el runtime de tokio")?;
+            let resultado = runtime.block_on(magi::agentes::mcp::servir(puerta));
+            // Sin esperar a stdin: una lectura pendiente no se cancela.
+            runtime.shutdown_background();
+            match resultado {
+                Ok(()) => Ok(Some(0)),
+                Err(error) => {
+                    eprintln!("{error:#}");
+                    Ok(Some(1))
+                }
+            }
+        }
+        Some(Comando::Agente { orden }) => {
+            // Como en `magi mcp`: la puerta (y con ella, tomar la clave del
+            // entorno) antes de crear hilos.
+            let puerta = magi::agentes::cli::puerta_del_entorno(rutas);
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .context("creando el runtime de tokio")?;
+            let codigo = runtime.block_on(magi::agentes::cli::ejecutar(orden.clone(), puerta));
+            runtime.shutdown_background();
+            Ok(Some(codigo))
         }
         _ => Ok(None),
     }

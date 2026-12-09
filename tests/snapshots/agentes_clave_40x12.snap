@@ -1,0 +1,15 @@
+---
+source: tests/redimensionado/vistas_r.rs
+---
+┌ MAGI · AGENTES ──────────────────────┐
+│┌ NUEVO AGENTE ──────────────────────┐│
+││ Agente     gemini                  ││
+││ Clave (solo se enseña ahora):      ││
+││ magi_ag_EJEMPLO0000000000000000000 ││
+││ 00000000000000000                  ││
+││ c  copiar para Claude Code         ││
+││ g  copiar el genérico              ││
+││                                    ││
+││ c Claude   g genérico   esc cerrar ││
+└└──────────────────────────── ↑↓ 1/6 ┘┘
+ agente «gemini» creado: la clave se en…

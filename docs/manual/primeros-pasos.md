@@ -13,7 +13,8 @@
 4. Conecta con `↵` (siempre abre una sesión nueva) y vuelve a la TUI con el
    prefijo `Ctrl+]` y `q` (o `Esc`). Cerrar la ventana no cierra las sesiones.
 5. Explora con `Ctrl+P` (paleta) y `?` (ayuda): `F4` Archivos, `F5`
-   Identidades, `F6` Túneles, `F7` Registro, `F8` Snippets y `F9` Servicios.
+   Identidades, `F6` Túneles, `F7` Registro, `F8` Snippets, `F9` Servicios y
+   `F11` Agentes de IA.
 6. Si quieres que `ssh <nombre>` vea los hosts de MAGI, exporta con `E` en
    Hosts (o `magi exportar`) y acepta el `Include` en `~/.ssh/config`.
 
@@ -28,7 +29,18 @@ leer secretos del llavero:
 - `config.toml`, `magi.db` (en solo lectura) y el servidor de sesiones (si está
   en marcha, su versión y lo que custodia);
 - agente SSH, llavero, portapapeles, editor, paginador, terminal e `Include` de
-  `magi_config` en `~/.ssh/config`.
+  `magi_config` en `~/.ssh/config`;
+- el bloque **AGENTES**, al final: la ruta del socket de la puerta para agentes
+  de IA y su longitud (aviso desde 100 bytes y error si no cabe: el servidor
+  arrancaría sin la puerta), la herramienta con la que MAGI avisa de una
+  petición de un agente cuando no hay ninguna ventana abierta (`notify-send`,
+  `osascript` o `termux-notification`), las fichas de agente activas, los
+  permisos vigentes y los hosts con la etiqueta `sin-agentes`. Busca la
+  herramienta de avisos en el `PATH` del proceso que ejecuta `magi
+  diagnostico`, no en el del servidor, y si falta sale un aviso (con
+  `[agentes] aviso_escritorio = "nunca"` no se comprueba). Si `magi.db` no se
+  puede leer, esas líneas dicen «sin datos». No tiene salida `--json`. Ver
+  [Agentes de IA](agentes.md).
 
 Cada línea sale como `✓` correcto, `!` aviso o `✕` error (en ASCII `ok`, `!` y
 `x`), con la instrucción de arreglo; no hay color si `NO_COLOR` está definido o

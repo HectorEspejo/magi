@@ -1,0 +1,27 @@
+---
+source: tests/redimensionado/vistas_r.rs
+---
+┌ MAGI · AGENTES ──────────────────────────────────────────────────────────────┐
+│ PETICIONES · 2 ──────────────────────────────────────────────────────────────│
+│▸⚠ claude web-01 ejecutar         systemctl restart nginx            hace NN s│
+│ ⚠ claude db-01  escribir_fichero /etc/postgresql/16/main/postgresq… hace NN m│
+│ AGENTES · 2 ───────────────────────│ PERMISOS DE claude ─────────────────────│
+│▸● claude   2 permisos   NN s       │▸ shell  web-01         hasta 01/01 18:00│
+│ ○ opencode sin permisos —          │  mirar  grupo p… sens. hasta 02/01 10:00│
+│                                    │  operar etiq. s…       caducado         │
+│ ACTIVIDAD · 5   / db-01▏ ────────────────────────────────────────────────────│
+│  HH:MM:SS claude db-01  logs         postgresql                    ✓ 200 lín.│
+│▸ HH:MM:SS claude db-01  leer_fichero /srv/app/.env                 ✕ sensible│
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
+ ⚠ 2 peticiones de agentes · F11  ↵ aceptar el filtro  esc quitarlo  ? ayuda

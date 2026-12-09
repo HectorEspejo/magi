@@ -111,6 +111,8 @@ fn etiqueta(campo: CampoFicha, estrecho: bool) -> &'static str {
         // Fase 15: bloque TERMINAL.
         CampoFicha::Reconectar => "Reconectar solo si se cae la red",
         CampoFicha::PortapapelesRemoto => "Permitir que el host copie al portapapeles",
+        // Fase 18: bloque AGENTES.
+        CampoFicha::SinAgentes => "Nunca para agentes",
         // Fase 12: campos de escritorio (no salen en una ficha SSH).
         CampoFicha::Tipo => "Tipo",
         CampoFicha::Dominio => "Dominio",
@@ -734,14 +736,15 @@ fn la_seleccion_de_tuneles_se_conserva_al_cambiar_de_tamano() {
 /// blanco del principio o del final del formulario no cuenta.
 #[test]
 fn las_marcas_no_senalan_solo_separadores() {
-    // 130×45: caben todas las líneas del formulario en modo normal salvo
-    // una (con el bloque SESIONES de la Fase 16 son cinco más que en 130×40).
+    // 130×50: caben todas las líneas del formulario en modo normal salvo
+    // una (con el bloque SESIONES de la Fase 16 son cinco más que en 130×40 y
+    // con el bloque AGENTES de la Fase 18, otras cinco que en 130×45).
     let sin_barra = |prueba: &AppPrueba| {
         let texto = prueba.texto();
         let lineas: Vec<&str> = texto.lines().collect();
         lineas[..lineas.len() - 1].join("\n")
     };
-    let mut prueba = ficha_de_host(130, 45);
+    let mut prueba = ficha_de_host(130, 50);
     let texto = sin_barra(&prueba);
     assert!(!texto.contains('↓') && !texto.contains('↑'), "{texto}");
     // Con el foco en los tests se esconde solo la línea en blanco de arriba.
@@ -756,6 +759,261 @@ fn las_marcas_no_senalan_solo_separadores() {
     ir_a(&mut prueba, CampoFicha::Nombre);
     let texto = sin_barra(&prueba);
     assert!(texto.contains('↓') && !texto.contains('↑'), "{texto}");
+}
+
+// --------------------------------------------- bloque AGENTES (Fase 18)
+
+/// Da al almacén de la semilla dos fichas de agente con permisos que cubren a
+/// hetzner-01 (por host, por su grupo `produccion` y por su etiqueta `web`) y
+/// uno que no lo cubre. Las duraciones son de horas enteras: el tiempo que
+/// queda se redondea hacia arriba y sale igual en cada ejecución.
+fn sembrar_agentes(prueba: &AppPrueba, sembrado: &crate::semilla::Sembrado) {
+    use magi::almacen::agentes::{DestinoPermiso, NivelAgente};
+    let conexion = prueba.app.almacen.conexion();
+    let hash =
+        |n: u8| magi::agentes::claves::hash_de(&["magi_ag_", &format!("EJEMPLO{n:036}")].concat());
+    let crear = |nombre: &str, n: u8| {
+        prueba
+            .app
+            .almacen
+            .crear_agente(nombre, "", &hash(n), "magi_ag_EJEM")
+            .expect("agente de prueba")
+    };
+    let claude = crear("claude", 1);
+    let opencode = crear("opencode", 2);
+    let produccion = magi::almacen::grupos::listar(conexion)
+        .expect("grupos")
+        .into_iter()
+        .find(|grupo| grupo.nombre == "produccion")
+        .expect("grupo produccion")
+        .id;
+    let dar = |agente, nivel, sensibles, destinos: &[DestinoPermiso], horas| {
+        prueba
+            .app
+            .almacen
+            .dar_permiso_agente(agente, nivel, sensibles, destinos, horas)
+            .expect("permiso de prueba")
+    };
+    dar(
+        claude,
+        NivelAgente::Shell,
+        false,
+        &[DestinoPermiso::Host(sembrado.host("hetzner-01"))],
+        5,
+    );
+    dar(
+        claude,
+        NivelAgente::Mirar,
+        false,
+        &[DestinoPermiso::Grupo(produccion)],
+        2,
+    );
+    dar(
+        opencode,
+        NivelAgente::Operar,
+        true,
+        &[DestinoPermiso::Etiqueta("web".to_string())],
+        24,
+    );
+    // Otro host: no lo cubre.
+    dar(
+        opencode,
+        NivelAgente::Shell,
+        false,
+        &[DestinoPermiso::Host(sembrado.host("hetzner-02"))],
+        8,
+    );
+}
+
+/// Ficha de hetzner-01 con esos permisos y el foco en la casilla «Nunca para
+/// agentes», marcada o no.
+fn ficha_de_host_con_agentes(cols: u16, filas: u16, tema: Tema, marcada: bool) -> AppPrueba {
+    let (mut prueba, sembrado) = AppPrueba::con_semilla_y_tema(cols, filas, tema);
+    sembrar_agentes(&prueba, &sembrado);
+    prueba.tecla(KeyCode::F(2));
+    prueba.tecla(KeyCode::Down);
+    prueba.tecla(KeyCode::Char('e'));
+    assert_eq!(prueba.app.vista, Vista::Ficha);
+    assert_eq!(ficha(&prueba).titulo, "hetzner-01");
+    ir_a(&mut prueba, CampoFicha::SinAgentes);
+    if marcada {
+        prueba.tecla(KeyCode::Char(' '));
+        assert!(ficha(&prueba).sin_agentes());
+    }
+    prueba
+}
+
+/// El texto del bloque AGENTES en pantalla, sin el marco: de su cabecera a su
+/// pie (sin él). La cabecera puede llevar una marca de «hay más» en la última
+/// columna.
+fn bloque_agentes(prueba: &AppPrueba) -> Vec<String> {
+    let texto = prueba.texto();
+    let filas: Vec<String> = texto
+        .lines()
+        .map(|linea| linea.trim_matches(|c: char| c == '│' || c == '|' || c.is_whitespace()))
+        .map(str::to_string)
+        .collect();
+    let inicio = filas
+        .iter()
+        .position(|fila| fila.starts_with("AGENTES"))
+        .unwrap_or_else(|| panic!("sin el bloque AGENTES:\n{texto}"));
+    let fin = filas[inicio..]
+        .iter()
+        .position(|fila| fila.starts_with("Espacio marca"))
+        .map_or(filas.len(), |posicion| inicio + posicion);
+    filas[inicio..fin].to_vec()
+}
+
+/// Las filas del bloque en una sola línea y con un espacio entre palabras: lo
+/// que dicen, aunque se partan en varias filas y se sangren.
+fn bloque_en_una_linea(prueba: &AppPrueba) -> String {
+    bloque_agentes(prueba)
+        .join(" ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[test]
+fn ficha_agentes_con_permisos_a_los_tres_tamanos() {
+    let mut prueba = ficha_de_host_con_agentes(200, 60, Tema::respaldo(), false);
+    let bloque = bloque_agentes(&prueba);
+    assert_eq!(bloque.len(), 5, "{bloque:?}");
+    assert_eq!(bloque[1], "[ ] Nunca para agentes (etiqueta sin-agentes)");
+    assert!(
+        bloque[2].starts_with("claude · shell · por host · quedan 5 h"),
+        "{bloque:?}"
+    );
+    assert!(
+        bloque[3].starts_with("claude · mirar · por grupo «produccion» · quedan 2 h"),
+        "{bloque:?}"
+    );
+    assert!(
+        bloque[4].starts_with("opencode · operar · por etiqueta «web» · sensibles · quedan 1 d"),
+        "{bloque:?}"
+    );
+    comprobar_foco_a_la_vista(&prueba);
+    prueba.instantanea("ficha_agentes_200x60");
+
+    prueba.pasar_por(80, 24);
+    comprobar_foco_a_la_vista(&prueba);
+    assert!(prueba.texto().contains("Nunca para agentes"));
+    prueba.instantanea("ficha_agentes_80x24");
+
+    // Por debajo de 50×14: el aviso en lugar de la ficha.
+    prueba.pasar_por(40, 12);
+    assert!(prueba.app.disposicion().aviso);
+    prueba.instantanea("ficha_agentes_40x12");
+}
+
+#[test]
+fn ficha_agentes_con_la_casilla_marcada_a_los_tres_tamanos() {
+    let mut prueba = ficha_de_host_con_agentes(200, 60, Tema::respaldo(), true);
+    let bloque = bloque_agentes(&prueba);
+    assert_eq!(bloque[1], "[x] Nunca para agentes (etiqueta sin-agentes)");
+    assert_eq!(bloque[2], "ningún agente verá este host (sin-agentes)");
+    assert_eq!(bloque[3], "sus permisos no valen mientras la lleve:");
+    assert_eq!(bloque.len(), 7, "{bloque:?}");
+    // Lo escrito en las etiquetas es lo mismo que dice la casilla.
+    assert!(
+        prueba.texto().contains("[ web sin-agentes ]"),
+        "{}",
+        prueba.texto()
+    );
+    prueba.instantanea("ficha_agentes_marcada_200x60");
+
+    prueba.pasar_por(80, 24);
+    comprobar_foco_a_la_vista(&prueba);
+    assert!(prueba.texto().contains("[x] Nunca para agentes"));
+    prueba.instantanea("ficha_agentes_marcada_80x24");
+
+    prueba.pasar_por(40, 12);
+    assert!(prueba.app.disposicion().aviso);
+    prueba.instantanea("ficha_agentes_marcada_40x12");
+}
+
+#[test]
+fn ficha_agentes_estrecha_60x20() {
+    let prueba = ficha_de_host_con_agentes(60, 20, Tema::respaldo(), false);
+    comprobar_foco_a_la_vista(&prueba);
+    comprobar_marco_entero(&prueba);
+    let bloque = bloque_agentes(&prueba);
+    // En estrecho las filas se parten entre datos y no se pierde ninguno.
+    let junto = bloque_en_una_linea(&prueba);
+    for dato in [
+        "claude · shell · por host ·",
+        "quedan 5 h",
+        "quedan 2 h",
+        "por grupo «produccion»",
+        "opencode · operar ·",
+        "sensibles",
+        "quedan 1 d",
+    ] {
+        assert!(junto.contains(dato), "falta «{dato}»: {bloque:?}");
+    }
+    prueba.instantanea("ficha_agentes_estrecha_60x20");
+}
+
+#[test]
+fn ficha_agentes_marcada_estrecha_60x20() {
+    let prueba = ficha_de_host_con_agentes(60, 20, Tema::respaldo(), true);
+    comprobar_foco_a_la_vista(&prueba);
+    comprobar_marco_entero(&prueba);
+    let junto = bloque_en_una_linea(&prueba);
+    assert!(junto.contains("ningún agente verá este host (sin-agentes)"));
+    assert!(junto.contains("sus permisos no valen mientras la lleve:"));
+    prueba.instantanea("ficha_agentes_marcada_estrecha_60x20");
+}
+
+#[test]
+fn ficha_agentes_en_ascii_no_pinta_glifos_unicode() {
+    for marcada in [false, true] {
+        for (cols, filas) in [(200, 60), (80, 24), (60, 20), (50, 14)] {
+            let mut prueba = ficha_de_host_con_agentes(cols, filas, arnes::tema_ascii(), marcada);
+            comprobar_foco_a_la_vista(&prueba);
+            comprobar_ascii(&prueba);
+            // En el mínimo de la ficha (50×14) la cabecera se queda arriba y
+            // manda la casilla con lo que cuelga de ella.
+            let junto: String = prueba
+                .texto()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            if marcada {
+                assert!(junto.contains("ningún agente verá este host"), "{junto}");
+            } else {
+                assert!(junto.contains("claude - shell - por host -"), "{junto}");
+            }
+            // Cambia el tamaño con la casilla enfocada: sigue igual.
+            prueba.pasar_por(60, 20);
+            comprobar_ascii(&prueba);
+        }
+    }
+}
+
+/// La casilla es un campo más del recorrido: con `Tab` hacia delante y hacia
+/// atrás se llega a ella a todos los tamaños y se ve con su estado.
+#[test]
+fn ficha_agentes_la_casilla_se_ve_a_todos_los_tamanos() {
+    for (cols, filas) in TAMANOS_PINTADOS {
+        let mut prueba = ficha_de_host_con_agentes(cols, filas, Tema::respaldo(), false);
+        assert_eq!(ficha(&prueba).campo, CampoFicha::SinAgentes);
+        comprobar_foco_a_la_vista(&prueba);
+        assert!(
+            prueba.texto().contains("[ ] Nunca para agentes"),
+            "{cols}×{filas}:\n{}",
+            prueba.texto()
+        );
+        prueba.tecla(KeyCode::Char(' '));
+        comprobar_foco_a_la_vista(&prueba);
+        assert!(prueba.texto().contains("[x] Nunca para agentes"));
+        prueba.tecla(KeyCode::Tab);
+        assert_eq!(ficha(&prueba).campo, CampoFicha::Tuneles);
+        comprobar_foco_a_la_vista(&prueba);
+        prueba.tecla_con(KeyCode::BackTab, KeyModifiers::SHIFT);
+        assert_eq!(ficha(&prueba).campo, CampoFicha::SinAgentes);
+        comprobar_foco_a_la_vista(&prueba);
+    }
 }
 
 // ------------------------------------------------------------ extremos

@@ -1,0 +1,27 @@
+---
+source: tests/redimensionado/vistas_r.rs
+---
+┌ MAGI · AGENTES ──────────────────────────────────────────────────────────────┐
+│ P┌ DAR PERMISO A claude ──────────────────────────────────────────────────┐──│
+│  │                                                                        │  │
+│ A│  Nivel      (•) mirar   ( ) operar   ( ) shell                         │──│
+│▸●│  Destinos   [ ┃buscar host, grupo o etiqueta ]                         │00│
+│ ○│           ▸ [ ] db-01             host                                 │00│
+│  │             [ ] web-01            host                                 │  │
+│ A│             [ ] web-02            host · sin-agentes                   │──│
+│  │             [ ] produccion        grupo · 3 hosts (1 sin-agentes)      │  │
+│  │             [ ] staging           etiqueta · 2 hosts (1 sin-agentes)   │  │
+│  │             sin-agentes: el agente no verá ese host.                   │  │
+│  │  Duración   ( ) 1 h  (•) 8 h  ( ) 24 h  ( ) 7 días                     │  │
+│  │  Sensibles  [ ] puede leer .env*, *.pem, *.key, id_*…                  │  │
+│  │                                                                        │  │
+│  │  mirar: solo lee ficheros, logs, servicios y estado, y órdenes de      │  │
+│  │  lectura. No cambia nada en el host.                                   │  │
+│  │  Lo que lea sale hacia el proveedor de su modelo.                      │  │
+│  │                                                                        │  │
+│  │  ✕ marca al menos un destino (espacio)                                 │  │
+│  │  Destino  [ ] db-01  host                                              │  │
+│  │  espacio marcar   ⇥ campo   ↵ dar   esc cancelar                       │  │
+│  │                                                                        │  │
+└──└────────────────────────────────────────────────────────────────────────┘──┘
+ n nuevo  p permiso  R rehacer clave  D retirar  ↵ permisos  X cortar  ? más

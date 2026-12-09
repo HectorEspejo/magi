@@ -34,11 +34,14 @@ use ratatui::backend::Backend;
 use ratatui::layout::Rect;
 use ratatui::Terminal;
 
+pub mod agentes;
+pub mod agentes_aprobacion;
 pub mod dialogo_magi;
 pub mod edicion;
 pub mod enlaces;
 pub mod escritorios;
 pub mod escritura_varios;
+pub mod ficha_agentes;
 pub mod formulario_snippet;
 pub mod geometria;
 pub mod guardadas;
@@ -693,9 +696,13 @@ pub enum CampoFicha {
     Reconectar,
     /// Permitir que el host escriba en el portapapeles (OSC 52).
     PortapapelesRemoto,
+    // ------------------------------------------------ agentes (Fase 18)
+    /// Casilla «Nunca para agentes» del bloque AGENTES: pone o quita la
+    /// etiqueta `sin-agentes` del campo de etiquetas.
+    SinAgentes,
 }
 
-pub const ORDEN_CAMPOS: [CampoFicha; 25] = [
+pub const ORDEN_CAMPOS: [CampoFicha; 26] = [
     CampoFicha::Nombre,
     CampoFicha::Direccion,
     CampoFicha::Puerto,
@@ -716,6 +723,10 @@ pub const ORDEN_CAMPOS: [CampoFicha; 25] = [
     CampoFicha::TestsComando,
     CampoFicha::Servicios,
     CampoFicha::Opciones,
+    // Fase 18: la casilla «Nunca para agentes», que pinta el bloque AGENTES al
+    // final del formulario. Va aquí y no al final del recorrido para no mover
+    // el final que ya conocen las demás casillas (SESIONES y TERMINAL).
+    CampoFicha::SinAgentes,
     CampoFicha::Tuneles,
     CampoFicha::Comprobaciones,
     // Fase 16: bloque SESIONES (la marca viaja) y, tras él, el bloque TERMINAL
@@ -1062,6 +1073,11 @@ pub struct Ficha {
     /// Valores con los que se abrió la ficha (reconectar y portapapeles
     /// remoto), para saber si cambiaron.
     pub terminal_original: (bool, bool),
+    // ------------------------------------------------ agentes (Fase 18)
+    /// Fichas de agente activas y sus permisos vigentes, leídos al abrir la
+    /// ficha (`construir_ficha`). Alimentan el bloque AGENTES, que se evalúa
+    /// contra el formulario tal como está (`vista_de_agentes`).
+    pub agentes: ficha_agentes::AgentesDeFicha,
 }
 
 impl Ficha {
@@ -1320,6 +1336,7 @@ impl Ficha {
                 | CampoFicha::SesionesPersistentes
                 | CampoFicha::Reconectar
                 | CampoFicha::PortapapelesRemoto
+                | CampoFicha::SinAgentes
         )
     }
 
@@ -1629,6 +1646,8 @@ impl Ficha {
                     CampoFicha::PortapapelesRemoto => {
                         self.portapapeles_remoto = !self.portapapeles_remoto
                     }
+                    // No tiene estado propio: toca `sin-agentes` en las etiquetas.
+                    CampoFicha::SinAgentes => self.alternar_sin_agentes(),
                     _ => {}
                 }
                 AccionFicha::Nada
@@ -2194,6 +2213,730 @@ pub(crate) mod pruebas_ficha {
             verificaciones()
         );
     }
+
+    // ---------------------------------------- «Nunca para agentes» (Fase 18)
+
+    use crate::almacen::agentes::{DestinoPermiso, NivelAgente, PermisoAgente};
+    use crate::app::ficha_agentes::{
+        leer, texto_de_restante, AgenteLeido, AgentesDeFicha, VistaAgentesFicha,
+    };
+
+    /// El instante de las pruebas del bloque de permisos.
+    const AHORA: &str = "2026-12-06T12:00:00+00:00";
+
+    /// Un host `ssh` con estas etiquetas.
+    fn host_con_etiquetas(etiquetas: &[&str]) -> Host {
+        let mut host = crate::modelo::host_de_prueba();
+        host.etiquetas = etiquetas.iter().map(|e| (*e).to_string()).collect();
+        host
+    }
+
+    fn texto_de_etiquetas(ficha: &Ficha) -> &str {
+        &ficha.etiquetas.texto
+    }
+
+    #[test]
+    fn la_casilla_pone_y_quita_sin_agentes_en_las_etiquetas() {
+        let host = host_con_etiquetas(&["web", "crítico"]);
+        let mut ficha = ficha_con(Some(&host), &snippets(), None);
+        assert!(!ficha.sin_agentes());
+        assert!(!ficha.sucio());
+        ir_a(&mut ficha, CampoFicha::SinAgentes);
+        pulsar(&mut ficha, KeyCode::Char(' '));
+        assert!(ficha.sin_agentes());
+        assert_eq!(texto_de_etiquetas(&ficha), "web crítico sin-agentes");
+        assert_eq!(
+            ficha.datos().etiquetas,
+            ["web", "crítico", "sin-agentes"],
+            "es lo que se guardará: las demás etiquetas, en su orden"
+        );
+        assert!(ficha.sucio(), "marcarla es un cambio sin guardar");
+        pulsar(&mut ficha, KeyCode::Char(' '));
+        assert!(!ficha.sin_agentes());
+        assert_eq!(texto_de_etiquetas(&ficha), "web crítico");
+        assert!(
+            !ficha.sucio(),
+            "desmarcarla otra vez deja la ficha como estaba"
+        );
+    }
+
+    #[test]
+    fn la_casilla_quita_todas_las_variantes_y_no_toca_las_demas_etiquetas() {
+        let host = host_con_etiquetas(&["Prod", "SIN-agentes", "web", "Sin-Agentes", "crítico"]);
+        let mut ficha = ficha_con(Some(&host), &snippets(), None);
+        assert!(ficha.sin_agentes(), "sin distinguir mayúsculas");
+        ir_a(&mut ficha, CampoFicha::SinAgentes);
+        pulsar(&mut ficha, KeyCode::Char(' '));
+        assert!(!ficha.sin_agentes());
+        assert_eq!(texto_de_etiquetas(&ficha), "Prod web crítico");
+        // Y al volver a marcarla, una sola vez, al final.
+        pulsar(&mut ficha, KeyCode::Char(' '));
+        assert_eq!(texto_de_etiquetas(&ficha), "Prod web crítico sin-agentes");
+        assert_eq!(
+            texto_de_etiquetas(&ficha)
+                .split_whitespace()
+                .filter(|etiqueta| etiqueta.eq_ignore_ascii_case("sin-agentes"))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn marcar_con_la_etiqueta_ya_puesta_no_la_duplica() {
+        let host = host_con_etiquetas(&["web", "Sin-Agentes"]);
+        let mut ficha = ficha_con(Some(&host), &snippets(), None);
+        ficha.fijar_sin_agentes(true);
+        assert_eq!(texto_de_etiquetas(&ficha), "web Sin-Agentes");
+        assert!(!ficha.sucio(), "no hay nada que cambiar");
+        ficha.fijar_sin_agentes(false);
+        ficha.fijar_sin_agentes(false);
+        assert_eq!(texto_de_etiquetas(&ficha), "web");
+    }
+
+    #[test]
+    fn la_casilla_con_las_etiquetas_vacias_o_con_espacios_de_mas() {
+        let mut ficha = ficha_con(None, &snippets(), None);
+        assert_eq!(texto_de_etiquetas(&ficha), "");
+        ficha.fijar_sin_agentes(true);
+        assert_eq!(texto_de_etiquetas(&ficha), "sin-agentes");
+        ficha.fijar_sin_agentes(false);
+        assert_eq!(texto_de_etiquetas(&ficha), "");
+        assert!(!ficha.sucio());
+        // Con espacios de cola (como deja aceptar una sugerencia): se queda
+        // lo escrito y la etiqueta nueva va detrás, con un solo espacio.
+        ficha.etiquetas = CampoTexto::nuevo("web   ");
+        ficha.fijar_sin_agentes(true);
+        assert_eq!(texto_de_etiquetas(&ficha), "web sin-agentes");
+        assert_eq!(ficha.etiquetas.cursor, "web sin-agentes".chars().count());
+    }
+
+    #[test]
+    fn escribir_o_borrar_sin_agentes_a_mano_mueve_la_casilla() {
+        let mut ficha = ficha_con(None, &snippets(), None);
+        ir_a(&mut ficha, CampoFicha::Etiquetas);
+        escribir(&mut ficha, "web sin-agente");
+        assert!(!ficha.sin_agentes(), "a medias no es la etiqueta");
+        escribir(&mut ficha, "s");
+        assert!(ficha.sin_agentes());
+        pulsar(&mut ficha, KeyCode::Backspace);
+        assert!(!ficha.sin_agentes());
+        // En mayúsculas también.
+        for caracter in "S".chars() {
+            pulsar(&mut ficha, KeyCode::Char(caracter));
+        }
+        ficha.etiquetas = CampoTexto::nuevo("web SIN-AGENTES");
+        assert!(ficha.sin_agentes());
+        // Pegada con otra cosa pegada a ella, no vale.
+        ficha.etiquetas = CampoTexto::nuevo("web sin-agentesx xsin-agentes");
+        assert!(!ficha.sin_agentes());
+        // Borrada del todo.
+        ficha.etiquetas = CampoTexto::nuevo("web sin-agentes");
+        for _ in 0.."sin-agentes".len() {
+            pulsar(&mut ficha, KeyCode::Backspace);
+        }
+        assert!(!ficha.sin_agentes());
+        assert_eq!(texto_de_etiquetas(&ficha), "web ");
+        // La casilla lo refleja sin que nadie la toque.
+        assert_eq!(ficha.datos().etiquetas, ["web"]);
+    }
+
+    #[test]
+    fn la_casilla_esta_en_el_recorrido_de_foco_de_los_hosts_ssh_y_no_en_los_de_escritorio() {
+        let ficha = ficha_con(Some(&crate::modelo::host_de_prueba()), &snippets(), None);
+        let orden = ficha.orden_campos();
+        let posicion = |campo| orden.iter().position(|c| *c == campo).unwrap();
+        assert!(ORDEN_CAMPOS.contains(&CampoFicha::SinAgentes));
+        assert_eq!(orden.len(), ORDEN_CAMPOS.len());
+        // El final del recorrido (SESIONES y TERMINAL) no se mueve.
+        assert_eq!(
+            &orden[orden.len() - 3..],
+            [
+                CampoFicha::SesionesPersistentes,
+                CampoFicha::Reconectar,
+                CampoFicha::PortapapelesRemoto
+            ]
+        );
+        assert_eq!(
+            posicion(CampoFicha::SinAgentes),
+            posicion(CampoFicha::Opciones) + 1
+        );
+        assert_eq!(
+            posicion(CampoFicha::Tuneles),
+            posicion(CampoFicha::SinAgentes) + 1
+        );
+        // Un escritorio no tiene la casilla.
+        for tipo in [TipoHost::Rdp, TipoHost::Vnc, TipoHost::Voxl] {
+            let mut ficha = ficha_con(Some(&crate::modelo::host_de_prueba()), &snippets(), None);
+            ficha.tipo = tipo;
+            assert!(
+                !ficha.orden_campos().contains(&CampoFicha::SinAgentes),
+                "{tipo:?}"
+            );
+            assert_eq!(ficha.vista_de_agentes(AHORA), None, "{tipo:?}");
+        }
+    }
+
+    #[test]
+    fn en_la_casilla_solo_el_espacio_hace_algo() {
+        let host = host_con_etiquetas(&["web"]);
+        let mut ficha = ficha_con(Some(&host), &snippets(), None);
+        ir_a(&mut ficha, CampoFicha::SinAgentes);
+        assert!(!ficha.campo_es_texto());
+        for codigo in [
+            KeyCode::Char('z'),
+            KeyCode::Char('x'),
+            KeyCode::Enter,
+            KeyCode::Left,
+            KeyCode::Char('s'),
+        ] {
+            assert!(matches!(pulsar(&mut ficha, codigo), AccionFicha::Nada));
+            assert_eq!(texto_de_etiquetas(&ficha), "web", "{codigo:?}");
+            assert!(!ficha.sin_agentes());
+            assert!(!ficha.sucio());
+        }
+        assert_eq!(ficha.campo, CampoFicha::SinAgentes);
+        assert_eq!(ficha.nombre.texto, host.nombre);
+        // Tab y Esc siguen siendo lo de siempre.
+        pulsar(&mut ficha, KeyCode::Tab);
+        assert_eq!(ficha.campo, CampoFicha::Tuneles);
+        pulsar(&mut ficha, KeyCode::BackTab);
+        assert_eq!(ficha.campo, CampoFicha::SinAgentes);
+        assert!(matches!(
+            pulsar(&mut ficha, KeyCode::Esc),
+            AccionFicha::Cerrar
+        ));
+    }
+
+    #[test]
+    fn marcar_la_casilla_quita_las_sugerencias_del_texto_anterior() {
+        let mut ficha = ficha_con(None, &snippets(), None);
+        ir_a(&mut ficha, CampoFicha::Etiquetas);
+        let disponibles = vec!["web".to_string(), "sin-agentes".to_string()];
+        ficha.manejar_tecla(
+            KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE),
+            &disponibles,
+            0,
+        );
+        assert!(!ficha.sugerencias.is_empty());
+        ficha.fijar_sin_agentes(true);
+        assert!(ficha.sugerencias.is_empty());
+        assert_eq!(ficha.indice_sugerencia, 0);
+    }
+
+    // ---- el bloque de permisos, contra el formulario y sin guardar
+
+    fn permiso(
+        id: i64,
+        nivel: NivelAgente,
+        sensibles: bool,
+        caduca: &str,
+        destinos: Vec<DestinoPermiso>,
+    ) -> PermisoAgente {
+        PermisoAgente {
+            id,
+            agente_id: 1,
+            nivel,
+            sensibles,
+            creado_en: "2026-12-06T08:00:00+00:00".to_string(),
+            caduca_en: caduca.to_string(),
+            renovado_en: None,
+            retirado_en: None,
+            retirado_por: None,
+            destinos,
+        }
+    }
+
+    fn agente(nombre: &str, permisos: Vec<PermisoAgente>) -> AgenteLeido {
+        AgenteLeido {
+            nombre: nombre.to_string(),
+            permisos,
+        }
+    }
+
+    const CADUCA_5H: &str = "2026-12-06T17:00:00+00:00";
+
+    fn filas(vista: Option<VistaAgentesFicha>) -> Vec<(String, NivelAgente, String, bool, u64)> {
+        let filas = match vista.expect("un host ssh tiene bloque") {
+            VistaAgentesFicha::Cubierto { filas } => filas,
+            otra => panic!("se esperaba Cubierto: {otra:?}"),
+        };
+        filas
+            .into_iter()
+            .map(|f| (f.agente, f.nivel, f.origen, f.sensibles, f.restante_min))
+            .collect()
+    }
+
+    /// La ficha del host 1 con las etiquetas dadas y estos agentes leídos.
+    fn ficha_con_agentes(etiquetas: &[&str], agentes: Vec<AgenteLeido>) -> Ficha {
+        let mut ficha = ficha_con(Some(&host_con_etiquetas(etiquetas)), &snippets(), None);
+        ficha.agentes = AgentesDeFicha::Leidos(agentes);
+        ficha
+    }
+
+    fn en_el_grupo(ficha: &mut Ficha, id: i64) {
+        ficha.grupo = Desplegable::nuevo(vec![
+            Opcion {
+                etiqueta: "sin grupo".to_string(),
+                valor: ValorOpcion::Ninguno,
+            },
+            Opcion {
+                etiqueta: "produccion".to_string(),
+                valor: ValorOpcion::Grupo(id),
+            },
+        ]);
+        ficha.grupo.seleccionar_valor(&ValorOpcion::Grupo(id));
+    }
+
+    #[test]
+    fn el_bloque_cuenta_los_permisos_por_host_grupo_y_etiqueta() {
+        let mut ficha = ficha_con_agentes(
+            &["web"],
+            vec![
+                agente(
+                    "claude",
+                    vec![
+                        permiso(
+                            1,
+                            NivelAgente::Shell,
+                            false,
+                            CADUCA_5H,
+                            vec![DestinoPermiso::Host(1)],
+                        ),
+                        permiso(
+                            2,
+                            NivelAgente::Mirar,
+                            true,
+                            "2026-12-06T13:30:00+00:00",
+                            vec![DestinoPermiso::Grupo(7)],
+                        ),
+                        // Otro host, otro grupo, otra etiqueta: no cubren.
+                        permiso(
+                            3,
+                            NivelAgente::Shell,
+                            false,
+                            CADUCA_5H,
+                            vec![
+                                DestinoPermiso::Host(2),
+                                DestinoPermiso::Grupo(8),
+                                DestinoPermiso::Etiqueta("staging".to_string()),
+                            ],
+                        ),
+                    ],
+                ),
+                agente(
+                    "opencode",
+                    vec![permiso(
+                        4,
+                        NivelAgente::Operar,
+                        false,
+                        "2026-12-06T12:45:00+00:00",
+                        vec![DestinoPermiso::Etiqueta("WEB ".to_string())],
+                    )],
+                ),
+            ],
+        );
+        en_el_grupo(&mut ficha, 7);
+        assert_eq!(
+            filas(ficha.vista_de_agentes(AHORA)),
+            [
+                (
+                    "claude".to_string(),
+                    NivelAgente::Shell,
+                    "por host".to_string(),
+                    false,
+                    300
+                ),
+                (
+                    "claude".to_string(),
+                    NivelAgente::Mirar,
+                    "por grupo «produccion»".to_string(),
+                    true,
+                    90
+                ),
+                (
+                    "opencode".to_string(),
+                    NivelAgente::Operar,
+                    "por etiqueta «WEB»".to_string(),
+                    false,
+                    45
+                ),
+            ],
+            "por agente, de más nivel a menos; la etiqueta sin distinguir mayúsculas"
+        );
+    }
+
+    #[test]
+    fn el_bloque_sigue_al_formulario_sin_guardar() {
+        let mut ficha = ficha_con_agentes(
+            &[],
+            vec![agente(
+                "claude",
+                vec![
+                    permiso(
+                        1,
+                        NivelAgente::Mirar,
+                        false,
+                        CADUCA_5H,
+                        vec![DestinoPermiso::Etiqueta("web".to_string())],
+                    ),
+                    permiso(
+                        2,
+                        NivelAgente::Operar,
+                        false,
+                        CADUCA_5H,
+                        vec![DestinoPermiso::Grupo(7)],
+                    ),
+                ],
+            )],
+        );
+        assert!(filas(ficha.vista_de_agentes(AHORA)).is_empty());
+        // Escribe la etiqueta: sin guardar, ya lo cubre por etiqueta.
+        ir_a(&mut ficha, CampoFicha::Etiquetas);
+        escribir(&mut ficha, "web");
+        let cubierto = filas(ficha.vista_de_agentes(AHORA));
+        assert_eq!(cubierto.len(), 1);
+        assert_eq!(cubierto[0].1, NivelAgente::Mirar);
+        // Cambia el grupo en el desplegable: también por grupo.
+        en_el_grupo(&mut ficha, 7);
+        let cubierto = filas(ficha.vista_de_agentes(AHORA));
+        assert_eq!(
+            cubierto.iter().map(|f| f.1).collect::<Vec<_>>(),
+            [NivelAgente::Operar, NivelAgente::Mirar]
+        );
+        // Borra la etiqueta: queda el grupo.
+        for _ in 0..3 {
+            pulsar(&mut ficha, KeyCode::Backspace);
+        }
+        assert_eq!(filas(ficha.vista_de_agentes(AHORA)).len(), 1);
+        // Nada de esto ha tocado el almacén ni ha guardado nada.
+        assert!(ficha.sucio());
+    }
+
+    #[test]
+    fn con_la_casilla_marcada_sus_permisos_no_valen() {
+        let mut ficha = ficha_con_agentes(
+            &["web"],
+            vec![agente(
+                "claude",
+                vec![permiso(
+                    1,
+                    NivelAgente::Shell,
+                    false,
+                    CADUCA_5H,
+                    vec![DestinoPermiso::Host(1)],
+                )],
+            )],
+        );
+        assert_eq!(filas(ficha.vista_de_agentes(AHORA)).len(), 1);
+        ir_a(&mut ficha, CampoFicha::SinAgentes);
+        pulsar(&mut ficha, KeyCode::Char(' '));
+        let vista = ficha.vista_de_agentes(AHORA).unwrap();
+        let VistaAgentesFicha::Oculto { anulados } = vista else {
+            panic!("se esperaba Oculto: {vista:?}");
+        };
+        assert_eq!(anulados.len(), 1, "el permiso está, pero no vale");
+        assert_eq!(anulados[0].agente, "claude");
+        // Escribirla a mano en mayúsculas es lo mismo.
+        pulsar(&mut ficha, KeyCode::Char(' '));
+        ficha.etiquetas = CampoTexto::nuevo("web SIN-AGENTES");
+        assert!(matches!(
+            ficha.vista_de_agentes(AHORA),
+            Some(VistaAgentesFicha::Oculto { .. })
+        ));
+        // Y sin permisos que anular, sigue sin verlo nadie.
+        ficha.agentes = AgentesDeFicha::default();
+        assert_eq!(
+            ficha.vista_de_agentes(AHORA),
+            Some(VistaAgentesFicha::Oculto {
+                anulados: Vec::new()
+            })
+        );
+    }
+
+    #[test]
+    fn un_host_nuevo_solo_queda_cubierto_por_grupo_o_etiqueta() {
+        let agentes = vec![agente(
+            "claude",
+            vec![
+                // El id 1 es el de otro host: un host sin guardar no lo tiene.
+                permiso(
+                    1,
+                    NivelAgente::Shell,
+                    false,
+                    CADUCA_5H,
+                    vec![DestinoPermiso::Host(1)],
+                ),
+                permiso(
+                    2,
+                    NivelAgente::Operar,
+                    false,
+                    CADUCA_5H,
+                    vec![DestinoPermiso::Grupo(7)],
+                ),
+                permiso(
+                    3,
+                    NivelAgente::Mirar,
+                    false,
+                    CADUCA_5H,
+                    vec![DestinoPermiso::Etiqueta("web".to_string())],
+                ),
+            ],
+        )];
+        let mut ficha = ficha_con(None, &snippets(), None);
+        ficha.agentes = AgentesDeFicha::Leidos(agentes);
+        assert_eq!(ficha.host_id, None);
+        assert!(filas(ficha.vista_de_agentes(AHORA)).is_empty());
+        en_el_grupo(&mut ficha, 7);
+        ir_a(&mut ficha, CampoFicha::Etiquetas);
+        escribir(&mut ficha, "web");
+        let niveles: Vec<NivelAgente> = filas(ficha.vista_de_agentes(AHORA))
+            .iter()
+            .map(|f| f.1)
+            .collect();
+        assert_eq!(niveles, [NivelAgente::Operar, NivelAgente::Mirar]);
+    }
+
+    #[test]
+    fn caducados_y_retirados_no_salen_y_los_que_caducan_con_la_ficha_abierta_se_van() {
+        let mut retirado = permiso(
+            2,
+            NivelAgente::Shell,
+            false,
+            CADUCA_5H,
+            vec![DestinoPermiso::Host(1)],
+        );
+        retirado.retirado_en = Some("2026-12-06T11:00:00+00:00".to_string());
+        retirado.retirado_por = Some("usuario".to_string());
+        let ficha = ficha_con_agentes(
+            &[],
+            vec![agente(
+                "claude",
+                vec![
+                    // Caducado hace una hora.
+                    permiso(
+                        1,
+                        NivelAgente::Shell,
+                        false,
+                        "2026-12-06T11:00:00+00:00",
+                        vec![DestinoPermiso::Host(1)],
+                    ),
+                    retirado,
+                    // Caduca justo ahora: ya no vale.
+                    permiso(
+                        3,
+                        NivelAgente::Operar,
+                        false,
+                        AHORA,
+                        vec![DestinoPermiso::Host(1)],
+                    ),
+                    // Una fecha ilegible no autoriza nada.
+                    permiso(
+                        4,
+                        NivelAgente::Operar,
+                        false,
+                        "mañana",
+                        vec![DestinoPermiso::Host(1)],
+                    ),
+                    // Sin destinos (el host o el grupo se borraron).
+                    permiso(5, NivelAgente::Operar, false, CADUCA_5H, Vec::new()),
+                    permiso(
+                        6,
+                        NivelAgente::Mirar,
+                        false,
+                        "2026-12-06T12:30:00+00:00",
+                        vec![DestinoPermiso::Host(1)],
+                    ),
+                ],
+            )],
+        );
+        let vigentes = filas(ficha.vista_de_agentes(AHORA));
+        assert_eq!(vigentes.len(), 1, "{vigentes:?}");
+        assert_eq!(vigentes[0].1, NivelAgente::Mirar);
+        assert_eq!(vigentes[0].4, 30);
+        // Con la ficha abierta, el reloj sigue: a las 13:00 ya no vale.
+        assert!(filas(ficha.vista_de_agentes("2026-12-06T13:00:00+00:00")).is_empty());
+        // Y un reloj que no se entiende no enseña nada vigente.
+        assert!(filas(ficha.vista_de_agentes("ahora")).is_empty());
+    }
+
+    #[test]
+    fn sin_datos_el_bloque_lo_dice_y_la_ficha_sigue_funcionando() {
+        let mut ficha = ficha_con_agentes(&["web"], Vec::new());
+        ficha.agentes = AgentesDeFicha::SinDatos;
+        assert_eq!(
+            ficha.vista_de_agentes(AHORA),
+            Some(VistaAgentesFicha::SinDatos)
+        );
+        // La casilla sigue funcionando.
+        ir_a(&mut ficha, CampoFicha::SinAgentes);
+        pulsar(&mut ficha, KeyCode::Char(' '));
+        assert!(ficha.sin_agentes());
+        assert_eq!(
+            ficha.vista_de_agentes(AHORA),
+            Some(VistaAgentesFicha::SinDatos)
+        );
+    }
+
+    #[test]
+    fn el_tiempo_que_queda_se_redondea_hacia_arriba_y_se_dice_corto() {
+        for (minutos, texto) in [
+            (0, "1 min"),
+            (1, "1 min"),
+            (45, "45 min"),
+            (59, "59 min"),
+            (60, "1 h"),
+            (90, "1 h 30 min"),
+            (300, "5 h"),
+            (23 * 60 + 59, "23 h 59 min"),
+            (24 * 60, "1 d"),
+            (28 * 60, "1 d 4 h"),
+            (52 * 60, "2 d 4 h"),
+            (7 * 24 * 60, "7 d"),
+        ] {
+            assert_eq!(texto_de_restante(minutos), texto, "{minutos}");
+        }
+        // Un permiso que caduca dentro de un segundo aún dice «1 min».
+        let ficha = ficha_con_agentes(
+            &[],
+            vec![agente(
+                "claude",
+                vec![permiso(
+                    1,
+                    NivelAgente::Mirar,
+                    false,
+                    "2026-12-06T12:00:01+00:00",
+                    vec![DestinoPermiso::Host(1)],
+                )],
+            )],
+        );
+        assert_eq!(filas(ficha.vista_de_agentes(AHORA))[0].4, 1);
+    }
+
+    // ---- lo que se lee del almacén al abrir la ficha
+
+    /// Un almacén con `claude` (activo), `viejo` (retirado) y `sin-nada`.
+    fn almacen_con_agentes() -> (Almacen, i64, i64) {
+        let almacen = crate::almacen::abrir_en_memoria().unwrap();
+        let hash = |n: u8| crate::agentes::claves::hash_de(&format!("magi_ag_EJEMPLO{n:036}"));
+        let crear = |nombre: &str, n: u8| {
+            almacen
+                .crear_agente(nombre, "", &hash(n), "magi_ag_EJEM")
+                .unwrap()
+        };
+        let claude = crear("claude", 1);
+        let viejo = crear("viejo", 2);
+        crear("sin-nada", 3);
+        let host = almacen
+            .crear_host(
+                &DatosHost {
+                    nombre: "web-01".to_string(),
+                    direccion: "192.0.2.5".to_string(),
+                    ..DatosHost::default()
+                },
+                Origen::Manual,
+            )
+            .unwrap();
+        let destinos = [DestinoPermiso::Host(host)];
+        let ahora = fecha_ahora();
+        let conexion = almacen.conexion();
+        let vigente = crate::almacen::agentes::dar_permiso(
+            conexion,
+            claude,
+            NivelAgente::Operar,
+            true,
+            &destinos,
+            8,
+            &ahora,
+        )
+        .unwrap();
+        // Caducado: dado hace un día por una hora.
+        let ayer = (chrono::Local::now() - chrono::Duration::hours(24))
+            .format("%Y-%m-%dT%H:%M:%S%:z")
+            .to_string();
+        crate::almacen::agentes::dar_permiso(
+            conexion,
+            claude,
+            NivelAgente::Shell,
+            false,
+            &destinos,
+            1,
+            &ayer,
+        )
+        .unwrap();
+        // Retirado.
+        let retirado = crate::almacen::agentes::dar_permiso(
+            conexion,
+            claude,
+            NivelAgente::Mirar,
+            false,
+            &destinos,
+            8,
+            &ahora,
+        )
+        .unwrap();
+        almacen.retirar_permiso_agente(retirado).unwrap();
+        // La ficha retirada con un permiso que se le dio antes.
+        crate::almacen::agentes::dar_permiso(
+            conexion,
+            viejo,
+            NivelAgente::Shell,
+            false,
+            &destinos,
+            8,
+            &ahora,
+        )
+        .unwrap();
+        almacen.retirar_agente(viejo).unwrap();
+        (almacen, claude, vigente)
+    }
+
+    #[test]
+    fn se_leen_solo_las_fichas_activas_con_sus_permisos_vigentes() {
+        let (almacen, claude, vigente) = almacen_con_agentes();
+        let AgentesDeFicha::Leidos(leidos) = leer(&almacen) else {
+            panic!("el almacén se lee");
+        };
+        let nombres: Vec<&str> = leidos.iter().map(|a| a.nombre.as_str()).collect();
+        assert_eq!(nombres, ["claude", "sin-nada"], "la retirada no sale");
+        assert_eq!(leidos[0].permisos.len(), 1, "{:?}", leidos[0].permisos);
+        assert_eq!(leidos[0].permisos[0].id, vigente);
+        assert_eq!(leidos[0].permisos[0].agente_id, claude);
+        assert!(leidos[1].permisos.is_empty());
+    }
+
+    #[test]
+    fn lo_leido_no_lleva_ninguna_huella_ni_clave() {
+        let (almacen, _, _) = almacen_con_agentes();
+        let leido = leer(&almacen);
+        let texto = format!("{leido:?}");
+        for ficha in almacen.listar_agentes().unwrap() {
+            assert!(!texto.contains(&ficha.clave_hash), "{texto}");
+        }
+        assert!(!texto.contains("magi_ag_"), "{texto}");
+    }
+
+    #[test]
+    fn si_el_almacen_no_se_puede_leer_el_bloque_dice_sin_datos() {
+        // Sin la tabla de fichas.
+        let (almacen, _, _) = almacen_con_agentes();
+        almacen
+            .conexion()
+            .execute_batch(
+                "DROP TABLE PERMISO_DESTINOS; DROP TABLE PERMISOS_AGENTE; DROP TABLE AGENTES;",
+            )
+            .unwrap();
+        assert_eq!(leer(&almacen), AgentesDeFicha::SinDatos);
+        // Con las fichas pero sin la tabla de permisos.
+        let (almacen, _, _) = almacen_con_agentes();
+        almacen
+            .conexion()
+            .execute_batch("DROP TABLE PERMISO_DESTINOS; DROP TABLE PERMISOS_AGENTE;")
+            .unwrap();
+        assert_eq!(leer(&almacen), AgentesDeFicha::SinDatos);
+        // Y un almacén sin agentes es «ninguno», no «sin datos».
+        let vacio = crate::almacen::abrir_en_memoria().unwrap();
+        assert_eq!(leer(&vacio), AgentesDeFicha::Leidos(Vec::new()));
+    }
 }
 
 pub enum AccionDialogo {
@@ -2260,6 +3003,9 @@ pub enum AccionDialogo {
     },
     /// Acciones confirmadas de las sesiones persistentes (Fase 16).
     Persistentes(AccionPersistentes),
+    /// Acciones confirmadas de la vista Agentes (Fase 18): rehacer la clave y
+    /// retirar una ficha.
+    Agentes(agentes::AccionAgentes),
     /// Acciones confirmadas de la vista Snippets (Fase 6).
     Snippets(AccionSnippets),
     /// Lanzamiento de snippets (Fase 6): `p` con más de cinco hosts.
@@ -2360,6 +3106,11 @@ pub enum EntradaTextoAccion {
 }
 
 pub enum Dialogo {
+    /// Aprobación de una petición de agente (Fase 18, §6.4 y §6.5).
+    Aprobacion(Box<agentes_aprobacion::DialogoAprobacion>),
+    /// Diálogos de la vista Agentes (Fase 18): nuevo agente y su clave, dar un
+    /// permiso y lo que vio el agente.
+    Agentes(Box<agentes::DialogoAgentes>),
     /// Diálogos de las sesiones persistentes (Fase 16): nueva, ficha,
     /// renombrar, terminar, borrar y limpiar.
     Persistentes(DialogoPersistentes),
@@ -2576,6 +3327,8 @@ impl Dialogo {
                 true
             }
             Dialogo::Persistentes(dialogo) => dialogo.pegar_texto(texto),
+            Dialogo::Aprobacion(dialogo) => dialogo.pegar_texto(texto),
+            Dialogo::Agentes(dialogo) => dialogo.pegar_texto(texto),
             Dialogo::Llavero(dialogo) => dialogo.pegar_texto(texto),
             Dialogo::ExportarRegistro { estado } => {
                 estado.campo.insertar_texto(texto);
@@ -2725,6 +3478,8 @@ pub enum AccionPaleta {
     SondearHost(i64),
     SondearTodos,
     IrAFlota,
+    /// Paleta: ir a la vista AGENTES (`F11`, que en Termux no llega).
+    IrAAgentes,
     OlvidarContrasena(i64),
     /// Fase 12: olvidar la huella del certificado de un escritorio.
     OlvidarHuella(i64),
@@ -3046,6 +3801,8 @@ pub struct App {
     /// Sesiones persistentes (Fase 16): lista del servidor, bloque, vista
     /// previa y creaciones pendientes.
     pub persistentes: EstadoPersistentes,
+    /// Los agentes de IA: sus listas y la vista (Fase 18).
+    pub agentes: agentes::EstadoAgentes,
     /// Peticiones del terminal en vuelo, por peticion_id (desde 2^49).
     pub peticiones_terminal: HashMap<u64, PeticionTerminal>,
     siguiente_peticion_terminal: u64,
@@ -3277,6 +4034,7 @@ impl App {
             escritura_varios: escritura_varios::EscrituraVarios::default(),
             portapapeles_remoto: portapapeles::EstadoPortapapelesRemoto::default(),
             persistentes: EstadoPersistentes::default(),
+            agentes: agentes::EstadoAgentes::default(),
             peticiones_terminal: HashMap::new(),
             siguiente_peticion_terminal: RANGO_TERMINAL,
             foco_exterior: true,
@@ -3757,6 +4515,7 @@ impl App {
         if let Some(inicio) = inicio(Lista::Ayuda) {
             self.desplazamiento_ayuda = inicio;
         }
+        self.sincronizar_agentes(disposicion);
     }
 
     /// Disposición del último pintado.
@@ -3872,6 +4631,14 @@ impl App {
             Evento::Redimension(cols, filas) => self.geometria.registrar((cols, filas), ahora),
             Evento::Pegado(texto) => {
                 self.sucio = true;
+                // El filtro de la vista Agentes (Fase 18) es un campo más.
+                if self.dialogo.is_none()
+                    && self.paleta.is_none()
+                    && !self.ayuda
+                    && self.pegar_en_filtro_agentes(&texto)
+                {
+                    return;
+                }
                 self.despachar_pegado(texto);
             }
             Evento::Raton(raton) => {
@@ -4007,6 +4774,7 @@ impl App {
     fn tick(&mut self) {
         self.tick_sincronizacion();
         self.tick_servicios();
+        self.tick_agentes();
         self.tick_llavero();
         self.tick_termux();
         // Las aperturas de sesiones persistentes que nunca recibieron pestaña
@@ -4825,7 +5593,19 @@ impl App {
 
     /// Mensajes del servidor de sesiones que no resuelve la tarea de lectura.
     fn evento_servidor(&mut self, mensaje: protocolo::MensajeServidor) {
+        // Las aprobaciones de agente (Fase 18) van las primeras: sus
+        // `SudoComprobado` y `Error` llevan ids propios, y Servicios consume todos
+        // los `SudoComprobado`; y la lista de peticiones la mira antes de que la
+        // vista la consuma.
+        if self.evento_aprobacion_agente(&mensaje) {
+            return;
+        }
         if self.evento_servicios(&mensaje) {
+            return;
+        }
+        // Los agentes de IA (Fase 18): las peticiones y la actividad, y lo que
+        // piden la vista y los diálogos de aprobación.
+        if self.evento_agentes(&mensaje) {
             return;
         }
         // Las sesiones persistentes van antes que el terminal: la terminación de
@@ -5186,6 +5966,15 @@ impl App {
             | protocolo::MensajeServidor::TmuxTerminada { .. }
             | protocolo::MensajeServidor::Portapapeles { .. }
             | protocolo::MensajeServidor::PortapapelesPedido { .. } => {}
+            // Los de los agentes de IA (Fase 18) los resuelven `evento_agentes`
+            // y `evento_aprobacion_agente`; lo que no reclama nadie (la
+            // respuesta de algo que ya no está en vuelo) se descarta.
+            protocolo::MensajeServidor::PeticionesAgente { .. }
+            | protocolo::MensajeServidor::ActividadAgentes { .. }
+            | protocolo::MensajeServidor::DetallePeticion { .. }
+            | protocolo::MensajeServidor::PeticionAgenteResuelta { .. }
+            | protocolo::MensajeServidor::SalidaAgente { .. }
+            | protocolo::MensajeServidor::AgentesCortados { .. } => {}
         }
     }
 
@@ -5626,6 +6415,9 @@ impl App {
         self.peticiones_servicio.clear();
         // Sesiones persistentes: su lista y lo que estaba en vuelo (Fase 16).
         self.persistentes_servidor_caido();
+        // Agentes de IA (Fase 18): sus peticiones y su actividad eran del
+        // servidor; la barra no puede seguir diciendo que hay peticiones.
+        self.agentes_servidor_caido();
         // Las peticiones de escritorio en vuelo y sus enlaces ya no valen.
         self.peticiones_escritorio.clear();
         self.aperturas_escritorio.clear();
@@ -5832,6 +6624,8 @@ impl App {
         }
         ficha.etiqueta_equipo = self.etiqueta_equipo_para_ficha();
         ficha.sincronizacion_activa = self.config.sincronizacion.activa();
+        // Fichas de agente y permisos vigentes, para el bloque AGENTES.
+        ficha.agentes = ficha_agentes::leer(&self.almacen);
         ficha
     }
 
@@ -6009,6 +6803,8 @@ impl App {
                 host.is_none_or(|host| host.reconectar),
                 host.is_some_and(|host| host.portapapeles_remoto),
             ),
+            // `construir_ficha` lo lee del almacén.
+            agentes: ficha_agentes::AgentesDeFicha::default(),
         }
     }
 
@@ -7017,6 +7813,11 @@ impl App {
             accion: AccionPaleta::IrAFlota,
         });
         entradas.push(EntradaPaleta {
+            etiqueta: "agentes de IA (F11)".to_string(),
+            categoria: "agentes",
+            accion: AccionPaleta::IrAAgentes,
+        });
+        entradas.push(EntradaPaleta {
             etiqueta: "ir a identidades".to_string(),
             categoria: "acción",
             accion: AccionPaleta::IrAIdentidades,
@@ -7245,6 +8046,10 @@ impl App {
                         self.paleta = None;
                         self.ir_a_vista(Vista::Flota);
                     }
+                    Some(AccionPaleta::IrAAgentes) => {
+                        self.paleta = None;
+                        self.ir_a_vista(Vista::Agentes);
+                    }
                     Some(AccionPaleta::OlvidarContrasena(id)) => {
                         let id = *id;
                         self.paleta = None;
@@ -7327,12 +8132,9 @@ impl App {
                     }
                     Some(AccionPaleta::ApagarServidor) => {
                         self.paleta = None;
-                        let sesiones = self.pestanas.len();
                         self.dialogo = Some(Dialogo::Confirmar {
                             titulo: "APAGAR SERVIDOR".to_string(),
-                            lineas: vec![format!(
-                                "Se cerrarán {sesiones} sesión(es) y el servidor se apagará."
-                            )],
+                            lineas: self.lineas_de_apagar_servidor(),
                             peligro: true,
                             accion: AccionDialogo::ApagarServidor,
                         });
@@ -7518,6 +8320,7 @@ impl App {
             Vista::Sincronizacion => self.ir_a_sincronizacion(),
             Vista::Conflictos => self.ir_a_conflictos(),
             Vista::Servicios => self.abrir_servicios(None),
+            Vista::Agentes => self.abrir_agentes(),
         }
     }
 
@@ -9264,6 +10067,12 @@ impl App {
                 self.abrir_servicios(None);
                 return;
             }
+            // Agentes de IA (Fase 18). En Termux `F11` no llega: `prefijo a` y
+            // la paleta.
+            KeyCode::F(11) => {
+                self.ir_a_vista(Vista::Agentes);
+                return;
+            }
             KeyCode::Char('p') if tecla.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.abrir_paleta();
                 return;
@@ -9276,6 +10085,7 @@ impl App {
         if tecla.code == KeyCode::Char('?')
             && match self.vista {
                 Vista::Transferencias | Vista::Sesiones => true,
+                Vista::Agentes => !self.agentes.filtrando,
                 Vista::Servicios => {
                     !self.servicios.filtro_activo
                         && self
@@ -9311,6 +10121,7 @@ impl App {
             Vista::Sincronizacion => self.tecla_sincronizacion(tecla),
             Vista::Conflictos => self.tecla_conflictos(tecla),
             Vista::Servicios => self.tecla_servicios(tecla),
+            Vista::Agentes => self.tecla_agentes(tecla),
         }
     }
 
@@ -9370,12 +10181,9 @@ impl App {
                 None => {}
             },
             KeyCode::Char('S') => {
-                let sesiones = self.pestanas.len();
                 self.dialogo = Some(Dialogo::Confirmar {
                     titulo: "APAGAR SERVIDOR".to_string(),
-                    lineas: vec![format!(
-                        "Se cerrarán {sesiones} sesión(es) y el servidor se apagará."
-                    )],
+                    lineas: self.lineas_de_apagar_servidor(),
                     peligro: true,
                     accion: AccionDialogo::ApagarServidor,
                 });
@@ -9440,6 +10248,7 @@ impl App {
                 // se pueda leer lo que va a hacer.
                 | Dialogo::TeclasTermux(_)
         ) || matches!(dialogo, Dialogo::Llavero(llavero) if llavero.es_informativo())
+            || matches!(dialogo, Dialogo::Agentes(agentes) if agentes.es_informativo())
     }
 
     /// ↑ ↓ PgUp PgDn sobre un diálogo informativo: mueven su desplazamiento
@@ -9471,6 +10280,8 @@ impl App {
             return;
         };
         match dialogo {
+            Dialogo::Aprobacion(dialogo) => self.tecla_dialogo_aprobacion(dialogo, tecla),
+            Dialogo::Agentes(dialogo) => self.tecla_dialogo_agentes(*dialogo, tecla),
             Dialogo::Persistentes(dialogo) => self.tecla_dialogo_persistentes(dialogo, tecla),
             Dialogo::Llavero(dialogo) => self.tecla_dialogo_llavero(dialogo, tecla),
             Dialogo::TeclasTermux(dialogo) => self.tecla_dialogo_de_teclas(dialogo, tecla),
@@ -11731,6 +12542,7 @@ impl App {
                 self.terminar_tmux(host_id, servidor, nombre);
             }
             AccionDialogo::Persistentes(accion) => self.ejecutar_accion_persistentes(accion),
+            AccionDialogo::Agentes(accion) => self.ejecutar_accion_agentes(accion),
             AccionDialogo::Snippets(accion) => self.ejecutar_accion_snippets(accion),
             AccionDialogo::Lanzar(accion) => self.ejecutar_accion_lanzar(accion),
             AccionDialogo::Resultados(accion) => self.ejecutar_accion_resultados(accion),
@@ -11809,6 +12621,7 @@ impl App {
                 self.pila_dialogos
                     .retain(|dialogo| !matches!(dialogo, Dialogo::Escritorio(_)));
                 self.pestana_activa = None;
+                self.agentes_servidor_caido();
                 self.servidor = cliente::Cliente::sin_servidor();
                 self.servidor_pid = None;
                 self.servidor_desde = None;
@@ -11871,6 +12684,7 @@ impl App {
                     Vista::Snippets => self.ir_a_snippets(),
                     Vista::Resultados => self.ir_a_resultados(),
                     Vista::Servicios => self.abrir_servicios(None),
+                    Vista::Agentes => self.abrir_agentes(),
                     _ => self.vista = vista,
                 }
             }

@@ -1,0 +1,27 @@
+---
+source: tests/redimensionado/arnes.rs
+---
+┌ MAGI · FLOTA ────────────────────────────────────────── 0 hosts · 0 nominal ─┐
+│  HOSTS                                                            ⇥ detalle  │
+│  ──────────────────────────────────────────────────────────────────────────  │
+│  Sin hosts: pulsa n en Hosts o I para importar                               │
+│                                                                              │
+│                                                                              │
+│┌ APROBAR · claude · ejecutar ───────────────────────────────────────────────┐│
+││                                                                            ││
+││  Host    web-01                      Nivel   shell                         ││
+││  sudo    no                          Plazo   60 s                          ││
+││  El agente recibe el motivo tal cual (opcional): «usa reload, no           ││
+││  restart».                                                                 ││
+││  Motivo [ usa reload, no restart┃ ]                                        ││
+││  22/500                                                                    ││
+││  ↵ rechazar   Esc volver sin rechazar                                      ││
+││                                                                            ││
+│└────────────────────────────────────────────────────────────────────────────┘│
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
+ ↵ ssh  r sondear  ⇥ detalle  R todos  a auto  e editar  / filtrar  ? más

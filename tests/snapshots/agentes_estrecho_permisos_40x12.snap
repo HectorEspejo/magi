@@ -1,0 +1,15 @@
+---
+source: tests/redimensionado/vistas_r.rs
+---
+┌ MAGI · AGENTES ──────────────────────┐
+│ PERMISOS DE claude ─────────── ⇥ 3/4 │
+│▸ shell  web-01      hasta 01/01 18:00│
+│  mirar  grupo prod… hasta 02/01 10:00│
+│  operar etiq. stag… caducado         │
+│                                      │
+│                                      │
+│                                      │
+│                                      │
+│                                      │
+└──────────────────────────────────────┘
+ ⚠ 2 · F11  ⇥ bloque  r renovar  ? más

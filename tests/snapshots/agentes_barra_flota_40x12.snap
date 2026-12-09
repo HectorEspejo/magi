@@ -1,0 +1,15 @@
+---
+source: tests/redimensionado/vistas_r.rs
+---
+┌ MAGI · FLOTA ────────────── 4 hosts ─┐
+│  HOSTS                    ⇥ detalle  │
+│▸ ○ db-01           FRÍA              │
+│  ○ demo-escritorio SIN SONDEO        │
+│  ○ web-01          FRÍA              │
+│  ○ web-02          FRÍA              │
+│                                      │
+│                                      │
+│                                      │
+│                                      │
+└──────────────────────────────────────┘
+ ⚠ 2 · F11  ↵ ssh  r sondear  ? más

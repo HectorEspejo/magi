@@ -234,6 +234,7 @@ mod pruebas {
         rechazo.pid = Some(48211);
         rechazo.clientes = Some(1);
         rechazo.trabajo = Some(crate::protocolo::TrabajoServidor {
+            agentes: 0,
             sesiones: 2,
             transferencias: 0,
             tuneles: 1,

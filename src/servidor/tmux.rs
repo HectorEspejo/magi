@@ -67,11 +67,23 @@ pub(super) async fn lanzar_exec(
     canal: &mut russh::Channel<russh::client::Msg>,
     argumentos: &[String],
 ) -> Result<(), String> {
+    lanzar_exec_con_entrada(canal, argumentos, tmux::entrada_del_exec(argumentos)).await
+}
+
+/// Lo mismo que [`lanzar_exec`] para cualquier script que viaje por la entrada
+/// estándar con el mismo arranque (`tmux::ARRANQUE`): quien llama dice cuál (la
+/// puerta de los agentes manda el suyo, `agentes.sh`). Con `None` solo va la
+/// línea de órdenes.
+pub(super) async fn lanzar_exec_con_entrada(
+    canal: &mut russh::Channel<russh::client::Msg>,
+    argumentos: &[String],
+    entrada: Option<&str>,
+) -> Result<(), String> {
     canal
         .exec(true, tmux::linea_de_exec(argumentos).into_bytes())
         .await
         .map_err(|error| error.to_string())?;
-    if let Some(entrada) = tmux::entrada_del_exec(argumentos) {
+    if let Some(entrada) = entrada {
         // Un host que rechaza el `exec` (una shell restringida…) cierra el canal
         // y el envío falla antes de que llegue su `Failure`: el motivo que ve el
         // usuario es el mismo que con un `exec` rechazado.

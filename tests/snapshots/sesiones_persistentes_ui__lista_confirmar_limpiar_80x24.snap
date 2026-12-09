@@ -21,7 +21,7 @@ source: tests/sesiones_persistentes_ui/lista.rs
 
 ────────────────────────────────────────────────────────────────────────────────
   vieja-1 · dev-01 · terminada: ↵ la vuelve a crear
-  servidor pid N · protocolo 10 · desde hace NN s
+  servidor pid N · protocolo 11 · desde hace NN s
 
 
  ↵ engancharse  c compartir  v vista previa  n nueva  T terminar  ? más

@@ -1,0 +1,23 @@
+---
+source: tests/redimensionado/vistas_r.rs
+---
+┌ MAGI · AGENTES ──────────────────────────────────────────┐
+│ PETICIONES · 2 ─────────────────────────────────── ⇥ 1/4 │
+│▸⚠ claude web-01 ejecutar         systemctl res… hace NN s│
+│ ⚠ claude db-01  escribir_fichero /etc/postgres… hace NN m│
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+└──────────────────────────────────────────────────────────┘
+ ⚠ 2 peticiones de agentes · F11  ⇥ bloque  X cortar  ? más

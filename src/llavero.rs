@@ -108,6 +108,55 @@ mod backend {
         Fallo(String),
     }
 
+    /// Lo que espera una lectura del llavero antes de darse por vencida: un
+    /// llavero bloqueado que pregunta por una contraseña maestra no debe dejar
+    /// colgada a quien lo consulta (toda orden externa lleva plazo).
+    const PLAZO_LECTURA: std::time::Duration = std::time::Duration::from_secs(15);
+
+    /// Prepara una lectura de `secret-tool lookup`: sin heredar la entrada
+    /// estándar del proceso (en `magi mcp` es el canal del agente) ni la clave
+    /// del agente (`MAGI_AGENTE_CLAVE`), y con la salida de error descartada.
+    fn preparar_lectura(argumentos: &[&str]) -> Command {
+        preparar("secret-tool", argumentos)
+    }
+
+    /// Lo mismo con el programa a elegir (las pruebas usan uno que se cuelga).
+    fn preparar(programa: &str, argumentos: &[&str]) -> Command {
+        let mut comando = Command::new(programa);
+        comando.args(argumentos);
+        comando
+            .env_remove("MAGI_AGENTE_CLAVE")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        comando
+    }
+
+    /// Espera a `secret-tool` con plazo: si vence, lo mata (SIGKILL) y dice que
+    /// no respondió. El hilo que espera recoge al hijo cuando muere.
+    fn esperar_con_plazo(
+        proceso: std::process::Child,
+        plazo: std::time::Duration,
+    ) -> Result<std::process::Output, String> {
+        let pid = proceso.id();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(proceso.wait_with_output());
+        });
+        match rx.recv_timeout(plazo) {
+            Ok(resultado) => resultado.map_err(|error| error.to_string()),
+            Err(_) => {
+                if let Ok(pid) = i32::try_from(pid) {
+                    let _ = nix::sys::signal::kill(
+                        nix::unistd::Pid::from_raw(pid),
+                        nix::sys::signal::Signal::SIGKILL,
+                    );
+                }
+                Err("secret-tool no respondió a tiempo (¿llavero bloqueado?)".to_string())
+            }
+        }
+    }
+
     /// Sin `secret-tool` no hay llavero: el aviso dice qué paquete instalar.
     const FALTA_SECRET_TOOL: &str = "no se encontró secret-tool (llavero del sistema): instálalo con «sudo apt install libsecret-tools» en Debian y Ubuntu, «sudo pacman -S libsecret» en Arch o «sudo dnf install libsecret» en Fedora";
 
@@ -150,10 +199,7 @@ mod backend {
     }
 
     pub fn recuperar(host: &str, usuario: &str) -> Result<Option<Zeroizing<String>>, String> {
-        let args = ["lookup", "magi-host", host, "magi-user", usuario];
-        let mut comando = Command::new("secret-tool");
-        comando.args(args);
-        comando.stdout(Stdio::piped()).stderr(Stdio::null());
+        let mut comando = preparar_lectura(&["lookup", "magi-host", host, "magi-user", usuario]);
         let proceso = match comando.spawn() {
             Ok(proceso) => proceso,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -161,9 +207,7 @@ mod backend {
             }
             Err(error) => return Err(error.to_string()),
         };
-        let salida = proceso
-            .wait_with_output()
-            .map_err(|error| error.to_string())?;
+        let salida = esperar_con_plazo(proceso, PLAZO_LECTURA)?;
         if !salida.status.success() {
             return Ok(None);
         }
@@ -219,9 +263,7 @@ mod backend {
     }
 
     pub fn recuperar_secreto(cuenta: &str) -> Result<Option<Zeroizing<String>>, String> {
-        let mut comando = Command::new("secret-tool");
-        comando.args(["lookup", "magi-clave", cuenta]);
-        comando.stdout(Stdio::piped()).stderr(Stdio::null());
+        let mut comando = preparar_lectura(&["lookup", "magi-clave", cuenta]);
         let proceso = match comando.spawn() {
             Ok(proceso) => proceso,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -229,9 +271,7 @@ mod backend {
             }
             Err(error) => return Err(error.to_string()),
         };
-        let salida = proceso
-            .wait_with_output()
-            .map_err(|error| error.to_string())?;
+        let salida = esperar_con_plazo(proceso, PLAZO_LECTURA)?;
         if !salida.status.success() {
             return Ok(None);
         }
@@ -332,7 +372,9 @@ mod backend {
 
     #[cfg(test)]
     mod pruebas {
-        use super::{explicar_fallo, FALTA_SECRET_TOOL};
+        use super::{
+            esperar_con_plazo, explicar_fallo, preparar, preparar_lectura, FALTA_SECRET_TOOL,
+        };
 
         #[test]
         fn el_fallo_del_llavero_dice_el_motivo_y_que_hacer() {
@@ -373,6 +415,52 @@ mod backend {
         fn sin_secret_tool_se_dice_que_paquete_instalar() {
             assert!(FALTA_SECRET_TOOL.contains("libsecret-tools"));
             assert!(FALTA_SECRET_TOOL.contains("pacman -S libsecret"));
+        }
+
+        /// La lectura del llavero no lleva la clave del agente en el entorno
+        /// del hijo (`magi mcp` la tiene en el suyo y no es asunto de
+        /// `secret-tool`).
+        #[test]
+        fn la_lectura_no_pasa_la_clave_del_agente_al_hijo() {
+            let comando = preparar_lectura(&["lookup", "magi-host", "web-01", "magi-user", "u"]);
+            let quitada = comando
+                .get_envs()
+                .any(|(clave, valor)| clave == "MAGI_AGENTE_CLAVE" && valor.is_none());
+            assert!(
+                quitada,
+                "MAGI_AGENTE_CLAVE debe quitarse del entorno del hijo"
+            );
+        }
+
+        /// Un `secret-tool` colgado (llavero bloqueado) no cuelga a quien lo
+        /// consulta: vence el plazo, se mata al hijo y se dice por qué.
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn un_hijo_colgado_se_mata_al_vencer_el_plazo() {
+            let hijo = preparar("sleep", &["30"]).spawn().expect("sleep");
+            let pid = hijo.id();
+            let inicio = std::time::Instant::now();
+            let resultado = esperar_con_plazo(hijo, std::time::Duration::from_millis(300));
+            assert!(inicio.elapsed() < std::time::Duration::from_secs(5));
+            let error = resultado.expect_err("vence el plazo");
+            assert!(error.contains("no respondió a tiempo"), "{error}");
+            // El hilo recogedor reapa al hijo en cuanto muere: su entrada en
+            // /proc desaparece.
+            let limite = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while std::path::Path::new(&format!("/proc/{pid}")).exists() {
+                assert!(std::time::Instant::now() < limite, "el hijo sigue vivo");
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn un_hijo_que_acaba_a_tiempo_devuelve_su_salida() {
+            let hijo = preparar("echo", &["hola"]).spawn().expect("echo");
+            let salida =
+                esperar_con_plazo(hijo, std::time::Duration::from_secs(5)).expect("sale a tiempo");
+            assert!(salida.status.success());
+            assert_eq!(String::from_utf8_lossy(&salida.stdout).trim(), "hola");
         }
     }
 }

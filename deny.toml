@@ -97,6 +97,22 @@ ignore = [
   # después de la Fase 16: no lo introduce la Fase 17. Revisar al hacer esa fase
   # y antes si chrono publica una vulnerabilidad.
   { id = "RUSTSEC-2026-0543", reason = "chrono sin mantener, sin versión a la que subir; solo fechas y horas; cambiarlo a jiff o time es una fase de dependencias" },
+  # 2026-12-05 · RUSTSEC-2026-0620: curve25519-dalek (1.1.0 a 5.0.0) calcula mal
+  # una multiplicación escalar con el backend AVX-512. Solo se activa compilando
+  # con `--cfg curve25519_dalek_backend="avx512"`, con `target_feature=+avx512ifma,
+  # +avx512vl` (o `-C target-cpu=native` en una CPU con AVX-512) o, en la 4.x, con
+  # nightly: ninguna compilación de MAGI lo hace (ni `.cargo/config`, ni
+  # RUSTFLAGS, ni `dist`, ni los paquetes de Termux y de Homebrew), y los
+  # backends `serial`, `fiat` y `simd` (AVX2) no están afectados. Llegan dos
+  # ramas: la 5.0.0, por picky y ed25519-dalek 3 (el conjunto de IronRDP
+  # vendorizado, que CLAUDE.md pide no tocar sin repetir las pruebas de RDP), y
+  # la 4.1.3, por x25519-dalek 2 y age 0.11.5 (fijado por CLAUDE.md), que no
+  # puede llegar a la 5.1.0 sin subir age. El parche (5.1.0) se pospone a una
+  # fase de dependencias. Aviso publicado después de la Fase 9c: no lo introduce
+  # la Fase 18 (rmcp no depende de curve25519-dalek). Revisar al subir IronRDP,
+  # picky o age, y antes si MAGI empieza a compilar con AVX-512.
+  # Caducidad de la excepción: 2027-06-05 (la comprueba el job deny de ci.yml).
+  { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek: bug del backend AVX-512, que ninguna compilación de MAGI activa; ramas de IronRDP (5.0.0) y de age (4.1.3) fijadas; parche en 5.1.0 en una fase de dependencias" },
 ]
 
 [licenses]

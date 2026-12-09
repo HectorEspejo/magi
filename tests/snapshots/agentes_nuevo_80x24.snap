@@ -1,0 +1,27 @@
+---
+source: tests/redimensionado/vistas_r.rs
+---
+┌ MAGI · AGENTES ──────────────────────────────────────────────────────────────┐
+│ PETICIONES · 0 ──────────────────────────────────────────────────────────────│
+│  sin peticiones                                                              │
+│ AGENTES · 2 ───────────────────────│ PERMISOS DE claude ─────────────────────│
+│▸● claude   2 permisos   —          │▸ shell  web-01         hasta 01/01 18:00│
+│ ○ open┌ NUEVO AGENTE ────────────────────────────────────────────────┐1 10:00│
+│       │                                                              │       │
+│ ACTIVI│  Nombre     [ gemini ]                                       │───────│
+│  sin a│  Nota       [ Un agente de prueba┃ ]                         │       │
+│       │                                                              │       │
+│       │  Nombre: minúsculas, cifras y guiones, hasta 32 caracteres.  │       │
+│       │  La nota es opcional.                                        │       │
+│       │  Al crearlo se enseña su clave, una sola vez: sin permisos   │       │
+│       │  todavía.                                                    │       │
+│       │                                                              │       │
+│       │  ↵ crear   ⇥ siguiente campo   esc cancelar                  │       │
+│       │                                                              │       │
+│       └──────────────────────────────────────────────────────────────┘       │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
+ ↵ revisar  n nuevo  p permiso  X cortar  / filtrar  q volver  ? más

@@ -1,0 +1,23 @@
+---
+source: tests/redimensionado/vistas_r.rs
+---
+┌ MAGI · FLOTA ────── 4 hosts · 1 escritorios · 0 nominal ─┐
+│┌ DAR PERMISO A claude ──────────────────────────────────┐│
+││  Nivel      (•) mirar   ( ) operar   ( ) shell         ││
+││  Destinos   [ ┃buscar host, grupo o etiqueta ]         ││
+││             1 marcado                                  ││
+││             [ ] producci…eb-eu-01  host                ││
+││           ▸ [x] producci…eb-eu-02  host                ││
+││             [ ] producci…eb-us-01  host                ││
+││             [ ] producci…eb-us-02  host                ││
+││             [ ] staging-web-01     host                ││
+││             2/7 (↑↓)                                   ││
+││  Duración   ( ) 1 h  (•) 8 h  ( ) 24 h  ( ) 7 días     ││
+││  Sensibles  [ ] puede leer .env*, *.pem, *.key, id_*…  ││
+││  mirar: solo lee ficheros, logs, servicios y estado,   ││
+││  y órdenes de lectura. No cambia nada en el host.      ││
+││                                                        ││
+││  Destino  [x] produccion-web-eu-02  host               ││
+││  espacio marcar   ⇥ campo   ↵ dar   esc cancelar       ││
+└└─────────────────────────────────────────────────── 1/2 ┘┘
+ ↵ ssh  r sondear  ⇥ detalle  e editar  / filtrar  ? más

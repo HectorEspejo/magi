@@ -1,0 +1,15 @@
+---
+source: tests/redimensionado/vistas_r.rs
+---
+┌ MAGI · AGENTES ──────────────────────┐
+│ PETICIONES · 2 ─────────────── ⇥ 1/4 │
+│▸⚠ claude web-01 systemctl restart ng…│
+│ ⚠ claude db-01  /etc/postgresql/16/m…│
+│                                      │
+│                                      │
+│                                      │
+│                                      │
+│                                      │
+│                                      │
+└──────────────────────────────────────┘
+ ⚠ 2 · F11  ⇥ bloque  ↵ revisar  ? más

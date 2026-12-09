@@ -1,0 +1,27 @@
+---
+source: tests/redimensionado/arnes.rs
+---
+┌ MAGI · FLOTA ────────────────────────────────────────── 0 hosts · 0 nominal ─┐
+│  HOSTS                                                            ⇥ detalle  │
+│  ──────────────────────────────────────────────────────────────────────────  │
+│┌ YA NO PENDIENTE · claude · ejecutar ───────────────────────────────────────┐│
+││                                                                            ││
+││  Host    web-01                      Nivel   shell                         ││
+││  sudo    no                          Plazo   60 s                          ││
+││  ────────────────────────────────────────────────────────────────────────  ││
+││  Orden:                                                                    ││
+││    journalctl -u nginx --since '1 hour ago' --no-pager                     ││
+││                                                                            ││
+││                                                                            ││
+││  ────────────────────────────────────────────────────────────────────────  ││
+││  Ya no está pendiente: el agente la canceló, caducó, la cortaron o la      ││
+││  resolvió otra ventana.                                                    ││
+││  No se puede aprobar ni rechazar. Lo que escribías se ha descartado: no    ││
+││  se envió nada.                                                            ││
+││  ↑↓ mover   Esc ↵ cerrar sin hacer nada                                    ││
+││                                                                            ││
+│└────────────────────────────────────────────────────────────────────────────┘│
+│                                                                              │
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
+ la petición de claude en web-01 ya no está pendiente: el diálogo sigue abierto…

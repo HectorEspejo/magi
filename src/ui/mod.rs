@@ -1,3 +1,5 @@
+pub mod agentes;
+pub mod agentes_aprobacion;
 pub mod archivos;
 pub mod aviso_tamano;
 pub mod ayuda;
@@ -88,6 +90,9 @@ pub enum Vista {
     /// Vista SERVICIOS (Fase 13): servicios y timers de systemd, contenedores
     /// y logs en vivo.
     Servicios,
+    /// Vista AGENTES (Fase 18, `F11`): las peticiones de los agentes de IA, sus
+    /// fichas y permisos y su actividad en vivo.
+    Agentes,
 }
 
 pub type TerminalMagi = Terminal<CrosstermBackend<Stdout>>;
@@ -221,6 +226,7 @@ pub fn dibujar(marco: &mut Frame, app: &App) -> Disposicion {
             Vista::Sincronizacion => sincronizacion::dibujar(marco, vista, app, &mut disp),
             Vista::Conflictos => sincronizacion::dibujar(marco, vista, app, &mut disp),
             Vista::Servicios => servicios::dibujar(marco, vista, app, &mut disp),
+            Vista::Agentes => agentes::dibujar(marco, vista, app, &mut disp),
         }
         barra::dibujar(marco, trozos[1], app, &mut disp);
         // La deliberación es modal sobre cualquier vista; su mínimo entra en

@@ -1,0 +1,27 @@
+---
+source: tests/redimensionado/vistas_r.rs
+---
+┌ MAGI · AGENTES ──────────────────────────────────────────────────────────────┐
+│ PETICIONES · 0 ──────────────────────────────────────────────────────────────│
+│  sin peticiones                                                              │
+│ AGENTES · 2 ───────────────────────│ PERMISOS DE claude ─────────────────────│
+│▸● clau┌ NUEVO AGENTE ────────────────────────────────────────────────┐1 18:00│
+│ ○ open│                                                              │1 10:00│
+│       │  Nombre     [ Claude┃ ]                                      │       │
+│ ACTIVI│  Nota       [  ]                                             │───────│
+│  sin a│                                                              │       │
+│       │  Nombre: minúsculas, cifras y guiones, hasta 32 caracteres.  │       │
+│       │  La nota es opcional.                                        │       │
+│       │  Al crearlo se enseña su clave, una sola vez: sin permisos   │       │
+│       │  todavía.                                                    │       │
+│       │                                                              │       │
+│       │  ✕ el nombre del agente tiene de 1 a 32 caracteres: letras   │       │
+│       │  minúsculas sin acentos, cifras y guiones, y empieza por     │       │
+│       │  una letra o una cifra                                       │       │
+│       │  ↵ crear   ⇥ siguiente campo   esc cancelar                  │       │
+│       │                                                              │       │
+│       └──────────────────────────────────────────────────────────────┘       │
+│                                                                              │
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
+ ↵ revisar  n nuevo  p permiso  X cortar  / filtrar  q volver  ? más

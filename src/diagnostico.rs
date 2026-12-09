@@ -8,13 +8,20 @@
 //! El subcomando no escribe ficheros, no arranca el servidor, no lee secretos
 //! del llavero y no abre conexiones de red.
 //!
+//! Desde la Fase 18 suma el bloque AGENTES (`bloque_agentes`): el socket de la
+//! puerta para agentes de IA y su longitud, la herramienta de avisos, las
+//! fichas, los permisos vigentes y la etiqueta `sin-agentes`. Las tablas se
+//! leen sin modificarlas (como EQUIPOS) y un fallo de lectura dice «sin datos»,
+//! nunca «0 fichas».
+//!
 //! En Termux (Fase 17) gana un bloque TERMUX y adapta algunas líneas generales
 //! (`termux/diagnostico.rs`): solo cuando `Datos.termux` es `Some`, que
 //! `recoger` rellena si `es_termux()`. Fuera de Termux no cambia ni un nombre
 //! ni una línea. Tampoco ahí pide la frase maestra ni abre el llavero: solo
 //! mira si `llavero.age` existe.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
 use std::io::{BufRead as _, IsTerminal as _, Read as _, Write};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
@@ -152,6 +159,48 @@ pub enum SincronizacionObservada {
     },
 }
 
+/// La herramienta con la que el servidor avisa de una petición de agente que
+/// espera aprobación cuando no hay ventana abierta (informe de la Fase 18,
+/// §7.13).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HerramientaAvisos {
+    /// `notify-send` (Linux), `osascript` (macOS) o `termux-notification`.
+    pub programa: &'static str,
+    /// Dónde está en el `PATH`, si está.
+    pub ruta: Option<PathBuf>,
+}
+
+/// Lo que se pudo leer de las tablas de agentes de `magi.db`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InventarioAgentes {
+    /// `magi.db` no existe todavía: no hay fichas, permisos ni etiquetas.
+    SinBaseDatos,
+    /// No se pudo leer (versión futura, anterior a la Fase 18, error de
+    /// apertura o de lectura): sin cifras, con el motivo.
+    SinDatos(String),
+    Leido {
+        /// Fichas sin retirar.
+        fichas_activas: usize,
+        fichas_retiradas: usize,
+        /// Filas de AGENTES que no se pudieron leer (no conceden nada).
+        fichas_ilegibles: usize,
+        /// Permisos sin retirar ni caducar, de fichas activas.
+        permisos_vigentes: usize,
+        /// Hosts con la etiqueta `sin-agentes` (que saca al host de todo
+        /// permiso).
+        hosts_sin_agentes: usize,
+    },
+}
+
+/// Lo observado de la puerta para agentes de IA (Fase 18).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentesObservados {
+    /// El socket de la puerta (`magi-agentes/agentes.sock`).
+    pub socket: PathBuf,
+    pub avisos: HerramientaAvisos,
+    pub inventario: InventarioAgentes,
+}
+
 /// Hechos observados del sistema. Se construye con `recoger` en producción y
 /// a mano en las pruebas: la interpretación (`comprobar`) no toca el sistema.
 #[derive(Debug, Clone)]
@@ -167,6 +216,8 @@ pub struct Datos {
     pub sincronizacion: SincronizacionObservada,
     pub servidor: ServidorObservado,
     pub agente: AgenteObservado,
+    /// La puerta para agentes de IA (Fase 18): socket, avisos y fichas.
+    pub agentes: AgentesObservados,
     /// Programas que importan y si están disponibles (en el `PATH` y
     /// ejecutables). En las pruebas se rellena a mano.
     pub binarios: BTreeMap<String, bool>,
@@ -376,6 +427,12 @@ fn recoger_con(
     let servidor = observar_servidor(&rutas);
     let agente = observar_agente(&variables);
     let base_datos = observar_base_datos(&rutas.base_datos());
+    let agentes = observar_agentes(
+        &rutas,
+        &base_datos,
+        crate::termux::es_termux(),
+        std::env::var_os("PATH").as_deref(),
+    );
     let sincronizacion = observar_sincronizacion(&rutas, &valores, &base_datos);
     let directorios = Directorios {
         datos: observar_directorio(&rutas.datos),
@@ -429,6 +486,7 @@ fn recoger_con(
         sincronizacion,
         servidor,
         agente,
+        agentes,
         binarios,
         variables,
         incluye_magi_config,
@@ -969,6 +1027,121 @@ fn observar_agente(variables: &BTreeMap<String, String>) -> AgenteObservado {
     }
 }
 
+/// El aviso de Termux que el servidor publica con `termux-notification`
+/// (`servidor::android`): el mismo programa y la misma regla de búsqueda.
+const AVISOS_DE_TERMUX: &str = "termux-notification";
+
+/// Primera versión de `magi.db` con las tablas de agentes (la migración 12).
+const VERSION_BD_AGENTES: i64 = 12;
+
+/// Observa la puerta para agentes de IA sin modificar nada: la ruta de su
+/// socket, la herramienta de avisos en `path` y las fichas de `magi.db`
+/// (leídas como EQUIPOS: sin tocar los ficheros laterales).
+pub fn observar_agentes(
+    rutas: &Rutas,
+    base_datos: &ResultadoBaseDatos,
+    termux: bool,
+    path: Option<&OsStr>,
+) -> AgentesObservados {
+    let avisos = if termux {
+        HerramientaAvisos {
+            programa: AVISOS_DE_TERMUX,
+            ruta: crate::termux::ordenes::buscar_en_path(AVISOS_DE_TERMUX, path),
+        }
+    } else {
+        HerramientaAvisos {
+            programa: crate::agentes::avisos::HERRAMIENTA,
+            ruta: crate::agentes::avisos::herramienta_en(path),
+        }
+    };
+    AgentesObservados {
+        socket: servidor::puerta::ruta_puerta(rutas),
+        avisos,
+        inventario: observar_inventario_agentes(&rutas.base_datos(), base_datos),
+    }
+}
+
+fn observar_inventario_agentes(ruta: &Path, base_datos: &ResultadoBaseDatos) -> InventarioAgentes {
+    match base_datos {
+        ResultadoBaseDatos::NoExiste => InventarioAgentes::SinBaseDatos,
+        ResultadoBaseDatos::Futura(version) => InventarioAgentes::SinDatos(format!(
+            "magi.db es de la versión {version}, más nueva que este MAGI"
+        )),
+        ResultadoBaseDatos::Error(_) => {
+            InventarioAgentes::SinDatos("no se pudo leer magi.db".to_string())
+        }
+        ResultadoBaseDatos::Version(version) if *version < VERSION_BD_AGENTES => {
+            InventarioAgentes::SinDatos(format!(
+                "magi.db es de la versión {version}, anterior a la Fase 18: MAGI la migrará al abrirse"
+            ))
+        }
+        ResultadoBaseDatos::Version(_) => match leer_inventario_agentes(ruta) {
+            Ok(inventario) => inventario,
+            Err(motivo) => InventarioAgentes::SinDatos(motivo),
+        },
+    }
+}
+
+/// Lee fichas, permisos vigentes y hosts `sin-agentes` sin crear ni tocar
+/// ficheros laterales (si hay WAL o journal, sobre una copia temporal). Las
+/// filas de agentes se leen con el lector tolerante del almacén: una fila
+/// ilegible no concede nada y se cuenta aparte.
+fn leer_inventario_agentes(ruta: &Path) -> std::result::Result<InventarioAgentes, String> {
+    con_fichero_legible(ruta, |ruta, es_original| {
+        let conexion = if es_original {
+            Connection::open_with_flags(ruta, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        } else {
+            Connection::open(ruta)
+        }
+        .map_err(|_| "no se pudo abrir magi.db".to_string())?;
+        let ilegible = |tabla: &str| format!("no se pudo leer {tabla} de magi.db");
+        let fichas =
+            crate::almacen::agentes::listar_agentes(&conexion).map_err(|_| ilegible("AGENTES"))?;
+        let filas: i64 = conexion
+            .query_row("SELECT COUNT(*) FROM AGENTES", [], |fila| fila.get(0))
+            .map_err(|_| ilegible("AGENTES"))?;
+        let fichas_ilegibles = usize::try_from(filas)
+            .unwrap_or(0)
+            .saturating_sub(fichas.len());
+        let ahora = crate::modelo::fecha_ahora();
+        let mut permisos_vigentes = 0;
+        for ficha in fichas.iter().filter(|ficha| !ficha.esta_retirada()) {
+            permisos_vigentes +=
+                crate::almacen::agentes::permisos_vigentes(&conexion, ficha.id, &ahora)
+                    .map_err(|_| ilegible("PERMISOS_AGENTE"))?
+                    .len();
+        }
+        // Mismo criterio que `permisos::lleva_sin_agentes`: recortada y sin
+        // mirar mayúsculas.
+        let mut sentencia = conexion
+            .prepare(
+                "SELECT he.host_id, e.nombre FROM HOST_ETIQUETAS he \
+                 JOIN ETIQUETAS e ON e.id = he.etiqueta_id",
+            )
+            .map_err(|_| ilegible("las etiquetas"))?;
+        let filas = sentencia
+            .query_map([], |fila| {
+                Ok((fila.get::<_, i64>(0)?, fila.get::<_, String>(1)?))
+            })
+            .map_err(|_| ilegible("las etiquetas"))?;
+        let mut hosts: BTreeSet<i64> = BTreeSet::new();
+        for fila in filas {
+            let (host, etiqueta) = fila.map_err(|_| ilegible("las etiquetas"))?;
+            if etiqueta.trim().to_lowercase() == crate::almacen::agentes::ETIQUETA_SIN_AGENTES {
+                hosts.insert(host);
+            }
+        }
+        let fichas_activas = fichas.iter().filter(|ficha| !ficha.esta_retirada()).count();
+        Ok(InventarioAgentes::Leido {
+            fichas_activas,
+            fichas_retiradas: fichas.len() - fichas_activas,
+            fichas_ilegibles,
+            permisos_vigentes,
+            hosts_sin_agentes: hosts.len(),
+        })
+    })
+}
+
 // ------------------------------------------------------------- comprobación
 
 /// Calcula el informe a partir de los hechos observados: no toca el sistema.
@@ -999,6 +1172,12 @@ pub fn comprobar(datos: &Datos) -> Informe {
         });
         comprobaciones.extend(crate::termux::diagnostico::bloque(datos, termux, &config));
     }
+    // El bloque AGENTES (Fase 18) va el último, también fuera de Termux.
+    bloques.push(Bloque {
+        inicio: comprobaciones.len(),
+        titulo: "AGENTES",
+    });
+    comprobaciones.extend(bloque_agentes(datos, &config));
     let avisos = comprobaciones
         .iter()
         .filter(|comprobacion| comprobacion.estado == Estado::Aviso)
@@ -1730,6 +1909,180 @@ fn describir_equipos(
     }
 }
 
+// ------------------------------------------------------- bloque AGENTES
+
+/// Las líneas del bloque AGENTES (informe de la Fase 18, §5.5 y §7.13): el
+/// socket de la puerta y su longitud, la herramienta de avisos, las fichas, los
+/// permisos vigentes y la etiqueta `sin-agentes`.
+fn bloque_agentes(datos: &Datos, config: &Config) -> Vec<Comprobacion> {
+    vec![
+        comprobar_puerta_agentes(datos),
+        comprobar_aviso_agentes(datos, config),
+        comprobar_fichas_agentes(datos),
+        comprobar_permisos_agentes(datos),
+        comprobar_sin_agentes(datos),
+    ]
+}
+
+/// El socket de la puerta, con su longitud: igual que el del servidor, un
+/// socket Unix no admite más de 107 bytes y, si no cabe, el servidor sigue sin
+/// puerta (la TUI no depende de ella).
+fn comprobar_puerta_agentes(datos: &Datos) -> Comprobacion {
+    let socket = &datos.agentes.socket;
+    let longitud = socket.as_os_str().len();
+    let ruta = if datos.termux.is_some() {
+        crate::termux::diagnostico::ruta_con_tmpdir(socket, datos)
+    } else {
+        ruta_legible(socket, &datos.rutas.hogar)
+    };
+    if longitud >= SOCKET_MAXIMO {
+        Comprobacion::error(
+            "puerta",
+            format!(
+                "{ruta} · {longitud} bytes (demasiado largo: el máximo es {}; el servidor arrancará sin la puerta para agentes)",
+                SOCKET_MAXIMO - 1
+            ),
+            Some("exporta XDG_RUNTIME_DIR a una ruta más corta".to_string()),
+        )
+    } else if longitud >= SOCKET_AVISO {
+        Comprobacion::aviso(
+            "puerta",
+            format!(
+                "{ruta} · {longitud} bytes (cerca del máximo de {})",
+                SOCKET_MAXIMO - 1
+            ),
+            Some("acorta XDG_RUNTIME_DIR para no acercarte al límite".to_string()),
+        )
+    } else {
+        Comprobacion::correcto("puerta", format!("{ruta} · {longitud} bytes"))
+    }
+}
+
+/// La herramienta de avisos del escritorio: sin ella, una petición de un
+/// agente que espera aprobación y no encuentra ventana no avisa de nada.
+fn comprobar_aviso_agentes(datos: &Datos, config: &Config) -> Comprobacion {
+    let herramienta = &datos.agentes.avisos;
+    if config.agentes.aviso_escritorio == crate::config::AvisoEscritorioAgentes::Nunca {
+        return Comprobacion::correcto(
+            "aviso",
+            "desactivados ([agentes] aviso_escritorio = \"nunca\")".to_string(),
+        );
+    }
+    if datos.termux.is_some() && !config.termux.avisos {
+        return Comprobacion::correcto("aviso", "desactivados ([termux] avisos)".to_string());
+    }
+    match &herramienta.ruta {
+        Some(ruta) => Comprobacion::correcto(
+            "aviso",
+            format!(
+                "{} ({})",
+                herramienta.programa,
+                ruta_legible(ruta, &datos.rutas.hogar)
+            ),
+        ),
+        None => {
+            let arreglo = match herramienta.programa {
+                "termux-notification" => {
+                    "instala el paquete termux-api y la app Termux:API".to_string()
+                }
+                "osascript" => "osascript viene con macOS: revisa el PATH".to_string(),
+                _ => "instala libnotify (notify-send)".to_string(),
+            };
+            Comprobacion::aviso(
+                "aviso",
+                format!(
+                    "no hay {} en el PATH: una petición de un agente no avisará desde el escritorio",
+                    herramienta.programa
+                ),
+                Some(arreglo),
+            )
+        }
+    }
+}
+
+/// «sin datos (motivo)»: lo que se dice cuando no se pudo leer. Es informativo:
+/// el problema de fondo ya sale en la línea `datos`.
+fn sin_datos(nombre: &'static str, motivo: &str) -> Comprobacion {
+    Comprobacion::info(nombre, format!("sin datos ({motivo})"), None)
+}
+
+fn comprobar_fichas_agentes(datos: &Datos) -> Comprobacion {
+    match &datos.agentes.inventario {
+        InventarioAgentes::SinBaseDatos => {
+            Comprobacion::correcto("fichas", "ninguna (magi.db aún no existe)".to_string())
+        }
+        InventarioAgentes::SinDatos(motivo) => sin_datos("fichas", motivo),
+        InventarioAgentes::Leido {
+            fichas_activas,
+            fichas_retiradas,
+            fichas_ilegibles,
+            ..
+        } => {
+            let mut texto = if *fichas_activas == 0 {
+                "ninguna activa".to_string()
+            } else {
+                plural(*fichas_activas as u32, "activa", "activas")
+            };
+            if *fichas_retiradas > 0 {
+                texto.push_str(&format!(
+                    " · {}",
+                    plural(*fichas_retiradas as u32, "retirada", "retiradas")
+                ));
+            }
+            if *fichas_ilegibles > 0 {
+                return Comprobacion::aviso(
+                    "fichas",
+                    format!(
+                        "{texto} · {} (se saltan: no conceden nada)",
+                        plural(*fichas_ilegibles as u32, "fila ilegible", "filas ilegibles")
+                    ),
+                    Some("revisa magi.db: la escribe MAGI, no la edites a mano".to_string()),
+                );
+            }
+            Comprobacion::correcto("fichas", texto)
+        }
+    }
+}
+
+fn comprobar_permisos_agentes(datos: &Datos) -> Comprobacion {
+    match &datos.agentes.inventario {
+        InventarioAgentes::SinBaseDatos => {
+            Comprobacion::correcto("permisos", "ninguno (magi.db aún no existe)".to_string())
+        }
+        InventarioAgentes::SinDatos(motivo) => sin_datos("permisos", motivo),
+        InventarioAgentes::Leido {
+            permisos_vigentes, ..
+        } => Comprobacion::correcto(
+            "permisos",
+            if *permisos_vigentes == 0 {
+                "ninguno vigente".to_string()
+            } else {
+                plural(*permisos_vigentes as u32, "vigente", "vigentes")
+            },
+        ),
+    }
+}
+
+fn comprobar_sin_agentes(datos: &Datos) -> Comprobacion {
+    match &datos.agentes.inventario {
+        InventarioAgentes::SinBaseDatos => Comprobacion::correcto(
+            "sin-agentes",
+            "ningún host la lleva (magi.db aún no existe)".to_string(),
+        ),
+        InventarioAgentes::SinDatos(motivo) => sin_datos("sin-agentes", motivo),
+        InventarioAgentes::Leido {
+            hosts_sin_agentes, ..
+        } => Comprobacion::correcto(
+            "sin-agentes",
+            match hosts_sin_agentes {
+                0 => "ningún host lleva la etiqueta".to_string(),
+                1 => "1 host la lleva: los agentes no lo ven".to_string(),
+                n => format!("{n} hosts la llevan: los agentes no los ven"),
+            },
+        ),
+    }
+}
+
 fn plural(cantidad: u32, singular: &str, plural: &str) -> String {
     if cantidad == 1 {
         format!("{cantidad} {singular}")
@@ -1741,7 +2094,7 @@ fn plural(cantidad: u32, singular: &str, plural: &str) -> String {
 // ------------------------------------------------------------------ salida
 
 /// Código ANSI de un color RGB de la paleta de MAGI.
-fn ansi(color: ratatui::style::Color) -> String {
+pub(crate) fn ansi(color: ratatui::style::Color) -> String {
     match color {
         ratatui::style::Color::Rgb(rojo, verde, azul) => {
             format!("\x1b[38;2;{rojo};{verde};{azul}m")

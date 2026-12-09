@@ -1,0 +1,15 @@
+---
+source: tests/redimensionado/arnes.rs
+---
+┌ MAGI · FLOTA ── 0 hosts · 0 nominal ─┐
+│┌ YA NO PENDIENTE · claude · ejecut… ┐│
+││ web-01 · shell · sudo no · 60 s    ││
+││   journalctl -u nginx --since '1 h ││
+││ ↪ our ago' --no-pager              ││
+││                                    ││
+││ Ya no está pendiente: el agente la ││
+││ canceló, caducó, la cortaron o la  ││
+││ resolvió otra ventana.             ││
+││ ↑↓ mover   Esc ↵ cerrar            ││
+└└────────────────────────────────────┘┘
+ la petición de claude en web-01 ya no …

@@ -27,6 +27,7 @@ fn rechazo_con_trabajo() -> RechazoVersion {
     rechazo.pid = Some(48211);
     rechazo.clientes = Some(1);
     rechazo.trabajo = Some(TrabajoServidor {
+        agentes: 0,
         sesiones: 2,
         transferencias: 0,
         tuneles: 1,

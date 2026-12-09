@@ -16,12 +16,12 @@ source: tests/redimensionado/vistas_g.rs
 │        │  !             snippets que apuntan al host                │        │
 │        │  atajos        [flota.atajos]: snippet sobre el host       │        │
 │        │  F8            Snippets                                    │        │
+│        │  F11           agentes de IA                               │        │
 │        │  ⇥             alternar lista y detalle (estrecho)         │        │
 │        │  ↑↓ PgUp PgDn  desplazar diálogos y esta ayuda             │        │
 │        │                                                            │        │
 │        │  esc o ? para cerrar                                       │        │
 │        │                                                            │        │
 │        └────────────────────────────────────────────────────────────┘        │
-│                                                                              │
 └──────────────────────────────────────────────────────────────────────────────┘
  ↵ ssh  r sondear  ⇥ detalle  R todos  a auto  e editar  / filtrar  ? más

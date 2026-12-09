@@ -1,0 +1,27 @@
+---
+source: tests/redimensionado/arnes.rs
+---
+┌ MAGI · FLOTA ────────────────────────────────────────── 0 hosts · 0 nominal ─┐
+│┌ APROBAR · claude · escribir_fichero ───────────────────────────────────────┐│
+││                                                                            ││
+││  web-01:/etc/nginx/sites-available/app.conf                                ││
+││  644 root:root · con sudo                                                  ││
+││  1,2 KiB → 1,3 KiB · nivel operar                                          ││
+││  SHA-256 actual 4f9c…e21a                                                  ││
+││  ────────────────────────────────────────────────────────────────────────  ││
+││  Cambios:                                                                  ││
+││    --- a/etc/nginx/sites-available/app.conf                                ││
+││    +++ b/etc/nginx/sites-available/app.conf                                ││
+││    @@ -1,60 +1,61 @@ server {                                              ││
+││         location /ruta-01 { proxy_pass http://127.0.0.1:8080; }            ││
+││         location /ruta-02 { proxy_pass http://127.0.0.1:8080; }            ││
+││         location /ruta-03 { proxy_pass http://127.0.0.1:8080; }            ││
+││         location /ruta-04 { proxy_pass http://127.0.0.1:8080; }            ││
+││  ────────────────────────────────────────────────────────────────────────  ││
+││  sudo -n vale en web-01: no hace falta contraseña.                         ││
+││  Pedida hace 1 min · caduca en 9 min                                       ││
+││  Ctrl+K aprobar   x rechazar con motivo   ↑↓ PgUp PgDn desplazar           ││
+││  Esc más tarde                                                             ││
+││                                                                            ││
+└└─────────────────────────────────────────────────────────────────── ↑↓ 1/60 ┘┘
+ ↵ ssh  r sondear  ⇥ detalle  R todos  a auto  e editar  / filtrar  ? más

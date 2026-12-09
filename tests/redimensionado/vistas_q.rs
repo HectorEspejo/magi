@@ -647,6 +647,29 @@ fn los_tipos_de_sesiones_persistentes_salen_enteros_con_su_etiqueta_corta() {
     }
 }
 
+/// Los dos tipos de permisos de agente de 23 caracteres (la columna es de 22)
+/// llevan una etiqueta corta (Fase 18): salen enteros, sin «…», en el
+/// escritorio y en Termux, y el detalle de debajo sigue diciendo el tipo real.
+#[test]
+fn los_permisos_de_agente_de_23_caracteres_salen_enteros_con_su_etiqueta_corta() {
+    for (tipo, etiqueta) in [
+        ("permiso_agente_renovado", "permiso_ag_renovado"),
+        ("permiso_agente_retirado", "permiso_ag_retirado"),
+    ] {
+        for termux in [false, true] {
+            let prueba = registro_con(tipo, termux, 100, 24);
+            let fila = fila_del_registro(&prueba);
+            assert!(fila.contains(etiqueta), "{tipo} (termux: {termux}): {fila}");
+            assert!(!fila.contains('…'), "{tipo} (termux: {termux}): {fila}");
+            assert!(
+                prueba.texto().contains(tipo),
+                "el detalle dice el tipo real {tipo}:\n{}",
+                prueba.texto()
+            );
+        }
+    }
+}
+
 /// K3: instantánea del escritorio con un tipo largo (la tabla es la de
 /// siempre) y de Termux (el tipo entero).
 #[test]

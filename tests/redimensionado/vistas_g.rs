@@ -687,6 +687,9 @@ pub(crate) fn todos_los_dialogos(
     dialogos.extend(super::vistas_p::dialogos());
     // El de la fila de teclas de Termux (Fase 17).
     dialogos.extend(super::vistas_q::dialogos());
+    // Los de la vista Agentes y los de aprobar una petición (Fase 18).
+    dialogos.extend(super::vistas_r::dialogos());
+    dialogos.extend(super::vistas_s::dialogos());
     dialogos
 }
 
