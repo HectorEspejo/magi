@@ -3,17 +3,17 @@
 //! 18b), por el que `magi mcp` y `magi agente` usan los hosts sin ver nunca una
 //! credencial.
 //!
-//! # Fase 18b (Sprint 1, contrato)
+//! # Fase 18b: una clave y modos
 //!
 //! Desde la 18b no hay fichas: una sola clave por equipo (`CLAVE_AGENTES`) y
 //! modos (`MODOS_AGENTES`). Cada conexión lleva su [`IdClave`] (un contador por
 //! hash admitido: los topes y las cuentas van por clave, sea cual sea el nombre
-//! que declare el agente) y su [`IdentidadAgente`] (nombre declarado, prefijo de
-//! la clave y cliente, para leer). CONTRATO-S1-F2: la admisión, la lectura y la
-//! evaluación siguen con la F18 (fichas y niveles, LEGADO-S1) hasta que la
-//! pista de la evaluación las pase a `agentes::modos`; el modo que llevan
-//! `Admision`, `Denegacion` y `Registro` sale mientras tanto del nivel
-//! ([`modo_de_nivel`]).
+//! que declare el agente) y su [`IdentidadAgente`] (nombre declarado, ya
+//! normalizado, prefijo de la clave y cliente, para leer). La evaluación es la
+//! de `agentes::modos`: el modo efectivo del host y la clase de la petición
+//! deciden si se deniega, si se hace sin preguntar o si espera la aprobación
+//! (D510). En el Sprint 1 la vía libre aún no existe: un modo libre cuenta como
+//! *con aprobación* en todos los hosts (`libre_suspendido`, CONTRATO-S2-LIBRE).
 //!
 //! # Qué hay aquí (el núcleo de la puerta)
 //!
@@ -24,12 +24,13 @@
 //!   bucle de aceptación y [`cerrar`] lo retira todo al apagar. Solo se atiende
 //!   al mismo uid (`peer_cred`): otro uid se cierra sin hablarle.
 //! - **Conexión.** [`tarea_conexion`]: `Hola` en 10 s, comprobación de la
-//!   versión y de la clave (contra todas las fichas, en tiempo constante) y
-//!   `Bienvenida`. Después, un bucle de lectura que lanza **una tarea por
-//!   petición** (las respuestas repiten el `id` y pueden llegar desordenadas) y
-//!   resuelve `Llavero` en línea. Un cliente que no manda nada no se corta por
-//!   inactividad (puede estar esperando); sí al EOF. La limpieza de la conexión
-//!   (su entrada de `puertas`, sus diálogos) la hace una guarda con `Drop`
+//!   versión y de la clave (contra la de `CLAVE_AGENTES`, en tiempo constante),
+//!   el nombre declarado normalizado y `Bienvenida`. Después, un bucle de
+//!   lectura que lanza **una tarea por petición** (las respuestas repiten el
+//!   `id` y pueden llegar desordenadas) y resuelve `Llavero` en línea. Un
+//!   cliente que no manda nada no se corta por inactividad (puede estar
+//!   esperando); sí al EOF. La limpieza de la conexión (su entrada de
+//!   `puertas`, sus diálogos) la hace una guarda con `Drop`
 //!   ([`LimpiezaConexion`]): ocurre también si la tarea muere por un pánico.
 //! - **Estado.** Cada conexión aceptada está en `EstadoServidor.puertas`, con
 //!   un id del mismo contador que las ventanas (no chocan) pero **fuera** de
@@ -38,9 +39,10 @@
 //! - **Evaluación** (informe §7.1), en cada petición y leyendo las tablas en el
 //!   momento (nada de cachés; la lectura va por la **conexión de lectura propia
 //!   de la puerta**, no por `estado.lectura`, dentro de `spawn_blocking` y con un
-//!   turno por clave: ver [`LecturaPuerta`]): ficha y clave de la sesión (`comprobar_agente`: rehacer
-//!   la clave invalida la conexión en su siguiente petición), permisos
-//!   vigentes, host `ssh` cubierto y sin `sin-agentes`, nivel y rutas.
+//!   turno por clave: ver [`LecturaPuerta`]): la clave de la sesión contra la
+//!   vigente (`modos::comprobar_clave`: rehacer la clave invalida la conexión en
+//!   su siguiente petición), modos vigentes, host `ssh` cubierto y sin
+//!   `sin-agentes`, modo del host, clase de la petición y rutas ([`evaluar`]).
 //! - **Herramientas.** `hosts` y `snippets` se resuelven aquí, solo con la base
 //!   de datos; `estado_host`, `listar_directorio`, `leer_fichero`, `logs`,
 //!   `servicios` y `ejecutar` con una orden de lectura van a
@@ -127,6 +129,16 @@
 //!   si el host pedido es uno de sus destinos (resueltos con
 //!   `snippets::resolver`, como los que enseña `snippets`); si no, da lo mismo
 //!   que un nombre que no existe (`no_existe`, mismo texto y misma fila).
+//! - **Orden de la evaluación** (Fase 18b): clave, modos vigentes, host, la ruta
+//!   pedida (normalizada y clasificada), y después la ruta protegida
+//!   (`ruta_protegida` al escribir, **en todos los modos**, antes del modo), el
+//!   sensible en *mirar* (`fichero_sensible` al leer **y al escribir**, §7.3) y
+//!   el requisito del modo (`nivel_insuficiente` en *mirar* para lo que no es
+//!   leer). Solo después se validan los argumentos y se busca el snippet: a
+//!   quien no puede lanzar snippets no se le dice cuáles existen. La ruta real
+//!   (`realpath`) la miran las herramientas: una lectura sin aprobación cuya
+//!   ruta real es sensible se deniega con `fichero_sensible` (hay que pedir esa
+//!   ruta, y en *con aprobación* la persona la aprueba).
 //! - **Nombre de host** de más de 255 bytes: `peticion_invalida` antes de
 //!   leer nada ni evaluar. El texto libre de una petición (host, objetivo) se
 //!   mira solo en un prefijo de [`MIRADO_REGISTRO_BYTES`] antes de tapar y
@@ -179,9 +191,11 @@
 //!
 //! Una clave que no vale al saludar anota `agente_clave_rechazada` (con el
 //! prefijo solo si la clave tiene el formato de una), como mucho una por minuto
-//! **y por motivo** (sin formato, desconocida, retirada o rehecha) en todo el
-//! servidor: el ruido de un motivo no tapa a otro, y lo que se calla se cuenta y
-//! sale en la siguiente fila de ese motivo («N rechazos suprimidos»). Ni la
+//! **y por motivo** (sin formato, no es la vigente, o MAGI no tiene ninguna
+//! clave o su fila no se puede leer) en todo el servidor; lo mismo cuando la
+//! clave de una conexión abierta deja de valer (se rehízo) en una petición. El
+//! ruido de un motivo no tapa a otro, y lo que se calla se cuenta y sale en la
+//! siguiente fila de ese motivo («N rechazos suprimidos»). Ni la
 //! clave ni la salida van nunca a REGISTRO.
 
 use std::collections::{HashMap, HashSet};
@@ -202,11 +216,8 @@ use tracing::{debug, info, warn};
 
 use crate::agentes::claves;
 use crate::agentes::herramientas::{ErrorPuerta, PeticionRemota, RespuestaHerramienta};
-use crate::agentes::modos::{self, Clase, Herramienta};
-use crate::agentes::nombre::IdentidadAgente;
-// LEGADO-S1: la evaluación por fichas y niveles de la F18, hasta que la pista de
-// la evaluación (F2) la cambie por `modos`.
-use crate::agentes::permisos::{self, Cobertura, ContextoPeticion, Requisito as RequisitoLegado};
+use crate::agentes::modos::{self, Clase, CondicionesHost, ContextoPeticion, Herramienta};
+use crate::agentes::nombre::{self, IdentidadAgente};
 use crate::agentes::peticiones::{InfoAgenteConectado, SudoRegistro};
 use crate::agentes::protocolo::{
     ClientePuerta, CodigoError, EstadoPeticion, MensajePuertaCliente, MensajePuertaServidor,
@@ -214,9 +225,7 @@ use crate::agentes::protocolo::{
 };
 use crate::agentes::salida::{salida_para_agente, tratar_texto_libre, Origen};
 use crate::agentes::{ordenes_lectura, rutas as rutas_agentes, tapar};
-use crate::almacen::agentes::{
-    Agente, ClaveAgentes, ModoAgente, ModoDado, NivelAgente, PermisoAgente,
-};
+use crate::almacen::agentes::{ClaveAgentes, ModoAgente, ModoDado};
 use crate::almacen::Almacen;
 use crate::config::{Rutas, SeccionAgentes};
 use crate::modelo::{Grupo, Host, ResultadoRegistro, Sondeo, UltimoEstado};
@@ -674,22 +683,45 @@ impl ColaPuerta {
 
 /// Por qué se rechaza una clave: cada motivo tiene su propia ranura de una fila
 /// por minuto en REGISTRO, para que el ruido de uno (claves sin formato) no oculte
-/// el de otro (el uso de una clave retirada o rehecha, lo que delata una fuga).
+/// el de otro (el uso de una clave que ya no es la vigente, lo que delata una
+/// fuga o un agente sin reconfigurar).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MotivoRechazo {
+    /// No tiene el formato de una clave de agentes.
     SinFormato,
-    Desconocida,
-    Retirada,
-    Rehecha,
+    /// Tiene formato, pero no es la de `CLAVE_AGENTES` (otra, o se rehízo).
+    NoEsLaVigente,
+    /// MAGI no tiene clave de agentes, o su fila no se puede leer.
+    SinClaveEnMagi,
 }
 
 impl MotivoRechazo {
+    /// Cuántos motivos hay (las ranuras de [`Ritmo::rechazos`]).
+    const CUANTOS: usize = 3;
+
     const fn indice(self) -> usize {
         match self {
             Self::SinFormato => 0,
-            Self::Desconocida => 1,
-            Self::Retirada => 2,
-            Self::Rehecha => 3,
+            Self::NoEsLaVigente => 1,
+            Self::SinClaveEnMagi => 2,
+        }
+    }
+
+    /// El motivo de una clave con formato que no vale, según lo que haya en
+    /// `CLAVE_AGENTES`.
+    fn de_clave(vigente: Option<&ClaveAgentes>) -> Self {
+        match vigente {
+            Some(_) => Self::NoEsLaVigente,
+            None => Self::SinClaveEnMagi,
+        }
+    }
+
+    /// Lo que dice la fila de REGISTRO.
+    const fn texto(self) -> &'static str {
+        match self {
+            Self::SinFormato => "la clave no tiene el formato de una clave de agente",
+            Self::NoEsLaVigente => "la clave no es la vigente de MAGI (otra, o se rehízo)",
+            Self::SinClaveEnMagi => "MAGI no tiene clave de agentes, o su fila no se puede leer",
         }
     }
 }
@@ -751,7 +783,7 @@ struct Ritmo {
     sin_ejecutar: HashMap<IdClave, VentanaDenegaciones>,
     /// Lo mismo, para las consultas de inventario que terminan bien.
     consultas: HashMap<IdClave, VentanaDenegaciones>,
-    rechazos: [Option<RanuraRechazo>; 4],
+    rechazos: [Option<RanuraRechazo>; MotivoRechazo::CUANTOS],
     siguiente_generacion: u64,
 }
 
@@ -1721,30 +1753,38 @@ pub(super) async fn tarea_conexion(stream: UnixStream, estado: Estado) {
     };
     // La línea del saludo lleva la clave en claro: se borra al soltarla.
     let primera = zeroize::Zeroizing::new(primera);
-    let (version, clave, cliente, pid_mensaje) = match decodificar::<MensajePuertaCliente>(&primera)
-    {
-        // CONTRATO-S1-F2: `Hola.nombre` (v2) lo normaliza la admisión y va a la
-        // identidad de la conexión y a la `Bienvenida`.
-        Ok(MensajePuertaCliente::Hola {
-            version,
-            clave,
-            cliente,
-            pid,
-            ..
-        }) => (version, clave, cliente, pid),
-        // Ni el texto del error de `serde` ni la línea se devuelven: podrían
-        // llevar la clave.
-        Ok(_) | Err(_) => {
-            let _ = cola.intentar_enviar(error_sin_id(
-                CodigoError::PeticionInvalida,
-                "Se esperaba Hola como primer mensaje (puerta v2).",
-            ));
-            return;
-        }
-    };
+    let (version, clave, cliente, pid_mensaje, declarado) =
+        match decodificar::<MensajePuertaCliente>(&primera) {
+            // `Hola.nombre` (v2) lo normaliza la admisión: va a la identidad de
+            // la conexión y a la `Bienvenida`.
+            Ok(MensajePuertaCliente::Hola {
+                version,
+                clave,
+                cliente,
+                pid,
+                nombre,
+                ..
+            }) => (version, clave, cliente, pid, nombre),
+            // Ni el texto del error de `serde` ni la línea se devuelven: podrían
+            // llevar la clave.
+            Ok(_) | Err(_) => {
+                let _ = cola.intentar_enviar(error_sin_id(
+                    CodigoError::PeticionInvalida,
+                    "Se esperaba Hola como primer mensaje (puerta v2).",
+                ));
+                return;
+            }
+        };
     let pid = pid_del_par.or_else(|| pid_mensaje.filter(|pid| pid_valido(*pid)));
+    let saludo = Saludo {
+        version,
+        clave: &clave,
+        cliente,
+        pid,
+        nombre: nombre_declarado(declarado.as_deref(), cliente),
+    };
 
-    let admitida = admitir(&estado, &cola, &token, version, &clave, cliente, pid).await;
+    let admitida = admitir(&estado, &cola, &token, saludo).await;
     // El saludo terminó, bien o mal: ya no cuenta como «sin saludar».
     drop(sin_hola);
     let Some((puerta_id, nombre)) = admitida else {
@@ -1919,27 +1959,52 @@ async fn limpiar_conexion(estado: &Estado, puerta_id: u32) {
     // CONTRATO-S1-PUERTA: se difunde `AgentesConectados` sin esta conexión.
 }
 
+/// El `Hola` de una conexión, ya leído: lo que necesita la admisión.
+struct Saludo<'a> {
+    version: u32,
+    /// La clave en claro (se borra al soltar el mensaje).
+    clave: &'a Secreto,
+    cliente: ClientePuerta,
+    pid: Option<u32>,
+    /// El nombre declarado, ya normalizado ([`nombre_declarado`]).
+    nombre: String,
+}
+
+/// El nombre de una conexión: el que declara en `Hola.nombre`, normalizado
+/// (`nombre::normalizar`), o, si no declara ninguno, el de su cliente (`agente`
+/// o `cli`). Sirve para leer: no da permisos (R231).
+fn nombre_declarado(declarado: Option<&str>, cliente: ClientePuerta) -> String {
+    match declarado {
+        Some(declarado) if !declarado.trim().is_empty() => nombre::normalizar(declarado),
+        _ => nombre::por_defecto(cliente).to_string(),
+    }
+}
+
 /// Comprueba versión y clave y, si valen, registra la conexión y manda la
-/// `Bienvenida`. Devuelve el id de la conexión y el nombre del agente; `None`
-/// si se rechazó (el `Rechazo` ya va en camino). `token` es el de cancelación
-/// de la conexión. Con ya [`MAX_CONEXIONES`] admitidas en el servidor o
-/// [`MAX_CONEXIONES_POR_CLAVE`] con la misma clave, el `Hola` bueno recibe
+/// `Bienvenida` con el nombre normalizado. Devuelve el id de la conexión y ese
+/// nombre; `None` si se rechazó (el `Rechazo` ya va en camino). `token` es el de
+/// cancelación de la conexión. Con ya [`MAX_CONEXIONES`] admitidas en el servidor
+/// o [`MAX_CONEXIONES_POR_CLAVE`] con la misma clave, el `Hola` bueno recibe
 /// `Rechazo{ocupado}`: la comprobación va después de la de la clave, así que a
 /// quien no tiene una buena no le dice nada del estado de la puerta.
 ///
-/// CONTRATO-S1-F2: la clave aún se busca entre las fichas de la F18 (LEGADO-S1,
-/// cuyas tablas quitó la migración 13: hoy se rechaza todo con `fallo_remoto`);
-/// la pista de la evaluación la compara con el hash de `CLAVE_AGENTES` y toma el
-/// nombre de `Hola.nombre`.
+/// La clave se compara con la **única** de `CLAVE_AGENTES`, en tiempo constante
+/// (`modos::comprobar_clave`). Sin fila, con una fila ilegible o con otra clave,
+/// `clave_no_valida`, y siempre después de leer la tabla: el tiempo no distingue
+/// los tres casos. El servidor nunca lee `agentes.clave` (T25).
 async fn admitir(
     estado: &Estado,
     cola: &ColaPuerta,
     token: &CancellationToken,
-    version: u32,
-    clave: &Secreto,
-    cliente: ClientePuerta,
-    pid: Option<u32>,
+    saludo: Saludo<'_>,
 ) -> Option<(u32, String)> {
+    let Saludo {
+        version,
+        clave,
+        cliente,
+        pid,
+        nombre,
+    } = saludo;
     let rechazar = |codigo: CodigoError, mensaje: &str| {
         let _ = cola.intentar_enviar(MensajePuertaServidor::Rechazo {
             codigo,
@@ -1959,29 +2024,22 @@ async fn admitir(
     let clave = clave.como_str();
     let prefijo = claves::prefijo_si_tiene_formato(clave);
     if !claves::tiene_formato(clave) {
-        rechazo_de_clave(
-            estado,
-            MotivoRechazo::SinFormato,
-            "la clave no tiene el formato de una clave de agente",
-            None,
-            cliente,
-        )
-        .await;
+        rechazo_de_clave(estado, MotivoRechazo::SinFormato, None, cliente).await;
         rechazar(CodigoError::ClaveNoValida, mensaje_clave_no_valida());
         return None;
     }
 
-    // La ficha: se compara contra todas, sin cortar al primer acierto.
+    // La clave vigente, por la lectura propia de la puerta (no por la del resto
+    // del servidor).
     let hash = claves::hash_de(clave);
-    // Por la lectura propia de la puerta, no por la del resto del servidor.
     let (control, base) = datos_de_lectura(estado).await;
-    let fichas = control
-        .leer_en_bloqueo(base, None, |almacen| almacen.listar_agentes())
+    let vigente = control
+        .leer_en_bloqueo(base, None, |almacen| almacen.clave_agentes())
         .await;
-    let fichas = match fichas {
-        Ok(fichas) => fichas,
+    let vigente = match vigente {
+        Ok(vigente) => vigente,
         Err(error) => {
-            warn!("la puerta no pudo leer las fichas de agente: {error:#}");
+            warn!("la puerta no pudo leer la clave de agentes: {error:#}");
             rechazar(
                 CodigoError::FalloRemoto,
                 "MAGI no pudo leer su base de datos. Inténtalo de nuevo en un momento.",
@@ -1989,36 +2047,21 @@ async fn admitir(
             return None;
         }
     };
-    let Some(ficha) = buscar_ficha(&fichas, &hash) else {
+    if modos::comprobar_clave(vigente.as_ref(), &hash).is_err() {
         rechazo_de_clave(
             estado,
-            MotivoRechazo::Desconocida,
-            "la clave no es de ninguna ficha",
+            MotivoRechazo::de_clave(vigente.as_ref()),
             prefijo.as_deref(),
             cliente,
         )
         .await;
-        rechazar(CodigoError::ClaveNoValida, mensaje_clave_no_valida());
-        return None;
-    };
-    if ficha.esta_retirada() {
-        rechazo_de_clave(
-            estado,
-            MotivoRechazo::Retirada,
-            &format!("la ficha «{}» está retirada", ficha.nombre),
-            prefijo.as_deref(),
-            cliente,
-        )
-        .await;
-        // `agente_retirado` salió de los códigos (Fase 18b).
         rechazar(CodigoError::ClaveNoValida, mensaje_clave_no_valida());
         return None;
     }
     let id_clave = control.id_de_clave(&hash);
-    // LEGADO-S1: el nombre de la ficha; CONTRATO-S1-F2: el declarado, normalizado.
     let identidad = IdentidadAgente {
-        nombre: ficha.nombre.clone(),
-        prefijo_clave: prefijo.clone().unwrap_or_default(),
+        nombre,
+        prefijo_clave: prefijo.unwrap_or_default(),
         cliente,
     };
 
@@ -2079,18 +2122,6 @@ async fn admitir(
     Some((puerta_id, identidad.nombre))
 }
 
-/// La ficha cuyo hash es el dado, comparando con todas en tiempo constante.
-fn buscar_ficha<'a>(fichas: &'a [Agente], hash: &str) -> Option<&'a Agente> {
-    let mut hallada = None;
-    for ficha in fichas {
-        let coincide = claves::iguales_tiempo_constante(&ficha.clave_hash, hash);
-        if coincide && hallada.is_none() {
-            hallada = Some(ficha);
-        }
-    }
-    hallada
-}
-
 /// Anota `agente_clave_rechazada` (como mucho una por minuto **por motivo** en
 /// todo el servidor) y espera a que esté escrita. Lo que se calla se cuenta y sale
 /// en la siguiente fila de ese motivo. El prefijo solo va si la clave tenía el
@@ -2098,10 +2129,10 @@ fn buscar_ficha<'a>(fichas: &'a [Agente], hash: &str) -> Option<&'a Agente> {
 async fn rechazo_de_clave(
     estado: &Estado,
     motivo: MotivoRechazo,
-    texto_motivo: &str,
     prefijo: Option<&str>,
     cliente: ClientePuerta,
 ) {
+    let texto_motivo = motivo.texto();
     let anotada = {
         let estado_bloqueado = estado.lock().await;
         let intervalo = gancho_de(&estado_bloqueado.rutas)
@@ -2520,44 +2551,62 @@ fn objetivo_completo(mensaje: &MensajePuertaCliente, ruta: Option<&str>) -> Stri
 
 // --------------------------------------------------------------- errores
 
-/// CONTRATO-S1-F2: los mensajes de §5.2 de la 18b los pone la pista de la
-/// evaluación.
+/// `clave_no_valida` (§5.2): el mismo texto se la haya rehecho, no tenga el
+/// formato o MAGI no tenga ninguna.
 fn mensaje_clave_no_valida() -> &'static str {
-    "La clave de este agente no vale (no es de ninguna ficha de MAGI o se rehízo). Pide a la \
-     persona la configuración nueva (magi agentes config)."
+    "La clave de agentes cambió (o no es la de este MAGI): pide a la persona que revise la \
+     configuración del agente en MAGI (vista Agentes, tecla c)."
 }
 
-/// Los errores cuyo texto es fijo: no dependen de lo que pidió el agente. En
-/// particular `host_no_disponible` dice **siempre lo mismo**, exista el host o
-/// no (D479).
+/// Los errores cuyo texto es fijo: no dependen de lo que pidió el agente (los
+/// mensajes de §5.2 de la Fase 18b). En particular `host_no_disponible` dice
+/// **siempre lo mismo**, exista el host o no (D479). `nivel_insuficiente` y
+/// `fichero_sensible` dan el texto de *mirar*, el único modo que los da al
+/// evaluar ([`error_de_modo`] lo dice con el modo del host).
 pub(super) fn error_fijo(codigo: CodigoError) -> ErrorPuerta {
     let mensaje = match codigo {
         CodigoError::ClaveNoValida => mensaje_clave_no_valida(),
         CodigoError::SinPermiso => {
-            "Este agente no tiene ningún permiso vigente. Pide a la persona que te dé permiso en \
-             MAGI (vista Agentes)."
+            "No tienes ningún modo para usar hosts: pide a la persona uno en MAGI (vista Agentes, \
+             tecla m)."
         }
         CodigoError::HostNoDisponible => {
-            "Ese host no está disponible para este agente (no existe, no es un host ssh o no está \
-             entre tus permisos). No insistas con ese host; la herramienta hosts lista los que \
-             puedes usar."
+            "Ese host no está disponible para los agentes (no existe, no es un host ssh o ningún \
+             modo lo cubre). No insistas con ese host; la herramienta hosts lista los que puedes \
+             usar."
+        }
+        CodigoError::NivelInsuficiente => {
+            "El modo de este host es «mirar»: lee ficheros, logs, servicios y estado, y órdenes \
+             de lectura, y esto no es una lectura. Pide a la persona el modo «con aprobación» o \
+             la vía libre en MAGI."
+        }
+        CodigoError::FicheroSensible => {
+            "Fichero sensible: en el modo «mirar» no se lee ni se escribe; en «con aprobación», la \
+             persona lo aprueba. Pide a la persona ese modo para este host, o que te pase ella el \
+             dato."
         }
         _ => "No se pudo atender la petición.",
     };
     ErrorPuerta::nuevo(codigo, mensaje)
 }
 
-/// LEGADO-S1: el error por nivel de la F18.
-fn error_nivel(requisito: RequisitoLegado, cobertura: Cobertura) -> ErrorPuerta {
-    ErrorPuerta::nuevo(
-        CodigoError::NivelInsuficiente,
-        format!(
-            "Esa herramienta pide el nivel «{}» y tu permiso en ese host es «{}». Usa una \
-             herramienta de lectura o pide a la persona otro nivel.",
-            requisito.nivel_minimo.como_texto(),
-            cobertura.nivel.como_texto()
+/// Un error del requisito del modo (`nivel_insuficiente` o `fichero_sensible`)
+/// con el modo efectivo del host. En *mirar*, el texto de [`error_fijo`]; en
+/// otro modo (no lo da la evaluación de hoy, pero no se le dice al agente algo
+/// que no es), el modo que tiene.
+fn error_de_modo(codigo: CodigoError, modo: ModoAgente) -> ErrorPuerta {
+    match (codigo, modo) {
+        (_, ModoAgente::Mirar) => error_fijo(codigo),
+        (CodigoError::NivelInsuficiente, _) => ErrorPuerta::nuevo(
+            codigo,
+            format!(
+                "El modo de este host es «{}» y no permite esto. Pide a la persona otro modo en \
+                 MAGI.",
+                modo.para_persona()
+            ),
         ),
-    )
+        _ => error_fijo(codigo),
+    }
 }
 
 pub(super) fn invalida(mensaje: impl Into<String>) -> ErrorPuerta {
@@ -2577,41 +2626,38 @@ pub(super) struct Necesita {
 /// para que la evaluación y la respuesta vean lo mismo.
 pub(super) struct Lectura {
     /// La clave de `CLAVE_AGENTES` (`None` sin fila o con una ilegible: falla
-    /// cerrado). CONTRATO-S1-F2: la lee y la usa la pista de la evaluación.
-    #[expect(dead_code, reason = "CONTRATO-S1-F2")]
+    /// cerrado, como una clave que no es la vigente).
     pub(super) clave: Option<ClaveAgentes>,
-    /// Los modos vigentes, con sus destinos. CONTRATO-S1-F2.
-    #[expect(dead_code, reason = "CONTRATO-S1-F2")]
+    /// Los modos vigentes, con sus destinos (la evaluación los vuelve a filtrar
+    /// con su `ahora`).
     pub(super) modos: Vec<ModoDado>,
     /// Los hosts con verificaciones previas: en ellos *libre* cuenta como *con
-    /// aprobación* (D515). CONTRATO-S2-LIBRE.
-    #[expect(dead_code, reason = "CONTRATO-S2-LIBRE")]
+    /// aprobación* (D515). Solo se leen si algún modo vigente es libre: es lo
+    /// único que cambian en la evaluación (lo que delibera lo decide el ciclo de
+    /// vida de las peticiones, que las vuelve a mirar).
     pub(super) con_verificaciones: HashSet<i64>,
-    /// LEGADO-S1: la ficha y los permisos de la F18, hasta que la pista de la
-    /// evaluación (F2) los cambie por `clave` y `modos`.
-    pub(super) ficha: Option<Agente>,
-    pub(super) permisos: Vec<PermisoAgente>,
     pub(super) hosts: Vec<Host>,
     pub(super) grupos: Vec<Grupo>,
     pub(super) snippets: Vec<Snippet>,
     pub(super) sondeos: HashMap<i64, Sondeo>,
 }
 
-fn leer_almacen(
-    almacen: &Almacen,
-    hash_sesion: &str,
-    necesita: Necesita,
-) -> Result<Lectura, anyhow::Error> {
-    // LEGADO-S1: la ficha de la F18 cuyo hash es el de la sesión (sus tablas ya
-    // no existen desde la migración 13: falla). CONTRATO-S1-F2: `clave` y
-    // `modos` se leen de CLAVE_AGENTES y MODOS_AGENTES.
-    let fichas = almacen.listar_agentes()?;
-    let ficha = buscar_ficha(&fichas, hash_sesion).cloned();
-    let permisos = match &ficha {
-        Some(ficha) => almacen.listar_permisos_agente(ficha.id)?,
-        None => Vec::new(),
-    };
+fn leer_almacen(almacen: &Almacen, necesita: Necesita) -> Result<Lectura, anyhow::Error> {
+    // La clave siempre se lee, también para lo que no va a un host: la
+    // comparación es lo primero de toda petición.
+    let clave = almacen.clave_agentes()?;
+    let modos = almacen.modos_vigentes_agentes()?;
     let hosts = almacen.listar_hosts()?;
+    let con_verificaciones = if modos.iter().any(|modo| modo.modo == ModoAgente::Libre) {
+        almacen
+            .verificaciones_por_host()?
+            .into_iter()
+            .filter(|(_, verificaciones)| verificaciones.alguna_activa())
+            .map(|(host_id, _)| host_id)
+            .collect()
+    } else {
+        HashSet::new()
+    };
     let (grupos, snippets) = if necesita.snippets {
         (almacen.listar_grupos()?, almacen.listar_snippets()?)
     } else {
@@ -2623,16 +2669,27 @@ fn leer_almacen(
         HashMap::new()
     };
     Ok(Lectura {
-        clave: None,
-        modos: Vec::new(),
-        con_verificaciones: HashSet::new(),
-        ficha,
-        permisos,
+        clave,
+        modos,
+        con_verificaciones,
         hosts,
         grupos,
         snippets,
         sondeos,
     })
+}
+
+/// Lo que la evaluación sabe de un host además de los modos: si tiene
+/// verificaciones previas y si su vía libre está suspendida.
+///
+/// CONTRATO-S2-LIBRE: la vía libre llega en el Sprint 2. Hasta entonces está
+/// suspendida en todos los hosts, así que un modo libre (que solo puede escribirse
+/// a mano) cuenta como *con aprobación*, que es lo seguro.
+fn condiciones_de(lectura: &Lectura) -> impl Fn(&Host) -> CondicionesHost + '_ {
+    move |host| CondicionesHost {
+        con_verificaciones: lectura.con_verificaciones.contains(&host.id),
+        libre_suspendido: true,
+    }
 }
 
 /// El control de la puerta y la ruta de la base de datos, para leer sin tener el
@@ -2647,20 +2704,17 @@ async fn datos_de_lectura(estado: &Estado) -> (Arc<ControlPuerta>, std::path::Pa
 
 /// Lee las tablas en el momento, sin bloquear el runtime y sin escribir. Por la
 /// conexión de lectura **propia de la puerta** y con el turno de la clave
-/// ([`LecturaPuerta`]): nunca toma `estado.lectura`, que usan las ventanas.
-/// `hash_sesion` (LEGADO-S1) busca la ficha de la F18; la clave se compara en
-/// la evaluación.
+/// ([`LecturaPuerta`]): nunca toma `estado.lectura`, que usan las ventanas. La
+/// clave de la sesión se compara después, en la evaluación.
 pub(super) async fn leer(
     estado: &Estado,
     clave: IdClave,
-    hash_sesion: &str,
     necesita: Necesita,
 ) -> Result<Lectura, ErrorPuerta> {
     let (control, base) = datos_de_lectura(estado).await;
-    let hash_sesion = hash_sesion.to_string();
     let hecha = control
         .leer_en_bloqueo(base, Some(clave), move |almacen| {
-            leer_almacen(almacen, &hash_sesion, necesita)
+            leer_almacen(almacen, necesita)
         })
         .await;
     match hecha {
@@ -2695,6 +2749,9 @@ pub(super) struct Denegacion {
     pub(super) host_id: Option<i64>,
     /// El modo efectivo del agente en ese host.
     pub(super) modo: Option<ModoAgente>,
+    /// Si la clave de la sesión dejó de valer: con qué motivo se anota el
+    /// rechazo (no es la vigente, o MAGI ya no tiene ninguna).
+    motivo_clave: Option<MotivoRechazo>,
 }
 
 impl Denegacion {
@@ -2703,6 +2760,15 @@ impl Denegacion {
             error,
             host_id: None,
             modo: None,
+            motivo_clave: None,
+        }
+    }
+
+    /// La clave de la sesión ya no vale (`clave_no_valida`).
+    fn de_clave(vigente: Option<&ClaveAgentes>) -> Self {
+        Self {
+            motivo_clave: Some(MotivoRechazo::de_clave(vigente)),
+            ..Self::nueva(error_fijo(CodigoError::ClaveNoValida))
         }
     }
 
@@ -2715,17 +2781,7 @@ impl Denegacion {
     /// Los errores de clave (`clave_no_valida`) se anotan como rechazo de
     /// clave, no como acción.
     fn es_de_clave(&self) -> bool {
-        self.error.codigo == CodigoError::ClaveNoValida
-    }
-}
-
-/// LEGADO-S1: el modo que corresponde a un nivel de la F18, para llenar los
-/// campos de la 18b mientras la evaluación siga siendo la de la F18 (la pista de
-/// la evaluación, F2, lo quita).
-pub(super) fn modo_de_nivel(nivel: NivelAgente) -> ModoAgente {
-    match nivel {
-        NivelAgente::Mirar => ModoAgente::Mirar,
-        NivelAgente::Operar | NivelAgente::Shell => ModoAgente::ConAprobacion,
+        self.motivo_clave.is_some() || self.error.codigo == CodigoError::ClaveNoValida
     }
 }
 
@@ -2736,12 +2792,12 @@ pub(super) struct Admision {
     pub(super) host: Option<Host>,
     /// El modo efectivo en el host (`None` en lo que no va a un host).
     pub(super) modo: Option<ModoAgente>,
-    /// Lectura, sensible, cambio o sudo (informe §7.1). CONTRATO-S1-F2: la da
-    /// `modos::clasificar`; hasta entonces sale de la aprobación de la F18.
-    #[expect(dead_code, reason = "CONTRATO-S1-F2")]
+    /// Lectura, sensible, cambio o sudo (informe §7.1, `modos::clasificar`).
     pub(super) clase: Clase,
-    /// Si la petición puede tocar ficheros sensibles (LEGADO-S1: la casilla de la
-    /// F18; CONTRATO-S1-F2: `modos::sensibles_permitidos`).
+    /// Si la petición puede tocar ficheros sensibles: lo decide el modo
+    /// (`modos::sensibles_permitidos`, §7.3). En *con aprobación*, solo lo que
+    /// se aprueba: una lectura sin aprobación cuya ruta real resulta sensible se
+    /// deniega.
     pub(super) sensibles: bool,
     /// Si espera la aprobación de la persona, si va por la vía libre y si pide
     /// el permiso de sudo del host (D510: lo decide esto, no la herramienta).
@@ -2771,6 +2827,15 @@ impl Admision {
             plazo: Duration::ZERO,
         }
     }
+
+    /// ¿Pasa por el ciclo de vida de las peticiones (`puerta_peticiones`)? Lo
+    /// que espera la aprobación de la persona (D510: también la lectura de un
+    /// sensible en *con aprobación* y los snippets no críticos) y todo lo que
+    /// cambia algo, aunque no la pida (con la vía libre del Sprint 2): solo ahí
+    /// se prepara en el host y se registra. Lo demás son lecturas directas.
+    pub(super) fn va_al_ciclo_de_peticiones(&self) -> bool {
+        self.requisito.aprobacion || matches!(self.clase, Clase::Cambio | Clase::Sudo)
+    }
 }
 
 /// `^[0-9]{1,4}[smhd]$`
@@ -2791,8 +2856,39 @@ fn texto_corto_valido(texto: &str) -> bool {
         && !texto.chars().any(char::is_control)
 }
 
+/// La ruta de `leer_fichero` o `escribir_fichero`, normalizada, y cómo es: si
+/// es sensible o protegida, mirando la ruta PEDIDA (la real la comprueba
+/// después la herramienta, con `realpath`).
+struct RutaPedida {
+    normalizada: String,
+    sensible: bool,
+    protegida: bool,
+}
+
+fn ruta_pedida(ruta: &str, patrones_sensibles: &[String]) -> Result<RutaPedida, String> {
+    let normalizada = rutas_agentes::normalizar(ruta)?;
+    // La «real» solo se pasa si ya es absoluta: una `~/...` aún no tiene ruta
+    // real hasta que la herramienta resuelva el `realpath`, y `clasificar_ambas`
+    // trata una real no absoluta como lo más restrictivo (daría
+    // `fichero_sensible` a toda lectura con `~/`).
+    let real = normalizada.starts_with('/').then_some(normalizada.as_str());
+    let clasificacion = rutas_agentes::clasificar_ambas(ruta, real, patrones_sensibles);
+    Ok(RutaPedida {
+        sensible: clasificacion.sensible,
+        protegida: clasificacion.protegida,
+        normalizada,
+    })
+}
+
 /// Evalúa una petición entera (informe §7.1) sobre lo que se acaba de leer.
 /// Pura: no toca la red ni la base de datos.
+///
+/// Por orden: la clave de la sesión contra la vigente; los modos vigentes
+/// (`sin_permiso`); el host, por su nombre entero (`host_no_disponible` para
+/// todo lo que no se ve); la ruta pedida; la ruta protegida al escribir
+/// (`ruta_protegida` en todos los modos); el sensible en *mirar*
+/// (`fichero_sensible`, al leer y al escribir); el requisito del modo
+/// (`nivel_insuficiente`), y, al final, los argumentos de cada herramienta.
 pub(super) fn evaluar(
     lectura: &Lectura,
     hash_sesion: &str,
@@ -2802,18 +2898,22 @@ pub(super) fn evaluar(
     ahora: &str,
 ) -> Result<Admision, Denegacion> {
     let denegar = |codigo: CodigoError| Denegacion::nueva(error_fijo(codigo));
-    permisos::comprobar_agente(lectura.ficha.as_ref(), hash_sesion).map_err(denegar)?;
+    modos::comprobar_clave(lectura.clave.as_ref(), hash_sesion)
+        .map_err(|_| Denegacion::de_clave(lectura.clave.as_ref()))?;
     let Some(herramienta) = herramienta_de(mensaje) else {
         return Err(Denegacion::nueva(invalida("Petición no válida.")));
     };
+    let condiciones = condiciones_de(lectura);
     match herramienta {
-        // De una petición propia: lo decide el registro de peticiones.
+        // De una petición propia: lo decide el registro de peticiones (y, si
+        // estaba pendiente, la evaluación de nuevo al aprobarla).
         Herramienta::Esperar | Herramienta::Cancelar => {
             return Ok(Admision::sin_host(herramienta));
         }
         // Listas: solo lo visible.
         Herramienta::Hosts | Herramienta::Snippets => {
-            permisos::hosts_visibles(&lectura.permisos, &lectura.hosts, ahora).map_err(denegar)?;
+            modos::hosts_visibles(&lectura.modos, &lectura.hosts, ahora, &condiciones)
+                .map_err(denegar)?;
             return Ok(Admision::sin_host(herramienta));
         }
         _ => {}
@@ -2823,17 +2923,54 @@ pub(super) fn evaluar(
     // error.
     let nombre = host_de(mensaje).unwrap_or_default();
     let (host, cobertura) =
-        permisos::cobertura_en_host(&lectura.permisos, &lectura.hosts, nombre, ahora)
+        modos::cobertura_en_host(&lectura.modos, &lectura.hosts, nombre, ahora, &condiciones)
             .map_err(denegar)?;
-    // LEGADO-S1: el modo sale del nivel de la F18 hasta que F2 evalúe por modos.
-    let modo = modo_de_nivel(cobertura.nivel);
-    let en_host = |codigo: Denegacion| codigo.en_host(host, modo);
+    let modo = cobertura.efectivo;
+    let en_host = |denegacion: Denegacion| denegacion.en_host(host, modo);
+    let invalida_en_host = |mensaje: String| en_host(Denegacion::nueva(invalida(mensaje)));
 
-    // El nivel (el del snippet crítico no cambia el mínimo, pero sí la
-    // aprobación). Un snippet solo existe para el agente si el host pedido es
-    // uno de sus destinos (resueltos como los que enseña `snippets`): uno de
-    // otros hosts da lo mismo que un nombre que no existe, así que no se delata,
-    // y nunca se lanza en un host que no es su destino.
+    // La ruta pedida (§7.4), en las herramientas que leen o escriben un fichero.
+    let ruta = match mensaje {
+        MensajePuertaCliente::LeerFichero { ruta, .. }
+        | MensajePuertaCliente::EscribirFichero { ruta, .. } => {
+            Some(ruta_pedida(ruta, patrones_sensibles).map_err(invalida_en_host)?)
+        }
+        _ => None,
+    };
+    let con_sudo = matches!(mensaje, MensajePuertaCliente::Ejecutar { sudo: true, .. });
+    // CONTRATO-S2-LIBRE: un snippet cuyo comando lleva sudo cuenta como sudo
+    // (D517); hasta la vía libre da lo mismo (en *con aprobación* todo snippet
+    // se aprueba), y lo decide el Sprint 2 al prepararlo.
+    let contexto = ContextoPeticion {
+        orden_de_lectura: es_orden_de_lectura(mensaje),
+        ruta_sensible: ruta.as_ref().is_some_and(|ruta| ruta.sensible),
+        con_sudo,
+    };
+    let clase = modos::clasificar(herramienta, contexto);
+
+    // Las rutas protegidas no se escriben nunca, en ningún modo (§7.3).
+    if herramienta == Herramienta::EscribirFichero && ruta.as_ref().is_some_and(|r| r.protegida) {
+        return Err(en_host(Denegacion::nueva(ErrorPuerta::nuevo(
+            CodigoError::RutaProtegida,
+            "Esa ruta está protegida (claves SSH, sudoers, cuentas del sistema): ningún agente la \
+             escribe, en ningún modo. Pide a la persona que lo haga ella desde MAGI.",
+        ))));
+    }
+    // En *mirar*, un sensible ni se lee ni se escribe (§7.3).
+    if modo == ModoAgente::Mirar && contexto.ruta_sensible {
+        return Err(en_host(Denegacion::nueva(error_de_modo(
+            CodigoError::FicheroSensible,
+            modo,
+        ))));
+    }
+    // CONTRATO-S2-LIBRE: el permiso de sudo del host con vía libre.
+    let requisito = modos::requisito(modo, clase, false)
+        .map_err(|codigo| en_host(Denegacion::nueva(error_de_modo(codigo, modo))))?;
+
+    // Un snippet solo existe para el agente si el host pedido es uno de sus
+    // destinos (resueltos como los que enseña `snippets`): uno de otros hosts da
+    // lo mismo que un nombre que no existe, así que no se delata, y nunca se
+    // lanza en un host que no es su destino.
     let snippet = match mensaje {
         MensajePuertaCliente::LanzarSnippet { nombre, .. } => lectura
             .snippets
@@ -2846,61 +2983,26 @@ pub(super) fn evaluar(
             }),
         _ => None,
     };
-    let requisito = permisos::requisito(
-        herramienta,
-        ContextoPeticion {
-            orden_de_lectura: es_orden_de_lectura(mensaje),
-            snippet_critico: snippet.is_some_and(|s| s.critico),
-        },
-    );
-    permisos::comprobar_nivel(cobertura, requisito)
-        .map_err(|_| en_host(Denegacion::nueva(error_nivel(requisito, cobertura))))?;
 
     let mut admision = Admision {
         herramienta,
         host: Some(host.clone()),
         modo: Some(modo),
-        // LEGADO-S1: provisional, de la aprobación de la F18.
-        clase: if requisito.aprobacion {
-            Clase::Cambio
-        } else {
-            Clase::Lectura
-        },
-        sensibles: cobertura.sensibles,
-        requisito: modos::Requisito {
-            aprobacion: requisito.aprobacion,
-            libre: false,
-            sudo_libre: false,
-        },
+        clase,
+        sensibles: modos::sensibles_permitidos(modo, herramienta, requisito.aprobacion),
+        requisito,
         ruta: None,
         tope_kib: 0,
         lineas: 0,
         plazo: Duration::ZERO,
     };
-    let invalida_en_host = |mensaje: String| en_host(Denegacion::nueva(invalida(mensaje)));
 
-    // Los argumentos de cada herramienta, y las rutas (§7.4) contra la ruta
-    // PEDIDA: la real la comprueba después la herramienta, con `realpath`.
+    // Los argumentos de cada herramienta.
     match mensaje {
         MensajePuertaCliente::ListarDirectorio { ruta, .. } => {
             admision.ruta = Some(rutas_agentes::normalizar(ruta).map_err(invalida_en_host)?);
         }
-        MensajePuertaCliente::LeerFichero { ruta, tope, .. } => {
-            let normalizada = rutas_agentes::normalizar(ruta).map_err(invalida_en_host)?;
-            // La «real» solo se pasa si ya es absoluta: una `~/...` aún no tiene
-            // ruta real hasta que la herramienta resuelva el `realpath`, y
-            // `clasificar_ambas` trata una real no absoluta como lo más
-            // restrictivo (daría `fichero_sensible` a toda lectura con `~/`).
-            let real = normalizada.starts_with('/').then_some(normalizada.as_str());
-            let clasificacion = rutas_agentes::clasificar_ambas(ruta, real, patrones_sensibles);
-            if clasificacion.sensible && !cobertura.sensibles {
-                return Err(en_host(Denegacion::nueva(ErrorPuerta::nuevo(
-                    CodigoError::FicheroSensible,
-                    "Esa ruta es de un fichero sensible (claves, secretos, .env…) y tu permiso no \
-                     incluye «sensibles». Pide a la persona que te dé ese permiso o que te \
-                     pase ella el dato.",
-                ))));
-            }
+        MensajePuertaCliente::LeerFichero { tope, .. } => {
             let maximo = config.tope_lectura_kib_efectivo();
             let tope = match tope {
                 None => maximo,
@@ -2918,41 +3020,17 @@ pub(super) fn evaluar(
                     tope
                 }
             };
-            admision.ruta = Some(normalizada);
+            admision.ruta = ruta.map(|ruta| ruta.normalizada);
             admision.tope_kib = tope;
         }
-        MensajePuertaCliente::EscribirFichero {
-            ruta, contenido, ..
-        } => {
-            let normalizada = rutas_agentes::normalizar(ruta).map_err(invalida_en_host)?;
-            // La «real» solo se pasa si ya es absoluta: una `~/...` aún no tiene
-            // ruta real hasta que la herramienta resuelva el `realpath`, y
-            // `clasificar_ambas` trata una real no absoluta como lo más
-            // restrictivo (daría `fichero_sensible` a toda lectura con `~/`).
-            let real = normalizada.starts_with('/').then_some(normalizada.as_str());
-            let clasificacion = rutas_agentes::clasificar_ambas(ruta, real, patrones_sensibles);
-            if clasificacion.protegida {
-                return Err(en_host(Denegacion::nueva(ErrorPuerta::nuevo(
-                    CodigoError::RutaProtegida,
-                    "Esa ruta está protegida (claves SSH, sudoers, cuentas del sistema): ningún \
-                     agente la escribe. Pide a la persona que lo haga ella desde MAGI.",
-                ))));
-            }
-            if clasificacion.sensible && !cobertura.sensibles {
-                return Err(en_host(Denegacion::nueva(ErrorPuerta::nuevo(
-                    CodigoError::FicheroSensible,
-                    "Esa ruta es de un fichero sensible (claves, secretos, .env…) y tu permiso no \
-                     incluye «sensibles». Pide a la persona que te dé ese permiso o que lo \
-                     escriba ella.",
-                ))));
-            }
+        MensajePuertaCliente::EscribirFichero { contenido, .. } => {
             if contenido.len() > MAX_ESCRITURA_BYTES {
                 return Err(en_host(Denegacion::nueva(ErrorPuerta::nuevo(
                     CodigoError::DemasiadoGrande,
                     "El contenido pasa de 1 MiB. Trocéalo en ficheros más pequeños.",
                 ))));
             }
-            admision.ruta = Some(normalizada);
+            admision.ruta = ruta.map(|ruta| ruta.normalizada);
         }
         MensajePuertaCliente::Logs {
             objetivo,
@@ -3057,7 +3135,7 @@ pub(super) fn evaluar(
                 ));
             }
         }
-        // Después del nivel, para no delatar snippets a quien no puede
+        // Después del modo, para no delatar snippets a quien no puede
         // lanzarlos.
         MensajePuertaCliente::LanzarSnippet { .. } if snippet.is_none() => {
             return Err(en_host(Denegacion::nueva(ErrorPuerta::nuevo(
@@ -3084,15 +3162,22 @@ fn estado_de_host(host: &Host) -> &'static str {
     }
 }
 
-/// `hosts`: nombre, grupo, etiquetas, estado y fecha del último sondeo, nivel
-/// y «sensibles». **Ni dirección, ni usuario, ni puerto, ni identidad** (D478).
+/// `hosts`: nombre, grupo, etiquetas, estado y fecha del último sondeo, y el
+/// modo efectivo del host. **Ni dirección, ni usuario, ni puerto, ni
+/// identidad** (D478).
 ///
-/// CONTRATO-S1-PUERTA: en la puerta v2 cada host lleva `modo`, `libre_hasta`
-/// (UTC o `null`) y `sudo` (`pide_permiso`, `permitido` o `null`) en lugar de
-/// `nivel` y `sensibles`, en `datos` y en la línea de texto.
+/// CONTRATO-S1-PUERTA: en la puerta v2 cada host lleva también `libre_hasta`
+/// (UTC o `null`) y `sudo` (`pide_permiso`, `permitido` o `null`), en `datos`
+/// y en la línea de texto; la evaluación ya da el `modo` (el efectivo) y
+/// `Cobertura::libre_hasta`.
 fn respuesta_hosts(lectura: &Lectura, ahora: &str, tope_kib: usize) -> RespuestaHerramienta {
-    let visibles =
-        permisos::hosts_visibles(&lectura.permisos, &lectura.hosts, ahora).unwrap_or_default();
+    let visibles = modos::hosts_visibles(
+        &lectura.modos,
+        &lectura.hosts,
+        ahora,
+        condiciones_de(lectura),
+    )
+    .unwrap_or_default();
     let mut lineas = Vec::with_capacity(visibles.len() + 1);
     let mut datos = Vec::with_capacity(visibles.len());
     for (host, cobertura) in &visibles {
@@ -3102,7 +3187,7 @@ fn respuesta_hosts(lectura: &Lectura, ahora: &str, tope_kib: usize) -> Respuesta
             .map(|sondeo| sondeo.fecha.clone());
         let etiquetas: Vec<&str> = host.etiquetas.iter().map(String::as_str).collect();
         lineas.push(format!(
-            "{} · grupo {} · etiquetas {} · estado {} · último sondeo {} · nivel {} · sensibles {}",
+            "{} · grupo {} · etiquetas {} · estado {} · último sondeo {} · modo {}",
             en_una_linea(&host.nombre),
             en_una_linea(host.grupo_nombre.as_deref().unwrap_or("-")),
             if etiquetas.is_empty() {
@@ -3116,8 +3201,7 @@ fn respuesta_hosts(lectura: &Lectura, ahora: &str, tope_kib: usize) -> Respuesta
             },
             estado_de_host(host),
             ultimo_sondeo.as_deref().unwrap_or("-"),
-            cobertura.nivel.como_texto(),
-            if cobertura.sensibles { "sí" } else { "no" },
+            cobertura.efectivo.como_texto(),
         ));
         // Lo que va suelto en `datos` no pasa por `salida_para_agente` (solo el
         // `texto` lo hace): cada cadena se trata aparte.
@@ -3131,8 +3215,7 @@ fn respuesta_hosts(lectura: &Lectura, ahora: &str, tope_kib: usize) -> Respuesta
                 .collect::<Vec<_>>(),
             "estado": estado_de_host(host),
             "ultimo_sondeo": ultimo_sondeo.as_deref().map(tratar_texto_libre),
-            "nivel": cobertura.nivel.como_texto(),
-            "sensibles": cobertura.sensibles,
+            "modo": cobertura.efectivo.como_texto(),
         }));
     }
     let cuerpo = if lineas.is_empty() {
@@ -3163,11 +3246,16 @@ fn respuesta_hosts(lectura: &Lectura, ahora: &str, tope_kib: usize) -> Respuesta
 /// ningún host visible no aparece; los hosts que el agente no ve no se nombran
 /// nunca.
 fn respuesta_snippets(lectura: &Lectura, ahora: &str, tope_kib: usize) -> RespuestaHerramienta {
-    let visibles =
-        permisos::hosts_visibles(&lectura.permisos, &lectura.hosts, ahora).unwrap_or_default();
-    let nivel_de: HashMap<i64, NivelAgente> = visibles
+    let visibles = modos::hosts_visibles(
+        &lectura.modos,
+        &lectura.hosts,
+        ahora,
+        condiciones_de(lectura),
+    )
+    .unwrap_or_default();
+    let modo_de: HashMap<i64, ModoAgente> = visibles
         .iter()
-        .map(|(host, cobertura)| (host.id, cobertura.nivel))
+        .map(|(host, cobertura)| (host.id, cobertura.efectivo))
         .collect();
     let mut lineas = Vec::new();
     let mut datos = Vec::new();
@@ -3177,9 +3265,11 @@ fn respuesta_snippets(lectura: &Lectura, ahora: &str, tope_kib: usize) -> Respue
         let mut hosts: Vec<&str> = Vec::new();
         let mut operables: Vec<&str> = Vec::new();
         for host in destinos {
-            if let Some(nivel) = nivel_de.get(&host.id) {
+            if let Some(modo) = modo_de.get(&host.id) {
                 hosts.push(&host.nombre);
-                if *nivel >= NivelAgente::Operar {
+                // En *mirar* no se lanza ninguno (nivel_insuficiente); en *con
+                // aprobación*, con aprobación (D510).
+                if *modo >= ModoAgente::ConAprobacion {
                     operables.push(&host.nombre);
                 }
             }
@@ -3223,7 +3313,7 @@ fn respuesta_snippets(lectura: &Lectura, ahora: &str, tope_kib: usize) -> Respue
                 .collect::<Vec<_>>()
                 .join(", "),
             if operables.is_empty() {
-                "ninguno (pide el nivel operar)".to_string()
+                "ninguno (pide el modo con aprobación)".to_string()
             } else {
                 operables
                     .iter()
@@ -3541,7 +3631,7 @@ pub(super) async fn reevaluar(
         snippets: matches!(mensaje, MensajePuertaCliente::LanzarSnippet { .. }),
         sondeos: false,
     };
-    let lectura = leer(estado, clave, hash_clave, necesita)
+    let lectura = leer(estado, clave, necesita)
         .await
         .map_err(|_| FalloReevaluacion::Lectura)?;
     let ahora = crate::modelo::fecha_ahora();
@@ -3600,7 +3690,7 @@ async fn tramitar(
         ),
         sondeos: herramienta == Herramienta::Hosts,
     };
-    let lectura = match leer(estado, datos.clave, &datos.hash_clave, necesita).await {
+    let lectura = match leer(estado, datos.clave, necesita).await {
         Ok(lectura) => lectura,
         Err(error) => return Some(error_con_id(id, &error)),
     };
@@ -3708,14 +3798,15 @@ async fn tramitar(
         sensibles: admision.sensibles,
         patrones_sensibles: datos.patrones_sensibles.clone(),
     };
-    // CONTRATO-S1-F2: lo decide `admision.requisito.aprobacion` (D510), que
-    // incluye la lectura de un sensible en *con aprobación*.
-    let con_aprobacion = matches!(
-        admision.herramienta,
-        Herramienta::EscribirFichero | Herramienta::AccionServicio | Herramienta::LanzarSnippet
-    ) || (admision.herramienta == Herramienta::Ejecutar
-        && admision.requisito.aprobacion);
-    if con_aprobacion {
+    // Lo decide la evaluación (D510): lo que espera la aprobación (también la
+    // lectura de un sensible en *con aprobación* y todo snippet) y lo que cambia
+    // algo. CONTRATO-S1-PETICIONES (pista Q): la lectura aprobada de un
+    // sensible la arma `solicitud_de` (`Solicitud::Leer`) y la hacen
+    // `puerta_sftp::preparar_lectura` y `ejecutar_lectura_aprobada`; hasta
+    // entonces el ciclo de vida la rechaza como petición no válida, sin tocar el
+    // host. Y quien decide si se pide la aprobación es
+    // `admision.requisito.aprobacion`, no `PeticionPreparada::sin_aprobacion`.
+    if admision.va_al_ciclo_de_peticiones() {
         return Some(
             peticiones::tramitar_con_aprobacion(peticiones::Entrada {
                 estado,
@@ -4008,12 +4099,13 @@ async fn denegar(
     denegacion: Denegacion,
 ) -> MensajePuertaServidor {
     if denegacion.es_de_clave() {
-        // CONTRATO-S1-F2: los motivos de la 18b (sin formato, no es la vigente,
-        // sin clave en MAGI).
+        // La clave de la conexión dejó de valer (se rehízo, o MAGI ya no tiene
+        // ninguna): con el ritmo de los rechazos de clave, no como acción.
         rechazo_de_clave(
             estado,
-            MotivoRechazo::Rehecha,
-            "la clave de la conexión ya no es la de la ficha",
+            denegacion
+                .motivo_clave
+                .unwrap_or(MotivoRechazo::NoEsLaVigente),
             Some(&datos.identidad.prefijo_clave),
             datos.identidad.cliente,
         )
@@ -4374,7 +4466,7 @@ pub(super) async fn aplicar_gancho(
 mod pruebas {
     use super::*;
     use crate::agentes::salida::bloques_de_datos;
-    use crate::almacen::agentes::DestinoPermiso;
+    use crate::almacen::agentes::DestinoModo;
     use crate::escritorio::TipoHost;
     use crate::modelo::host_de_prueba;
     use serde_json::Value;
@@ -4425,6 +4517,9 @@ mod pruebas {
     const FUTURO: &str = "2026-12-05T20:00:00+00:00";
     const PASADO: &str = "2026-12-05T08:00:00+00:00";
 
+    /// La clave de las conexiones de estas pruebas.
+    const CLAVE: &str = "magi_ag_clave";
+
     fn host(id: i64, nombre: &str, etiquetas: &[&str]) -> Host {
         let mut host = host_de_prueba();
         host.id = id;
@@ -4437,45 +4532,33 @@ mod pruebas {
         host
     }
 
-    fn ficha(hash: &str) -> Agente {
-        Agente {
-            id: 1,
-            nombre: "claude".into(),
-            nota: String::new(),
-            clave_hash: hash.into(),
+    fn clave_vigente(clave: &str) -> ClaveAgentes {
+        ClaveAgentes {
+            clave_hash: claves::hash_de(clave),
             clave_prefijo: "magi_ag_xxxx".into(),
-            clave_cambiada_en: PASADO.into(),
-            creado_en: PASADO.into(),
-            retirado_en: None,
+            creada_en: PASADO.into(),
+            cambiada_en: PASADO.into(),
         }
     }
 
-    fn permiso(
-        nivel: NivelAgente,
-        sensibles: bool,
-        destinos: Vec<DestinoPermiso>,
-    ) -> PermisoAgente {
-        PermisoAgente {
-            id: 1,
-            agente_id: 1,
-            nivel,
-            sensibles,
+    fn modo_dado(id: i64, modo: ModoAgente, destinos: Vec<DestinoModo>) -> ModoDado {
+        ModoDado {
+            id,
+            modo,
             creado_en: PASADO.into(),
             caduca_en: FUTURO.into(),
             renovado_en: None,
-            retirado_en: None,
-            retirado_por: None,
+            quitado_en: None,
+            quitado_por: None,
             destinos,
         }
     }
 
-    fn lectura(permisos: Vec<PermisoAgente>, hosts: Vec<Host>) -> Lectura {
+    fn lectura(modos: Vec<ModoDado>, hosts: Vec<Host>) -> Lectura {
         Lectura {
-            clave: None,
-            modos: Vec::new(),
+            clave: Some(clave_vigente(CLAVE)),
+            modos,
             con_verificaciones: HashSet::new(),
-            ficha: Some(ficha(&claves::hash_de("magi_ag_clave"))),
-            permisos,
             hosts,
             grupos: Vec::new(),
             snippets: Vec::new(),
@@ -4489,7 +4572,7 @@ mod pruebas {
     ) -> Result<Admision, Denegacion> {
         evaluar(
             lectura,
-            &claves::hash_de("magi_ag_clave"),
+            &claves::hash_de(CLAVE),
             mensaje,
             &SeccionAgentes::default(),
             &[],
@@ -4522,9 +4605,49 @@ mod pruebas {
         }
     }
 
-    fn con_permiso_en_web(nivel: NivelAgente, sensibles: bool) -> Lectura {
+    fn ejecutar_con_sudo(host: &str, argv: &[&str]) -> MensajePuertaCliente {
+        MensajePuertaCliente::Ejecutar {
+            id: 1,
+            host: host.into(),
+            orden: None,
+            argv: Some(argv.iter().map(|a| (*a).to_string()).collect()),
+            sudo: true,
+            plazo_seg: None,
+        }
+    }
+
+    fn escribir(host: &str, ruta: &str) -> MensajePuertaCliente {
+        MensajePuertaCliente::EscribirFichero {
+            id: 1,
+            host: host.into(),
+            ruta: ruta.into(),
+            contenido: "x".into(),
+            crear: true,
+        }
+    }
+
+    fn accion(host: &str) -> MensajePuertaCliente {
+        MensajePuertaCliente::AccionServicio {
+            id: 1,
+            host: host.into(),
+            objetivo: "nginx.service".into(),
+            accion: "reiniciar".into(),
+        }
+    }
+
+    fn lanzar(nombre: &str, host: &str) -> MensajePuertaCliente {
+        MensajePuertaCliente::LanzarSnippet {
+            id: 1,
+            nombre: nombre.into(),
+            host: host.into(),
+            variables: Default::default(),
+        }
+    }
+
+    /// Un modo sobre web-01 (id 1); db-01 (id 2) no lo cubre nadie.
+    fn con_modo_en_web(modo: ModoAgente) -> Lectura {
         lectura(
-            vec![permiso(nivel, sensibles, vec![DestinoPermiso::Host(1)])],
+            vec![modo_dado(1, modo, vec![DestinoModo::Host(1)])],
             vec![host(1, "web-01", &[]), host(2, "db-01", &[])],
         )
     }
@@ -4532,57 +4655,76 @@ mod pruebas {
     // ------------------------------------------------------- evaluación
 
     #[test]
-    fn rehacer_la_clave_o_borrar_la_ficha_da_clave_no_valida() {
-        let mut l = con_permiso_en_web(NivelAgente::Mirar, false);
-        l.ficha = Some(ficha(&claves::hash_de("magi_ag_otra")));
+    fn rehacer_la_clave_o_no_tener_ninguna_da_clave_no_valida_con_su_motivo() {
+        // Se rehízo: la vigente es otra.
+        let mut l = con_modo_en_web(ModoAgente::Mirar);
+        l.clave = Some(clave_vigente("magi_ag_otra"));
+        for mensaje in [
+            leer_fichero("web-01", "/etc/hostname"),
+            MensajePuertaCliente::Hosts { id: 1 },
+            MensajePuertaCliente::Esperar { id: 1, peticion: 7 },
+        ] {
+            let denegacion = evaluar_con(&l, &mensaje).unwrap_err();
+            assert_eq!(denegacion.error.codigo, CodigoError::ClaveNoValida);
+            assert_eq!(denegacion.motivo_clave, Some(MotivoRechazo::NoEsLaVigente));
+            assert!(denegacion.es_de_clave());
+            // No dice nada del host ni del modo.
+            assert_eq!(denegacion.host_id, None);
+            assert_eq!(denegacion.modo, None);
+        }
+        // Sin fila (o con una ilegible, que el almacén lee como ninguna).
+        l.clave = None;
+        let denegacion = evaluar_con(&l, &MensajePuertaCliente::Hosts { id: 1 }).unwrap_err();
+        assert_eq!(denegacion.error.codigo, CodigoError::ClaveNoValida);
+        assert_eq!(denegacion.motivo_clave, Some(MotivoRechazo::SinClaveEnMagi));
+        // El mismo texto en los dos casos.
         assert_eq!(
-            codigo(evaluar_con(&l, &leer_fichero("web-01", "/etc/hostname"))),
-            CodigoError::ClaveNoValida
-        );
-        l.ficha = None;
-        assert_eq!(
-            codigo(evaluar_con(&l, &MensajePuertaCliente::Hosts { id: 1 })),
-            CodigoError::ClaveNoValida
+            denegacion.error.mensaje,
+            error_fijo(CodigoError::ClaveNoValida).mensaje
         );
     }
 
     #[test]
-    fn una_ficha_retirada_da_clave_no_valida() {
-        let mut l = con_permiso_en_web(NivelAgente::Mirar, false);
-        l.ficha.as_mut().unwrap().retirado_en = Some(AHORA.into());
-        assert_eq!(
-            codigo(evaluar_con(&l, &MensajePuertaCliente::Hosts { id: 1 })),
-            CodigoError::ClaveNoValida
-        );
-    }
-
-    #[test]
-    fn sin_permisos_vigentes_todo_da_sin_permiso() {
-        let mut l = con_permiso_en_web(NivelAgente::Shell, true);
-        l.permisos[0].retirado_en = Some(AHORA.into());
+    fn sin_modos_vigentes_todo_da_sin_permiso() {
+        let mut l = con_modo_en_web(ModoAgente::ConAprobacion);
+        l.modos[0].quitado_en = Some(AHORA.into());
+        l.modos[0].quitado_por = Some("usuario".into());
         for mensaje in [
             MensajePuertaCliente::Hosts { id: 1 },
             MensajePuertaCliente::Snippets { id: 1 },
             leer_fichero("web-01", "/etc/hostname"),
+            escribir("web-01", "/tmp/x"),
         ] {
-            assert_eq!(codigo(evaluar_con(&l, &mensaje)), CodigoError::SinPermiso);
+            let denegacion = evaluar_con(&l, &mensaje).unwrap_err();
+            assert_eq!(denegacion.error.codigo, CodigoError::SinPermiso);
+            assert!(!denegacion.es_de_clave());
         }
         // Caducado: lo mismo.
-        let mut l = con_permiso_en_web(NivelAgente::Shell, true);
-        l.permisos[0].caduca_en = PASADO.into();
+        let mut l = con_modo_en_web(ModoAgente::ConAprobacion);
+        l.modos[0].caduca_en = PASADO.into();
         assert_eq!(
             codigo(evaluar_con(&l, &MensajePuertaCliente::Hosts { id: 1 })),
+            CodigoError::SinPermiso
+        );
+        // Sin ningún modo, igual.
+        let l = lectura(Vec::new(), vec![host(1, "web-01", &[])]);
+        assert_eq!(
+            codigo(evaluar_con(&l, &leer_fichero("web-01", "/etc/hostname"))),
             CodigoError::SinPermiso
         );
     }
 
     #[test]
     fn un_host_que_no_se_ve_da_siempre_el_mismo_error_y_el_mismo_texto() {
-        let mut l = con_permiso_en_web(NivelAgente::Mirar, false);
+        let mut l = con_modo_en_web(ModoAgente::Mirar);
         l.hosts.push(host(3, "oculto-01", &["Sin-Agentes"]));
         let mut rdp = host(4, "escritorio-01", &[]);
         rdp.tipo = TipoHost::Rdp;
         l.hosts.push(rdp);
+        // Aunque un modo nombre al oculto y al RDP.
+        l.modos[0]
+            .destinos
+            .extend([DestinoModo::Host(3), DestinoModo::Host(4)]);
         let mut textos = Vec::new();
         // No existe, no está cubierto, lleva sin-agentes, no es ssh.
         for nombre in ["no-existe", "db-01", "oculto-01", "escritorio-01"] {
@@ -4599,12 +4741,12 @@ mod pruebas {
     }
 
     #[test]
-    fn un_permiso_de_etiqueta_cubre_el_host_pero_sin_agentes_gana() {
+    fn un_modo_de_etiqueta_cubre_el_host_pero_sin_agentes_gana() {
         let l = lectura(
-            vec![permiso(
-                NivelAgente::Mirar,
-                false,
-                vec![DestinoPermiso::Etiqueta("prod".into())],
+            vec![modo_dado(
+                1,
+                ModoAgente::Mirar,
+                vec![DestinoModo::Etiqueta("prod".into())],
             )],
             vec![
                 host(1, "web-01", &["prod"]),
@@ -4619,120 +4761,254 @@ mod pruebas {
     }
 
     #[test]
-    fn el_nivel_manda_con_mirar_solo_caben_lecturas() {
-        let l = con_permiso_en_web(NivelAgente::Mirar, false);
-        // Una orden de lectura cabe; una de shell no.
-        assert!(evaluar_con(&l, &ejecutar("web-01", "uptime")).is_ok());
-        let denegacion =
-            evaluar_con(&l, &ejecutar("web-01", "systemctl restart nginx")).unwrap_err();
-        assert_eq!(denegacion.error.codigo, CodigoError::NivelInsuficiente);
-        assert_eq!(denegacion.host_id, Some(1));
-        assert_eq!(denegacion.modo, Some(ModoAgente::Mirar));
-        assert!(denegacion.error.mensaje.contains("shell"));
-        for mensaje in [
-            MensajePuertaCliente::EscribirFichero {
-                id: 1,
-                host: "web-01".into(),
-                ruta: "/tmp/x".into(),
-                contenido: "x".into(),
-                crear: true,
-            },
-            MensajePuertaCliente::AccionServicio {
-                id: 1,
-                host: "web-01".into(),
-                objetivo: "nginx".into(),
-                accion: "restart".into(),
-            },
-            MensajePuertaCliente::LanzarSnippet {
-                id: 1,
-                nombre: "x".into(),
-                host: "web-01".into(),
-                variables: Default::default(),
-            },
-        ] {
+    fn todos_cubre_tambien_los_hosts_que_se_anaden_despues() {
+        let mut l = lectura(
+            vec![modo_dado(
+                1,
+                ModoAgente::ConAprobacion,
+                vec![DestinoModo::Todos],
+            )],
+            vec![host(1, "web-01", &[])],
+        );
+        assert!(evaluar_con(&l, &leer_fichero("web-01", "/etc/hostname")).is_ok());
+        assert_eq!(
+            codigo(evaluar_con(&l, &leer_fichero("nuevo-01", "/etc/hostname"))),
+            CodigoError::HostNoDisponible
+        );
+        // Llega un host nuevo: «todos» lo cubre sin tocar el modo.
+        l.hosts.push(host(2, "nuevo-01", &[]));
+        let admision = evaluar_con(&l, &escribir("nuevo-01", "/tmp/x")).unwrap();
+        assert_eq!(admision.modo, Some(ModoAgente::ConAprobacion));
+        assert!(admision.requisito.aprobacion);
+        // Pero no a uno con sin-agentes ni a uno que no es ssh.
+        l.hosts.push(host(3, "oculto-01", &["sin-agentes"]));
+        let mut vnc = host(4, "escritorio-01", &[]);
+        vnc.tipo = TipoHost::Vnc;
+        l.hosts.push(vnc);
+        for nombre in ["oculto-01", "escritorio-01"] {
             assert_eq!(
-                codigo(evaluar_con(&l, &mensaje)),
-                CodigoError::NivelInsuficiente
+                codigo(evaluar_con(&l, &leer_fichero(nombre, "/etc/hostname"))),
+                CodigoError::HostNoDisponible,
+                "{nombre}"
             );
         }
-        // Operar no basta para una orden libre; shell sí.
-        let l = con_permiso_en_web(NivelAgente::Operar, false);
-        assert_eq!(
-            codigo(evaluar_con(
-                &l,
-                &ejecutar("web-01", "systemctl restart nginx")
-            )),
-            CodigoError::NivelInsuficiente
-        );
-        let l = con_permiso_en_web(NivelAgente::Shell, false);
-        let admision = evaluar_con(&l, &ejecutar("web-01", "systemctl restart nginx")).unwrap();
-        assert!(admision.requisito.aprobacion);
     }
 
     #[test]
-    fn las_rutas_sensibles_y_protegidas_se_deniegan_con_su_codigo() {
-        let l = con_permiso_en_web(NivelAgente::Operar, false);
-        assert_eq!(
-            codigo(evaluar_con(
-                &l,
-                &leer_fichero("web-01", "/home/usuario/.env")
-            )),
-            CodigoError::FicheroSensible
+    fn mirar_por_grupo_y_con_aprobacion_en_un_host_manda_el_mayor() {
+        // El AC del checklist: mirar en el grupo «produccion» y con aprobación
+        // en web-01: escribir en web-01 queda pendiente; en db-01,
+        // nivel_insuficiente.
+        let mut web = host(1, "web-01", &[]);
+        web.grupo_id = Some(7);
+        let mut db = host(2, "db-01", &[]);
+        db.grupo_id = Some(7);
+        let l = lectura(
+            vec![
+                modo_dado(1, ModoAgente::Mirar, vec![DestinoModo::Grupo(7)]),
+                modo_dado(2, ModoAgente::ConAprobacion, vec![DestinoModo::Host(1)]),
+            ],
+            vec![web, db],
         );
-        assert_eq!(
-            codigo(evaluar_con(
-                &l,
-                &leer_fichero("web-01", "~/.ssh/id_ed25519")
-            )),
-            CodigoError::FicheroSensible
+        let admision = evaluar_con(&l, &escribir("web-01", "/srv/app/config.yml")).unwrap();
+        assert_eq!(admision.modo, Some(ModoAgente::ConAprobacion));
+        assert_eq!(admision.clase, Clase::Cambio);
+        assert!(admision.requisito.aprobacion);
+        assert!(admision.va_al_ciclo_de_peticiones());
+        let denegacion = evaluar_con(&l, &escribir("db-01", "/srv/app/config.yml")).unwrap_err();
+        assert_eq!(denegacion.error.codigo, CodigoError::NivelInsuficiente);
+        assert_eq!(denegacion.host_id, Some(2));
+        assert_eq!(denegacion.modo, Some(ModoAgente::Mirar));
+        assert!(denegacion.error.mensaje.contains("«mirar»"));
+        assert!(denegacion.error.mensaje.contains("«con aprobación»"));
+        // En db-01 se lee sin preguntar.
+        let lectura_db = evaluar_con(&l, &leer_fichero("db-01", "/etc/hostname")).unwrap();
+        assert!(!lectura_db.requisito.aprobacion);
+        assert!(!lectura_db.va_al_ciclo_de_peticiones());
+    }
+
+    #[test]
+    fn con_mirar_solo_caben_lecturas() {
+        let l = con_modo_en_web(ModoAgente::Mirar);
+        // Una orden de lectura cabe, sin aprobación; una libre no.
+        let uptime = evaluar_con(&l, &ejecutar("web-01", "uptime")).unwrap();
+        assert_eq!(uptime.clase, Clase::Lectura);
+        assert!(!uptime.requisito.aprobacion);
+        assert!(!uptime.va_al_ciclo_de_peticiones());
+        for mensaje in [
+            ejecutar("web-01", "systemctl restart nginx"),
+            ejecutar_con_sudo("web-01", &["systemctl", "restart", "nginx"]),
+            escribir("web-01", "/tmp/x"),
+            accion("web-01"),
+            lanzar("cualquiera", "web-01"),
+        ] {
+            let denegacion = evaluar_con(&l, &mensaje).unwrap_err();
+            assert_eq!(
+                denegacion.error.codigo,
+                CodigoError::NivelInsuficiente,
+                "{mensaje:?}"
+            );
+            assert_eq!(denegacion.host_id, Some(1));
+            assert_eq!(denegacion.modo, Some(ModoAgente::Mirar));
+        }
+        // Las herramientas de lectura, sin aprobación.
+        for mensaje in [
+            leer_fichero("web-01", "/etc/hostname"),
+            MensajePuertaCliente::EstadoHost {
+                id: 1,
+                host: "web-01".into(),
+            },
+            MensajePuertaCliente::ListarDirectorio {
+                id: 1,
+                host: "web-01".into(),
+                ruta: "/etc".into(),
+            },
+        ] {
+            let admision = evaluar_con(&l, &mensaje).unwrap();
+            assert_eq!(
+                admision.requisito,
+                modos::Requisito::default(),
+                "{mensaje:?}"
+            );
+            assert!(!admision.sensibles);
+        }
+    }
+
+    #[test]
+    fn con_aprobacion_todo_lo_que_no_es_leer_pide_aprobacion() {
+        let mut l = con_modo_en_web(ModoAgente::ConAprobacion);
+        l.snippets = vec![snippet(
+            "estado",
+            "uptime",
+            false,
+            vec![crate::snippets::Destino::Host {
+                id: 1,
+                nombre: "web-01".into(),
+            }],
+        )];
+        // Leer, sin preguntar.
+        let uptime = evaluar_con(&l, &ejecutar("web-01", "uptime")).unwrap();
+        assert!(!uptime.requisito.aprobacion);
+        assert!(!uptime.va_al_ciclo_de_peticiones());
+        let hostname = evaluar_con(&l, &leer_fichero("web-01", "/etc/hostname")).unwrap();
+        assert!(!hostname.requisito.aprobacion);
+        // Sin aprobación no hay sensibles: si la ruta real lo es, se deniega.
+        assert!(!hostname.sensibles);
+        // Todo lo demás, con Ctrl+K: órdenes, sudo, escrituras, servicios y
+        // también un snippet no crítico (D510).
+        for (mensaje, clase) in [
+            (ejecutar("web-01", "systemctl restart nginx"), Clase::Cambio),
+            (
+                ejecutar_con_sudo("web-01", &["systemctl", "restart", "nginx"]),
+                Clase::Sudo,
+            ),
+            (escribir("web-01", "/tmp/x"), Clase::Cambio),
+            (accion("web-01"), Clase::Cambio),
+            (lanzar("estado", "web-01"), Clase::Cambio),
+        ] {
+            let admision = evaluar_con(&l, &mensaje).unwrap();
+            assert_eq!(admision.clase, clase, "{mensaje:?}");
+            assert_eq!(
+                admision.requisito,
+                modos::Requisito {
+                    aprobacion: true,
+                    libre: false,
+                    sudo_libre: false,
+                },
+                "{mensaje:?}"
+            );
+            assert!(admision.va_al_ciclo_de_peticiones(), "{mensaje:?}");
+            assert_eq!(admision.modo, Some(ModoAgente::ConAprobacion));
+        }
+        // La escritura aprobada puede tocar un sensible (con su diff).
+        let escritura = evaluar_con(&l, &escribir("web-01", "/tmp/x")).unwrap();
+        assert!(escritura.sensibles);
+    }
+
+    #[test]
+    fn un_modo_libre_cuenta_como_con_aprobacion_hasta_la_via_libre() {
+        // CONTRATO-S2-LIBRE: en el Sprint 1 la vía libre está suspendida en
+        // todos los hosts.
+        let mut l = con_modo_en_web(ModoAgente::Libre);
+        for mensaje in [
+            ejecutar("web-01", "systemctl restart nginx"),
+            escribir("web-01", "/tmp/x"),
+            ejecutar_con_sudo("web-01", &["true"]),
+        ] {
+            let admision = evaluar_con(&l, &mensaje).unwrap();
+            assert_eq!(admision.modo, Some(ModoAgente::ConAprobacion));
+            assert!(admision.requisito.aprobacion);
+            assert!(!admision.requisito.libre);
+            assert!(!admision.requisito.sudo_libre);
+        }
+        let sensible = evaluar_con(&l, &leer_fichero("web-01", "/home/usuario/.env")).unwrap();
+        assert!(
+            sensible.requisito.aprobacion,
+            "un sensible sigue pidiendo aprobación"
         );
-        assert_eq!(
-            codigo(evaluar_con(
-                &l,
-                &MensajePuertaCliente::EscribirFichero {
-                    id: 1,
-                    host: "web-01".into(),
-                    ruta: "/home/usuario/.ssh/authorized_keys".into(),
-                    contenido: "x".into(),
-                    crear: false,
-                }
-            )),
-            CodigoError::RutaProtegida
-        );
-        // /etc/passwd se lee (protegida, no sensible) pero no se escribe.
-        assert!(evaluar_con(&l, &leer_fichero("web-01", "/etc/passwd")).is_ok());
-        assert_eq!(
-            codigo(evaluar_con(
-                &l,
-                &MensajePuertaCliente::EscribirFichero {
-                    id: 1,
-                    host: "web-01".into(),
-                    ruta: "/etc/passwd".into(),
-                    contenido: "x".into(),
-                    crear: false,
-                }
-            )),
-            CodigoError::RutaProtegida
-        );
-        // Con «sensibles» se lee lo sensible, pero lo protegido no se escribe.
-        let l = con_permiso_en_web(NivelAgente::Operar, true);
-        assert!(evaluar_con(&l, &leer_fichero("web-01", "/home/usuario/.env")).is_ok());
-        assert_eq!(
-            codigo(evaluar_con(
-                &l,
-                &MensajePuertaCliente::EscribirFichero {
-                    id: 1,
-                    host: "web-01".into(),
-                    ruta: "/etc/sudoers.d/agente".into(),
-                    contenido: "x".into(),
-                    crear: true,
-                }
-            )),
-            CodigoError::RutaProtegida
-        );
+        // `hosts` lo enseña como con aprobación.
+        let respuesta = respuesta_hosts(&l, AHORA, 64);
+        assert_eq!(respuesta.datos["hosts"][0]["modo"], "con_aprobacion");
+        // Con verificaciones previas, igual (D515).
+        l.con_verificaciones.insert(1);
+        let admision = evaluar_con(&l, &escribir("web-01", "/tmp/x")).unwrap();
+        assert_eq!(admision.modo, Some(ModoAgente::ConAprobacion));
+    }
+
+    #[test]
+    fn las_rutas_protegidas_no_se_escriben_en_ningun_modo() {
+        for modo in [
+            ModoAgente::Mirar,
+            ModoAgente::ConAprobacion,
+            ModoAgente::Libre,
+        ] {
+            let l = con_modo_en_web(modo);
+            for ruta in [
+                "/home/usuario/.ssh/authorized_keys",
+                "/etc/passwd",
+                "/etc/sudoers.d/agente",
+                "~/.ssh//authorized_keys",
+                "//etc//sudoers",
+                "/etc/./sudoers.d//agente",
+            ] {
+                let denegacion = evaluar_con(&l, &escribir("web-01", ruta)).unwrap_err();
+                assert_eq!(
+                    denegacion.error.codigo,
+                    CodigoError::RutaProtegida,
+                    "{modo:?} {ruta}"
+                );
+                assert!(denegacion.error.mensaje.contains("en ningún modo"));
+            }
+            // /etc/passwd se lee (protegida, no sensible).
+            assert!(
+                evaluar_con(&l, &leer_fichero("web-01", "/etc/passwd")).is_ok(),
+                "{modo:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn los_sensibles_los_decide_el_modo() {
+        // mirar: ni se leen ni se escriben.
+        let l = con_modo_en_web(ModoAgente::Mirar);
+        for mensaje in [
+            leer_fichero("web-01", "/home/usuario/.env"),
+            leer_fichero("web-01", "~/.ssh/id_ed25519"),
+            escribir("web-01", "/home/usuario/.env"),
+        ] {
+            let denegacion = evaluar_con(&l, &mensaje).unwrap_err();
+            assert_eq!(
+                denegacion.error.codigo,
+                CodigoError::FicheroSensible,
+                "{mensaje:?}"
+            );
+            assert_eq!(denegacion.modo, Some(ModoAgente::Mirar));
+            assert!(denegacion.error.mensaje.contains("«mirar»"));
+            assert!(denegacion.error.mensaje.contains("«con aprobación»"));
+        }
         // Listar un directorio sensible sí se puede.
         assert!(evaluar_con(
-            &con_permiso_en_web(NivelAgente::Mirar, false),
+            &l,
             &MensajePuertaCliente::ListarDirectorio {
                 id: 1,
                 host: "web-01".into(),
@@ -4740,11 +5016,26 @@ mod pruebas {
             }
         )
         .is_ok());
+
+        // con aprobación: leer uno pide aprobación (con la ruta), y lo aprobado
+        // se lee con los sensibles permitidos; escribirlo va con su diff.
+        let l = con_modo_en_web(ModoAgente::ConAprobacion);
+        let leer = evaluar_con(&l, &leer_fichero("web-01", "/home/usuario/.env")).unwrap();
+        assert_eq!(leer.clase, Clase::Sensible);
+        assert!(leer.requisito.aprobacion);
+        assert!(leer.sensibles);
+        assert!(leer.va_al_ciclo_de_peticiones());
+        assert_eq!(leer.ruta.as_deref(), Some("/home/usuario/.env"));
+        assert_eq!(leer.tope_kib, 256);
+        let escritura = evaluar_con(&l, &escribir("web-01", "/home/usuario/.env")).unwrap();
+        assert_eq!(escritura.clase, Clase::Cambio);
+        assert!(escritura.requisito.aprobacion);
+        assert!(escritura.sensibles);
     }
 
     #[test]
     fn las_barras_repetidas_y_los_puntos_no_esconden_una_ruta_sensible() {
-        let l = con_permiso_en_web(NivelAgente::Operar, false);
+        let l = con_modo_en_web(ModoAgente::Mirar);
         for ruta in [
             "//home/usuario//.env",
             "/home/usuario/./.env",
@@ -4758,33 +5049,22 @@ mod pruebas {
                 "{ruta}"
             );
         }
-        let escribir = |ruta: &str| MensajePuertaCliente::EscribirFichero {
-            id: 1,
-            host: "web-01".into(),
-            ruta: ruta.into(),
-            contenido: "x".into(),
-            crear: true,
-        };
-        for ruta in [
-            "//etc//sudoers",
-            "/etc/./sudoers.d//agente",
-            "~/.ssh//authorized_keys",
-        ] {
-            assert_eq!(
-                codigo(evaluar_con(&l, &escribir(ruta))),
-                CodigoError::RutaProtegida,
-                "{ruta}"
-            );
+        // Y en con aprobación, piden aprobación.
+        let l = con_modo_en_web(ModoAgente::ConAprobacion);
+        for ruta in ["//home/usuario//.env", "~/./.env", "/etc//shadow"] {
+            let admision = evaluar_con(&l, &leer_fichero("web-01", ruta)).unwrap();
+            assert_eq!(admision.clase, Clase::Sensible, "{ruta}");
+            assert!(admision.requisito.aprobacion, "{ruta}");
         }
     }
 
     #[test]
     fn los_patrones_de_avisar_de_la_configuracion_tambien_son_sensibles() {
-        let l = con_permiso_en_web(NivelAgente::Mirar, false);
+        let l = con_modo_en_web(ModoAgente::Mirar);
         let patrones = vec!["*.secreto".to_string()];
         let resultado = evaluar(
             &l,
-            &claves::hash_de("magi_ag_clave"),
+            &claves::hash_de(CLAVE),
             &leer_fichero("web-01", "/srv/app/datos.secreto"),
             &SeccionAgentes::default(),
             &patrones,
@@ -4795,19 +5075,26 @@ mod pruebas {
 
     #[test]
     fn una_ruta_mal_formada_es_peticion_invalida() {
-        let l = con_permiso_en_web(NivelAgente::Mirar, false);
-        for ruta in ["relativa/x", "/etc/../shadow", "", "/a\0b"] {
-            assert_eq!(
-                codigo(evaluar_con(&l, &leer_fichero("web-01", ruta))),
-                CodigoError::PeticionInvalida,
-                "{ruta:?}"
-            );
+        for modo in [ModoAgente::Mirar, ModoAgente::ConAprobacion] {
+            let l = con_modo_en_web(modo);
+            for ruta in ["relativa/x", "/etc/../shadow", "", "/a\0b"] {
+                assert_eq!(
+                    codigo(evaluar_con(&l, &leer_fichero("web-01", ruta))),
+                    CodigoError::PeticionInvalida,
+                    "{ruta:?}"
+                );
+                assert_eq!(
+                    codigo(evaluar_con(&l, &escribir("web-01", ruta))),
+                    CodigoError::PeticionInvalida,
+                    "{ruta:?}"
+                );
+            }
         }
     }
 
     #[test]
     fn el_tope_de_lectura_fuera_de_rango_es_demasiado_grande() {
-        let l = con_permiso_en_web(NivelAgente::Mirar, false);
+        let l = con_modo_en_web(ModoAgente::Mirar);
         let con_tope = |tope| MensajePuertaCliente::LeerFichero {
             id: 1,
             host: "web-01".into(),
@@ -4828,7 +5115,7 @@ mod pruebas {
 
     #[test]
     fn los_argumentos_de_ejecutar_y_logs_se_validan() {
-        let l = con_permiso_en_web(NivelAgente::Shell, false);
+        let l = con_modo_en_web(ModoAgente::ConAprobacion);
         let ejecutar_con = |orden: Option<&str>, argv: Option<Vec<&str>>, sudo, plazo_seg| {
             MensajePuertaCliente::Ejecutar {
                 id: 1,
@@ -4915,7 +5202,7 @@ mod pruebas {
 
     #[test]
     fn escribir_mas_de_1_mib_es_demasiado_grande() {
-        let l = con_permiso_en_web(NivelAgente::Operar, false);
+        let l = con_modo_en_web(ModoAgente::ConAprobacion);
         let escribir = |contenido: String| MensajePuertaCliente::EscribirFichero {
             id: 1,
             host: "web-01".into(),
@@ -4934,23 +5221,15 @@ mod pruebas {
     }
 
     #[test]
-    fn lanzar_un_snippet_que_no_existe_es_no_existe_y_despues_del_nivel() {
-        let mensaje = MensajePuertaCliente::LanzarSnippet {
-            id: 1,
-            nombre: "reiniciar".into(),
-            host: "web-01".into(),
-            variables: Default::default(),
-        };
+    fn lanzar_un_snippet_que_no_existe_es_no_existe_y_despues_del_modo() {
+        let mensaje = lanzar("reiniciar", "web-01");
         assert_eq!(
-            codigo(evaluar_con(
-                &con_permiso_en_web(NivelAgente::Mirar, false),
-                &mensaje
-            )),
+            codigo(evaluar_con(&con_modo_en_web(ModoAgente::Mirar), &mensaje)),
             CodigoError::NivelInsuficiente
         );
         assert_eq!(
             codigo(evaluar_con(
-                &con_permiso_en_web(NivelAgente::Operar, false),
+                &con_modo_en_web(ModoAgente::ConAprobacion),
                 &mensaje
             )),
             CodigoError::NoExiste
@@ -4958,12 +5237,12 @@ mod pruebas {
     }
 
     #[test]
-    fn esperar_y_cancelar_solo_piden_una_ficha_valida() {
-        let mut l = con_permiso_en_web(NivelAgente::Mirar, false);
-        l.permisos.clear();
+    fn esperar_y_cancelar_solo_piden_la_clave_vigente() {
+        let mut l = con_modo_en_web(ModoAgente::Mirar);
+        l.modos.clear();
         let admision = evaluar_con(&l, &MensajePuertaCliente::Esperar { id: 1, peticion: 7 });
         assert!(admision.is_ok());
-        l.ficha = None;
+        l.clave = None;
         assert_eq!(
             codigo(evaluar_con(
                 &l,
@@ -4973,11 +5252,27 @@ mod pruebas {
         );
     }
 
+    #[test]
+    fn el_mensaje_de_un_modo_que_no_es_mirar_dice_el_modo_que_tiene() {
+        let error = error_de_modo(CodigoError::NivelInsuficiente, ModoAgente::ConAprobacion);
+        assert_eq!(error.codigo, CodigoError::NivelInsuficiente);
+        assert!(
+            error.mensaje.contains("«con aprobación»"),
+            "{}",
+            error.mensaje
+        );
+        assert!(!error.mensaje.contains("«mirar»"), "{}", error.mensaje);
+        assert_eq!(
+            error_de_modo(CodigoError::NivelInsuficiente, ModoAgente::Mirar).mensaje,
+            error_fijo(CodigoError::NivelInsuficiente).mensaje
+        );
+    }
+
     // ------------------------------------------------------ hosts y snippets
 
     #[test]
     fn hosts_solo_lista_lo_cubierto_y_sin_datos_de_inventario() {
-        let mut l = con_permiso_en_web(NivelAgente::Operar, true);
+        let mut l = con_modo_en_web(ModoAgente::ConAprobacion);
         l.hosts.push(host(5, "oculto-01", &["sin-agentes"]));
         l.hosts[0].grupo_nombre = Some("produccion".into());
         l.hosts[0].etiquetas = vec!["web".into(), "prod".into()];
@@ -4996,12 +5291,14 @@ mod pruebas {
         assert_eq!(respuesta.datos["hosts"][0]["nombre"], "web-01");
         assert_eq!(respuesta.datos["hosts"][0]["grupo"], "produccion");
         assert_eq!(respuesta.datos["hosts"][0]["estado"], "ok");
-        assert_eq!(respuesta.datos["hosts"][0]["nivel"], "operar");
-        assert_eq!(respuesta.datos["hosts"][0]["sensibles"], true);
+        assert_eq!(respuesta.datos["hosts"][0]["modo"], "con_aprobacion");
         assert_eq!(
             respuesta.datos["hosts"][0]["ultimo_sondeo"],
             "2026-12-05T11:59:00+00:00"
         );
+        // Ni nivel ni sensibles: eso era de la F18.
+        assert!(respuesta.datos["hosts"][0].get("nivel").is_none());
+        assert!(respuesta.datos["hosts"][0].get("sensibles").is_none());
         for secreto in [
             "192.0.2.10",
             "usuario",
@@ -5021,6 +5318,7 @@ mod pruebas {
         assert!(bloques[0].apertura.starts_with("⟦datos de inventario: "));
         assert!(respuesta.texto.ends_with(bloques[0].cierre));
         assert!(respuesta.texto.contains("web-01 · grupo produccion"));
+        assert!(respuesta.texto.contains("modo con_aprobacion"));
         assert_eq!(respuesta.bytes_devueltos, respuesta.texto.len());
     }
 
@@ -5050,7 +5348,7 @@ mod pruebas {
     #[test]
     fn snippets_nunca_nombra_hosts_que_el_agente_no_ve() {
         use crate::snippets::Destino;
-        let mut l = con_permiso_en_web(NivelAgente::Operar, false);
+        let mut l = con_modo_en_web(ModoAgente::ConAprobacion);
         l.hosts.push(host(3, "web-02", &["prod"]));
         l.hosts.push(host(4, "oculto-01", &["prod", "sin-agentes"]));
         l.snippets = vec![
@@ -5090,7 +5388,7 @@ mod pruebas {
         assert_eq!(primero["critico"], true);
         assert_eq!(primero["variables"][0]["nombre"], "subdir");
         assert_eq!(primero["variables"][0]["defecto"], "tmp");
-        // El permiso solo cubre web-01: web-02 y oculto-01 no se nombran.
+        // El modo solo cubre web-01: web-02 y oculto-01 no se nombran.
         assert_eq!(primero["hosts"], json!(["web-01"]));
         assert_eq!(primero["hosts_operables"], json!(["web-01"]));
         for ajeno in ["web-02", "oculto-01", "db-01", "solo-lo-oculto", "rm -rf"] {
@@ -5108,7 +5406,7 @@ mod pruebas {
     fn los_datos_de_hosts_y_snippets_no_llevan_escapes_invisibles_ni_secretos() {
         use crate::snippets::Destino;
         let secreto = format!("ghp_{}", "a".repeat(36));
-        let mut l = con_permiso_en_web(NivelAgente::Operar, false);
+        let mut l = con_modo_en_web(ModoAgente::ConAprobacion);
         l.hosts[0].nombre = "web\u{202e}-01\u{200b}".to_string();
         l.hosts[0].grupo_nombre = Some("prod\u{1b}[31m DB_PASSWORD=hunter2hunter2".into());
         l.hosts[0].etiquetas = vec!["a\u{e0041}b".into(), format!("t-{secreto}")];
@@ -5169,7 +5467,7 @@ mod pruebas {
     #[test]
     fn lanzar_un_snippet_de_otros_hosts_da_lo_mismo_que_uno_que_no_existe() {
         use crate::snippets::Destino;
-        let mut l = con_permiso_en_web(NivelAgente::Operar, false);
+        let mut l = con_modo_en_web(ModoAgente::ConAprobacion);
         l.snippets = vec![
             // Crítico y solo de db-01: el agente solo cubre web-01.
             snippet(
@@ -5191,12 +5489,6 @@ mod pruebas {
                 }],
             ),
         ];
-        let lanzar = |nombre: &str, host: &str| MensajePuertaCliente::LanzarSnippet {
-            id: 1,
-            nombre: nombre.into(),
-            host: host.into(),
-            variables: Default::default(),
-        };
         let ajeno = evaluar_con(&l, &lanzar("borrar-db-prod", "web-01")).unwrap_err();
         let inexistente = evaluar_con(&l, &lanzar("no-existe-nada", "web-01")).unwrap_err();
         assert_eq!(ajeno.error.codigo, CodigoError::NoExiste);
@@ -5212,7 +5504,7 @@ mod pruebas {
             CodigoError::HostNoDisponible
         );
         // Un destino por etiqueta o por grupo también cuenta.
-        let mut l = con_permiso_en_web(NivelAgente::Operar, false);
+        let mut l = con_modo_en_web(ModoAgente::ConAprobacion);
         l.hosts[0].etiquetas = vec!["web".into()];
         l.snippets = vec![snippet(
             "por-etiqueta",
@@ -5226,7 +5518,7 @@ mod pruebas {
     #[test]
     fn snippets_con_mirar_se_listan_pero_sin_hosts_operables() {
         use crate::snippets::Destino;
-        let mut l = con_permiso_en_web(NivelAgente::Mirar, false);
+        let mut l = con_modo_en_web(ModoAgente::Mirar);
         l.snippets = vec![snippet(
             "estado",
             "uptime",
@@ -5239,6 +5531,7 @@ mod pruebas {
         let respuesta = respuesta_snippets(&l, AHORA, 64);
         assert_eq!(respuesta.datos["snippets"][0]["hosts"], json!(["web-01"]));
         assert_eq!(respuesta.datos["snippets"][0]["hosts_operables"], json!([]));
+        assert!(respuesta.texto.contains("pide el modo con aprobación"));
     }
 
     // ---------------------------------------------------------- REGISTRO
@@ -5483,11 +5776,7 @@ mod pruebas {
             None
         );
         // Cada motivo tiene su ranura: el ruido de uno no tapa a los demás.
-        for motivo in [
-            MotivoRechazo::Desconocida,
-            MotivoRechazo::Retirada,
-            MotivoRechazo::Rehecha,
-        ] {
+        for motivo in [MotivoRechazo::NoEsLaVigente, MotivoRechazo::SinClaveEnMagi] {
             assert_eq!(
                 ritmo.rechazo(motivo, segundos(5), minuto),
                 Some(0),
@@ -6012,25 +6301,26 @@ mod pruebas {
     }
 
     #[test]
-    fn un_buscador_de_fichas_compara_con_todas() {
-        let fichas = vec![
-            Agente {
-                id: 1,
-                nombre: "a".into(),
-                ..ficha(&claves::hash_de("uno"))
-            },
-            Agente {
-                id: 2,
-                nombre: "b".into(),
-                ..ficha(&claves::hash_de("dos"))
-            },
+    fn cada_motivo_de_rechazo_tiene_su_ranura_y_su_texto() {
+        let motivos = [
+            MotivoRechazo::SinFormato,
+            MotivoRechazo::NoEsLaVigente,
+            MotivoRechazo::SinClaveEnMagi,
         ];
+        let mut indices: Vec<usize> = motivos.iter().map(|m| m.indice()).collect();
+        indices.sort_unstable();
+        indices.dedup();
+        assert_eq!(indices, (0..MotivoRechazo::CUANTOS).collect::<Vec<_>>());
+        for motivo in motivos {
+            // Ni la clave ni un separador de REGISTRO en el texto.
+            assert!(!motivo.texto().contains('·'), "{motivo:?}");
+            assert!(!motivo.texto().contains("magi_ag_"), "{motivo:?}");
+        }
         assert_eq!(
-            buscar_ficha(&fichas, &claves::hash_de("dos")).unwrap().id,
-            2
+            MotivoRechazo::de_clave(Some(&clave_vigente("magi_ag_x"))),
+            MotivoRechazo::NoEsLaVigente
         );
-        assert!(buscar_ficha(&fichas, &claves::hash_de("tres")).is_none());
-        assert!(buscar_ficha(&[], "x").is_none());
+        assert_eq!(MotivoRechazo::de_clave(None), MotivoRechazo::SinClaveEnMagi);
     }
 
     #[test]
@@ -6039,11 +6329,39 @@ mod pruebas {
             CodigoError::ClaveNoValida,
             CodigoError::SinPermiso,
             CodigoError::HostNoDisponible,
+            CodigoError::NivelInsuficiente,
+            CodigoError::FicheroSensible,
         ] {
             let error = error_fijo(codigo);
             assert_eq!(error.codigo, codigo);
             assert!(error.mensaje.len() > 30, "{}", error.mensaje);
+            assert_ne!(
+                error.mensaje, "No se pudo atender la petición.",
+                "{codigo:?}"
+            );
+            // Los mensajes de la 18b hablan de modos, no de fichas, permisos ni
+            // niveles.
+            for viejo in ["ficha", "permiso vigente", "el nivel", "«sensibles»"] {
+                assert!(
+                    !error.mensaje.contains(viejo),
+                    "{codigo:?}: {}",
+                    error.mensaje
+                );
+            }
         }
+        // §5.2: lo que dice cada uno.
+        assert!(error_fijo(CodigoError::ClaveNoValida)
+            .mensaje
+            .contains("La clave de agentes cambió"));
+        assert!(error_fijo(CodigoError::SinPermiso)
+            .mensaje
+            .contains("No tienes ningún modo"));
+        assert!(error_fijo(CodigoError::NivelInsuficiente)
+            .mensaje
+            .contains("El modo de este host es «mirar»"));
+        assert!(error_fijo(CodigoError::FicheroSensible)
+            .mensaje
+            .starts_with("Fichero sensible"));
     }
 
     #[test]

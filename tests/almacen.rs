@@ -203,6 +203,7 @@ fn migracion_desde_la_uno_tres_recibe_los_ajustes_de_terminal() {
         .unwrap();
     assert_eq!(version, 13);
     assert_eq!(version, magi::almacen::migraciones::VERSION_BD);
+    comprobar_agentes_de_la_18b(&almacen);
     let leido = almacen.obtener_host(host).unwrap();
     assert!(leido.reconectar);
     assert!(!leido.tmux_persistente);
@@ -240,6 +241,7 @@ fn migracion_once_crea_la_tabla_de_fichas_y_la_columna_del_host() {
         .unwrap();
     assert_eq!(version, 13);
     assert_eq!(version, magi::almacen::migraciones::VERSION_BD);
+    comprobar_agentes_de_la_18b(&almacen);
     let columnas: Vec<String> = almacen
         .conexion()
         .prepare("SELECT name FROM pragma_table_info('SESIONES_PERSISTENTES')")
@@ -296,6 +298,44 @@ fn indices_de(almacen: &Almacen, tabla: &str) -> Vec<String> {
         .unwrap()
         .collect::<rusqlite::Result<Vec<String>>>()
         .unwrap()
+}
+
+/// Tras las migraciones, la base tiene las tres tablas de agentes de la Fase
+/// 18b (vacías y sin columnas de sincronización) y ningún resto de las de la
+/// Fase 18, y no anota `agentes_migrados` (no había fichas ni permisos).
+fn comprobar_agentes_de_la_18b(almacen: &Almacen) {
+    for tabla in ["AGENTES", "PERMISOS_AGENTE", "PERMISO_DESTINOS"] {
+        assert!(
+            columnas_de(almacen, tabla).is_empty(),
+            "{tabla} es de la Fase 18 y la quita la migración 13"
+        );
+    }
+    for tabla in ["CLAVE_AGENTES", "MODOS_AGENTES", "MODO_DESTINOS"] {
+        let columnas = columnas_de(almacen, tabla);
+        assert!(!columnas.is_empty(), "falta {tabla}");
+        assert!(
+            !columnas
+                .iter()
+                .any(|c| ["uuid", "version", "vector"].contains(&c.as_str())),
+            "{tabla} es propia del equipo: {columnas:?}"
+        );
+        let filas: i64 = almacen
+            .conexion()
+            .query_row(&format!("SELECT COUNT(*) FROM {tabla}"), [], |fila| {
+                fila.get(0)
+            })
+            .unwrap();
+        assert_eq!(filas, 0, "{tabla} nace vacía");
+    }
+    let migrados: i64 = almacen
+        .conexion()
+        .query_row(
+            "SELECT COUNT(*) FROM REGISTRO WHERE tipo = 'agentes_migrados'",
+            [],
+            |fila| fila.get(0),
+        )
+        .unwrap();
+    assert_eq!(migrados, 0, "no había nada que retirar");
 }
 
 /// Una base de la 1.6 (user_version 11) recibe las migraciones 12 y 13 al
@@ -412,6 +452,8 @@ fn migraciones_doce_y_trece_dejan_las_tablas_de_agentes_de_la_fase_18b() {
         .unwrap();
     assert_eq!(migrados, 0, "no había nada que retirar");
 
+    comprobar_agentes_de_la_18b(&almacen);
+
     // La segunda apertura la encuentra aplicada y no cambia nada.
     almacen.cerrar().unwrap();
     let otra_vez = magi::almacen::abrir(&ruta).unwrap();
@@ -420,6 +462,104 @@ fn migraciones_doce_y_trece_dejan_las_tablas_de_agentes_de_la_fase_18b() {
         .query_row("PRAGMA user_version", [], |fila| fila.get(0))
         .unwrap();
     assert_eq!(version, 13);
+}
+
+/// Una base en 12 sin las tablas de agentes de la Fase 18 (tocada a mano o a
+/// medio deshacer) se abre igual: el recuento de la 13 da cero, no anota nada
+/// y la base queda en 13, también en la apertura siguiente.
+#[test]
+fn una_base_en_la_doce_sin_las_tablas_de_la_fase_18_se_abre_y_queda_en_la_trece() {
+    let dir = tempfile::tempdir().unwrap();
+    let ruta = dir.path().join("magi.db");
+    let host;
+    {
+        let almacen = magi::almacen::abrir(&ruta).unwrap();
+        host = almacen.crear_host(&datos("viejo"), Origen::Manual).unwrap();
+        dejar_como_la_version_once(almacen.conexion());
+        almacen
+            .conexion()
+            .pragma_update(None, "user_version", 12)
+            .unwrap();
+        almacen.cerrar().unwrap();
+    }
+    for apertura in 0..2 {
+        let almacen = magi::almacen::abrir(&ruta)
+            .unwrap_or_else(|error| panic!("apertura {apertura}: {error:#}"));
+        let version: i64 = almacen
+            .conexion()
+            .query_row("PRAGMA user_version", [], |fila| fila.get(0))
+            .unwrap();
+        assert_eq!(
+            version,
+            magi::almacen::migraciones::VERSION_BD,
+            "apertura {apertura}"
+        );
+        comprobar_agentes_de_la_18b(&almacen);
+        assert_eq!(almacen.obtener_host(host).unwrap().nombre, "viejo");
+        almacen.cerrar().unwrap();
+    }
+}
+
+/// AC de la migración 13 por el camino del escritorio: una base en 12 con dos
+/// fichas y tres permisos de la Fase 18 queda en 13 sin esas tablas, y la
+/// anotación sale en la vista Registro con el filtro «agentes».
+#[test]
+fn una_base_en_la_doce_con_fichas_y_permisos_lo_anota_en_el_filtro_de_agentes() {
+    let dir = tempfile::tempdir().unwrap();
+    let ruta = dir.path().join("magi.db");
+    {
+        let almacen = magi::almacen::abrir(&ruta).unwrap();
+        let host = almacen.crear_host(&datos("viejo"), Origen::Manual).unwrap();
+        let conexion = almacen.conexion();
+        dejar_como_la_version_once(conexion);
+        conexion
+            .execute_batch(magi::almacen::migraciones::ESQUEMA_AGENTES_F18)
+            .unwrap();
+        let hash = "1".repeat(64);
+        conexion
+            .execute_batch(&format!(
+                "INSERT INTO AGENTES (nombre, clave_hash, clave_prefijo, clave_cambiada_en, \
+                 creado_en) VALUES \
+                 ('claude', '{hash}', 'magi_ag_AbCd', '2026-12-05T10:00:00+01:00', \
+                  '2026-12-05T10:00:00+01:00'), \
+                 ('revisor', '{hash}', 'magi_ag_EfGh', '2026-12-05T10:00:00+01:00', \
+                  '2026-12-05T10:00:00+01:00'); \
+                 INSERT INTO PERMISOS_AGENTE (agente_id, nivel, creado_en, caduca_en) VALUES \
+                 (1, 'mirar', '2026-12-05T10:00:00+01:00', '2026-12-05T18:00:00+01:00'), \
+                 (1, 'operar', '2026-12-05T10:00:00+01:00', '2026-12-05T18:00:00+01:00'), \
+                 (2, 'shell', '2026-12-05T10:00:00+01:00', '2026-12-05T18:00:00+01:00'); \
+                 INSERT INTO PERMISO_DESTINOS (permiso_id, host_id) VALUES (1, {host});"
+            ))
+            .unwrap();
+        conexion.pragma_update(None, "user_version", 12).unwrap();
+        almacen.cerrar().unwrap();
+    }
+    let almacen = magi::almacen::abrir(&ruta).unwrap();
+    let version: i64 = almacen
+        .conexion()
+        .query_row("PRAGMA user_version", [], |fila| fila.get(0))
+        .unwrap();
+    assert_eq!(version, 13);
+    for tabla in ["AGENTES", "PERMISOS_AGENTE", "PERMISO_DESTINOS"] {
+        assert!(columnas_de(&almacen, tabla).is_empty(), "{tabla}");
+    }
+    let filtro = magi::registro::FiltroRegistro {
+        texto: String::new(),
+        tipos: magi::registro::FILTROS
+            .iter()
+            .find(|(nombre, _)| *nombre == "agentes")
+            .expect("el filtro «agentes» existe")
+            .1
+            .to_vec(),
+    };
+    let entradas = almacen.listar_registro(&filtro, 50, 0).unwrap();
+    assert_eq!(entradas.len(), 1, "{entradas:?}");
+    assert_eq!(entradas[0].tipo, "agentes_migrados");
+    assert_eq!(
+        entradas[0].detalle,
+        "migración 13: se retiraron 2 fichas y 3 permisos de agentes de la Fase 18"
+    );
+    assert_eq!(entradas[0].host_id, None);
 }
 
 #[test]

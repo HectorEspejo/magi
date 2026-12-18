@@ -324,13 +324,18 @@ pub(crate) fn formatear_fecha(fecha: &DateTime<FixedOffset>) -> String {
 }
 
 /// `ahora` más una duración en minutos, en el formato de las fechas guardadas.
+/// Una caducidad que este módulo no sabría leer (pasado el año 9999, chrono la
+/// escribe con signo y RFC 3339 no la admite) es un error: el modo nacería
+/// ilegible.
 fn sumar_minutos(ahora: &DateTime<FixedOffset>, duracion_min: u32) -> Result<String> {
     let desplazamiento = TimeDelta::try_minutes(i64::from(duracion_min))
         .ok_or_else(|| anyhow!("la duración del modo no es válida"))?;
     let caduca = ahora
         .checked_add_signed(desplazamiento)
+        .map(|caduca| formatear_fecha(&caduca))
+        .filter(|texto| parsear_fecha(texto).is_some())
         .ok_or_else(|| anyhow!("la fecha de caducidad queda fuera de rango"))?;
-    Ok(formatear_fecha(&caduca))
+    Ok(caduca)
 }
 
 /// Una etiqueta de destino normalizada (recortada y en minúsculas, como
@@ -614,12 +619,14 @@ pub fn leer_clave(conexion: &Connection) -> Result<Option<ClaveAgentes>> {
 /// Guarda la huella y el prefijo de la clave de agentes: crea la fila si no
 /// había ninguna (`Creada`) o la sustituye (`Cambiada`), conservando
 /// `creada_en`; `cambiada_en` pasa a ser `ahora`. Una fila que había pero no se
-/// podía leer se sustituye igual (y si su `creada_en` no servía, se rehace con
-/// `ahora`). La huella (SHA-256, 64 hexadecimales en minúscula) y el prefijo
-/// (12 caracteres que empiezan por `magi_ag_`) los calcula quien genera la
-/// clave: aquí nunca llega la clave, y lo que no tiene esa forma se rechaza.
-/// Va en su propia transacción `IMMEDIATE`: quien llama no puede tener otra
-/// abierta en la misma conexión.
+/// podía leer se sustituye igual, y su `creada_en` solo se conserva si es una
+/// fecha que se sabe leer: si no (vacía, otro tipo, UTF-8 inválido), se rehace
+/// con `ahora`, porque conservarla dejaría la fila rota tras cada `R`. La
+/// huella (SHA-256, 64 hexadecimales en minúscula) y el prefijo (12 caracteres
+/// que empiezan por `magi_ag_`) los calcula quien genera la clave: aquí nunca
+/// llega la clave, y lo que no tiene esa forma se rechaza. Va en su propia
+/// transacción `IMMEDIATE`: quien llama no puede tener otra abierta en la misma
+/// conexión.
 pub fn fijar_clave(
     conexion: &Connection,
     clave_hash: &str,
@@ -629,25 +636,31 @@ pub fn fijar_clave(
     validar_clave(clave_hash, clave_prefijo)?;
     let ahora = formatear_fecha(&exigir_ahora(ahora)?);
     let transaccion = transaccion(conexion)?;
-    let habia: bool = transaccion
+    // `None`: no había fila. `Some(None)`: había, con una `creada_en` que no se
+    // puede leer como fecha.
+    let anterior: Option<Option<String>> = transaccion
         .query_row(
-            "SELECT 1 FROM CLAVE_AGENTES WHERE id = ?1",
+            "SELECT creada_en FROM CLAVE_AGENTES WHERE id = ?1",
             params![ID_CLAVE],
-            |_| Ok(()),
+            |fila| {
+                Ok(fila
+                    .get::<_, String>(0)
+                    .ok()
+                    .filter(|creada| parsear_fecha(creada).is_some()))
+            },
         )
-        .optional()?
-        .is_some();
+        .optional()?;
+    let habia = anterior.is_some();
+    let creada_en = anterior.flatten().unwrap_or_else(|| ahora.clone());
     transaccion.execute(
         "INSERT INTO CLAVE_AGENTES (id, clave_hash, clave_prefijo, creada_en, cambiada_en) \
-         VALUES (?1, ?2, ?3, ?4, ?4) \
+         VALUES (?1, ?2, ?3, ?4, ?5) \
          ON CONFLICT(id) DO UPDATE SET \
            clave_hash = excluded.clave_hash, \
            clave_prefijo = excluded.clave_prefijo, \
-           cambiada_en = excluded.cambiada_en, \
-           creada_en = CASE \
-             WHEN typeof(creada_en) = 'text' AND trim(creada_en) <> '' THEN creada_en \
-             ELSE excluded.creada_en END",
-        params![ID_CLAVE, clave_hash, clave_prefijo, ahora],
+           creada_en = excluded.creada_en, \
+           cambiada_en = excluded.cambiada_en",
+        params![ID_CLAVE, clave_hash, clave_prefijo, creada_en, ahora],
     )?;
     transaccion.commit()?;
     Ok(if habia {
@@ -911,23 +924,24 @@ pub fn renovar_modo(
     let ahora = exigir_ahora(ahora)?;
     let caduca_en = sumar_minutos(&ahora, duracion_min)?;
     let ahora = formatear_fecha(&ahora);
-    // La lectura del modo (para validar la duración) y el cambio, juntos.
+    // La lectura del modo (para validar la duración) y el cambio, juntos. La
+    // fila se lee como en los listados: una que no se entiende (que nunca se
+    // listó ni concedió nada) no se arregla renovándola.
     let transaccion = transaccion(conexion)?;
-    let fila: Option<(Option<String>, Option<String>)> = transaccion
+    let fila = transaccion
         .query_row(
-            "SELECT modo, quitado_en FROM MODOS_AGENTES WHERE id = ?1",
+            &format!("{SELECCION_MODO} WHERE id = ?1"),
             params![id],
-            // Lo que no es texto no se entiende: no hay modo que renovar.
-            |fila| Ok((fila.get(0).ok(), fila.get(1).ok())),
+            mapear_modo,
         )
         .optional()?;
-    let Some((Some(modo), None)) = fila else {
+    let Some(Ok(modo)) = fila else {
         return Ok(false);
     };
-    let Some(modo) = ModoAgente::desde_texto(&modo) else {
+    if modo.esta_quitado() {
         return Ok(false);
-    };
-    validar_duracion(modo, duracion_min)?;
+    }
+    validar_duracion(modo.modo, duracion_min)?;
     let cambiadas = transaccion.execute(
         "UPDATE MODOS_AGENTES SET caduca_en = ?1, renovado_en = ?2 \
          WHERE id = ?3 AND quitado_en IS NULL",
@@ -1171,6 +1185,20 @@ mod pruebas {
             sumar_minutos(&en_utc, 60).unwrap(),
             "2026-12-06T00:30:00+00:00"
         );
+    }
+
+    /// Regresión: pasado el año 9999, chrono escribe la fecha con signo
+    /// (`+10000-…`), que RFC 3339 no admite: el modo nacería ilegible. Es un
+    /// error al darlo, no una fila que luego se salta.
+    #[test]
+    fn una_caducidad_que_no_se_sabria_leer_es_un_error() {
+        let al_final = exigir_ahora("9999-12-31T23:30:00+00:00").unwrap();
+        assert_eq!(
+            sumar_minutos(&al_final, 15).unwrap(),
+            "9999-12-31T23:45:00+00:00"
+        );
+        let error = sumar_minutos(&al_final, 60).unwrap_err();
+        assert!(error.to_string().contains("fuera de rango"), "{error}");
     }
 
     #[test]
