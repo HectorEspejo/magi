@@ -410,6 +410,11 @@ struct Viva {
     /// que corre ya no ocupa hueco en ninguna conexión, así que cuenta aquí para
     /// `simultaneas`, como lo aprobado.
     huerfana: bool,
+    /// Su número ya va camino del agente en una respuesta de su conexión
+    /// (`Pendiente` o `Resultado`, no el acuse): con `magi agente`, solo las que
+    /// el agente conoce sobreviven a su proceso (D502). Lo marca la puerta
+    /// antes de encolar la respuesta ([`marcar_conocida`]).
+    conocida: bool,
     host_id: i64,
     host: String,
     herramienta: &'static str,
@@ -1309,14 +1314,16 @@ pub(super) fn terminar(estado: &mut EstadoServidor, id: u64, desenlace: Desenlac
         resumen: resumen_de_actividad(estado_final, respuesta, codigo_error, duracion),
     };
     let deliberacion_id = viva.deliberacion.as_ref().map(|fijada| fijada.registro.id);
-    // Lo de la línea de órdenes mantiene vivo al servidor hasta que alguien lo
-    // recoja (D502): quien espera en esta misma llamada lo recoge enseguida.
+    // Lo de la línea de órdenes que el agente conoce mantiene vivo al servidor
+    // hasta que alguien lo recoja (D502). Lo que aún no conoce lo recoge, si
+    // acaso, la llamada que lo pidió, que lo está esperando; si su proceso ya no
+    // está, nadie sabe su número.
     estado.peticiones_agentes.guardar_terminada(
         id,
         viva.agente_id,
         salida.clone(),
         deliberacion_id,
-        viva.cliente == ClientePuerta::Cli,
+        viva.cliente == ClientePuerta::Cli && viva.conocida,
     );
     estado.peticiones_agentes.anadir_actividad(info, salida);
     marcar_actividad(estado);
@@ -1480,6 +1487,7 @@ fn insertar_viva(
         puerta_id: nueva.puerta_id,
         cliente,
         huerfana: false,
+        conocida: false,
         host_id: nueva.host.id,
         host: nueva.host.nombre,
         herramienta: nueva.herramienta,
@@ -1828,6 +1836,27 @@ pub fn fijar_panico_en_trabajo_de_pruebas(rutas: &crate::config::Rutas, activo: 
     } else {
         servidores.remove(&clave);
     }
+}
+
+/// Gancho de pruebas (`#[doc(hidden)]`): toma el cerrojo de resolución de la
+/// petición `peticion` del servidor de esas rutas, como si otra ventana la
+/// estuviera resolviendo, hasta que se suelte lo devuelto. `None` si la
+/// petición no está viva o el servidor no se registró (hace falta un gancho
+/// fijado antes de alguna conexión a su puerta).
+#[doc(hidden)]
+pub async fn retener_cerrojo_de_peticion_para_pruebas(
+    rutas: &crate::config::Rutas,
+    peticion: u64,
+) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+    let estado = puerta::estado_de_pruebas(rutas)?;
+    let cerrojo = estado
+        .lock()
+        .await
+        .peticiones_agentes
+        .vivas
+        .get(&peticion)
+        .map(|viva| viva.cerrojo.clone())?;
+    Some(cerrojo.lock_owned().await)
 }
 
 /// ¿Debe este servidor hacer entrar en pánico el trabajo que empieza? Solo mira
@@ -2466,11 +2495,15 @@ pub(super) async fn ejecutar_lectura(
 ///   cancela. Lo aprobado que ya corre termina con su plazo.
 /// - Con `magi agente` (la línea de órdenes), cada invocación es una conexión:
 ///   `ejecutar` sale con 75 y la petición se sigue con `magi agente esperar` o
-///   `cancelar` desde otro proceso, con la misma clave (D502). Nada se cancela:
-///   las pendientes esperan a que las resuelva la persona o caduquen, lo que
-///   corre (también las órdenes de lectura largas) sigue hasta su final, y su
+///   `cancelar` desde otro proceso, con la misma clave (D502). Lo que el agente
+///   ya conoce (le llegó su `Pendiente`: [`Viva::conocida`]) no se cancela: las
+///   pendientes esperan a que las resuelva la persona o caduquen, lo que corre
+///   (también las órdenes de lectura largas) sigue hasta su final, y su
 ///   resultado se guarda como cualquier otro y mantiene vivo al servidor hasta
-///   que alguien lo recoja (10 min como mucho).
+///   que alguien lo recoja (10 min como mucho). Lo que no conoce (el proceso
+///   murió antes de su respuesta: Ctrl+C, el plazo de la herramienta de su
+///   anfitrión) se trata como con `magi mcp`: nadie podría seguirlo, y una
+///   pendiente así sería aprobable sin que el agente supiera su número.
 pub(super) fn conexion_cerrada(
     estado: &mut EstadoServidor,
     puerta_id: u32,
@@ -2481,17 +2514,18 @@ pub(super) fn conexion_cerrada(
             .peticiones_agentes
             .vivas
             .values_mut()
-            .filter(|viva| viva.puerta_id == puerta_id)
+            .filter(|viva| viva.puerta_id == puerta_id && viva.conocida)
         {
             viva.huerfana = true;
         }
-        return;
     }
     let afectadas: Vec<(u64, EstadoPeticion, bool)> = estado
         .peticiones_agentes
         .vivas
         .values()
-        .filter(|viva| viva.puerta_id == puerta_id)
+        .filter(|viva| {
+            viva.puerta_id == puerta_id && (cliente == ClientePuerta::Mcp || !viva.conocida)
+        })
         .map(|viva| (viva.id, viva.estado, viva.aprobada))
         .collect();
     for (id, situacion, aprobada) in afectadas {
@@ -2506,6 +2540,27 @@ pub(super) fn conexion_cerrada(
             }
             _ => {}
         }
+    }
+}
+
+/// La conexión `puerta_id` va a recibir el número de la petición `peticion` en
+/// una respuesta (`Pendiente` o `Resultado`): desde ahora el agente la conoce y,
+/// si la pidió esa conexión, sobrevive a su cierre (D502). La puerta lo marca
+/// **antes** de encolar la respuesta: marcado después, un cierre entre medias
+/// cancelaría una petición cuyo número ya va camino del agente (lo contrario, que
+/// el proceso muera justo entre la marca y la escritura, deja una huérfana, como
+/// antes). Con el estado bloqueado; nada si la conexión ya se cerró.
+pub(super) fn marcar_conocida(estado: &mut EstadoServidor, puerta_id: u32, peticion: u64) {
+    if !estado.puertas.contains_key(&puerta_id) {
+        return;
+    }
+    if let Some(viva) = estado
+        .peticiones_agentes
+        .vivas
+        .get_mut(&peticion)
+        .filter(|viva| viva.puerta_id == puerta_id)
+    {
+        viva.conocida = true;
     }
 }
 
@@ -2536,6 +2591,21 @@ impl Peticiones {
             terminada.fin.elapsed() <= GUARDA_RESULTADO
                 && (terminada.retiene || agentes.contains(&terminada.agente_id))
         })
+    }
+
+    /// Los resultados de la línea de órdenes que nadie ha recogido aún (D502):
+    /// mantienen vivo al servidor sin ninguna conexión abierta, así que son
+    /// custodia suya y cuentan en `TrabajoServidor.agentes`. Sin ellos, un `magi`
+    /// de otra versión vería un servidor «sin trabajo», lo sustituiría sin
+    /// preguntar y el siguiente `magi agente esperar` no encontraría el resultado.
+    #[must_use]
+    pub fn retenidas(&self) -> u32 {
+        let cuantas = self
+            .terminadas
+            .iter()
+            .filter(|terminada| terminada.retiene && terminada.fin.elapsed() <= GUARDA_RESULTADO)
+            .count();
+        u32::try_from(cuantas).unwrap_or(u32::MAX)
     }
 }
 
@@ -2771,9 +2841,12 @@ async fn validar_deliberacion(
 /// servidor** (D505): si la petición pasa a en curso, al terminar, con cómo
 /// acabó (`terminar`); si no llega a ejecutarse (denegada al volver a
 /// evaluarla, sigue pendiente, ya resuelta, caducada, cancelada, cortada o ya
-/// inexistente), aquí mismo, como `cancelada`, antes de contestar. La ventana
-/// ya no la cierra: si pierde la conexión en «aprobando…», el servidor sabe
-/// cómo acabó y ella no.
+/// inexistente), aquí mismo, como `cancelada`, antes de contestar. Siempre con
+/// el cerrojo de la petición: si no se consigue en su plazo (otra ventana la
+/// está resolviendo y puede estar usando esa misma deliberación), se contesta
+/// «sigue pendiente» y la fila se cierra detrás, cuando el cerrojo quede libre
+/// ([`cerrar_deliberacion_tras_el_cerrojo`]). La ventana ya no la cierra: si
+/// pierde la conexión en «aprobando…», el servidor sabe cómo acabó y ella no.
 pub(super) async fn resolver(
     estado: &Estado,
     resolucion_pedida: Resolucion,
@@ -2784,13 +2857,18 @@ pub(super) async fn resolver(
     // El cerrojo de la petición: la segunda ventana espera a la primera. La
     // deliberación sin usar se cierra con él tomado: ninguna otra resolución de
     // esta petición puede estar usándola a la vez.
-    let cerrojo = {
+    let (cerrojo, plazo_cerrojo) = {
         let estado_bloqueado = estado.lock().await;
-        estado_bloqueado
+        let plazo = gancho_de(&estado_bloqueado.rutas)
+            .map(|gancho| gancho.plazo_cerrojo)
+            .filter(|plazo| !plazo.is_zero())
+            .unwrap_or(PLAZO_CERROJO);
+        let cerrojo = estado_bloqueado
             .peticiones_agentes
             .vivas
             .get(&peticion)
-            .map(|viva| viva.cerrojo.clone())
+            .map(|viva| viva.cerrojo.clone());
+        (cerrojo, plazo)
     };
     let (resolucion, _guarda) = match cerrojo {
         None => {
@@ -2802,18 +2880,23 @@ pub(super) async fn resolver(
                 .map(ya_resuelta);
             (resolucion, None)
         }
-        Some(cerrojo) => match tokio::time::timeout(PLAZO_CERROJO, cerrojo.lock_owned()).await {
-            Ok(guarda) => (
+        Some(cerrojo) => {
+            let tomado = tokio::time::timeout(plazo_cerrojo, cerrojo.clone().lock_owned()).await;
+            let Ok(guarda) = tomado else {
+                // Sin el cerrojo, la resolución que lo tiene puede estar usando
+                // esta misma deliberación (ya validada, aún sin fijar en la
+                // petición): cerrarla ahora la daría por cancelada y después
+                // tendría su resultado real. Se cierra detrás, con el cerrojo.
+                if let Some(lanzada) = lanzada {
+                    cerrar_deliberacion_tras_el_cerrojo(estado, peticion, lanzada, cerrojo);
+                }
+                return Some(sigue_pendiente(OTRA_VENTANA_RESOLVIENDO));
+            };
+            (
                 resolver_con_cerrojo(estado, resolucion_pedida).await,
                 Some(guarda),
-            ),
-            Err(_) => (
-                Some(sigue_pendiente(
-                    "Otra ventana la está resolviendo ahora mismo. Vuelve a abrirla en un momento.",
-                )),
-                None,
-            ),
-        },
+            )
+        }
     };
     // Si esta resolución la puso en curso (sin mensaje: «ya resuelta en otra
     // ventana» lleva el suyo), su deliberación la cierra `terminar`; una que
@@ -2825,6 +2908,42 @@ pub(super) async fn resolver(
         cerrar_deliberacion_sin_usar(estado, peticion, lanzada).await;
     }
     resolucion
+}
+
+/// Lo que se le dice a la ventana que no consigue el cerrojo de la petición.
+const OTRA_VENTANA_RESOLVIENDO: &str =
+    "Otra ventana la está resolviendo ahora mismo. Vuelve a abrirla en un momento.";
+
+/// Lo que espera, como mucho, el cierre aplazado de una deliberación a que la
+/// otra resolución suelte el cerrojo de la petición.
+const PLAZO_CIERRE_APLAZADO: Duration = Duration::from_secs(60);
+
+/// La resolución no consiguió el cerrojo de la petición en su plazo (otra
+/// ventana la está resolviendo): la deliberación que traía se cierra después,
+/// en su propia tarea, en cuanto el cerrojo quede libre (como mucho
+/// [`PLAZO_CIERRE_APLAZADO`]) y solo si para entonces nada la usa
+/// ([`cerrar_deliberacion_sin_usar`] lo comprueba). La ventana ya tiene su
+/// «sigue pendiente»; la fila se cierra detrás. Si el cerrojo no se suelta en
+/// el plazo, la fila se queda como está: mejor abierta que cerrada a la vez que
+/// otra resolución la usa.
+fn cerrar_deliberacion_tras_el_cerrojo(
+    estado: &Estado,
+    peticion: u64,
+    lanzada: DeliberacionLanzada,
+    cerrojo: Arc<tokio::sync::Mutex<()>>,
+) {
+    let estado = estado.clone();
+    tokio::spawn(async move {
+        if let Ok(_guarda) = tokio::time::timeout(PLAZO_CIERRE_APLAZADO, cerrojo.lock_owned()).await
+        {
+            cerrar_deliberacion_sin_usar(&estado, peticion, &lanzada).await;
+        } else {
+            warn!(
+                peticion,
+                "no se cerró la deliberación de una resolución que no consiguió el cerrojo"
+            );
+        }
+    });
 }
 
 /// Cierra como `cancelada` la deliberación que llegó con la resolución de la

@@ -16,8 +16,10 @@
 //!   `acciones::exige_deliberacion`) sale con la bandera de deliberación, y también
 //!   cualquier acción sobre una unidad que apaga, reinicia o suspende el host
 //!   (`UNIDADES_QUE_TOCAN_EL_HOST`). El privilegio del host sale de
-//!   `privilegio_del_host`, que falla si no lo averigua: una pista inventada no se
-//!   guarda nunca en la caché compartida con la vista.
+//!   `privilegio_del_host`, que falla si no puede preguntarlo: una pista
+//!   inventada no se guarda nunca en la caché compartida con la vista. Si el
+//!   host lo dice «desconocido», la acción pide la contraseña al aprobar, como
+//!   con `sudo_con_clave` (D504).
 //! - **`ejecutar_servicio`** (tras aprobar y volver a evaluar): anota la acción
 //!   entre las acciones en curso del servidor (`servicios.acciones`: cuenta como
 //!   `TrabajoServidor.acciones_servicio`, la vista Servicios la ve y nadie lanza
@@ -79,6 +81,7 @@ use tracing::{debug, warn};
 
 use magi_nucleo::servicios as nucleo;
 use magi_nucleo::servicios::acciones;
+use magi_nucleo::servicios::lectura::PrivilegioLeido;
 
 use crate::agentes::herramientas::{ErrorPuerta, PeticionRemota, RespuestaHerramienta};
 use crate::agentes::peticiones::{DetallePeticionAgente, NecesidadSudo, PlanDeliberacionAgente};
@@ -459,9 +462,12 @@ async fn preparar_accion(
     // script: ni se guarda en la caché de privilegios (si esa pista fue un
     // `sin_sudo` por defecto, quedaría envenenada hasta reiniciar el servidor) ni
     // decide el sudo. Quien averigua el privilegio de verdad es
-    // `privilegio_del_host`, que falla si no puede y lo dice «desconocido»
-    // (nunca «no puede usar sudo»; D504): ese es el que se usa.
+    // `privilegio_del_host`, que falla si no puede preguntarlo y lo dice
+    // «desconocido»: ese es el que se usa. Si el host lo dice desconocido, la
+    // acción pide la contraseña al aprobar, como con `sudo_con_clave` (nunca «no
+    // puede usar sudo»; D504).
     let (listado, privilegio) = listar_para_accion(estado, peticion).await?;
+    let privilegio = privilegio.para_actuar();
     let Some(permitidas) = acciones_del_objetivo(&listado, objetivo) else {
         if listado.incompleto {
             // Un fallo de lectura nunca se parece a una ausencia.
@@ -551,7 +557,7 @@ fn error_de_canal(motivo: &str) -> ErrorPuerta {
 async fn listar_para_accion(
     estado: &Estado,
     peticion: &PeticionRemota,
-) -> Result<(nucleo::Listado, Privilegio), ErrorPuerta> {
+) -> Result<(nucleo::Listado, PrivilegioLeido), ErrorPuerta> {
     let motores = {
         let bloqueado = estado.lock().await;
         motores_configurados(&bloqueado.config.servicios.contenedores)
@@ -569,11 +575,11 @@ async fn leer_listado(
     host: &Host,
     motores: String,
     vigiladas: &[String],
-) -> Result<(nucleo::Listado, Privilegio), ErrorPuerta> {
+) -> Result<(nucleo::Listado, PrivilegioLeido), ErrorPuerta> {
     // La pista de privilegio va dentro del comando del script: se averigua antes
-    // y, si no se logra, se falla (como la vista Servicios) con un error que lo
-    // dice «desconocido»: listar con una pista inventada daría un `MAGI_PRIV` que
-    // solo es su eco.
+    // y, si no se puede preguntar, se falla con un error que lo dice
+    // «desconocido»: listar con una pista inventada daría un `MAGI_PRIV` que
+    // solo es su eco. Un desconocido del host lista sin sudo (D504).
     let privilegio = privilegio_del_host(estado, tomada, host).await?;
     let suborden = nucleo::orden::Suborden::Listar { motores };
     let salida = servicios::ejecutar_suborden_en(
@@ -759,8 +765,9 @@ async fn correr_servicio(
         tomada = tomar_conexion(estado, peticion, UsoCanal::Servicios) => tomada?,
     };
     // La pista de privilegio va dentro del comando del script (ya se averiguó
-    // al preparar; aquí solo se repite si se perdió). Si no se logra averiguar,
-    // no se ejecuta nada con una pista inventada.
+    // al preparar; aquí solo se repite si se perdió). Si no se puede preguntar,
+    // no se ejecuta nada con una pista inventada; si el host lo dice
+    // desconocido, `correr_accion` usa la contraseña aprobada (D504).
     let privilegio = tokio::select! {
         biased;
         () = cancelar.cancelled() => {

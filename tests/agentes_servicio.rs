@@ -2949,3 +2949,71 @@ async fn un_agente_sin_el_host_en_su_permiso_no_ve_ni_acciones_ni_snippets() {
     assert_eq!(error_completo(&respuesta).0, CodigoError::HostNoDisponible);
     assert!(banco.llamadas().is_empty() || !banco.llamadas().contains("systemctl reload"));
 }
+
+// ------------------------------- privilegio desconocido (corrección del D504)
+
+/// Un host cuyo `sudo -n` falla de una forma que `servicios.sh` no reconoce (el
+/// modo `raro` del sudo falso: un PAM que falla) tiene el privilegio
+/// «desconocido». La acción no falla ni dice que no puede usar sudo: pide la
+/// contraseña al aprobar, como con `sudo_con_clave`, y se hace con ella. El
+/// desconocido no se guarda: la petición siguiente vuelve a preguntar.
+#[tokio::test]
+async fn con_el_privilegio_desconocido_la_accion_pide_la_contrasena_al_aprobar() {
+    let clave = clave_de_sudo();
+    let mut banco = Banco::con_estado(NivelAgente::Operar, |falsos| {
+        falsos.escribir("sudo_modo", "raro");
+        falsos.escribir("sudo_clave", &clave_de_sudo());
+        falsos.escribir("accion_estado", "active");
+    })
+    .await;
+    let respuesta = banco.pedir_accion("nginx.service", "recargar").await;
+    let peticion = match respuesta {
+        MensajePuertaServidor::Pendiente {
+            peticion, estado, ..
+        } => {
+            assert_eq!(estado, EstadoPeticion::Pendiente);
+            peticion
+        }
+        otro => panic!("se esperaba Pendiente y llegó {otro:?}"),
+    };
+    let lista = banco.lista_con(1).await;
+    assert_eq!(lista[0].sudo, NecesidadSudo::ConClave, "{lista:?}");
+    assert_eq!(
+        banco.detalle(peticion).await.unwrap().sudo,
+        NecesidadSudo::ConClave
+    );
+    let preguntas = |banco: &Banco| {
+        banco
+            .llamadas()
+            .lines()
+            .filter(|linea| linea.starts_with("sudo -n -v"))
+            .count()
+    };
+    let antes = preguntas(&banco);
+    assert!(antes >= 1, "{}", banco.llamadas());
+
+    // Sin contraseña no se aprueba; con ella, la acción va con sudo.
+    let sin = banco.aprobar(peticion).await;
+    assert_eq!(sin.estado, EstadoPeticion::Pendiente);
+    let resolucion = banco.aprobar_con_sudo(peticion, &clave).await;
+    assert_eq!(resolucion.estado, EstadoPeticion::EnCurso, "{resolucion:?}");
+    let (estado, datos, texto, _) = resultado_de(&banco.hasta_el_final(peticion).await);
+    assert_eq!(estado, EstadoPeticion::Hecha, "{texto}");
+    assert_eq!(datos["resultado"], "hecho", "{texto}");
+    assert!(!texto.contains("no puede usar sudo"), "{texto}");
+    assert!(
+        banco
+            .llamadas()
+            .contains("sudo -S -p  -- systemctl reload nginx.service"),
+        "{}",
+        banco.llamadas()
+    );
+
+    // No se guardó: la siguiente petición vuelve a preguntar al host.
+    let _ = banco.accion_pendiente("nginx.service", "recargar").await;
+    assert!(
+        preguntas(&banco) > antes,
+        "el privilegio desconocido no debía quedar guardado: {}",
+        banco.llamadas()
+    );
+}

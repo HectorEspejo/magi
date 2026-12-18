@@ -360,18 +360,53 @@ impl Renombrador {
         }
     }
 
-    /// Renombra `de` sobre `a`, exista `a` o no.
+    /// Renombra `de` sobre `a`, exista `a` o no. Lo que deja (el original
+    /// apartado que no se pudo borrar) lo dice quien llama: ver [`Sustitucion`].
     pub async fn renombrar_sobre(
         &self,
         sesion: &SftpSession,
         de: &str,
         a: &str,
-    ) -> Result<(), String> {
+    ) -> Result<Sustitucion, String> {
         match &self.raw {
-            Some(raw) => renombrar_posix(raw, de, a).await,
+            Some(raw) => renombrar_posix(raw, de, a)
+                .await
+                .map(|()| Sustitucion::default()),
             None => renombrar_en_tres_pasos(sesion, de, a).await,
         }
     }
+}
+
+/// Lo que añade el renombrador en tres pasos a su error cuando el original
+/// quedó apartado y no pudo volver a su sitio, seguido del nombre del
+/// apartado (lo último del error).
+const ORIGINAL_QUEDO_EN: &str = "; el original quedó en ";
+
+/// Como [`ORIGINAL_QUEDO_EN`], cuando no se pudo mirar si el original llegó a
+/// apartarse.
+const ORIGINAL_PUEDE_ESTAR_EN: &str = "; puede que el original quedara en ";
+
+/// El original apartado que nombra el error de una sustitución, si lo nombra:
+/// `(seguro, ruta)`, con `seguro` falso si solo puede que esté ahí. Para quien
+/// tiene que decírselo a otro con sus palabras (la puerta de agentes).
+pub fn original_apartado(error: &str) -> Option<(bool, &str)> {
+    [(true, ORIGINAL_QUEDO_EN), (false, ORIGINAL_PUEDE_ESTAR_EN)]
+        .into_iter()
+        .find_map(|(seguro, tras)| {
+            let (_, ruta) = error.rsplit_once(tras)?;
+            Some((seguro, ruta))
+        })
+}
+
+/// Lo que deja una sustitución hecha.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Sustitucion {
+    /// En tres pasos, el original apartado que no se pudo borrar tras poner el
+    /// nuevo en su sitio: guarda el contenido anterior con un nombre que nadie
+    /// más conoce, así que quien llama lo dice donde corresponde (al agente que
+    /// escribió, en su resultado; a la persona, en el aviso de la
+    /// transferencia), nunca en el log si la escritura es de un agente.
+    pub apartado_sin_borrar: Option<String>,
 }
 
 /// ¿Anuncia el host la extensión `posix-rename@openssh.com`?
@@ -460,7 +495,11 @@ fn cadenas_ssh(cadenas: &[&str]) -> Vec<u8> {
 /// herramienta, de la persona o de un intento anterior) nunca se borra ni se
 /// pisa: el `rename` de SFTP v3 no sustituye un destino que existe y, aun así,
 /// se mira antes.
-async fn renombrar_en_tres_pasos(sesion: &SftpSession, de: &str, a: &str) -> Result<(), String> {
+async fn renombrar_en_tres_pasos(
+    sesion: &SftpSession,
+    de: &str,
+    a: &str,
+) -> Result<Sustitucion, String> {
     match sesion.symlink_metadata(a).await {
         Ok(metadata) if metadata.is_dir() => {
             return Err(format!("{a}: en el destino hay un directorio"));
@@ -469,7 +508,9 @@ async fn renombrar_en_tres_pasos(sesion: &SftpSession, de: &str, a: &str) -> Res
         Err(error) => {
             let motivo = describir(error.to_string());
             if motivo == "la ruta no existe" {
-                return renombrar(sesion, de, a).await;
+                return renombrar(sesion, de, a)
+                    .await
+                    .map(|()| Sustitucion::default());
             }
             return Err(motivo);
         }
@@ -479,34 +520,74 @@ async fn renombrar_en_tres_pasos(sesion: &SftpSession, de: &str, a: &str) -> Res
         if let Err(otro) = renombrar(sesion, &viejo, a).await {
             // Sin las rutas: pueden ser de una escritura de agente.
             warn!("no se pudo devolver a su sitio el original apartado: {otro}");
-            return Err(format!("{motivo}; el original quedó en {viejo}"));
+            return Err(format!("{motivo}{ORIGINAL_QUEDO_EN}{viejo}"));
         }
         return Err(motivo);
     }
     if let Err(error) = sesion.remove_file(&viejo).await {
+        // Sin las rutas (pueden ser de una escritura de agente): el nombre del
+        // apartado lo dice quien llama.
         warn!(
             "no se pudo borrar el original apartado tras sustituirlo: {}",
             describir(error.to_string())
         );
+        return Ok(Sustitucion {
+            apartado_sin_borrar: Some(viejo),
+        });
     }
-    Ok(())
+    Ok(Sustitucion::default())
 }
 
 /// Aparta `a` con un nombre único que no existe y lo devuelve. Si el `rename`
-/// falla, `a` sigue en su sitio (no se intenta otro nombre: un fallo que no se
-/// entiende no se repite).
+/// falla, no se intenta otro nombre (un fallo que no se entiende no se repite)
+/// y se mira dónde quedó el original: ver [`apartado_con_error`].
 async fn apartar(sesion: &SftpSession, a: &str) -> Result<String, String> {
     for _ in 0..INTENTOS_APARTAR {
         let viejo = nombre_apartado(a, &id_aleatorio());
         if existe(sesion, &viejo).await {
             continue;
         }
-        renombrar(sesion, a, &viejo).await?;
+        if let Err(motivo) = renombrar(sesion, a, &viejo).await {
+            return Err(apartado_con_error(sesion, a, &viejo, motivo).await);
+        }
         return Ok(viejo);
     }
     Err(format!(
         "{a}: no se encontró un nombre libre para apartar el original"
     ))
+}
+
+/// El `rename` que apartaba `a` en `viejo` dio error, pero el host puede
+/// haberlo hecho igual (el plazo venció, o el canal se cortó, después de
+/// ejecutarse). Si el original está en `viejo` y su sitio sigue libre, vuelve
+/// a él; si no puede volver, o no se sabe dónde está (no se pudo mirar), el
+/// error lo dice: nunca queda con un nombre que nadie conoce.
+async fn apartado_con_error(sesion: &SftpSession, a: &str, viejo: &str, motivo: String) -> String {
+    match hay_algo(sesion, viejo).await {
+        // No llegó a apartarse: el original sigue en su sitio.
+        Some(false) => motivo,
+        Some(true) => {
+            // El `rename` de SFTP v3 no pisa un destino que exista, y aun así
+            // se mira antes.
+            if hay_algo(sesion, a).await == Some(false) && renombrar(sesion, viejo, a).await.is_ok()
+            {
+                return motivo;
+            }
+            warn!("el original se apartó pese al error y no pudo volver a su sitio");
+            format!("{motivo}{ORIGINAL_QUEDO_EN}{viejo}")
+        }
+        None => format!("{motivo}{ORIGINAL_PUEDE_ESTAR_EN}{viejo}"),
+    }
+}
+
+/// ¿Hay algo en `ruta` (sin seguir enlaces)? `None` si no se pudo mirar: un
+/// fallo de lectura no es una ausencia.
+async fn hay_algo(sesion: &SftpSession, ruta: &str) -> Option<bool> {
+    match sesion.symlink_metadata(ruta).await {
+        Ok(_) => Some(true),
+        Err(error) if describir(error.to_string()) == "la ruta no existe" => Some(false),
+        Err(_) => None,
+    }
 }
 
 /// 12 cifras hexadecimales aleatorias (48 bits).
@@ -2608,6 +2689,335 @@ usuario:x:1000:1000::/home/usuario:/bin/bash";
             )
             .await
             .is_err());
+    }
+
+    // ------------------------- fallos a medias del renombrado en tres pasos
+
+    /// Qué hace el intermediario de las pruebas con una petición.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Trato {
+        /// Pasa tal cual.
+        Pasar,
+        /// La hace el host, pero al cliente le llega un error: como un plazo
+        /// que vence, o un canal que se corta, después de ejecutarse.
+        HacerYFallar,
+        /// No llega al host: el cliente recibe un error.
+        FallarSinHacer,
+    }
+
+    /// Tipos de paquete de SFTP v3 que mira el intermediario.
+    const FXP_LSTAT: u8 = 7;
+    const FXP_REMOVE: u8 = 13;
+    const FXP_RENAME: u8 = 18;
+    const FXP_STATUS: u8 = 101;
+
+    /// Un paquete entero, sin su longitud, o `None` al acabar el flujo.
+    async fn leer_paquete<R: tokio::io::AsyncRead + Unpin>(lector: &mut R) -> Option<Vec<u8>> {
+        use tokio::io::AsyncReadExt as _;
+        let largo = lector.read_u32().await.ok()?;
+        let mut cuerpo = vec![0u8; largo as usize];
+        lector.read_exact(&mut cuerpo).await.ok()?;
+        Some(cuerpo)
+    }
+
+    /// El tipo y el id de petición de un paquete (el saludo no lleva id, pero
+    /// no se mira).
+    fn tipo_e_id(cuerpo: &[u8]) -> (u8, Option<u32>) {
+        let tipo = cuerpo.first().copied().unwrap_or_default();
+        let id = cuerpo
+            .get(1..5)
+            .map(|bytes| u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]));
+        (tipo, id)
+    }
+
+    /// Las rutas de una petición `LSTAT`, `REMOVE` o `RENAME` (sus cadenas SSH).
+    fn rutas_de(cuerpo: &[u8]) -> Vec<String> {
+        let mut datos = cuerpo.get(5..).unwrap_or_default();
+        let mut rutas = Vec::new();
+        while let Some(cabecera) = datos.get(..4) {
+            let largo =
+                u32::from_be_bytes([cabecera[0], cabecera[1], cabecera[2], cabecera[3]]) as usize;
+            let Some(ruta) = datos.get(4..4 + largo) else {
+                break;
+            };
+            rutas.push(String::from_utf8_lossy(ruta).into_owned());
+            datos = &datos[4 + largo..];
+        }
+        rutas
+    }
+
+    /// Un `STATUS` de fallo (`SSH_FX_FAILURE`) para la petición `id`.
+    fn estado_de_fallo(id: u32) -> Vec<u8> {
+        let mut cuerpo = vec![FXP_STATUS];
+        cuerpo.extend_from_slice(&id.to_be_bytes());
+        cuerpo.extend_from_slice(&4u32.to_be_bytes());
+        cuerpo.extend(cadenas_ssh(&["fallo de prueba", ""]));
+        paquete(&cuerpo)
+    }
+
+    /// Una sesión SFTP con un `sftp-server` local detrás de un intermediario
+    /// que decide, petición a petición, con `trato(tipo, rutas)`.
+    async fn sesion_con_intermediario(
+        trato: impl Fn(u8, &[String]) -> Trato + Send + 'static,
+    ) -> Option<(tokio::process::Child, SftpSession)> {
+        use tokio::io::AsyncWriteExt as _;
+        let (hijo, servidor) = servidor_local()?;
+        let (cliente, intermediario) = tokio::io::duplex(256 * 1024);
+        let (mut del_cliente, mut al_cliente) = tokio::io::split(intermediario);
+        let (mut del_servidor, mut al_servidor) = tokio::io::split(servidor);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+        let a_fallar = Arc::new(std::sync::Mutex::new(
+            std::collections::HashSet::<u32>::new(),
+        ));
+        // Lo que va al cliente sale por un solo escritor.
+        tokio::spawn(async move {
+            while let Some(bytes) = rx.recv().await {
+                if al_cliente.write_all(&bytes).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let tx_peticiones = tx.clone();
+        let a_fallar_peticiones = a_fallar.clone();
+        tokio::spawn(async move {
+            while let Some(cuerpo) = leer_paquete(&mut del_cliente).await {
+                let (tipo, id) = tipo_e_id(&cuerpo);
+                let rutas = if matches!(tipo, FXP_LSTAT | FXP_REMOVE | FXP_RENAME) {
+                    rutas_de(&cuerpo)
+                } else {
+                    Vec::new()
+                };
+                match (trato(tipo, &rutas), id) {
+                    (Trato::FallarSinHacer, Some(id)) => {
+                        let _ = tx_peticiones.send(estado_de_fallo(id));
+                        continue;
+                    }
+                    (Trato::HacerYFallar, Some(id)) => {
+                        a_fallar_peticiones.lock().unwrap().insert(id);
+                    }
+                    _ => {}
+                }
+                if al_servidor.write_all(&paquete(&cuerpo)).await.is_err() {
+                    break;
+                }
+            }
+        });
+        tokio::spawn(async move {
+            while let Some(cuerpo) = leer_paquete(&mut del_servidor).await {
+                let bytes = match tipo_e_id(&cuerpo) {
+                    (FXP_STATUS, Some(id)) if a_fallar.lock().unwrap().remove(&id) => {
+                        estado_de_fallo(id)
+                    }
+                    _ => paquete(&cuerpo),
+                };
+                if tx.send(bytes).is_err() {
+                    break;
+                }
+            }
+        });
+        Some((hijo, SftpSession::new(cliente).await.unwrap()))
+    }
+
+    /// ¿Es el `rename` que aparta `nombre` (de su ruta a un `.magi-viejo-<id>`)?
+    fn aparta(tipo: u8, rutas: &[String], nombre: &str) -> bool {
+        tipo == FXP_RENAME
+            && rutas.len() == 2
+            && rutas[0].ends_with(&format!("/{nombre}"))
+            && rutas[1].contains(&format!("/{nombre}{SUFIJO_VIEJO}-"))
+    }
+
+    /// ¿Es el `rename` que devuelve el apartado de `nombre` a su sitio?
+    fn devuelve(tipo: u8, rutas: &[String], nombre: &str) -> bool {
+        tipo == FXP_RENAME
+            && rutas.len() == 2
+            && rutas[0].contains(&format!("/{nombre}{SUFIJO_VIEJO}-"))
+            && rutas[1].ends_with(&format!("/{nombre}"))
+    }
+
+    /// La ruta que sigue a `tras` en `texto`, hasta el final.
+    fn ruta_tras<'a>(texto: &'a str, tras: &str) -> &'a str {
+        let inicio = texto.find(tras).unwrap_or_else(|| panic!("{texto}")) + tras.len();
+        &texto[inicio..]
+    }
+
+    /// D505: el `rename` que aparta el original da error, pero el host lo hizo.
+    /// Antes, el error salía sin más y el original quedaba apartado con un
+    /// nombre que nadie conocía (el destino, vacío); ahora vuelve a su sitio.
+    #[tokio::test]
+    async fn en_tres_pasos_un_apartado_hecho_pese_al_error_vuelve_a_su_sitio() {
+        let Some((_hijo, sesion)) = sesion_con_intermediario(|tipo, rutas| {
+            if aparta(tipo, rutas, "datos.conf") {
+                Trato::HacerYFallar
+            } else {
+                Trato::Pasar
+            }
+        })
+        .await
+        else {
+            return;
+        };
+        let raiz = tempfile::tempdir().unwrap();
+        let destino = raiz.path().join("datos.conf");
+        let parcial = raiz.path().join("datos.conf.magi-parcial");
+        std::fs::write(&destino, b"original").unwrap();
+        std::fs::write(&parcial, b"nuevo").unwrap();
+
+        let error = Renombrador::sin_extension()
+            .renombrar_sobre(
+                &sesion,
+                &parcial.display().to_string(),
+                &destino.display().to_string(),
+            )
+            .await
+            .unwrap_err();
+        assert!(!error.contains(SUFIJO_VIEJO), "{error}");
+        assert_eq!(original_apartado(&error), None);
+        assert_eq!(texto(&destino), "original");
+        assert_eq!(
+            nombres_en(raiz.path()),
+            vec!["datos.conf", "datos.conf.magi-parcial"],
+            "ni un apartado perdido"
+        );
+    }
+
+    /// Y si no puede volver, el error dice dónde quedó.
+    #[tokio::test]
+    async fn en_tres_pasos_un_apartado_que_no_vuelve_dice_donde_quedo() {
+        let Some((_hijo, sesion)) = sesion_con_intermediario(|tipo, rutas| {
+            if aparta(tipo, rutas, "datos.conf") {
+                Trato::HacerYFallar
+            } else if devuelve(tipo, rutas, "datos.conf") {
+                Trato::FallarSinHacer
+            } else {
+                Trato::Pasar
+            }
+        })
+        .await
+        else {
+            return;
+        };
+        let raiz = tempfile::tempdir().unwrap();
+        let destino = raiz.path().join("datos.conf");
+        let parcial = raiz.path().join("datos.conf.magi-parcial");
+        std::fs::write(&destino, b"original").unwrap();
+        std::fs::write(&parcial, b"nuevo").unwrap();
+
+        let error = Renombrador::sin_extension()
+            .renombrar_sobre(
+                &sesion,
+                &parcial.display().to_string(),
+                &destino.display().to_string(),
+            )
+            .await
+            .unwrap_err();
+        let apartado = ruta_tras(&error, "; el original quedó en ");
+        assert_eq!(original_apartado(&error), Some((true, apartado)));
+        assert!(
+            apartado.starts_with(&format!("{}{SUFIJO_VIEJO}-", destino.display())),
+            "{error}"
+        );
+        assert_eq!(texto(Path::new(apartado)), "original");
+        assert!(!destino.exists());
+    }
+
+    /// Si tras el error ni siquiera se puede mirar el apartado, el error dice
+    /// dónde puede estar: un fallo de lectura no es una ausencia.
+    #[tokio::test]
+    async fn en_tres_pasos_un_apartado_que_no_se_puede_mirar_dice_donde_puede_estar() {
+        let apartado_hecho = Arc::new(AtomicBool::new(false));
+        let visto = apartado_hecho.clone();
+        let Some((_hijo, sesion)) = sesion_con_intermediario(move |tipo, rutas| {
+            if aparta(tipo, rutas, "datos.conf") {
+                visto.store(true, Ordering::SeqCst);
+                Trato::HacerYFallar
+            } else if tipo == FXP_LSTAT
+                && visto.load(Ordering::SeqCst)
+                && rutas.iter().any(|ruta| ruta.contains(SUFIJO_VIEJO))
+            {
+                Trato::FallarSinHacer
+            } else {
+                Trato::Pasar
+            }
+        })
+        .await
+        else {
+            return;
+        };
+        let raiz = tempfile::tempdir().unwrap();
+        let destino = raiz.path().join("datos.conf");
+        let parcial = raiz.path().join("datos.conf.magi-parcial");
+        std::fs::write(&destino, b"original").unwrap();
+        std::fs::write(&parcial, b"nuevo").unwrap();
+
+        let error = Renombrador::sin_extension()
+            .renombrar_sobre(
+                &sesion,
+                &parcial.display().to_string(),
+                &destino.display().to_string(),
+            )
+            .await
+            .unwrap_err();
+        assert!(apartado_hecho.load(Ordering::SeqCst));
+        let apartado = ruta_tras(&error, "; puede que el original quedara en ");
+        assert_eq!(original_apartado(&error), Some((false, apartado)));
+        assert_eq!(texto(Path::new(apartado)), "original");
+    }
+
+    /// D505: si el último paso (borrar el apartado) falla, la sustitución está
+    /// hecha, pero el apartado guarda el contenido anterior con un nombre que
+    /// nadie conoce: quien llama lo recibe para decirlo.
+    #[tokio::test]
+    async fn en_tres_pasos_el_apartado_que_no_se_borra_llega_a_quien_llama() {
+        let Some((_hijo, sesion)) = sesion_con_intermediario(|tipo, rutas| {
+            if tipo == FXP_REMOVE && rutas.iter().any(|ruta| ruta.contains(SUFIJO_VIEJO)) {
+                Trato::FallarSinHacer
+            } else {
+                Trato::Pasar
+            }
+        })
+        .await
+        else {
+            return;
+        };
+        let raiz = tempfile::tempdir().unwrap();
+        let destino = raiz.path().join("datos.conf");
+        let parcial = raiz.path().join("datos.conf.magi-parcial");
+        std::fs::write(&destino, b"original").unwrap();
+        std::fs::write(&parcial, b"nuevo").unwrap();
+
+        let sustitucion = Renombrador::sin_extension()
+            .renombrar_sobre(
+                &sesion,
+                &parcial.display().to_string(),
+                &destino.display().to_string(),
+            )
+            .await
+            .unwrap();
+        let apartado = sustitucion
+            .apartado_sin_borrar
+            .expect("el nombre del apartado que quedó");
+        assert!(
+            apartado.starts_with(&format!("{}{SUFIJO_VIEJO}-", destino.display())),
+            "{apartado}"
+        );
+        assert_eq!(texto(&destino), "nuevo");
+        assert_eq!(texto(Path::new(&apartado)), "original");
+
+        // Sin fallos no queda nada que decir.
+        let Some((_otro_hijo, sesion)) = sesion_local().await else {
+            return;
+        };
+        std::fs::write(&parcial, b"otra vez").unwrap();
+        let sustitucion = Renombrador::sin_extension()
+            .renombrar_sobre(
+                &sesion,
+                &parcial.display().to_string(),
+                &destino.display().to_string(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sustitucion, Sustitucion::default());
+        assert_eq!(texto(&destino), "otra vez");
     }
 
     // ---------------------------------------------- paquetes acotados (F18)

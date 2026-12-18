@@ -2367,6 +2367,74 @@ async fn c_si_el_anfitrion_cancela_una_llamada_que_espera_aprobacion_la_peticion
     mcp.terminar().await;
 }
 
+/// Regresión (revisión del Sprint 0, D503): la misma cancelación del anfitrión,
+/// pasado el primer tramo. La llamada que creó la petición ya devolvió
+/// `pendiente` y el agente espera con `esperar(N)`; cancelar ese `esperar` no
+/// mandaba nada, y la petición seguía viva y aprobable en MAGI. Ahora sale de
+/// la barra como `cancelada` y no corre nada.
+#[tokio::test]
+async fn c_si_el_anfitrion_cancela_un_esperar_tras_el_primer_tramo_la_peticion_queda_cancelada() {
+    let Some(mut banco) = Banco::montar(Opciones {
+        tramo: Duration::from_millis(700),
+        ..opciones(NivelAgente::Shell)
+    })
+    .await
+    else {
+        return;
+    };
+    let mut mcp = banco.mcp().await;
+    // El primer tramo pasa sin decisión: `pendiente`, con su número.
+    let peticion = mcp
+        .herramienta(
+            "ejecutar",
+            json!({"host": HOST, "orden": "echo cancela-el-esperar"}),
+        )
+        .await
+        .espera("pendiente");
+    banco.ver_pendiente(peticion).await;
+
+    // El agente sigue con `esperar`, en un tramo largo, y el anfitrión lo
+    // cancela con la llamada ya en el servidor (la única espera a ciegas: no
+    // hay forma de ver desde fuera que el `esperar` llegó).
+    banco.tramo(TRAMO_LARGO);
+    let llamada = mcp
+        .lanzar_herramienta("esperar", json!({"peticion": peticion}))
+        .await;
+    banco.escenario.escuchar(Duration::from_millis(700)).await;
+    assert!(!mcp.contestada(llamada), "el esperar aún espera");
+    mcp.notificar_con(
+        "notifications/cancelled",
+        json!({"requestId": llamada, "reason": "la persona pulsó Esc"}),
+    )
+    .await;
+    banco
+        .lista_cuando("la petición fuera de la barra", |lista| {
+            lista.iter().all(|p| p.id != peticion)
+        })
+        .await;
+    let cancelada = banco
+        .escenario
+        .hasta(Duration::from_secs(20), |escenario| {
+            ultima_actividad(escenario)
+                .iter()
+                .any(|fila| fila.id == peticion && fila.estado == EstadoPeticion::Cancelada)
+        })
+        .await;
+    assert!(cancelada, "{:?}", banco.actividad());
+    match banco.intentar_aprobar(peticion).await {
+        Ok(resolucion) => assert_eq!(resolucion.estado, EstadoPeticion::Cancelada),
+        Err(mensaje) => assert!(!mensaje.is_empty()),
+    }
+    assert_eq!(banco.ejecuciones_con("cancela-el-esperar"), 0);
+    // El esperar cancelado no se contesta, y `magi mcp` sigue atendiendo.
+    mcp.herramienta("hosts", json!({})).await.bien();
+    assert!(
+        !mcp.contestada(llamada),
+        "se contestó una llamada cancelada"
+    );
+    mcp.terminar().await;
+}
+
 #[tokio::test]
 async fn g_magi_agente_sale_con_1_sin_clave_con_el_servidor_parado_y_en_errores_de_uso() {
     let Some(banco) = Banco::montar(opciones(NivelAgente::Mirar)).await else {

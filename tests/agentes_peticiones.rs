@@ -1220,6 +1220,55 @@ async fn las_pendientes_huerfanas_de_un_agente_no_las_sigue_otro_agente() {
     assert_eq!(lista[0].estado, EstadoPeticion::Pendiente);
 }
 
+/// D502, revisión de cierre del Sprint 0: un `magi agente ejecutar` que muere
+/// antes de recibir su respuesta (Ctrl+C, Esc del anfitrión, el plazo de su
+/// herramienta) no sabe el número de su petición: el acuse no basta, la línea de
+/// órdenes lo da al recibir `Pendiente`. La petición no se queda pendiente y
+/// aprobable para siempre: se cancela, como con `magi mcp`, y no se ejecuta. La
+/// que sí recibió su `Pendiente` sigue viva
+/// (`las_pendientes_de_la_linea_de_ordenes_sobreviven_a_su_proceso_y_las_sigue_otro`).
+#[tokio::test]
+async fn una_pendiente_de_la_linea_de_ordenes_cuyo_proceso_muere_antes_de_la_respuesta_se_cancela()
+{
+    let mut banco = Banco::nuevo(NivelAgente::Shell).await;
+    // Un tramo largo: el `Pendiente` no sale antes de que el proceso muera.
+    con_gancho(&banco.escenario, tramo(20_000));
+    let rutas = banco.escenario.rutas().clone();
+    let clave = banco.agente.clave.clone();
+    let mut cli = Puerta::conectada_como(&rutas, &clave, ClientePuerta::Cli).await;
+    cli.enviar(&libre(1, "prueba-1", "echo nunca-vista")).await;
+    let peticion = match cli.leer().await.expect("el acuse") {
+        MensajePuertaServidor::Aceptada { id: 1, peticion } => peticion,
+        otro => panic!("se esperaba el acuse y llegó {otro:?}"),
+    };
+    banco.lista_con(1).await;
+    // El proceso muere con el acuse leído y sin su respuesta.
+    drop(cli);
+    let cancelada = banco
+        .escenario
+        .hasta(Duration::from_secs(10), |e| {
+            !acciones_con(e, "nunca-vista").is_empty()
+        })
+        .await;
+    assert!(
+        cancelada,
+        "la petición debía cancelarse al morir su proceso: {:?}",
+        banco.escenario.registro()
+    );
+    let fila = &acciones_con(&banco.escenario, "nunca-vista")[0];
+    assert!(fila.contains("aprobación cancelada · cancelada"), "{fila}");
+    banco.lista_con(0).await;
+    // Ya no se puede aprobar ni se ejecuta.
+    let resolucion = banco.aprobar(peticion).await;
+    assert_eq!(
+        resolucion.estado,
+        EstadoPeticion::Cancelada,
+        "{resolucion:?}"
+    );
+    banco.escenario.escuchar(Duration::from_millis(500)).await;
+    assert_eq!(banco.ejecuciones_con("nunca-vista"), 0);
+}
+
 /// Lee en bruto lo que llega por la puerta hasta la respuesta a `id`.
 async fn hasta_la_respuesta(puerta: &mut Puerta, id: u64) -> Vec<MensajePuertaServidor> {
     let mut llegados = Vec::new();
@@ -2114,6 +2163,79 @@ async fn una_resolucion_deliberada_que_no_ejecuta_deja_la_deliberacion_cancelada
     assert_eq!(banco.escenario.anotaciones("deliberacion_aprobada"), 3);
 }
 
+/// D505, revisión de cierre del Sprint 0: una resolución que no consigue el
+/// cerrojo de la petición en su plazo (otra ventana la está resolviendo) contesta
+/// «sigue pendiente» y **no** cierra la deliberación que traía mientras el
+/// cerrojo siga tomado: la otra resolución podría estar usándola, y la fila
+/// quedaría cancelada y después con su resultado real. La cierra detrás, como
+/// `cancelada`, cuando el cerrojo queda libre y nadie la usó.
+#[tokio::test]
+async fn sin_el_cerrojo_la_deliberacion_no_se_cierra_hasta_que_lo_suelta_la_otra_resolucion() {
+    let mut banco = Banco::nuevo(NivelAgente::Shell).await;
+    let host = banco.escenario.hosts[0];
+    let rutas = banco.escenario.rutas().clone();
+    con_verificaciones(&rutas, host);
+    con_gancho(
+        &banco.escenario,
+        GanchoPruebas {
+            tramo: Duration::from_millis(400),
+            plazo_cerrojo: Duration::from_millis(300),
+            ..GanchoPruebas::default()
+        },
+    );
+    // Una conexión con el gancho ya puesto: el servidor queda a mano de la prueba.
+    let _registro = Puerta::conectada(&rutas, &banco.agente.clave).await;
+    let peticion = banco.pendiente("echo cerrojo-ajeno").await;
+    let plan = banco.detalle(peticion).await.unwrap().plan.unwrap();
+    let id = deliberar(
+        &rutas,
+        &plan.accion,
+        plan.hosts.clone(),
+        ResultadoDeliberacion::Aprobada,
+        None,
+    );
+    // Otra resolución tiene el cerrojo.
+    let otra_resolucion =
+        magi::servidor::puerta_peticiones::retener_cerrojo_de_peticion_para_pruebas(
+            &rutas, peticion,
+        )
+        .await
+        .expect("la petición está viva");
+    let r = aprobar_deliberada(&mut banco, peticion, id).await;
+    assert_eq!(r.estado, EstadoPeticion::Pendiente, "{r:?}");
+    assert!(
+        r.mensaje
+            .as_deref()
+            .is_some_and(|mensaje| mensaje.contains("Otra ventana")),
+        "{r:?}"
+    );
+    banco.escenario.escuchar(Duration::from_millis(500)).await;
+    assert_eq!(
+        resultado_de_deliberacion(&rutas, id),
+        None,
+        "sin el cerrojo no se cierra la deliberación"
+    );
+    // Suelto el cerrojo sin que nadie la usara: se cierra como cancelada.
+    drop(otra_resolucion);
+    let cerrada = banco
+        .escenario
+        .hasta(Duration::from_secs(10), |e| {
+            resultado_de_deliberacion(e.rutas(), id).is_some()
+        })
+        .await;
+    assert!(
+        cerrada,
+        "la deliberación sin usar se cierra tras el cerrojo"
+    );
+    assert_eq!(
+        resultado_de_deliberacion(&rutas, id).as_deref(),
+        Some("cancelada")
+    );
+    assert_eq!(banco.ejecuciones_con("cerrojo-ajeno"), 0);
+    let lista = banco.lista_con(1).await;
+    assert_eq!(lista[0].estado, EstadoPeticion::Pendiente);
+}
+
 // ----------------------------------------------------------------- sudo
 
 /// La contraseña de sudo de las pruebas: un valor marcador que no debe
@@ -2508,7 +2630,8 @@ async fn banco_con_llavero(gancho: GanchoPruebas) -> Banco {
 }
 
 /// Lo que llega por la puerta durante un rato, contestando como `magi mcp` sin
-/// ninguna llamada en vuelo: a un `PideLlavero`, «sin contraseña».
+/// ninguna llamada en vuelo: a un `PideLlavero`, «aplazar» (no puede mirar el
+/// llavero).
 async fn escuchar_sin_llamada(puerta: &mut Puerta, plazo: Duration) -> Vec<MensajePuertaServidor> {
     let fin = Instant::now() + plazo;
     let mut llegados = Vec::new();
@@ -2527,11 +2650,38 @@ async fn escuchar_sin_llamada(puerta: &mut Puerta, plazo: Duration) -> Vec<Mensa
                 .enviar(&MensajePuertaCliente::Llavero {
                     peticion: *peticion,
                     contrasena: None,
-                    aplazar: false,
+                    aplazar: true,
                 })
                 .await;
         }
         llegados.push(mensaje);
+    }
+}
+
+/// Lee hasta la respuesta a `id` contestando a cada `PideLlavero` con la
+/// contraseña del llavero, como `magi mcp` con una llamada en vuelo. Devuelve si
+/// se pidió el llavero y la respuesta.
+async fn hasta_la_respuesta_con_llavero(
+    puerta: &mut Puerta,
+    id: u64,
+) -> (bool, MensajePuertaServidor) {
+    let mut pedido = false;
+    loop {
+        let mensaje = puerta.leer().await.expect("la puerta contestó");
+        if let MensajePuertaServidor::PideLlavero { peticion, .. } = &mensaje {
+            pedido = true;
+            puerta
+                .enviar(&MensajePuertaCliente::Llavero {
+                    peticion: *peticion,
+                    contrasena: Some(Secreto::nuevo(contrasena_de_prueba())),
+                    aplazar: false,
+                })
+                .await;
+            continue;
+        }
+        if id_de_respuesta(&mensaje) == Some(id) {
+            return (pedido, mensaje);
+        }
     }
 }
 
@@ -2611,6 +2761,144 @@ async fn una_aprobada_sin_llamada_en_vuelo_pide_el_llavero_en_la_siguiente_llama
             !detalle.contains(&contrasena_de_prueba()),
             "{tipo}: {detalle}"
         );
+    }
+}
+
+/// D503, revisión de cierre del Sprint 0: el servidor aún cuenta una llamada que
+/// `magi mcp` ya soltó (su anfitrión la abandonó) y le pide por esa conexión el
+/// llavero de lo aprobado. `magi mcp`, sin ninguna llamada en vuelo, contesta
+/// `aplazar`, que no es «no está en el llavero»: la aprobada no falla (antes
+/// acababa en `sin_credenciales` en unos 75 ms y el host quedaba 30 s dando ese
+/// error de memoria), no se le vuelve a preguntar mientras el servidor siga
+/// contando la llamada abandonada, nada queda recordado y la orden corre en la
+/// siguiente llamada.
+#[tokio::test]
+async fn un_llavero_aplazado_por_una_llamada_abandonada_espera_a_la_siguiente_llamada() {
+    let mut banco = banco_con_llavero(tramo(400)).await;
+    let peticion = banco.pendiente("echo aplazada-$((40+2))").await;
+    // Una llamada que el anfitrión abandona: el servidor la cuenta en vuelo
+    // durante su tramo (4 s), pero `magi mcp` ya no la espera.
+    con_gancho(&banco.escenario, tramo(4000));
+    banco.puerta.enviar(&esperar_peticion(50, peticion)).await;
+    assert_eq!(
+        banco.aprobar(peticion).await.estado,
+        EstadoPeticion::EnCurso
+    );
+    // Se le pide el llavero por esa conexión, que para el servidor tiene una
+    // llamada en vuelo; contesta `aplazar`.
+    let solicitud = loop {
+        let mensaje = banco.puerta.leer().await.expect("la puerta contestó");
+        match mensaje {
+            MensajePuertaServidor::PideLlavero { peticion, .. } => break peticion,
+            otro => assert_ne!(
+                id_de_respuesta(&otro),
+                Some(50),
+                "la llamada abandonada no debía acabar antes: {otro:?}"
+            ),
+        }
+    };
+    banco
+        .puerta
+        .enviar(&MensajePuertaCliente::Llavero {
+            peticion: solicitud,
+            contrasena: None,
+            aplazar: true,
+        })
+        .await;
+    // Mientras sigue la llamada abandonada: ni otra pregunta (no se le pregunta
+    // en bucle), ni fallo, ni ejecución.
+    let llegados = escuchar_sin_llamada(&mut banco.puerta, Duration::from_millis(1500)).await;
+    assert!(
+        !llegados
+            .iter()
+            .any(|m| matches!(m, MensajePuertaServidor::PideLlavero { .. })),
+        "tras `aplazar` no se vuelve a preguntar hasta la siguiente llamada: {llegados:?}"
+    );
+    assert!(
+        acciones_con(&banco.escenario, "aplazada-").is_empty(),
+        "la aprobada no debía terminar: {:?}",
+        banco.escenario.registro()
+    );
+    assert_eq!(banco.ejecuciones_con("aplazada-"), 0);
+    let lista = banco.lista_con(1).await;
+    assert_eq!(lista[0].estado, EstadoPeticion::EnCurso);
+
+    // Nada quedó recordado: la siguiente llamada que toca el host vuelve a
+    // pedir el llavero en vez de recibir `sin_credenciales` de memoria.
+    banco.puerta.enviar(&libre(8, "prueba-1", "uname -s")).await;
+    let (pedido, respuesta) = hasta_la_respuesta_con_llavero(&mut banco.puerta, 8).await;
+    assert!(pedido, "la siguiente llamada pide el llavero");
+    assert!(
+        !matches!(respuesta, MensajePuertaServidor::Error { .. }),
+        "{respuesta:?}"
+    );
+
+    // Y la aprobada corre ya, con la contraseña que dio esa llamada.
+    let mut respuesta = None;
+    for id in 101..=160 {
+        banco.puerta.enviar(&esperar_peticion(id, peticion)).await;
+        let (_, mensaje) = hasta_la_respuesta_con_llavero(&mut banco.puerta, id).await;
+        if !matches!(mensaje, MensajePuertaServidor::Pendiente { .. }) {
+            respuesta = Some(mensaje);
+            break;
+        }
+    }
+    match &respuesta {
+        Some(MensajePuertaServidor::Resultado { estado, texto, .. }) => {
+            assert_eq!(*estado, EstadoPeticion::Hecha, "{texto}");
+            assert!(texto.contains("aplazada-42"), "{texto}");
+            assert!(!texto.contains(&contrasena_de_prueba()));
+        }
+        otro => panic!("{otro:?}"),
+    }
+    assert_eq!(banco.ejecuciones_con("aplazada-"), 1);
+    for (tipo, detalle) in banco.escenario.registro() {
+        assert!(
+            !detalle.contains(&contrasena_de_prueba()),
+            "{tipo}: {detalle}"
+        );
+    }
+}
+
+/// Lo mismo con la conexión de una llamada en vuelo (la de una orden de
+/// lectura): su anfitrión la abandona mientras el servidor conecta, `magi mcp`
+/// contesta `aplazar` al `PideLlavero` y esa llamada falla, pero el fallo no se
+/// recuerda: la siguiente vuelve a pedir el llavero y corre, en vez de recibir
+/// `sin_credenciales` de memoria durante 30 s.
+#[tokio::test]
+async fn un_llavero_aplazado_en_una_llamada_no_se_recuerda_como_sin_credenciales() {
+    let mut banco = banco_con_llavero(tramo(4000)).await;
+    banco.puerta.enviar(&libre(1, "prueba-1", "uname -s")).await;
+    let solicitud = loop {
+        let mensaje = banco.puerta.leer().await.expect("la puerta contestó");
+        match mensaje {
+            MensajePuertaServidor::PideLlavero { peticion, .. } => break peticion,
+            otro => assert_ne!(id_de_respuesta(&otro), Some(1), "{otro:?}"),
+        }
+    };
+    banco
+        .puerta
+        .enviar(&MensajePuertaCliente::Llavero {
+            peticion: solicitud,
+            contrasena: None,
+            aplazar: true,
+        })
+        .await;
+    // La abandonada acaba (nadie la lee: el anfitrión ya no la espera).
+    banco.puerta.esperar_id(1).await;
+    // La siguiente pregunta otra vez y corre.
+    banco.puerta.enviar(&libre(2, "prueba-1", "uname -s")).await;
+    let (pedido, respuesta) = hasta_la_respuesta_con_llavero(&mut banco.puerta, 2).await;
+    assert!(
+        pedido,
+        "no se sirvió `sin_credenciales` de memoria: {respuesta:?}"
+    );
+    match respuesta {
+        MensajePuertaServidor::Resultado { estado, texto, .. } => {
+            assert_eq!(estado, EstadoPeticion::Hecha, "{texto}");
+            assert!(texto.contains("Linux"), "{texto}");
+        }
+        otro => panic!("{otro:?}"),
     }
 }
 
@@ -2893,17 +3181,13 @@ async fn sin_herramienta_de_avisos_no_pasa_nada() {
 
 // ------------------------------------------- trabajo del servidor y actividad
 
-#[tokio::test]
-async fn un_servidor_con_peticiones_de_agentes_cuenta_como_trabajo_y_no_se_apaga_solo() {
-    let mut banco = Banco::nuevo(NivelAgente::Shell).await;
-    let peticion = banco.pendiente("echo trabajo").await;
-    banco.lista_con(1).await;
-    let rutas = banco.escenario.rutas().clone();
-
-    // Un cliente de otra versión de protocolo ve el trabajo en el rechazo.
-    let mut stream = UnixStream::connect(magi::servidor::ruta_socket(&rutas))
+/// El `agentes` de `TrabajoServidor` que ve un cliente de otra versión de
+/// protocolo en `VersionIncompatible`: lo que miran `magi servidor parar` y la
+/// sustitución por un servidor nuevo.
+async fn trabajo_de_agentes(rutas: &Rutas) -> u32 {
+    let mut stream = UnixStream::connect(magi::servidor::ruta_socket(rutas))
         .await
-        .unwrap();
+        .expect("conectando para preguntar el trabajo");
     enviar(
         &mut stream,
         &MensajeCliente::Hola {
@@ -2919,9 +3203,20 @@ async fn un_servidor_con_peticiones_de_agentes_cuenta_como_trabajo_y_no_se_apaga
         MensajeServidor::VersionIncompatible {
             trabajo: Some(TrabajoServidor { agentes, .. }),
             ..
-        } => assert_eq!(agentes, 1),
-        otro => panic!("{otro:?}"),
+        } => agentes,
+        otro => panic!("se esperaba VersionIncompatible con trabajo y llegó {otro:?}"),
     }
+}
+
+#[tokio::test]
+async fn un_servidor_con_peticiones_de_agentes_cuenta_como_trabajo_y_no_se_apaga_solo() {
+    let mut banco = Banco::nuevo(NivelAgente::Shell).await;
+    let peticion = banco.pendiente("echo trabajo").await;
+    banco.lista_con(1).await;
+    let rutas = banco.escenario.rutas().clone();
+
+    // Un cliente de otra versión de protocolo ve el trabajo en el rechazo.
+    assert_eq!(trabajo_de_agentes(&rutas).await, 1);
 
     // Sin ninguna ventana, la petición pendiente mantiene vivo al servidor más
     // allá de la gracia (1 s en estas pruebas).
@@ -3035,6 +3330,13 @@ async fn el_resultado_de_la_linea_de_ordenes_sin_recoger_mantiene_vivo_al_servid
         !escenario.tarea_magi.is_finished(),
         "el servidor se apagó con un resultado de la línea de órdenes sin recoger"
     );
+    // Y es trabajo del servidor: un `magi` de otra versión no lo sustituye «sin
+    // trabajo» (perdería el resultado).
+    assert_eq!(
+        trabajo_de_agentes(&rutas).await,
+        1,
+        "el resultado sin recoger cuenta en TrabajoServidor.agentes"
+    );
     // Otro proceso lo recoge...
     let mut otra = Puerta::conectada_como(&rutas, &clave, ClientePuerta::Cli).await;
     match otra.pedir(esperar_peticion(1, peticion)).await {
@@ -3043,6 +3345,13 @@ async fn el_resultado_de_la_linea_de_ordenes_sin_recoger_mantiene_vivo_al_servid
             assert!(texto.contains("sin-recoger"), "{texto}");
         }
         otro => panic!("{otro:?}"),
+    }
+    // Recogido, ya no (la llamada que lo recogió suelta su cuenta enseguida).
+    let mut restante = 20;
+    while trabajo_de_agentes(&rutas).await != 0 {
+        restante -= 1;
+        assert!(restante > 0, "recogido, el resultado ya no es trabajo");
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
     drop(otra);
     // ...y ya no retiene al servidor.

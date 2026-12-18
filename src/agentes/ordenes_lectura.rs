@@ -36,9 +36,10 @@
 //! # De dónde se lee y en qué hosts (cierre de la Fase 18, D504)
 //!
 //! - `journalctl` no admite las opciones que cambian de dónde se lee el
-//!   diario: `-i`/`--file`, `-D`/`--directory`, `--root` e `--image` (y, por
-//!   prefijo, `--image-policy`). Con ellas leería cualquier fichero o árbol
-//!   que se le diga, no el diario del host.
+//!   diario: `-i`/`--file`, `-D`/`--directory`, `--root`, `--image` (y, por
+//!   prefijo, `--image-policy`) y `-M`/`--machine`. Con ellas leería cualquier
+//!   fichero o árbol que se le diga, o el diario de un contenedor local, no el
+//!   del host.
 //! - `systemctl` tampoco admite `--root` ni `--image` (ni detrás del verbo
 //!   como `--opcion=valor`): leería las unidades de otro árbol.
 //! - `ps` nunca con `-E`, en ningún grupo con guion (`-E`, `-eE`, `-Ef`), y
@@ -196,9 +197,10 @@ const SS: Prohibidas = Prohibidas {
 /// diario (§7.3), más `--cursor-file`, que escribe en un fichero. Desde el
 /// cierre (D504), tampoco lo que cambia de dónde se lee: `-i`/`--file`,
 /// `-D`/`--directory`, `--root` e `--image` (`--image-policy` empieza por
-/// `image` y cae con ella).
+/// `image` y cae con ella), ni `-M`/`--machine`, que lee el diario de la raíz
+/// de un contenedor local (como `systemctl -M`).
 const JOURNALCTL: Prohibidas = Prohibidas {
-    cortas: &['f', 'i', 'D'],
+    cortas: &['f', 'i', 'D', 'M'],
     largas: &[
         "follow",
         "vacuum",
@@ -218,6 +220,7 @@ const JOURNALCTL: Prohibidas = Prohibidas {
         "directory",
         "root",
         "image",
+        "machine",
     ],
     seguras: &["cursor"],
 };
@@ -2390,9 +2393,22 @@ mod pruebas {
             "journalctl -oshort-iso",
             "journalctl -oshort-precise",
             "journalctl -uDocker",
+            // --machine y su corta, -M: el diario de la raíz de un
+            // contenedor local (también por prefijo, «--m…»).
+            "journalctl -M web",
+            "journalctl -Mweb",
+            "journalctl --machine=web",
+            "journalctl --machine web -u x",
+            "journalctl --mach=web",
+            "journalctl --ma=web",
+            "journalctl --m=web",
+            "journalctl -nM web",
+            "journalctl -u x -M web",
+            "journalctl -uMiServicio",
             // Detrás del fin de opciones también se vigilan.
             "journalctl -- --root=/x",
             "journalctl -- -D /x",
+            "journalctl -- -M web",
         ]);
         // Las que se parecen y no lo son.
         todas_si(&[
@@ -2411,6 +2427,10 @@ mod pruebas {
             "journalctl --fields",
             "journalctl --field=_PID",
             "journalctl --reverse",
+            "journalctl -m",
+            "journalctl --merge",
+            "journalctl -u machine.slice",
+            "journalctl -u Mi-servicio",
         ]);
     }
 

@@ -44,33 +44,84 @@ pub const PRIVILEGIO_DESCONOCIDO: &str = "desconocido";
 pub const MENSAJE_PRIVILEGIO_DESCONOCIDO: &str =
     "privilegio desconocido: el host no pudo comprobar si el usuario puede usar sudo";
 
-/// Privilegio y uid del host a partir de la salida de `privilegio`
-/// (`MAGI_UID=`, `MAGI_PRIV=`).
+/// Lo que dijo el host de su privilegio: uno conocido o «desconocido» (D504).
 ///
-/// `MAGI_PRIV=desconocido` es un error, no un [`Privilegio`] (D504): así nadie
-/// lo guarda como `sin_sudo` ni lo usa como pista. Quien llama lo dice como
-/// «desconocido» y lo vuelve a preguntar la próxima vez.
-pub fn privilegio(salida: &str) -> Result<(u32, Privilegio), ErrorLectura> {
+/// El desconocido no es un hecho: nadie lo guarda (se vuelve a preguntar) y
+/// nunca se dice «sin sudo» por él. Para actuar se trata como «pide
+/// contraseña» ([`Self::para_actuar`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrivilegioLeido {
+    Conocido(Privilegio),
+    /// El host no pudo comprobar sudo (plazo o un fallo que no reconoce).
+    Desconocido,
+}
+
+impl PrivilegioLeido {
+    /// El privilegio, si el host lo dijo.
+    pub fn conocido(self) -> Option<Privilegio> {
+        match self {
+            PrivilegioLeido::Conocido(privilegio) => Some(privilegio),
+            PrivilegioLeido::Desconocido => None,
+        }
+    }
+
+    /// Con qué privilegio se actúa y se enseña: el desconocido, como «pide
+    /// contraseña» (se pide antes de una acción y se puede dar con `!`).
+    pub fn para_actuar(self) -> Privilegio {
+        self.conocido().unwrap_or(Privilegio::SudoConClave)
+    }
+
+    /// La pista que recibe el script. El desconocido va como «pide contraseña»
+    /// solo si la orden lleva contraseña; sin ella, como `sin_sudo`, para no
+    /// gastar en cada `sudo -n` el plazo de un host que ya no contestó.
+    pub fn pista(self, con_contrasena: bool) -> Privilegio {
+        match self {
+            PrivilegioLeido::Conocido(privilegio) => privilegio,
+            PrivilegioLeido::Desconocido if con_contrasena => Privilegio::SudoConClave,
+            PrivilegioLeido::Desconocido => Privilegio::SinSudo,
+        }
+    }
+}
+
+/// Privilegio y uid del host a partir de la salida de `privilegio`
+/// (`MAGI_UID=`, `MAGI_PRIV=`), con `MAGI_PRIV=desconocido` como
+/// [`PrivilegioLeido::Desconocido`]. Una salida sin uid o sin un `MAGI_PRIV`
+/// válido es un error (no se entiende), no un desconocido.
+pub fn privilegio_leido(salida: &str) -> Result<(u32, PrivilegioLeido), ErrorLectura> {
     let mut uid = None;
     let mut privilegio = None;
-    let mut desconocido = false;
     for linea in salida.lines() {
         let linea = linea.trim_end_matches('\r');
         if let Some(valor) = campo(linea, "MAGI_UID=") {
             uid = valor.trim().parse::<u32>().ok();
         } else if let Some(valor) = campo(linea, "MAGI_PRIV=") {
             let valor = valor.trim();
-            desconocido = valor == PRIVILEGIO_DESCONOCIDO;
-            privilegio = Privilegio::desde_texto(valor);
+            privilegio = if valor == PRIVILEGIO_DESCONOCIDO {
+                Some(PrivilegioLeido::Desconocido)
+            } else {
+                Privilegio::desde_texto(valor).map(PrivilegioLeido::Conocido)
+            };
         }
     }
     let uid = uid.ok_or_else(|| ErrorLectura("falta MAGI_UID o no es un número".to_string()))?;
-    if desconocido {
-        return Err(ErrorLectura(MENSAJE_PRIVILEGIO_DESCONOCIDO.to_string()));
-    }
     let privilegio =
         privilegio.ok_or_else(|| ErrorLectura("falta MAGI_PRIV o no es válido".to_string()))?;
     Ok((uid, privilegio))
+}
+
+/// Privilegio y uid del host a partir de la salida de `privilegio`, solo si
+/// es conocido.
+///
+/// `MAGI_PRIV=desconocido` es un error, no un [`Privilegio`] (D504): así nadie
+/// lo guarda como `sin_sudo`. Quien tenga que actuar aunque no se sepa usa
+/// [`privilegio_leido`].
+pub fn privilegio(salida: &str) -> Result<(u32, Privilegio), ErrorLectura> {
+    match privilegio_leido(salida)? {
+        (uid, PrivilegioLeido::Conocido(privilegio)) => Ok((uid, privilegio)),
+        (_, PrivilegioLeido::Desconocido) => {
+            Err(ErrorLectura(MENSAJE_PRIVILEGIO_DESCONOCIDO.to_string()))
+        }
+    }
 }
 
 /// Resultado de la suborden `sudo`: `ok`, `rechazada` o `sin_sudo`.

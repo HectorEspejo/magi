@@ -1003,14 +1003,15 @@ pub(super) async fn ejecutar(
     if cancelar.is_cancelled() {
         return Err(ErrorPuerta::nuevo(CodigoError::Cortada, MENSAJE_CORTADA));
     }
-    if plan.con_sudo {
+    let apartado = if plan.con_sudo {
         escribir_con_sudo(&contexto, estado, peticion, plan, sudo.as_ref(), cancelar).await?;
+        None
     } else {
-        escribir_por_sftp(&contexto, peticion, plan, cancelar).await?;
-    }
+        escribir_por_sftp(&contexto, peticion, plan, cancelar).await?
+    };
     // La contraseña, si la hubo, se suelta aquí en todas las ramas.
     drop(sudo);
-    Ok(respuesta_de_escritura(plan))
+    Ok(respuesta_de_escritura(plan, apartado.as_deref()))
 }
 
 /// Repite lo de `preparar` con lo que hay ahora en el host y lo compara con el
@@ -1187,13 +1188,14 @@ async fn anotar_escritura_tras_el_corte(
 }
 
 /// Sin sudo: temporal junto al destino, modo y dueño del original y el
-/// renombrador de `sftp.rs`.
+/// renombrador de `sftp.rs`. Devuelve el original apartado que no se pudo
+/// borrar tras sustituirlo, si lo hay (ver [`sftp::Sustitucion`]).
 async fn escribir_por_sftp(
     contexto: &Contexto<'_>,
     peticion: &PeticionRemota,
     plan: &PlanEscritura,
     cancelar: &CancellationToken,
-) -> Result<(), ErrorPuerta> {
+) -> Result<Option<String>, ErrorPuerta> {
     let auxiliares = contexto
         .auxiliares()
         .await
@@ -1279,9 +1281,14 @@ async fn escribir_por_sftp(
             // (en OpenSSH es `link()` + `unlink()`); uno existente, con el
             // renombrador que sustituye.
             let hecho = if es_nuevo {
-                sftp::renombrar(&sesion, &origen, &real).await
+                sftp::renombrar(&sesion, &origen, &real)
+                    .await
+                    .map(|()| None)
             } else {
-                renombrador.renombrar_sobre(&sesion, &origen, &real).await
+                renombrador
+                    .renombrar_sobre(&sesion, &origen, &real)
+                    .await
+                    .map(|sustitucion| sustitucion.apartado_sin_borrar)
             };
             if hecho.is_err() {
                 let _ = timeout(PLAZO_BORRAR, sesion.remove_file(origen)).await;
@@ -1318,23 +1325,49 @@ async fn escribir_por_sftp(
             (hecho, existe_ahora)
         });
         match tarea.await {
-            Ok((Ok(()), _)) => Ok(()),
+            Ok((Ok(apartado), _)) => Ok(apartado),
             Ok((Err(_), true)) => Err(cambiado()),
-            Ok((Err(motivo), false)) => Err(clasificar_error_remoto(&motivo)),
+            Ok((Err(motivo), false)) => Err(con_el_original_apartado(
+                clasificar_error_remoto(&motivo),
+                &motivo,
+            )),
             Err(_) => Err(fallo_remoto(MENSAJE_CANAL_PERDIDO)),
         }
     }
     .await;
     match resultado {
-        Ok(()) => {
+        Ok(apartado) => {
             guarda.desarmar();
-            Ok(())
+            Ok(apartado)
         }
         Err(error) => {
             guarda.borrar().await;
             Err(error)
         }
     }
+}
+
+/// Si la sustitución falló con el original apartado sin poder volver a su sitio
+/// (lo dice el error del renombrador en tres pasos: [`sftp::original_apartado`]),
+/// el agente lo sabe por el mensaje: es el contenido anterior de su fichero,
+/// junto a él, y nadie más conoce su nombre. Del motivo no pasa nada más.
+fn con_el_original_apartado(mut error: ErrorPuerta, motivo: &str) -> ErrorPuerta {
+    match sftp::original_apartado(motivo) {
+        Some((true, apartado)) => {
+            error.mensaje = format!(
+                "{} El contenido anterior del fichero quedó en {apartado}.",
+                error.mensaje
+            );
+        }
+        Some((false, apartado)) => {
+            error.mensaje = format!(
+                "{} Puede que el contenido anterior del fichero quedara en {apartado}.",
+                error.mensaje
+            );
+        }
+        None => {}
+    }
+    error
 }
 
 /// Cuánto se sigue mirando el destino, tras un corte con `agentes.sh escribir` ya
@@ -1620,24 +1653,36 @@ async fn escribir_con_sudo(
 }
 
 /// La respuesta al agente: ruta, bytes, SHA-256 y si fue con sudo.
-fn respuesta_de_escritura(plan: &PlanEscritura) -> RespuestaHerramienta {
+fn respuesta_de_escritura(plan: &PlanEscritura, apartado: Option<&str>) -> RespuestaHerramienta {
     let bytes = plan.contenido.len();
     let creado = plan.existente.is_none();
-    let texto = format!(
+    let mut texto = format!(
         "fichero {}: {} · {bytes} bytes · SHA-256 {}{}\n",
         if creado { "creado" } else { "escrito" },
         plan.ruta,
         plan.sha256_nuevo,
         if plan.con_sudo { " · con sudo" } else { "" },
     );
+    // El original apartado que no se pudo borrar (en tres pasos): guarda el
+    // contenido anterior del fichero del agente, junto a él, y nadie más sabe
+    // su nombre. Va aquí y no al log.
+    if let Some(apartado) = apartado {
+        texto.push_str(&format!(
+            "aviso: el contenido anterior quedó en {apartado} (no se pudo borrar)\n"
+        ));
+    }
+    let mut datos = json!({
+        "ruta": plan.ruta,
+        "bytes": bytes,
+        "sha256": plan.sha256_nuevo,
+        "con_sudo": plan.con_sudo,
+        "creado": creado,
+    });
+    if let Some(apartado) = apartado {
+        datos["apartado_sin_borrar"] = json!(apartado);
+    }
     RespuestaHerramienta {
-        datos: json!({
-            "ruta": plan.ruta,
-            "bytes": bytes,
-            "sha256": plan.sha256_nuevo,
-            "con_sudo": plan.con_sudo,
-            "creado": creado,
-        }),
+        datos,
         bytes_devueltos: texto.len(),
         tapados: 0,
         texto,
@@ -2024,16 +2069,88 @@ mod pruebas {
             sha256_nuevo: sha256_hex(b"hola\n"),
             marca: MarcaSustitucion::default(),
         };
-        let respuesta = respuesta_de_escritura(&plan);
+        let respuesta = respuesta_de_escritura(&plan, None);
         assert_eq!(respuesta.datos["ruta"], "/etc/app.conf");
         assert_eq!(respuesta.datos["bytes"], 5);
         assert_eq!(respuesta.datos["sha256"], sha256_hex(b"hola\n"));
         assert_eq!(respuesta.datos["con_sudo"], true);
         assert_eq!(respuesta.datos["creado"], true);
+        assert!(respuesta.datos.get("apartado_sin_borrar").is_none());
         assert!(respuesta.texto.contains("fichero creado: /etc/app.conf"));
         assert!(respuesta.texto.contains("con sudo"));
+        assert!(!respuesta.texto.contains("aviso"));
         assert_eq!(respuesta.bytes_devueltos, respuesta.texto.len());
         assert_eq!(respuesta.tapados, 0);
         assert_eq!(respuesta.codigo_salida, None);
+    }
+
+    /// D505: si la sustitución falla con el original apartado sin poder volver,
+    /// el mensaje del agente dice dónde quedó; el resto del motivo, no.
+    #[test]
+    fn el_error_dice_donde_quedo_el_original_apartado() {
+        let apartado = "/srv/app/app.conf.magi-viejo-0123456789ab";
+        let base = || {
+            ErrorPuerta::nuevo(
+                CodigoError::FalloRemoto,
+                "El host devolvió un fallo y MAGI no pudo completar la petición.",
+            )
+        };
+        let error = con_el_original_apartado(
+            base(),
+            &format!("Failure: detalle del host; el original quedó en {apartado}"),
+        );
+        assert_eq!(error.codigo, CodigoError::FalloRemoto);
+        assert!(
+            error.mensaje.ends_with(&format!(
+                "El contenido anterior del fichero quedó en {apartado}."
+            )),
+            "{}",
+            error.mensaje
+        );
+        assert!(!error.mensaje.contains("detalle del host"));
+        let error = con_el_original_apartado(
+            base(),
+            &format!("Failure; puede que el original quedara en {apartado}"),
+        );
+        assert!(
+            error.mensaje.ends_with(&format!(
+                "Puede que el contenido anterior del fichero quedara en {apartado}."
+            )),
+            "{}",
+            error.mensaje
+        );
+        assert_eq!(
+            con_el_original_apartado(base(), "Failure: otra cosa"),
+            base()
+        );
+    }
+
+    /// D505: el original apartado que no se pudo borrar tras sustituirlo (en
+    /// tres pasos) guarda el contenido anterior con un nombre que nadie más
+    /// conoce: el agente que escribió lo sabe por su resultado.
+    #[test]
+    fn la_respuesta_dice_el_original_apartado_que_no_se_pudo_borrar() {
+        let apartado = "/srv/app/app.conf.magi-viejo-0123456789ab";
+        let plan = PlanEscritura {
+            ruta: "/srv/app/app.conf".into(),
+            real: "/srv/app/app.conf".into(),
+            contenido: "nuevo\n".into(),
+            crear: false,
+            existente: Some(existente(0o644, 1000, 1000)),
+            con_sudo: false,
+            sha256_nuevo: sha256_hex(b"nuevo\n"),
+            marca: MarcaSustitucion::default(),
+        };
+        let respuesta = respuesta_de_escritura(&plan, Some(apartado));
+        assert_eq!(respuesta.datos["apartado_sin_borrar"], apartado);
+        assert_eq!(respuesta.datos["creado"], false);
+        assert!(
+            respuesta.texto.contains(&format!(
+                "aviso: el contenido anterior quedó en {apartado} (no se pudo borrar)"
+            )),
+            "{}",
+            respuesta.texto
+        );
+        assert_eq!(respuesta.bytes_devueltos, respuesta.texto.len());
     }
 }

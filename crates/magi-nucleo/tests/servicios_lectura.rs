@@ -1405,3 +1405,57 @@ MAGI_FIN
     .expect_err("sin uid");
     assert!(sin_uid.to_string().contains("MAGI_UID"), "{sin_uid}");
 }
+
+/// Con quién actúa quien no puede quedarse sin el listado (la vista, el móvil y
+/// la puerta): el desconocido se lee como tal, no se guarda como un hecho y, para
+/// actuar, es «pide contraseña», nunca «sin sudo». La pista del script lo manda
+/// como «pide contraseña» solo con contraseña.
+#[test]
+fn un_privilegio_desconocido_se_lee_como_tal_y_se_actua_pidiendo_la_contrasena() {
+    use lectura::PrivilegioLeido;
+    let (uid, leido) = lectura::privilegio_leido(
+        "MAGI_UID=1000
+MAGI_PRIV=desconocido
+MAGI_FIN
+",
+    )
+    .expect("desconocido se lee");
+    assert_eq!(uid, 1000);
+    assert_eq!(leido, PrivilegioLeido::Desconocido);
+    assert_eq!(leido.conocido(), None);
+    assert_eq!(leido.para_actuar(), Privilegio::SudoConClave);
+    assert_eq!(leido.pista(true), Privilegio::SudoConClave);
+    assert_eq!(leido.pista(false), Privilegio::SinSudo);
+
+    // Uno conocido es el mismo en todo, con contraseña o sin ella.
+    for privilegio in [
+        Privilegio::Root,
+        Privilegio::SudoSinClave,
+        Privilegio::SudoConClave,
+        Privilegio::SinSudo,
+    ] {
+        let (_, leido) = lectura::privilegio_leido(&format!(
+            "MAGI_UID=1000\nMAGI_PRIV={}\n",
+            privilegio.texto()
+        ))
+        .expect("conocido");
+        assert_eq!(leido, PrivilegioLeido::Conocido(privilegio));
+        assert_eq!(leido.conocido(), Some(privilegio));
+        assert_eq!(leido.para_actuar(), privilegio);
+        assert_eq!(leido.pista(true), privilegio);
+        assert_eq!(leido.pista(false), privilegio);
+    }
+
+    // Lo que no se entiende sigue siendo un error, no un desconocido.
+    for malo in [
+        "",
+        "MAGI_PRIV=desconocido\n",
+        "MAGI_UID=1000\n",
+        "MAGI_UID=1000\nMAGI_PRIV=quizá\n",
+    ] {
+        assert!(
+            lectura::privilegio_leido(malo).is_err(),
+            "debía fallar: {malo}"
+        );
+    }
+}

@@ -29,8 +29,10 @@
 //!    solo si es `unix:path=`, y el de por defecto, `<XDG_RUNTIME_DIR>/bus`,
 //!    si existe, esté o no la variable: es donde lo buscan GDBus y `sd-bus`),
 //!    las carpetas de control del llavero (`keyring` y `gcr`, solo si existen)
-//!    y el agente SSH (`SSH_AUTH_SOCK` o, si falta, `ssh-agent.socket` del
-//!    mismo directorio si existe). Sin duplicados y siempre en ese orden. Si el
+//!    y el agente SSH (`SSH_AUTH_SOCK`, si está, y `ssh-agent.socket` del
+//!    mismo directorio, si existe, esté o no la variable: como el bus, sigue
+//!    ahí aunque la variable apunte a otro agente). Sin duplicados y siempre en
+//!    ese orden. Si el
 //!    bloque se genera sin `DBUS_SESSION_BUS_ADDRESS`, [`avisos_del_bloque`] lo
 //!    dice: el bus podría estar en otra ruta que no se ve desde ahí.
 //! 3. Reiniciar Claude Code y pedir al agente que ejecute `magi agente
@@ -290,7 +292,8 @@ fn rutas_del_bus(direccion: &str) -> Vec<String> {
 /// y ejecución), el bus de sesión (el de `DBUS_SESSION_BUS_ADDRESS` y el de por
 /// defecto del usuario, si existe, aunque la variable falte o apunte a otro
 /// sitio), las carpetas de control del llavero que existen y el agente SSH
-/// (`SSH_AUTH_SOCK` o, si falta, `ssh-agent.socket` si existe).
+/// (`SSH_AUTH_SOCK`, si está, y `ssh-agent.socket`, si existe, aunque la
+/// variable apunte a otro sitio).
 #[must_use]
 pub fn rutas_denegadas(rutas: &Rutas, entorno: &EntornoConfig) -> Vec<String> {
     let mut lista: Vec<String> = Vec::new();
@@ -310,8 +313,9 @@ pub fn rutas_denegadas(rutas: &Rutas, entorno: &EntornoConfig) -> Vec<String> {
     }
     // El bus de por defecto, esté o no la variable (y apunte donde apunte): sin
     // ella es el que usan GDBus y `sd-bus`, y con otra sigue ahí para quien lo
-    // pida por su ruta. El agente SSH de systemd, solo si el entorno no dice
-    // cuál es el suyo.
+    // pida por su ruta. Lo mismo el agente SSH de systemd, más abajo: con
+    // `SSH_AUTH_SOCK` en otro sitio (el de gcr), sigue escuchando, y `magi
+    // agente comprobar` lo mira siempre (§7.11, D506).
     let candidatos = sockets_de_usuario(rutas, entorno.plataforma);
     let existe = |socket: &PathBuf| entorno.sockets_usuario.contains(socket);
     if let Some(bus) = candidatos.first().filter(|socket| existe(socket)) {
@@ -322,17 +326,11 @@ pub fn rutas_denegadas(rutas: &Rutas, entorno: &EntornoConfig) -> Vec<String> {
             anadir(carpeta.display().to_string());
         }
     }
-    match entorno.agente_ssh.as_deref() {
-        Some(ruta) => {
-            if let Some(ruta) = ruta_absoluta_valida(ruta) {
-                anadir(ruta);
-            }
-        }
-        None => {
-            if let Some(agente) = candidatos.get(1).filter(|socket| existe(socket)) {
-                anadir(agente.display().to_string());
-            }
-        }
+    if let Some(ruta) = entorno.agente_ssh.as_deref().and_then(ruta_absoluta_valida) {
+        anadir(ruta);
+    }
+    if let Some(agente) = candidatos.get(1).filter(|socket| existe(socket)) {
+        anadir(agente.display().to_string());
     }
     lista
 }
@@ -766,7 +764,7 @@ mod pruebas {
     /// Regresión (revisión de cierre, cliente[3]): sin `DBUS_SESSION_BUS_ADDRESS`
     /// en el entorno de quien genera el bloque, el bus por defecto del usuario
     /// (`<XDG_RUNTIME_DIR>/bus`) también se niega si existe, y con él el agente
-    /// SSH de systemd si no hay `SSH_AUTH_SOCK`.
+    /// SSH de systemd, esté o no `SSH_AUTH_SOCK`.
     #[test]
     fn sin_la_variable_del_bus_se_niega_el_bus_por_defecto_si_existe() {
         let sin_variable = EntornoConfig {
@@ -803,9 +801,13 @@ mod pruebas {
             lista.contains(&"/run/user/1000/bus".to_string()),
             "{lista:?}"
         );
-        // Con `SSH_AUTH_SOCK` puesto, `ssh-agent.socket` no se añade por su cuenta.
+        // Regresión (revisión del Sprint 0, D506): con `SSH_AUTH_SOCK` en otro
+        // sitio (el agente de gcr), `ssh-agent.socket` no se negaba aunque
+        // existiera, y `magi agente comprobar` daba ✕ con el bloque que generó
+        // MAGI. Ahora se niega si existe, como el bus por defecto, detrás del
+        // de la variable.
         let con_agente = EntornoConfig {
-            agente_ssh: Some("/run/user/1000/keyring/ssh".into()),
+            agente_ssh: Some("/run/user/1000/gcr/ssh".into()),
             sockets_usuario: vec![
                 "/run/user/1000/bus".into(),
                 "/run/user/1000/ssh-agent.socket".into(),
@@ -813,8 +815,36 @@ mod pruebas {
             ..EntornoConfig::vacio(Plataforma::Linux)
         };
         let lista = rutas_denegadas(&rutas(), &con_agente);
+        assert_eq!(
+            lista[4..],
+            [
+                "/run/user/1000/bus",
+                "/run/user/1000/gcr/ssh",
+                "/run/user/1000/ssh-agent.socket",
+            ],
+            "{lista:?}"
+        );
+        // Con la variable apuntando justo a él, sale una sola vez.
+        let el_mismo = EntornoConfig {
+            agente_ssh: Some("/run/user/1000/ssh-agent.socket".into()),
+            ..con_agente.clone()
+        };
+        let lista = rutas_denegadas(&rutas(), &el_mismo);
+        assert_eq!(
+            lista
+                .iter()
+                .filter(|ruta| ruta.ends_with("ssh-agent.socket"))
+                .count(),
+            1,
+            "{lista:?}"
+        );
+        // Y si no existe, no se niega aunque falte la variable.
+        let sin_socket = EntornoConfig {
+            sockets_usuario: vec!["/run/user/1000/bus".into()],
+            ..con_agente
+        };
+        let lista = rutas_denegadas(&rutas(), &sin_socket);
         assert!(!lista.iter().any(|ruta| ruta.ends_with("ssh-agent.socket")));
-        assert!(lista.contains(&"/run/user/1000/keyring/ssh".to_string()));
         // Con el directorio de ejecución de reserva o en macOS no hay candidatos.
         let reserva = Rutas {
             runtime: "/tmp/magi-1000".into(),

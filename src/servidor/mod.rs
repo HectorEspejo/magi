@@ -223,7 +223,7 @@ impl EstadoServidor {
     /// en curso, túneles activos y ejecuciones en curso. Las ventanas
     /// adjuntas las cuenta `tarea_conexion`, que es quien pregunta.
     pub fn trabajo(&self) -> crate::protocolo::TrabajoServidor {
-        self.trabajo_con_sesiones(self.sesiones.len() as u32)
+        self.trabajo_con_sesiones(self.sesiones.len() as u32, true)
     }
 
     /// Pestañas en estado `Caida` (reconexión agotada, reconexión desactivada
@@ -242,9 +242,11 @@ impl EstadoServidor {
     /// sustituye sin preguntar, pero no es trabajo que mantenga despierto el
     /// móvil: una reconexión en curso (`Abriendo` con `reconectando`) sí
     /// cuenta. Solo lo usan el wake lock y el vigilante sin ventanas de
-    /// Termux; `trabajo` y `TrabajoServidor` no cambian.
+    /// Termux; `trabajo` y `TrabajoServidor` no cambian. Lo mismo vale para los
+    /// resultados de la línea de órdenes sin recoger: son custodia, pero ya no
+    /// corre nada.
     pub fn trabajo_vivo(&self) -> crate::protocolo::TrabajoServidor {
-        self.trabajo_con_sesiones((self.sesiones.len() - self.sesiones_caidas()) as u32)
+        self.trabajo_con_sesiones((self.sesiones.len() - self.sesiones_caidas()) as u32, false)
     }
 
     /// ¿Lo único que mantiene vivo al servidor son pestañas caídas? Hay al
@@ -253,7 +255,11 @@ impl EstadoServidor {
         self.sesiones_caidas() > 0 && self.trabajo_vivo().vacio()
     }
 
-    fn trabajo_con_sesiones(&self, sesiones: u32) -> crate::protocolo::TrabajoServidor {
+    fn trabajo_con_sesiones(
+        &self,
+        sesiones: u32,
+        con_retenidas: bool,
+    ) -> crate::protocolo::TrabajoServidor {
         crate::protocolo::TrabajoServidor {
             sesiones,
             transferencias: self
@@ -275,9 +281,10 @@ impl EstadoServidor {
             escritorios: self.escritorios.cuenta(),
             acciones_servicio: self.servicios.cuantas_acciones(),
             tuneles_temporales: tuneles_temporales::cuenta(self),
-            // Peticiones de agente pendientes o en curso y lo que va en vuelo
-            // por la puerta sin estar en ese registro (Fase 18).
-            agentes: self.agentes_en_trabajo(),
+            // Peticiones de agente pendientes o en curso, lo que va en vuelo
+            // por la puerta sin estar en ese registro (Fase 18) y los
+            // resultados de la línea de órdenes sin recoger (D502).
+            agentes: self.agentes_en_trabajo(con_retenidas),
         }
     }
 
@@ -288,15 +295,24 @@ impl EstadoServidor {
     /// registro). Es una cota inferior, no una suma: una llamada que espera a
     /// una petición del registro está en las dos cuentas. Sin ella, `magi
     /// servidor parar`, `estado` y la sustitución por un servidor nuevo veían
-    /// `agentes = 0` con una lectura en vuelo y no preguntaban.
-    fn agentes_en_trabajo(&self) -> u32 {
+    /// `agentes = 0` con una lectura en vuelo y no preguntaban. Con
+    /// `con_retenidas`, suma los resultados de la línea de órdenes que nadie ha
+    /// recogido (`Peticiones::retenidas`): sostienen al servidor sin ninguna
+    /// conexión, y un servidor nuevo los perdería.
+    fn agentes_en_trabajo(&self, con_retenidas: bool) -> u32 {
         let en_transito: usize = self
             .puertas
             .values()
             .map(|conexion| conexion.tareas.load(std::sync::atomic::Ordering::SeqCst))
             .sum();
+        let retenidas = if con_retenidas {
+            self.peticiones_agentes.retenidas()
+        } else {
+            0
+        };
         self.peticiones_agentes
             .cuenta()
+            .saturating_add(retenidas)
             .max(u32::try_from(en_transito).unwrap_or(u32::MAX))
     }
 

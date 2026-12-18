@@ -678,6 +678,103 @@ fn si_el_anfitrion_cancela_una_llamada_pendiente_la_puerta_recibe_cancelar() {
     mcp.terminar();
 }
 
+/// Regresión (revisión del Sprint 0, D503): la cancelación del anfitrión solo
+/// llegaba a la puerta en el primer tramo de 50 s. Pasado ese tramo, la llamada
+/// devuelve `pendiente` y toda espera va por `esperar(N)`, que al cancelarse no
+/// mandaba nada: la petición seguía viva y aprobable en MAGI. Ahora un
+/// `esperar(N)` cancelado manda `Cancelar{N}`, con el número del propio
+/// mensaje, y la llamada cancelada no se contesta.
+#[test]
+fn si_el_anfitrion_cancela_un_esperar_la_puerta_recibe_cancelar_por_su_peticion() {
+    let entorno = Entorno::nuevo();
+    let manejador: Manejador = Arc::new(|mensaje| match mensaje {
+        // El primer tramo pasó sin decisión: `pendiente`.
+        MensajePuertaCliente::Ejecutar { id, .. } => vec![
+            Reaccion::Enviar(MensajePuertaServidor::Aceptada {
+                id: *id,
+                peticion: 43,
+            }),
+            Reaccion::Enviar(MensajePuertaServidor::Pendiente {
+                id: *id,
+                peticion: 43,
+                estado: EstadoPeticion::Pendiente,
+            }),
+        ],
+        // `esperar` sigue esperando la aprobación: sin respuesta.
+        MensajePuertaCliente::Cancelar { id, peticion } => vec![resultado(
+            *id,
+            *peticion,
+            EstadoPeticion::Cancelada,
+            "La petición se canceló.",
+            None,
+        )],
+        _ => Vec::new(),
+    });
+    let puerta = PuertaFalsa::arrancar(&entorno, bienvenida(), manejador);
+    let mut mcp = ProcesoMcp::arrancar(&entorno, Some(CLAVE));
+    let ejecutar = mcp.herramienta(
+        "ejecutar",
+        json!({"host": "web-01", "orden": "systemctl restart nginx"}),
+    );
+    assert_eq!(ejecutar["structuredContent"]["estado"], "pendiente");
+    assert_eq!(ejecutar["structuredContent"]["peticion"], 43);
+
+    let llamada = mcp.lanzar(
+        "tools/call",
+        json!({"name": "esperar", "arguments": {"peticion": 43}}),
+    );
+    let limite = Instant::now() + ESPERA;
+    while !puerta
+        .peticiones()
+        .iter()
+        .any(|m| matches!(m, MensajePuertaCliente::Esperar { peticion: 43, .. }))
+    {
+        assert!(Instant::now() < limite, "el esperar no llegó a la puerta");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    mcp.enviar(&json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/cancelled",
+        "params": {"requestId": llamada, "reason": "la persona pulsó Esc"}
+    }));
+    let cancelaciones = |puerta: &PuertaFalsa| -> Vec<u64> {
+        puerta
+            .peticiones()
+            .iter()
+            .filter_map(|m| match m {
+                MensajePuertaCliente::Cancelar { peticion, .. } => Some(*peticion),
+                _ => None,
+            })
+            .collect()
+    };
+    let limite = Instant::now() + ESPERA;
+    while cancelaciones(&puerta).is_empty() {
+        assert!(
+            Instant::now() < limite,
+            "magi mcp no mandó Cancelar: {:?}",
+            puerta.peticiones()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(cancelaciones(&puerta), vec![43]);
+    // `magi mcp` sigue atendiendo, y la llamada cancelada no tuvo respuesta.
+    let lista = mcp.peticion("tools/list", json!({}));
+    assert_eq!(nombres(&lista).len(), 13);
+    assert!(
+        !mcp.lineas_vistas
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|linea| serde_json::from_str::<Value>(linea)
+                .is_ok_and(|m| m["id"] == json!(llamada))),
+        "se contestó una llamada cancelada"
+    );
+    mcp.terminar();
+    // Un solo `Cancelar`: cerrar no manda otro por la llamada que terminó.
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(cancelaciones(&puerta), vec![43]);
+}
+
 /// Una llamada que termina con `pendiente` (el tramo de 50 s) no se cancela al
 /// cerrar `magi mcp`: es una llamada terminada (D502 y D503). Lo que pase con la
 /// petición al cerrarse la conexión lo decide el servidor.

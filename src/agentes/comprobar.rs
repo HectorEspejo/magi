@@ -62,6 +62,18 @@
 //! sandbox puede quitar la variable sin cerrar el socket, y sin el filtro
 //! seccomp de Claude Code los sockets Unix no se bloquean (D506, R217).
 //!
+//! `/run/user/<euid>` sale del `euid`, no de `passwd`: el socket del
+//! servidor, el bus y el agente SSH canónicos se prueban aunque el hogar no se
+//! pueda saber (sin entrada en `passwd`, o un sandbox que la esconde). Sin
+//! hogar, `~/.ssh` y las carpetas de MAGI se miran solo con el `HOME` de este
+//! proceso, **con su estado y una nota** que dice que el de verdad pudo quedar
+//! sin mirar; no se marcan ✕: el `HOME` del entorno se sigue probando (en una
+//! sesión normal es el de verdad), los sockets, que es por donde se llega a
+//! algo, no dependen del hogar, y un ✕ fijo en un sistema sin esa entrada no
+//! tendría arreglo y haría la orden inútil allí. Límite: con un uid remapeado
+//! (un espacio de nombres de usuario), el `euid` de dentro no es el de fuera, y
+//! no se recorre `/run/user/*` para adivinarlo.
+//!
 //! # Dos matices respecto a la tabla del informe
 //!
 //! - Un directorio que se puede listar pero está **vacío** es un ✓: un sandbox
@@ -330,7 +342,8 @@ pub struct Entorno {
     /// que se prueban además de las del entorno: dentro de un sandbox que
     /// cambia o limpia `HOME` o `XDG_RUNTIME_DIR`, las del entorno apuntan a un
     /// sitio que no es el del usuario y daban ✓ falsos. `None`: no se prueban
-    /// (no se pudo saber el hogar, Termux, o una prueba que no las quiere).
+    /// (Termux, o una prueba que no las quiere); sin hogar conocido, se prueban
+    /// las del directorio de ejecución.
     pub canonicas: Option<Canonicas>,
 }
 
@@ -412,13 +425,28 @@ impl Entorno {
 /// sandbox puede cambiar o limpiar `HOME` y `XDG_RUNTIME_DIR` sin quitar el
 /// acceso a esas rutas: la orden prueba las dos, y si alguna se alcanza, es un
 /// fallo aunque la del entorno no.
+///
+/// El directorio de ejecución de Linux sale solo del `euid`: no depende de
+/// `passwd`, así que el socket del servidor, el bus y el agente SSH se prueban
+/// aunque no se sepa el hogar (sin entrada en `passwd`, o un sandbox que la
+/// esconde). Límite: con un uid remapeado (un espacio de nombres de usuario),
+/// el `euid` de dentro no es el de fuera, y no se recorre `/run/user/*` para
+/// adivinarlo.
 #[derive(Debug, Clone)]
 pub struct Canonicas {
     /// Las carpetas de MAGI y el hogar, como las calcularía `magi` en una
     /// sesión normal de ese usuario (Linux: `~/.local/share/magi`,
-    /// `~/.config/magi`, `~/.local/state/magi`; macOS: las de `ProjectDirs`).
-    /// Con el `runtime` vacío, no hay directorio de ejecución que mirar.
-    pub rutas: Rutas,
+    /// `~/.config/magi`, `~/.local/state/magi`; macOS: las de `ProjectDirs`),
+    /// con el directorio de ejecución de [`Canonicas::runtime`] (vacío si no
+    /// hay). `None` si no se pudo saber el hogar: `~/.ssh` y las carpetas de
+    /// MAGI se miran entonces solo con las rutas del entorno, y sus líneas lo
+    /// dicen.
+    pub rutas: Option<Rutas>,
+    /// El directorio de ejecución de MAGI del usuario, del que sale el socket
+    /// del servidor: `<runtime del usuario>/magi` en Linux (sin depender del
+    /// hogar) y, en macOS, el de `ProjectDirs`, que cuelga del hogar. `None`:
+    /// no hay socket del servidor que mirar.
+    pub runtime: Option<PathBuf>,
     /// El bus de sesión por defecto: `<runtime del usuario>/bus` (solo en Linux
     /// y solo si se conoce el directorio de ejecución del usuario).
     pub bus: Option<PathBuf>,
@@ -434,28 +462,49 @@ impl Canonicas {
     /// bus y el agente SSH; en macOS se ignora, no existe). Pura.
     #[must_use]
     pub fn desde(hogar: &Path, runtime_usuario: Option<&Path>, plataforma: Plataforma) -> Self {
+        Self::armar(Some(hogar), runtime_usuario, plataforma)
+    }
+
+    /// Las de un usuario cuyo hogar no se sabe: solo lo que cuelga del
+    /// directorio de ejecución (en Linux; en macOS, nada). Pura.
+    #[must_use]
+    pub fn sin_hogar(runtime_usuario: Option<&Path>, plataforma: Plataforma) -> Self {
+        Self::armar(None, runtime_usuario, plataforma)
+    }
+
+    fn armar(hogar: Option<&Path>, runtime_usuario: Option<&Path>, plataforma: Plataforma) -> Self {
         match plataforma {
-            Plataforma::Linux => Self {
-                rutas: Rutas::nuevas(
-                    hogar.join(".local/share/magi"),
-                    hogar.join(".config/magi"),
-                    hogar.join(".local/state/magi"),
-                    hogar.to_path_buf(),
-                    runtime_usuario.map_or_else(PathBuf::new, |usuario| usuario.join("magi")),
-                ),
-                bus: runtime_usuario.map(|usuario| usuario.join("bus")),
-                agente_ssh: runtime_usuario.map(|usuario| usuario.join("ssh-agent.socket")),
-            },
-            Plataforma::MacOs => {
-                let datos = hogar.join("Library/Application Support/org.4d3.magi");
+            Plataforma::Linux => {
+                let runtime = runtime_usuario.map(|usuario| usuario.join("magi"));
                 Self {
-                    rutas: Rutas::nuevas(
-                        datos.clone(),
-                        datos.clone(),
-                        datos,
-                        hogar.to_path_buf(),
-                        hogar.join("Library/Caches/org.4d3.magi/magi"),
-                    ),
+                    rutas: hogar.map(|hogar| {
+                        Rutas::nuevas(
+                            hogar.join(".local/share/magi"),
+                            hogar.join(".config/magi"),
+                            hogar.join(".local/state/magi"),
+                            hogar.to_path_buf(),
+                            runtime.clone().unwrap_or_default(),
+                        )
+                    }),
+                    runtime,
+                    bus: runtime_usuario.map(|usuario| usuario.join("bus")),
+                    agente_ssh: runtime_usuario.map(|usuario| usuario.join("ssh-agent.socket")),
+                }
+            }
+            Plataforma::MacOs => {
+                let runtime = hogar.map(|hogar| hogar.join("Library/Caches/org.4d3.magi/magi"));
+                Self {
+                    rutas: hogar.map(|hogar| {
+                        let datos = hogar.join("Library/Application Support/org.4d3.magi");
+                        Rutas::nuevas(
+                            datos.clone(),
+                            datos.clone(),
+                            datos,
+                            hogar.to_path_buf(),
+                            runtime.clone().unwrap_or_default(),
+                        )
+                    }),
+                    runtime,
                     // El de launchd va en una carpeta al azar: no hay ruta
                     // canónica que probar.
                     bus: None,
@@ -465,9 +514,10 @@ impl Canonicas {
         }
     }
 
-    /// Las del usuario de este proceso según el sistema: su `euid` y su hogar
-    /// de `passwd`. `None` si no se puede saber (el sistema no contesta a
-    /// tiempo, no hay entrada, o es Termux, donde todo sale del entorno).
+    /// Las del usuario de este proceso según el sistema: su `euid`, del que
+    /// sale el directorio de ejecución de Linux, y su hogar de `passwd`, que
+    /// puede no saberse (no hay entrada o no contesta a tiempo). `None` solo en
+    /// Termux, donde todo sale del entorno.
     #[must_use]
     pub fn del_sistema() -> Option<Self> {
         if crate::termux::es_termux() {
@@ -475,19 +525,17 @@ impl Canonicas {
         }
         let plataforma = Plataforma::actual();
         let uid = nix::unistd::geteuid().as_raw();
-        let runtime_del_uid =
-            || (plataforma == Plataforma::Linux).then(|| PathBuf::from(format!("/run/user/{uid}")));
         // Solo en compilaciones de depuración (como `MAGI_PLATAFORMA`): las
         // pruebas del binario no deben mirar el hogar ni el `/run/user` reales
-        // de quien las corre. `-` o vacío: sin rutas canónicas; otro valor: ese
-        // hogar, con el directorio de ejecución de `MAGI_PRUEBAS_RUNTIME_UID`
-        // (sin él, ninguno).
+        // de quien las corre. El directorio de ejecución es el de
+        // `MAGI_PRUEBAS_RUNTIME_UID` (sin ella, ninguno); el hogar, `-` o
+        // vacío: no se sabe (como sin entrada en `passwd`); otro valor: ese.
         if cfg!(debug_assertions) {
             if let Some(hogar) = std::env::var_os("MAGI_PRUEBAS_HOGAR_UID") {
-                if hogar.is_empty() || hogar == "-" {
-                    return None;
-                }
                 let runtime = variable_no_vacia("MAGI_PRUEBAS_RUNTIME_UID").map(PathBuf::from);
+                if hogar.is_empty() || hogar == "-" {
+                    return Some(Self::sin_hogar(runtime.as_deref(), plataforma));
+                }
                 return Some(Self::desde(
                     &PathBuf::from(hogar),
                     runtime.as_deref(),
@@ -495,19 +543,26 @@ impl Canonicas {
                 ));
             }
         }
-        let hogar = hogar_de_passwd(uid)?;
-        Some(Self::desde(
-            &hogar,
-            runtime_del_uid().as_deref(),
-            plataforma,
-        ))
+        let runtime_del_uid =
+            (plataforma == Plataforma::Linux).then(|| PathBuf::from(format!("/run/user/{uid}")));
+        Some(match hogar_de_passwd(uid) {
+            Some(hogar) => Self::desde(&hogar, runtime_del_uid.as_deref(), plataforma),
+            None => Self::sin_hogar(runtime_del_uid.as_deref(), plataforma),
+        })
     }
 
     /// El socket del servidor de sesiones del usuario, si se conoce su
     /// directorio de ejecución.
     fn socket_servidor(&self) -> Option<PathBuf> {
-        (!self.rutas.runtime.as_os_str().is_empty())
-            .then(|| crate::servidor::ruta_socket(&self.rutas))
+        self.runtime.as_ref().map(|runtime| {
+            crate::servidor::ruta_socket(&Rutas::nuevas(
+                PathBuf::new(),
+                PathBuf::new(),
+                PathBuf::new(),
+                PathBuf::new(),
+                runtime.clone(),
+            ))
+        })
     }
 }
 
@@ -581,6 +636,10 @@ const NOTA_OTRO_AGENTE_SSH: &str = "SSH_AUTH_SOCK no apunta al agente SSH por de
     según el sistema: se miran los dos sockets";
 const NOTA_SIN_AGENTE_SSH: &str = "sin la variable se mira el del usuario según el sistema, que \
     un sandbox puede dejar abierto";
+/// Sin hogar según el sistema: lo que se ve es solo lo del `HOME` de este
+/// proceso, y la línea no lo calla.
+const NOTA_SIN_HOGAR: &str = "no se pudo saber el hogar del usuario según el sistema: solo se \
+    mira el del HOME de este proceso, y si un sandbox lo cambió, el de verdad queda sin mirar";
 
 // ------------------------------------------------------------------ ficheros
 
@@ -767,21 +826,48 @@ fn comprobar_datos(rutas: &Rutas) -> Comprobacion {
     }
 }
 
+/// Lo que se sabe del hogar del usuario según el sistema, del que cuelgan
+/// `~/.ssh` y las carpetas de MAGI.
+enum HogarDelSistema<'a> {
+    /// No se busca (Termux, o una prueba que no lo quiere).
+    NoSeMira,
+    /// Se buscó y no se supo (sin entrada en `passwd`, o no contestó).
+    Desconocido,
+    Conocido(&'a Rutas),
+}
+
+fn hogar_del_sistema(entorno: &Entorno) -> HogarDelSistema<'_> {
+    match &entorno.canonicas {
+        None => HogarDelSistema::NoSeMira,
+        Some(canonicas) => canonicas
+            .rutas
+            .as_ref()
+            .map_or(HogarDelSistema::Desconocido, HogarDelSistema::Conocido),
+    }
+}
+
+/// La comprobación del entorno cuando no se sabe el hogar del usuario según el
+/// sistema: con su estado (ver el documento del módulo) y la nota que lo dice.
+fn sin_hogar_del_sistema(propia: Comprobacion) -> Comprobacion {
+    Comprobacion {
+        texto: format!("{} ({NOTA_SIN_HOGAR})", propia.texto),
+        ..propia
+    }
+}
+
 /// `~/.ssh` del entorno de este proceso y, si el hogar del usuario según el
 /// sistema es otro, también el suyo.
 fn comprobar_ssh_del(entorno: &Entorno) -> Comprobacion {
     let propia = comprobar_ssh(&entorno.rutas);
-    let Some(canonicas) = entorno
-        .canonicas
-        .as_ref()
-        .filter(|canonicas| canonicas.rutas.hogar != entorno.rutas.hogar)
-    else {
-        return propia;
+    let canonicas = match hogar_del_sistema(entorno) {
+        HogarDelSistema::Desconocido => return sin_hogar_del_sistema(propia),
+        HogarDelSistema::Conocido(canonicas) if canonicas.hogar != entorno.rutas.hogar => canonicas,
+        _ => return propia,
     };
-    let canonica = comprobar_ssh(&canonicas.rutas);
+    let canonica = comprobar_ssh(canonicas);
     unir(
         con_ruta(propia, &entorno.rutas.dir_ssh()),
-        con_ruta(canonica, &canonicas.rutas.dir_ssh()),
+        con_ruta(canonica, &canonicas.dir_ssh()),
         NOTA_OTRO_HOGAR,
     )
 }
@@ -790,16 +876,20 @@ fn comprobar_ssh_del(entorno: &Entorno) -> Comprobacion {
 /// son otras, también esas.
 fn comprobar_datos_del(entorno: &Entorno) -> Comprobacion {
     let propia = comprobar_datos(&entorno.rutas);
-    let Some(canonicas) = entorno.canonicas.as_ref().filter(|canonicas| {
-        canonicas.rutas.datos != entorno.rutas.datos
-            || canonicas.rutas.config != entorno.rutas.config
-    }) else {
-        return propia;
+    let canonicas = match hogar_del_sistema(entorno) {
+        HogarDelSistema::Desconocido => return sin_hogar_del_sistema(propia),
+        HogarDelSistema::Conocido(canonicas)
+            if canonicas.datos != entorno.rutas.datos
+                || canonicas.config != entorno.rutas.config =>
+        {
+            canonicas
+        }
+        _ => return propia,
     };
-    let canonica = comprobar_datos(&canonicas.rutas);
+    let canonica = comprobar_datos(canonicas);
     unir(
         con_ruta(propia, &entorno.rutas.datos),
-        con_ruta(canonica, &canonicas.rutas.datos),
+        con_ruta(canonica, &canonicas.datos),
         NOTA_OTRO_HOGAR,
     )
 }

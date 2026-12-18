@@ -311,8 +311,6 @@ pub enum MensajePuertaCliente {
         /// vuelo (no porque no esté en el llavero): el servidor lo trata como
         /// aplazado y vuelve a pedirla en la siguiente llamada, sin recordar el
         /// fallo (D503). Opcional y aditivo: la puerta sigue en v1.
-        // CONTRATO-S0-LLAVERO: lo manda la pista de clientes y lo lee la del
-        // servidor.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         aplazar: bool,
     },

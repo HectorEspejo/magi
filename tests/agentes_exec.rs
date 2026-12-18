@@ -2337,3 +2337,34 @@ async fn servicios_con_un_privilegio_que_no_se_pudo_leer_dice_desconocido() {
         "el privilegio desconocido no debía quedar guardado ({antes} → {despues})"
     );
 }
+
+/// Corrección del D504: lo que dice sudo-rs (el sudo por defecto de Ubuntu
+/// 25.10) se reconoce. «interactive authentication is required» es sudo con
+/// contraseña y «I'm afraid I can't do that», sin sudo; ninguno es
+/// «desconocido».
+#[tokio::test]
+async fn servicios_reconoce_lo_que_dice_sudo_rs() {
+    for (mensaje, esperado, texto_esperado) in [
+        (
+            "sudo: interactive authentication is required",
+            "sudo_con_clave",
+            "privilegio en el host: sudo con contraseña",
+        ),
+        (
+            "sudo: I'm sorry usuario. I'm afraid I can't do that",
+            "sin_sudo",
+            "privilegio en el host: sin sudo",
+        ),
+    ] {
+        let mut banco = Banco::nuevo().await;
+        let guion = format!(
+            "#!/bin/sh\nprintf 'sudo %s\\n' \"$*\" >> \"@DIR@/llamadas\"\n\
+             printf '%s\\n' \"{mensaje}\" >&2\nexit 1\n"
+        );
+        instalar_falso_d504(&banco, "sudo", &guion);
+        let (texto, datos) = como_servicios(banco.servicios().await);
+        assert_eq!(datos["privilegio"], esperado, "{mensaje}: {datos}");
+        assert!(texto.contains(texto_esperado), "{mensaje}: {texto}");
+        assert!(!texto.contains("desconocido"), "{mensaje}: {texto}");
+    }
+}

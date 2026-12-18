@@ -354,15 +354,50 @@ fn armar_salida(
 }
 
 /// El *nonce* de las marcas de una respuesta: 8 bytes aleatorios en
-/// hexadecimal. Sin aleatoriedad del sistema (no debería pasar), una marca
-/// fija que lo dice: las marcas siguen saliendo y el contenido ya va
-/// neutralizado.
+/// hexadecimal (16 cifras).
 fn nonce_de_marca() -> String {
     let mut bytes = [0u8; 8];
-    match ssh_key::getrandom::fill(&mut bytes) {
-        Ok(()) => bytes.iter().map(|b| format!("{b:02x}")).collect(),
-        Err(_) => "sin-azar".to_owned(),
+    nonce_con(ssh_key::getrandom::fill(&mut bytes).ok().map(|()| bytes))
+}
+
+/// El *nonce* con los bytes aleatorios del sistema o, si no los hay (no
+/// debería pasar), con los de [`bytes_de_respaldo`]. Nunca una cadena fija:
+/// un agente que la conociera podría escribir la marca de fin con ella.
+fn nonce_con(aleatorios: Option<[u8; 8]>) -> String {
+    aleatorios
+        .unwrap_or_else(bytes_de_respaldo)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// 8 bytes que nadie de fuera puede adivinar sin el azar del sistema: los
+/// primeros del SHA-256 de un contador del proceso (dos respuestas nunca
+/// repiten), la hora con nanosegundos, el pid y la dirección de una variable de
+/// la pila (que cambia en cada arranque con ASLR).
+fn bytes_de_respaldo() -> [u8; 8] {
+    use sha2::{Digest as _, Sha256};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static CONTADOR: AtomicU64 = AtomicU64::new(0);
+    let cuenta = CONTADOR.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or_default();
+    let en_la_pila = 0u8;
+    let direccion = std::ptr::from_ref(&en_la_pila) as usize;
+    let mut resumen = Sha256::new();
+    resumen.update(cuenta.to_le_bytes());
+    resumen.update(nanos.to_le_bytes());
+    resumen.update(std::process::id().to_le_bytes());
+    resumen.update(direccion.to_le_bytes());
+    let resumen = resumen.finalize();
+    let mut bytes = [0u8; 8];
+    for (destino, origen) in bytes.iter_mut().zip(resumen.iter()) {
+        *destino = *origen;
     }
+    bytes
 }
 
 /// El contexto de un tramo: decodificado y saneado como el tramo. De él solo
@@ -2167,6 +2202,27 @@ mod pruebas {
         assert_eq!(bloques[0].apertura, lineas[1]);
         assert_eq!(bloques[0].cierre, lineas[3]);
         assert_eq!(bloques[0].cuerpo, "hola\n");
+    }
+
+    #[test]
+    fn sin_azar_del_sistema_el_nonce_no_es_fijo_ni_se_repite() {
+        // El respaldo (D504): 16 cifras hexadecimales, como el de siempre, y
+        // distinto en cada respuesta; nunca una cadena conocida.
+        let marcas: std::collections::HashSet<String> = (0..64).map(|_| nonce_con(None)).collect();
+        assert_eq!(marcas.len(), 64);
+        for marca in &marcas {
+            assert_eq!(marca.len(), 16, "{marca}");
+            assert!(
+                marca.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')),
+                "{marca}"
+            );
+            assert_ne!(marca, "sin-azar");
+        }
+        // Con azar, sus bytes tal cual.
+        assert_eq!(
+            nonce_con(Some([0x00, 0x01, 0xab, 0xcd, 0xef, 0x10, 0x7f, 0xff])),
+            "0001abcdef107fff"
+        );
     }
 
     #[test]

@@ -28,13 +28,21 @@
 //! - El servidor acusa cada petición que registra (`Aceptada{id, peticion}`)
 //!   antes de contestarla. Una llamada que se suelta sin terminar (el anfitrión
 //!   MCP la cancela) manda `Cancelar` por esa petición, para que no quede viva
-//!   y aprobable en MAGI sin que el agente sepa su número (D503); una que
-//!   terminó, aunque sea `pendiente`, no cancela nada (D502).
+//!   y aprobable en MAGI sin que el agente sepa su número (D503); también un
+//!   `esperar(N)` soltado a medias cancela la `N` que seguía, porque pasado el
+//!   primer tramo toda espera va por ahí. Una llamada que terminó, aunque sea
+//!   `pendiente`, no cancela nada (D502), y tampoco una cuya respuesta final
+//!   (un resultado o un error) ya llegó aunque nadie la leyera.
+//! - Un error después del acuse (el plazo del cliente, la conexión cortada)
+//!   lleva el número de la petición y cómo seguirla: pudo quedar pendiente en
+//!   el servidor, y repetirla la haría dos veces.
 //! - `PideLlavero{peticion, host, usuario}`: el servidor no toca el llavero, así
 //!   que se lo pide al cliente. Con un `LlaveroHost` inyectado (solo `magi mcp`)
 //!   se busca la contraseña en un hilo aparte y con plazo; sin llavero, sin
 //!   contraseña o con cualquier fallo se contesta `None` (el servidor lo
-//!   refleja como `sin_credenciales`). La contraseña viaja en `Secreto`
+//!   refleja como `sin_credenciales`). Si la pide sin que haya una llamada
+//!   propia en vuelo, se contesta `None` con `aplazar`: el servidor la vuelve a
+//!   pedir en la siguiente llamada (D503). La contraseña viaja en `Secreto`
 //!   (`Zeroizing`) y no se escribe en ningún log, mensaje de error ni salida.
 //!
 //! # Lo que ve quien llama
@@ -264,13 +272,54 @@ fn servidor_parado() -> ErrorCliente {
     )
 }
 
+/// La conexión se perdió antes de que saliera la petición (al saludar, o dos
+/// veces seguidas sin enviar nada): repetirla es seguro.
 fn conexion_perdida() -> ErrorCliente {
     ErrorCliente::SinServidor(
-        "se perdió la conexión con el servidor de MAGI (se cerró o se reinició); las \
-         peticiones pendientes se han perdido. Repite la petición; si cambia algo en un \
-         host, comprueba antes si llegó a hacerse."
+        "se perdió la conexión con el servidor de MAGI (se cerró o se reinició) antes de \
+         enviar la petición. Repítela."
             .to_string(),
     )
+}
+
+/// La conexión se cortó con la petición ya enviada. No se dice que se perdió:
+/// las pendientes de la línea de órdenes sobreviven a su conexión (D502), y
+/// repetirla la haría dos veces. Con el número de la petición, `con_numero`
+/// añade cómo seguirla.
+fn conexion_cortada() -> ErrorCliente {
+    ErrorCliente::SinServidor(
+        "se perdió la conexión con el servidor de MAGI (se cerró o se reinició) con la \
+         petición ya enviada: pudo llegar a hacerse o quedar pendiente; comprueba el host \
+         antes de repetirla."
+            .to_string(),
+    )
+}
+
+/// Cómo se sigue una petición cuyo número ya se conoce, en las palabras de
+/// cada cliente.
+fn como_seguir(cliente: ClientePuerta, numero: u64) -> String {
+    match cliente {
+        ClientePuerta::Mcp => format!(
+            "La petición {numero} pudo quedar pendiente: síguela con esperar(peticion={numero})."
+        ),
+        ClientePuerta::Cli => format!(
+            "La petición {numero} pudo quedar pendiente: síguela con «magi agente esperar \
+             {numero}»."
+        ),
+    }
+}
+
+/// Un error de este lado (`servidor_no_disponible`) que llega con la petición
+/// ya registrada en el servidor (su número llegó con el acuse, o lo seguía
+/// `esperar`): lleva su número y cómo seguirla. Los errores del servidor van
+/// tal cual: son sus palabras.
+fn con_numero(error: ErrorCliente, numero: Option<u64>, cliente: ClientePuerta) -> ErrorCliente {
+    match (error, numero) {
+        (ErrorCliente::SinServidor(mensaje), Some(numero)) => {
+            ErrorCliente::SinServidor(format!("{mensaje} {}", como_seguir(cliente, numero)))
+        }
+        (error, _) => error,
+    }
 }
 
 fn sin_respuesta() -> ErrorCliente {
@@ -777,14 +826,19 @@ const TOPE_ABANDONADAS: usize = 64;
 struct EnVuelo {
     /// Quien espera la respuesta; `None` cuando ya se entregó o se abandonó.
     emisor: Option<oneshot::Sender<Entrega>>,
-    /// El número de la petición en el servidor, en cuanto llega su acuse
-    /// (`Aceptada`).
+    /// El número de la petición en el servidor: el que sigue `esperar` desde
+    /// el principio o, si la llamada la crea, el de su acuse (`Aceptada`).
     peticion: Option<u64>,
-    /// ¿Puede quedar esperando la aprobación de la persona? Solo esas se
-    /// cancelan al abandonarse (`puede_quedar_pendiente`).
+    /// ¿Se cancela su petición si la llamada se abandona? Las que pueden
+    /// quedar esperando la aprobación de la persona y `esperar`
+    /// (`puede_quedar_pendiente` y `peticion_seguida`).
     cancelable: bool,
     /// Se abandonó antes del acuse: se cancela en cuanto se sepa su número.
     abandonada: bool,
+    /// Ya llegó su respuesta final (un resultado o un error, no un
+    /// `Pendiente`): aunque la llamada se suelte antes de leerla, la petición
+    /// terminó y no hay nada que cancelar.
+    respuesta_final: bool,
 }
 
 /// Una conexión abierta con el servidor: el escritor, las peticiones en vuelo y
@@ -798,11 +852,15 @@ struct Conexion {
     /// Por qué se cerró, si el servidor lo dijo (`Error` sin petición).
     motivo: MutexStd<Option<ErrorCliente>>,
     plazo_escritura: Duration,
+    /// Quién habla (`magi mcp` o `magi agente`): decide cómo se dice al
+    /// agente que siga una petición (`con_numero`).
+    cliente: ClientePuerta,
 }
 
 /// ¿Puede la petición quedar esperando la aprobación de la persona? Las que
-/// cambian algo, sí; las lecturas no esperan a nadie, y `esperar` y `cancelar`
-/// siguen una petición que ya existe: abandonarlas no la cancela.
+/// cambian algo, sí; las lecturas no esperan a nadie, `cancelar` ya es la
+/// cancelación y `esperar` sigue una petición que ya existe (su número va en
+/// el mensaje: `peticion_seguida`).
 fn puede_quedar_pendiente(mensaje: &MensajePuertaCliente) -> bool {
     matches!(
         mensaje,
@@ -813,6 +871,18 @@ fn puede_quedar_pendiente(mensaje: &MensajePuertaCliente) -> bool {
     )
 }
 
+/// La petición que sigue `esperar(N)`: la `N`, que se conoce desde el
+/// principio. Pasado el primer tramo de 50 s, toda espera de una aprobación va
+/// por `esperar`, así que soltarlo a medias (el anfitrión MCP cancela la
+/// llamada) cancela esa petición como soltar la llamada que la creó (D503).
+/// Las lecturas y `cancelar` no siguen ninguna.
+fn peticion_seguida(mensaje: &MensajePuertaCliente) -> Option<u64> {
+    match mensaje {
+        MensajePuertaCliente::Esperar { peticion, .. } => Some(*peticion),
+        _ => None,
+    }
+}
+
 /// Retira una llamada de las pendientes al soltarse, para que no quede una
 /// entrada huérfana, y cancela su petición si la llamada no terminó (D503).
 ///
@@ -821,9 +891,12 @@ fn puede_quedar_pendiente(mensaje: &MensajePuertaCliente) -> bool {
 /// que el agente no puede seguir, porque nunca recibió su número. Con el acuse
 /// (`Aceptada`) ya se sabe, y se manda `Cancelar` por él; si el acuse aún no
 /// llegó, la llamada queda apuntada como abandonada y se cancela en cuanto
-/// llegue. Una llamada que terminó (con su respuesta, aunque sea `pendiente`
-/// tras el tramo de 50 s, con un error o pasado su plazo) no cancela nada:
-/// `magi agente` sale con 75 y la petición sigue (D502).
+/// llegue. `esperar(N)` cancela la `N`. Una llamada que terminó (con su
+/// respuesta, aunque sea `pendiente` tras el tramo de 50 s, con un error o
+/// pasado su plazo) no cancela nada: `magi agente` sale con 75 y la petición
+/// sigue (D502). Tampoco una cuya respuesta final ya llegó, aunque se suelte
+/// antes de leerla: la petición terminó, y el `Cancelar` iría por una petición
+/// que ya no está viva.
 struct GuardiaPendiente {
     conexion: Arc<Conexion>,
     id: u64,
@@ -841,7 +914,7 @@ impl Drop for GuardiaPendiente {
         let Some(mut en_vuelo) = pendientes.remove(&self.id) else {
             return;
         };
-        if self.terminada || !en_vuelo.cancelable {
+        if self.terminada || !en_vuelo.cancelable || en_vuelo.respuesta_final {
             return;
         }
         match en_vuelo.peticion {
@@ -858,8 +931,9 @@ impl Drop for GuardiaPendiente {
                     pendientes.insert(self.id, en_vuelo);
                 }
             }
-            // La respuesta llegó, pero nadie la leyó y no hubo acuse (un
-            // servidor sin él): no hay número que cancelar.
+            // Sin emisor y sin número: no hay nada que cancelar (un
+            // `Pendiente` habría traído el número, y una respuesta final ya
+            // salió arriba).
             None => {}
         }
     }
@@ -938,17 +1012,28 @@ impl Conexion {
         self.fallar_pendientes(&error);
     }
 
+    /// Falla todas las llamadas en vuelo con `error`; las que ya tienen su
+    /// petición registrada en el servidor, con su número y cómo seguirla.
     fn fallar_pendientes(&self, error: &ErrorCliente) {
         let emisores: Vec<_> = self
             .pendientes
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .drain()
-            .filter_map(|(_, en_vuelo)| en_vuelo.emisor)
+            .filter_map(|(_, en_vuelo)| en_vuelo.emisor.map(|emisor| (emisor, en_vuelo.peticion)))
             .collect();
-        for emisor in emisores {
-            let _ = emisor.send(Err(error.clone()));
+        for (emisor, peticion) in emisores {
+            let _ = emisor.send(Err(con_numero(error.clone(), peticion, self.cliente)));
         }
+    }
+
+    /// El número de la petición de una llamada, si ya se conoce.
+    fn numero_de(&self, id: u64) -> Option<u64> {
+        self.pendientes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&id)
+            .and_then(|en_vuelo| en_vuelo.peticion)
     }
 
     /// ¿Hay alguna petición propia esperando respuesta? Las abandonadas no
@@ -987,7 +1072,18 @@ impl Conexion {
             return;
         }
         // La entrada se queda hasta que la llamada la retire (su guarda):
-        // así sigue sabiendo el número de su petición.
+        // así sigue sabiendo el número de su petición y si la respuesta era
+        // final. Si se suelta antes de leerla, un `Pendiente` deja la petición
+        // viva y se cancela; un resultado o un error, no (ya terminó).
+        match &mensaje {
+            MensajePuertaServidor::Pendiente { peticion, .. } => {
+                // De un servidor sin acuse, el `Pendiente` trae el número.
+                if en_vuelo.cancelable && en_vuelo.peticion.is_none() {
+                    en_vuelo.peticion = Some(*peticion);
+                }
+            }
+            _ => en_vuelo.respuesta_final = true,
+        }
         if let Some(emisor) = en_vuelo.emisor.take() {
             drop(pendientes);
             let _ = emisor.send(Ok(mensaje));
@@ -1008,12 +1104,13 @@ impl Conexion {
                     pendientes.remove(&id);
                     true
                 }
-                Some(en_vuelo) if en_vuelo.cancelable => {
+                Some(en_vuelo) if en_vuelo.cancelable && en_vuelo.peticion.is_none() => {
                     en_vuelo.peticion = Some(peticion);
                     false
                 }
-                // Una lectura, `esperar`, `cancelar` o un id que no es de
-                // ninguna llamada en vuelo: nada que apuntar.
+                // Una lectura, `cancelar`, `esperar` (ya sabe qué petición
+                // sigue: un acuse no la cambia) o un id que no es de ninguna
+                // llamada en vuelo: nada que apuntar.
                 _ => false,
             }
         };
@@ -1098,7 +1195,8 @@ impl Conexion {
     ) -> Result<MensajePuertaServidor, FalloLlamada> {
         let id = self.siguiente_id.fetch_add(1, Ordering::SeqCst);
         let mensaje = construir(id);
-        let cancelable = puede_quedar_pendiente(&mensaje);
+        let seguida = peticion_seguida(&mensaje);
+        let cancelable = puede_quedar_pendiente(&mensaje) || seguida.is_some();
         let linea = codificar(&mensaje).map_err(|_| {
             FalloLlamada::Error(ErrorCliente::puerta(
                 CodigoError::PeticionInvalida,
@@ -1120,9 +1218,10 @@ impl Conexion {
                 id,
                 EnVuelo {
                     emisor: Some(emisor),
-                    peticion: None,
+                    peticion: seguida,
                     cancelable,
                     abandonada: false,
+                    respuesta_final: false,
                 },
             );
         let mut guardia = GuardiaPendiente {
@@ -1153,21 +1252,31 @@ impl Conexion {
             // ejecutarla, así que no se repite.
             Ok(Err(FalloEnvio::PudoSalir)) | Err(_) => {
                 guardia.terminada = true;
-                return Err(FalloLlamada::Error(
-                    self.motivo().unwrap_or_else(conexion_perdida),
-                ));
+                return Err(FalloLlamada::Error(self.error_tras_enviar(
+                    self.motivo().unwrap_or_else(conexion_cortada),
+                    id,
+                )));
             }
         }
         let respuesta = tokio::time::timeout(plazo, receptor).await;
         guardia.terminada = true;
         match respuesta {
             Ok(Ok(Ok(mensaje))) => Ok(mensaje),
+            // Ya con su número, si lo tenía (`fallar_pendientes`).
             Ok(Ok(Err(error))) => Err(FalloLlamada::Error(error)),
             Ok(Err(_)) => Err(FalloLlamada::Error(
-                self.motivo().unwrap_or_else(conexion_perdida),
+                self.error_tras_enviar(self.motivo().unwrap_or_else(conexion_cortada), id),
             )),
-            Err(_) => Err(FalloLlamada::Error(sin_respuesta())),
+            Err(_) => Err(FalloLlamada::Error(
+                self.error_tras_enviar(sin_respuesta(), id),
+            )),
         }
+    }
+
+    /// Un error de una llamada que ya salió: con el número de su petición, si
+    /// ya se conoce (la entrada sigue ahí hasta que la suelte su guarda).
+    fn error_tras_enviar(&self, error: ErrorCliente, id: u64) -> ErrorCliente {
+        con_numero(error, self.numero_de(id), self.cliente)
     }
 }
 
@@ -1234,6 +1343,10 @@ fn campos_de_llavero_validos(host: &str, usuario: &str) -> bool {
 /// `PideLlavero` solo se atiende si hay una petición propia en vuelo, con host
 /// y usuario válidos y dentro de los topes de `ControlLlavero`; si no, se
 /// contesta «sin contraseña» (el servidor lo refleja como `sin_credenciales`).
+/// Sin una petición propia en vuelo, y solo eso (con llavero y campos
+/// válidos), la respuesta lleva además `aplazar`: no es que la contraseña no
+/// esté, es que ahora no se busca, y el servidor la pide otra vez en la
+/// siguiente llamada (D503).
 async fn bucle_lectura(
     conexion: Arc<Conexion>,
     mut lector: FramedRead<OwnedReadHalf, LinesCodec>,
@@ -1243,7 +1356,8 @@ async fn bucle_lectura(
 ) {
     let defecto = loop {
         let linea = match lector.next().await {
-            None => break conexion_perdida(),
+            // Lo que siga en vuelo ya salió hacia el servidor.
+            None => break conexion_cortada(),
             Some(Err(_)) => {
                 break ErrorCliente::SinServidor(
                     "el servidor de MAGI envió un mensaje ilegible o demasiado grande; se \
@@ -1271,11 +1385,14 @@ async fn bucle_lectura(
             } => {
                 // Solo con llavero (no la línea de órdenes), con una petición
                 // propia en vuelo y con campos que se puedan buscar; después,
-                // los topes. Todo lo demás se contesta «sin contraseña».
-                let permiso = if llavero.is_some()
-                    && conexion.hay_peticiones_en_vuelo()
-                    && campos_de_llavero_validos(&host, &usuario)
-                {
+                // los topes. Todo lo demás se contesta «sin contraseña», y lo
+                // que solo falla por no tener una llamada en vuelo, aplazado:
+                // la línea de órdenes, unos campos que no valen o los topes no
+                // cambian en la siguiente llamada, y ahí no se aplaza.
+                let buscable = llavero.is_some() && campos_de_llavero_validos(&host, &usuario);
+                let en_vuelo = conexion.hay_peticiones_en_vuelo();
+                let aplazar = buscable && !en_vuelo;
+                let permiso = if buscable && en_vuelo {
                     control.admitir()
                 } else {
                     None
@@ -1293,7 +1410,7 @@ async fn bucle_lectura(
                     let respuesta = MensajePuertaCliente::Llavero {
                         peticion,
                         contrasena,
-                        aplazar: false,
+                        aplazar,
                     };
                     // La línea lleva la contraseña: en `Zeroizing`, y no se
                     // escribe en ningún sitio más.
@@ -1745,6 +1862,7 @@ impl Puerta {
             cerrada: AtomicBool::new(false),
             motivo: MutexStd::new(None),
             plazo_escritura: self.plazos.saludo,
+            cliente: self.cliente,
         });
         tokio::spawn(bucle_lectura(
             Arc::clone(&conexion),
@@ -2415,6 +2533,9 @@ mod pruebas {
         assert!(inicio.elapsed() < Duration::from_secs(2), "tardó demasiado");
         assert_eq!(error.codigo_texto(), CODIGO_SERVIDOR_NO_DISPONIBLE);
         assert!(error.mensaje().contains("se perdió la conexión"), "{error}");
+        // Ya había salido: no se dice que se perdió ni se invita a repetirla.
+        assert!(!error.mensaje().contains("se han perdido"), "{error}");
+        assert!(!error.mensaje().contains("Repite"), "{error}");
         // Y no se repitió una petición que ya había salido.
         assert_eq!(falso.peticiones().len(), 1);
     }
@@ -2720,26 +2841,54 @@ mod pruebas {
     }
 
     #[tokio::test]
-    async fn soltar_una_lectura_o_un_esperar_no_cancela_la_peticion() {
-        // `esperar` sigue una petición que ya existe: soltarlo no la cancela,
-        // aunque el servidor acuse o conteste después con su número.
+    async fn soltar_una_lectura_o_un_cancelar_no_cancela_nada() {
+        // Una lectura no espera a nadie y `cancelar` ya es la cancelación:
+        // soltarlas no manda nada, aunque el servidor acuse con un número.
         let manejador: Manejador = Arc::new(|mensaje| match mensaje {
-            MensajePuertaCliente::Esperar { id, peticion } => vec![
+            MensajePuertaCliente::LeerFichero { id, .. } => {
+                vec![Reaccion::Enviar(MensajePuertaServidor::Aceptada {
+                    id: *id,
+                    peticion: 81,
+                })]
+            }
+            MensajePuertaCliente::Cancelar { id, peticion } => vec![
                 Reaccion::Enviar(MensajePuertaServidor::Aceptada {
                     id: *id,
                     peticion: *peticion,
                 }),
                 Reaccion::Pausa(Duration::from_millis(300)),
-                Reaccion::Enviar(MensajePuertaServidor::Pendiente {
-                    id: *id,
-                    peticion: *peticion,
-                    estado: EstadoPeticion::Pendiente,
-                }),
             ],
-            MensajePuertaCliente::LeerFichero { id, .. } => {
+            _ => Vec::new(),
+        });
+        let falso = arrancar(bienvenida(), manejador);
+        let puerta = Arc::new(cliente(&falso, ClientePuerta::Mcp));
+        soltar_a_medias(&puerta, lectura(), || !falso.peticiones().is_empty()).await;
+        soltar_a_medias(&puerta, Peticion::Cancelar { peticion: 82 }, || {
+            falso.peticiones().len() == 2
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        // Solo el `Cancelar` que se pidió, ninguno de más.
+        assert_eq!(cancelaciones(&falso), vec![82], "{:?}", falso.peticiones());
+        let conexion = puerta.conexion.lock().await.clone().unwrap();
+        assert!(conexion.pendientes.lock().unwrap().is_empty());
+    }
+
+    /// Regresión (revisión del Sprint 0, D503): pasado el primer tramo de 50 s
+    /// toda espera de una aprobación va por `esperar(N)`, y soltarlo a medias no
+    /// cancelaba nada: la petición seguía viva y aprobable en MAGI aunque el
+    /// anfitrión hubiera cancelado la llamada. Ahora se manda `Cancelar{N}` con
+    /// el número que trae el propio mensaje (no hace falta acuse), y un acuse
+    /// con otro número no lo cambia.
+    #[tokio::test]
+    async fn soltar_un_esperar_a_medias_cancela_la_peticion_que_sigue() {
+        let manejador: Manejador = Arc::new(|mensaje| match mensaje {
+            // Un acuse con otro número (un servidor raro): no cambia qué se
+            // cancela.
+            MensajePuertaCliente::Esperar { id, .. } => {
                 vec![Reaccion::Enviar(MensajePuertaServidor::Aceptada {
                     id: *id,
-                    peticion: 81,
+                    peticion: 999,
                 })]
             }
             _ => Vec::new(),
@@ -2750,11 +2899,270 @@ mod pruebas {
             !falso.peticiones().is_empty()
         })
         .await;
-        soltar_a_medias(&puerta, lectura(), || falso.peticiones().len() == 2).await;
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        assert!(cancelaciones(&falso).is_empty(), "{:?}", falso.peticiones());
+        assert_eq!(esperar_cancelacion(&falso).await, vec![80]);
         let conexion = puerta.conexion.lock().await.clone().unwrap();
         assert!(conexion.pendientes.lock().unwrap().is_empty());
+        assert!(!conexion.cerrada());
+    }
+
+    /// Un `esperar` que termina (con su resultado, `pendiente` tras el tramo o
+    /// un error) no cancela nada: el agente sigue con otro `esperar`.
+    #[tokio::test]
+    async fn un_esperar_que_termina_no_cancela_nada() {
+        let manejador: Manejador = Arc::new(|mensaje| match mensaje {
+            MensajePuertaCliente::Esperar { id, peticion } => {
+                vec![Reaccion::Enviar(match peticion {
+                    90 => MensajePuertaServidor::Resultado {
+                        id: *id,
+                        peticion: 90,
+                        estado: EstadoPeticion::Hecha,
+                        texto: "ok".into(),
+                        datos: Value::Null,
+                        codigo_salida: None,
+                    },
+                    91 => MensajePuertaServidor::Pendiente {
+                        id: *id,
+                        peticion: 91,
+                        estado: EstadoPeticion::Pendiente,
+                    },
+                    _ => MensajePuertaServidor::Error {
+                        id: Some(*id),
+                        codigo: CodigoError::PeticionDesconocida,
+                        mensaje: "No hay ninguna petición tuya con ese id.".into(),
+                    },
+                })]
+            }
+            _ => Vec::new(),
+        });
+        let falso = arrancar(bienvenida(), manejador);
+        let puerta = cliente(&falso, ClientePuerta::Mcp);
+        assert_eq!(
+            puerta
+                .pedir(Peticion::Esperar { peticion: 90 })
+                .await
+                .unwrap()
+                .estado,
+            EstadoPeticion::Hecha
+        );
+        assert_eq!(
+            puerta
+                .pedir(Peticion::Esperar { peticion: 91 })
+                .await
+                .unwrap()
+                .estado,
+            EstadoPeticion::Pendiente
+        );
+        assert!(puerta
+            .pedir(Peticion::Esperar { peticion: 92 })
+            .await
+            .is_err());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(cancelaciones(&falso).is_empty(), "{:?}", falso.peticiones());
+    }
+
+    /// Prepara a mano una llamada en vuelo de `conexion` con su número ya
+    /// conocido (como tras el acuse) y devuelve su guarda: para probar qué
+    /// hace la guarda según lo que haya llegado antes de soltarla.
+    fn llamada_en_vuelo(
+        conexion: &Arc<Conexion>,
+        peticion: u64,
+    ) -> (GuardiaPendiente, oneshot::Receiver<Entrega>, u64) {
+        let id = conexion.siguiente_id.fetch_add(1, Ordering::SeqCst);
+        let (emisor, receptor) = oneshot::channel();
+        conexion.pendientes.lock().unwrap().insert(
+            id,
+            EnVuelo {
+                emisor: Some(emisor),
+                peticion: Some(peticion),
+                cancelable: true,
+                abandonada: false,
+                respuesta_final: false,
+            },
+        );
+        let guardia = GuardiaPendiente {
+            conexion: Arc::clone(conexion),
+            id,
+            terminada: false,
+        };
+        (guardia, receptor, id)
+    }
+
+    /// Regresión (revisión del Sprint 0): la llamada se soltaba entre la
+    /// llegada de su resultado y el siguiente sondeo de su futuro, y la guarda
+    /// mandaba `Cancelar` por una petición que ya había terminado. Ahora
+    /// `entregar` apunta si la respuesta era final: con un resultado o un error
+    /// no se cancela nada; con un `Pendiente` (la petición sigue viva y nadie
+    /// leyó su número), sí.
+    #[tokio::test]
+    async fn soltar_la_llamada_con_su_respuesta_final_ya_entregada_no_cancela() {
+        let falso = arrancar(bienvenida(), mudo());
+        let puerta = cliente(&falso, ClientePuerta::Mcp);
+        let conexion = puerta.obtener().await.unwrap();
+
+        // Un resultado y un error con id, entregados y sin leer.
+        let (guardia, receptor, id) = llamada_en_vuelo(&conexion, 70);
+        conexion.entregar(
+            id,
+            MensajePuertaServidor::Resultado {
+                id,
+                peticion: 70,
+                estado: EstadoPeticion::Hecha,
+                texto: "ok".into(),
+                datos: Value::Null,
+                codigo_salida: Some(0),
+            },
+        );
+        drop(guardia);
+        drop(receptor);
+        let (guardia, receptor, id) = llamada_en_vuelo(&conexion, 71);
+        conexion.entregar(
+            id,
+            MensajePuertaServidor::Error {
+                id: Some(id),
+                codigo: CodigoError::Rechazada,
+                mensaje: "Hoy no.".into(),
+            },
+        );
+        drop(guardia);
+        drop(receptor);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(cancelaciones(&falso).is_empty(), "{:?}", falso.peticiones());
+
+        // Un `Pendiente` entregado y sin leer: la petición sigue viva.
+        let (guardia, receptor, id) = llamada_en_vuelo(&conexion, 72);
+        conexion.entregar(
+            id,
+            MensajePuertaServidor::Pendiente {
+                id,
+                peticion: 72,
+                estado: EstadoPeticion::Pendiente,
+            },
+        );
+        drop(guardia);
+        drop(receptor);
+        assert_eq!(esperar_cancelacion(&falso).await, vec![72]);
+        assert!(conexion.pendientes.lock().unwrap().is_empty());
+    }
+
+    // --------------------------------- errores después del acuse (Sprint 0)
+
+    #[test]
+    fn un_error_de_este_lado_con_el_numero_dice_como_seguir_la_peticion() {
+        let cortada = conexion_cortada();
+        // Con D502 la petición no se pierde: el texto no lo afirma ni invita a
+        // repetirla.
+        assert!(!cortada.mensaje().contains("se han perdido"), "{cortada}");
+        assert!(!cortada.mensaje().contains("Repite"), "{cortada}");
+        assert!(
+            cortada
+                .mensaje()
+                .contains("comprueba el host antes de repetirla"),
+            "{cortada}"
+        );
+
+        let mcp = con_numero(cortada.clone(), Some(77), ClientePuerta::Mcp);
+        assert_eq!(mcp.codigo_texto(), CODIGO_SERVIDOR_NO_DISPONIBLE);
+        assert!(
+            mcp.mensaje().ends_with(
+                "La petición 77 pudo quedar pendiente: síguela con esperar(peticion=77)."
+            ),
+            "{mcp}"
+        );
+        let cli = con_numero(sin_respuesta(), Some(78), ClientePuerta::Cli);
+        assert!(cli.mensaje().contains("no respondió a tiempo"), "{cli}");
+        assert!(
+            cli.mensaje().ends_with(
+                "La petición 78 pudo quedar pendiente: síguela con «magi agente esperar 78»."
+            ),
+            "{cli}"
+        );
+        // Sin número, tal cual; y los errores del servidor son sus palabras.
+        assert_eq!(
+            con_numero(cortada.clone(), None, ClientePuerta::Mcp),
+            cortada
+        );
+        let del_servidor = ErrorCliente::puerta(CodigoError::ClaveNoValida, "Otra clave.");
+        assert_eq!(
+            con_numero(del_servidor.clone(), Some(77), ClientePuerta::Cli),
+            del_servidor
+        );
+    }
+
+    /// Un servidor que acusa `ejecutar` con ese número y no la contesta; con
+    /// `cerrar`, corta la conexión justo después.
+    fn acusa_y_luego(numero: u64, cerrar: bool) -> Manejador {
+        Arc::new(move |mensaje| match mensaje {
+            MensajePuertaCliente::Ejecutar { id, .. } => {
+                let mut reacciones = vec![Reaccion::Enviar(MensajePuertaServidor::Aceptada {
+                    id: *id,
+                    peticion: numero,
+                })];
+                if cerrar {
+                    reacciones.push(Reaccion::Pausa(Duration::from_millis(50)));
+                    reacciones.push(Reaccion::Cerrar);
+                }
+                reacciones
+            }
+            _ => Vec::new(),
+        })
+    }
+
+    /// Regresión (revisión del Sprint 0): con la conexión cortada tras el
+    /// acuse, el error decía «las peticiones pendientes se han perdido. Repite
+    /// la petición», que con D502 es falso y lleva a hacerla dos veces, y no
+    /// daba el número que el cliente ya sabía.
+    #[tokio::test]
+    async fn la_conexion_cortada_tras_el_acuse_da_el_numero_y_no_dice_que_se_perdio() {
+        for (tipo, seguir) in [
+            (ClientePuerta::Mcp, "síguela con esperar(peticion=73)"),
+            (ClientePuerta::Cli, "síguela con «magi agente esperar 73»"),
+        ] {
+            let falso = arrancar(bienvenida(), acusa_y_luego(73, true));
+            let error = cliente(&falso, tipo)
+                .pedir(ejecutar_reinicio())
+                .await
+                .unwrap_err();
+            assert_eq!(error.codigo_texto(), CODIGO_SERVIDOR_NO_DISPONIBLE);
+            let mensaje = error.mensaje();
+            assert!(mensaje.contains("se perdió la conexión"), "{mensaje}");
+            assert!(
+                mensaje.contains("La petición 73 pudo quedar pendiente"),
+                "{mensaje}"
+            );
+            assert!(mensaje.contains(seguir), "{mensaje}");
+            assert!(!mensaje.contains("se han perdido"), "{mensaje}");
+            assert!(!mensaje.contains("Repite"), "{mensaje}");
+            // No se repitió en otra conexión.
+            assert_eq!(falso.peticiones().len(), 1);
+        }
+    }
+
+    /// Regresión (revisión del Sprint 0): pasado el plazo del cliente tras el
+    /// acuse, el error no daba el número de la petición.
+    #[tokio::test]
+    async fn el_plazo_del_cliente_tras_el_acuse_da_el_numero() {
+        let falso = arrancar(bienvenida(), acusa_y_luego(74, false));
+        let puerta = Puerta::nueva(
+            falso.ruta.clone(),
+            Some(clave_de_prueba()),
+            ClientePuerta::Cli,
+        )
+        .con_plazos(Plazos {
+            respuesta: Duration::from_millis(300),
+            ..Plazos::default()
+        });
+        let error = puerta.pedir(ejecutar_reinicio()).await.unwrap_err();
+        let mensaje = error.mensaje();
+        assert!(mensaje.contains("no respondió a tiempo"), "{mensaje}");
+        assert!(
+            mensaje.contains(
+                "La petición 74 pudo quedar pendiente: síguela con «magi agente esperar 74»."
+            ),
+            "{mensaje}"
+        );
+        // Pasado el plazo la llamada terminó: no se cancela (D502).
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(cancelaciones(&falso).is_empty(), "{:?}", falso.peticiones());
     }
 
     #[tokio::test]
@@ -2893,6 +3301,18 @@ mod pruebas {
         })
     }
 
+    /// ¿Llegó la respuesta al llavero de la petición 9 con `aplazar`?
+    fn aplazada(falso: &Falso) -> Option<bool> {
+        falso.peticiones().iter().find_map(|m| match m {
+            MensajePuertaCliente::Llavero {
+                peticion: 9,
+                aplazar,
+                ..
+            } => Some(*aplazar),
+            _ => None,
+        })
+    }
+
     #[tokio::test]
     async fn pide_llavero_se_contesta_con_la_contrasena_del_llavero() {
         let (manejador, _) = manejador_con_llavero();
@@ -2908,6 +3328,7 @@ mod pruebas {
             contrasena_recibida(&falso),
             Some(Some("hunter2-de-prueba".to_string()))
         );
+        assert_eq!(aplazada(&falso), Some(false));
     }
 
     #[tokio::test]
@@ -2919,17 +3340,21 @@ mod pruebas {
         let respuesta = puerta.pedir(lectura()).await.unwrap();
         assert_eq!(respuesta.texto, "sin contraseña");
         assert_eq!(contrasena_recibida(&falso), Some(None));
+        // Se buscó y no está: no se aplaza (el servidor da sin_credenciales).
+        assert_eq!(aplazada(&falso), Some(false));
     }
 
     #[tokio::test]
     async fn pide_llavero_sin_llavero_se_contesta_sin_contrasena() {
-        // La línea de órdenes no llega al llavero: contesta `None`.
+        // La línea de órdenes no llega al llavero: contesta `None`, sin
+        // aplazar (tampoco lo tendrá en la siguiente llamada).
         let (manejador, _) = manejador_con_llavero();
         let falso = arrancar(bienvenida(), manejador);
         let puerta = cliente(&falso, ClientePuerta::Cli);
         let respuesta = puerta.pedir(lectura()).await.unwrap();
         assert_eq!(respuesta.texto, "sin contraseña");
         assert_eq!(contrasena_recibida(&falso), Some(None));
+        assert_eq!(aplazada(&falso), Some(false));
     }
 
     /// Un llavero que tarda más que su plazo, o que falla.
@@ -3464,9 +3889,10 @@ mod pruebas {
         assert!(
             error
                 .mensaje()
-                .contains("comprueba antes si llegó a hacerse"),
+                .contains("comprueba el host antes de repetirla"),
             "{error}"
         );
+        assert!(!error.mensaje().contains("Repite"), "{error}");
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert_eq!(
             conexiones.load(Ordering::SeqCst),
@@ -3629,6 +4055,54 @@ mod pruebas {
             0,
             "ni se tocó el llavero"
         );
+        // Regresión (revisión del Sprint 0, D503): sin llamada en vuelo el
+        // «sin contraseña» iba sin más, y el servidor lo tomaba por «no está
+        // en el llavero» (sin_credenciales). Va aplazado: que la pida otra vez
+        // en la siguiente llamada.
+        assert_eq!(aplazada(&falso), Some(true), "{:?}", falso.peticiones());
+    }
+
+    /// Sin llamada en vuelo, la línea de órdenes (sin llavero) y unos campos
+    /// que no se pueden buscar no aplazan: tampoco se resolverían en la
+    /// siguiente llamada.
+    #[tokio::test]
+    async fn sin_llamada_en_vuelo_solo_aplaza_lo_que_se_podria_buscar() {
+        let pide_tras_contestar = |host: &'static str| -> Manejador {
+            Arc::new(move |mensaje| match mensaje {
+                MensajePuertaCliente::LeerFichero { id, .. } => vec![
+                    Reaccion::Enviar(MensajePuertaServidor::Fichero {
+                        id: *id,
+                        texto: "hecho".into(),
+                        datos: Value::Null,
+                    }),
+                    Reaccion::Enviar(MensajePuertaServidor::PideLlavero {
+                        peticion: 9,
+                        host: host.into(),
+                        usuario: "usuario".into(),
+                    }),
+                ],
+                _ => Vec::new(),
+            })
+        };
+        let casos: [(ClientePuerta, &'static str); 2] = [
+            (ClientePuerta::Cli, "db-01"),
+            (ClientePuerta::Mcp, "--help"),
+        ];
+        for (tipo, host) in casos {
+            let falso = arrancar(bienvenida(), pide_tras_contestar(host));
+            let mut puerta = cliente(&falso, tipo);
+            if tipo == ClientePuerta::Mcp {
+                puerta = puerta.con_llavero(Arc::new(LlaveroContador::default()));
+            }
+            puerta.pedir(lectura()).await.unwrap();
+            let limite = std::time::Instant::now() + Duration::from_secs(3);
+            while aplazada(&falso).is_none() {
+                assert!(std::time::Instant::now() < limite, "no se contestó");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(aplazada(&falso), Some(false), "{tipo:?} {host}");
+            assert_eq!(contrasena_recibida(&falso), Some(None));
+        }
     }
 
     #[tokio::test]

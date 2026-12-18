@@ -1995,14 +1995,21 @@ async fn un_llavero_ajeno_o_sin_peticion_no_resuelve_nada() {
     let rutas = escenario.rutas().clone();
     let agente = sembrar_en_hosts(&rutas, NivelAgente::Mirar, &[escenario.hosts[0]]);
     let mut puerta = Puerta::conectada(&rutas, &agente.clave).await;
-    // Respuestas a algo que nadie preguntó, con ids de todos los tamaños: se
-    // ignoran sin romper la conexión.
+    // Respuestas a algo que nadie preguntó, con ids de todos los tamaños y
+    // también aplazadas: se ignoran sin romper la conexión.
     for peticion in [0, 1, 7, u64::from(u32::MAX), u64::MAX, 1 << 50] {
         puerta
             .enviar(&MensajePuertaCliente::Llavero {
                 peticion,
                 contrasena: Some(Secreto::nuevo("secreta")),
                 aplazar: false,
+            })
+            .await;
+        puerta
+            .enviar(&MensajePuertaCliente::Llavero {
+                peticion,
+                contrasena: None,
+                aplazar: true,
             })
             .await;
     }

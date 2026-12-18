@@ -1,7 +1,9 @@
 # MAGI - Fase 18: Agentes de IA - Informe de implementación
 
 > Documento vivo: se actualiza en cada sesión, nunca se regenera desde cero.
-> **Estado al 6 de diciembre de 2026: Paso 0 y los tres sprints (puerta y lectura; aprobaciones y lo que cambia algo; configuración y cierre) cerrados, con la revisión adversarial de cierre pasada y corregida.** Checklist: 90 / 91; queda la del desarrollador (el guion de validación con Claude Code real, §7). Versión 1.7.0 preparada, sin etiquetar.
+> **Estado al 18 de diciembre de 2026: el cierre (D502-D506, 15 funcionalidades) está hecho como Sprint 0 de la Fase 18b, en la rama `fase18b`, con su revisión adversarial corta y sus correcciones (sección «Cierre» de cada apartado). Checklist: 105 / 106; queda el guion con Claude Code real, que sustituye el de la 18b.**
+>
+> Estado al 6 de diciembre de 2026: Paso 0 y los tres sprints (puerta y lectura; aprobaciones y lo que cambia algo; configuración y cierre) cerrados, con la revisión adversarial de cierre pasada y corregida.** Checklist: 90 / 91; queda la del desarrollador (el guion de validación con Claude Code real, §7). Versión 1.7.0 preparada, sin etiquetar.
 
 ## 1. Resumen de lo implementado
 
@@ -45,6 +47,19 @@ Dos oleadas de pistas sobre ficheros disjuntos (4 agentes como mucho, sin commit
 - **Oleada B: versión 1.7.0 y manual** (`ffd9b65`). `Cargo.toml` 1.7.0, `FECHA_DE_VERSION` 2026-12-06, DA2 `10700`, instantáneas `servidor_anterior_*`, `assets/` regenerado, `CHANGELOG.md` con `## [1.7.0] - 2026-12-06` (resumen bilingüe), capítulo nuevo `docs/manual/agentes.md` en el índice, y `seguridad.md`, `atajos.md`, `estado.md` (fila F18: nada probado a mano), `primeros-pasos.md`, `servicios.md`, `servidor-de-sesiones.md`, `snippets-y-deliberacion.md` y una viñeta en los dos README. El manual de la web pasa de 17 a 18 capítulos (`crates/magi-web/tests/manual.rs`).
 - **Revisión adversarial de cierre** (informe aparte: `docs/fase18/magi-fase18-revision-adversarial.md`): cuatro revisores de solo lectura (servidor, puerta, cliente y remoto) que ejecutaron el código con pruebas `zz_rev_*` temporales que borraron. **22 hallazgos: 8 medios y 14 bajos, ninguno alto**; 14 confirmados con prueba y 8 plausibles. **17 corregidos, cada uno con su regresión** (`af55f2a`, más tres lecturas de la puerta que pasé yo a su conexión propia): el apagado por inactividad mataba lo que la puerta tenía en vuelo, una puerta inundada frenaba a las ventanas, `magi agente` envenenaba el llavero de `magi mcp`, REGISTRO sin tope para lo que sale bien, un diálogo con la contraseña a medias que se cerraba solo (y el resto de la contraseña caía como atajos), `Ctrl+K` aprobando lo que no se había visto, nombres de destino recortados iguales, y la contraseña de sudo esperando en tuberías que otros procesos del usuario mantenían abiertas. **5 sin corregir** (con motivo, abajo y en el informe de la revisión): la cola sin tope de cada ventana, la limpieza remota al apagar, el pintado no virtualizado de «LO QUE VIO EL AGENTE», la clave del agente copiada a un `String` al pintar y la fila de DELIBERACIONES cerrada como `Error` tras perder la conexión.
 - Verificación final: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo deny check` y `shellcheck` (también `-s dash` sobre `agentes.sh` y `terminal_enganche.sh`) en verde, y la suite completa del workspace (`TZ=UTC cargo test --workspace --locked --no-fail-fast`): 131 suites, 5621 pruebas, 0 fallos (8 ignoradas).
+
+### Cierre — Sprint 0 de la Fase 18b (18 dic 2026)
+
+Las 15 funcionalidades del bloque «Cierre» del checklist (D502-D506), en la rama `fase18b` (D509 del informe de la 18b), con el prompt de reanudación como guía. Mismo método: contrato compilable (`cbbb0b5`, `3387c42` y `49158c5`), dos oleadas de pistas sobre ficheros disjuntos (4 y 3 agentes, sin commits de los agentes: `7967c90` y `b3bc838`), una revisión adversarial corta de solo lectura (3 revisores, con pruebas temporales `zz_rev_*` que borraron) y una oleada de correcciones (4 pistas), cada arreglo con su regresión.
+
+- **Puerta y peticiones (D502, D503):** acuse `Aceptada{id, peticion}` en cuanto se registra una petición; `magi mcp` manda `Cancelar` si el anfitrión cancela la llamada (también un `esperar`); las peticiones de `magi agente` sobreviven a su proceso si el agente ya conocía su número (se cancelan si el proceso muere antes de la respuesta), y `magi agente esperar` o `cancelar` las siguen desde otro proceso con la misma clave; su resultado se guarda 10 min, mantiene vivo el servidor y cuenta en `TrabajoServidor.agentes`. Una aprobada que necesita el llavero sin llamada en vuelo espera a la siguiente llamada de `magi mcp` (10 min como mucho); el cliente contesta `Llavero{aplazar}` si no tiene ninguna, y el servidor no recuerda ese `sin_credenciales`. Mensaje nuevo de `sin_credenciales`.
+- **Apagado, deliberaciones y renombrador (D505):** `src/servidor/limpiezas.rs` rastrea las limpiezas remotas de las tres guardas y el apagado las espera hasta 2 s; la fila de DELIBERACIONES de una petición de agente la cierra solo el servidor, en todos los desenlaces (la ventana nunca), y sin resultado el Registro dice «sin confirmar»; el renombrador en tres pasos aparta el original como `<nombre>.magi-viejo-<id>`, no toca un `.magi-viejo` ajeno y, si no puede borrar el apartado, lo dice a quien llama.
+- **Endurecimiento (D504):** marcas de datos con un *nonce* de 16 cifras hexadecimales por respuesta, también en la de fin (quien lee las marcas usa `SalidaParaAgente::contenido()`, sin buscar texto); `journalctl` sin `-i`/`--file`, `-D`/`--directory`, `--root`, `--image` ni `-M`/`--machine`; `systemctl` sin `--root` ni `--image`; `ps` sin `-E` y solo en hosts Linux (`agentes.sh ejecutar_linux`, salida 91 → `nivel_insuficiente`); tapado de `Authorization` (también plegada en la línea siguiente) y de `--password`, `--passwd` y `--token` (con sus abreviaturas); el núcleo rechaza un objetivo de servicio que empieza por `-` (`orden.rs`, `servicios.sh` y `sondeo.sh`); un privilegio que no se pudo leer es «desconocido» en la puerta, la vista Servicios y el móvil, que lo tratan como «pide contraseña» (y se reconocen los mensajes de sudo-rs).
+- **Bloque de Claude Code y comprobar (D506):** los `--env` antes de `--scope user --transport stdio`, la recomendación del filtro seccomp en Linux y `ssh-agent.socket` negado siempre que existe; `magi agente comprobar` mira también el `ssh-agent.socket` del uid, con las rutas de `/run/user/<uid>` aunque no se sepa el hogar.
+- **Sin duplicados (D505, T121):** una sola comprobación de confianza del socket de la puerta (`cliente_puerta::mirar_socket_de_puerta`), y los dobles de agentes (`sudo_agentes`, `journalctl_agentes` y `secret-tool`) una sola vez en `crates/magi-nucleo/tests/fijos/servicios/falsos/`, con sus instaladores en `binarios.rs`; desaparece `tests/fijos/agentes_e2e/`.
+- **Fuera del cierre:** `p521` 0.14.1 y `ecdsa` 0.17.1 por RUSTSEC-2026-0662, que hacía fallar `cargo deny` (`9b3baa0`).
+- **Revisión adversarial corta:** 3 revisores (servidor, clientes y lectura). 4 hallazgos medios confirmados (la llamada abandonada que hacía fallar el llavero aplazado; la petición de un `magi agente` matado antes de la respuesta, que quedaba aprobable sin que el agente supiera su número; `comprobar` sin hogar en `passwd`; y el privilegio desconocido, que dejaba sin Servicios la vista y el móvil con sudo-rs) y 11 bajos; todos corregidos con su regresión salvo uno, anotado (`ps` en un host que no es Linux da `nivel_insuficiente` aunque el nivel admita órdenes de shell con aprobación).
+- Manual (`agentes.md` y `servicios.md`) y CHANGELOG `[1.7.0]` al día.
 
 ## 2. Desviaciones respecto a la especificación
 
@@ -122,6 +137,24 @@ Dos oleadas de pistas sobre ficheros disjuntos (4 agentes como mucho, sin commit
 | D-70 | **`magi agente comprobar` también prueba las rutas canónicas del uid** (hogar según el sistema, `/run/user/<uid>/…` y, en macOS, las de datos de MAGI) y sale ✕ si alguna se alcanza. Dos variables solo de depuración (`cfg!(debug_assertions)`), `MAGI_PRUEBAS_HOGAR_UID` y `MAGI_PRUEBAS_RUNTIME_UID`, evitan que las pruebas del binario miren el `~/.ssh` y el socket reales de quien las corre. | Hallazgo cliente[7]: un agente que cambia `HOME` veía ✓ con el `~/.ssh` real alcanzable. Un binario de release ignora esas variables. Para el analista: anotarlas en la sección «Pruebas de los agentes» de `CLAUDE.md`. |
 | D-71 | **`magi agentes config claude` niega también `<runtime>/bus`** (si existe) y `ssh-agent.socket` (si existe y falta `SSH_AUTH_SOCK`), y avisa por stderr si falta `DBUS_SESSION_BUS_ADDRESS`; **`magi agentes cortar`** dice «NO se retiraron los permisos: <motivo>» cuando no pudo retirarlos; la descripción de `lanzar_snippet` (MCP y `magi agente snippet --help`) dice que también delibera **cualquier snippet en un host con verificaciones previas**. | Hallazgos cliente[3] y cliente[4] y una inexactitud del texto que vio la revisión del manual. |
 
+
+**Cierre (Sprint 0 de la 18b):**
+
+| # | Desviación | Motivo |
+|---|---|---|
+| D-72 | **Las peticiones de `magi agente` sobreviven a su proceso solo si el agente ya conocía su número** (recibió `Pendiente` o `Resultado`); si el proceso muere antes, se cancelan como las de MCP. Su resultado retiene al servidor hasta que alguien lo recoge (10 min como mucho) y cuenta en `TrabajoServidor.agentes`, no en `trabajo_vivo()`. | D502 quería cubrir la salida con 75; un proceso interrumpido antes de la respuesta dejaba una petición aprobable que el agente no conocía (hallazgo de la revisión). |
+| D-73 | **El llavero aplazado (D503) va antes del plan**: `preconectar` deja hecha la conexión del host y, si se aplazó, espera a la siguiente llamada y reintenta. `magi mcp` contesta `Llavero{contrasena: None, aplazar: true}` cuando no tiene llamada en vuelo (campo opcional, la puerta sigue en v1), y el servidor marca entonces la conexión «sin llamada» hasta la siguiente. También se pregunta a otra conexión `magi mcp` del mismo agente con una llamada en vuelo. | El SFTP de las escrituras abre su conexión en otro módulo y repetir el plan entero era menos seguro; sin `aplazar` y la marca, una llamada abandonada hacía fallar o preguntar en bucle. Límite: si la conexión cae a mitad del plan sin llamada en vuelo, ese paso da `sin_credenciales`. |
+| D-74 | **`Cancelar` también para un `esperar` abandonado y para una llamada abandonada antes de su acuse** (cola de 64 por conexión); las lecturas y `cancelar` no mandan nada. Los errores tras el acuse dan el número de la petición. | La AC de D503 habla de «una llamada que espera aprobación»: pasado el primer tramo, la espera va por `esperar`. |
+| D-75 | **El rastreador de limpiezas es del proceso** (`src/servidor/limpiezas.rs`), no un campo de `EstadoServidor`; también cuenta un temporal subido mientras su escritura vive y la tarea de sustitución. | Las guardas solo conocen su canal o su sesión SFTP. En pruebas con varios servidores en un proceso, un apagado puede esperar (con el mismo tope) a las limpiezas de otro. |
+| D-76 | **Una deliberación de agente se reconoce por el texto de su acción** (`agente … (#N)`, `es_accion_de_agente`) para decir «sin confirmar»; y un `Ctrl+K` sin servidor deja la fila sin resultado para siempre. | DELIBERACIONES no tiene columna de tipo (sería una migración) y la regla es «solo el servidor la cierra». |
+| D-77 | **El servidor cierra como `cancelada` toda deliberación de una resolución que no ejecuta**, solo si es de esa petición, no se ha usado y sigue sin resultado; si vence el cerrojo, la cierra después, en su propia tarea (60 s). | Para no cerrar una fila ajena ni una que otra resolución usa. |
+| D-78 | **El renombrador avisa del apartado que no pudo borrar**: en el resultado de `escribir_fichero` (`datos.apartado_sin_borrar` y una línea de aviso; el error dice dónde quedó el contenido anterior) y en `InfoTransferencia.error` de una transferencia hecha, sin cambiar el protocolo; los `warn!` ya no llevan rutas. | Con nombres únicos, un apartado que queda tenía un nombre que nadie conocía. |
+| D-79 | **Marcas:** `SalidaParaAgente::contenido()` y un lector de prueba `#[doc(hidden)] bloques_de_datos`; si no hay azar del sistema, el *nonce* sale de un SHA-256 de contador, hora, pid y una dirección de la pila (no una constante). | Un solo lector para las pruebas; la defensa no cae a una cadena conocida. |
+| D-80 | **Órdenes de lectura y tapado más allá de la letra de D504:** también `journalctl -M`/`--machine` (por prefijo, `--m…`); una letra prohibida cuenta en cualquier punto de un grupo corto (`-oshort-iso` y `-uMiServicio` caen; con el valor aparte, pasan); `ps -u -E` también cae; abreviaturas `--pass`…`--passwor`, `--tok`, `--toke`; `Authorization` en la línea siguiente con un esquema conocido; el esquema conocido queda a la vista. `requiere_linux` solo cubre `ps`. | «Ante la duda, no es de lectura»; las mismas clases que D504. Lo que el tapado no cubre (valores con espacios en `ps`, `-p`, `curl -u`, YAML en dos elementos) lo dice el manual. |
+| D-81 | **Privilegio desconocido** (`PrivilegioLeido` en el núcleo): para actuar cuenta como «pide contraseña» (vista, móvil y `accion_servicio`), sin campo nuevo en el protocolo; como pista del script, `sin_sudo` (para no gastar el plazo de `sudo -n` en el listado); no se guarda en caché; el móvil olvida el privilegio que tuviera. `servicios.sh` creció unos cientos de bytes (sigue sin caber en el límite de Dropbear, como antes). | Arreglo de la revisión: con el desconocido como error, la vista y el móvil se quedaban sin Servicios con sudo-rs (Ubuntu 25.10). |
+| D-82 | **`comprobar` sin hogar en `passwd`**: las líneas de `~/.ssh` y de datos llevan una nota en vez de salir ✕; `MAGI_PRUEBAS_HOGAR_UID=-` pasa a significar «hogar desconocido». Un uid remapeado sigue sin cubrirse (no se recorre `/run/user/*`). | Un ✕ fijo en un sistema sin esa entrada no tendría arreglo; los sockets, que es por donde se llega a algo, ya no dependen del hogar. |
+| D-83 | **`p521` 0.14.1 y `ecdsa` 0.17.1** (RUSTSEC-2026-0662), fuera del checklist. | `cargo deny` fallaba con el aviso nuevo; versiones de parche, compatibles con russh 0.63 y con el vendor de IronRDP. |
+
 ## 3. Estructura de archivos creada/modificada
 
 Paso 0: `CLAUDE.md` y `AGENTS.md` (raíz); `docs/magi-maestro.md`; `docs/fase18/` (entrega del analista, tal cual, y este informe).
@@ -151,6 +184,8 @@ Sprint 3:
 - **Versión y manual** (`ffd9b65`): `Cargo.toml`, `Cargo.lock`, `src/lib.rs` (`FECHA_DE_VERSION`), `tests/fijos/terminal/tui_prueba.rs` (DA2 `10700`), `.github/ISSUE_TEMPLATE/fallo.yml`, `assets/man/magi.1`, `CHANGELOG.md`, `README.md` y `README.en.md`, `crates/magi-web/tests/manual.rs`, y en `docs/manual/`: `agentes.md` (nuevo, 1270 líneas), `README.md`, `seguridad.md`, `atajos.md`, `estado.md`, `primeros-pasos.md`, `servicios.md`, `servidor-de-sesiones.md` y `snippets-y-deliberacion.md`.
 - **Pruebas** nuevas: `tests/agentes_e2e.rs` (con `tests/agentes_e2e/apoyo.rs` y `tests/fijos/agentes_e2e/`), `agentes_config.rs`, `agentes_comprobar.rs` y `agentes_ficha.rs`; instantáneas `agentes_config__*`, `ficha_agentes_*`, `agentes_permiso_nombres_largos_*`, `aprobacion_deliberacion_orden_vista_*` y `aprobacion_obsoleta_*`; cambian las de la ficha, `agentes_permiso_*` y `servidor_anterior_*`. Regresiones nuevas de la revisión de cierre en `agentes_servidor`, `agentes_peticiones`, `agentes_escritura`, `agentes_exec`, `agentes_servicio`, `agentes_aprobacion_ui`, `agentes_ui`, `agentes_config`, `agentes_cli_gestion`, `agentes_comprobar` y `redimensionado`.
 
+- **Cierre (Sprint 0 de la 18b):** nuevo `src/servidor/limpiezas.rs`; cambian `src/servidor/{puerta,puerta_peticiones,puerta_herramientas,puerta_exec,puerta_servicio,puerta_sftp,puerta_escritura,sesiones,servicios,conexiones,sftp,transferencias,mod}.rs`, `src/agentes/{protocolo,cliente_puerta,mcp,cli,cli_gestion,config_claude,comprobar,salida,ordenes_lectura,tapar}.rs`, `src/app/{agentes_aprobacion,servicios}.rs`, `crates/magi-nucleo/src/{deliberacion/mod.rs,servicios/orden.rs,servicios/lectura.rs}`, `crates/magi-nucleo/scripts/{agentes,servicios,sondeo}.sh`, `crates/magi-movil/src/servicios.rs`, `Cargo.toml` (`tokio-util` con `rt`) y `Cargo.lock`. Dobles nuevos en `crates/magi-nucleo/tests/fijos/servicios/falsos/` (`sudo_agentes`, `journalctl_agentes`, `secret-tool`) y modos nuevos del `sudo` falso; se borra `tests/fijos/agentes_e2e/`. Pruebas ampliadas en `tests/agentes_*`, `tests/servicios_*`, `crates/magi-nucleo/tests/servicios_*` y `crates/magi-movil/tests/servicios_movil_e2e.rs`; instantáneas `agentes_config__claude_{linux,macos}`; `assets/` regenerado. Manual: `agentes.md` y `servicios.md`.
+
 ## 4. Decisiones técnicas tomadas durante el desarrollo
 
 - Aplicar el `CLAUDE.md` de la entrega copiándolo entero sobre el de la raíz fue seguro solo porque se comprobó antes línea a línea que todo lo que cambia son ampliaciones.
@@ -174,6 +209,11 @@ Sprint 3:
 - **Una prueba de regresión por hallazgo, comprobada revirtiendo el arreglo** (a mano, con un cambio temporal que se restaura). Donde no discrimina, el informe de la revisión lo dice (la del emparejamiento por agente de los resultados guardados y la prueba de estrés de la lectura, que se retiró).
 - **Método en S3**: dos oleadas de pistas más una pista de correcciones por hallazgo, con el árbol sin tocar por mí mientras corrían; yo hice los commits tras `fmt`, `clippy`, `deny`, `shellcheck` y la suite completa.
 - **Método en S2**: contrato provisional, dos oleadas de pistas (4 agentes como mucho, ficheros disjuntos y sin commits de los agentes), revisión adversarial de solo lectura con pruebas temporales que se borran y una pista de correcciones con la regresión que falla sin el arreglo (comprobado revirtiendo el código).
+
+- **Cierre: el número de la petición es la frontera.** Lo que el agente ya conoce (recibió `Pendiente` o `Resultado`) sobrevive a su proceso; lo que no, se cancela. Así `magi agente` puede salir con 75 sin dejar peticiones fantasma.
+- **Cierre: cliente y servidor cuentan igual «llamada en vuelo»**: el cliente lo dice (`aplazar`) y el servidor marca la conexión; nunca se recuerda como fallo lo que solo era «ahora no hay a quién preguntar».
+- **Cierre: un fallo de lectura no se parece a una ausencia** (privilegio desconocido, hogar desconocido en `comprobar`, el apartado que no se pudo borrar): se dice como tal y, donde hay que actuar, se elige el camino que pide confirmación a la persona.
+- **Cierre: método**: contrato, dos oleadas, revisión corta de solo lectura con tres revisores y una oleada de correcciones; yo verifiqué cada oleada (`fmt`, `clippy`, `deny`, `shellcheck` y las suites, y la completa al final) y hice los commits.
 
 ## 5. Funcionalidades del checklist completadas
 
@@ -348,11 +388,29 @@ Calidad, pruebas y publicación:
 - [x] Revisión adversarial de cierre (T31, T54) del servidor, la puerta y el cliente por separado, con su informe en `docs/fase18/magi-fase18-revision-adversarial.md`
 - [x] Versión 1.7.0: `CHANGELOG.md` («Sin publicar», con su resumen bilingüe), `FECHA_DE_VERSION`, la DA2 `10700`, las instantáneas `servidor_anterior_*` y el guion de validación con Claude Code real en el informe de implementación
 
+Cierre (v1.1, antes de publicar la 1.7.0; hecho como Sprint 0 de la 18b, 18 dic 2026):
+
+- [x] Bloque de Claude Code que `claude mcp add` acepta: los `--env` antes de `--scope` y `--transport`, nunca justo antes del nombre, y en Linux, una línea que recomienda el filtro seccomp del sandbox
+- [x] `magi agente comprobar` prueba también el `ssh-agent.socket` canónico del uid
+- [x] Las pendientes de una conexión de línea de órdenes sobreviven a la salida de `magi agente` hasta que se resuelven o caducan, y `magi agente esperar` y `cancelar` las siguen desde otro proceso con la misma clave
+- [x] Acuse `Aceptada{id, peticion}` en cuanto una petición queda registrada, y `magi mcp` manda `Cancelar` si el anfitrión cancela la llamada
+- [x] Una petición aprobada que necesita la contraseña del llavero sin una llamada del agente en vuelo espera a la siguiente para pedir `PideLlavero` (10 min como mucho) y, si no llega, termina con `sin_credenciales`
+- [x] `sin_credenciales` dice qué hacer de verdad: guardar la contraseña en el llavero o usar una clave (con `multiplexar` apagado, conectarse desde MAGI no basta)
+- [x] Al apagarse, el servidor espera hasta 2 s a las limpiezas remotas pendientes: una escritura cortada no deja su temporal en el host
+- [x] La fila de DELIBERACIONES de una petición de agente la cierra solo el servidor: si la ventana pierde la conexión en «aprobando…», queda sin resultado y la vista dice «sin confirmar»
+- [x] El renombrador en tres pasos (hosts sin `posix-rename`) aparta el original con un nombre único y nunca borra un `.magi-viejo` que no creó (defecto de la Fase 8)
+- [x] Marcas de datos con un *nonce* aleatorio por respuesta, también en la de fin, descritas en las herramientas y en el manual
+- [x] Órdenes de lectura sin las opciones que cambian de dónde se lee (`journalctl --file`, `-D`, `--directory`, `--root` e `--image`; `systemctl --root` e `--image`), y `ps` solo en hosts Linux y nunca con `-E`
+- [x] Tapado de las cabeceras `Authorization` y de los valores de `--password`, `--passwd` y `--token`, también en las líneas de órdenes que enseña `ps`
+- [x] El núcleo rechaza un objetivo de servicio que empieza por `-` (`validar_objetivo` y `es_unidad`): vale para la vista Servicios, el móvil y la puerta
+- [x] Si no se puede leer el privilegio del host, `servicios` y `accion_servicio` dicen «desconocido», nunca «sin sudo»
+- [x] Sin duplicados: una sola comprobación de confianza del socket de la puerta para `comprobar` y `cliente_puerta`, y los guiones falsos de `agentes_e2e` con los de servicios, sin copias (T121)
+
 Pasos del desarrollador (sin marcar, no son míos):
 
 - [ ] Guion de validación con Claude Code real en Linux (y en macOS si se puede), con la configuración de `magi agentes config claude`
 
-(Total: **90 de 91**. La que queda es el guion con Claude Code real, que es del desarrollador y está en §7. Nota sobre la casilla de la versión: el `CHANGELOG` lleva ya `## [1.7.0] - 2026-12-06` en vez de «Sin publicar» (D-61), y el guion está en §7 con los 13 pasos del informe adaptados a lo implementado, más los que añadió la revisión de cierre.)
+(Total: **105 de 106** desde el cierre; antes, **90 de 91**. La que queda es el guion con Claude Code real, que es del desarrollador y está en §7. Nota sobre la casilla de la versión: el `CHANGELOG` lleva ya `## [1.7.0] - 2026-12-06` en vez de «Sin publicar» (D-61), y el guion está en §7 con los 13 pasos del informe adaptados a lo implementado, más los que añadió la revisión de cierre.)
 
 ## 6. Pendientes y bloqueos
 
@@ -373,6 +431,15 @@ Pasos del desarrollador (sin marcar, no son míos):
 - **Hueco de diseño elevado desde S1/S2, sin tocar**: con `multiplexar=0`, la conexión de una pestaña no entra en el pool y `magi agente` da `sin_credenciales` aunque la persona esté conectada («conéctate antes desde MAGI» no sirve); y la contradicción de las pendientes de `magi agente` (D-50). El manual (`agentes.md`) dice lo que hay.
 - **Lo que no se ha podido probar aquí**: Claude Code real, un sshd con sudo real (tres comprobaciones de la contraseña de sudo en §7, pasos 14 a 16), macOS (`osascript`, `security`, las rutas de datos) y Termux. `agentes.sh` se ejecutó con bash en modo `sh`, con busybox `ash` a mano y con `shellcheck -s sh` y `-s dash`, pero no con un `dash` real (no estaba instalado). La app Android no cambia (0.2.0); las aserciones de `androidTest` que suben a 12 (D-18) siguen sin ejecutarse.
 - **Entregar al analista** el informe de implementación de la F18 (este), el de la revisión de cierre y, si no se hizo ya, los de la 9b y la 9c, antes de especificar la fase siguiente.
+
+
+**Cierre (Sprint 0 de la 18b), lo que queda:**
+
+- Hechas las propuestas del cierre que en este apartado figuraban como pendientes o para el analista: nonce, `ps -E`, opciones de `journalctl` y `systemctl`, `Authorization` y `--password`, el acuse `Aceptada`, el llavero en la siguiente llamada, las pendientes de `magi agente` (D-50 resuelto por D502), el renombrador de `sftp.rs`, la limpieza remota al apagar, la fila de DELIBERACIONES, el `-` en el núcleo, el privilegio desconocido, la comprobación de confianza única y los dobles sin copias.
+- **Límite anotado de la revisión corta:** `ps` en un host que no es Linux da `nivel_insuficiente` aunque el nivel (o, en la 18b, el modo) admita órdenes de shell con aprobación; el agente tendría que pedirla de otra forma. Se revisará con los modos de la 18b.
+- **Límites del cierre:** un `magi agente` matado justo entre marcar la petición como conocida y escribir su respuesta la deja huérfana; con un uid remapeado, `comprobar` no recorre `/run/user/*`; si la conexión del pool cae a mitad del plan sin llamada en vuelo, el llavero no se aplaza; `requiretty` sigue siendo «desconocido»; los mensajes de sudo-rs están tomados de su documentación y no de un host real (guion de validación).
+- **Para el analista:** `journalctl --namespace` también cambia de qué diario se lee (no se ha tocado); los dobles de agentes viven en `crates/magi-nucleo/tests/fijos/servicios/falsos/`, y `CLAUDE.md` podría decirlo junto a los de servicios; `MAGI_PRUEBAS_HOGAR_UID=-` cambia de significado (D-82).
+- **Sin probar aquí:** `dash` real (no está instalado; sí `bash`, `bash --posix` y el `sh` de BusyBox 1.36.1), sudo-rs real y Claude Code real.
 
 ## 7. Ejecución y pruebas
 
@@ -408,6 +475,15 @@ cargo test -p magi-web --locked
 `agentes_e2e` arranca el servidor en proceso y lanza los binarios `magi mcp` y `magi agente` reales contra el servidor SSH de prueba, con `sudo`, `journalctl` y `secret-tool` falsos de `tests/fijos/agentes_e2e/`. Las pruebas del binario `magi agente comprobar` ponen `MAGI_PRUEBAS_HOGAR_UID=-` (solo en depuración) para no mirar el `~/.ssh` real de quien las corre. Regeneración tras un cambio de la CLI: `scripts/generar-recursos.sh`; tras un cambio visual de la vista o sus diálogos: `INSTA_UPDATE=always cargo test -p magi-ssh --test redimensionado` y `git diff tests/snapshots`.
 
 Resultado de cierre del sprint 3: 131 suites, 5621 pruebas, 0 fallos (8 ignoradas).
+
+Pruebas del cierre (Sprint 0 de la 18b), además de las de arriba:
+
+```
+TZ=UTC cargo test -p magi-ssh --test agentes_peticiones --test agentes_servidor --test agentes_exec --test agentes_escritura --test agentes_servicio --test agentes_mcp --test agentes_cli --test agentes_comprobar --test agentes_config --test agentes_e2e --test agentes_sftp --test agentes_aprobacion_ui --test sftp
+TZ=UTC cargo test -p magi-ssh --test servicios_servidor --test servicios_ui --test servicios_e2e
+cargo test -p magi-nucleo --test servicios_lectura --test servicios_script
+cargo test -p magi-movil --lib && cargo test -p magi-movil --test servicios_movil_e2e
+```
 
 ### Guion de validación con Claude Code real (lo pasa el desarrollador; no se ha ejecutado)
 

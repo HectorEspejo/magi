@@ -368,7 +368,7 @@ un resultado normal que dice «sigue con `esperar(peticion=N)`».
 | `servicios` | `systemd`, `privilegio`, `diario`, `motor`, `unidades`, `timers`, `contenedores`, `proyectos` y los totales |
 | `snippets` | `snippets` (de cada uno: `nombre`, `descripcion`, `variables` con `nombre` y `defecto`, `critico`, `hosts` y `hosts_operables`) y `total` |
 | `ejecutar` | `salida`, `salida_error`, `codigo`, `duracion_ms`, `truncado`, `tapados` y `neutralizados` (y `codigo_salida` fuera de `datos`) |
-| `escribir_fichero` | `ruta`, `bytes`, `sha256`, `con_sudo` y `creado` |
+| `escribir_fichero` | `ruta`, `bytes`, `sha256`, `con_sudo` y `creado`; y `apartado_sin_borrar`, solo si en un host sin `posix-rename` no se pudo borrar el original apartado (el texto lo avisa con su ruta) |
 | `accion_servicio` | `accion`, `tipo`, `objetivo`, `resultado`, `estado`, `segundos`, `salida`, `truncado`, `tapados` y `neutralizados` |
 | `lanzar_snippet` | `snippet`, `salida`, `salida_error`, `codigo`, `duracion_ms`, `truncado`, `tapados` y `neutralizados` |
 
@@ -492,7 +492,7 @@ desconecta `magi mcp`, sus pendientes se cancelan; lo aprobado que ya corre
 termina con su plazo y queda en REGISTRO. Si el anfitrión MCP cancela una
 llamada mientras esperaba (el agente se interrumpe, por ejemplo), `magi mcp`
 cancela también la petición: sale de la barra como `cancelada` y ya no se puede
-aprobar. Las de `magi agente` no se cancelan al salir su proceso: ver [`magi
+aprobar. Lo mismo si abandona un `esperar` de esa petición. Las de `magi agente` no se cancelan al salir su proceso: ver [`magi
 agente` y las pendientes](#magi-agente-lo-del-agente).
 
 La actividad (el último bloque) guarda en la **memoria del servidor** las
@@ -1018,8 +1018,9 @@ claude mcp add --env MAGI_AGENTE_CLAVE=magi_ag_… --env XDG_RUNTIME_DIR=/run/us
   `DBUS_SESSION_BUS_ADDRESS`, si es `unix:path=`, y además `<XDG_RUNTIME_DIR>/bus`
   si existe, esté o no definida la variable: es donde lo buscan GDBus y
   `sd-bus`), por donde se llega al llavero; las carpetas de control del llavero
-  (`keyring` y `gcr`, si existen); y el **agente SSH** (`SSH_AUTH_SOCK` o, si
-  falta, `<XDG_RUNTIME_DIR>/ssh-agent.socket` si existe). Sin duplicados.
+  (`keyring` y `gcr`, si existen); y el **agente SSH** (`SSH_AUTH_SOCK`, si
+  está, y `<XDG_RUNTIME_DIR>/ssh-agent.socket` si existe, esté o no definida la
+  variable). Sin duplicados.
 - **La puerta no está en esa lista**: vive en `magi-agentes/`, una carpeta
   hermana de la de ejecución de MAGI.
 
@@ -1120,7 +1121,9 @@ estas comprobaciones tienen sentido dentro del sandbox del agente: fuera de él,
 | `puerta` | Siempre **informativo** (`informativo`, glifo `·`): «conecta y la puerta acepta la clave» (`magi agente` vale desde aquí) o «no conecta» (lo normal en Linux) | — |
 
 Además de las rutas del entorno de este proceso (`HOME`, `XDG_*`,
-`DBUS_SESSION_BUS_ADDRESS`), prueba las **del usuario según el sistema**: su hogar
+`DBUS_SESSION_BUS_ADDRESS`), prueba las **del usuario según el sistema**
+(las de `/run/user/<uid>` se prueban aunque no se sepa su hogar; sin hogar en
+`passwd`, las líneas de `~/.ssh` y de los datos de MAGI lo dicen en una nota): su hogar
 (el de `passwd`, y de él `~/.ssh` y las carpetas de MAGI),
 `/run/user/<uid>/magi/servidor.sock`, `/run/user/<uid>/bus`,
 `/run/user/<uid>/ssh-agent.socket` y, en macOS, las
@@ -1197,7 +1200,7 @@ con `magi agente`, en la salida de error, y con `--json`, en una línea. El
 | `version_incompatible` | La puerta del servidor es de otra versión que el cliente | Reiniciar el agente (y MAGI) tras actualizar |
 | `peticion_desconocida` | `esperar` o `cancelar` con un número que no es suyo, ya olvidado (10 min después de terminar) o perdido porque el servidor se reinició | Nada: pedir otra vez, comprobando antes si llegó a hacerse |
 | `peticion_invalida` | Argumentos mal formados: ruta relativa o con `..`, `orden` en texto con `sudo`, `orden` y `argv` a la vez o ninguna, `plazo_seg` fuera de 1 a 600, `lineas` fuera de 1 a 500, `desde` mal escrito, objetivo o acción que no existen, host de más de 255 bytes, variable de snippet no válida… | Corregir la petición; el mensaje dice cuál |
-| `servidor_no_disponible` | **Lo genera solo el cliente** (`magi mcp`, `magi agente`), no el servidor: el servidor de MAGI no está en marcha, no se puede abrir su socket, se cayó la conexión (las peticiones pendientes se perdieron) o el socket de la puerta no es de confianza | Pedir a la persona que abra MAGI; si cambia algo en un host, comprobar antes si llegó a hacerse |
+| `servidor_no_disponible` | **Lo genera solo el cliente** (`magi mcp`, `magi agente`), no el servidor: el servidor de MAGI no está en marcha, no se puede abrir su socket, se cayó la conexión o el socket de la puerta no es de confianza. Si la petición ya estaba registrada, el mensaje da su número y cómo seguirla (`esperar`, o `magi agente esperar N`) | Pedir a la persona que abra MAGI; si cambia algo en un host, comprobar antes si llegó a hacerse |
 
 Un código de salida de `ejecutar` distinto de 0 no está aquí: es el de la orden
 remota, y es un resultado normal.
@@ -1448,9 +1451,11 @@ sale de la vista y libera su hueco de `simultaneas`.
   pone «YA NO PENDIENTE», la petición se resolvió (la canceló el agente, caducó,
   la cortaron o la aprobó otra ventana): ciérralo con `Esc`, no hay nada que
   aprobar.
-- **`servidor_no_disponible`.** El servidor no está en marcha, o se cayó (lo que
-  estaba pendiente se perdió). Los clientes lo arrancan solos: repite y, si hubo
-  cambios en un host, comprueba antes si llegaron a hacerse. Dentro de un sandbox
+- **`servidor_no_disponible`.** El servidor no está en marcha, o se cortó la
+  conexión con él. Los clientes lo arrancan solos. Si el mensaje da el número de
+  una petición, puede que siga pendiente: síguela con `esperar` antes de
+  repetirla; si no, repite y, si hubo cambios en un host, comprueba antes si
+  llegaron a hacerse. Dentro de un sandbox
   que no deja ver el socket, da «permiso denegado» (usa MCP).
 - **`magi mcp` arranca un segundo servidor.** Pasa si el cliente MCP no pasa
   `XDG_RUNTIME_DIR` y la ruta de la puerta que calcula no es la del servidor que ya

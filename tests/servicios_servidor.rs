@@ -21,8 +21,8 @@ use magi::deliberacion::{ComprobacionesHost, NuevaDeliberacion, ResultadoDeliber
 use magi::escritorio::TipoHost;
 use magi::modelo::{DatosHost, Origen};
 use magi::protocolo::{
-    Accion, MensajeCliente, MensajeServidor, MotivoFinLog, Objetivo, OrdenPestana, ResultadoAccion,
-    Secreto, VERSION_PROTOCOLO,
+    Accion, MensajeCliente, MensajeServidor, MotivoFinLog, Objetivo, OrdenPestana, Privilegio,
+    ResultadoAccion, Secreto, VERSION_PROTOCOLO,
 };
 use magi::servidor;
 
@@ -2146,6 +2146,8 @@ async fn un_privilegio_que_no_se_pudo_leer_se_avisa_y_no_se_guarda() {
         let MensajeServidor::Servicios { listado, .. } = respuesta else {
             panic!("se esperaba el listado y llegó {respuesta:?}");
         };
+        // La vista lo recibe como «pide contraseña», nunca como «sin sudo».
+        assert_eq!(listado.privilegio, Privilegio::SudoConClave);
         assert!(
             listado
                 .avisos
@@ -2176,6 +2178,160 @@ async fn un_privilegio_que_no_se_pudo_leer_se_avisa_y_no_se_guarda() {
         preguntas,
         2,
         "el privilegio desconocido no debía quedar guardado: {:?}",
+        binarios.llamadas()
+    );
+}
+
+/// Corrección del D504: con el privilegio desconocido (un sudo que falla con
+/// `sudo -n` de una forma que el script no reconoce, pero que acepta la
+/// contraseña), `!` (ComprobarSudo) no exige saber el privilegio: prueba la
+/// contraseña y, si vale, el host queda en «pide contraseña». La acción va con
+/// ella y el siguiente listado ya no avisa.
+#[tokio::test]
+async fn con_el_privilegio_desconocido_la_contrasena_se_comprueba_y_se_actua_con_ella() {
+    let (mut escenario, binarios) = escenario_servicios().await;
+    let host = escenario.hosts[0];
+    binarios.unidad(
+        "app.service",
+        &[("ActiveState", "inactive"), ("SubState", "dead")],
+    );
+    binarios.escribir(
+        "sudo",
+        "printf 'sudo %s\\n' \"$*\" >> \"$MAGI_FALSOS/llamadas.log\"\n\
+         con_s=no\n\
+         while [ $# -gt 0 ]; do\n\
+           case $1 in\n\
+             -S) con_s=si; shift ;;\n\
+             -p) shift 2 ;;\n\
+             --) shift; break ;;\n\
+             -*) shift ;;\n\
+             *) break ;;\n\
+           esac\n\
+         done\n\
+         if [ \"$con_s\" = no ]; then\n\
+           echo 'sudo: PAM account management error: Authentication service cannot retrieve authentication info' >&2\n\
+           exit 1\n\
+         fi\n\
+         IFS= read -r clave || clave=\n\
+         [ \"$clave\" = secreta ] || { echo 'Sorry, try again.' >&2; exit 1; }\n\
+         [ $# -gt 0 ] || exit 0\n\
+         exec \"$@\"",
+    );
+    let listar = |peticion: u64| MensajeCliente::ListarServicios {
+        peticion_id: peticion,
+        host_id: host,
+        sudo: None,
+    };
+    let es_listado = |peticion: u64| {
+        move |mensaje: &MensajeServidor| {
+            matches!(
+                mensaje,
+                MensajeServidor::Servicios { peticion_id: id, .. }
+                    | MensajeServidor::Error { peticion_id: Some(id), .. }
+                    if *id == peticion
+            )
+        }
+    };
+
+    // El listado sale, como «pide contraseña» y con el aviso.
+    escenario.enviar(&listar(PETICION + 20)).await;
+    let respuesta = escenario.esperar(es_listado(PETICION + 20)).await;
+    let MensajeServidor::Servicios { listado, .. } = respuesta else {
+        panic!("se esperaba el listado y llegó {respuesta:?}");
+    };
+    assert_eq!(listado.privilegio, Privilegio::SudoConClave);
+    assert!(
+        listado
+            .avisos
+            .iter()
+            .any(|aviso| aviso.contains("privilegio desconocido")),
+        "{:?}",
+        listado.avisos
+    );
+
+    // `!`: antes, «no se pudo leer el privilegio» sin probar la contraseña.
+    escenario
+        .enviar(&MensajeCliente::ComprobarSudo {
+            peticion_id: PETICION + 21,
+            host_id: host,
+            contrasena: Secreto::nuevo("secreta"),
+        })
+        .await;
+    let respuesta = escenario
+        .esperar(|mensaje| {
+            matches!(
+                mensaje,
+                MensajeServidor::SudoComprobado { peticion_id: id, .. }
+                    | MensajeServidor::Error { peticion_id: Some(id), .. }
+                    if *id == PETICION + 21
+            )
+        })
+        .await;
+    match respuesta {
+        MensajeServidor::SudoComprobado { resultado, .. } => {
+            assert_eq!(resultado, magi::protocolo::ComprobacionSudo::Ok);
+        }
+        otro => panic!("se esperaba SudoComprobado y llegó {otro:?}"),
+    }
+
+    // La acción, con la contraseña, va con sudo y sale bien.
+    escenario
+        .enviar(&MensajeCliente::AccionServicio {
+            peticion_id: PETICION + 22,
+            host_id: host,
+            objetivo: Objetivo::unidad("app.service"),
+            accion: Accion::Arrancar,
+            deliberacion: None,
+            sudo: Some(Secreto::nuevo("secreta")),
+        })
+        .await;
+    let respuesta = escenario
+        .esperar(|mensaje| {
+            matches!(
+                mensaje,
+                MensajeServidor::AccionServicioHecha { peticion_id: id, .. }
+                    | MensajeServidor::Error { peticion_id: Some(id), .. }
+                    if *id == PETICION + 22
+            )
+        })
+        .await;
+    match respuesta {
+        MensajeServidor::AccionServicioHecha { resultado, .. } => {
+            assert_eq!(resultado.resultado, ResultadoAccion::Hecho, "{resultado:?}");
+        }
+        otro => panic!("se esperaba el resultado y llegó {otro:?}"),
+    }
+    let llamadas = binarios.llamadas();
+    assert!(
+        llamadas
+            .iter()
+            .any(|linea| linea == "sudo -S -p  -- systemctl start app.service"),
+        "{llamadas:?}"
+    );
+
+    // Con la contraseña comprobada, el host queda en «pide contraseña»: el
+    // siguiente listado no vuelve a preguntar ni avisa.
+    binarios.borrar_llamadas();
+    escenario.enviar(&listar(PETICION + 23)).await;
+    let respuesta = escenario.esperar(es_listado(PETICION + 23)).await;
+    let MensajeServidor::Servicios { listado, .. } = respuesta else {
+        panic!("se esperaba el listado y llegó {respuesta:?}");
+    };
+    assert_eq!(listado.privilegio, Privilegio::SudoConClave);
+    assert!(
+        !listado
+            .avisos
+            .iter()
+            .any(|aviso| aviso.contains("privilegio desconocido")),
+        "{:?}",
+        listado.avisos
+    );
+    assert!(
+        !binarios
+            .llamadas()
+            .iter()
+            .any(|linea| linea.starts_with("sudo -n -v")),
+        "{:?}",
         binarios.llamadas()
     );
 }

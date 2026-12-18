@@ -197,9 +197,18 @@ política completa está en [`docs/publicar.md`](docs/publicar.md).
   entera) **y los valores de `--password`, `--passwd` y `--token`**, también en
   las líneas de órdenes que enseña `ps`.
 - **Un privilegio que no se pudo leer es «desconocido», nunca «sin sudo»**: en
-  las herramientas `servicios` y `accion_servicio` de los agentes, y la vista
-  Servicios avisa «privilegio desconocido» en vez de dar por hecho que el usuario
-  no puede usar sudo.
+  las herramientas `servicios` y `accion_servicio` de los agentes, en la vista
+  Servicios y en el móvil, que avisan «privilegio desconocido» y piden la
+  contraseña como si hiciera falta. Se reconocen además los mensajes de sudo-rs
+  (el sudo por defecto de Ubuntu 25.10).
+- **`journalctl -M`/`--machine`** deja de ser una orden de lectura (lee el
+  diario de un contenedor local), y el tapado cubre también las abreviaturas de
+  `--password` y `--token` y una cabecera `Authorization` con la credencial en
+  la línea siguiente.
+- **Cancelar en el anfitrión un `esperar`** cancela también la petición, y los
+  errores de `magi mcp` y `magi agente` después del acuse dan el número de la
+  petición y cómo seguirla, en vez de decir que se perdió. El bloque de Claude
+  Code niega siempre el `ssh-agent.socket` del usuario si existe.
 
 ### Corregido
 
@@ -219,7 +228,8 @@ política completa está en [`docs/publicar.md`](docs/publicar.md).
   script del host podía leerlo como una opción (defecto de la Fase 13).
 - **Sobrescribir un fichero en un host sin `posix-rename`** (Fase 8) aparta el
   original con un nombre único (`<nombre>.magi-viejo-<id>`) y ya no borra un
-  `.magi-viejo` que no creó esa sustitución.
+  `.magi-viejo` que no creó esa sustitución; si al final no se puede borrar el
+  apartado, la transferencia (o la escritura del agente) lo avisa con su ruta.
 - **`p521` pasa a la 0.14.1 y `ecdsa` a la 0.17.1** por RUSTSEC-2026-0662 (con
   `ecdsa` 0.17.0, firmar de forma determinista un *prehash* largo con una clave
   P-521 podía revelarla; MAGI firma resúmenes SHA-512 normales). Solo cambia

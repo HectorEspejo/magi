@@ -62,12 +62,19 @@ pub(super) async fn tomar_conexion(
     if let Some(error) = fallo_reciente(estado, peticion.host.id).await {
         return Err(error);
     }
-    let (rutas, id_solicitud) = {
+    let (rutas, id_solicitud, control) = {
         let mut bloqueado = estado.lock().await;
         let id = bloqueado.siguiente_sesion_id;
         bloqueado.siguiente_sesion_id += 1;
-        (bloqueado.rutas.clone(), id)
+        (
+            bloqueado.rutas.clone(),
+            id,
+            bloqueado.puerta_control.clone(),
+        )
     };
+    // Registrada solo para saber si el llavero se aplazó (sin agente: muere con
+    // su conexión y no se pregunta a otra).
+    let guarda = control.registrar_llavero(id_solicitud, None);
     let politica = PoliticaConexion::NoInteractiva {
         solicitante: Some(peticion.puerta_id),
         id_solicitud,
@@ -84,8 +91,13 @@ pub(super) async fn tomar_conexion(
     .map_err(|motivo| clasificar_error_conexion(&motivo));
     match &resultado {
         Ok(_) => olvidar_fallo(estado, peticion.host.id).await,
+        // `magi mcp` ya no tenía la llamada (la abandonó su anfitrión) o nadie
+        // pudo contestar: «aún no», no «no hay contraseña». No se recuerda: la
+        // siguiente llamada vuelve a preguntar (D503).
+        Err(error) if error.codigo == CodigoError::SinCredenciales && guarda.aplazada() => {}
         Err(error) => recordar_fallo(estado, peticion.host.id, error, peticion.puerta_id).await,
     }
+    drop(guarda);
     resultado
 }
 
@@ -101,7 +113,10 @@ pub(super) const ESPERA_LLAVERO: Duration = Duration::from_secs(10 * 60);
 /// vuelo, y una persona puede aprobar entre dos llamadas del agente. Si el host
 /// pide la contraseña y ninguna conexión `magi mcp` del agente (`agente_id`)
 /// tiene una llamada en vuelo, `sesiones::decidir` no la pide: la marca como
-/// aplazada ([`super::puerta::destino_de_dialogo`]). Entonces se espera a la
+/// aplazada ([`super::puerta::destino_de_dialogo`]). Lo mismo si se la pide a
+/// una conexión que el servidor aún cuenta con llamada pero que `magi mcp` ya
+/// soltó: contesta `Llavero{aplazar}` y esa conexión deja de contar hasta su
+/// siguiente llamada (`puerta::aplazar_llavero`). Entonces se espera a la
 /// siguiente llamada del agente (como mucho [`ESPERA_LLAVERO`] desde el primer
 /// aplazamiento) y se vuelve a intentar, ya con alguien a quien preguntar. Si no
 /// llega ninguna, `sin_credenciales`, y ese fallo **no se recuerda** (no es que
@@ -138,7 +153,7 @@ pub(super) async fn preconectar(
                 bloqueado.puerta_control.clone(),
             )
         };
-        let guarda = control.registrar_llavero(id_solicitud, agente_id);
+        let guarda = control.registrar_llavero(id_solicitud, Some(agente_id));
         let politica = PoliticaConexion::NoInteractiva {
             solicitante: Some(peticion.puerta_id),
             id_solicitud,

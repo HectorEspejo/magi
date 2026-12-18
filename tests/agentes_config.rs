@@ -1019,6 +1019,38 @@ fn el_bloque_generico_es_json_puro_y_los_consejos_van_por_la_salida_de_errores()
     sin_claves("la salida de errores", &[&stderr]);
 }
 
+/// Regresión (revisión del Sprint 0, D506): con `SSH_AUTH_SOCK` apuntando al
+/// agente de gcr y el `ssh-agent.socket` de systemd escuchando, el bloque solo
+/// negaba el de la variable, y `magi agente comprobar` (que mira siempre el de
+/// systemd) daba ✕ con la configuración que generó MAGI. Ahora se niegan los
+/// dos, el de la variable primero, y el de systemd solo una vez si coinciden.
+#[cfg(target_os = "linux")]
+#[test]
+fn el_agente_ssh_de_systemd_se_niega_si_existe_aunque_ssh_auth_sock_apunte_a_otro() {
+    let (entorno, _claude) = con_claude();
+    let raiz = entorno.raiz.display().to_string();
+    let de_systemd = entorno.raiz.join("runtime").join("ssh-agent.socket");
+    let _escucha = std::os::unix::net::UnixListener::bind(&de_systemd).unwrap();
+    let de_gcr = format!("{raiz}/runtime/gcr/ssh");
+    let denegadas = |agente: &str| -> Vec<String> {
+        let salida = entorno.ejecutar_con(
+            &["agentes", "config", "claude", "claude", "--si"],
+            &[("SSH_AUTH_SOCK", agente)],
+        );
+        assert_eq!(salida.status.code(), Some(0), "{salida:?}");
+        ajustes_de(&texto(&salida.stdout))["sandbox"]["filesystem"]["denyRead"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|ruta| ruta.as_str().unwrap().to_string())
+            .collect()
+    };
+    let systemd = de_systemd.display().to_string();
+    assert_eq!(denegadas(&de_gcr)[4..], [de_gcr.as_str(), systemd.as_str()]);
+    // `SSH_AUTH_SOCK` justo en el de systemd: una sola vez.
+    assert_eq!(denegadas(&systemd)[4..], [systemd.as_str()]);
+}
+
 #[test]
 fn el_bloque_nombra_las_rutas_del_entorno_en_absoluto_y_sin_duplicados() {
     let (entorno, _claude) = con_claude();

@@ -323,9 +323,12 @@ sub_privilegio() {
     if [ "$codigo" = 0 ]; then
       efectivo=sudo_sin_clave
     else
+      # Como agentes.sh, y los de sudo-rs.
       case $err in
-        *"password is required"*) efectivo=sudo_con_clave ;;
-        *"not in the sudoers"*|*"not allowed to"*|*"may not run sudo"*|*"is not allowed"*)
+        *"password is required"*|*"a terminal is required"*|*"no tty present"*|*"password is needed"*|*"authentication is required"*)
+          efectivo=sudo_con_clave
+          ;;
+        *"not in the sudoers"*|*"not allowed to"*|*"may not run sudo"*|*"is not allowed"*|*"afraid I can"*)
           efectivo=sin_sudo
           ;;
         *) efectivo=desconocido ;;
@@ -354,7 +357,7 @@ sub_sudo() {
     estado=ok
   else
     case $err in
-      *"not in the sudoers"*|*"not allowed to"*|*"may not run sudo"*|*"is not allowed"*)
+      *"not in the sudoers"*|*"not allowed to"*|*"may not run sudo"*|*"is not allowed"*|*"afraid I can"*)
         estado=sin_sudo
         ;;
       *) estado=rechazada ;;

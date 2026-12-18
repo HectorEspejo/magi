@@ -23,7 +23,7 @@ use magi::app::servicios::{DialogoServicio, EstadoListado, Foco, Seccion};
 use magi::app::{App, Evento};
 use magi::tema::Tema;
 use magi::ui::Vista;
-use magi_nucleo::servicios::{ResultadoAccion, Systemd};
+use magi_nucleo::servicios::{Privilegio, ResultadoAccion, Systemd};
 
 use binarios::BinariosFalsos;
 use comun::OpcionesEscenario;
@@ -242,4 +242,119 @@ fn vista_servidor_y_host_de_prueba_de_extremo_a_extremo() {
         antes,
         "entrar en «Toda la flota» no debe hablar con el host"
     );
+}
+
+/// Cierre de la F18 (D504): en un host cuyo sudo falla de una forma que el
+/// script no reconoce (el modo `raro` del sudo falso: un PAM que falla con
+/// `sudo -n`), la vista no se queda sin acciones ni dice «no puede usar sudo».
+/// El listado sale con el aviso de privilegio desconocido, la acción pide la
+/// contraseña, el servidor la comprueba aunque no sepa el privilegio y la
+/// acción se hace con ella.
+#[test]
+fn un_privilegio_desconocido_deja_dar_la_contrasena_y_actuar() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("runtime del escenario");
+    let binarios = BinariosFalsos::nuevos();
+    binarios.escribir("sudo_modo", "raro");
+    binarios.escribir("sudo_clave", "secreta");
+    binarios.unidad(
+        "app.service",
+        &[
+            ("ActiveState", "inactive"),
+            ("SubState", "dead"),
+            ("UnitFileState", "disabled"),
+        ],
+    );
+    binarios.escribir("accion_estado", "active");
+
+    let escenario = runtime.block_on(comun::escenario(OpcionesEscenario {
+        binarios: Some(binarios.ruta().to_path_buf()),
+        ..Default::default()
+    }));
+    let host = escenario.hosts[0];
+    let almacen =
+        magi::almacen::abrir(&escenario.entorno.rutas.base_datos()).expect("almacén de prueba");
+    let mut app = App::de_prueba_conectada(
+        escenario.entorno.rutas.clone(),
+        escenario.entorno.config.clone(),
+        Tema::respaldo(),
+        almacen,
+    )
+    .expect("app conectada");
+    let mut terminal = Terminal::new(TestBackend::new(120, 30)).expect("terminal");
+    app.iniciar_pintado(&mut terminal).expect("pintado");
+
+    let indice = app
+        .hosts_flota()
+        .iter()
+        .position(|indice| app.hosts[*indice].id == host)
+        .expect("el host de prueba está en Flota");
+    app.seleccion_flota = indice;
+    tecla(&mut app, &mut terminal, KeyCode::F(9));
+    bombear_hasta(&mut app, &mut terminal, PLAZO, |app| {
+        app.servicios_listado(host).is_some()
+    });
+    let listado = &app.servicios_listado(host).expect("listado").listado;
+    assert_eq!(listado.privilegio, Privilegio::SudoConClave);
+    assert!(
+        listado
+            .avisos
+            .iter()
+            .any(|aviso| aviso.contains("privilegio desconocido")),
+        "{:?}",
+        listado.avisos
+    );
+
+    // La acción pide la contraseña (antes: «usuario no puede usar sudo»).
+    let indice = app
+        .servicios_elementos(host)
+        .iter()
+        .position(|elemento| elemento.nombre() == "app.service")
+        .expect("app.service en la lista");
+    app.servicios
+        .seleccion
+        .insert((host, Seccion::Servicios), indice);
+    app.servicios.foco = Foco::Lista;
+    tecla(&mut app, &mut terminal, KeyCode::Char('A'));
+    assert!(
+        matches!(app.servicios.dialogo, Some(DialogoServicio::Sudo(_))),
+        "la acción debía pedir la contraseña: {:?}",
+        app.mensaje.as_ref().map(|mensaje| &mensaje.texto)
+    );
+    for caracter in "secreta".chars() {
+        tecla(&mut app, &mut terminal, KeyCode::Char(caracter));
+    }
+    tecla(&mut app, &mut terminal, KeyCode::Enter);
+    // El servidor la comprueba aunque no sepa el privilegio (antes: error).
+    bombear_hasta(&mut app, &mut terminal, PLAZO, |app| {
+        matches!(app.servicios.dialogo, Some(DialogoServicio::Confirmar(_)))
+    });
+    tecla(&mut app, &mut terminal, KeyCode::Enter);
+    bombear_hasta(&mut app, &mut terminal, PLAZO, |app| {
+        matches!(app.servicios.dialogo, Some(DialogoServicio::Resultado(_)))
+    });
+    match &app.servicios.dialogo {
+        Some(DialogoServicio::Resultado(resultado)) => assert_eq!(
+            resultado.resultado.resultado,
+            ResultadoAccion::Hecho,
+            "{:?}",
+            resultado.resultado
+        ),
+        otro => panic!("no hay diálogo de resultado: {otro:?}"),
+    }
+    let llamadas = binarios.llamadas();
+    assert!(
+        llamadas.contains("sudo -S -p  -- systemctl start app.service"),
+        "la acción debía ir con la contraseña: {llamadas}"
+    );
+    if let Some(mensaje) = &app.mensaje {
+        assert!(
+            !mensaje.texto.contains("no puede usar sudo"),
+            "{}",
+            mensaje.texto
+        );
+    }
 }

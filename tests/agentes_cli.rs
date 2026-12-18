@@ -977,12 +977,14 @@ fn la_linea_de_ordenes_no_resuelve_el_llavero() {
         ejecucion.errores,
         "error (sin_credenciales): Usa las herramientas MCP; si no basta, pide a la persona que guarde la contraseña en el llavero o use una clave.\n"
     );
+    // Sin aplazar: la línea de órdenes no tiene llavero, y en otra llamada
+    // tampoco lo tendría (D503).
     assert!(puerta.peticiones().iter().any(|m| matches!(
         m,
         MensajePuertaCliente::Llavero {
             peticion: 5,
             contrasena: None,
-            ..
+            aplazar: false,
         }
     )));
 }

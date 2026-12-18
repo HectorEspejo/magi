@@ -26,6 +26,7 @@ use tracing::{debug, info, warn};
 use zeroize::Zeroizing;
 
 use magi_nucleo::servicios as nucleo;
+use magi_nucleo::servicios::lectura::PrivilegioLeido;
 
 use crate::conexion::cliente::Cliente;
 use crate::escritorio::TipoHost;
@@ -173,6 +174,14 @@ impl Servicios {
     /// El privilegio ya averiguado del host, si se conoce.
     pub fn privilegio_opt(&self, host_id: i64) -> Option<Privilegio> {
         self.privilegios.get(&host_id).copied()
+    }
+
+    /// La pista para una orden del script en ese host: lo averiguado o, si no
+    /// se sabe (el host lo dijo «desconocido»), «pide contraseña» cuando la
+    /// orden lleva contraseña y `sin_sudo` cuando no (D504).
+    pub fn pista(&self, host_id: i64, con_contrasena: bool) -> Privilegio {
+        self.privilegio_opt(host_id)
+            .unwrap_or_else(|| PrivilegioLeido::Desconocido.pista(con_contrasena))
     }
 
     /// Apunta el privilegio averiguado de un host (la puerta de los agentes lo
@@ -854,7 +863,11 @@ pub(super) async fn ejecutar_suborden_en(
     plazo: Duration,
     tope: usize,
 ) -> Result<SalidaCanal, String> {
-    let privilegio = estado.lock().await.servicios.privilegio(host.id);
+    let privilegio = estado
+        .lock()
+        .await
+        .servicios
+        .pista(host.id, contrasena.is_some());
     let comando = nucleo::orden::comando(suborden, privilegio);
     let restante = plazo.max(Duration::from_millis(500));
     let mut eventos = lanzar_canal(
@@ -901,13 +914,18 @@ pub(super) async fn ejecutar_suborden_en(
 /// El privilegio real del host: la primera vez se averigua con la suborden
 /// `privilegio` del script y se guarda como pista para las demás órdenes
 /// (§7.3). Sin diálogos y con el plazo de un listado.
-async fn privilegio_conocido(
+///
+/// Un `MAGI_PRIV=desconocido` no es un error ni se guarda (D504): sale como
+/// [`PrivilegioLeido::Desconocido`], la orden sigue con [`Servicios::pista`]
+/// («pide contraseña» si lleva contraseña) y la próxima vez se vuelve a
+/// preguntar. El error es solo que no se pudo preguntar o no se entiende.
+async fn privilegio_leido(
     estado: &Arc<Mutex<EstadoServidor>>,
     cliente_id: u32,
     host: &Host,
-) -> Result<Privilegio, String> {
+) -> Result<PrivilegioLeido, String> {
     if let Some(privilegio) = estado.lock().await.servicios.privilegio_opt(host.id) {
-        return Ok(privilegio);
+        return Ok(PrivilegioLeido::Conocido(privilegio));
     }
     let salida = ejecutar_suborden(
         estado,
@@ -919,26 +937,38 @@ async fn privilegio_conocido(
         TOPE_SUDO,
     )
     .await?;
-    let (_, privilegio) = nucleo::lectura::privilegio(&salida.texto()).map_err(|error| {
+    let (_, leido) = nucleo::lectura::privilegio_leido(&salida.texto()).map_err(|error| {
         format!(
             "no se pudo leer el privilegio en «{}»: {error}",
             host.nombre
         )
     })?;
-    estado
-        .lock()
-        .await
-        .servicios
-        .privilegios
-        .insert(host.id, privilegio);
-    Ok(privilegio)
+    match leido {
+        PrivilegioLeido::Conocido(privilegio) => {
+            estado
+                .lock()
+                .await
+                .servicios
+                .privilegios
+                .insert(host.id, privilegio);
+        }
+        PrivilegioLeido::Desconocido => {
+            debug!(
+                host_id = host.id,
+                "el host no pudo comprobar sudo: privilegio desconocido"
+            );
+        }
+    }
+    Ok(leido)
 }
 
 /// El aviso del listado de la vista cuando no se pudo leer el privilegio del
 /// host (plazo, canal o un `MAGI_PRIV=desconocido`): el listado sale con lo que
-/// se lee sin sudo y la próxima vez se vuelve a preguntar (D504).
-const AVISO_PRIVILEGIO_DESCONOCIDO: &str =
-    "privilegio desconocido: no se pudo comprobar sudo en el host (se reintenta al refrescar)";
+/// se lee sin sudo, la vista lo trata como «pide contraseña» (nunca «no puede
+/// usar sudo») y la próxima vez se vuelve a preguntar (D504).
+pub const AVISO_PRIVILEGIO_DESCONOCIDO: &str =
+    "privilegio desconocido: no se pudo comprobar sudo en \
+     el host; ! para dar la contraseña (se reintenta al refrescar)";
 
 /// Lo que dice la vista cuando el script sale con `ERROR sin_privilegio`: está
 /// dirigido a la persona (la tecla `!` es de la vista). Un agente no lo recibe
@@ -1001,12 +1031,13 @@ async fn listar(
         }
     };
     // La pista de privilegio del script: se averigua la primera vez y se
-    // guarda por host; el listado la refresca con su `MAGI_PRIV` (§7.3).
-    let privilegio_averiguado = match privilegio_conocido(estado, cliente_id, &host).await {
-        Ok(_) => true,
+    // guarda por host; el listado la refresca con su `MAGI_PRIV` (§7.3). Si no
+    // se sabe, el listado sale igual (D504).
+    let leido = match privilegio_leido(estado, cliente_id, &host).await {
+        Ok(leido) => leido,
         Err(motivo) => {
-            debug!(host_id, %motivo, "sin privilegio averiguado; se lista con sin_sudo");
-            false
+            debug!(host_id, %motivo, "sin privilegio averiguado; se lista sin sudo");
+            PrivilegioLeido::Desconocido
         }
     };
     let motores = {
@@ -1055,19 +1086,22 @@ async fn listar(
                     .avisos
                     .push("lista incompleta: la salida del host pasó de 2 MiB".to_string());
             }
-            if !privilegio_averiguado {
-                // El `MAGI_PRIV` de este listado es solo el eco de la pista por
-                // defecto: la vista lo dice «desconocido», nunca «sin sudo» (D504).
+            if leido == PrivilegioLeido::Desconocido {
+                // El `MAGI_PRIV` de este listado es solo el eco de la pista: la
+                // vista recibe el privilegio con el que se actúa («pide
+                // contraseña»: deja usar `!` y las acciones con ella) y el aviso
+                // que lo dice «desconocido», nunca «sin sudo» (D504).
+                listado.privilegio = leido.para_actuar();
                 listado
                     .avisos
                     .push(AVISO_PRIVILEGIO_DESCONOCIDO.to_string());
             }
             {
                 let mut estado_bloqueado = estado.lock().await;
-                // El `MAGI_PRIV` del listado es el eco de la pista: si esa pista
-                // fue el `sin_sudo` por defecto (no se averiguó), guardarlo
-                // dejaría el host marcado sin sudo hasta reiniciar el servidor.
-                if privilegio_averiguado {
+                // El `MAGI_PRIV` del listado es el eco de la pista: si no se
+                // averiguó, guardarlo dejaría en la caché una pista inventada
+                // hasta reiniciar el servidor.
+                if let PrivilegioLeido::Conocido(_) = leido {
                     estado_bloqueado
                         .servicios
                         .privilegios
@@ -1136,7 +1170,7 @@ async fn consumo(
             return;
         }
     };
-    if let Err(motivo) = privilegio_conocido(estado, cliente_id, &host).await {
+    if let Err(motivo) = privilegio_leido(estado, cliente_id, &host).await {
         responder_error(estado, cliente_id, motivo, Some(peticion_id)).await;
         return;
     }
@@ -1228,7 +1262,7 @@ async fn detalle(
             return;
         }
     };
-    if let Err(motivo) = privilegio_conocido(estado, cliente_id, &host).await {
+    if let Err(motivo) = privilegio_leido(estado, cliente_id, &host).await {
         responder_error(estado, cliente_id, motivo, Some(peticion_id)).await;
         return;
     }
@@ -1301,9 +1335,11 @@ async fn comprobar_sudo(
             return;
         }
     };
-    if let Err(motivo) = privilegio_conocido(estado, cliente_id, &host).await {
-        responder_error(estado, cliente_id, motivo, Some(peticion_id)).await;
-        return;
+    // Se pregunta el privilegio para no pisar uno que no pide contraseña, pero
+    // la contraseña se prueba igual si no se sabe o no se pudo preguntar: es
+    // justo lo que deja actuar en un host cuyo sudo no se reconoce (D504).
+    if let Err(motivo) = privilegio_leido(estado, cliente_id, &host).await {
+        debug!(host_id, %motivo, "sin privilegio averiguado; se comprueba sudo igual");
     }
     let suborden = nucleo::orden::Suborden::Sudo;
     let salida = match ejecutar_suborden(
@@ -1327,11 +1363,12 @@ async fn comprobar_sudo(
         Ok(resultado) => {
             if resultado == ComprobacionSudo::Ok {
                 // Ya se sabe que la contraseña vale: la pista para las
-                // siguientes órdenes es `sudo_con_clave`, salvo que el
-                // listado ya supiera que no hace falta sudo.
+                // siguientes órdenes es `sudo_con_clave` (también si el
+                // privilegio era desconocido), salvo que ya se supiera que no
+                // hace falta contraseña.
                 let mut estado_bloqueado = estado.lock().await;
-                let actual = estado_bloqueado.servicios.privilegio(host_id);
-                if matches!(actual, Privilegio::SinSudo | Privilegio::SudoConClave) {
+                let actual = estado_bloqueado.servicios.privilegio_opt(host_id);
+                if !matches!(actual, Some(Privilegio::Root | Privilegio::SudoSinClave)) {
                     estado_bloqueado
                         .servicios
                         .privilegios
@@ -1554,7 +1591,7 @@ async fn accion_servicio(
         }
         None => None,
     };
-    if let Err(motivo) = privilegio_conocido(estado, cliente_id, &host).await {
+    if let Err(motivo) = privilegio_leido(estado, cliente_id, &host).await {
         responder_error(estado, cliente_id, motivo, Some(peticion_id)).await;
         return;
     }
@@ -1745,7 +1782,7 @@ pub(super) async fn correr_accion(
     }
     let plazo = Duration::from_secs(espera_seg + nucleo::limites::MARGEN_ACCION_SEG);
     let limite = tokio::time::Instant::now() + plazo;
-    let privilegio = estado.lock().await.servicios.privilegio(host.id);
+    let privilegio = estado.lock().await.servicios.pista(host.id, sudo.is_some());
     let comando = nucleo::orden::comando(suborden, privilegio);
     let restante = plazo.max(Duration::from_millis(500));
     let mut eventos = lanzar_canal(
@@ -2144,7 +2181,7 @@ async fn seguir_log(
             return;
         }
     };
-    if let Err(motivo) = privilegio_conocido(estado, cliente_id, &host).await {
+    if let Err(motivo) = privilegio_leido(estado, cliente_id, &host).await {
         responder_error(estado, cliente_id, motivo, Some(peticion_id)).await;
         return;
     }
@@ -2262,7 +2299,7 @@ async fn ejecutar_log(
             return;
         }
     };
-    let privilegio = estado.lock().await.servicios.privilegio(host.id);
+    let privilegio = estado.lock().await.servicios.pista(host.id, sudo.is_some());
     let comando = nucleo::orden::comando(&suborden, privilegio);
     let handle = tomada.handle.clone();
     // La conexión vive con la suscripción mientras dura el seguimiento: así el

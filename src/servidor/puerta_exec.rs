@@ -73,6 +73,7 @@ use tracing::debug;
 
 use magi_nucleo::flota::{aplicar_metricas, comando_de_sondeo, evaluar, parsear, EstadoFlota};
 use magi_nucleo::servicios as nucleo;
+use magi_nucleo::servicios::lectura::PrivilegioLeido;
 use magi_nucleo::terminal::tmux::{linea_de_exec, ARRANQUE};
 use zeroize::Zeroizing;
 
@@ -1842,20 +1843,22 @@ fn con_privilegio_desconocido(error: ErrorPuerta) -> ErrorPuerta {
 /// vista Servicios lo comparte) o, la primera vez, el que da la suborden
 /// `privilegio`. Sin contraseña de sudo.
 ///
-/// Si no se puede saber (plazo, canal que no abre, salida que no se entiende o
-/// un `MAGI_PRIV=desconocido` del host) devuelve el error, que lo dice
-/// «desconocido», y **no guarda nada**: la próxima vez se vuelve a intentar.
-/// Un `sin_sudo` inventado por un fallo pasajero quedaría en la caché compartida
-/// (la que usa también la vista Servicios) hasta reiniciar el servidor, y toda
-/// acción de unidades daría «no puede usar sudo». Solo se guarda lo que el host
-/// ha dicho, incluido un `sin_sudo` verdadero.
+/// Un `MAGI_PRIV=desconocido` del host (sudo tardó o falló de una forma que el
+/// script no reconoce) sale como [`PrivilegioLeido::Desconocido`]: se actúa con
+/// él como «pide contraseña» y no se guarda. Si no se puede preguntar (plazo,
+/// canal que no abre o una salida que no se entiende) devuelve el error, que lo
+/// dice «desconocido», y tampoco guarda nada: la próxima vez se vuelve a
+/// intentar. Un `sin_sudo` inventado por un fallo pasajero quedaría en la caché
+/// compartida (la que usa también la vista Servicios) hasta reiniciar el
+/// servidor, y toda acción de unidades daría «no puede usar sudo». Solo se
+/// guarda lo que el host ha dicho, incluido un `sin_sudo` verdadero.
 pub(super) async fn privilegio_del_host(
     estado: &Estado,
     tomada: &ConexionTomada,
     host: &Host,
-) -> Result<nucleo::Privilegio, ErrorPuerta> {
+) -> Result<PrivilegioLeido, ErrorPuerta> {
     if let Some(privilegio) = estado.lock().await.servicios.privilegio_opt(host.id) {
-        return Ok(privilegio);
+        return Ok(PrivilegioLeido::Conocido(privilegio));
     }
     let salida = match ejecutar_suborden_en(
         tomada,
@@ -1874,13 +1877,17 @@ pub(super) async fn privilegio_del_host(
             return Err(con_privilegio_desconocido(error_de_suborden(&motivo)));
         }
     };
-    let privilegio = match nucleo::lectura::privilegio(&salida.texto()) {
-        Ok((_, privilegio)) => privilegio,
-        Err(error) => {
+    let privilegio = match nucleo::lectura::privilegio_leido(&salida.texto()) {
+        Ok((_, PrivilegioLeido::Conocido(privilegio))) => privilegio,
+        Ok((_, PrivilegioLeido::Desconocido)) => {
+            // No es un hecho: no se guarda y se actúa pidiendo la contraseña.
+            debug!("el host no pudo comprobar sudo para la puerta de agentes: desconocido");
+            return Ok(PrivilegioLeido::Desconocido);
+        }
+        Err(_) => {
             // Una salida que no se entiende no es «sin sudo»: es «no se sabe».
             debug!("el host no dio un privilegio legible para la puerta de agentes");
             return Err(con_privilegio_desconocido(error_de_privilegio_ilegible(
-                &error,
                 salida.codigo,
             )));
         }
@@ -1890,25 +1897,14 @@ pub(super) async fn privilegio_del_host(
         .await
         .servicios
         .recordar_privilegio(host.id, privilegio);
-    Ok(privilegio)
+    Ok(PrivilegioLeido::Conocido(privilegio))
 }
 
 /// El error de una salida de `privilegio` que no da un privilegio: un canal sin
-/// código es una caída; un `MAGI_PRIV=desconocido`, que el host no pudo
-/// comprobarlo; lo demás, que no se entiende. Mensajes constantes.
-fn error_de_privilegio_ilegible(
-    error: &nucleo::lectura::ErrorLectura,
-    codigo: Option<i32>,
-) -> ErrorPuerta {
+/// código es una caída; lo demás, que no se entiende. Mensajes constantes.
+fn error_de_privilegio_ilegible(codigo: Option<i32>) -> ErrorPuerta {
     if codigo.is_none() {
         return ErrorPuerta::nuevo(CodigoError::HostInalcanzable, MENSAJE_INALCANZABLE);
-    }
-    if error.0 == nucleo::lectura::MENSAJE_PRIVILEGIO_DESCONOCIDO {
-        return ErrorPuerta::nuevo(
-            CodigoError::FalloRemoto,
-            "El host no pudo comprobarlo (sudo tardó o falló de una forma que MAGI no reconoce) y \
-             no se sabe si la acción es posible. Prueba más tarde; si sigue, avisa a la persona.",
-        );
     }
     ErrorPuerta::nuevo(
         CodigoError::FalloRemoto,
@@ -1944,10 +1940,13 @@ async fn listar_servicios(
     vigiladas: &[String],
 ) -> Result<(nucleo::Listado, Option<nucleo::Privilegio>), ErrorPuerta> {
     // La pista de privilegio va dentro del comando del script: se averigua antes.
-    // Si no se logra, se lista igual (lo que se lea sin sudo), pero el `MAGI_PRIV`
-    // del listado es solo el eco de la pista por defecto (`sin_sudo`): el
-    // privilegio se dice «desconocido», nunca «sin sudo» (D504).
-    let privilegio = privilegio_del_host(estado, tomada, host).await.ok();
+    // Si no se logra o el host lo dice desconocido, se lista igual (lo que se lea
+    // sin sudo), pero el `MAGI_PRIV` del listado es solo el eco de la pista
+    // (`sin_sudo`): el privilegio se dice «desconocido», nunca «sin sudo» (D504).
+    let privilegio = privilegio_del_host(estado, tomada, host)
+        .await
+        .ok()
+        .and_then(PrivilegioLeido::conocido);
     let suborden = nucleo::orden::Suborden::Listar { motores };
     let salida: SalidaCanal = ejecutar_suborden_en(
         tomada,
@@ -3251,29 +3250,24 @@ mod pruebas {
     }
 
     /// D504: los errores de `privilegio_del_host` dicen «desconocido» y nunca
-    /// «sin sudo», sea cual sea la causa, y no llevan nada del host.
+    /// «sin sudo», sea cual sea la causa, y no llevan nada del host. Un
+    /// `MAGI_PRIV=desconocido` ya no es uno de ellos: se lee como tal.
     #[test]
     fn los_errores_del_privilegio_lo_dicen_desconocido() {
-        let desconocido =
-            nucleo::lectura::privilegio("MAGI_UID=1000\nMAGI_PRIV=desconocido\nMAGI_FIN\n")
-                .expect_err("desconocido no es un privilegio");
-        let ilegible = nucleo::lectura::privilegio("MAGI_UID=1000\nMAGI_PRIV=quizá\n")
-            .expect_err("quizá no es un privilegio");
+        assert_eq!(
+            nucleo::lectura::privilegio_leido("MAGI_UID=1000\nMAGI_PRIV=desconocido\nMAGI_FIN\n")
+                .expect("desconocido se lee")
+                .1,
+            PrivilegioLeido::Desconocido
+        );
         let errores = [
-            con_privilegio_desconocido(error_de_privilegio_ilegible(&desconocido, Some(0))),
-            con_privilegio_desconocido(error_de_privilegio_ilegible(&ilegible, Some(0))),
-            con_privilegio_desconocido(error_de_privilegio_ilegible(&desconocido, None)),
+            con_privilegio_desconocido(error_de_privilegio_ilegible(Some(0))),
+            con_privilegio_desconocido(error_de_privilegio_ilegible(None)),
             con_privilegio_desconocido(error_de_suborden("«web-01» no respondió en 10 s")),
         ];
         assert_eq!(errores[0].codigo, CodigoError::FalloRemoto);
-        assert!(
-            errores[0].mensaje.contains("no pudo comprobarlo"),
-            "{}",
-            errores[0].mensaje
-        );
-        assert_eq!(errores[1].codigo, CodigoError::FalloRemoto);
-        assert_eq!(errores[2].codigo, CodigoError::HostInalcanzable);
-        assert_eq!(errores[3].codigo, CodigoError::PlazoAgotado);
+        assert_eq!(errores[1].codigo, CodigoError::HostInalcanzable);
+        assert_eq!(errores[2].codigo, CodigoError::PlazoAgotado);
         for error in &errores {
             assert!(
                 error.mensaje.starts_with(PRIVILEGIO_DESCONOCIDO),

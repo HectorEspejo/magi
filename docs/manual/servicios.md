@@ -68,7 +68,10 @@ de confirmar o deliberar y la recuerda solo en memoria (`Zeroizing`) hasta
 entrada estándar, nunca en la línea de órdenes, y no va a disco, al llavero, al
 log ni a REGISTRO. `!` pide la contraseña de sudo para el host elegido, para
 ver lo que exige permisos; un usuario sin sudo ve «usuario no puede usar sudo
-en <host>» y no se le ofrecen las acciones que lo necesitan. Con Podman nunca se
+en <host>» y no se le ofrecen las acciones que lo necesitan. Si el host no deja
+saber si sudo vale (un PAM que tarda, `requiretty` o un mensaje que MAGI no
+conoce), la vista avisa «privilegio desconocido» y pide la contraseña como si
+hiciera falta: nunca lo da por «sin sudo». Con Podman nunca se
 usa sudo: se ven los contenedores del usuario SSH.
 
 **Comprobación de configuración.** Antes de recargar o reiniciar Nginx

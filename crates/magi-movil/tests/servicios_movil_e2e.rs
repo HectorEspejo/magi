@@ -366,6 +366,92 @@ async fn accion_con_deliberacion_registro_y_sudo() {
 }
 
 // ===========================================================================
+// Privilegio desconocido (cierre de la F18, D504)
+// ===========================================================================
+
+/// Un host cuyo `sudo -n` falla de una forma que el script no reconoce (el modo
+/// `raro` del sudo falso: un PAM que falla) no se queda sin Servicios en el
+/// móvil: el listado sale, tratado como «pide contraseña» y con el aviso de
+/// privilegio desconocido, no se guarda como un hecho, y la acción se hace con
+/// la contraseña comprobada.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn un_privilegio_desconocido_no_deja_el_host_sin_servicios() {
+    let (prueba, servidor, uuid) = montar().await;
+    let nucleo = prueba.nucleo();
+    servidor.binarios().escribir("sudo_modo", "raro");
+
+    let listado = nucleo
+        .servicios_listar(uuid.clone(), false)
+        .await
+        .expect("el listado sale aunque el privilegio sea desconocido");
+    assert_eq!(
+        listado.privilegio,
+        magi_movil::api::PrivilegioMovil::SudoConClave
+    );
+    assert!(
+        listado
+            .avisos
+            .iter()
+            .any(|aviso| aviso.contains("privilegio desconocido")),
+        "{:?}",
+        listado.avisos
+    );
+    assert!(
+        !listado
+            .avisos
+            .iter()
+            .any(|aviso| aviso.contains("sin sudo")),
+        "{:?}",
+        listado.avisos
+    );
+    assert!(
+        listado
+            .unidades
+            .iter()
+            .any(|unidad| unidad.nombre == "nginx.service"),
+        "{listado:?}"
+    );
+    // No se guarda: el siguiente uso vuelve a preguntar al host.
+    assert!(!prueba
+        .estado()
+        .privilegios_servicios
+        .lock()
+        .expect("privilegios")
+        .contains_key(&uuid));
+
+    // La acción pide la contraseña, que se comprueba y se usa.
+    let info = nucleo
+        .preparar_accion(uuid.clone(), unidad("nginx.service"), AccionMovil::Recargar)
+        .expect("preparando la recarga de nginx");
+    assert!(info.permitida, "{info:?}");
+    assert!(info.pide_sudo, "{info:?}");
+    let aceptada = nucleo
+        .sudo_comprobar(uuid.clone(), b"secreta".to_vec())
+        .await
+        .expect("comprobando la contraseña");
+    assert_eq!(aceptada, ResultadoSudo::Ok);
+    let resultado = nucleo
+        .servicio_accion(
+            uuid.clone(),
+            unidad("nginx.service"),
+            AccionMovil::Recargar,
+            None,
+        )
+        .await
+        .expect("recargando nginx");
+    assert_eq!(
+        resultado.resultado,
+        magi_movil::api::ResultadoAccionMovil::Hecho,
+        "{resultado:?}"
+    );
+    let llamadas = servidor.binarios().llamadas();
+    assert!(
+        llamadas.contains("sudo -S -p  -- systemctl reload nginx.service"),
+        "la acción debía ir con la contraseña: {llamadas}"
+    );
+}
+
+// ===========================================================================
 // Logs: suscripción y ventanas filtradas
 // ===========================================================================
 

@@ -1096,3 +1096,92 @@ fn un_fallo_de_sudo_que_no_se_reconoce_es_desconocido() {
         Some("desconocido")
     );
 }
+
+/// Cierre de la F18 (corrección del D504): lo que dicen sudo-rs (el sudo por
+/// defecto de Ubuntu 25.10) y sudo cuando hace falta contraseña o cuando no deja
+/// se reconoce; «desconocido» queda para lo transitorio (plazo, un PAM que
+/// falla) y lo que no se reconoce, como `requiretty`.
+#[test]
+fn los_mensajes_de_sudo_rs_y_los_de_falta_contrasena_se_reconocen() {
+    let falsos = Falsos::nuevo();
+    for (mensaje, esperado) in [
+        ("sudo: interactive authentication is required", "sudo_con_clave"),
+        ("sudo-rs: interactive authentication is required", "sudo_con_clave"),
+        ("sudo: a password is required", "sudo_con_clave"),
+        (
+            "sudo: a terminal is required to read the password; either use the -S option to read from standard input or configure an askpass helper",
+            "sudo_con_clave",
+        ),
+        ("sudo: no tty present and no askpass program specified", "sudo_con_clave"),
+        ("sudo: a password is needed", "sudo_con_clave"),
+        ("sudo: I'm sorry usuario. I'm afraid I can't do that", "sin_sudo"),
+        ("sudo: I’m sorry usuario. I’m afraid I can’t do that", "sin_sudo"),
+        ("Sorry, user usuario is not allowed to execute '/usr/bin/true' as root on web-01.", "sin_sudo"),
+        ("sudo: sorry, you must have a tty to run sudo", "desconocido"),
+    ] {
+        sudo_propio(
+            &falsos,
+            &format!("#!/bin/sh\nprintf '%s\\n' \"{mensaje}\" >&2\nexit 1\n"),
+        );
+        let salida = falsos.ejecutar("privilegio", "sin_sudo", &[], "");
+        assert_eq!(salida.codigo, 0, "{mensaje}: {}", salida.todo());
+        assert_eq!(
+            valor_magi(&salida.stdout, "MAGI_PRIV=").as_deref(),
+            Some(esperado),
+            "{mensaje}: {}",
+            salida.todo()
+        );
+    }
+}
+
+/// Los modos del `sudo` falso compartido que imitan sudo-rs, un PAM que falla y
+/// uno lento: el privilegio que sale y la contraseña que se comprueba con `!`.
+#[test]
+fn los_modos_de_sudo_rs_raro_y_lento_del_falso() {
+    let falsos = Falsos::nuevo();
+    for (modo, privilegio, buena, mala) in [
+        ("rs_con_clave", "sudo_con_clave", "ok", "rechazada"),
+        ("rs_sin_sudo", "sin_sudo", "sin_sudo", "sin_sudo"),
+        ("raro", "desconocido", "ok", "rechazada"),
+    ] {
+        falsos.escribir("sudo_modo", modo);
+        let salida = falsos.ejecutar("privilegio", "sin_sudo", &[], "");
+        assert_eq!(
+            valor_magi(&salida.stdout, "MAGI_PRIV=").as_deref(),
+            Some(privilegio),
+            "{modo}: {}",
+            salida.todo()
+        );
+        for (clave, esperado) in [("secreta", buena), ("otra", mala)] {
+            let salida = falsos.ejecutar("sudo", "sudo_con_clave", &[], clave);
+            assert_eq!(
+                valor_magi(&salida.stdout, "MAGI_SUDO=").as_deref(),
+                Some(esperado),
+                "{modo} con «{clave}»: {}",
+                salida.todo()
+            );
+        }
+    }
+    // El lento agota el plazo de `sudo -n -v` (5 s): desconocido, a tiempo; y la
+    // contraseña sí se puede comprobar.
+    falsos.escribir("sudo_modo", "lento");
+    let inicio = Instant::now();
+    let salida = falsos.ejecutar("privilegio", "sin_sudo", &[], "");
+    assert!(
+        inicio.elapsed() < Duration::from_secs(20),
+        "el plazo de sudo no se cumplió"
+    );
+    assert_eq!(
+        valor_magi(&salida.stdout, "MAGI_PRIV=").as_deref(),
+        Some("desconocido"),
+        "{}",
+        salida.todo()
+    );
+    let salida = falsos.ejecutar("sudo", "sudo_con_clave", &[], "secreta");
+    assert_eq!(
+        valor_magi(&salida.stdout, "MAGI_SUDO=").as_deref(),
+        Some("ok"),
+        "{}",
+        salida.todo()
+    );
+}
