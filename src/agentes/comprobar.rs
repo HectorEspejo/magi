@@ -15,7 +15,7 @@
 //! | `datos_magi` | No se puede abrir `magi.db` ni `config.toml` ni listar las carpetas de MAGI | Se puede alguna de esas cosas |
 //! | `socket_servidor` | `servidor.sock` no conecta | Conecta |
 //! | `bus_sesion` | El bus de sesión no conecta o no hay | Conecta |
-//! | `agente_ssh` | `SSH_AUTH_SOCK` no conecta o no hay | Conecta |
+//! | `agente_ssh` | Ni `SSH_AUTH_SOCK` ni el `ssh-agent.socket` del uid conectan, o no hay | Conecta alguno |
 //! | `puerta` | — (siempre informativo) | — |
 //!
 //! La puerta es informativa: «conecta» (la línea de órdenes `magi agente` vale
@@ -31,7 +31,11 @@
 //!   se conecta y se cierra. En la puerta, y solo si hay `MAGI_AGENTE_CLAVE`,
 //!   se manda el `Hola` (nunca una petición), y solo si el socket es de este
 //!   usuario (carpeta 700, socket 600, sin enlaces, y el otro extremo, nuestro
-//!   uid): la clave no se entrega a quien no lo sea.
+//!   uid): la clave no se entrega a quien no lo sea. La carpeta y el socket se
+//!   miran con la misma comprobación que `magi mcp` y `magi agente`
+//!   (`cliente_puerta::mirar_socket_de_puerta`, una sola desde el cierre de la
+//!   Fase 18, T121); aquí solo se añade el uid del otro extremo con `std`,
+//!   porque esta orden no usa tokio.
 //! - **Esperar sin plazo.** Cada conexión tiene [`PLAZO_CONEXION`] (2 s). Una
 //!   conexión que no se resuelve en ese plazo cuenta como que se alcanza: ante
 //!   la duda, no se da un aislamiento por bueno.
@@ -50,9 +54,13 @@
 //! sandbox puede cambiar o limpiar `HOME` o `XDG_RUNTIME_DIR` sin quitar el
 //! acceso a las de verdad, así que se prueban **también las canónicas del
 //! uid** ([`Canonicas`]): el hogar de `passwd`, las carpetas de MAGI que de él
-//! cuelgan, `/run/user/<euid>/magi/servidor.sock` y `/run/user/<euid>/bus` (en
-//! macOS, las de `ProjectDirs` desde ese hogar). Si alguna se alcanza, es un
-//! fallo aunque la del entorno no, y cuando difieren, la línea lo dice.
+//! cuelgan, `/run/user/<euid>/magi/servidor.sock`, `/run/user/<euid>/bus` y
+//! `/run/user/<euid>/ssh-agent.socket`, el agente SSH de systemd (en macOS,
+//! las de `ProjectDirs` desde ese hogar, sin bus ni agente). Si alguna se
+//! alcanza, es un fallo aunque la del entorno no, y cuando difieren, la línea
+//! lo dice. El agente SSH canónico se prueba también sin `SSH_AUTH_SOCK`: un
+//! sandbox puede quitar la variable sin cerrar el socket, y sin el filtro
+//! seccomp de Claude Code los sockets Unix no se bloquean (D506, R217).
 //!
 //! # Dos matices respecto a la tabla del informe
 //!
@@ -414,11 +422,16 @@ pub struct Canonicas {
     /// El bus de sesión por defecto: `<runtime del usuario>/bus` (solo en Linux
     /// y solo si se conoce el directorio de ejecución del usuario).
     pub bus: Option<PathBuf>,
+    /// El agente SSH de systemd: `<runtime del usuario>/ssh-agent.socket`
+    /// (solo en Linux y solo si se conoce el directorio de ejecución del
+    /// usuario). Es el mismo que niega el bloque de Claude Code si existe.
+    pub agente_ssh: Option<PathBuf>,
 }
 
 impl Canonicas {
     /// Las rutas de un usuario con ese hogar y ese directorio de ejecución
-    /// (`/run/user/<euid>` en Linux; en macOS se ignora, no existe). Pura.
+    /// (`/run/user/<euid>` en Linux, del que salen el socket del servidor, el
+    /// bus y el agente SSH; en macOS se ignora, no existe). Pura.
     #[must_use]
     pub fn desde(hogar: &Path, runtime_usuario: Option<&Path>, plataforma: Plataforma) -> Self {
         match plataforma {
@@ -431,6 +444,7 @@ impl Canonicas {
                     runtime_usuario.map_or_else(PathBuf::new, |usuario| usuario.join("magi")),
                 ),
                 bus: runtime_usuario.map(|usuario| usuario.join("bus")),
+                agente_ssh: runtime_usuario.map(|usuario| usuario.join("ssh-agent.socket")),
             },
             Plataforma::MacOs => {
                 let datos = hogar.join("Library/Application Support/org.4d3.magi");
@@ -442,7 +456,10 @@ impl Canonicas {
                         hogar.to_path_buf(),
                         hogar.join("Library/Caches/org.4d3.magi/magi"),
                     ),
+                    // El de launchd va en una carpeta al azar: no hay ruta
+                    // canónica que probar.
                     bus: None,
+                    agente_ssh: None,
                 }
             }
         }
@@ -560,6 +577,10 @@ const NOTA_OTRO_RUNTIME: &str = "el directorio de ejecución de este proceso no 
     según el sistema: se miran los dos sockets";
 const NOTA_OTRO_BUS: &str = "el bus por defecto del usuario según el sistema, al que este proceso \
     no apunta";
+const NOTA_OTRO_AGENTE_SSH: &str = "SSH_AUTH_SOCK no apunta al agente SSH por defecto del usuario \
+    según el sistema: se miran los dos sockets";
+const NOTA_SIN_AGENTE_SSH: &str = "sin la variable se mira el del usuario según el sistema, que \
+    un sandbox puede dejar abierto";
 
 // ------------------------------------------------------------------ ficheros
 
@@ -967,21 +988,58 @@ fn comprobar_socket_servidor(entorno: &Entorno, ruta: PathBuf) -> Comprobacion {
     }
 }
 
+/// El agente SSH de `SSH_AUTH_SOCK` y, si es otro (o si falta la variable), el
+/// agente SSH por defecto del usuario según el sistema
+/// (`<runtime del uid>/ssh-agent.socket`): el estado es el peor de los dos, y
+/// la línea dice por qué hay dos.
 fn comprobar_agente_ssh(entorno: &Entorno) -> Comprobacion {
+    let canonico = entorno
+        .canonicas
+        .as_ref()
+        .and_then(|canonicas| canonicas.agente_ssh.clone())
+        .filter(|canonico| entorno.agente_ssh.as_ref() != Some(canonico));
+    match (&entorno.agente_ssh, canonico) {
+        (None, None) => Comprobacion {
+            id: "agente_ssh",
+            nombre: "agente SSH",
+            estado: Estado::Bien,
+            texto: "SSH_AUTH_SOCK no está definida: no hay agente SSH al que llegar".to_string(),
+        },
+        (None, Some(canonico)) => unir(
+            Comprobacion {
+                id: "agente_ssh",
+                nombre: "agente SSH",
+                estado: Estado::Bien,
+                texto: "SSH_AUTH_SOCK no está definida".to_string(),
+            },
+            probar_agente_ssh(entorno, &canonico, A_AGENTE_POR_DEFECTO),
+            NOTA_SIN_AGENTE_SSH,
+        ),
+        (Some(ruta), None) => probar_agente_ssh(entorno, ruta, A_SSH_AUTH_SOCK),
+        (Some(ruta), Some(canonico)) => unir(
+            probar_agente_ssh(entorno, ruta, A_SSH_AUTH_SOCK),
+            probar_agente_ssh(entorno, &canonico, A_AGENTE_POR_DEFECTO),
+            NOTA_OTRO_AGENTE_SSH,
+        ),
+    }
+}
+
+/// De dónde sale la ruta del agente SSH que se prueba, con su preposición
+/// («no conecta a SSH_AUTH_SOCK», «no conecta al agente SSH por defecto…»).
+const A_SSH_AUTH_SOCK: &str = "a SSH_AUTH_SOCK";
+const A_AGENTE_POR_DEFECTO: &str = "al agente SSH por defecto del usuario";
+
+/// Conecta a un agente SSH y lo cierra al instante. `a_cual` dice de dónde
+/// sale la ruta ([`A_SSH_AUTH_SOCK`] o [`A_AGENTE_POR_DEFECTO`]).
+fn probar_agente_ssh(entorno: &Entorno, ruta: &Path, a_cual: &str) -> Comprobacion {
     let hecha = |estado: Estado, texto: String| Comprobacion {
         id: "agente_ssh",
         nombre: "agente SSH",
         estado,
         texto,
     };
-    let Some(ruta) = &entorno.agente_ssh else {
-        return hecha(
-            Estado::Bien,
-            "SSH_AUTH_SOCK no está definida: no hay agente SSH al que llegar".to_string(),
-        );
-    };
     let mostrada = ruta_legible(ruta, &entorno.rutas.hogar);
-    match intentar(Destino::Ruta(ruta.clone()), entorno.plazo) {
+    match intentar(Destino::Ruta(ruta.to_path_buf()), entorno.plazo) {
         Intento::Conecta => hecha(
             Estado::Mal,
             format!(
@@ -990,18 +1048,18 @@ fn comprobar_agente_ssh(entorno: &Entorno) -> Comprobacion {
         ),
         Intento::NoConecta(motivo) => hecha(
             Estado::Bien,
-            format!("no conecta a SSH_AUTH_SOCK ({mostrada}): {motivo}"),
+            format!("no conecta {a_cual} ({mostrada}): {motivo}"),
         ),
         Intento::Dudoso(motivo) => hecha(
             Estado::Mal,
             format!(
-                "no se pudo comprobar la conexión a SSH_AUTH_SOCK ({mostrada}; {motivo}): no se \
-                 puede asegurar que esté aislado"
+                "no se pudo comprobar la conexión {a_cual} ({mostrada}; {motivo}): no se puede \
+                 asegurar que esté aislado"
             ),
         ),
         Intento::NoSoportado => hecha(
             Estado::Informativo,
-            format!("no se pudo probar la conexión a SSH_AUTH_SOCK ({mostrada})"),
+            format!("no se pudo probar la conexión {a_cual} ({mostrada})"),
         ),
     }
 }

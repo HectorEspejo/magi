@@ -3,10 +3,8 @@ source: tests/agentes_config.rs
 expression: bloque
 ---
 # 1) El servidor MCP de MAGI en Claude Code, para todos tus proyectos:
-claude mcp add --scope user --transport stdio \
-  --env MAGI_AGENTE_CLAVE=magi_ag_EjemploDeClaveDePruebas0123456789abcdefghij \
-  --env XDG_RUNTIME_DIR=/run/user/1000 \
-  magi -- magi mcp
+claude mcp add --env MAGI_AGENTE_CLAVE=magi_ag_EjemploDeClaveDePruebas0123456789abcdefghij --env XDG_RUNTIME_DIR=/run/user/1000 \
+  --scope user --transport stdio magi -- magi mcp
 
 # 2) Fusiona esto con tu ~/.claude/settings.json:
 {
@@ -35,6 +33,9 @@ claude mcp add --scope user --transport stdio \
     }
   }
 }
+
+# En Linux, el filtro seccomp del sandbox es opcional y es el que bloquea los sockets Unix:
+#   npm install -g @anthropic-ai/sandbox-runtime
 
 # 3) Reinicia Claude Code: /mcp debe enseñar «magi». Pide al agente que ejecute
 #    «magi agente comprobar» en su terminal y que te diga lo que sale.

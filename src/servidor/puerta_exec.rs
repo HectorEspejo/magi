@@ -305,11 +305,10 @@ impl CanalVigilado {
 impl Drop for CanalVigilado {
     fn drop(&mut self) {
         if let Some(canal) = self.canal.take() {
-            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-                runtime.spawn(async move {
-                    let _ = tokio::time::timeout(PLAZO_CIERRE, canal.close()).await;
-                });
-            }
+            // Con una tarea que el apagado espera (`limpiezas`).
+            super::limpiezas::lanzar(async move {
+                let _ = tokio::time::timeout(PLAZO_CIERRE, canal.close()).await;
+            });
         }
     }
 }

@@ -258,8 +258,19 @@ pub struct SftpHost {
 const POSIX_RENAME: &str = "posix-rename@openssh.com";
 
 /// Sufijo con el que se aparta el original mientras se sustituye en tres
-/// pasos (hosts sin `posix-rename@openssh.com`).
+/// pasos (hosts sin `posix-rename@openssh.com`). Va seguido de un guion y de 12
+/// cifras hexadecimales aleatorias (`<nombre>.magi-viejo-<id>`): el nombre es
+/// de esa sustitución y de ninguna otra, así que nunca se toca un
+/// `.magi-viejo` que no creó (defecto de la Fase 8, D505).
 pub const SUFIJO_VIEJO: &str = ".magi-viejo";
+
+/// Lo más que mide un nombre de fichero (255 bytes en casi todos los sistemas
+/// de ficheros): el del original apartado recorta el nombre para que quepa.
+const MAX_NOMBRE_FICHERO: usize = 255;
+
+/// Nombres apartados que se prueban antes de rendirse, si el sorteado ya
+/// existe (con 48 bits aleatorios no debería pasar nunca).
+const INTENTOS_APARTAR: usize = 4;
 
 /// Plazo de un renombrado por el canal raw.
 const PLAZO_RENOMBRAR: Duration = Duration::from_secs(10);
@@ -442,9 +453,13 @@ fn cadenas_ssh(cadenas: &[&str]) -> Vec<u8> {
 }
 
 /// Sustitución sin la extensión: si `a` no existe, un `rename` normal; si
-/// existe, se aparta como `a.magi-viejo`, se pone `de` en su sitio y se borra
-/// el viejo. Si el segundo paso falla, el viejo vuelve a su sitio: el original
-/// nunca se pierde. Un directorio nunca se sustituye por un fichero.
+/// existe, se aparta con un nombre único (`a.magi-viejo-<id>`), se pone `de` en
+/// su sitio y se borra el apartado, que es el propio. Si el segundo paso falla,
+/// el apartado vuelve a su sitio: el original nunca se pierde. Un directorio
+/// nunca se sustituye por un fichero, y un `.magi-viejo` ajeno (de otra
+/// herramienta, de la persona o de un intento anterior) nunca se borra ni se
+/// pisa: el `rename` de SFTP v3 no sustituye un destino que existe y, aun así,
+/// se mira antes.
 async fn renombrar_en_tres_pasos(sesion: &SftpSession, de: &str, a: &str) -> Result<(), String> {
     match sesion.symlink_metadata(a).await {
         Ok(metadata) if metadata.is_dir() => {
@@ -459,30 +474,62 @@ async fn renombrar_en_tres_pasos(sesion: &SftpSession, de: &str, a: &str) -> Res
             return Err(motivo);
         }
     }
-    let viejo = format!("{a}{SUFIJO_VIEJO}");
-    // Un viejo de un intento anterior interrumpido: se quita solo si existe
-    // (el nombre lleva nuestro sufijo) y nunca si es un directorio.
-    if existe(sesion, &viejo).await {
-        sesion
-            .remove_file(&viejo)
-            .await
-            .map_err(|error| format!("{viejo}: {}", describir(error.to_string())))?;
-    }
-    renombrar(sesion, a, &viejo).await?;
+    let viejo = apartar(sesion, a).await?;
     if let Err(motivo) = renombrar(sesion, de, a).await {
         if let Err(otro) = renombrar(sesion, &viejo, a).await {
-            warn!("no se pudo devolver {viejo} a {a}: {otro}");
+            // Sin las rutas: pueden ser de una escritura de agente.
+            warn!("no se pudo devolver a su sitio el original apartado: {otro}");
             return Err(format!("{motivo}; el original quedó en {viejo}"));
         }
         return Err(motivo);
     }
     if let Err(error) = sesion.remove_file(&viejo).await {
         warn!(
-            "no se pudo borrar {viejo} tras sustituir {a}: {}",
+            "no se pudo borrar el original apartado tras sustituirlo: {}",
             describir(error.to_string())
         );
     }
     Ok(())
+}
+
+/// Aparta `a` con un nombre único que no existe y lo devuelve. Si el `rename`
+/// falla, `a` sigue en su sitio (no se intenta otro nombre: un fallo que no se
+/// entiende no se repite).
+async fn apartar(sesion: &SftpSession, a: &str) -> Result<String, String> {
+    for _ in 0..INTENTOS_APARTAR {
+        let viejo = nombre_apartado(a, &id_aleatorio());
+        if existe(sesion, &viejo).await {
+            continue;
+        }
+        renombrar(sesion, a, &viejo).await?;
+        return Ok(viejo);
+    }
+    Err(format!(
+        "{a}: no se encontró un nombre libre para apartar el original"
+    ))
+}
+
+/// 12 cifras hexadecimales aleatorias (48 bits).
+fn id_aleatorio() -> String {
+    uuid::Uuid::new_v4().simple().to_string()[..12].to_string()
+}
+
+/// `<a>.magi-viejo-<id>`, en el mismo directorio que `a`. Si el nombre no cabe
+/// con el sufijo, se recorta su final (por un límite de carácter): el
+/// identificador basta para que sea único.
+fn nombre_apartado(a: &str, id: &str) -> String {
+    let (directorio, nombre) = match a.rfind('/') {
+        Some(barra) => a.split_at(barra + 1),
+        None => ("", a),
+    };
+    let sufijo = format!("{SUFIJO_VIEJO}-{id}");
+    let mut corte = nombre
+        .len()
+        .min(MAX_NOMBRE_FICHERO.saturating_sub(sufijo.len()));
+    while !nombre.is_char_boundary(corte) {
+        corte -= 1;
+    }
+    format!("{directorio}{}{sufijo}", &nombre[..corte])
 }
 
 // ---------------------------------------------------------------- nombres
@@ -2295,8 +2342,11 @@ usuario:x:1000:1000::/home/usuario:/bin/bash";
         let parcial = raiz.path().join("nginx.conf.magi-parcial");
         std::fs::write(&destino, b"viejo").unwrap();
         std::fs::write(&parcial, b"nuevo").unwrap();
-        // Un viejo que dejó un intento interrumpido no estorba.
-        std::fs::write(raiz.path().join("nginx.conf.magi-viejo"), b"rancio").unwrap();
+        // Un `.magi-viejo` que no es de esta sustitución (de un intento anterior
+        // de la Fase 8, de otra herramienta o de la persona) no estorba y no se
+        // toca: ni se borra ni se pisa (D505).
+        let ajeno = raiz.path().join("nginx.conf.magi-viejo");
+        std::fs::write(&ajeno, b"rancio").unwrap();
 
         let renombrador = Renombrador::sin_extension();
         renombrador
@@ -2308,7 +2358,13 @@ usuario:x:1000:1000::/home/usuario:/bin/bash";
             .await
             .unwrap();
         assert_eq!(texto(&destino), "nuevo");
-        assert_eq!(nombres_en(raiz.path()), vec!["nginx.conf"]);
+        assert_eq!(texto(&ajeno), "rancio");
+        assert_eq!(
+            nombres_en(raiz.path()),
+            vec!["nginx.conf", "nginx.conf.magi-viejo"],
+            "el apartado propio se borra; el ajeno sigue"
+        );
+        std::fs::remove_file(&ajeno).unwrap();
 
         // Sin destino, un `rename` normal.
         let otro = raiz.path().join("otro.txt");
@@ -2347,6 +2403,133 @@ usuario:x:1000:1000::/home/usuario:/bin/bash";
         assert!(resultado.is_err());
         assert_eq!(texto(&destino), "lo de siempre");
         assert_eq!(nombres_en(raiz.path()), vec!["datos.db"]);
+    }
+
+    /// El AC del cierre (D505): en un host sin `posix-rename` con un
+    /// `x.magi-viejo` ajeno, sobrescribir `x` lo deja intacto, también cuando
+    /// el ajeno es un directorio o un enlace y también si la sustitución falla.
+    #[tokio::test]
+    async fn en_tres_pasos_un_magi_viejo_ajeno_sigue_intacto() {
+        let Some((_hijo, sesion)) = sesion_local().await else {
+            return;
+        };
+        let raiz = tempfile::tempdir().unwrap();
+        let renombrador = Renombrador::sin_extension();
+
+        // Un fichero.
+        let destino = raiz.path().join("x");
+        let ajeno = raiz.path().join("x.magi-viejo");
+        std::fs::write(&destino, b"original").unwrap();
+        std::fs::write(&ajeno, b"de otro").unwrap();
+        let parcial = raiz.path().join("x.magi-parcial");
+        std::fs::write(&parcial, b"nuevo").unwrap();
+        renombrador
+            .renombrar_sobre(
+                &sesion,
+                &parcial.display().to_string(),
+                &destino.display().to_string(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(texto(&destino), "nuevo");
+        assert_eq!(texto(&ajeno), "de otro");
+
+        // Un directorio con contenido (antes, `remove_file` fallaba y la
+        // sustitución no se hacía).
+        let destino = raiz.path().join("y");
+        let ajeno_dir = raiz.path().join("y.magi-viejo");
+        std::fs::write(&destino, b"original").unwrap();
+        std::fs::create_dir(&ajeno_dir).unwrap();
+        std::fs::write(ajeno_dir.join("dentro"), b"suyo").unwrap();
+        std::fs::write(&parcial, b"nuevo").unwrap();
+        renombrador
+            .renombrar_sobre(
+                &sesion,
+                &parcial.display().to_string(),
+                &destino.display().to_string(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(texto(&destino), "nuevo");
+        assert_eq!(texto(&ajeno_dir.join("dentro")), "suyo");
+
+        // Un enlace a un fichero de fuera: ni el enlace ni su destino se tocan.
+        let fuera = tempfile::tempdir().unwrap();
+        let apuntado = fuera.path().join("importante");
+        std::fs::write(&apuntado, b"no tocar").unwrap();
+        let destino = raiz.path().join("z");
+        let enlace = raiz.path().join("z.magi-viejo");
+        std::fs::write(&destino, b"original").unwrap();
+        std::os::unix::fs::symlink(&apuntado, &enlace).unwrap();
+        std::fs::write(&parcial, b"nuevo").unwrap();
+        renombrador
+            .renombrar_sobre(
+                &sesion,
+                &parcial.display().to_string(),
+                &destino.display().to_string(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(texto(&destino), "nuevo");
+        assert!(std::fs::symlink_metadata(&enlace)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(texto(&apuntado), "no tocar");
+
+        // Una sustitución que falla en el segundo paso devuelve el original y
+        // tampoco toca el ajeno.
+        let no_esta = raiz.path().join("no-esta.magi-parcial");
+        let resultado = renombrador
+            .renombrar_sobre(
+                &sesion,
+                &no_esta.display().to_string(),
+                &raiz.path().join("x").display().to_string(),
+            )
+            .await;
+        assert!(resultado.is_err());
+        assert_eq!(texto(&raiz.path().join("x")), "nuevo");
+        assert_eq!(texto(&ajeno), "de otro");
+
+        // Ni un resto propio: solo lo que había y lo sustituido.
+        assert_eq!(
+            nombres_en(raiz.path()),
+            vec![
+                "x",
+                "x.magi-viejo",
+                "y",
+                "y.magi-viejo",
+                "z",
+                "z.magi-viejo"
+            ]
+        );
+    }
+
+    /// El apartado lleva el sufijo y un id, en el mismo directorio, y su nombre
+    /// cabe en 255 bytes aunque el original sea largo (recortado por un límite
+    /// de carácter).
+    #[test]
+    fn el_nombre_apartado_es_unico_y_cabe() {
+        assert_eq!(
+            nombre_apartado("/etc/nginx/nginx.conf", "0123456789ab"),
+            "/etc/nginx/nginx.conf.magi-viejo-0123456789ab"
+        );
+        assert_eq!(
+            nombre_apartado("relativo", "0123456789ab"),
+            "relativo.magi-viejo-0123456789ab"
+        );
+        let id = id_aleatorio();
+        assert_eq!(id.len(), 12);
+        assert!(id.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        assert_ne!(id_aleatorio(), id_aleatorio());
+        // Un nombre de 255 bytes con caracteres de dos bytes.
+        let largo = "ñ".repeat(127) + "a";
+        assert_eq!(largo.len(), 255);
+        let apartado = nombre_apartado(&format!("/srv/{largo}"), "0123456789ab");
+        let nombre = apartado.strip_prefix("/srv/").unwrap();
+        assert!(nombre.len() <= MAX_NOMBRE_FICHERO, "{}", nombre.len());
+        assert!(nombre.ends_with(".magi-viejo-0123456789ab"));
+        assert!(nombre.starts_with("ñññ"));
     }
 
     #[tokio::test]

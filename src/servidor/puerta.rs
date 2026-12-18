@@ -61,6 +61,12 @@
 //!   mensaje de siempre) y un `Llavero` que mande a la fuerza se ignora. Y ese
 //!   fallo no se recuerda 30 s (`puerta_herramientas::se_recuerda_para`): no se
 //!   le sirve a `magi mcp`, que sí podría aportar la contraseña.
+//!   `magi mcp` solo contesta con una llamada suya en vuelo, así que se le
+//!   pregunta solo entonces ([`destino_de_dialogo`]): a la que lo pide o, si esa
+//!   no tiene ninguna, a otra `magi mcp` del mismo agente que sí la tenga. Una
+//!   petición aprobada que necesita la contraseña sin ninguna llamada del agente
+//!   en vuelo no la pide: espera a su siguiente llamada, 10 min como mucho
+//!   (`puerta_herramientas::preconectar`, D503).
 //!
 //! # Decisiones
 //!
@@ -113,8 +119,16 @@
 //! - **`plazo_seg` de `ejecutar`** va de 1 a 600 (§7.14); por defecto,
 //!   `[agentes] plazo_orden_seg`. Pero ninguna llamada espera más de 50 s: si
 //!   la orden no termina en el tramo, la llamada contesta `Pendiente{en_curso}`
-//!   y la orden sigue corriendo (muere con la conexión del agente, salvo que
-//!   la haya aprobado la persona); el agente sigue con `esperar`.
+//!   y la orden sigue corriendo (muere con la conexión de `magi mcp`, salvo que
+//!   la haya aprobado la persona; con `magi agente` sigue hasta su final, D502);
+//!   el agente sigue con `esperar`.
+//! - **Acuse.** Lo que entra en el registro de peticiones (lo que pide
+//!   aprobación, `lanzar_snippet` y las órdenes de lectura) manda
+//!   `Aceptada{id, peticion}` en cuanto queda registrado, antes que su
+//!   `Resultado` o `Pendiente` (D503): sin él, una llamada que el anfitrión
+//!   abandona dejaba una petición viva y aprobable sin que el agente tuviera su
+//!   número. Lo que no se registra (`hosts`, `snippets`, las lecturas directas)
+//!   no lo manda.
 //!
 //! # REGISTRO
 //!
@@ -357,10 +371,11 @@ pub(super) enum PideHueco {
     SinConexion,
 }
 
-/// Operaciones en marcha de un agente: las de todas sus conexiones y las que ya
-/// aprobó la persona y siguen corriendo (estas viven en el registro de
-/// peticiones: sobreviven a la conexión que las pidió y por eso no cuentan en
-/// el `en_vuelo` de ninguna).
+/// Operaciones en marcha de un agente: las de todas sus conexiones y las que
+/// corren fuera de ellas (estas viven en el registro de peticiones: lo que
+/// aprobó la persona y lo que dejó corriendo una conexión de línea de órdenes
+/// que ya se cerró; sobreviven a la conexión que las pidió y por eso no cuentan
+/// en el `en_vuelo` de ninguna).
 pub(super) fn en_marcha_del_agente(estado: &EstadoServidor, agente_id: i64) -> usize {
     let de_conexiones: usize = estado
         .puertas
@@ -368,7 +383,10 @@ pub(super) fn en_marcha_del_agente(estado: &EstadoServidor, agente_id: i64) -> u
         .filter(|otra| otra.agente_id == agente_id)
         .map(|otra| otra.en_vuelo.load(Ordering::SeqCst))
         .sum();
-    de_conexiones + estado.peticiones_agentes.aprobadas_en_curso(agente_id)
+    de_conexiones
+        + estado
+            .peticiones_agentes
+            .en_curso_fuera_de_conexion(agente_id)
 }
 
 /// Pide un hueco para el agente de esa conexión: la suma de las operaciones de
@@ -850,6 +868,60 @@ pub struct ControlPuerta {
     sin_hola: AtomicUsize,
     ritmo: std::sync::Mutex<Ritmo>,
     lectura: LecturaPuerta,
+    /// Las conexiones a hosts que abre una petición en marcha y que pueden
+    /// esperar a la siguiente llamada del agente para pedir el llavero (D503).
+    llavero: std::sync::Mutex<HashMap<u32, SolicitudLlavero>>,
+    /// Avisa de cada llamada nueva de una conexión `magi mcp`: lo que espera al
+    /// llavero vuelve a mirar si ya hay a quién preguntar.
+    llamadas_mcp: AvisoLlamadas,
+}
+
+/// Una conexión a un host que abre una petición en marcha (lo aprobado) de un
+/// agente que puede aportar la contraseña del llavero (su conexión era
+/// `magi mcp`). Se registra por el id de la solicitud de conexión, que es el
+/// que ve `sesiones::decidir`.
+#[derive(Debug)]
+struct SolicitudLlavero {
+    agente_id: i64,
+    /// `decidir` no encontró a quién preguntar (ninguna conexión `magi mcp` del
+    /// agente tenía una llamada en vuelo) y descartó el diálogo: el fallo de
+    /// esta conexión no es «no hay contraseña», es «aún no».
+    aplazada: bool,
+}
+
+/// El aviso de llamadas nuevas de `magi mcp` (un contador que solo crece).
+#[derive(Debug)]
+struct AvisoLlamadas(tokio::sync::watch::Sender<u64>);
+
+impl Default for AvisoLlamadas {
+    fn default() -> Self {
+        Self(tokio::sync::watch::channel(0).0)
+    }
+}
+
+/// El registro de una [`SolicitudLlavero`]: se quita al soltarlo, también si la
+/// tarea que conecta se aborta (un corte, el apagado).
+pub(super) struct GuardaLlavero {
+    control: Arc<ControlPuerta>,
+    id_solicitud: u32,
+}
+
+impl GuardaLlavero {
+    /// ¿Se aplazó el llavero de esta solicitud?
+    pub(super) fn aplazada(&self) -> bool {
+        self.control
+            .solicitudes_llavero()
+            .get(&self.id_solicitud)
+            .is_some_and(|solicitud| solicitud.aplazada)
+    }
+}
+
+impl Drop for GuardaLlavero {
+    fn drop(&mut self) {
+        self.control
+            .solicitudes_llavero()
+            .remove(&self.id_solicitud);
+    }
 }
 
 /// Una conexión que aún no acabó el saludo: cuenta contra [`MAX_SIN_HOLA`] hasta
@@ -874,6 +946,38 @@ impl ControlPuerta {
 
     fn ritmo(&self) -> std::sync::MutexGuard<'_, Ritmo> {
         self.ritmo.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn solicitudes_llavero(&self) -> std::sync::MutexGuard<'_, HashMap<u32, SolicitudLlavero>> {
+        self.llavero.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Registra la solicitud de conexión `id_solicitud` de una petición en
+    /// marcha del agente `agente_id`, que puede esperar a su siguiente llamada
+    /// para pedir el llavero. Se quita al soltar la guarda.
+    pub(super) fn registrar_llavero(
+        self: &Arc<Self>,
+        id_solicitud: u32,
+        agente_id: i64,
+    ) -> GuardaLlavero {
+        self.solicitudes_llavero().insert(
+            id_solicitud,
+            SolicitudLlavero {
+                agente_id,
+                aplazada: false,
+            },
+        );
+        GuardaLlavero {
+            control: self.clone(),
+            id_solicitud,
+        }
+    }
+
+    /// Una conexión `magi mcp` acaba de empezar una llamada.
+    fn avisar_llamada_mcp(&self) {
+        self.llamadas_mcp
+            .0
+            .send_modify(|cuenta| *cuenta = cuenta.wrapping_add(1));
     }
 
     /// La conexión de lectura de la puerta, abierta la primera vez. Bloquea (abre
@@ -1018,6 +1122,10 @@ pub struct GanchoPruebas {
     /// se prueba aquí que la contraseña llega solo en la resolución y no queda
     /// en ningún sitio.
     pub sudo: Option<crate::agentes::peticiones::NecesidadSudo>,
+    /// Sustituye a los 10 min que una petición aprobada espera la siguiente
+    /// llamada del agente para pedir el llavero (`Duration::ZERO` deja los de
+    /// siempre).
+    pub espera_llavero: Duration,
 }
 
 static HAY_GANCHOS: AtomicBool = AtomicBool::new(false);
@@ -1603,6 +1711,11 @@ pub(super) async fn tarea_conexion(stream: UnixStream, estado: Estado) {
                     continue;
                 }
                 let tarea = Tarea(tareas.clone());
+                // Ya cuenta como llamada en vuelo: lo que espera al llavero de
+                // este agente puede preguntarle ahora (D503).
+                if cliente == ClientePuerta::Mcp {
+                    control.avisar_llamada_mcp();
+                }
                 let estado = estado.clone();
                 let cola = cola.clone();
                 let token = token.child_token();
@@ -1620,19 +1733,21 @@ pub(super) async fn tarea_conexion(stream: UnixStream, estado: Estado) {
     limpieza.limpiar().await;
 }
 
-/// Quita la conexión del estado, cancela sus peticiones en vuelo y retira las
+/// Quita la conexión del estado, cancela sus llamadas en vuelo y retira las
 /// contraseñas que se pidieron por ella (como `limpiar_cliente` con una ventana).
 async fn limpiar_conexion(estado: &Estado, puerta_id: u32) {
     let mut estado_bloqueado = estado.lock().await;
-    if let Some(conexion) = estado_bloqueado.puertas.remove(&puerta_id) {
-        conexion.cancelar.cancel();
-    }
+    let Some(conexion) = estado_bloqueado.puertas.remove(&puerta_id) else {
+        return;
+    };
+    conexion.cancelar.cancel();
     estado_bloqueado
         .pendientes
         .retain(|_, pendiente| pendiente.solicitante != puerta_id);
-    // Sus peticiones pendientes pasan a canceladas; lo que corre sin haber
-    // pedido aprobación se cancela, y lo aprobado termina con su plazo.
-    peticiones::conexion_cerrada(&mut estado_bloqueado, puerta_id);
+    // Con `magi mcp`, sus peticiones pendientes pasan a canceladas, lo que corre
+    // sin haber pedido aprobación se cancela y lo aprobado termina con su plazo.
+    // Con `magi agente`, todo sigue vivo para el siguiente proceso (D502).
+    peticiones::conexion_cerrada(&mut estado_bloqueado, puerta_id, conexion.cliente);
 }
 
 /// Comprueba versión y clave y, si valen, registra la conexión y manda la
@@ -1857,6 +1972,111 @@ pub(super) fn atiende_llavero(estado: &EstadoServidor, puerta_id: u32) -> bool {
         .puertas
         .get(&puerta_id)
         .is_some_and(|conexion| conexion.cliente == ClientePuerta::Mcp)
+}
+
+/// ¿Tiene esa conexión `magi mcp` una llamada en vuelo? Es lo único que la deja
+/// contestar a `PideLlavero`: sin ninguna, `magi mcp` contesta «sin
+/// contraseña».
+fn con_llamada_mcp(conexion: &ConexionPuerta) -> bool {
+    conexion.cliente == ClientePuerta::Mcp && conexion.tareas.load(Ordering::SeqCst) > 0
+}
+
+/// Una conexión `magi mcp` del agente con una llamada en vuelo, si la hay.
+fn conexion_mcp_con_llamada(estado: &EstadoServidor, agente_id: i64) -> Option<u32> {
+    estado
+        .puertas
+        .iter()
+        .filter(|(_, conexion)| conexion.agente_id == agente_id && con_llamada_mcp(conexion))
+        .map(|(id, _)| *id)
+        .min()
+}
+
+/// A quién va un diálogo de conexión (`sesiones::decidir`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DestinoDialogo {
+    /// El solicitante no es de la puerta: una ventana, como siempre.
+    Ventana,
+    /// La conexión de la puerta a la que se le pregunta (solo el llavero, y solo
+    /// a `magi mcp` con una llamada en vuelo).
+    Puerta(u32),
+    /// Nadie de la puerta puede contestar: se descarta, y la conexión al host lo
+    /// lee como cancelado.
+    Descartar,
+}
+
+/// A quién se le pregunta un diálogo de conexión del solicitante `solicitante`
+/// (una conexión de la puerta, viva o ya cerrada si la solicitud se registró
+/// con [`ControlPuerta::registrar_llavero`]). Con el estado bloqueado.
+///
+/// De la puerta solo sale el llavero, y solo hacia `magi mcp` con una llamada en
+/// vuelo (sin ella, contesta «sin contraseña»): la que lo pide o, si no tiene
+/// ninguna, otra conexión `magi mcp` del mismo agente que sí la tenga. La línea
+/// de órdenes nunca llega al llavero (ni por otra conexión). Si nadie puede
+/// contestar ahora y la solicitud es de una petición en marcha registrada, se
+/// marca como aplazada: esperará a la siguiente llamada del agente (D503).
+pub(super) fn destino_de_dialogo(
+    estado: &EstadoServidor,
+    id_solicitud: u32,
+    solicitante: u32,
+    llavero: bool,
+) -> DestinoDialogo {
+    let conexion = estado.puertas.get(&solicitante);
+    let mut solicitudes = estado.puerta_control.solicitudes_llavero();
+    let registrada = solicitudes.get_mut(&id_solicitud);
+    let agente_id = match (conexion, registrada.as_ref()) {
+        (Some(conexion), _) => conexion.agente_id,
+        (None, Some(solicitud)) => solicitud.agente_id,
+        (None, None) => return DestinoDialogo::Ventana,
+    };
+    if !llavero {
+        return DestinoDialogo::Descartar;
+    }
+    if let Some(conexion) = conexion {
+        if conexion.cliente != ClientePuerta::Mcp {
+            return DestinoDialogo::Descartar;
+        }
+        if con_llamada_mcp(conexion) {
+            return DestinoDialogo::Puerta(solicitante);
+        }
+    }
+    if let Some(otra) = conexion_mcp_con_llamada(estado, agente_id) {
+        return DestinoDialogo::Puerta(otra);
+    }
+    if let Some(solicitud) = registrada {
+        solicitud.aplazada = true;
+    }
+    DestinoDialogo::Descartar
+}
+
+/// Espera, hasta `limite`, a que alguna conexión `magi mcp` del agente tenga una
+/// llamada en vuelo (la siguiente llamada del agente, D503). `false` si se
+/// acabó el plazo o el servidor se apaga. Lo que la espera lo interrumpen
+/// también la `X` y el apagado, que abortan la tarea de la petición.
+pub(super) async fn esperar_llamada_mcp(
+    estado: &Estado,
+    agente_id: i64,
+    limite: tokio::time::Instant,
+) -> bool {
+    let control = estado.lock().await.puerta_control.clone();
+    // Suscrito antes de mirar: una llamada que empieza entre medias no se pierde.
+    let mut avisos = control.llamadas_mcp.0.subscribe();
+    loop {
+        {
+            let estado_bloqueado = estado.lock().await;
+            if estado_bloqueado.apagando {
+                return false;
+            }
+            if conexion_mcp_con_llamada(&estado_bloqueado, agente_id).is_some() {
+                return true;
+            }
+        }
+        if !matches!(
+            tokio::time::timeout_at(limite, avisos.changed()).await,
+            Ok(Ok(()))
+        ) {
+            return false;
+        }
+    }
 }
 
 /// Reenvía a la conexión de la puerta la petición de contraseña del llavero

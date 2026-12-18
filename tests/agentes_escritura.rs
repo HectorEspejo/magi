@@ -3137,6 +3137,80 @@ async fn si_el_destino_ya_se_sustituyo_cuando_llega_el_corte_registro_lo_anota()
     assert_eq!(sobrantes(banco.remoto.path()), Vec::<String>::new());
 }
 
+/// Quita la retención de pruebas de la escritura de ese destino al terminar (solo
+/// la suya: las pruebas que corren a la vez conservan las de las demás).
+struct RetencionDeLaEscritura(&'static str);
+
+impl Drop for RetencionDeLaEscritura {
+    fn drop(&mut self) {
+        magi::servidor::puerta_escritura::fijar_retencion_de_pruebas(self.0, None);
+    }
+}
+
+/// El AC del cierre de la Fase 18 (D505): una escritura aprobada que ya subió su
+/// temporal (con el contenido nuevo) cuando se apaga el servidor no lo deja en el
+/// host. El borrado en segundo plano tarda, como en un host lento: el apagado lo
+/// espera antes de cerrar el canal SFTP y las conexiones (sin esperarlo, el
+/// servidor salía antes y el temporal se quedaba).
+#[tokio::test]
+async fn al_apagarse_el_servidor_una_escritura_a_medias_no_deja_su_temporal() {
+    let Some(mut banco) = montar(OpcionesBanco::default()).await else {
+        return;
+    };
+    let nombre = "apagado-a-medias.conf";
+    let _retencion = RetencionDeLaEscritura(nombre);
+    magi::servidor::puerta_escritura::fijar_retencion_de_pruebas(
+        nombre,
+        Some(magi::servidor::puerta_escritura::RetencionDePruebas {
+            // La escritura se queda parada con el temporal ya subido.
+            tras_subir: Duration::from_secs(120),
+            limpieza_lenta: Duration::from_millis(600),
+        }),
+    );
+    let destino = banco.camino(nombre);
+    std::fs::write(&destino, "original\n").unwrap();
+    let ruta = banco.ruta(nombre);
+    let peticion = banco
+        .escribir_pendiente(&ruta, "contenido nuevo\n", false)
+        .await;
+    assert_eq!(
+        banco.aprobar(peticion).await.estado,
+        EstadoPeticion::EnCurso
+    );
+    // El temporal está en el host.
+    let dir = banco.remoto.path().to_path_buf();
+    let subido = hasta(Duration::from_secs(15), || {
+        sobrantes(&dir)
+            .iter()
+            .any(|resto| resto.contains(".magi-nuevo-"))
+    })
+    .await;
+    assert!(
+        subido,
+        "el temporal no llegó a subirse: {:?}",
+        sobrantes(&dir)
+    );
+
+    // Se apaga el servidor con la escritura a medias.
+    banco.escenario.enviar(&MensajeCliente::Parar).await;
+    let tarea = std::mem::replace(
+        &mut banco.escenario.tarea_magi,
+        tokio::spawn(async { Ok(()) }),
+    );
+    let inicio = Instant::now();
+    let salida = tokio::time::timeout(Duration::from_secs(20), tarea).await;
+    assert!(salida.is_ok(), "el servidor no se paró");
+    // Con el tope del apagado, no más: la espera es de 2 s como mucho.
+    assert!(
+        inicio.elapsed() < Duration::from_secs(14),
+        "{:?}",
+        inicio.elapsed()
+    );
+    // Nada en el host: ni el temporal ni otro resto, y el original intacto.
+    assert_eq!(sobrantes(&dir), Vec::<String>::new());
+    assert_eq!(std::fs::read_to_string(&destino).unwrap(), "original\n");
+}
+
 // ===================================================================
 // agentes.sh: pruebas de caja de las subórdenes nuevas
 // ===================================================================

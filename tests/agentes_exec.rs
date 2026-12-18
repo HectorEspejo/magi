@@ -1217,9 +1217,15 @@ async fn sin_contrasena_en_el_llavero_da_sin_credenciales() {
             },
         };
         banco.puerta.enviar(&mensaje).await;
-        let MensajePuertaServidor::PideLlavero { peticion, .. } =
-            banco.puerta.leer().await.expect("la puerta contestó")
-        else {
+        // `ejecutar` queda registrada: su acuse llega antes (D503).
+        let primero = match banco.puerta.leer().await.expect("la puerta contestó") {
+            MensajePuertaServidor::Aceptada { id: acusado, .. } => {
+                assert_eq!(acusado, id, "{herramienta}");
+                banco.puerta.leer().await.expect("la puerta contestó")
+            }
+            otro => otro,
+        };
+        let MensajePuertaServidor::PideLlavero { peticion, .. } = primero else {
             panic!("{herramienta}: se esperaba PideLlavero");
         };
         // `magi agente` (sin llavero) contesta que no tiene ninguna.

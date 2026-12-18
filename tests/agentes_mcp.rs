@@ -589,6 +589,131 @@ fn pendiente_no_es_un_error_y_esperar_y_cancelar_siguen_la_peticion() {
     mcp.terminar();
 }
 
+/// El cierre de la Fase 18 (D503): «dada una llamada MCP que espera
+/// aprobación, cuando el anfitrión la cancela, entonces la petición sale de la
+/// barra como cancelada». Del lado de `magi mcp`: con el acuse, la cancelación
+/// del anfitrión (`notifications/cancelled`) llega a la puerta como `Cancelar`
+/// por el número de la petición, y la llamada cancelada no se contesta.
+#[test]
+fn si_el_anfitrion_cancela_una_llamada_pendiente_la_puerta_recibe_cancelar() {
+    let entorno = Entorno::nuevo();
+    let manejador: Manejador = Arc::new(|mensaje| match mensaje {
+        // La petición queda registrada y esperando la aprobación: el acuse
+        // llega y la respuesta no (la persona no ha decidido).
+        MensajePuertaCliente::Ejecutar { id, .. } => {
+            vec![Reaccion::Enviar(MensajePuertaServidor::Aceptada {
+                id: *id,
+                peticion: 41,
+            })]
+        }
+        MensajePuertaCliente::Cancelar { id, peticion } => vec![resultado(
+            *id,
+            *peticion,
+            EstadoPeticion::Cancelada,
+            "La petición se canceló.",
+            None,
+        )],
+        _ => Vec::new(),
+    });
+    let puerta = PuertaFalsa::arrancar(&entorno, bienvenida(), manejador);
+    let mut mcp = ProcesoMcp::arrancar(&entorno, Some(CLAVE));
+    let llamada = mcp.lanzar(
+        "tools/call",
+        json!({"name": "ejecutar", "arguments": {"host": "web-01", "orden": "systemctl restart nginx"}}),
+    );
+    let limite = Instant::now() + ESPERA;
+    while !puerta
+        .peticiones()
+        .iter()
+        .any(|m| matches!(m, MensajePuertaCliente::Ejecutar { .. }))
+    {
+        assert!(Instant::now() < limite, "la llamada no llegó a la puerta");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // Que el acuse llegue a `magi mcp` antes de cancelar (si no, cancela
+    // igual en cuanto llega: lo prueban las unitarias de `cliente_puerta`).
+    std::thread::sleep(Duration::from_millis(200));
+    mcp.enviar(&json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/cancelled",
+        "params": {"requestId": llamada, "reason": "la persona pulsó Esc"}
+    }));
+    let cancelaciones = |puerta: &PuertaFalsa| -> Vec<u64> {
+        puerta
+            .peticiones()
+            .iter()
+            .filter_map(|m| match m {
+                MensajePuertaCliente::Cancelar { peticion, .. } => Some(*peticion),
+                _ => None,
+            })
+            .collect()
+    };
+    let limite = Instant::now() + ESPERA;
+    while cancelaciones(&puerta).is_empty() {
+        assert!(
+            Instant::now() < limite,
+            "magi mcp no mandó Cancelar: {:?}",
+            puerta.peticiones()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(cancelaciones(&puerta), vec![41]);
+    // `magi mcp` sigue atendiendo, y la llamada cancelada no tuvo respuesta.
+    let lista = mcp.peticion("tools/list", json!({}));
+    assert_eq!(nombres(&lista).len(), 13);
+    assert!(
+        !mcp.lineas_vistas
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|linea| serde_json::from_str::<Value>(linea)
+                .is_ok_and(|m| m["id"] == json!(llamada))),
+        "se contestó una llamada cancelada"
+    );
+    mcp.terminar();
+}
+
+/// Una llamada que termina con `pendiente` (el tramo de 50 s) no se cancela al
+/// cerrar `magi mcp`: es una llamada terminada (D502 y D503). Lo que pase con la
+/// petición al cerrarse la conexión lo decide el servidor.
+#[test]
+fn una_llamada_que_termino_pendiente_no_manda_cancelar_al_cerrar() {
+    let entorno = Entorno::nuevo();
+    let manejador: Manejador = Arc::new(|mensaje| match mensaje {
+        MensajePuertaCliente::Ejecutar { id, .. } => vec![
+            Reaccion::Enviar(MensajePuertaServidor::Aceptada {
+                id: *id,
+                peticion: 42,
+            }),
+            Reaccion::Enviar(MensajePuertaServidor::Pendiente {
+                id: *id,
+                peticion: 42,
+                estado: EstadoPeticion::Pendiente,
+            }),
+        ],
+        _ => Vec::new(),
+    });
+    let puerta = PuertaFalsa::arrancar(&entorno, bienvenida(), manejador);
+    let mut mcp = ProcesoMcp::arrancar(&entorno, Some(CLAVE));
+    let ejecutar = mcp.herramienta(
+        "ejecutar",
+        json!({"host": "web-01", "orden": "systemctl restart nginx"}),
+    );
+    assert_eq!(ejecutar["isError"], false, "{ejecutar}");
+    assert_eq!(ejecutar["structuredContent"]["estado"], "pendiente");
+    assert_eq!(ejecutar["structuredContent"]["peticion"], 42);
+    mcp.terminar();
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(
+        !puerta
+            .peticiones()
+            .iter()
+            .any(|m| matches!(m, MensajePuertaCliente::Cancelar { .. })),
+        "{:?}",
+        puerta.peticiones()
+    );
+}
+
 #[test]
 fn ejecutar_con_sudo_manda_argv_y_las_variables_del_snippet_viajan() {
     let entorno = Entorno::nuevo();

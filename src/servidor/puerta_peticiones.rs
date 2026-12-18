@@ -51,9 +51,22 @@
 //! - **Tramos**: ninguna llamada espera más de 50 s **en total**; devuelve el
 //!   resultado o `Pendiente{peticion, estado}`. Lo que tardó en prepararse se
 //!   descuenta del tramo, no se suma a otro.
-//! - **Al cerrarse la conexión del agente**, sus pendientes pasan a canceladas;
-//!   lo aprobado que ya corre termina con su plazo y queda en REGISTRO y en la
-//!   actividad.
+//! - **Al cerrarse la conexión de `magi mcp`**, sus pendientes pasan a
+//!   canceladas; lo aprobado que ya corre termina con su plazo y queda en
+//!   REGISTRO y en la actividad. **Con `magi agente`** (la línea de órdenes, una
+//!   conexión por invocación) no se cancela nada: sus pendientes y lo que corre
+//!   siguen hasta resolverse o caducar, y `magi agente esperar` o `cancelar`, con
+//!   la misma clave, las siguen desde otro proceso; el resultado se guarda como
+//!   cualquier otro y mantiene vivo al servidor hasta que alguien lo recoja
+//!   (D502).
+//! - **Acuse**: al registrar una petición se encola `Aceptada{id, peticion}` en
+//!   su conexión, antes que su `Resultado` o `Pendiente` (D503).
+//! - **El llavero**: una petición aprobada de `magi mcp` que necesita la
+//!   contraseña del llavero sin una llamada del agente en vuelo espera a la
+//!   siguiente para pedirla, 10 min como mucho (D503).
+//! - **La deliberación** que llega con una resolución la cierra solo el
+//!   servidor: con cómo acabó lo que autorizó o, si no llegó a ejecutarse,
+//!   como `cancelada` (D505).
 //! - **`X`** (`CortarAgentes`): las pendientes pasan a cortadas y lo que corre se
 //!   cancela con su token (se cierra su canal) y pasa a cortada. Las lecturas de
 //!   la puerta que van en vuelo sin estar en este registro (`leer_fichero`,
@@ -102,7 +115,7 @@ use crate::agentes::peticiones::{
     PlanDeliberacionAgente, ResolucionAgente,
 };
 use crate::agentes::protocolo::{
-    CodigoError, EstadoPeticion, MensajePuertaCliente, MensajePuertaServidor,
+    ClientePuerta, CodigoError, EstadoPeticion, MensajePuertaCliente, MensajePuertaServidor,
 };
 use crate::almacen::agentes::NivelAgente;
 use crate::deliberacion::EjecucionResultado;
@@ -390,6 +403,13 @@ struct Viva {
     /// La conexión de la puerta que la pidió: es el «solicitante» de las
     /// políticas de conexión y de `PideLlavero`.
     puerta_id: u32,
+    /// El tipo de esa conexión: con `magi agente` (la línea de órdenes), la
+    /// petición sobrevive a la conexión (D502) y nunca llega al llavero.
+    cliente: ClientePuerta,
+    /// Su conexión (de línea de órdenes) se cerró y la petición siguió viva: lo
+    /// que corre ya no ocupa hueco en ninguna conexión, así que cuenta aquí para
+    /// `simultaneas`, como lo aprobado.
+    huerfana: bool,
     host_id: i64,
     host: String,
     herramienta: &'static str,
@@ -467,6 +487,11 @@ struct TerminadaGuardada {
     agente_id: i64,
     salida: Arc<Salida>,
     fin: Instant,
+    /// Es de una conexión de línea de órdenes y nadie ha recogido aún su
+    /// resultado: mantiene vivo al servidor mientras se guarda (D502), porque
+    /// `magi agente esperar` lo pedirá desde otro proceso, quizá sin ninguna
+    /// conexión abierta mientras tanto.
+    retiene: bool,
     /// Para que una deliberación usada lo siga estando aunque la fila de su
     /// resultado aún no esté escrita.
     deliberacion_id: Option<i64>,
@@ -602,14 +627,17 @@ impl Peticiones {
                 .map_or(0, |reservas| reservas.load(Ordering::SeqCst))
     }
 
-    /// Lo aprobado que sigue corriendo de un agente (cuenta para `simultaneas`).
+    /// Lo que corre de un agente sin ocupar hueco en ninguna conexión (cuenta
+    /// para `simultaneas`): lo aprobado, que sobrevive a la conexión que lo pidió,
+    /// y lo que dejó corriendo una conexión de línea de órdenes que ya se cerró
+    /// (D502).
     #[must_use]
-    pub fn aprobadas_en_curso(&self, agente_id: i64) -> usize {
+    pub fn en_curso_fuera_de_conexion(&self, agente_id: i64) -> usize {
         self.vivas
             .values()
             .filter(|viva| {
                 viva.agente_id == agente_id
-                    && viva.aprobada
+                    && (viva.aprobada || viva.huerfana)
                     && viva.estado == EstadoPeticion::EnCurso
             })
             .count()
@@ -753,6 +781,7 @@ impl Peticiones {
         agente_id: i64,
         salida: Arc<Salida>,
         deliberacion_id: Option<i64>,
+        retiene: bool,
     ) {
         self.terminadas_bytes += salida.pesa;
         self.terminadas.push_back(TerminadaGuardada {
@@ -760,6 +789,7 @@ impl Peticiones {
             agente_id,
             salida,
             fin: Instant::now(),
+            retiene,
             deliberacion_id,
         });
         self.podar();
@@ -772,16 +802,21 @@ impl Peticiones {
         }
     }
 
-    /// El resultado guardado de una petición del agente que ya terminó.
-    fn terminada_de(&self, peticion: u64, agente_id: i64) -> Option<Arc<Salida>> {
+    /// El resultado guardado de una petición del agente que ya terminó. Quien lo
+    /// pide se lo lleva al agente: desde ahora ya no mantiene vivo al servidor
+    /// (se sigue guardando para otro `Esperar`).
+    fn terminada_de(&mut self, peticion: u64, agente_id: i64) -> Option<Arc<Salida>> {
         self.terminadas
-            .iter()
+            .iter_mut()
             .find(|terminada| {
                 terminada.id == peticion
                     && terminada.agente_id == agente_id
                     && terminada.fin.elapsed() <= GUARDA_RESULTADO
             })
-            .map(|terminada| terminada.salida.clone())
+            .map(|terminada| {
+                terminada.retiene = false;
+                terminada.salida.clone()
+            })
     }
 }
 
@@ -1274,11 +1309,14 @@ pub(super) fn terminar(estado: &mut EstadoServidor, id: u64, desenlace: Desenlac
         resumen: resumen_de_actividad(estado_final, respuesta, codigo_error, duracion),
     };
     let deliberacion_id = viva.deliberacion.as_ref().map(|fijada| fijada.registro.id);
+    // Lo de la línea de órdenes mantiene vivo al servidor hasta que alguien lo
+    // recoja (D502): quien espera en esta misma llamada lo recoge enseguida.
     estado.peticiones_agentes.guardar_terminada(
         id,
         viva.agente_id,
         salida.clone(),
         deliberacion_id,
+        viva.cliente == ClientePuerta::Cli,
     );
     estado.peticiones_agentes.anadir_actividad(info, salida);
     marcar_actividad(estado);
@@ -1379,6 +1417,8 @@ pub(super) fn registrar_simple(
 /// Lo que hace falta para dar de alta una petición viva.
 struct NuevaViva {
     id: u64,
+    /// El id de la llamada del agente que la pidió: el del acuse `Aceptada`.
+    id_llamada: u64,
     agente_id: i64,
     agente: String,
     puerta_id: u32,
@@ -1400,6 +1440,13 @@ struct NuevaViva {
 /// Da de alta la petición en el registro, con el estado bloqueado: comprueba que
 /// el servidor sigue, que la conexión sigue y que nadie cortó nada mientras se
 /// preparaba. Devuelve el token de cancelación de lo que corra.
+///
+/// En el mismo bloqueo encola el acuse `Aceptada{id, peticion}` en la conexión
+/// que la pidió (D503): llega antes que su `Resultado` o su `Pendiente`, que se
+/// encolan después en la misma cola, y así el cliente puede cancelarla aunque
+/// el anfitrión abandone la llamada antes de la respuesta. Si la cola está
+/// llena no se espera (el estado está bloqueado): la respuesta lleva el mismo
+/// número.
 fn insertar_viva(
     estado: &mut EstadoServidor,
     nueva: NuevaViva,
@@ -1411,12 +1458,14 @@ fn insertar_viva(
             "El servidor de MAGI se está apagando. Vuelve a intentarlo en un momento.",
         ));
     }
-    if !estado.puertas.contains_key(&nueva.puerta_id) {
+    let Some(conexion) = estado.puertas.get(&nueva.puerta_id) else {
         return Err(ErrorPuerta::nuevo(
             CodigoError::Cancelada,
             "La conexión con el agente se cerró.",
         ));
-    }
+    };
+    let cliente = conexion.cliente;
+    let cola = conexion.tx.clone();
     if estado.peticiones_agentes.cortes != cortes_al_empezar {
         return Err(cortada_error());
     }
@@ -1429,6 +1478,8 @@ fn insertar_viva(
         agente_id: nueva.agente_id,
         agente: nueva.agente,
         puerta_id: nueva.puerta_id,
+        cliente,
+        huerfana: false,
         host_id: nueva.host.id,
         host: nueva.host.nombre,
         herramienta: nueva.herramienta,
@@ -1456,8 +1507,13 @@ fn insertar_viva(
         deliberacion: None,
     };
     let visible = viva.visible;
+    let (id_llamada, peticion) = (nueva.id_llamada, viva.id);
     estado.vacio_desde = None;
     estado.peticiones_agentes.vivas.insert(viva.id, viva);
+    let _ = cola.intentar_enviar(MensajePuertaServidor::Aceptada {
+        id: id_llamada,
+        peticion,
+    });
     if visible {
         difundir_peticiones(estado);
     }
@@ -1539,7 +1595,7 @@ async fn estado_o_resultado(
     peticion: u64,
 ) -> MensajePuertaServidor {
     let (actual, salida) = {
-        let estado_bloqueado = estado.lock().await;
+        let mut estado_bloqueado = estado.lock().await;
         match estado_bloqueado.peticiones_agentes.vivas.get(&peticion) {
             Some(viva) if viva.agente_id == agente_id => (Some(viva.estado), None),
             Some(_) => (None, None),
@@ -1604,6 +1660,11 @@ pub(super) async fn cancelar(
         match situacion {
             Some((dueno, EstadoPeticion::Pendiente)) if dueno == agente_id => {
                 if terminar(&mut estado_bloqueado, peticion, Desenlace::Cancelada) {
+                    // El agente ya tiene su desenlace: no hace falta guardarlo
+                    // para nadie más (ni mantener vivo al servidor por él).
+                    let _ = estado_bloqueado
+                        .peticiones_agentes
+                        .terminada_de(peticion, agente_id);
                     Resultado::Cancelada
                 } else {
                     Resultado::Desconocida
@@ -1718,6 +1779,11 @@ async fn hay_verificaciones(estado: &Estado, host_id: i64) -> bool {
 }
 
 /// Hace el plan de una petición, con el gancho de pruebas si lo hay.
+///
+/// `llavero` es el agente de una petición aprobada de `magi mcp`: puede que no
+/// haya ninguna llamada suya en vuelo para aportar la contraseña del llavero,
+/// así que antes del plan se deja hecha la conexión con el host, esperando si
+/// hace falta a su siguiente llamada (`puerta_herramientas::preconectar`, D503).
 async fn ejecutar_plan(
     estado: &Estado,
     remota: &PeticionRemota,
@@ -1725,7 +1791,11 @@ async fn ejecutar_plan(
     sudo: Option<Secreto>,
     cancelar: &CancellationToken,
     gancho: Option<GanchoPruebas>,
+    llavero: Option<i64>,
 ) -> Result<RespuestaHerramienta, ErrorPuerta> {
+    if let Some(agente_id) = llavero {
+        super::puerta_herramientas::preconectar(estado, remota, agente_id).await?;
+    }
     if let Some(gancho) = gancho {
         aplicar_gancho(estado, remota, gancho).await?;
     }
@@ -2213,6 +2283,7 @@ pub(super) async fn tramitar_con_aprobacion(entrada: Entrada<'_>) -> MensajePuer
         let plan = preparada.plan.clone();
         let nueva = NuevaViva {
             id: id_peticion,
+            id_llamada: id,
             agente_id: datos.agente_id,
             agente: datos.agente.clone(),
             puerta_id,
@@ -2240,7 +2311,16 @@ pub(super) async fn tramitar_con_aprobacion(entrada: Entrada<'_>) -> MensajePuer
         let estado_tarea = estado.clone();
         let cancelar_tarea = cancelar.clone();
         let trabajo: Trabajo = Box::pin(async move {
-            ejecutar_plan(&estado_tarea, &remota, &plan, None, &cancelar_tarea, gancho).await
+            ejecutar_plan(
+                &estado_tarea,
+                &remota,
+                &plan,
+                None,
+                &cancelar_tarea,
+                gancho,
+                None,
+            )
+            .await
         });
         lanzar(estado, id_peticion, trabajo, cancelar, Some(hueco));
         return esperar(
@@ -2278,6 +2358,7 @@ pub(super) async fn tramitar_con_aprobacion(entrada: Entrada<'_>) -> MensajePuer
         .map_or(avisos::VENTANA_RAFAGA, |gancho| gancho.ventana_avisos);
     let nueva = NuevaViva {
         id: id_peticion,
+        id_llamada: id,
         agente_id: datos.agente_id,
         agente: datos.agente.clone(),
         puerta_id,
@@ -2338,6 +2419,7 @@ pub(super) async fn ejecutar_lectura(
     let id_peticion = puerta::nueva_peticion_id();
     let nueva = NuevaViva {
         id: id_peticion,
+        id_llamada: id,
         agente_id: datos.agente_id,
         agente: datos.agente.clone(),
         puerta_id: entrada.puerta_id,
@@ -2377,10 +2459,34 @@ pub(super) async fn ejecutar_lectura(
 
 // ---------------------------------------------- conexión, apagado y corte
 
-/// Se cerró la conexión de un agente a la puerta (con el estado bloqueado): sus
-/// pendientes pasan a canceladas y lo que corre sin haber pedido aprobación se
-/// cancela. Lo aprobado que ya corre termina con su plazo.
-pub(super) fn conexion_cerrada(estado: &mut EstadoServidor, puerta_id: u32) {
+/// Se cerró la conexión de un agente a la puerta (con el estado bloqueado).
+///
+/// - Con `magi mcp` (que mantiene su conexión mientras vive el agente): sus
+///   pendientes pasan a canceladas y lo que corre sin haber pedido aprobación se
+///   cancela. Lo aprobado que ya corre termina con su plazo.
+/// - Con `magi agente` (la línea de órdenes), cada invocación es una conexión:
+///   `ejecutar` sale con 75 y la petición se sigue con `magi agente esperar` o
+///   `cancelar` desde otro proceso, con la misma clave (D502). Nada se cancela:
+///   las pendientes esperan a que las resuelva la persona o caduquen, lo que
+///   corre (también las órdenes de lectura largas) sigue hasta su final, y su
+///   resultado se guarda como cualquier otro y mantiene vivo al servidor hasta
+///   que alguien lo recoja (10 min como mucho).
+pub(super) fn conexion_cerrada(
+    estado: &mut EstadoServidor,
+    puerta_id: u32,
+    cliente: ClientePuerta,
+) {
+    if cliente == ClientePuerta::Cli {
+        for viva in estado
+            .peticiones_agentes
+            .vivas
+            .values_mut()
+            .filter(|viva| viva.puerta_id == puerta_id)
+        {
+            viva.huerfana = true;
+        }
+        return;
+    }
     let afectadas: Vec<(u64, EstadoPeticion, bool)> = estado
         .peticiones_agentes
         .vivas
@@ -2419,14 +2525,17 @@ impl Peticiones {
     /// conexiones de la puerta que siguen vivas: el apagado por inactividad no
     /// los pierde mientras haya alguien que pueda preguntar por ellos. No poda
     /// nada: mira la hora de cada resultado.
+    ///
+    /// Y, sin mirar quién está conectado, los de la línea de órdenes que nadie ha
+    /// recogido aún (D502): `magi agente` sale con 75 y la sigue otro proceso, así
+    /// que entre las dos invocaciones puede no haber ninguna conexión abierta.
     #[must_use]
     pub(super) fn hay_guardadas_de(&self, agentes: impl IntoIterator<Item = i64>) -> bool {
         let agentes: Vec<i64> = agentes.into_iter().collect();
-        !agentes.is_empty()
-            && self.terminadas.iter().any(|terminada| {
-                terminada.fin.elapsed() <= GUARDA_RESULTADO
-                    && agentes.contains(&terminada.agente_id)
-            })
+        self.terminadas.iter().any(|terminada| {
+            terminada.fin.elapsed() <= GUARDA_RESULTADO
+                && (terminada.retiene || agentes.contains(&terminada.agente_id))
+        })
     }
 }
 
@@ -2657,7 +2766,114 @@ async fn validar_deliberacion(
 /// pendiente y contesta «ya resuelta en otra ventana». Mientras no se resuelve,
 /// una aprobación que no puede seguir (falta la contraseña de sudo o la
 /// deliberación, no cabe por `simultaneas`...) la deja pendiente y lo dice.
+///
+/// La fila de DELIBERACIONES que llega con la resolución **la cierra solo el
+/// servidor** (D505): si la petición pasa a en curso, al terminar, con cómo
+/// acabó (`terminar`); si no llega a ejecutarse (denegada al volver a
+/// evaluarla, sigue pendiente, ya resuelta, caducada, cancelada, cortada o ya
+/// inexistente), aquí mismo, como `cancelada`, antes de contestar. La ventana
+/// ya no la cierra: si pierde la conexión en «aprobando…», el servidor sabe
+/// cómo acabó y ella no.
 pub(super) async fn resolver(
+    estado: &Estado,
+    resolucion_pedida: Resolucion,
+) -> Option<ResolucionAgente> {
+    let peticion = resolucion_pedida.peticion;
+    let lanzada = resolucion_pedida.deliberacion.clone();
+
+    // El cerrojo de la petición: la segunda ventana espera a la primera. La
+    // deliberación sin usar se cierra con él tomado: ninguna otra resolución de
+    // esta petición puede estar usándola a la vez.
+    let cerrojo = {
+        let estado_bloqueado = estado.lock().await;
+        estado_bloqueado
+            .peticiones_agentes
+            .vivas
+            .get(&peticion)
+            .map(|viva| viva.cerrojo.clone())
+    };
+    let (resolucion, _guarda) = match cerrojo {
+        None => {
+            let resolucion = estado
+                .lock()
+                .await
+                .peticiones_agentes
+                .estado_de_terminada(peticion)
+                .map(ya_resuelta);
+            (resolucion, None)
+        }
+        Some(cerrojo) => match tokio::time::timeout(PLAZO_CERROJO, cerrojo.lock_owned()).await {
+            Ok(guarda) => (
+                resolver_con_cerrojo(estado, resolucion_pedida).await,
+                Some(guarda),
+            ),
+            Err(_) => (
+                Some(sigue_pendiente(
+                    "Otra ventana la está resolviendo ahora mismo. Vuelve a abrirla en un momento.",
+                )),
+                None,
+            ),
+        },
+    };
+    // Si esta resolución la puso en curso (sin mensaje: «ya resuelta en otra
+    // ventana» lleva el suyo), su deliberación la cierra `terminar`; una que
+    // llegara de más (la petición no deliberaba) no vale ni se consume.
+    let en_marcha = resolucion.as_ref().is_some_and(|resolucion| {
+        resolucion.estado == EstadoPeticion::EnCurso && resolucion.mensaje.is_none()
+    });
+    if let Some(lanzada) = lanzada.as_ref().filter(|_| !en_marcha) {
+        cerrar_deliberacion_sin_usar(estado, peticion, lanzada).await;
+    }
+    resolucion
+}
+
+/// Cierra como `cancelada` la deliberación que llegó con la resolución de la
+/// petición `peticion` y que no autorizó nada (D505): ni esta petición en curso
+/// ni ninguna otra cosa la usa. Solo si la fila es de verdad de esta petición:
+/// existe, sigue sin resultado, dice lo mismo que lo que presenta la ventana
+/// (`ejecuciones::validar_deliberacion`) y su acción lleva `(#peticion)` al
+/// final (`accion_de_deliberacion`); así una deliberación ajena, o la de otra
+/// petición, no se toca. Por el hilo escritor y con la barrera antes de
+/// contestar a la ventana (la fila `deliberacion_*` de REGISTRO ya está
+/// escrita cuando le llega la resolución).
+async fn cerrar_deliberacion_sin_usar(
+    estado: &Estado,
+    peticion: u64,
+    lanzada: &DeliberacionLanzada,
+) {
+    if ejecuciones::deliberacion_usada(&*estado.lock().await, lanzada.id) {
+        // La usa quien la cierra al terminar (esta petición, ya en curso).
+        return;
+    }
+    let copia = lanzada.clone();
+    let sufijo = format!("(#{peticion})");
+    let fijada = leer_propia(estado, move |almacen| {
+        Ok(ejecuciones::validar_deliberacion(almacen, &copia)
+            .ok()
+            .filter(|fijada| fijada.registro.accion.ends_with(&sufijo)))
+    })
+    .await
+    .ok()
+    .flatten();
+    let Some(fijada) = fijada else {
+        return;
+    };
+    {
+        let estado_bloqueado = estado.lock().await;
+        if ejecuciones::deliberacion_usada(&estado_bloqueado, lanzada.id) {
+            return;
+        }
+        ejecuciones::anotar_deliberacion(
+            &estado_bloqueado.bd,
+            &fijada,
+            EjecucionResultado::Cancelada,
+        );
+    }
+    super::confirmar_escritura(estado).await;
+}
+
+/// [`resolver`] con el cerrojo de la petición ya tomado.
+async fn resolver_con_cerrojo(
     estado: &Estado,
     resolucion_pedida: Resolucion,
 ) -> Option<ResolucionAgente> {
@@ -2668,25 +2884,6 @@ pub(super) async fn resolver(
         sudo,
         deliberacion,
     } = resolucion_pedida;
-
-    // El cerrojo de la petición: la segunda ventana espera a la primera.
-    let cerrojo = {
-        let estado_bloqueado = estado.lock().await;
-        match estado_bloqueado.peticiones_agentes.vivas.get(&peticion) {
-            Some(viva) => viva.cerrojo.clone(),
-            None => {
-                return estado_bloqueado
-                    .peticiones_agentes
-                    .estado_de_terminada(peticion)
-                    .map(ya_resuelta);
-            }
-        }
-    };
-    let Ok(_guarda) = tokio::time::timeout(PLAZO_CERROJO, cerrojo.lock_owned()).await else {
-        return Some(sigue_pendiente(
-            "Otra ventana la está resolviendo ahora mismo. Vuelve a abrirla en un momento.",
-        ));
-    };
 
     // Lo que hay ahora, ya con el cerrojo.
     let instantanea = {
@@ -2911,8 +3108,15 @@ async fn aprobar(
             .peticiones_agentes
             .vivas
             .get(&peticion)
-            .map(|viva| (viva.estado, viva.puerta_id, viva.agente.clone()));
-        let Some((actual, puerta_id, agente)) = situacion else {
+            .map(|viva| {
+                (
+                    viva.estado,
+                    viva.puerta_id,
+                    viva.agente.clone(),
+                    viva.cliente,
+                )
+            });
+        let Some((actual, puerta_id, agente, cliente)) = situacion else {
             drop(estado_bloqueado);
             return Some(ya_resuelta_ahora(estado, peticion).await);
         };
@@ -2955,9 +3159,11 @@ async fn aprobar(
         // El cambio de estado se difunde antes de su efecto lento (T40).
         difundir_peticiones(&estado_bloqueado);
         marcar_actividad(&mut estado_bloqueado);
-        (remota, gancho, cancelar)
+        // Solo `magi mcp` llega al llavero, y quizá sin una llamada en vuelo.
+        let llavero = (cliente == ClientePuerta::Mcp).then_some(instantanea.agente_id);
+        (remota, gancho, cancelar, llavero)
     };
-    let (remota, gancho, cancelar) = lanzado;
+    let (remota, gancho, cancelar, llavero) = lanzado;
     let estado_tarea = estado.clone();
     let cancelar_tarea = cancelar.clone();
     let trabajo: Trabajo = Box::pin(async move {
@@ -2968,6 +3174,7 @@ async fn aprobar(
             sudo_para_ejecutar,
             &cancelar_tarea,
             gancho,
+            llavero,
         )
         .await
     });
@@ -3122,7 +3329,7 @@ mod pruebas {
     fn lo_guardado_para_esperar_tiene_sus_propios_topes() {
         let mut peticiones = Peticiones::default();
         for id in 0..400 {
-            peticiones.guardar_terminada(id, 7, salida_de_prueba(10), None);
+            peticiones.guardar_terminada(id, 7, salida_de_prueba(10), None, false);
         }
         assert_eq!(peticiones.terminadas.len(), MAX_ACTIVIDAD);
         // Solo las del propio agente.
@@ -3131,7 +3338,7 @@ mod pruebas {
         assert!(peticiones.terminada_de(5, 7).is_none(), "ya desplazada");
         let mut grandes = Peticiones::default();
         for id in 0..20 {
-            grandes.guardar_terminada(id, 7, salida_de_prueba(3 * 1024 * 1024), None);
+            grandes.guardar_terminada(id, 7, salida_de_prueba(3 * 1024 * 1024), None, false);
         }
         assert!(grandes.terminadas_bytes <= MAX_ACTIVIDAD_BYTES);
     }
@@ -3140,9 +3347,29 @@ mod pruebas {
     fn una_deliberacion_de_una_terminada_sigue_usada_hasta_que_se_olvida() {
         let mut peticiones = Peticiones::default();
         assert!(!peticiones.deliberacion_usada(5));
-        peticiones.guardar_terminada(1, 7, salida_de_prueba(10), Some(5));
+        peticiones.guardar_terminada(1, 7, salida_de_prueba(10), Some(5), false);
         assert!(peticiones.deliberacion_usada(5));
         assert!(!peticiones.deliberacion_usada(6));
+    }
+
+    /// D502: lo de la línea de órdenes que nadie ha recogido mantiene vivo al
+    /// servidor aunque su agente no tenga ninguna conexión abierta; recogido, ya
+    /// no (se sigue guardando para otro `Esperar`). Lo de `magi mcp`, solo con su
+    /// agente conectado.
+    #[test]
+    fn lo_de_la_linea_de_ordenes_sin_recoger_retiene_al_servidor_hasta_que_se_recoge() {
+        let mut peticiones = Peticiones::default();
+        peticiones.guardar_terminada(1, 7, salida_de_prueba(10), None, false);
+        assert!(!peticiones.hay_guardadas_de([]));
+        assert!(peticiones.hay_guardadas_de([7]));
+        peticiones.guardar_terminada(2, 8, salida_de_prueba(10), None, true);
+        assert!(peticiones.hay_guardadas_de([]), "sin recoger, retiene");
+        assert!(peticiones.terminada_de(2, 8).is_some());
+        assert!(!peticiones.hay_guardadas_de([]), "recogida, ya no");
+        assert!(
+            peticiones.terminada_de(2, 8).is_some(),
+            "y se sigue guardando"
+        );
     }
 
     #[test]

@@ -364,7 +364,9 @@ fn sin_la_clave(donde: &str, clave: &str, textos: &[&str]) {
 /// paso 3.
 fn ajustes_de(bloque: &str) -> Value {
     let desde = bloque.find("settings.json:\n").expect("paso 2") + "settings.json:\n".len();
-    let hasta = bloque.find("\n# 3)").expect("paso 3");
+    // Hasta la siguiente línea de comentario: la del filtro seccomp en Linux, o
+    // el paso 3.
+    let hasta = desde + bloque[desde..].find("\n#").expect("lo que sigue al paso 2");
     serde_json::from_str(&bloque[desde..hasta])
         .unwrap_or_else(|error| panic!("los ajustes no son JSON ({error}):\n{bloque}"))
 }
@@ -457,6 +459,119 @@ fn instantanea_del_bloque_de_claude_en_macos() {
         &entorno_de_macos(),
     );
     insta::assert_snapshot!("claude_macos", bloque);
+}
+
+/// Las palabras de la orden `claude mcp add …` de un bloque, como las parte el
+/// shell: las líneas que acaban en `\` siguen en la siguiente, las comillas
+/// simples agrupan y una `\` fuera de ellas escapa la letra que la sigue.
+fn palabras_de_la_orden(bloque: &str) -> Vec<String> {
+    let orden = &bloque[bloque.find("claude mcp add").expect("la orden")..];
+    let mut palabras = Vec::new();
+    let mut palabra: Option<String> = None;
+    let mut en_comillas = false;
+    let mut letras = orden.chars();
+    while let Some(letra) = letras.next() {
+        match letra {
+            '\'' => {
+                en_comillas = !en_comillas;
+                palabra.get_or_insert_with(String::new);
+            }
+            _ if en_comillas => palabra.get_or_insert_with(String::new).push(letra),
+            '\\' => match letras.next() {
+                // `\` y salto de línea: la orden sigue en la línea siguiente.
+                Some('\n') | None => {}
+                Some(otra) => palabra.get_or_insert_with(String::new).push(otra),
+            },
+            ' ' | '\t' => palabras.extend(palabra.take()),
+            // Un salto de línea sin `\` acaba la orden.
+            '\n' => break,
+            _ => palabra.get_or_insert_with(String::new).push(letra),
+        }
+    }
+    palabras.extend(palabra);
+    palabras
+}
+
+/// Lo que pide el cierre (D506): dadas las instantáneas del bloque de Linux y
+/// del de macOS, entre el último `--env` y `magi` hay otra opción. `--env`
+/// admite varios pares, y con el nombre justo detrás `claude mcp add` lo leía
+/// como otro par y rechazaba la orden. Se leen los ficheros de las
+/// instantáneas, que son lo que se revisa a mano.
+#[test]
+fn en_las_instantaneas_entre_el_ultimo_env_y_magi_hay_otra_opcion() {
+    let carpeta = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/snapshots");
+    for (fichero, variables) in [
+        ("agentes_config__claude_linux.snap", 2),
+        ("agentes_config__claude_macos.snap", 1),
+    ] {
+        let texto = std::fs::read_to_string(carpeta.join(fichero)).expect(fichero);
+        let palabras = palabras_de_la_orden(&texto);
+        assert_eq!(palabras[..3], ["claude", "mcp", "add"], "{fichero}");
+        let envs: Vec<usize> = palabras
+            .iter()
+            .enumerate()
+            .filter(|(_, palabra)| *palabra == "--env")
+            .map(|(sitio, _)| sitio)
+            .collect();
+        assert_eq!(envs.len(), variables, "{fichero}: {palabras:?}");
+        let ultimo_env = *envs.last().unwrap();
+        let nombre = palabras
+            .iter()
+            .position(|palabra| palabra == "magi")
+            .unwrap_or_else(|| panic!("{fichero}: sin el nombre en {palabras:?}"));
+        // Tras el último `--env` va su valor y, antes del nombre, otra opción.
+        assert!(ultimo_env + 2 < nombre, "{fichero}: {palabras:?}");
+        let entre = &palabras[ultimo_env + 2..nombre];
+        assert!(
+            entre.iter().any(|palabra| palabra.starts_with("--")),
+            "{fichero}: nada entre el último --env y magi: {palabras:?}"
+        );
+        assert_eq!(
+            entre,
+            ["--scope", "user", "--transport", "stdio"],
+            "{fichero}"
+        );
+        assert_eq!(
+            palabras[nombre..],
+            ["magi", "--", "magi", "mcp"],
+            "{fichero}"
+        );
+        // Todos los `--env` van antes de `--scope` y de `--transport`, y cada
+        // uno con su par.
+        for sitio in envs {
+            assert!(palabras[sitio + 1].contains('='), "{fichero}: {palabras:?}");
+        }
+        assert_eq!(palabras[3], "--env", "{fichero}: {palabras:?}");
+    }
+}
+
+#[test]
+fn solo_el_bloque_de_linux_recomienda_el_filtro_seccomp() {
+    let linux = config_claude::bloque_claude_con(
+        "claude",
+        &clave_de_ejemplo(),
+        &rutas_de_linux(),
+        &entorno_de_linux(),
+    );
+    let macos = config_claude::bloque_claude_con(
+        "claude",
+        &clave_de_ejemplo(),
+        &rutas_de_macos(),
+        &entorno_de_macos(),
+    );
+    let recomendacion = "# En Linux, el filtro seccomp del sandbox es opcional y es el que \
+                         bloquea los sockets Unix:\n#   npm install -g \
+                         @anthropic-ai/sandbox-runtime\n";
+    assert_eq!(linux.matches(recomendacion).count(), 1, "{linux}");
+    // Entre los ajustes y el paso 3, que es lo último.
+    let sitio = linux.find(recomendacion).unwrap();
+    assert!(linux.find("settings.json:").unwrap() < sitio, "{linux}");
+    assert!(sitio < linux.find("# 3) ").unwrap(), "{linux}");
+    assert!(!macos.contains("seccomp"), "{macos}");
+    assert!(!macos.contains("sandbox-runtime"), "{macos}");
+    // Los ajustes se siguen leyendo como JSON en los dos.
+    assert_eq!(ajustes_de(&linux)["sandbox"]["enabled"], true);
+    assert_eq!(ajustes_de(&macos)["sandbox"]["enabled"], true);
 }
 
 #[test]
@@ -646,8 +761,21 @@ fn con_si_rehace_la_clave_y_escribe_el_bloque_de_claude_solo_por_la_salida_estan
 
     // El bloque de Claude Code: la orden, los ajustes y el pie.
     assert!(stdout.starts_with("# 1) "), "{stdout}");
-    assert!(stdout.contains("claude mcp add --scope user --transport stdio"));
-    assert!(stdout.contains("magi -- magi mcp"));
+    // Los `--env` primero y `--scope` y `--transport` antes del nombre (D506).
+    assert!(
+        stdout.contains("claude mcp add --env MAGI_AGENTE_CLAVE="),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(" \\\n  --scope user --transport stdio magi -- magi mcp\n"),
+        "{stdout}"
+    );
+    // La recomendación del filtro seccomp, solo en el bloque de Linux.
+    assert_eq!(
+        stdout.contains("npm install -g @anthropic-ai/sandbox-runtime"),
+        !cfg!(target_os = "macos"),
+        "{stdout}"
+    );
     assert!(stdout.contains("# 2) Fusiona esto con tu ~/.claude/settings.json:"));
     assert!(stdout.contains("# 3) Reinicia Claude Code"));
     assert!(stdout.contains("magi agente comprobar"));
@@ -933,7 +1061,9 @@ fn el_bloque_nombra_las_rutas_del_entorno_en_absoluto_y_sin_duplicados() {
     assert!(!stdout.contains("gcr"), "{stdout}");
     // El `XDG_RUNTIME_DIR` de la orden es el del usuario (no el de MAGI).
     assert!(
-        stdout.contains(&format!("--env XDG_RUNTIME_DIR={raiz}/runtime \\\n")),
+        stdout.contains(&format!(
+            "--env XDG_RUNTIME_DIR={raiz}/runtime \\\n  --scope user --transport stdio magi"
+        )),
         "{stdout}"
     );
     // Sin sockets Unix abiertos al sandbox (D473).

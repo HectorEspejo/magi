@@ -192,7 +192,7 @@ complete -c magi -n "__fish_magi_using_subcommand agentes; and not __fish_seen_s
 complete -c magi -n "__fish_magi_using_subcommand agentes; and not __fish_seen_subcommand_from cortar config help" -f -a "help" -d 'Print this message or the help of the given subcommand(s)'
 complete -c magi -n "__fish_magi_using_subcommand agentes; and __fish_seen_subcommand_from cortar" -s h -l help -d 'Print help (see more with \'--help\')'
 complete -c magi -n "__fish_magi_using_subcommand agentes; and __fish_seen_subcommand_from config" -s h -l help -d 'Print help (see more with \'--help\')'
-complete -c magi -n "__fish_magi_using_subcommand agentes; and __fish_seen_subcommand_from config" -f -a "claude" -d 'Bloque para Claude Code: la orden «claude mcp add --scope user» y los ajustes del sandbox para ~/.claude/settings.json'
+complete -c magi -n "__fish_magi_using_subcommand agentes; and __fish_seen_subcommand_from config" -f -a "claude" -d 'Bloque para Claude Code: la orden «claude mcp add» (con ámbito de usuario) y los ajustes del sandbox para ~/.claude/settings.json'
 complete -c magi -n "__fish_magi_using_subcommand agentes; and __fish_seen_subcommand_from config" -f -a "generica" -d 'Bloque «mcpServers» genérico para otros clientes MCP'
 complete -c magi -n "__fish_magi_using_subcommand agentes; and __fish_seen_subcommand_from config" -f -a "help" -d 'Print this message or the help of the given subcommand(s)'
 complete -c magi -n "__fish_magi_using_subcommand agentes; and __fish_seen_subcommand_from help" -f -a "cortar" -d 'Corta todo: retira los permisos vigentes y corta lo pendiente y lo que corre, sin pedir confirmación'

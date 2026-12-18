@@ -349,9 +349,6 @@ pub struct DialogoAprobacion {
     /// El `peticion_id` de lo que está en vuelo (el detalle o la resolución).
     espera: Option<u64>,
     enviada_en: Option<Instant>,
-    /// La deliberación que autorizó la aprobación en vuelo, para cerrar su fila
-    /// si el servidor no la aprueba.
-    deliberacion: Option<DeliberacionLanzada>,
 }
 
 fn contar_lineas(detalle: &DetallePeticionAgente) -> usize {
@@ -377,7 +374,6 @@ impl DialogoAprobacion {
             obsoleta: None,
             espera: None,
             enviada_en: None,
-            deliberacion: None,
         }
     }
 
@@ -397,18 +393,14 @@ impl DialogoAprobacion {
     }
 
     /// El diálogo de una aprobación que sale de la deliberación MAGI: ya está
-    /// enviada y solo espera la respuesta.
-    fn resolviendo(
-        detalle: DetallePeticionAgente,
-        espera: u64,
-        deliberacion: Option<DeliberacionLanzada>,
-    ) -> Self {
+    /// enviada y solo espera la respuesta. No guarda la deliberación: su fila
+    /// la cierra el servidor (D505).
+    fn resolviendo(detalle: DetallePeticionAgente, espera: u64) -> Self {
         let mut dialogo = Self::nuevo(detalle.peticion, FaseAprobacion::Aprobando);
         dialogo.lineas = contar_lineas(&detalle);
         dialogo.detalle = Some(Box::new(detalle));
         dialogo.espera = Some(espera);
         dialogo.enviada_en = Some(Instant::now());
-        dialogo.deliberacion = deliberacion;
         dialogo
     }
 
@@ -647,9 +639,10 @@ impl App {
     /// servidor vuelven a empezar con cada proceso: un diálogo que sobreviviera
     /// aprobaría con `Ctrl+K` una petición nueva con el mismo id que nadie ha
     /// visto. La fila de DELIBERACIONES de una aprobación que ya iba en vuelo
-    /// («aprobando…») se cierra como Error: el servidor que la iba a ejecutar ya
-    /// no está. Una deliberación aún abierta no tiene fila (se crea con
-    /// `Ctrl+K`).
+    /// («aprobando…») no se toca: la cierra solo el servidor (D505), que pudo
+    /// seguir vivo y ejecutarla aunque esta ventana perdiera la conexión; si
+    /// nadie la cierra, queda sin resultado y la vista dice «sin confirmar». Una
+    /// deliberación aún abierta no tiene fila (se crea con `Ctrl+K`).
     ///
     /// Un diálogo en el que la persona está escribiendo (la contraseña de sudo o
     /// el motivo del rechazo) **no se cierra**: se marca obsoleto
@@ -666,12 +659,6 @@ impl App {
         let razon = format!("{motivo}: la petición era de la conexión anterior");
         let mut cerradas = 0usize;
         let mut conservadas = 0usize;
-        let mut filas: Vec<DeliberacionLanzada> = Vec::new();
-        let recoger = |dialogo: Box<DialogoAprobacion>, filas: &mut Vec<DeliberacionLanzada>| {
-            if dialogo.fase == FaseAprobacion::Aprobando {
-                filas.extend(dialogo.deliberacion);
-            }
-        };
         // Lo que se queda: lo que ya era obsoleto y lo que tiene algo a medias.
         let se_queda =
             |dialogo: &DialogoAprobacion| dialogo.obsoleta.is_some() || dialogo.pide_texto();
@@ -681,8 +668,7 @@ impl App {
                     dialogo.marcar_obsoleta(razon.clone());
                 }
                 conservadas += 1;
-            } else if let Some(Dialogo::Aprobacion(dialogo)) = self.dialogo.take() {
-                recoger(dialogo, &mut filas);
+            } else if let Some(Dialogo::Aprobacion(_)) = self.dialogo.take() {
                 cerradas += 1;
             }
         }
@@ -696,7 +682,6 @@ impl App {
                         conservadas += 1;
                         self.pila_dialogos.push(Dialogo::Aprobacion(dialogo));
                     } else {
-                        recoger(dialogo, &mut filas);
                         cerradas += 1;
                     }
                 }
@@ -716,9 +701,6 @@ impl App {
         ) {
             self.deliberacion = None;
             cerradas += 1;
-        }
-        for fila in &filas {
-            self.cerrar_deliberacion(fila, crate::deliberacion::EjecucionResultado::Error);
         }
         if cerradas > 0 {
             self.agentes.guarda.armar(Instant::now());
@@ -928,21 +910,18 @@ impl App {
 
     /// `Ctrl+K` en la deliberación MAGI de una petición de agente: envía la
     /// aprobación con la deliberación que la autoriza y deja un diálogo
-    /// «aprobando…» hasta que el servidor conteste (en él vive lo que hay que
-    /// cerrar si no se aprueba).
+    /// «aprobando…» hasta que el servidor conteste. La fila de DELIBERACIONES
+    /// (la creó el `Ctrl+K`) no la cierra nunca la ventana, pase lo que pase:
+    /// solo el servidor, con el resultado real (D505).
     pub(super) fn resolver_agente_deliberado(
         &mut self,
         plan: PlanAgente,
         deliberacion: Option<DeliberacionLanzada>,
     ) {
         if self.avisar_si_no_hay_servidor() {
-            if let Some(deliberacion) = &deliberacion {
-                // La fila ya está en la base y nadie más la cerraría.
-                self.cerrar_deliberacion(
-                    deliberacion,
-                    crate::deliberacion::EjecucionResultado::Error,
-                );
-            }
+            // La fila ya está en la base, pero no se cierra aquí: la de una
+            // petición de agente solo la cierra el servidor (D505). Queda sin
+            // resultado («sin confirmar»).
             return;
         }
         // La aprobación es una acción: cuenta como uso de la contraseña de sudo.
@@ -959,9 +938,9 @@ impl App {
                 decision: DecisionAgente::Aprobar,
                 motivo: None,
                 sudo: plan.sudo.clone(),
-                deliberacion: deliberacion.clone(),
+                deliberacion,
             });
-        let dialogo = DialogoAprobacion::resolviendo(*plan.detalle, espera, deliberacion);
+        let dialogo = DialogoAprobacion::resolviendo(*plan.detalle, espera);
         self.mostrar_dialogo_servidor(Dialogo::Aprobacion(Box::new(dialogo)));
         self.sucio = true;
     }
@@ -999,20 +978,8 @@ impl App {
             let codigo = resolucion.codigo.map(|codigo| codigo.como_texto());
             self.terminada_con_sudo(peticion, codigo);
         }
-        // Una aprobación deliberada que el servidor no llevó a cabo: la fila de
-        // DELIBERACIONES no la cerraría nadie.
-        let en_marcha = matches!(
-            resolucion.estado,
-            EstadoPeticion::EnCurso | EstadoPeticion::Hecha
-        );
-        if aprobaba && !en_marcha {
-            if let Some(deliberacion) = &dialogo.deliberacion {
-                self.cerrar_deliberacion(
-                    deliberacion,
-                    crate::deliberacion::EjecucionResultado::Cancelada,
-                );
-            }
-        }
+        // La fila de DELIBERACIONES de una aprobación deliberada la cierra el
+        // servidor en todas las ramas, también si no la llevó a cabo (D505).
         self.mensaje(texto, error);
         true
     }
@@ -1047,18 +1014,8 @@ impl App {
         if cargando {
             self.agentes.guarda.armar(Instant::now());
         }
-        // Una aprobación deliberada a la que el servidor contesta con un error
-        // no se ejecutó: su fila de DELIBERACIONES no la cerraría nadie más.
-        if let Some(dialogo) = &quitado {
-            if dialogo.fase == FaseAprobacion::Aprobando {
-                if let Some(deliberacion) = &dialogo.deliberacion {
-                    self.cerrar_deliberacion(
-                        deliberacion,
-                        crate::deliberacion::EjecucionResultado::Cancelada,
-                    );
-                }
-            }
-        }
+        // Ni con un error se cierra aquí la fila de DELIBERACIONES de una
+        // aprobación deliberada: la cierra el servidor (D505).
         let mensaje = para_barra(mensaje);
         self.mensaje(
             if cargando {

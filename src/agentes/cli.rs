@@ -32,6 +32,11 @@
 //! llegara a dar código (su salida pasó de lo que MAGI lee) no es un éxito: sale
 //! con 1 y `fallo_remoto`.
 //!
+//! Salir con 75 no cancela nada: es una llamada terminada. La petición sigue
+//! viva en el servidor después de que el proceso salga, hasta que se resuelve o
+//! caduca, y `magi agente esperar` o `cancelar`, desde otro proceso y con la
+//! misma clave, la siguen (D502).
+//!
 //! # `escribir`
 //!
 //! El contenido llega por la entrada estándar. Un contenido vacío se rechaza
@@ -1852,7 +1857,7 @@ mod pruebas {
                         } else {
                             CodigoError::FalloRemoto
                         },
-                        mensaje: "Usa las herramientas MCP o conéctate desde MAGI.".into(),
+                        mensaje: "Usa las herramientas MCP; si no basta, pide a la persona que guarde la contraseña en el llavero o use una clave.".into(),
                     })]
                 }
                 _ => Vec::new(),

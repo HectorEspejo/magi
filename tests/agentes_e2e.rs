@@ -51,9 +51,10 @@
 //! Datos de ejemplo: `prueba-1`, `127.0.0.1`, el usuario `usuario1` y ficheros
 //! temporales de cada prueba; los secretos se construyen por trozos.
 //!
-//! Lo que NO se prueba aquí (decisión pendiente del analista): qué pasa con una
-//! petición `pendiente` después de que salga el proceso de `magi agente` que la
-//! pidió.
+//! El cierre de la fase (D502 y D503) suma dos: una petición `pendiente` de
+//! `magi agente` sobrevive a su proceso y otro proceso la sigue con `esperar` o
+//! `cancelar` (las de `magi mcp` se cancelan al cerrarse), y una llamada MCP que
+//! el anfitrión cancela deja su petición cancelada.
 
 mod comun;
 
@@ -2049,7 +2050,8 @@ async fn g_magi_agente_sale_con_75_si_queda_pendiente_y_con_0_o_77_si_la_ventana
     let plazo = Duration::from_secs(60);
 
     // 75: nadie la aprueba y se acaba el tramo. Lo que pasa con la petición
-    // después de salir el proceso es una decisión pendiente: no se prueba.
+    // después de salir el proceso (D502) lo prueba
+    // `g_una_pendiente_de_magi_agente_sobrevive_a_su_proceso_y_otro_la_sigue_y_las_de_mcp_no`.
     let pendiente = ejecutar_proceso(
         banco.comando(
             &[
@@ -2155,6 +2157,184 @@ async fn g_magi_agente_sale_con_75_si_queda_pendiente_y_con_0_o_77_si_la_ventana
         "{rechazada:?}"
     );
     assert_eq!(banco.ejecuciones_con("rechazada-e2e"), 0);
+}
+
+/// El cierre de la Fase 18 (D502): «dado `magi agente ejecutar` que sale con 75
+/// y el id, cuando la persona la aprueba [más tarde], entonces `magi agente
+/// esperar <id>` desde otro proceso devuelve el resultado; las de una conexión
+/// MCP se siguen cancelando al desconectarse». Y `magi agente cancelar`, desde
+/// otro proceso, también la sigue.
+#[tokio::test]
+async fn g_una_pendiente_de_magi_agente_sobrevive_a_su_proceso_y_otro_la_sigue_y_las_de_mcp_no() {
+    let Some(mut banco) = Banco::montar(Opciones {
+        tramo: Duration::from_millis(700),
+        ..opciones(NivelAgente::Shell)
+    })
+    .await
+    else {
+        return;
+    };
+    let clave = banco.agente.clave.clone();
+    let plazo = Duration::from_secs(60);
+    let ejecutar = |banco: &Banco, eco: &str| {
+        banco.comando(
+            &["agente", "ejecutar", HOST, "--json", "--", "echo", eco],
+            Some(&clave),
+        )
+    };
+
+    // 75 y el id: el proceso sale (y con él su conexión con la puerta).
+    let primero = ejecutar_proceso(ejecutar(&banco, "sobrevive-e2e"), plazo).await;
+    assert_eq!(primero.codigo, Some(75), "{primero:?}");
+    let peticion = primero.json()["peticion"]
+        .as_u64()
+        .expect("el id de la petición");
+    // La única espera a ciegas: comprobar que el cierre de la conexión NO la
+    // cancela (si la cancelara, la ventana la vería salir de la lista en este
+    // rato).
+    banco.escenario.escuchar(Duration::from_millis(700)).await;
+    let fila = banco.ver_pendiente(peticion).await;
+    assert_eq!(fila.estado, EstadoPeticion::Pendiente, "{fila:?}");
+
+    // La persona la aprueba con el proceso ya muerto...
+    assert_eq!(
+        banco.aprobar(peticion).await.estado,
+        EstadoPeticion::EnCurso
+    );
+    // ...y otro proceso, con la misma clave, recoge el resultado.
+    banco.tramo(TRAMO_LARGO);
+    let esperar = ejecutar_proceso(
+        banco.comando(
+            &["agente", "esperar", &peticion.to_string(), "--json"],
+            Some(&clave),
+        ),
+        plazo,
+    )
+    .await;
+    assert_eq!(esperar.codigo, Some(0), "{esperar:?}");
+    let json = esperar.json();
+    assert_eq!(json["estado"], "hecha", "{esperar:?}");
+    assert_eq!(json["peticion"], peticion);
+    assert_eq!(json["codigo_salida"], 0);
+    assert!(json["datos"]["salida"]
+        .as_str()
+        .unwrap()
+        .contains("sobrevive-e2e"));
+    assert_eq!(banco.ejecuciones_con("sobrevive-e2e"), 1);
+
+    // `magi agente cancelar`, desde otro proceso, la retira.
+    banco.tramo(Duration::from_millis(700));
+    let segundo = ejecutar_proceso(ejecutar(&banco, "se-cancela-e2e"), plazo).await;
+    assert_eq!(segundo.codigo, Some(75), "{segundo:?}");
+    let otra = segundo.json()["peticion"].as_u64().expect("el id");
+    banco.ver_pendiente(otra).await;
+    let cancelar = ejecutar_proceso(
+        banco.comando(
+            &["agente", "cancelar", &otra.to_string(), "--json"],
+            Some(&clave),
+        ),
+        plazo,
+    )
+    .await;
+    assert_eq!(cancelar.codigo, Some(0), "{cancelar:?}");
+    assert_eq!(cancelar.json()["estado"], "cancelada");
+    banco
+        .lista_cuando("la cancelada fuera de la barra", |lista| {
+            lista.iter().all(|p| p.id != otra)
+        })
+        .await;
+    assert_ne!(
+        banco.aprobar(otra).await.estado,
+        EstadoPeticion::EnCurso,
+        "una cancelada no se aprueba"
+    );
+    assert_eq!(banco.ejecuciones_con("se-cancela-e2e"), 0);
+
+    // Las de `magi mcp`, en cambio, se cancelan al cerrarse su conexión.
+    let mut mcp = banco.mcp().await;
+    let de_mcp = mcp
+        .herramienta("ejecutar", json!({"host": HOST, "orden": "echo mcp-se-va"}))
+        .await
+        .espera("pendiente");
+    banco.ver_pendiente(de_mcp).await;
+    mcp.terminar().await;
+    banco
+        .lista_cuando("la de MCP fuera de la barra", |lista| {
+            lista.iter().all(|p| p.id != de_mcp)
+        })
+        .await;
+    assert_ne!(banco.aprobar(de_mcp).await.estado, EstadoPeticion::EnCurso);
+    assert_eq!(banco.ejecuciones_con("mcp-se-va"), 0);
+}
+
+/// El cierre de la Fase 18 (D503): «dada una llamada MCP que espera aprobación,
+/// cuando el anfitrión la cancela, entonces la petición sale de la barra como
+/// `cancelada` y ya no se puede aprobar». El anfitrión cancela antes de que la
+/// llamada devuelva nada: sin el acuse, el agente no sabría su número y la
+/// petición seguiría viva y aprobable.
+#[tokio::test]
+async fn c_si_el_anfitrion_cancela_una_llamada_que_espera_aprobacion_la_peticion_queda_cancelada() {
+    // El tramo largo: la llamada sigue en vuelo, sin respuesta, al cancelarla.
+    let Some(mut banco) = Banco::montar(opciones(NivelAgente::Shell)).await else {
+        return;
+    };
+    let mut mcp = banco.mcp().await;
+    let llamada = mcp
+        .lanzar_herramienta(
+            "ejecutar",
+            json!({"host": HOST, "orden": "echo cancela-el-anfitrion"}),
+        )
+        .await;
+    let lista = banco
+        .lista_cuando("la petición de la llamada", |lista| {
+            lista
+                .iter()
+                .any(|p| p.resumen == "echo cancela-el-anfitrion")
+        })
+        .await;
+    let peticion = lista
+        .iter()
+        .find(|p| p.resumen == "echo cancela-el-anfitrion")
+        .expect("en la barra")
+        .id;
+    assert!(!mcp.contestada(llamada), "la llamada aún espera");
+
+    mcp.notificar_con(
+        "notifications/cancelled",
+        json!({"requestId": llamada, "reason": "la persona pulsó Esc"}),
+    )
+    .await;
+    // Sale de la barra, como cancelada en la actividad...
+    banco
+        .lista_cuando("la petición fuera de la barra", |lista| {
+            lista.iter().all(|p| p.id != peticion)
+        })
+        .await;
+    let cancelada = banco
+        .escenario
+        .hasta(Duration::from_secs(20), |escenario| {
+            ultima_actividad(escenario)
+                .iter()
+                .any(|fila| fila.id == peticion && fila.estado == EstadoPeticion::Cancelada)
+        })
+        .await;
+    assert!(cancelada, "{:?}", banco.actividad());
+    // ...y ya no se puede aprobar: no corre nada.
+    match banco.intentar_aprobar(peticion).await {
+        Ok(resolucion) => assert_eq!(resolucion.estado, EstadoPeticion::Cancelada),
+        Err(mensaje) => assert!(!mensaje.is_empty()),
+    }
+    assert_eq!(banco.ejecuciones_con("cancela-el-anfitrion"), 0);
+    let acciones = banco.acciones_con("echo cancela-el-anfitrion");
+    assert_eq!(acciones.len(), 1, "{acciones:?}");
+    assert!(acciones[0].contains("cancelada"), "{}", acciones[0]);
+    // La llamada cancelada no se contesta, y `magi mcp` sigue atendiendo.
+    mcp.herramienta("hosts", json!({})).await.bien();
+    assert!(
+        !mcp.contestada(llamada),
+        "se contestó una llamada cancelada"
+    );
+    mcp.terminar().await;
 }
 
 #[tokio::test]
@@ -2989,7 +3169,10 @@ async fn h_sin_la_contrasena_en_el_llavero_el_agente_recibe_sin_credenciales_con
         .await;
     llamada.mal("sin_credenciales");
     assert!(
-        llamada.mensaje().contains("MAGI"),
+        llamada
+            .mensaje()
+            .contains("guarde la contraseña en el llavero")
+            && llamada.mensaje().contains("use una clave"),
         "dice qué hacer: {}",
         llamada.todo()
     );
@@ -3030,11 +3213,15 @@ async fn h_magi_agente_no_llega_al_llavero_da_sin_credenciales_y_conectar_antes_
     let sin = ejecutar_proceso(leer(&banco), plazo).await;
     assert_eq!(sin.codigo, Some(1), "{sin:?}");
     assert_eq!(sin.json()["codigo"], "sin_credenciales", "{sin:?}");
-    // El mensaje dice qué hacer: que la persona se conecte una vez desde MAGI.
-    // (El informe, §4.7 y §5.2, añade «usa las herramientas MCP»: el mensaje de
-    // hoy no lo dice para `magi agente`; va en las propuestas del informe.)
+    // El mensaje dice qué hacer de verdad (D503): las herramientas MCP, o que
+    // la persona guarde la contraseña en el llavero o use una clave; conectarse
+    // desde MAGI solo sirve con `multiplexar`.
     assert!(
-        sin.errores.contains("sin_credenciales") && sin.errores.contains("desde MAGI"),
+        sin.errores.contains("sin_credenciales")
+            && sin.errores.contains("herramientas MCP")
+            && sin.errores.contains("guarde la contraseña en el llavero")
+            && sin.errores.contains("use una clave")
+            && sin.errores.contains("multiplexar"),
         "{sin:?}"
     );
     assert!(

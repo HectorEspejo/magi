@@ -82,7 +82,10 @@
 //!
 //! El temporal propio se borra en **todas** las ramas, también si la petición se
 //! corta o pasa su plazo (una guarda lo borra en segundo plano si el futuro se
-//! suelta). Nada de lo que se escribe (contenido, rutas) va al log.
+//! suelta) y si el servidor se apaga a mitad: el apagado espera, como mucho 2 s,
+//! a ese borrado y a una sustitución en marcha antes de cerrar el canal SFTP
+//! (`servidor::limpiezas`, D505). Nada de lo que se escribe (contenido, rutas)
+//! va al log.
 
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
@@ -103,6 +106,7 @@ use crate::agentes::protocolo::CodigoError;
 use crate::agentes::rutas as rutas_agentes;
 use crate::protocolo::Secreto;
 
+use super::limpiezas;
 use super::puerta::{anotar_accion, Registro};
 use super::puerta_acciones::{
     FicheroExistente, PeticionPreparada, PlanEscritura, PlanPeticion, Solicitud,
@@ -850,19 +854,33 @@ pub(super) async fn preparar(
 
 /// Borra un temporal remoto por SFTP en todas las ramas: a mano con `borrar` en
 /// el camino normal y, si el futuro se suelta con el temporal a medias
-/// (cancelación, plazo de la herramienta), desde una tarea en segundo plano. El
-/// nombre lleva un identificador aleatorio de 48 bits creado con la guarda: no
-/// puede ser el de un fichero ajeno.
+/// (cancelación, plazo de la herramienta, apagado), desde una tarea en segundo
+/// plano. El nombre lleva un identificador aleatorio de 48 bits creado con la
+/// guarda: no puede ser el de un fichero ajeno.
+///
+/// Mientras está armada cuenta como limpieza pendiente (`limpiezas`): el apagado
+/// espera, como mucho `PLAZO_LIMPIEZAS`, a que el temporal se borre o se
+/// renombre, y no cierra antes el canal SFTP que hace falta para borrarlo.
 struct GuardaTemporal {
     sesion: Arc<SftpSession>,
     ruta: Option<String>,
+    pendiente: Option<limpiezas::Pendiente>,
+    /// Solo en las pruebas (`RetencionDePruebas::limpieza_lenta`): lo que tarda
+    /// el borrado en segundo plano, como en un host lento.
+    retardo_de_pruebas: Duration,
 }
 
 impl GuardaTemporal {
     fn nueva(sesion: Arc<SftpSession>, ruta: String) -> Self {
+        Self::con_retardo(sesion, ruta, Duration::ZERO)
+    }
+
+    fn con_retardo(sesion: Arc<SftpSession>, ruta: String, retardo_de_pruebas: Duration) -> Self {
         Self {
             sesion,
             ruta: Some(ruta),
+            pendiente: Some(limpiezas::apuntar()),
+            retardo_de_pruebas,
         }
     }
 
@@ -881,17 +899,62 @@ impl GuardaTemporal {
 
 impl Drop for GuardaTemporal {
     fn drop(&mut self) {
+        // Lo pendiente se suelta al terminar la limpieza (o aquí, si no queda
+        // nada que borrar).
+        let pendiente = self.pendiente.take();
         let Some(ruta) = self.ruta.take() else {
             return;
         };
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            return;
-        };
         let sesion = self.sesion.clone();
-        runtime.spawn(async move {
+        let retardo = self.retardo_de_pruebas;
+        limpiezas::lanzar(async move {
+            let _pendiente = pendiente;
+            if !retardo.is_zero() {
+                tokio::time::sleep(retardo).await;
+            }
             let _ = timeout(PLAZO_BORRAR, sesion.remove_file(ruta)).await;
         });
     }
+}
+
+/// Solo para las pruebas: con un destino de ese nombre, la escritura sin sudo
+/// se queda parada `tras_subir`, con el temporal ya en el host (la ventana en la
+/// que el servidor puede apagarse a mitad), y su borrado en segundo plano tarda
+/// `limpieza_lenta` antes de mandarse, como en un host lento.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RetencionDePruebas {
+    pub tras_subir: Duration,
+    pub limpieza_lenta: Duration,
+}
+
+/// Una entrada por nombre de destino: las pruebas que corren a la vez no se
+/// pisan.
+static RETENCION_DE_PRUEBAS: Mutex<Vec<(String, RetencionDePruebas)>> = Mutex::new(Vec::new());
+
+/// Fija la retención de pruebas de los destinos que se llamen `nombre` (o la
+/// quita, con `None`). Solo para tests.
+#[doc(hidden)]
+pub fn fijar_retencion_de_pruebas(nombre: &str, retencion: Option<RetencionDePruebas>) {
+    if let Ok(mut guardado) = RETENCION_DE_PRUEBAS.lock() {
+        guardado.retain(|(otro, _)| otro != nombre);
+        if let Some(retencion) = retencion {
+            guardado.push((nombre.to_string(), retencion));
+        }
+    }
+}
+
+fn retencion_de_pruebas(real: &str) -> RetencionDePruebas {
+    RETENCION_DE_PRUEBAS
+        .lock()
+        .ok()
+        .and_then(|guardado| {
+            guardado
+                .iter()
+                .find(|(nombre, _)| nombre == nombre_de(real))
+                .map(|(_, retencion)| *retencion)
+        })
+        .unwrap_or_default()
 }
 
 /// Sube el contenido a `ruta`: creada en exclusiva (si existe, falla: nunca
@@ -1137,13 +1200,21 @@ async fn escribir_por_sftp(
         .ok_or_else(|| fallo_remoto(MENSAJE_CANAL_PERDIDO))?;
     let temporal =
         nombre_temporal(&plan.real, &nuevo_id()).ok_or_else(|| invalida(MENSAJE_NOMBRE_LARGO))?;
-    let guarda = GuardaTemporal::nueva(contexto.sesion.clone(), temporal.clone());
+    let retencion = retencion_de_pruebas(&plan.real);
+    let guarda = GuardaTemporal::con_retardo(
+        contexto.sesion.clone(),
+        temporal.clone(),
+        retencion.limpieza_lenta,
+    );
 
     let resultado = async {
         // Nace en 600 si hay original (el contenido nunca está más abierto de lo
         // que estaba); un fichero nuevo, con el modo por defecto del usuario.
         let permisos = plan.existente.as_ref().map(|_| 0o600);
         subir(contexto, &temporal, plan.contenido.as_bytes(), permisos).await?;
+        if !retencion.tras_subir.is_zero() {
+            tokio::time::sleep(retencion.tras_subir).await;
+        }
         if let Some(existente) = &plan.existente {
             // El dueño primero (cambiarlo puede quitar los bits setuid), el modo
             // después. El dueño es el mismo (si no, se habría ido por sudo); el
@@ -1201,7 +1272,9 @@ async fn escribir_por_sftp(
         let sha256 = plan.sha256_nuevo.clone();
         let cancelar_tarea = cancelar.clone();
         let marca = plan.marca.clone();
-        let tarea = tokio::spawn(async move {
+        // La tarea cuenta como limpieza pendiente: el apagado la espera (con su
+        // tope) antes de cerrar el canal, para no dejar el original apartado.
+        let tarea = limpiezas::lanzar_trabajo(async move {
             // Un fichero nuevo va con el `rename` de siempre, que no pisa nada
             // (en OpenSSH es `link()` + `unlink()`); uno existente, con el
             // renombrador que sustituye.

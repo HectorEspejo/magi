@@ -320,6 +320,21 @@ impl ClienteMcp {
             .await;
     }
 
+    /// Una notificación con parámetros (`notifications/cancelled`...).
+    pub async fn notificar_con(&mut self, metodo: &str, params: Value) {
+        self.enviar(&json!({"jsonrpc": "2.0", "method": metodo, "params": params}))
+            .await;
+    }
+
+    /// ¿Ha llegado ya alguna línea con la respuesta de `id`? Sin esperar:
+    /// para comprobar que una llamada cancelada no se contesta.
+    pub fn contestada(&self, id: u64) -> bool {
+        self.vistas.lock().unwrap().iter().any(|linea| {
+            serde_json::from_str::<Value>(linea)
+                .is_ok_and(|m| m["id"] == json!(id) && m.get("method").is_none())
+        })
+    }
+
     /// Manda una petición sin esperar su respuesta; devuelve su `id`.
     pub async fn lanzar(&mut self, metodo: &str, params: Value) -> u64 {
         let id = self.siguiente;

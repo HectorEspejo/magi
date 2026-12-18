@@ -5,11 +5,15 @@
 //!
 //! # El bloque de Claude Code
 //!
-//! Tres pasos, con las rutas ya resueltas y en absoluto (el sandbox no expande
-//! variables):
+//! Tres pasos, con las rutas ya resueltas: absolutas, o con `~/`, que el
+//! sandbox entiende como el home (D506); las variables no las expande.
 //!
-//! 1. La orden `claude mcp add --scope user --transport stdio --env
-//!    MAGI_AGENTE_CLAVE=… magi -- magi mcp`. En Linux lleva además `--env
+//! 1. La orden `claude mcp add --env MAGI_AGENTE_CLAVE=… --scope user
+//!    --transport stdio magi -- magi mcp`, en dos líneas con `\`. Los `--env`
+//!    van primero: `--env` admite varios pares y, si el nombre fuera justo
+//!    detrás del último, `claude mcp add` lo leería como otro par y rechazaría
+//!    la orden; entre los dos va siempre `--scope user --transport stdio`
+//!    (D506). En Linux lleva además `--env
 //!    XDG_RUNTIME_DIR=<padre del directorio de ejecución de MAGI>`: un
 //!    anfitrión MCP que no la pasa calcula `/tmp/magi-agentes-<uid>`, no
 //!    encuentra la puerta del servidor que sí corre y arranca un segundo
@@ -34,7 +38,11 @@
 //!
 //! **Linux no abre sockets Unix al sandbox** (D473): con el filtro seccomp de
 //! Claude Code no se llega a ninguno, y `allowAllUnixSockets` reabriría el
-//! socket de siempre. El agente usa MCP. **macOS** sí tiene lista por ruta:
+//! socket de siempre. El agente usa MCP. Ese filtro es opcional y Claude Code
+//! arranca sin él, pero entonces los sockets Unix no se bloquean y la frontera
+//! queda en lo que esconda `denyRead` (R217): por eso el bloque de Linux lleva,
+//! entre los pasos 2 y 3, una línea que recomienda instalarlo (`npm install -g
+//! @anthropic-ai/sandbox-runtime`). **macOS** sí tiene lista por ruta:
 //! el bloque añade `sandbox.network.allowUnixSockets` con el socket de la
 //! puerta y `env.MAGI_AGENTE_CLAVE`, para que `magi agente` funcione dentro, y
 //! las rutas de macOS salen de `Rutas` (`ProjectDirs`).
@@ -464,19 +472,34 @@ fn palabra_de_shell(texto: &str) -> String {
     shell_escape::unix::escape(texto.into()).into_owned()
 }
 
-/// La orden `claude mcp add …`, en varias líneas con `\`.
+/// Lo que va entre el último `--env` y el nombre del servidor: `--env` admite
+/// varios pares y, si el nombre va justo detrás, `claude mcp add` lo lee como
+/// otro par y rechaza la orden (D506).
+const OPCIONES_DE_REGISTRO: &str = "--scope user --transport stdio";
+
+/// La orden `claude mcp add …`, en dos líneas con `\` como el ejemplo del
+/// informe (§7.11): primero todos los `--env`, y luego `--scope` y
+/// `--transport`, el nombre y `-- magi mcp`.
 fn orden_de_registro(clave: &str, rutas: &Rutas, entorno: &EntornoConfig) -> String {
     let mut variables = vec![format!("{VARIABLE_CLAVE}={clave}")];
     if let Some(runtime) = runtime_para_el_agente(rutas, entorno.plataforma) {
         variables.push(format!("XDG_RUNTIME_DIR={runtime}"));
     }
-    let mut texto = String::from("claude mcp add --scope user --transport stdio \\\n");
+    let mut texto = String::from("claude mcp add");
     for variable in variables {
-        texto.push_str(&format!("  --env {} \\\n", palabra_de_shell(&variable)));
+        texto.push_str(&format!(" --env {}", palabra_de_shell(&variable)));
     }
-    texto.push_str(&format!("  {NOMBRE_SERVIDOR_MCP} -- magi mcp\n"));
+    texto.push_str(&format!(
+        " \\\n  {OPCIONES_DE_REGISTRO} {NOMBRE_SERVIDOR_MCP} -- magi mcp\n"
+    ));
     texto
 }
+
+/// La recomendación del filtro seccomp, solo en Linux (D506): el sandbox
+/// arranca sin él, pero sin él no bloquea los sockets Unix y la frontera queda
+/// en lo que `denyRead` esconda (R217).
+const RECOMENDACION_SECCOMP: &str = "# En Linux, el filtro seccomp del sandbox es opcional y es \
+     el que bloquea los sockets Unix:\n#   npm install -g @anthropic-ai/sandbox-runtime\n";
 
 /// El bloque de Claude Code para un agente, con lo que dice el proceso (su
 /// plataforma, su entorno y las carpetas que existen). Lo usa el diálogo de
@@ -487,8 +510,9 @@ pub fn bloque_claude(nombre: &str, clave: &str, rutas: &Rutas) -> String {
 }
 
 /// El bloque de Claude Code con el entorno dado (puro): la orden `claude mcp
-/// add`, los ajustes del sandbox y el paso de reiniciar y comprobar (§7.11).
-/// La clave sale una vez en Linux y dos en macOS (la orden y `env`).
+/// add`, los ajustes del sandbox, en Linux la recomendación del filtro seccomp
+/// y el paso de reiniciar y comprobar (§7.11). La clave sale una vez en Linux
+/// y dos en macOS (la orden y `env`).
 #[must_use]
 pub fn bloque_claude_con(
     _nombre: &str,
@@ -501,6 +525,10 @@ pub fn bloque_claude_con(
     texto.push_str(&orden_de_registro(clave, rutas, entorno));
     texto.push_str("\n# 2) Fusiona esto con tu ~/.claude/settings.json:\n");
     texto.push_str(&ajustes_de_claude(clave, rutas, entorno));
+    if entorno.plataforma == Plataforma::Linux {
+        texto.push('\n');
+        texto.push_str(RECOMENDACION_SECCOMP);
+    }
     texto.push_str(
         "\n# 3) Reinicia Claude Code: /mcp debe enseñar «magi». Pide al agente que ejecute\n\
          #    «magi agente comprobar» en su terminal y que te diga lo que sale.\n",
@@ -613,10 +641,12 @@ mod pruebas {
         }
     }
 
-    /// Los ajustes de un bloque de Claude Code, ya como JSON.
+    /// Los ajustes de un bloque de Claude Code, ya como JSON: del encabezado
+    /// del paso 2 a la siguiente línea de comentario (la del filtro seccomp en
+    /// Linux, o el paso 3).
     fn ajustes_del_bloque(bloque: &str) -> Value {
         let desde = bloque.find("settings.json:\n").expect("paso 2") + "settings.json:\n".len();
-        let hasta = bloque.find("\n# 3)").expect("paso 3");
+        let hasta = desde + bloque[desde..].find("\n#").expect("lo que sigue al paso 2");
         serde_json::from_str(&bloque[desde..hasta]).expect("ajustes en JSON válido")
     }
 
@@ -913,12 +943,102 @@ mod pruebas {
     #[test]
     fn la_orden_de_registro_es_la_del_informe_con_el_runtime_del_usuario() {
         let bloque = bloque_claude_con("claude", &clave(), &rutas(), &entorno_linux());
+        // Como el ejemplo del informe (§7.11, D506): los `--env` primero y,
+        // entre el último y el nombre, `--scope` y `--transport`.
         let orden = format!(
-            "claude mcp add --scope user --transport stdio \\\n  --env MAGI_AGENTE_CLAVE={} \\\n  --env XDG_RUNTIME_DIR=/run/user/1000 \\\n  magi -- magi mcp\n",
+            "claude mcp add --env MAGI_AGENTE_CLAVE={} --env XDG_RUNTIME_DIR=/run/user/1000 \\\n  --scope user --transport stdio magi -- magi mcp\n",
             clave()
         );
         assert!(bloque.contains(&orden), "{bloque}");
         assert!(bloque.starts_with("# 1) "), "{bloque}");
+    }
+
+    /// Lo que hay entre el último `--env` de la orden y el nombre del
+    /// servidor, sin el valor de ese `--env` (que puede llevar espacios entre
+    /// comillas, o `'\''`) ni los saltos de línea con `\`.
+    fn entre_el_ultimo_env_y_el_nombre(bloque: &str) -> Vec<String> {
+        let orden = &bloque[bloque.find("claude mcp add").expect("la orden")..];
+        let orden = &orden[..orden.find(" -- magi mcp\n").expect("el final de la orden")];
+        let tras_env = &orden[orden.rfind("--env ").expect("algún --env") + "--env ".len()..];
+        // El valor del `--env`: hasta el primer espacio fuera de comillas
+        // simples y que no va escapado, como lo parte el shell.
+        let mut en_comillas = false;
+        let mut escapada = false;
+        let mut fin_del_valor = tras_env.len();
+        for (sitio, letra) in tras_env.char_indices() {
+            match letra {
+                _ if escapada => escapada = false,
+                '\\' if !en_comillas => escapada = true,
+                '\'' => en_comillas = !en_comillas,
+                ' ' if !en_comillas => {
+                    fin_del_valor = sitio;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        tras_env[fin_del_valor..]
+            .split_whitespace()
+            .filter(|palabra| *palabra != "\\")
+            .map(str::to_string)
+            .collect()
+    }
+
+    #[test]
+    fn el_nombre_nunca_va_justo_detras_de_un_env() {
+        // `--env` admite varios pares: el nombre justo detrás del último sería
+        // otro par y `claude mcp add` rechazaría la orden (D506). Con y sin el
+        // `XDG_RUNTIME_DIR`, con una ruta con espacios y en macOS.
+        let rara = Rutas {
+            runtime: "/run/user/mi usuario/it's/magi".into(),
+            ..rutas()
+        };
+        let reserva = Rutas {
+            runtime: "/tmp/magi-1000".into(),
+            ..rutas()
+        };
+        let bloques = [
+            bloque_claude_con("c", &clave(), &rutas(), &entorno_linux()),
+            bloque_claude_con("c", &clave(), &rara, &entorno_linux()),
+            bloque_claude_con("c", &clave(), &reserva, &entorno_linux()),
+            bloque_claude_con(
+                "c",
+                &clave(),
+                &rutas_de_macos(),
+                &EntornoConfig::vacio(Plataforma::MacOs),
+            ),
+        ];
+        for bloque in &bloques {
+            assert_eq!(
+                entre_el_ultimo_env_y_el_nombre(bloque),
+                ["--scope", "user", "--transport", "stdio", "magi"],
+                "{bloque}"
+            );
+            // Y ninguna opción antes de los `--env`.
+            assert!(bloque.contains("claude mcp add --env "), "{bloque}");
+        }
+    }
+
+    #[test]
+    fn el_filtro_seccomp_se_recomienda_solo_en_linux_entre_los_pasos_2_y_3() {
+        let linux = bloque_claude_con("c", &clave(), &rutas(), &entorno_linux());
+        let recomendacion = "\n# En Linux, el filtro seccomp del sandbox es opcional y es el que \
+             bloquea los sockets Unix:\n#   npm install -g @anthropic-ai/sandbox-runtime\n\n# 3) ";
+        assert!(linux.contains(recomendacion), "{linux}");
+        // Tras el JSON de los ajustes, con su línea en blanco.
+        assert!(
+            linux.contains("}\n\n# En Linux, el filtro seccomp"),
+            "{linux}"
+        );
+        let macos = bloque_claude_con(
+            "c",
+            &clave(),
+            &rutas_de_macos(),
+            &EntornoConfig::vacio(Plataforma::MacOs),
+        );
+        assert!(!macos.contains("seccomp"), "{macos}");
+        assert!(!macos.contains("sandbox-runtime"), "{macos}");
+        assert!(macos.contains("}\n\n# 3) "), "{macos}");
     }
 
     #[test]
@@ -969,7 +1089,9 @@ mod pruebas {
             &EntornoConfig::vacio(Plataforma::Linux),
         );
         assert!(
-            bloque.contains("--env 'MAGI_AGENTE_CLAVE=magi_ag_$(reboot);x' \\\n"),
+            bloque.contains(
+                "--env 'MAGI_AGENTE_CLAVE=magi_ag_$(reboot);x' --env XDG_RUNTIME_DIR=/run/user/1000 \\\n"
+            ),
             "{bloque}"
         );
     }
@@ -1188,7 +1310,8 @@ mod pruebas {
         // Las del diálogo de nuevo agente: la misma firma de siempre.
         let rutas = rutas();
         let claude = bloque_claude("claude", &clave(), &rutas);
-        assert!(claude.contains("claude mcp add --scope user"));
+        assert!(claude.contains("claude mcp add --env "));
+        assert!(claude.contains(" \\\n  --scope user --transport stdio magi -- magi mcp\n"));
         assert!(claude.contains(&format!("MAGI_AGENTE_CLAVE={}", clave())));
         let generico = bloque_generico("claude", &clave(), &rutas);
         let valor: Value = serde_json::from_str(&generico).unwrap();

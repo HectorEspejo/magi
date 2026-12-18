@@ -957,7 +957,7 @@ fn la_linea_de_ordenes_no_resuelve_el_llavero() {
                     vec![error(
                         id,
                         CodigoError::SinCredenciales,
-                        "Usa las herramientas MCP o conéctate desde MAGI.",
+                        "Usa las herramientas MCP; si no basta, pide a la persona que guarde la contraseña en el llavero o use una clave.",
                     )]
                 } else {
                     vec![error(
@@ -975,7 +975,7 @@ fn la_linea_de_ordenes_no_resuelve_el_llavero() {
     assert_eq!(ejecucion.codigo, 1, "{}", ejecucion.errores);
     assert_eq!(
         ejecucion.errores,
-        "error (sin_credenciales): Usa las herramientas MCP o conéctate desde MAGI.\n"
+        "error (sin_credenciales): Usa las herramientas MCP; si no basta, pide a la persona que guarde la contraseña en el llavero o use una clave.\n"
     );
     assert!(puerta.peticiones().iter().any(|m| matches!(
         m,

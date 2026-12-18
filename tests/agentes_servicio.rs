@@ -1941,6 +1941,7 @@ async fn una_accion_deliberada_valida_cierra_su_deliberacion_y_no_vale_dos_veces
 
     // Con la acción de otra cosa, de otra petición, con otros hosts o cancelada:
     // no vale.
+    let mut no_valen = Vec::new();
     for (accion, hosts, resultado) in [
         (
             "agente claude: accion_servicio parar unidad otra.service → prueba-1".to_string(),
@@ -1968,6 +1969,7 @@ async fn una_accion_deliberada_valida_cierra_su_deliberacion_y_no_vale_dos_veces
             .resolver(peticion, DecisionAgente::Aprobar, None, Some(lanzada(id)))
             .await;
         assert_eq!(r.estado, EstadoPeticion::Pendiente, "{accion}: {r:?}");
+        no_valen.push(id);
     }
     assert!(!banco.llamadas().contains("systemctl stop"));
     // Una deliberación de un snippet no vale para una acción de servicio.
@@ -2021,7 +2023,23 @@ async fn una_accion_deliberada_valida_cierra_su_deliberacion_y_no_vale_dos_veces
         resultado_de_deliberacion(&rutas, buena).as_deref(),
         Some("ok")
     );
-    assert_eq!(banco.escenario.anotaciones("deliberacion_aprobada"), 1);
+    // Las que no valían pero eran de esta petición (otros hosts, otro snippet)
+    // las cerró el servidor como canceladas (D505); las ajenas (otra acción, la
+    // de otra petición) y la cancelada, no se tocan.
+    let [otra_accion, otra_peticion, otros_hosts, cancelada] = no_valen[..] else {
+        panic!("{no_valen:?}");
+    };
+    for propia in [otros_hosts, con_snippet] {
+        assert_eq!(
+            resultado_de_deliberacion(&rutas, propia).as_deref(),
+            Some("cancelada"),
+            "{propia}"
+        );
+    }
+    for ajena in [otra_accion, otra_peticion, cancelada] {
+        assert_eq!(resultado_de_deliberacion(&rutas, ajena), None, "{ajena}");
+    }
+    assert_eq!(banco.escenario.anotaciones("deliberacion_aprobada"), 3);
 
     // Usada dos veces: otra petición con la misma deliberación no vale.
     banco.falsos.escribir("accion_estado", "active");

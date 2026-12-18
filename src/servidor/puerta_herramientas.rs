@@ -35,7 +35,10 @@ pub(super) type Resultado = Result<RespuestaHerramienta, ErrorPuerta>;
 /// usuarios, puertos, rutas de claves ni identidades.
 pub(super) const MENSAJE_HUELLA: &str = "La huella de ese host no está aceptada en MAGI, o ha cambiado. Pide a la persona que se conecte una vez al host desde MAGI y la revise.";
 pub(super) const MENSAJE_FRASE: &str = "La clave de ese host necesita su frase y MAGI no puede pedirla desde aquí. Pide a la persona que la cargue en su agente SSH o que se conecte una vez al host desde MAGI.";
-pub(super) const MENSAJE_CREDENCIALES: &str = "MAGI no tiene credenciales válidas para ese host (la contraseña no está en el llavero, no vale, o la línea de órdenes no llega al llavero). Usa las herramientas MCP o pide a la persona que se conecte una vez al host desde MAGI.";
+/// Lo que hay que hacer de verdad sin credenciales (D503): guardar la contraseña
+/// en el llavero o usar una clave. Conectarse desde MAGI solo sirve con
+/// `multiplexar`: sin él, la conexión de una pestaña no entra en el pool.
+pub(super) const MENSAJE_CREDENCIALES: &str = "MAGI no tiene credenciales válidas para ese host (la contraseña no está en el llavero, no vale, o la línea de órdenes no llega al llavero). Usa las herramientas MCP; si no basta, pide a la persona que guarde la contraseña en el llavero o use una clave (conectarse desde MAGI solo sirve con multiplexar).";
 pub(super) const MENSAJE_INALCANZABLE: &str =
     "El host no responde ahora mismo. No insistas: prueba más tarde o avisa a la persona.";
 pub(super) const MENSAJE_FALLO_CONEXION: &str =
@@ -84,6 +87,91 @@ pub(super) async fn tomar_conexion(
         Err(error) => recordar_fallo(estado, peticion.host.id, error, peticion.puerta_id).await,
     }
     resultado
+}
+
+/// Lo que espera, como mucho, una petición aprobada a la siguiente llamada del
+/// agente para pedir la contraseña del llavero (D503).
+pub(super) const ESPERA_LLAVERO: Duration = Duration::from_secs(10 * 60);
+
+/// Deja lista en el pool la conexión con el host de una petición que ya corre
+/// sin una llamada del agente detrás (lo aprobado), **antes** de hacer su plan:
+/// así el plan la encuentra hecha y no pide nada.
+///
+/// `magi mcp` solo puede aportar la contraseña del llavero con una llamada en
+/// vuelo, y una persona puede aprobar entre dos llamadas del agente. Si el host
+/// pide la contraseña y ninguna conexión `magi mcp` del agente (`agente_id`)
+/// tiene una llamada en vuelo, `sesiones::decidir` no la pide: la marca como
+/// aplazada ([`super::puerta::destino_de_dialogo`]). Entonces se espera a la
+/// siguiente llamada del agente (como mucho [`ESPERA_LLAVERO`] desde el primer
+/// aplazamiento) y se vuelve a intentar, ya con alguien a quien preguntar. Si no
+/// llega ninguna, `sin_credenciales`, y ese fallo **no se recuerda** (no es que
+/// no haya contraseña: nadie pudo darla). La espera la interrumpen la `X` y el
+/// apagado, que abortan la tarea de la petición. Lo que no se aplaza falla y se
+/// recuerda como en [`tomar_conexion`].
+///
+/// Solo para peticiones de `magi mcp`: la línea de órdenes nunca llega al
+/// llavero (su plan da `sin_credenciales` como siempre).
+pub(super) async fn preconectar(
+    estado: &Estado,
+    peticion: &PeticionRemota,
+    agente_id: i64,
+) -> Result<(), ErrorPuerta> {
+    if let Some(error) = fallo_reciente(estado, peticion.host.id).await {
+        return Err(error);
+    }
+    let espera = {
+        let rutas = estado.lock().await.rutas.clone();
+        super::puerta::gancho_de(&rutas)
+            .map(|gancho| gancho.espera_llavero)
+            .filter(|espera| !espera.is_zero())
+            .unwrap_or(ESPERA_LLAVERO)
+    };
+    let mut limite: Option<tokio::time::Instant> = None;
+    loop {
+        let (rutas, id_solicitud, control) = {
+            let mut bloqueado = estado.lock().await;
+            let id = bloqueado.siguiente_sesion_id;
+            bloqueado.siguiente_sesion_id += 1;
+            (
+                bloqueado.rutas.clone(),
+                id,
+                bloqueado.puerta_control.clone(),
+            )
+        };
+        let guarda = control.registrar_llavero(id_solicitud, agente_id);
+        let politica = PoliticaConexion::NoInteractiva {
+            solicitante: Some(peticion.puerta_id),
+            id_solicitud,
+        };
+        let resultado = conexion_para_canal(
+            estado,
+            &peticion.host,
+            &peticion.hosts,
+            &rutas,
+            politica,
+            UsoCanal::Subsistema,
+        )
+        .await;
+        let motivo = match resultado {
+            Ok(tomada) => {
+                tomada.soltar().await;
+                olvidar_fallo(estado, peticion.host.id).await;
+                return Ok(());
+            }
+            Err(motivo) => motivo,
+        };
+        let error = clasificar_error_conexion(&motivo);
+        let aplazada = error.codigo == CodigoError::SinCredenciales && guarda.aplazada();
+        drop(guarda);
+        if !aplazada {
+            recordar_fallo(estado, peticion.host.id, &error, peticion.puerta_id).await;
+            return Err(error);
+        }
+        let limite = *limite.get_or_insert_with(|| tokio::time::Instant::now() + espera);
+        if !super::puerta::esperar_llamada_mcp(estado, agente_id, limite).await {
+            return Err(error);
+        }
+    }
 }
 
 // ------------------------------------------------- caché de fallos de conexión
@@ -411,6 +499,22 @@ mod pruebas {
             assert_eq!(error.mensaje, MENSAJE_CREDENCIALES);
             limpio(&error);
         }
+    }
+
+    /// D503: el mensaje dice qué hacer de verdad. Con `multiplexar` apagado, la
+    /// conexión de una pestaña no entra en el pool: «conéctate desde MAGI» a
+    /// secas no sirve.
+    #[test]
+    fn sin_credenciales_dice_que_hacer_de_verdad() {
+        for trozo in [
+            "Usa las herramientas MCP",
+            "guarde la contraseña en el llavero",
+            "use una clave",
+            "conectarse desde MAGI solo sirve con multiplexar",
+        ] {
+            assert!(MENSAJE_CREDENCIALES.contains(trozo), "{trozo}");
+        }
+        assert!(!MENSAJE_CREDENCIALES.contains("se conecte una vez al host desde MAGI"));
     }
 
     #[test]

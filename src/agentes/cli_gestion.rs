@@ -188,16 +188,20 @@ pub enum OrdenAgentes {
 /// Para qué aplicación es el bloque de `magi agentes config`.
 #[derive(Debug, Clone, Subcommand, PartialEq, Eq)]
 pub enum ParaConfig {
-    /// Bloque para Claude Code: la orden «claude mcp add --scope user» y los
-    /// ajustes del sandbox para ~/.claude/settings.json.
+    /// Bloque para Claude Code: la orden «claude mcp add» (con ámbito de
+    /// usuario) y los ajustes del sandbox para ~/.claude/settings.json.
     ///
-    /// Los ajustes activan el sandbox sin arrancar sin él ni reintentar fuera, y
-    /// le niegan ~/.ssh, las carpetas de MAGI, el bus de sesión, las carpetas
-    /// de control del llavero que existan y el agente SSH. En Linux no se abre
-    /// ningún socket Unix: el agente usa MCP. En macOS se añade la puerta de
-    /// los agentes a «allowUnixSockets» y la clave a «env», para que «magi
-    /// agente» funcione dentro. Después de aplicarlo, reinicia Claude Code y
-    /// pide al agente que ejecute «magi agente comprobar».
+    /// La orden lleva primero los «--env» y después «--scope user --transport
+    /// stdio», el nombre «magi» y «-- magi mcp». Los ajustes activan el sandbox
+    /// sin arrancar sin él ni reintentar fuera, y le niegan ~/.ssh, las
+    /// carpetas de MAGI, el bus de sesión, las carpetas de control del llavero
+    /// que existan y el agente SSH. En Linux no se abre ningún socket Unix: el
+    /// agente usa MCP; y el bloque recomienda instalar el filtro seccomp del
+    /// sandbox (@anthropic-ai/sandbox-runtime), que es el que bloquea los
+    /// sockets Unix. En macOS se añade la puerta de los agentes a
+    /// «allowUnixSockets» y la clave a «env», para que «magi agente» funcione
+    /// dentro. Después de aplicarlo, reinicia Claude Code y pide al agente que
+    /// ejecute «magi agente comprobar».
     Claude(ArgumentosConfig),
     /// Bloque «mcpServers» genérico para otros clientes MCP.
     ///

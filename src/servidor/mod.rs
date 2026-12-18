@@ -12,6 +12,7 @@ pub mod ejecuciones;
 pub mod escritorios;
 pub mod escritura_varios;
 pub mod historial;
+mod limpiezas;
 pub mod puerta;
 pub mod puerta_acciones;
 pub mod puerta_escritura;
@@ -859,9 +860,10 @@ async fn revisar_pool(estado: Arc<tokio::sync::Mutex<EstadoServidor>>) {
 
 /// Apagado con limpieza (por `Parar`, `SIGTERM` o inactividad). Primero todo
 /// lo que anota o marca, sin tocar la red: túneles retirados con su cierre,
-/// sesiones cerradas con el suyo, transferencias abortadas, pool vaciado.
-/// Después, con plazo y en paralelo, lo que habla con los hosts. Quien lo pida
-/// con otro ya en curso espera a que ese termine.
+/// sesiones cerradas con el suyo, transferencias abortadas. Luego, hasta
+/// `PLAZO_LIMPIEZAS`, las limpiezas remotas que acaba de soltar lo cancelado
+/// (D505), y el pool vaciado. Después, con plazo y en paralelo, lo que habla
+/// con los hosts. Quien lo pida con otro ya en curso espera a que ese termine.
 async fn apagar_limpio(estado: &Arc<tokio::sync::Mutex<EstadoServidor>>) {
     let en_curso = {
         let mut estado_bloqueado = estado.lock().await;
@@ -874,7 +876,7 @@ async fn apagar_limpio(estado: &Arc<tokio::sync::Mutex<EstadoServidor>>) {
     };
     if let Some(mut terminado) = en_curso {
         let _ = tokio::time::timeout(
-            PLAZO_APAGADO + Duration::from_secs(2),
+            PLAZO_APAGADO + limpiezas::PLAZO_LIMPIEZAS + Duration::from_secs(2),
             terminado.wait_for(|listo| *listo),
         )
         .await;
@@ -892,7 +894,7 @@ async fn apagar_limpio(estado: &Arc<tokio::sync::Mutex<EstadoServidor>>) {
     // y se anotan antes de soltar la red.
     puerta_peticiones::apagar(&mut *estado.lock().await);
     let tuneles = tuneles::retirar_todos(estado, "el servidor se apaga").await;
-    let (conexiones, rutas, recursos_escritorios) = {
+    let (rutas, recursos_escritorios) = {
         let mut estado_bloqueado = estado.lock().await;
         let bd = estado_bloqueado.bd.clone();
         for (_, sesion) in estado_bloqueado.sesiones.drain() {
@@ -938,12 +940,17 @@ async fn apagar_limpio(estado: &Arc<tokio::sync::Mutex<EstadoServidor>>) {
         // Las conexiones de la puerta (Fase 18): se cancelan sus peticiones en
         // vuelo y se cierran, como las de las ventanas.
         puerta::cerrar_conexiones(&mut estado_bloqueado);
-        (
-            estado_bloqueado.pool.vaciar(),
-            estado_bloqueado.rutas.clone(),
-            recursos_escritorios,
-        )
+        (estado_bloqueado.rutas.clone(), recursos_escritorios)
     };
+    // Lo que se acaba de cancelar suelta sus guardas, y las limpiezas que
+    // lanzan (el temporal de una escritura de agente, un canal, una conexión
+    // tomada) necesitan el pool y los canales SFTP: se esperan, como mucho
+    // `PLAZO_LIMPIEZAS`, antes de vaciarlo y cerrarlos. Sin el estado bloqueado:
+    // alguna lo necesita para soltar su conexión.
+    if !limpiezas::esperar(limpiezas::PLAZO_LIMPIEZAS).await {
+        warn!("el apagado no esperó a todas las limpiezas remotas pendientes");
+    }
+    let conexiones = estado.lock().await.pool.vaciar();
 
     // Fase 2: la red, en paralelo y con plazo total. Lo de Termux (retirar los
     // avisos de Android y soltar el wake lock) corre a la vez, cada cosa con

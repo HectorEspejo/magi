@@ -34,7 +34,7 @@ use magi::protocolo::{
 };
 use magi::tema::Tema;
 use magi::ui::Vista;
-use magi_nucleo::deliberacion::{DatosVerificaciones, EjecucionResultado, ResultadoDeliberacion};
+use magi_nucleo::deliberacion::{lineas_detalle, DatosVerificaciones, ResultadoDeliberacion};
 
 // ---------------------------------------------------------------- arnés
 
@@ -1577,8 +1577,12 @@ fn lo_que_delibera_abre_la_deliberacion_en_lugar_del_dialogo() {
     );
 }
 
+/// Cierre de la Fase 18 (D505): la fila de DELIBERACIONES de una petición de
+/// agente la cierra solo el servidor, en todas las ramas. Aunque el servidor no
+/// la lleve a cabo (denegada al aprobar), la ventana no la toca: el servidor
+/// ya la cerró al denegarla.
 #[test]
-fn si_el_servidor_deniega_la_aprobacion_deliberada_su_fila_se_cierra() {
+fn si_el_servidor_deniega_la_aprobacion_deliberada_la_ventana_no_cierra_su_fila() {
     let mut prueba = Prueba::nueva(120, 40);
     let host = prueba.host_id("web-01");
     let id = agente(41);
@@ -1597,16 +1601,8 @@ fn si_el_servidor_deniega_la_aprobacion_deliberada_su_fila_se_cierra() {
         },
     });
     assert!(prueba.mensaje().contains("sin_permiso"));
-    assert_eq!(
-        prueba
-            .app
-            .almacen
-            .obtener_deliberacion(lanzada.id)
-            .unwrap()
-            .ejecucion_resultado,
-        Some(EjecucionResultado::Cancelada),
-        "nada se ejecutó: nadie más cerraría la fila"
-    );
+    assert!(prueba.aprobacion().is_none());
+    fila_sin_tocar_por_la_ventana(&prueba, lanzada.id);
 }
 
 #[test]
@@ -2320,6 +2316,44 @@ fn filas_de_deliberaciones(prueba: &Prueba) -> i64 {
         .expect("contar deliberaciones")
 }
 
+/// La acción de la deliberación de una petición de agente, como la escribe el
+/// servidor de verdad.
+fn accion_real(peticion: u64) -> String {
+    magi::servidor::puerta_peticiones::accion_de_deliberacion(
+        "claude",
+        "lanzar_snippet",
+        "limpiar-logs",
+        "web-01",
+        peticion,
+    )
+}
+
+/// La fila de DELIBERACIONES de una petición de agente la cierra solo el
+/// servidor (D505): la ventana ni le pone resultado ni anota
+/// `deliberacion_aprobada` o `deliberacion_forzada`.
+fn fila_sin_tocar_por_la_ventana(prueba: &Prueba, id: i64) {
+    let fila = prueba
+        .app
+        .almacen
+        .obtener_deliberacion(id)
+        .expect("fila de la deliberación");
+    assert_eq!(
+        fila.ejecucion_resultado, None,
+        "la fila de un agente la cierra solo el servidor"
+    );
+    let anotadas: i64 = prueba
+        .app
+        .almacen
+        .conexion()
+        .query_row(
+            "SELECT COUNT(*) FROM REGISTRO WHERE tipo IN ('deliberacion_aprobada', 'deliberacion_forzada')",
+            [],
+            |fila| fila.get(0),
+        )
+        .expect("contar anotaciones");
+    assert_eq!(anotadas, 0, "la ventana anotó el cierre de la deliberación");
+}
+
 #[test]
 fn un_dialogo_tapado_no_sobrevive_a_la_caida_y_no_aprueba_la_peticion_nueva_con_su_id() {
     let mut prueba = Prueba::nueva(80, 24);
@@ -2424,48 +2458,107 @@ fn una_deliberacion_de_agente_abierta_se_cierra_al_caer_el_servidor() {
     assert!(prueba.app.deliberacion.is_none());
 }
 
+/// El AC del cierre (D505): `Ctrl+K` en «aprobando…» y la conexión se corta. El
+/// diálogo se cierra (esperaba a una conexión que ya no está), pero la fila de
+/// DELIBERACIONES no: el servidor pudo seguir vivo y ejecutarla, y es él quien
+/// la cierra con el resultado real. Mientras, la vista dice «sin confirmar».
 #[test]
-fn una_aprobacion_en_vuelo_se_cierra_al_caer_el_servidor_y_su_fila_queda_en_error() {
+fn una_aprobacion_en_vuelo_se_cierra_al_caer_el_servidor_y_su_fila_queda_sin_confirmar() {
     let mut prueba = Prueba::nueva(120, 40);
     let host = prueba.host_id("web-01");
     let id = agente(4);
-    prueba.abrir(id, con_plan(snippet(id, host), "limpiar-logs → web-01"));
+    let accion = accion_real(id);
+    prueba.abrir(id, con_plan(snippet(id, host), &accion));
     ver_lo_que_se_aprueba(&mut prueba);
     prueba.ctrl_k();
     let resuelta = resoluciones(&prueba.drenar()).remove(0);
     let lanzada = resuelta.deliberacion.clone().expect("deliberación");
     assert_eq!(prueba.fase(), Some(FaseAprobacion::Aprobando));
-    assert_eq!(
-        prueba
-            .app
-            .almacen
-            .obtener_deliberacion(lanzada.id)
-            .unwrap()
-            .ejecucion_resultado,
-        None
-    );
+    fila_sin_tocar_por_la_ventana(&prueba, lanzada.id);
     prueba.app.procesar(Evento::ServidorCaido);
     prueba.pintar();
     assert!(
         prueba.aprobacion().is_none(),
         "el diálogo «aprobando…» esperaba a un servidor que ya no está"
     );
-    assert_eq!(
-        prueba
-            .app
-            .almacen
-            .obtener_deliberacion(lanzada.id)
-            .unwrap()
-            .ejecucion_resultado,
-        Some(EjecucionResultado::Error),
-        "nadie más cerraría la fila"
-    );
+    fila_sin_tocar_por_la_ventana(&prueba, lanzada.id);
     prueba.tecla(KeyCode::Char('n'));
     sin_aprobaciones_en_ningun_sitio(&mut prueba);
+    // La vista no afirma lo que no sabe.
+    let fila = prueba
+        .app
+        .almacen
+        .obtener_deliberacion(lanzada.id)
+        .expect("fila");
+    assert!(fila.es_de_agente(), "{}", fila.accion);
+    assert!(
+        lineas_detalle(&fila, 68).contains(&"Ejecución: sin confirmar".to_string()),
+        "{:?}",
+        lineas_detalle(&fila, 68)
+    );
 }
 
+/// Lo mismo con una `Bienvenida` nueva sin pasar por la caída (la ventana se
+/// reconecta sin enterarse): el diálogo se cierra y la fila queda para el
+/// servidor.
 #[test]
-fn un_error_del_servidor_a_una_aprobacion_deliberada_cierra_su_fila_como_cancelada() {
+fn una_bienvenida_con_una_aprobacion_en_vuelo_deja_su_fila_al_servidor() {
+    let mut prueba = Prueba::nueva(120, 40);
+    let host = prueba.host_id("web-01");
+    let id = agente(6);
+    prueba.abrir(id, con_plan(snippet(id, host), &accion_real(id)));
+    ver_lo_que_se_aprueba(&mut prueba);
+    prueba.ctrl_k();
+    let resuelta = resoluciones(&prueba.drenar()).remove(0);
+    let lanzada = resuelta.deliberacion.clone().expect("deliberación");
+    assert_eq!(prueba.fase(), Some(FaseAprobacion::Aprobando));
+    prueba.servidor(bienvenida_con(Vec::new()));
+    assert!(prueba.aprobacion().is_none());
+    assert!(
+        prueba.mensaje().contains("aprobaciones de agente"),
+        "{}",
+        prueba.mensaje()
+    );
+    fila_sin_tocar_por_la_ventana(&prueba, lanzada.id);
+    // Una respuesta tardía (de la conexión anterior) tampoco la cierra.
+    prueba.servidor(aprobada(resuelta.peticion_id, id));
+    fila_sin_tocar_por_la_ventana(&prueba, lanzada.id);
+}
+
+/// Sin servidor al pulsar `Ctrl+K` la aprobación no sale, y la fila que se acaba
+/// de crear tampoco la cierra la ventana: queda «sin confirmar».
+#[test]
+fn sin_servidor_al_aprobar_la_fila_queda_sin_confirmar() {
+    let mut prueba = Prueba::nueva(120, 40);
+    let host = prueba.host_id("web-01");
+    let id = agente(7);
+    prueba.abrir(id, con_plan(snippet(id, host), &accion_real(id)));
+    ver_lo_que_se_aprueba(&mut prueba);
+    let filas_antes = filas_de_deliberaciones(&prueba);
+    // El servidor se da por caído sin que llegue aún el evento (que cerraría
+    // la deliberación abierta).
+    prueba.app.servidor_caido = true;
+    prueba.ctrl_k();
+    assert!(resoluciones(&prueba.drenar()).is_empty());
+    assert!(
+        prueba.mensaje().contains("ha caído"),
+        "{}",
+        prueba.mensaje()
+    );
+    assert_eq!(filas_de_deliberaciones(&prueba), filas_antes + 1);
+    let id_fila: i64 = prueba
+        .app
+        .almacen
+        .conexion()
+        .query_row("SELECT MAX(id) FROM DELIBERACIONES", [], |fila| fila.get(0))
+        .expect("última deliberación");
+    fila_sin_tocar_por_la_ventana(&prueba, id_fila);
+}
+
+/// Un `Error` del servidor a una aprobación deliberada cierra el diálogo y lo
+/// dice, pero la fila la cierra el servidor (D505).
+#[test]
+fn un_error_del_servidor_a_una_aprobacion_deliberada_no_cierra_su_fila() {
     let mut prueba = Prueba::nueva(120, 40);
     let host = prueba.host_id("web-01");
     let id = agente(5);
@@ -2480,16 +2573,7 @@ fn un_error_del_servidor_a_una_aprobacion_deliberada_cierra_su_fila_como_cancela
     });
     assert!(prueba.aprobacion().is_none());
     assert!(prueba.mensaje().contains("no se pudo resolver"));
-    assert_eq!(
-        prueba
-            .app
-            .almacen
-            .obtener_deliberacion(lanzada.id)
-            .unwrap()
-            .ejecucion_resultado,
-        Some(EjecucionResultado::Cancelada),
-        "no se ejecutó nada: nadie más cerraría la fila"
-    );
+    fila_sin_tocar_por_la_ventana(&prueba, lanzada.id);
 }
 
 #[test]
