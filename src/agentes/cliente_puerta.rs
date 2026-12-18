@@ -560,6 +560,7 @@ fn interpretar(mensaje: MensajePuertaServidor) -> Result<Respuesta, ErrorCliente
         } => Err(ErrorCliente::puerta(codigo, mensaje)),
         MensajePuertaServidor::Bienvenida { .. }
         | MensajePuertaServidor::Rechazo { .. }
+        | MensajePuertaServidor::Aceptada { .. }
         | MensajePuertaServidor::PideLlavero { .. } => Err(ErrorCliente::SinServidor(
             "el servidor de MAGI contestó algo que no es una respuesta; ¿es de otra versión?"
                 .to_string(),
@@ -1170,8 +1171,11 @@ fn id_de(mensaje: &MensajePuertaServidor) -> Option<u64> {
         | MensajePuertaServidor::Resultado { id, .. }
         | MensajePuertaServidor::Pendiente { id, .. } => Some(*id),
         MensajePuertaServidor::Error { id, .. } => *id,
+        // CONTRATO-S0-ACEPTADA: el acuse aún no se usa; la pista de clientes lo
+        // atiende en `bucle_lectura` (sin entregarlo como respuesta).
         MensajePuertaServidor::Bienvenida { .. }
         | MensajePuertaServidor::Rechazo { .. }
+        | MensajePuertaServidor::Aceptada { .. }
         | MensajePuertaServidor::PideLlavero { .. } => None,
     }
 }
@@ -1288,22 +1292,46 @@ fn socket_de_confianza(meta: &std::fs::Metadata, euid: u32) -> bool {
     meta.file_type().is_socket() && meta.uid() == euid && meta.mode() & 0o077 == 0
 }
 
-/// Lo que se comprueba antes de conectar: propietario, permisos y que no haya
-/// enlaces simbólicos en la carpeta ni en el socket. Lo que no existe no es un
-/// fallo de confianza, es un servidor parado (`Io`).
-fn comprobar_propiedad_previa(ruta: &Path, euid: u32) -> Result<(), ErrorSocket> {
+/// Lo que se ve del socket de la puerta antes de hablar con él. Es la única
+/// comprobación de confianza: la usan este cliente y `magi agente comprobar`
+/// (T121).
+pub(crate) enum PreviaSocket {
+    Confiable,
+    /// No se pudo mirar: no existe o no se deja ver (un servidor parado, no un
+    /// fallo de confianza).
+    Falta(io::Error),
+    /// El socket o su carpeta no son de este usuario, son enlaces o tienen
+    /// permisos para grupo u otros: no se habla con él.
+    NoConfiable,
+}
+
+/// Propietario, permisos y que no haya enlaces simbólicos en la carpeta ni en
+/// el socket, mirados sin seguirlos.
+pub(crate) fn mirar_socket_de_puerta(ruta: &Path, euid: u32) -> PreviaSocket {
     let Some(carpeta) = ruta.parent() else {
-        return Err(ErrorSocket::NoConfiable);
+        return PreviaSocket::NoConfiable;
     };
-    let meta_carpeta = std::fs::symlink_metadata(carpeta).map_err(ErrorSocket::Io)?;
+    let meta_carpeta = match std::fs::symlink_metadata(carpeta) {
+        Ok(meta) => meta,
+        Err(error) => return PreviaSocket::Falta(error),
+    };
     if !carpeta_de_confianza(&meta_carpeta, euid) {
-        return Err(ErrorSocket::NoConfiable);
+        return PreviaSocket::NoConfiable;
     }
-    let meta_socket = std::fs::symlink_metadata(ruta).map_err(ErrorSocket::Io)?;
-    if socket_de_confianza(&meta_socket, euid) {
-        Ok(())
-    } else {
-        Err(ErrorSocket::NoConfiable)
+    match std::fs::symlink_metadata(ruta) {
+        Ok(meta) if socket_de_confianza(&meta, euid) => PreviaSocket::Confiable,
+        Ok(_) => PreviaSocket::NoConfiable,
+        Err(error) => PreviaSocket::Falta(error),
+    }
+}
+
+/// Lo que se comprueba antes de conectar. Lo que no existe no es un fallo de
+/// confianza, es un servidor parado (`Io`).
+fn comprobar_propiedad_previa(ruta: &Path, euid: u32) -> Result<(), ErrorSocket> {
+    match mirar_socket_de_puerta(ruta, euid) {
+        PreviaSocket::Confiable => Ok(()),
+        PreviaSocket::Falta(error) => Err(ErrorSocket::Io(error)),
+        PreviaSocket::NoConfiable => Err(ErrorSocket::NoConfiable),
     }
 }
 

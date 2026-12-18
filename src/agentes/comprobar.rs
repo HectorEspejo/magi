@@ -69,7 +69,7 @@ use std::fmt;
 use std::io::{self, IsTerminal as _, Read as _, Write};
 use std::os::fd::AsRawFd as _;
 use std::os::unix::ffi::OsStringExt as _;
-use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, OpenOptionsExt as _};
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -84,7 +84,7 @@ use crate::protocolo::{codificar, decodificar, Secreto, LINEA_MAXIMA};
 use crate::tema;
 
 use super::cli_gestion::limpio;
-use super::cliente_puerta::clave_de_entorno;
+use super::cliente_puerta::{clave_de_entorno, mirar_socket_de_puerta, PreviaSocket};
 use super::config_claude::Plataforma;
 use super::protocolo::{
     ClientePuerta, MensajePuertaCliente, MensajePuertaServidor, VERSION_PUERTA,
@@ -1356,43 +1356,6 @@ fn uid_del_otro_extremo(flujo: &UnixStream) -> io::Result<u32> {
     }
 }
 
-/// Antes de mandar la clave: la carpeta de la puerta y su socket son de este
-/// usuario (700 y 600), ninguno es un enlace, y el otro extremo es nuestro uid.
-enum Previa {
-    Confiable,
-    /// No se pudo mirar: no existe o no se deja ver.
-    Falta(io::Error),
-    NoConfiable,
-}
-
-fn mirar_previa(ruta: &Path, euid: u32) -> Previa {
-    let Some(carpeta) = ruta.parent() else {
-        return Previa::NoConfiable;
-    };
-    let meta_carpeta = match std::fs::symlink_metadata(carpeta) {
-        Ok(meta) => meta,
-        Err(error) => return Previa::Falta(error),
-    };
-    if !(meta_carpeta.file_type().is_dir()
-        && meta_carpeta.uid() == euid
-        && meta_carpeta.mode() & 0o077 == 0)
-    {
-        return Previa::NoConfiable;
-    }
-    let meta_socket = match std::fs::symlink_metadata(ruta) {
-        Ok(meta) => meta,
-        Err(error) => return Previa::Falta(error),
-    };
-    if meta_socket.file_type().is_socket()
-        && meta_socket.uid() == euid
-        && meta_socket.mode() & 0o077 == 0
-    {
-        Previa::Confiable
-    } else {
-        Previa::NoConfiable
-    }
-}
-
 const SIN_PUERTA: &str =
     "en Linux, dentro del sandbox, es lo normal: el filtro de sockets no deja \
     llegar ni a la puerta y el agente usa MCP («magi mcp»)";
@@ -1416,20 +1379,20 @@ fn comprobar_puerta(entorno: &Entorno) -> Comprobacion {
     let ruta = crate::servidor::puerta::ruta_puerta(&entorno.rutas);
     let mostrada = ruta_legible(&ruta, &entorno.rutas.hogar);
     let euid = nix::unistd::geteuid().as_raw();
-    match mirar_previa(&ruta, euid) {
-        Previa::Falta(error) => {
+    match mirar_socket_de_puerta(&ruta, euid) {
+        PreviaSocket::Falta(error) => {
             return informativa(format!(
                 "no conecta a la puerta ({}); {SIN_PUERTA}",
                 explicar_falta(&error)
             ))
         }
-        Previa::NoConfiable => {
+        PreviaSocket::NoConfiable => {
             return informativa(format!(
                 "no se presenta la clave: el socket de la puerta ({mostrada}) no es de confianza \
                  (dueño, permisos o enlace simbólico)"
             ))
         }
-        Previa::Confiable => {}
+        PreviaSocket::Confiable => {}
     }
     let flujo = match conectar(Destino::Ruta(ruta.clone()), entorno.plazo) {
         Ok(flujo) => flujo,
@@ -2132,43 +2095,58 @@ mod pruebas {
         let euid = nix::unistd::geteuid().as_raw();
         // Los sockets nacen con el modo de la umask: se fija.
         std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
-        assert!(matches!(mirar_previa(&socket, euid), Previa::Confiable));
+        assert!(matches!(
+            mirar_socket_de_puerta(&socket, euid),
+            PreviaSocket::Confiable
+        ));
         // Otro uid: no.
         assert!(matches!(
-            mirar_previa(&socket, euid.wrapping_add(1)),
-            Previa::NoConfiable
+            mirar_socket_de_puerta(&socket, euid.wrapping_add(1)),
+            PreviaSocket::NoConfiable
         ));
         // Socket abierto a otros.
         std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o666)).unwrap();
-        assert!(matches!(mirar_previa(&socket, euid), Previa::NoConfiable));
+        assert!(matches!(
+            mirar_socket_de_puerta(&socket, euid),
+            PreviaSocket::NoConfiable
+        ));
         std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
         // Carpeta abierta a otros.
         std::fs::set_permissions(&carpeta, std::fs::Permissions::from_mode(0o770)).unwrap();
-        assert!(matches!(mirar_previa(&socket, euid), Previa::NoConfiable));
+        assert!(matches!(
+            mirar_socket_de_puerta(&socket, euid),
+            PreviaSocket::NoConfiable
+        ));
         std::fs::set_permissions(&carpeta, std::fs::Permissions::from_mode(0o700)).unwrap();
         // Un enlace en lugar del socket, y un fichero normal.
         let enlace = carpeta.join("enlace.sock");
         std::os::unix::fs::symlink(&socket, &enlace).unwrap();
-        assert!(matches!(mirar_previa(&enlace, euid), Previa::NoConfiable));
+        assert!(matches!(
+            mirar_socket_de_puerta(&enlace, euid),
+            PreviaSocket::NoConfiable
+        ));
         let normal = carpeta.join("normal");
         std::fs::write(&normal, "").unwrap();
         std::fs::set_permissions(&normal, std::fs::Permissions::from_mode(0o600)).unwrap();
-        assert!(matches!(mirar_previa(&normal, euid), Previa::NoConfiable));
+        assert!(matches!(
+            mirar_socket_de_puerta(&normal, euid),
+            PreviaSocket::NoConfiable
+        ));
         // Una carpeta que es un enlace.
         let carpeta_enlace = temporal.path().join("enlace-carpeta");
         std::os::unix::fs::symlink(&carpeta, &carpeta_enlace).unwrap();
         assert!(matches!(
-            mirar_previa(&carpeta_enlace.join("a.sock"), euid),
-            Previa::NoConfiable
+            mirar_socket_de_puerta(&carpeta_enlace.join("a.sock"), euid),
+            PreviaSocket::NoConfiable
         ));
         // Lo que no existe no es un fallo de confianza.
         assert!(matches!(
-            mirar_previa(&carpeta.join("no-existe.sock"), euid),
-            Previa::Falta(_)
+            mirar_socket_de_puerta(&carpeta.join("no-existe.sock"), euid),
+            PreviaSocket::Falta(_)
         ));
         assert!(matches!(
-            mirar_previa(&temporal.path().join("no/existe/a.sock"), euid),
-            Previa::Falta(_)
+            mirar_socket_de_puerta(&temporal.path().join("no/existe/a.sock"), euid),
+            PreviaSocket::Falta(_)
         ));
     }
 

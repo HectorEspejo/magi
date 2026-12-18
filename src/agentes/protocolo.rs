@@ -386,6 +386,11 @@ pub enum MensajePuertaServidor {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         codigo_salida: Option<i32>,
     },
+    /// Acuse: la petición `id` quedó registrada con el número `peticion`. Llega
+    /// antes que su `Resultado` o `Pendiente`, para que el cliente pueda
+    /// cancelarla (`Cancelar`) aunque aún no haya respuesta (D503). Es aditivo:
+    /// la puerta sigue en la misma versión.
+    Aceptada { id: u64, peticion: u64 },
     /// La petición sigue esperando aprobación o corriendo; el agente sigue con
     /// `Esperar` (otros 50 s como mucho).
     Pendiente {
@@ -654,6 +659,10 @@ mod pruebas {
                 id: 9,
                 peticion: 1 << 50,
                 estado: EstadoPeticion::Pendiente,
+            },
+            MensajePuertaServidor::Aceptada {
+                id: 10,
+                peticion: 1 << 50,
             },
             MensajePuertaServidor::PideLlavero {
                 peticion: 5,
