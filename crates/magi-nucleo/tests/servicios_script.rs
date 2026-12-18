@@ -946,3 +946,153 @@ fn las_lineas_de_una_accion_no_parten_caracteres_ni_pierden_la_ultima() {
         salida.stdout
     );
 }
+
+// ------------------------------------------------------- cierre de la F18 (D504)
+
+/// Pone un `sudo` propio de la prueba en lugar del falso compartido (solo en el
+/// directorio temporal de esta prueba).
+fn sudo_propio(falsos: &Falsos, guion: &str) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let ruta = falsos.binarios.ruta().join("sudo");
+    fs::write(&ruta, guion).expect("escribiendo el sudo de la prueba");
+    fs::set_permissions(&ruta, fs::Permissions::from_mode(0o755)).expect("permisos del sudo");
+}
+
+/// Un objetivo que empieza por `-` sería una opción para `systemctl` o
+/// `journalctl`: el script lo rechaza en todas las subórdenes, sin tocar nada.
+#[test]
+fn un_objetivo_que_empieza_por_guion_se_rechaza_antes_de_tocar_el_host() {
+    let falsos = Falsos::nuevo();
+    for (suborden, argumentos) in [
+        (
+            "accion",
+            vec!["unidad", "-H.service", "reiniciar", "30", "ninguna"],
+        ),
+        (
+            "accion",
+            vec!["unidad", "--root=x.service", "arrancar", "30", "ninguna"],
+        ),
+        (
+            "accion",
+            vec!["timer", "-x.timer", "lanzar", "30", "ninguna"],
+        ),
+        ("detalle", vec!["unidad", "-H.service"]),
+        ("logs", vec!["unidad", "-H.service", "10"]),
+    ] {
+        let salida = falsos.ejecutar(suborden, "root", &argumentos, "");
+        assert_eq!(
+            salida.codigo,
+            64,
+            "{suborden} {argumentos:?}: {}",
+            salida.todo()
+        );
+        assert!(
+            salida.stderr.contains("ERROR objetivo"),
+            "{suborden} {argumentos:?}: {}",
+            salida.stderr
+        );
+    }
+    let llamadas = falsos.llamadas();
+    assert!(
+        !llamadas.contains("systemctl") && !llamadas.contains("journalctl"),
+        "no se debió llamar a systemd: {llamadas}"
+    );
+    // El guion dentro del nombre sigue valiendo.
+    let buena = falsos.ejecutar(
+        "accion",
+        "root",
+        &["unidad", "app-web.service", "arrancar", "30", "ninguna"],
+        "",
+    );
+    assert!(!buena.stderr.contains("ERROR objetivo"), "{}", buena.todo());
+}
+
+/// El sondeo tampoco pasa a `systemctl` una unidad vigilada con `-` delante.
+#[test]
+fn el_sondeo_salta_las_unidades_que_empiezan_por_guion() {
+    let falsos = Falsos::nuevo();
+    let salida = falsos
+        .comando()
+        .arg("-c")
+        .arg(magi_nucleo::flota::SCRIPT)
+        .arg("magi")
+        .args(["-", "nginx.service", "-H.service", "--root=x"])
+        .output()
+        .expect("lanzando el sondeo");
+    let stdout = String::from_utf8_lossy(&salida.stdout);
+    assert!(
+        stdout.contains("MAGI_SVC=nginx.service="),
+        "la buena sí se mira: {stdout}"
+    );
+    assert!(!stdout.contains("MAGI_SVC=-"), "{stdout}");
+    let llamadas = falsos.llamadas();
+    assert!(
+        llamadas.contains("systemctl is-active nginx.service"),
+        "{llamadas}"
+    );
+    assert!(
+        !llamadas.contains("is-active -") && !llamadas.contains("is-active --"),
+        "no se debió pasar una opción a systemctl: {llamadas}"
+    );
+}
+
+/// Si sudo no contesta en su plazo (5 s), el privilegio es «desconocido», nunca
+/// «sin_sudo»: un host lento no se queda marcado sin sudo.
+#[test]
+fn un_sudo_que_no_contesta_da_un_privilegio_desconocido() {
+    let falsos = Falsos::nuevo();
+    sudo_propio(&falsos, "#!/bin/sh\nexec sleep 30\n");
+    let inicio = Instant::now();
+    let salida = falsos.ejecutar("privilegio", "sin_sudo", &[], "");
+    assert!(
+        inicio.elapsed() < Duration::from_secs(20),
+        "el plazo de sudo no se cumplió"
+    );
+    assert_eq!(salida.codigo, 0, "{}", salida.todo());
+    assert_eq!(
+        valor_magi(&salida.stdout, "MAGI_PRIV=").as_deref(),
+        Some("desconocido"),
+        "{}",
+        salida.todo()
+    );
+    assert!(valor_magi(&salida.stdout, "MAGI_UID=").is_some());
+    assert!(salida.stdout.contains("MAGI_FIN"));
+    // Y la lectura del núcleo no lo convierte en un privilegio.
+    assert!(magi_nucleo::servicios::lectura::privilegio(&salida.stdout).is_err());
+}
+
+/// Un fallo de sudo que el script no reconoce (PAM, una cuenta caducada, un
+/// mensaje nuevo) es «desconocido»; «sin_sudo» solo cuando sudo dice que ese
+/// usuario no puede.
+#[test]
+fn un_fallo_de_sudo_que_no_se_reconoce_es_desconocido() {
+    let falsos = Falsos::nuevo();
+    for (mensaje, esperado) in [
+        ("sudo: PAM account management error: Authentication service cannot retrieve authentication info", "desconocido"),
+        ("sudo: unable to open /etc/sudoers: Permission denied", "desconocido"),
+        ("", "desconocido"),
+        ("usuario is not in the sudoers file.  This incident will be reported.", "sin_sudo"),
+        ("Sorry, user usuario may not run sudo on web-01.", "sin_sudo"),
+        ("sudo: a password is required", "sudo_con_clave"),
+    ] {
+        sudo_propio(
+            &falsos,
+            &format!("#!/bin/sh\nprintf '%s\\n' '{mensaje}' >&2\nexit 1\n"),
+        );
+        let salida = falsos.ejecutar("privilegio", "sin_sudo", &[], "");
+        assert_eq!(salida.codigo, 0, "{mensaje}: {}", salida.todo());
+        assert_eq!(
+            valor_magi(&salida.stdout, "MAGI_PRIV=").as_deref(),
+            Some(esperado),
+            "{mensaje}: {}",
+            salida.todo()
+        );
+    }
+    // El 124 de `timeout` sin mensaje también es «desconocido».
+    sudo_propio(&falsos, "#!/bin/sh\nexit 124\n");
+    let salida = falsos.ejecutar("privilegio", "sin_sudo", &[], "");
+    assert_eq!(
+        valor_magi(&salida.stdout, "MAGI_PRIV=").as_deref(),
+        Some("desconocido")
+    );
+}

@@ -26,6 +26,14 @@
 //! son los mismos guiones y el mismo formato de estado. `tests/
 //! servicios_servidor.rs` conserva por ahora su copia incrustada (no se toca
 //! en la Fase 14); no se añade ningún juego nuevo.
+//!
+//! Las pruebas de los agentes (Fase 18) usan además tres guiones suyos, que se
+//! portan distinto que los de servicios y viven aquí, también una sola copia
+//! (T121): `falsos/sudo_agentes` ([`BinariosFalsos::instalar_sudo_de_agentes`]),
+//! `falsos/journalctl_agentes`
+//! ([`BinariosFalsos::instalar_journalctl_de_agentes`]) y `falsos/secret-tool`
+//! ([`BinariosFalsos::llavero`]). Cada guion explica en su cabecera los
+//! marcadores de estado que entiende.
 
 #![allow(dead_code)]
 
@@ -44,12 +52,7 @@ impl BinariosFalsos {
     /// directorio de estado. El estado empieza vacío: ver [`Self::preparar_estado`]
     /// para los valores por defecto de las pruebas.
     pub fn nuevos() -> Self {
-        let temporal = tempfile::tempdir().expect("directorio de binarios falsos");
-        let estado = temporal.path().join("estado");
-        let bin = temporal.path().join("bin");
-        std::fs::create_dir_all(&estado).expect("directorio de estado");
-        std::fs::create_dir_all(&bin).expect("directorio de binarios");
-        let destino = estado.to_string_lossy().to_string();
+        let binarios = Self::vacios();
         let guiones: [(&str, &str); 6] = [
             ("systemctl", include_str!("falsos/systemctl")),
             ("journalctl", include_str!("falsos/journalctl")),
@@ -59,14 +62,56 @@ impl BinariosFalsos {
             ("nginx", include_str!("falsos/nginx")),
         ];
         for (nombre, guion) in guiones {
-            let guion = guion.replace("@DIR@", &destino);
-            Self::instalar(&bin.join(nombre), guion.as_bytes());
+            binarios.instalar_guion(nombre, guion);
         }
+        binarios
+    }
+
+    /// Solo el `secret-tool` falso de los agentes (`falsos/secret-tool`), sin
+    /// los de servicios: lo que se pone en el `PATH` de `magi mcp` para que no
+    /// consulte nunca el llavero real. Su estado (`consultas`, `conteo`,
+    /// `entorno.<pid>`, `contrasena_<host>`, `espera`) cuelga de
+    /// [`Self::estado`].
+    pub fn llavero() -> Self {
+        let binarios = Self::vacios();
+        binarios.instalar_guion("secret-tool", include_str!("falsos/secret-tool"));
+        binarios
+    }
+
+    /// Cambia el `sudo` de servicios por el de las pruebas de los agentes
+    /// (`falsos/sudo_agentes`): credencial por proceso padre, `NOPASSWD`, cada
+    /// argumento apuntado y las esperas y fallos de `install`, `mv` y
+    /// `sha256sum`.
+    pub fn instalar_sudo_de_agentes(&self) {
+        self.instalar_guion("sudo", include_str!("falsos/sudo_agentes"));
+    }
+
+    /// Cambia el `journalctl` de servicios por el de las pruebas de los agentes
+    /// (`falsos/journalctl_agentes`): uno que cuelga, uno enorme, un texto fijo
+    /// o la salida de cada unidad.
+    pub fn instalar_journalctl_de_agentes(&self) {
+        self.instalar_guion("journalctl", include_str!("falsos/journalctl_agentes"));
+    }
+
+    /// Los directorios `bin/` y `estado/`, vacíos.
+    fn vacios() -> Self {
+        let temporal = tempfile::tempdir().expect("directorio de binarios falsos");
+        let estado = temporal.path().join("estado");
+        let bin = temporal.path().join("bin");
+        std::fs::create_dir_all(&estado).expect("directorio de estado");
+        std::fs::create_dir_all(&bin).expect("directorio de binarios");
         Self {
             _temporal: temporal,
             estado,
             bin,
         }
+    }
+
+    /// Instala un guion en `bin/` con `@DIR@` sustituido por el directorio de
+    /// estado.
+    fn instalar_guion(&self, nombre: &str, guion: &str) {
+        let guion = guion.replace("@DIR@", &self.estado.to_string_lossy());
+        Self::instalar(&self.bin.join(nombre), guion.as_bytes());
     }
 
     fn instalar(destino: &Path, contenido: &[u8]) {

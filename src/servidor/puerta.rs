@@ -4071,6 +4071,7 @@ pub(super) async fn aplicar_gancho(
 #[cfg(test)]
 mod pruebas {
     use super::*;
+    use crate::agentes::salida::bloques_de_datos;
     use crate::almacen::agentes::DestinoPermiso;
     use crate::escritorio::TipoHost;
     use crate::modelo::host_de_prueba;
@@ -4709,7 +4710,11 @@ mod pruebas {
         }
         assert!(!json.contains("db-01") && !respuesta.texto.contains("db-01"));
         assert!(!json.contains("oculto-01") && !respuesta.texto.contains("oculto-01"));
-        assert!(respuesta.texto.contains("⟦datos de inventario"));
+        // Un solo bloque de datos, con el mismo nonce en la apertura y el fin.
+        let bloques = bloques_de_datos(&respuesta.texto);
+        assert_eq!(bloques.len(), 1, "{}", respuesta.texto);
+        assert!(bloques[0].apertura.starts_with("⟦datos de inventario: "));
+        assert!(respuesta.texto.ends_with(bloques[0].cierre));
         assert!(respuesta.texto.contains("web-01 · grupo produccion"));
         assert_eq!(respuesta.bytes_devueltos, respuesta.texto.len());
     }
@@ -4787,7 +4792,11 @@ mod pruebas {
             assert!(!json.contains(ajeno), "{ajeno} en {json}");
             assert!(!respuesta.texto.contains(ajeno), "{ajeno} en el texto");
         }
-        assert!(respuesta.texto.contains("⟦datos de snippets"));
+        // Un solo bloque de datos, con el mismo nonce en la apertura y el fin.
+        let bloques = bloques_de_datos(&respuesta.texto);
+        assert_eq!(bloques.len(), 1, "{}", respuesta.texto);
+        assert!(bloques[0].apertura.starts_with("⟦datos de snippets: "));
+        assert!(respuesta.texto.ends_with(bloques[0].cierre));
     }
 
     #[test]

@@ -2107,3 +2107,75 @@ async fn un_seguimiento_sigue_vivo_pasada_la_gracia_del_pool() {
         otro => panic!("{otro:?}"),
     }
 }
+
+// ------------------------------------------------ cierre de la F18 (D504)
+
+/// Si el host no puede decir si se puede usar sudo (un fallo que el script no
+/// reconoce), el listado sale con lo que se lee sin sudo, avisa de que el
+/// privilegio es desconocido (nunca «sin sudo») y no lo guarda: el siguiente
+/// listado vuelve a preguntar.
+#[tokio::test]
+async fn un_privilegio_que_no_se_pudo_leer_se_avisa_y_no_se_guarda() {
+    let (mut escenario, binarios) = escenario_servicios().await;
+    let host = escenario.hosts[0];
+    binarios.unidad("app.service", &[]);
+    binarios.escribir(
+        "sudo",
+        "printf 'sudo %s\\n' \"$*\" >> \"$MAGI_FALSOS/llamadas.log\"\n\
+         echo 'sudo: PAM account management error: Authentication service cannot retrieve authentication info' >&2\n\
+         exit 1",
+    );
+    for peticion in [PETICION + 10, PETICION + 11] {
+        escenario
+            .enviar(&MensajeCliente::ListarServicios {
+                peticion_id: peticion,
+                host_id: host,
+                sudo: None,
+            })
+            .await;
+        let respuesta = escenario
+            .esperar(|mensaje| {
+                matches!(
+                    mensaje,
+                    MensajeServidor::Servicios { peticion_id: id, .. }
+                        | MensajeServidor::Error { peticion_id: Some(id), .. }
+                        if *id == peticion
+                )
+            })
+            .await;
+        let MensajeServidor::Servicios { listado, .. } = respuesta else {
+            panic!("se esperaba el listado y llegó {respuesta:?}");
+        };
+        assert!(
+            listado
+                .avisos
+                .iter()
+                .any(|aviso| aviso.contains("privilegio desconocido")),
+            "{:?}",
+            listado.avisos
+        );
+        assert!(
+            !listado
+                .avisos
+                .iter()
+                .any(|aviso| aviso.contains("sin sudo")),
+            "{:?}",
+            listado.avisos
+        );
+        assert!(listado
+            .unidades
+            .iter()
+            .any(|unidad| unidad.nombre == "app.service"));
+    }
+    let preguntas = binarios
+        .llamadas()
+        .iter()
+        .filter(|linea| linea.starts_with("sudo -n -v"))
+        .count();
+    assert_eq!(
+        preguntas,
+        2,
+        "el privilegio desconocido no debía quedar guardado: {:?}",
+        binarios.llamadas()
+    );
+}

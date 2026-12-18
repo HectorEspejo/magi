@@ -1,4 +1,16 @@
 #!/bin/sh
+# journalctl falso de las pruebas de los agentes (F18), distinto del de
+# servicios (`journalctl`): lo instala
+# `BinariosFalsos::instalar_journalctl_de_agentes`, que sustituye @DIR@ por el
+# directorio de estado de la prueba. Apunta cada llamada en llamadas y se porta
+# según los marcadores del estado:
+#
+# - journal_sin_permiso: falla como un usuario sin permiso para leer el
+#   journal, salvo bajo el sudo de servicios (que exporta MAGI_SUDO_FAKE=si).
+# - journal_cuelga: apunta su pid en pid_journalctl y no acaba.
+# - journal_enorme: escribe 6 MiB; journal_texto: escribe ese texto.
+# - Si no, la salida de journal_salida/<unidad> (la de -u), si la hay.
+# - Con -n 0 (la prueba de acceso) sale enseguida con 0.
 ESTADO="@DIR@"
 printf 'journalctl %s\n' "$*" >> "$ESTADO/llamadas"
 if [ -f "$ESTADO/journal_sin_permiso" ] && [ "$MAGI_SUDO_FAKE" != si ]; then

@@ -212,18 +212,18 @@ fn detalle_base(peticion: &PeticionRemota, herramienta: &str) -> DetallePeticion
 
 /// El objetivo es válido (las reglas de la vista) y la acción vale para su tipo.
 fn comprobar_forma(objetivo: &Objetivo, accion: Accion) -> Result<(), ErrorPuerta> {
-    nucleo::orden::validar_objetivo(objetivo).map_err(invalida)?;
-    // Lo que escribe un agente no es de fiar: el nombre de una unidad llega a
-    // `systemctl` como un argumento, y uno que empiece por «-» sería una opción
-    // (`-H.service` es «`-H` con el host `.service`»). Ninguna unidad ni timer
-    // legítimos empiezan así, y la vista lo admite solo porque es la persona
-    // quien escribe.
+    // El nombre de una unidad llega a `systemctl` como un argumento, y uno que
+    // empiece por «-» sería una opción (`-H.service` es «`-H` con el host
+    // `.service`»). Desde el cierre de la F18 lo rechaza el núcleo
+    // (`validar_objetivo`, para la vista, el móvil y la puerta; D504): aquí se
+    // mira antes solo para darle al agente el motivo claro.
     if objetivo.nombre.starts_with('-') {
         return Err(invalida(
             "El nombre del objetivo no puede empezar por «-»: una unidad, un contenedor o un \
              proyecto no se llaman así.",
         ));
     }
+    nucleo::orden::validar_objetivo(objetivo).map_err(invalida)?;
     if !servicios::accion_valida(objetivo.tipo, accion) {
         return Err(invalida(format!(
             "«{}» no admite {}. Los timers solo admiten lanzar; las unidades, arrancar, parar, \
@@ -456,11 +456,12 @@ async fn preparar_accion(
     // con qué privilegio se usa.
     //
     // El `MAGI_PRIV` del listado es solo el eco de la pista con la que se lanzó el
-    // script: no se guarda en la caché de privilegios (si esa pista fue un
-    // `sin_sudo` por defecto, quedaría envenenada hasta reiniciar el servidor).
-    // Quien averigua el privilegio de verdad es `privilegio_del_host`, que falla
-    // si no puede.
-    let listado = listar_para_accion(estado, peticion).await?;
+    // script: ni se guarda en la caché de privilegios (si esa pista fue un
+    // `sin_sudo` por defecto, quedaría envenenada hasta reiniciar el servidor) ni
+    // decide el sudo. Quien averigua el privilegio de verdad es
+    // `privilegio_del_host`, que falla si no puede y lo dice «desconocido»
+    // (nunca «no puede usar sudo»; D504): ese es el que se usa.
+    let (listado, privilegio) = listar_para_accion(estado, peticion).await?;
     let Some(permitidas) = acciones_del_objetivo(&listado, objetivo) else {
         if listado.incompleto {
             // Un fallo de lectura nunca se parece a una ausencia.
@@ -491,7 +492,7 @@ async fn preparar_accion(
         return Err(invalida(format!("{motivo}.")));
     }
     let motor = listado.motor.disponible().map(|motor| motor.nombre);
-    let sudo = necesidad_de_sudo(objetivo, listado.privilegio, motor)?;
+    let sudo = necesidad_de_sudo(objetivo, privilegio, motor)?;
 
     let resumen = resumen_de_accion(objetivo, accion);
     let mut detalle = detalle_base(peticion, "accion_servicio");
@@ -545,11 +546,12 @@ fn error_de_canal(motivo: &str) -> ErrorPuerta {
 }
 
 /// Lee el listado del host con `servicios.sh`, sin diálogos y sin sudo con
-/// contraseña, soltando la conexión en todas las ramas.
+/// contraseña, soltando la conexión en todas las ramas. Con el privilegio que
+/// leyó `privilegio_del_host`.
 async fn listar_para_accion(
     estado: &Estado,
     peticion: &PeticionRemota,
-) -> Result<nucleo::Listado, ErrorPuerta> {
+) -> Result<(nucleo::Listado, Privilegio), ErrorPuerta> {
     let motores = {
         let bloqueado = estado.lock().await;
         motores_configurados(&bloqueado.config.servicios.contenedores)
@@ -567,11 +569,12 @@ async fn leer_listado(
     host: &Host,
     motores: String,
     vigiladas: &[String],
-) -> Result<nucleo::Listado, ErrorPuerta> {
+) -> Result<(nucleo::Listado, Privilegio), ErrorPuerta> {
     // La pista de privilegio va dentro del comando del script: se averigua antes
-    // y, si no se logra, se falla (como la vista Servicios): listar con una pista
-    // inventada daría un `MAGI_PRIV` que solo es su eco.
-    privilegio_del_host(estado, tomada, host).await?;
+    // y, si no se logra, se falla (como la vista Servicios) con un error que lo
+    // dice «desconocido»: listar con una pista inventada daría un `MAGI_PRIV` que
+    // solo es su eco.
+    let privilegio = privilegio_del_host(estado, tomada, host).await?;
     let suborden = nucleo::orden::Suborden::Listar { motores };
     let salida = servicios::ejecutar_suborden_en(
         tomada,
@@ -598,7 +601,7 @@ async fn leer_listado(
             if salida.truncada {
                 listado.incompleto = true;
             }
-            Ok(listado)
+            Ok((listado, privilegio))
         }
         Err(_) if salida.codigo.is_none() => Err(ErrorPuerta::nuevo(
             CodigoError::HostInalcanzable,

@@ -1375,3 +1375,33 @@ fn los_fallos_del_sondeo_guardan_veinte_nombres_y_el_total() {
     assert!(!fallos.vacio());
     assert_eq!(fallos.lista().len(), 22);
 }
+
+// ------------------------------------------------------- cierre de la F18 (D504)
+/// Un `MAGI_PRIV=desconocido` (el host no pudo comprobar sudo: plazo vencido o
+/// un fallo que no reconoce) es un error que lo dice, nunca un `sin_sudo`: así
+/// nadie lo guarda ni lo usa como pista.
+#[test]
+fn un_privilegio_desconocido_es_un_error_y_no_sin_sudo() {
+    let error = lectura::privilegio(
+        "MAGI_UID=1000
+MAGI_PRIV=desconocido
+MAGI_FIN
+",
+    )
+    .expect_err("desconocido no es un privilegio");
+    assert_eq!(
+        error,
+        ErrorLectura(lectura::MENSAJE_PRIVILEGIO_DESCONOCIDO.to_string())
+    );
+    assert!(error.to_string().contains("desconocido"), "{error}");
+    assert!(!error.to_string().contains("sin_sudo"), "{error}");
+    assert_eq!(lectura::PRIVILEGIO_DESCONOCIDO, "desconocido");
+    assert!(Privilegio::desde_texto(lectura::PRIVILEGIO_DESCONOCIDO).is_none());
+    // Sin uid sigue siendo el error de siempre (la salida no está entera).
+    let sin_uid = lectura::privilegio(
+        "MAGI_PRIV=desconocido
+",
+    )
+    .expect_err("sin uid");
+    assert!(sin_uid.to_string().contains("MAGI_UID"), "{sin_uid}");
+}

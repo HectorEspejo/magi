@@ -32,6 +32,7 @@ use magi::agentes::protocolo::{
     ClientePuerta, CodigoError, EstadoPeticion, MensajePuertaCliente, MensajePuertaServidor,
     VERSION_PUERTA,
 };
+use magi::agentes::salida::bloques_de_datos;
 use magi::almacen::agentes::{DestinoPermiso, NivelAgente};
 use magi::config::{Config, Rutas};
 use magi::deliberacion::{
@@ -2775,7 +2776,17 @@ async fn una_salida_enorme_se_recorta_y_cabe_en_la_respuesta() {
     assert_eq!(datos["truncado"], true);
     // Cabe en un mensaje de la puerta (4 MiB) con holgura.
     assert!(texto.len() < 3 * 1024 * 1024, "{} bytes", texto.len());
-    assert!(texto.contains("⟦fin de los datos de prueba-1⟧"));
+    // El recorte no se come la marca de fin, con el nonce de su apertura.
+    let bloques = bloques_de_datos(&texto);
+    assert_eq!(bloques.len(), 1, "{}", &texto[..texto.len().min(400)]);
+    assert_eq!(
+        bloques[0].cierre,
+        format!(
+            "⟦fin de los datos de prueba-1 · marca {}⟧",
+            bloques[0].marca
+        )
+    );
+    assert!(bloques[0].cuerpo.contains("⟦… recortado: "));
 }
 
 #[tokio::test]

@@ -33,8 +33,12 @@
 //!   texto se tapa igual. A cambio, `REGION=ASIAPACIFICREGIONHEAD` se tapa como
 //!   una clave de AWS: es un falso positivo conocido (rebuscado) y se acepta
 //!   antes que dejar un secreto pegado al texto que lo rodea.
-//! - Al final, y sobre lo que ya queda, los valores de los pares `CLAVE=valor`
-//!   de nombre sensible (ver [`tapar_con_contexto`] y [`MARCA_VALOR`]).
+//! - Al final, y sobre lo que ya queda, los valores sensibles por su nombre, en
+//!   este orden: la credencial de las cabeceras `Authorization`, los valores de
+//!   las opciones `--password`, `--passwd` y `--token` (`ps` los enseña en las
+//!   líneas de órdenes; las dos, desde el cierre de la Fase 18, D504) y los
+//!   valores de los pares `CLAVE=valor` de nombre sensible (ver
+//!   [`tapar_con_contexto`] y [`MARCA_VALOR`]).
 //! - Es idempotente: tapar un texto ya tapado no cambia nada y da cero.
 //!
 //! Los patrones se evalúan con la crate `regex`, que garantiza tiempo lineal en
@@ -106,7 +110,9 @@ pub const MARCA_JWT_SIN_FIRMA: &str = "⟦tapado: JWT sin firma⟧";
 pub const MARCA_JWE: &str = "⟦tapado: JWE⟧";
 /// Marca de la clave de un agente de MAGI.
 pub const MARCA_CLAVE_AGENTE: &str = "⟦tapado: clave de agente⟧";
-/// Marca del valor de un par `CLAVE=valor` de nombre sensible.
+/// Marca del valor de un par `CLAVE=valor` de nombre sensible, de la credencial
+/// de una cabecera `Authorization` y del valor de `--password`, `--passwd` y
+/// `--token`.
 pub const MARCA_VALOR: &str = "⟦tapado: valor sensible⟧";
 
 /// Una familia de secretos: su patrón, su marca y si exige límite por delante.
@@ -269,6 +275,37 @@ const FAMILIAS: &[Familia] = &[
 /// comillas, la de cierre). No consume el valor: lo mide [`medir_valor`].
 const NOMBRE_SENSIBLE: &str = r#"(?i-u)(?:password|passwd|secret|token|api_key|apikey|api-key|private_key|private-key|access_key|credential)[A-Za-z0-9_.-]*["']?[ \t]*[=:][ \t]*"#;
 
+/// El nombre de una cabecera `Authorization`, sin distinguir mayúsculas y con
+/// la palabra que la lleva entera desde su comienzo (`Proxy-Authorization`,
+/// `HTTP_AUTHORIZATION`), hasta el separador: `:` o `=`, con espacios
+/// opcionales y, si el nombre iba entre comillas (`"Authorization": …`), la de
+/// cierre. No consume la credencial: la mide [`medir_autorizacion`].
+const NOMBRE_AUTORIZACION: &str = r#"(?i-u)[A-Za-z0-9_.-]*authorization["']?[ \t]*[:=][ \t]*"#;
+
+/// Una opción `--password`, `--passwd` o `--token` de una línea de órdenes, con
+/// el nombre exacto (no `--password-file` ni `--token-ttl`) y sin distinguir
+/// mayúsculas, hasta su valor: tras `=`, tras espacios o, en una lista JSON o
+/// de Python (`"--password", "x"`), tras la comilla de cierre y la coma. Lo que
+/// la precede no es una letra, una cifra ni `_` (`x--token` no es la opción).
+/// No consume el valor: lo mide [`medir_opcion`].
+const OPCION_SENSIBLE: &str =
+    r#"(?i-u)(?-u:\B)--(?:password|passwd|token)(?:=|[ \t]+|["'][ \t]*,[ \t]*)"#;
+
+/// Esquemas de autenticación de HTTP que se dejan a la vista delante de la
+/// credencial (`Authorization: Bearer ⟦…⟧`), sin distinguir mayúsculas. Solo
+/// estos: con otro, o sin esquema, se tapa todo lo que sigue al nombre.
+const ESQUEMAS_AUTORIZACION: [&str; 9] = [
+    "basic",
+    "bearer",
+    "digest",
+    "token",
+    "negotiate",
+    "ntlm",
+    "dpop",
+    "oauth",
+    "aws4-hmac-sha256",
+];
+
 /// Valores de un par sensible que no son un secreto: booleanos, nulos y
 /// conmutadores sin significado secreto (sin distinguir mayúsculas).
 const VALORES_SIN_SECRETO: [&str; 14] = [
@@ -308,6 +345,18 @@ static COMPILADOS: LazyLock<Vec<Patron>> = LazyLock::new(|| {
 /// El patrón del nombre de los pares sensibles, compilado una sola vez.
 static NOMBRES_SENSIBLES: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(NOMBRE_SENSIBLE).expect("el patrón de nombres sensibles es una expresión válida")
+});
+
+/// El patrón del nombre de las cabeceras `Authorization`, compilado una vez.
+static NOMBRES_AUTORIZACION: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(NOMBRE_AUTORIZACION)
+        .expect("el patrón de las cabeceras Authorization es una expresión válida")
+});
+
+/// El patrón de las opciones sensibles, compilado una sola vez.
+static OPCIONES_SENSIBLES: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(OPCION_SENSIBLE)
+        .expect("el patrón de las opciones sensibles es una expresión válida")
 });
 
 /// Tapa los posibles secretos de `texto` y cuenta cuántos tapó.
@@ -356,6 +405,30 @@ pub fn tapar(texto: &str) -> Tapado {
 /// Falsos positivos aceptados: `TOKEN_FILE=/etc/x` se tapa; `PasswordAuthentication
 /// no` (sin `=` ni `:`) no se toca; `PasswordAuthentication=no` no se tapa por ser
 /// un booleano.
+///
+/// Antes de los pares, y con la misma marca y las mismas excepciones (vacíos, ya
+/// tapados y booleanos), dos clases más (D504):
+///
+/// - La credencial de una cabecera `Authorization` (también `Proxy-Authorization`
+///   y `HTTP_AUTHORIZATION`), con `:` o `=`: se tapa entera, y solo queda a la
+///   vista el esquema si es uno de los conocidos (`Basic`, `Bearer`, `Digest`,
+///   `Token`, `Negotiate`, `NTLM`, `DPoP`, `OAuth` y `AWS4-HMAC-SHA256`, sin
+///   distinguir mayúsculas): `Authorization: Bearer ⟦tapado: valor sensible⟧`. Con
+///   otro, o sin esquema, se tapa todo lo que sigue al nombre. Llega hasta el
+///   final de la línea, porque `Digest` o `AWS4-HMAC-SHA256` llevan espacios y
+///   comas y en `ps` no hay comillas que la cierren; si la cabecera va entre comillas
+///   (`-H 'Authorization: …'`, `"HTTP_AUTHORIZATION=…"`), hasta la que la
+///   cierra, y si la credencial lleva las suyas (`"Authorization": "…"`), lo de
+///   dentro. Falso positivo aceptado: `authorization: denied path=/x` tapa todo
+///   lo que sigue a los dos puntos.
+/// - El valor de `--password`, `--passwd` y `--token` (el nombre exacto), tras
+///   `=` o tras espacios, entre comillas (enteras, comillas incluidas) o sin
+///   ellas (hasta el primer espacio en blanco, porque en una línea de órdenes una
+///   coma o un punto y coma son parte del valor), y se conserva la opción:
+///   `--password ⟦tapado: valor sensible⟧`. Tras espacios, una palabra que empieza
+///   por `--` es la opción siguiente, no un valor. `--password-file /ruta` y
+///   `--token-ttl 3600` no se tocan; con `=` (`--password-file=/ruta`) los tapa la
+///   regla de los pares, como `TOKEN_FILE`.
 pub fn tapar_con_contexto(antes: &str, texto: &str, despues: &str) -> Tapado {
     if texto.is_empty() {
         return Tapado {
@@ -389,15 +462,18 @@ pub fn tapar_con_contexto(antes: &str, texto: &str, despues: &str) -> Tapado {
         }
     }
 
-    let valores = ValoresSensibles {
-        texto: &actual,
-        desde: 0,
-    };
-    if let Some(pasada) = aplicar(&actual, ini, fin, valores, MARCA_VALOR) {
-        actual = pasada.texto;
-        ini = pasada.ini;
-        fin = pasada.fin;
-        tapados += pasada.contados;
+    for clase in CLASES_DE_VALOR {
+        let valores = ValoresSensibles {
+            texto: &actual,
+            desde: 0,
+            clase,
+        };
+        if let Some(pasada) = aplicar(&actual, ini, fin, valores, MARCA_VALOR) {
+            actual = pasada.texto;
+            ini = pasada.ini;
+            fin = pasada.fin;
+            tapados += pasada.contados;
+        }
     }
 
     // Solo sale lo que corresponde a `texto`.
@@ -484,15 +560,47 @@ fn aplicar(
 }
 
 // ---------------------------------------------------------------------------
-// Valores de pares CLAVE=valor
+// Valores sensibles por su nombre: cabeceras, opciones y pares CLAVE=valor
 // ---------------------------------------------------------------------------
 
-/// Recorre los valores que hay que tapar de los pares de nombre sensible, como
-/// tramos `(inicio, fin, contar)` del texto. `contar` es falso cuando el valor ya
-/// lleva dentro una marca de otra familia (ya se contó).
+/// Las clases de valores que se tapan por el nombre que los precede.
+#[derive(Debug, Clone, Copy)]
+enum ClaseDeValor {
+    /// La credencial de una cabecera `Authorization`.
+    Autorizacion,
+    /// El valor de `--password`, `--passwd` o `--token`.
+    Opcion,
+    /// El valor de un par `CLAVE=valor` de nombre sensible.
+    Par,
+}
+
+/// Las clases, en el orden en que se aplican: la cabecera y la opción antes que
+/// los pares, que cortarían su valor en la primera coma (`--password=a,b`) o se
+/// comerían la comilla de cierre (`-H 'Authorization: token=x'`).
+const CLASES_DE_VALOR: [ClaseDeValor; 3] = [
+    ClaseDeValor::Autorizacion,
+    ClaseDeValor::Opcion,
+    ClaseDeValor::Par,
+];
+
+/// Un valor encontrado tras un nombre sensible.
+struct Valor<'a> {
+    /// Lo que se sustituye por la marca (comillas incluidas en los pares y las
+    /// opciones; sin el esquema en las cabeceras).
+    tramo: (usize, usize),
+    /// Lo que se juzga: el valor sin comillas ni esquema.
+    contenido: &'a str,
+    /// Desde dónde se sigue buscando.
+    siguiente: usize,
+}
+
+/// Recorre los valores que hay que tapar de una clase, como tramos `(inicio,
+/// fin, contar)` del texto. `contar` es falso cuando el valor ya lleva dentro una
+/// marca de otra familia (ya se contó).
 struct ValoresSensibles<'a> {
     texto: &'a str,
     desde: usize,
+    clase: ClaseDeValor,
 }
 
 impl Iterator for ValoresSensibles<'_> {
@@ -500,22 +608,173 @@ impl Iterator for ValoresSensibles<'_> {
 
     fn next(&mut self) -> Option<Self::Item> {
         while self.desde <= self.texto.len() {
-            let nombre = NOMBRES_SENSIBLES.find_at(self.texto, self.desde)?;
-            let tras_nombre = nombre.end();
-            let Some((fin, contenido)) = medir_valor(self.texto, tras_nombre) else {
+            let patron = match self.clase {
+                ClaseDeValor::Autorizacion => &*NOMBRES_AUTORIZACION,
+                ClaseDeValor::Opcion => &*OPCIONES_SENSIBLES,
+                ClaseDeValor::Par => &*NOMBRES_SENSIBLES,
+            };
+            let nombre = patron.find_at(self.texto, self.desde)?;
+            let valor = match self.clase {
+                ClaseDeValor::Autorizacion => {
+                    medir_autorizacion(self.texto, nombre.start(), nombre.end())
+                }
+                ClaseDeValor::Opcion => medir_opcion(self.texto, nombre.start(), nombre.end()),
+                ClaseDeValor::Par => {
+                    medir_valor(self.texto, nombre.end()).map(|(fin, contenido)| Valor {
+                        tramo: (nombre.end(), fin),
+                        contenido,
+                        siguiente: fin,
+                    })
+                }
+            };
+            let Some(valor) = valor else {
                 // Sin valor (vacío o fin de línea): se sigue tras el separador.
-                self.desde = tras_nombre;
+                self.desde = nombre.end();
                 continue;
             };
-            self.desde = fin;
-            match juzgar_valor(contenido) {
+            // Siempre hacia delante: el nombre no es vacío y el valor va detrás.
+            self.desde = valor.siguiente.max(nombre.end());
+            let (inicio, fin) = valor.tramo;
+            match juzgar_valor(valor.contenido) {
                 Juicio::Dejar => continue,
-                Juicio::Tapar => return Some((tras_nombre, fin, true)),
-                Juicio::TaparSinContar => return Some((tras_nombre, fin, false)),
+                Juicio::Tapar => return Some((inicio, fin, true)),
+                Juicio::TaparSinContar => return Some((inicio, fin, false)),
             }
         }
         None
     }
+}
+
+/// La comilla que precede a `posicion`, si la hay: la que abre la cabecera
+/// (`-H 'Authorization: …'`, `"HTTP_AUTHORIZATION=…"`).
+fn comilla_antes(texto: &str, posicion: usize) -> Option<u8> {
+    let anterior = *texto.as_bytes().get(posicion.checked_sub(1)?)?;
+    matches!(anterior, b'"' | b'\'').then_some(anterior)
+}
+
+/// La credencial de la cabecera cuyo nombre (con su separador) ocupa
+/// `inicio..tras_nombre`. Ver [`tapar_con_contexto`].
+fn medir_autorizacion(texto: &str, inicio: usize, tras_nombre: usize) -> Option<Valor<'_>> {
+    let b = texto.as_bytes();
+    // Si el nombre lleva su comilla de cierre (`"Authorization": …`), la que lo
+    // precede era la suya, no una que abra la cabecera entera.
+    let nombre_cerrado = b
+        .get(inicio..tras_nombre)?
+        .iter()
+        .find(|c| !(c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'-')))
+        .is_some_and(|c| matches!(c, b'"' | b'\''));
+    let primero = *b.get(tras_nombre)?;
+    let (desde, hasta, siguiente) = if primero == b'"' || primero == b'\'' {
+        // La credencial lleva sus comillas: lo de dentro (hasta la de cierre o,
+        // sin ella, hasta el final de la línea).
+        let (fin, contenido) = medir_valor(texto, tras_nombre)?;
+        let desde = tras_nombre + 1;
+        (desde, desde + contenido.len(), fin)
+    } else {
+        // Sin comillas propias: hasta la que abre la cabecera, si la hay, o hasta
+        // el final de la línea. Una comilla doble escapada no cierra.
+        let cierre = if nombre_cerrado {
+            None
+        } else {
+            comilla_antes(texto, inicio)
+        };
+        let mut p = tras_nombre;
+        while let Some(&c) = b.get(p) {
+            match c {
+                b'\n' | b'\r' => break,
+                b'\\'
+                    if cierre == Some(b'"')
+                        && !matches!(b.get(p + 1), None | Some(b'\n' | b'\r')) =>
+                {
+                    p += 2;
+                }
+                c if Some(c) == cierre => break,
+                _ => p += 1,
+            }
+        }
+        (tras_nombre, p, p)
+    };
+    // Los espacios del final no son parte de la credencial.
+    let mut hasta = hasta;
+    while hasta > desde && matches!(b.get(hasta - 1), Some(b' ' | b'\t')) {
+        hasta -= 1;
+    }
+    let desde = desde + largo_de_esquema(texto.get(desde..hasta)?);
+    Some(Valor {
+        tramo: (desde, hasta),
+        contenido: texto.get(desde..hasta)?,
+        siguiente,
+    })
+}
+
+/// Cuántos bytes ocupan, al principio de la credencial, un esquema de
+/// [`ESQUEMAS_AUTORIZACION`] y los espacios que lo siguen (0 si no empieza por
+/// uno, o si lo que sigue al nombre del esquema no es un espacio ni el final).
+fn largo_de_esquema(credencial: &str) -> usize {
+    let b = credencial.as_bytes();
+    for esquema in ESQUEMAS_AUTORIZACION {
+        let Some(principio) = b.get(..esquema.len()) else {
+            continue;
+        };
+        if !principio.eq_ignore_ascii_case(esquema.as_bytes()) {
+            continue;
+        }
+        let resto = &b[esquema.len()..];
+        let espacios = resto
+            .iter()
+            .take_while(|c| matches!(c, b' ' | b'\t'))
+            .count();
+        if espacios > 0 || resto.is_empty() {
+            return esquema.len() + espacios;
+        }
+    }
+    0
+}
+
+/// El valor de la opción cuyo nombre (con su separador) ocupa
+/// `inicio..tras_nombre`. Ver [`tapar_con_contexto`].
+fn medir_opcion(texto: &str, inicio: usize, tras_nombre: usize) -> Option<Valor<'_>> {
+    let b = texto.as_bytes();
+    // Lo que separa el nombre del valor: el primer byte tras `--` y las letras.
+    let nombre = b.get(inicio + 2..tras_nombre)?;
+    let separador = nombre.iter().find(|c| !c.is_ascii_alphabetic())?;
+    let primero = *b.get(tras_nombre)?;
+    if matches!(separador, b' ' | b'\t')
+        && b.get(tras_nombre..)
+            .is_some_and(|resto| resto.starts_with(b"--"))
+    {
+        // `--password --host x`: lo que sigue es otra opción, no un valor.
+        return None;
+    }
+    if primero == b'"' || primero == b'\'' {
+        let (fin, contenido) = medir_valor(texto, tras_nombre)?;
+        return Some(Valor {
+            tramo: (tras_nombre, fin),
+            contenido,
+            siguiente: fin,
+        });
+    }
+    // Sin comillas: hasta el primer espacio en blanco, como en una línea de
+    // órdenes (una coma o un punto y coma son parte del valor). En una cadena
+    // JSON (`"--password=x",`), la comilla de cierre se va con el valor, como en
+    // los pares de `docker inspect`. Una marca `⟦…⟧` cuenta como una sola cosa,
+    // aunque lleve espacios.
+    let mut p = tras_nombre;
+    while let Some(&c) = b.get(p) {
+        match c {
+            b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c => break,
+            0xe2 => p = fin_de_marca(b, p).unwrap_or(p + 1),
+            _ => p += 1,
+        }
+    }
+    if p == tras_nombre {
+        return None;
+    }
+    Some(Valor {
+        tramo: (tras_nombre, p),
+        contenido: texto.get(tras_nombre..p)?,
+        siguiente: p,
+    })
 }
 
 /// Qué hacer con un valor.
@@ -1562,6 +1821,374 @@ ExecStart=/usr/bin/web --port 8080
         assert_eq!(r.texto.matches(MARCA_VALOR).count(), 20_000);
     }
 
+    // ---------- cabeceras Authorization y opciones de línea de órdenes (D504) ----------
+
+    /// Cada entrada se tapa una vez y queda como se espera.
+    fn tapa_una_vez(casos: &[(&str, String)]) {
+        for (entrada, esperado) in casos {
+            let r = tapar(entrada);
+            assert_eq!(r.texto, *esperado, "{entrada:?}");
+            assert_eq!(r.tapados, 1, "{entrada:?}");
+        }
+    }
+
+    #[test]
+    fn tapa_la_credencial_de_las_cabeceras_authorization_y_deja_el_esquema() {
+        tapa_una_vez(&[
+            (
+                "Authorization: Bearer abc.def-123",
+                con_valor_tapado("Authorization: Bearer ", ""),
+            ),
+            (
+                "authorization: basic dXNlcjpjbGF2ZQ==",
+                con_valor_tapado("authorization: basic ", ""),
+            ),
+            (
+                "AUTHORIZATION:Bearer abc",
+                con_valor_tapado("AUTHORIZATION:Bearer ", ""),
+            ),
+            (
+                "Authorization: Bearer    abc",
+                con_valor_tapado("Authorization: Bearer    ", ""),
+            ),
+            (
+                "Authorization: Token abc123",
+                con_valor_tapado("Authorization: Token ", ""),
+            ),
+            // Sin esquema, o con uno que no es de la lista: todo.
+            (
+                "Authorization: abc123secreto",
+                con_valor_tapado("Authorization: ", ""),
+            ),
+            (
+                "Authorization: Raro abc123",
+                con_valor_tapado("Authorization: ", ""),
+            ),
+            (
+                "Authorization: Bearerabc123",
+                con_valor_tapado("Authorization: ", ""),
+            ),
+            // Esquemas con espacios y comas: hasta el final de la línea.
+            (
+                r#"Authorization: Digest username="usuario", realm="x", nonce="n0", response="r1""#,
+                con_valor_tapado("Authorization: Digest ", ""),
+            ),
+            (
+                "Authorization: AWS4-HMAC-SHA256 Credential=AKIDEJEMPLO/20261218/eu/s3/aws4_request, SignedHeaders=host, Signature=0a1b2c",
+                con_valor_tapado("Authorization: AWS4-HMAC-SHA256 ", ""),
+            ),
+            // Las demás formas del nombre.
+            (
+                "Proxy-Authorization: Basic abc",
+                con_valor_tapado("Proxy-Authorization: Basic ", ""),
+            ),
+            (
+                "HTTP_AUTHORIZATION=Bearer abc",
+                con_valor_tapado("HTTP_AUTHORIZATION=Bearer ", ""),
+            ),
+            (
+                "Authorization = Bearer abc",
+                con_valor_tapado("Authorization = Bearer ", ""),
+            ),
+            // `curl -v`: hasta el final de la línea, sin el `\r`.
+            (
+                "> Authorization: Bearer abc\r\n< HTTP/1.1 200 OK\r\n",
+                con_valor_tapado("> Authorization: Bearer ", "\r\n< HTTP/1.1 200 OK\r\n"),
+            ),
+            // Los espacios del final no son la credencial.
+            (
+                "Authorization: Bearer abc   \nsiguiente",
+                con_valor_tapado("Authorization: Bearer ", "   \nsiguiente"),
+            ),
+        ]);
+    }
+
+    #[test]
+    fn la_credencial_llega_hasta_la_comilla_de_la_cabecera_o_el_final_de_la_linea() {
+        tapa_una_vez(&[
+            (
+                "curl -H 'Authorization: Bearer abc' https://ejemplo.org/api",
+                con_valor_tapado("curl -H 'Authorization: Bearer ", "' https://ejemplo.org/api"),
+            ),
+            (
+                r#"curl -H "Authorization: Bearer abc" https://ejemplo.org/api"#,
+                con_valor_tapado(
+                    r#"curl -H "Authorization: Bearer "#,
+                    r#"" https://ejemplo.org/api"#,
+                ),
+            ),
+            // Una comilla doble escapada no cierra la cabecera.
+            (
+                r#"curl -H "Authorization: Digest response=\"abc\"" https://ejemplo.org"#,
+                con_valor_tapado(
+                    r#"curl -H "Authorization: Digest "#,
+                    r#"" https://ejemplo.org"#,
+                ),
+            ),
+            // JSON: lo de dentro de las comillas de la credencial.
+            (
+                r#"{"Authorization": "Bearer abc", "Accept": "application/json"}"#,
+                con_valor_tapado(
+                    r#"{"Authorization": "Bearer "#,
+                    r#"", "Accept": "application/json"}"#,
+                ),
+            ),
+            (
+                r#"{"authorization":"abc123"}"#,
+                con_valor_tapado(r#"{"authorization":""#, r#""}"#),
+            ),
+            // `docker inspect`: hasta la comilla que abre la variable.
+            (
+                r#"            "HTTP_AUTHORIZATION=Bearer abc","#,
+                con_valor_tapado(r#"            "HTTP_AUTHORIZATION=Bearer "#, r#"","#),
+            ),
+            // YAML con el nombre entre comillas: hasta el final de la línea.
+            (
+                "'Authorization': Bearer abc def\nsiguiente: 1",
+                con_valor_tapado("'Authorization': Bearer ", "\nsiguiente: 1"),
+            ),
+            // En `ps` no quedan comillas: hasta el final de la línea, aunque se
+            // lleve la URL (falso positivo aceptado antes que dejar el token).
+            (
+                "usuario 4244 curl -H Authorization: Bearer abc https://ejemplo.org/api\nusuario 4245 sleep 60",
+                con_valor_tapado(
+                    "usuario 4244 curl -H Authorization: Bearer ",
+                    "\nusuario 4245 sleep 60",
+                ),
+            ),
+        ]);
+    }
+
+    #[test]
+    fn la_cabecera_no_deja_el_token_ni_lo_cuenta_dos_veces() {
+        let github = junta(&["gh", "p_", &alfanum(40)]);
+        let jwt = junta(&[
+            "ey",
+            "J",
+            &alfanum(17),
+            ".",
+            &alfanum(30),
+            ".",
+            &base64url(43),
+        ]);
+        for (entrada, esperado) in [
+            // El token ya tapado por su familia se queda con su marca.
+            (
+                format!("curl -H 'Authorization: token {github}' https://ejemplo.org"),
+                format!("curl -H 'Authorization: token {MARCA_GITHUB}' https://ejemplo.org"),
+            ),
+            (
+                format!("Authorization: {github}"),
+                format!("Authorization: {MARCA_GITHUB}"),
+            ),
+            (
+                format!("Authorization: Bearer {jwt}"),
+                format!("Authorization: Bearer {MARCA_JWT}"),
+            ),
+            // Con algo pegado al token: todo, sin contarlo otra vez.
+            (
+                format!("Authorization: Bearer x{github}"),
+                format!("Authorization: Bearer {MARCA_VALOR}"),
+            ),
+            // La prueba de la puerta (`agentes_servidor`): la URL sigue a la vista.
+            (
+                format!("curl -H 'Authorization: {github}' https://ejemplo.org/x"),
+                format!("curl -H 'Authorization: {MARCA_GITHUB}' https://ejemplo.org/x"),
+            ),
+        ] {
+            let r = tapar(&entrada);
+            assert_eq!(r.texto, esperado, "{entrada:?}");
+            assert_eq!(r.tapados, 1, "{entrada:?}");
+        }
+    }
+
+    #[test]
+    fn no_tapa_las_cabeceras_sin_credencial_ni_lo_que_no_es_la_cabecera() {
+        for texto in [
+            "Authorization:",
+            "Authorization: ",
+            "Authorization:\nsiguiente",
+            "Authorization: \r\n",
+            "Authorization: Bearer",
+            "Authorization: Bearer \n",
+            "Authorization: none",
+            "authorization: required",
+            "Authorization: \"\"",
+            "Authorization: ⟦tapado: valor sensible⟧",
+            "Authorization: Bearer ⟦tapado: valor sensible⟧",
+            "curl -H 'Authorization: Bearer ⟦tapado: valor sensible⟧' https://ejemplo.org",
+            // No es la cabecera.
+            "Authorization failed for usuario",
+            "authorization header missing",
+            "authorizations: 3",
+            "Authorization-Info: nextnonce=n0",
+            "WWW-Authenticate: Bearer realm=\"ejemplo\"",
+        ] {
+            no_tapa(texto);
+        }
+        // Falso positivo aceptado: lo que sigue a `authorization:` en un log.
+        let r = tapar("nivel=info authorization: denied path=/x");
+        assert_eq!(r.texto, con_valor_tapado("nivel=info authorization: ", ""));
+    }
+
+    #[test]
+    fn tapa_los_valores_de_password_passwd_y_token_y_conserva_la_opcion() {
+        tapa_una_vez(&[
+            ("--password=x1y2z3", con_valor_tapado("--password=", "")),
+            ("--password x1y2z3", con_valor_tapado("--password ", "")),
+            ("--passwd x1y2z3", con_valor_tapado("--passwd ", "")),
+            ("--passwd=x1y2z3", con_valor_tapado("--passwd=", "")),
+            ("--token abc", con_valor_tapado("--token ", "")),
+            ("--token=abc", con_valor_tapado("--token=", "")),
+            ("--TOKEN abc", con_valor_tapado("--TOKEN ", "")),
+            ("--Password abc", con_valor_tapado("--Password ", "")),
+            ("--password\tx1", con_valor_tapado("--password\t", "")),
+            (
+                "--password   x1y2z3 --port 5432",
+                con_valor_tapado("--password   ", " --port 5432"),
+            ),
+            // Entre comillas: enteras.
+            (
+                "--password 'x y z' --port 1",
+                con_valor_tapado("--password ", " --port 1"),
+            ),
+            (
+                "--password=\"x y\" resto",
+                con_valor_tapado("--password=", " resto"),
+            ),
+            // En una línea de órdenes, la coma y el punto y coma son del valor.
+            (
+                "--password=a,b;c resto",
+                con_valor_tapado("--password=", " resto"),
+            ),
+            ("--token abc,def", con_valor_tapado("--token ", "")),
+            // Un valor que empieza por un guion solo también es un valor.
+            ("--password -Xy7", con_valor_tapado("--password ", "")),
+            // Tras una opción que no lleva valor, la siguiente sí se tapa.
+            (
+                "--token --password secreto",
+                con_valor_tapado("--token --password ", ""),
+            ),
+            // Listas de JSON y de Python, y la opción entre comillas.
+            (
+                r#"["/usr/bin/app", "--password", "x1y2z3", "--port", "1"]"#,
+                con_valor_tapado(r#"["/usr/bin/app", "--password", "#, r#", "--port", "1"]"#),
+            ),
+            ("['--token', 'abc']", con_valor_tapado("['--token', ", "]")),
+            // En una cadena JSON, la comilla de cierre se va con el valor (como
+            // en los pares de `docker inspect`).
+            (
+                r#""Cmd": ["app", "--password=x1y2z3"]"#,
+                con_valor_tapado(r#""Cmd": ["app", "--password="#, ""),
+            ),
+            (
+                r#"["--token=abc", "--port"]"#,
+                con_valor_tapado(r#"["--token="#, r#" "--port"]"#),
+            ),
+            // `systemctl show`: la línea de órdenes del servicio.
+            (
+                "ExecStart={ path=/usr/bin/app ; argv[]=/usr/bin/app --token abc ; ignore_errors=no }",
+                con_valor_tapado(
+                    "ExecStart={ path=/usr/bin/app ; argv[]=/usr/bin/app --token ",
+                    " ; ignore_errors=no }",
+                ),
+            ),
+        ]);
+    }
+
+    #[test]
+    fn no_tapa_las_opciones_parecidas_ni_la_opcion_siguiente() {
+        for texto in [
+            "--password-file /run/secrets/db",
+            "--token-ttl 3600",
+            "--passwords x",
+            "--tokens 3",
+            "x--token abc",
+            "--password",
+            "--password ",
+            "--password\nsiguiente",
+            "--password --host db",
+            "--password ''",
+            "--token \"\"",
+            "--password=⟦tapado: valor sensible⟧",
+            "--password ⟦tapado: valor sensible⟧ fin",
+        ] {
+            no_tapa(texto);
+        }
+        // Con `=`, `--password-file` y `--token-ttl` los tapa la regla de los
+        // pares (falso positivo aceptado, como `TOKEN_FILE=/etc/x`).
+        let r = tapar("--password-file=/run/secrets/db");
+        assert_eq!(r.texto, con_valor_tapado("--password-file=", ""));
+        let r = tapar("--token-ttl=3600");
+        assert_eq!(r.texto, con_valor_tapado("--token-ttl=", ""));
+    }
+
+    #[test]
+    fn la_salida_de_ps_aux_llega_tapada_y_cuenta_en_tapados() {
+        // El criterio de aceptación del cierre (D504): con `=` ya se tapaba por la
+        // regla de los pares; con espacio y en la cabecera, no.
+        let ps = "USER         PID %CPU %MEM    VSZ   RSS TTY      STAT START   TIME COMMAND\n\
+                  root           1  0.0  0.1 167812 11520 ?        Ss   10:00   0:02 /sbin/init\n\
+                  usuario     4242  0.3  1.2 812345 98765 ?        Sl   10:01   0:12 /usr/bin/app --user=usuario --password=x1y2z3 --port 5432\n\
+                  usuario     4243  0.0  0.4  51234  4321 ?        S    10:02   0:00 mysqldump --passwd x1y2z3 --host 192.0.2.10 basedatos\n\
+                  usuario     4244  0.0  0.4  51234  4321 ?        S    10:02   0:00 curl -H Authorization: Bearer x1y2z3 https://ejemplo.org/api\n\
+                  usuario     4245  0.0  0.4  51234  4321 ?        S    10:03   0:00 vault login --token x1y2z3\n";
+        let r = tapar(ps);
+        assert!(!r.texto.contains("x1y2z3"), "{}", r.texto);
+        assert_eq!(r.tapados, 4, "{}", r.texto);
+        assert!(r.texto.contains(&format!(
+            "/usr/bin/app --user=usuario --password={MARCA_VALOR} --port 5432\n"
+        )));
+        assert!(r.texto.contains(&format!(
+            "mysqldump --passwd {MARCA_VALOR} --host 192.0.2.10 basedatos\n"
+        )));
+        assert!(r
+            .texto
+            .contains(&format!("curl -H Authorization: Bearer {MARCA_VALOR}\n")));
+        assert!(r
+            .texto
+            .contains(&format!("vault login --token {MARCA_VALOR}\n")));
+        // Y lo mismo por el camino que lleva al agente.
+        let salida = crate::agentes::salida::salida_para_agente(
+            "web-01",
+            crate::agentes::salida::Origen::Orden,
+            ps.as_bytes(),
+            64,
+        );
+        assert_eq!(salida.tapados, 4);
+        assert!(!salida.texto.contains("x1y2z3"));
+    }
+
+    #[test]
+    fn las_cabeceras_y_las_opciones_tapadas_son_idempotentes() {
+        let entrada = "curl -H 'Authorization: Bearer abc' --token t1 https://ejemplo.org\n\
+                       {\"Authorization\": \"Basic dXNlcg==\"}\n\
+                       app --password=a,b --passwd 'x y' --password-file=/x\n\
+                       > Authorization: Digest username=\"u\", response=\"r\"\r\n\
+                       authorization: abc\n";
+        let primera = tapar(entrada);
+        assert_eq!(primera.tapados, 8, "{}", primera.texto);
+        let segunda = tapar(&primera.texto);
+        assert_eq!(segunda.tapados, 0, "{}", segunda.texto);
+        assert_eq!(segunda.texto, primera.texto);
+    }
+
+    #[test]
+    fn las_cabeceras_y_las_opciones_partidas_por_el_borde_se_tapan() {
+        let secreto = cuerpo_distintivo(24);
+        let todo = format!(
+            "linea previa\ncurl -H 'Authorization: Bearer {secreto}' https://ejemplo.org\n\
+             app --password {secreto} --port 1\nps --token={secreto}\n"
+        );
+        for corte in (1..todo.len()).filter(|&c| todo.is_char_boundary(c)) {
+            let tramos = por_tramos(&todo, &[corte]);
+            let junto = unidos(&tramos);
+            sin_trozos_de(&junto, &secreto, 4);
+            assert!(junto.contains("https://ejemplo.org\n"), "corte {corte}");
+            assert!(junto.contains(" --port 1\n"), "corte {corte}");
+        }
+    }
+
     // ---------- tramos con contexto ----------
 
     /// Procesa `todo` por tramos de `cortes` (posiciones en bytes, ascendentes),
@@ -2136,6 +2763,42 @@ ExecStart=/usr/bin/web --port 8080
             ),
             ("comillas sin cerrar", "TOKEN=\"".repeat(mib8 / 7), None),
             ("eyJ con puntos", "eyJ.".repeat(mib8 / 4), Some(0)),
+            // Las cabeceras y las opciones del cierre (D504).
+            (
+                "miles de Authorization: sin salto de línea",
+                "Authorization: ".repeat(mib8 / 15),
+                Some(1),
+            ),
+            (
+                "miles de Authorization: con su credencial",
+                "Authorization: Bearer x\n".repeat(mib8 / 24),
+                Some(mib8 / 24),
+            ),
+            (
+                "miles de cabeceras entre comillas sin cerrar",
+                "'Authorization: ".repeat(mib8 / 16),
+                None,
+            ),
+            (
+                "una palabra enorme y la cabecera al final",
+                format!("{}authorization: x", "a".repeat(mib8)),
+                Some(1),
+            ),
+            (
+                "miles de --password sin valor",
+                "--password ".repeat(mib8 / 11),
+                Some(0),
+            ),
+            (
+                "miles de --token x",
+                "--token x ".repeat(mib8 / 10),
+                Some(mib8 / 10),
+            ),
+            (
+                "miles de --password con comillas sin cerrar",
+                "--password \"".repeat(mib8 / 12),
+                None,
+            ),
         ];
         std::thread::scope(|ambito| {
             let hilos: Vec<_> = casos
@@ -2208,6 +2871,13 @@ ExecStart=/usr/bin/web --port 8080
                 format!("eyJ{}.{}.", "a".repeat(mib / 2), "b".repeat(mib / 2)),
             ),
             ("unicode", "ñ🙂⟦⟧".repeat(mib / 12)),
+            ("casi authorization", "authorizatio".repeat(mib / 12)),
+            (
+                "authorization pegadas sin separador",
+                "authorization".repeat(mib / 13),
+            ),
+            ("casi --password", "--passwor".repeat(mib / 9)),
+            ("guiones y token", "-token".repeat(mib / 6)),
         ];
         for (nombre, entrada) in &casos {
             let inicio = Instant::now();

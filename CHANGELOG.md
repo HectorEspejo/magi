@@ -161,6 +161,45 @@ política completa está en [`docs/publicar.md`](docs/publicar.md).
   desplazan por columnas y renglones: los caracteres anchos (CJK, emoji) ya no
   esconden el final de lo que se aprueba, y `Ctrl+K` no aprueba si la cabecera
   tapa lo que se iba a aprobar.
+- **El bloque de `magi agentes config claude`** pone los `--env` delante de
+  `--scope user --transport stdio`, como lo acepta `claude mcp add` (antes el
+  nombre del servidor iba justo detrás de un `--env` y la orden se rechazaba), y
+  en Linux recomienda instalar el filtro seccomp del sandbox (`npm install -g
+  @anthropic-ai/sandbox-runtime`). `magi agente comprobar` mira también el
+  `ssh-agent.socket` del usuario según el sistema.
+- **Las peticiones de `magi agente` sobreviven a su proceso**: si sale con 75,
+  la petición sigue pendiente hasta que la apruebas, la rechazas o caduca, y
+  `magi agente esperar` o `cancelar` la siguen desde otro proceso con la misma
+  clave; su resultado se guarda 10 min. Las de `magi mcp` se siguen cancelando
+  al desconectarse.
+- **La puerta acusa cada petición** en cuanto la registra (con su número, antes
+  de la respuesta), y `magi mcp` la cancela si el anfitrión MCP cancela la
+  llamada: ya no queda una petición aprobable que el agente no conoce.
+- **Una petición aprobada que necesita la contraseña del llavero** sin una
+  llamada del agente en vuelo espera a su siguiente llamada (10 min como mucho)
+  en vez de fallar, y `sin_credenciales` dice qué hacer de verdad: guardar la
+  contraseña en el llavero o usar una clave.
+- **La fila de DELIBERACIONES de una aprobación de agente la cierra solo el
+  servidor**, con el resultado real aunque la ventana se desconecte; mientras no
+  lo tiene, el Registro dice «sin confirmar».
+- **Al apagarse, el servidor espera hasta 2 s a las limpiezas remotas
+  pendientes**: una escritura de agente cortada ya no deja su temporal en el
+  host.
+- **Las marcas de datos que rodean lo que lee un agente llevan un código
+  aleatorio por respuesta** (`· marca <16 cifras hexadecimales>`), también la de
+  fin: una marca copiada de otra respuesta, o escrita en un fichero, ya no
+  cierra los datos.
+- **Órdenes de lectura más estrictas**: `journalctl` sin `-i`/`--file`,
+  `-D`/`--directory`, `--root` ni `--image`, y `systemctl` sin `--root` ni
+  `--image` (cambian de dónde se lee); `ps` nunca con `-E` y solo en hosts Linux
+  (en macOS y BSD `-e` y `-E` enseñan el entorno de los procesos).
+- **El tapado cubre también las cabeceras `Authorization`** (la credencial
+  entera) **y los valores de `--password`, `--passwd` y `--token`**, también en
+  las líneas de órdenes que enseña `ps`.
+- **Un privilegio que no se pudo leer es «desconocido», nunca «sin sudo»**: en
+  las herramientas `servicios` y `accion_servicio` de los agentes, y la vista
+  Servicios avisa «privilegio desconocido» en vez de dar por hecho que el usuario
+  no puede usar sudo.
 
 ### Corregido
 
@@ -175,6 +214,16 @@ política completa está en [`docs/publicar.md`](docs/publicar.md).
   (RUSTSEC-2026-0649, 0650 y 0659: deserializar un `RawValue` desde un `Map` se
   saltaba la validación, un `Value` de una entrada no fiable podía desbordar la
   pila y un error de clave `bool` podía no ser UTF-8). Solo cambia `Cargo.lock`.
+- **Un objetivo de servicio que empieza por `-`** (una unidad, por ejemplo) se
+  rechaza ya en el núcleo, en la vista Servicios, en el móvil y en la puerta: el
+  script del host podía leerlo como una opción (defecto de la Fase 13).
+- **Sobrescribir un fichero en un host sin `posix-rename`** (Fase 8) aparta el
+  original con un nombre único (`<nombre>.magi-viejo-<id>`) y ya no borra un
+  `.magi-viejo` que no creó esa sustitución.
+- **`p521` pasa a la 0.14.1 y `ecdsa` a la 0.17.1** por RUSTSEC-2026-0662 (con
+  `ecdsa` 0.17.0, firmar de forma determinista un *prehash* largo con una clave
+  P-521 podía revelarla; MAGI firma resúmenes SHA-512 normales). Solo cambia
+  `Cargo.lock`.
 
 ## [1.6.1] - 2026-11-22
 

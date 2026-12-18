@@ -735,16 +735,8 @@ impl Banco {
         let log = log_global();
         let binarios = BinariosFalsos::nuevos();
         binarios.preparar_estado();
-        instalar(
-            &binarios.ruta().join("sudo"),
-            &include_str!("../fijos/agentes_e2e/sudo_falso")
-                .replace("@DIR@", &binarios.estado().to_string_lossy()),
-        );
-        instalar(
-            &binarios.ruta().join("journalctl"),
-            &include_str!("../fijos/agentes_e2e/journalctl_falso")
-                .replace("@DIR@", &binarios.estado().to_string_lossy()),
-        );
+        binarios.instalar_sudo_de_agentes();
+        binarios.instalar_journalctl_de_agentes();
         binarios.escribir("sudo_modo", opciones.sudo);
         binarios.escribir("sudo_clave", &contrasena_de_sudo());
         for (nombre, contenido) in &opciones.binarios {
@@ -1341,50 +1333,36 @@ impl Banco {
 
 // ------------------------------------------------------------ el llavero falso
 
-/// Un `secret-tool` de mentira: contesta a `lookup magi-host <host> magi-user
-/// <usuario>` con la contraseña que se le dé y apunta cada llamada. Es lo que
-/// ve `magi mcp` cuando el servidor le pide la contraseña de un host
-/// (`PideLlavero`): el llavero del sistema real no se consulta nunca.
+/// Un `secret-tool` de mentira (`falsos/secret-tool`, el de todas las pruebas de
+/// los agentes): contesta a `lookup magi-host <host> magi-user <usuario>` con la
+/// contraseña que se le dé y apunta cada llamada. Es lo que ve `magi mcp` cuando
+/// el servidor le pide la contraseña de un host (`PideLlavero`): el llavero del
+/// sistema real no se consulta nunca.
 pub struct LlaveroFalso {
-    dir: tempfile::TempDir,
+    binarios: BinariosFalsos,
 }
 
 impl LlaveroFalso {
     pub fn nuevo() -> LlaveroFalso {
-        let dir = tempfile::Builder::new()
-            .prefix("llavero")
-            .tempdir()
-            .expect("llavero falso");
-        std::fs::create_dir_all(dir.path().join("bin")).unwrap();
-        std::fs::create_dir_all(dir.path().join("estado")).unwrap();
-        instalar(
-            &dir.path().join("bin").join("secret-tool"),
-            &include_str!("../fijos/agentes_e2e/secret_tool_falso")
-                .replace("@DIR@", &dir.path().join("estado").to_string_lossy()),
-        );
-        LlaveroFalso { dir }
+        LlaveroFalso {
+            binarios: BinariosFalsos::llavero(),
+        }
     }
 
     /// Guarda la contraseña de un host (la de su único usuario de prueba).
     pub fn guardar(&self, host: &str, contrasena: &str) {
-        std::fs::write(
-            self.dir
-                .path()
-                .join("estado")
-                .join(format!("contrasena_{host}")),
-            contrasena,
-        )
-        .expect("contraseña del llavero falso");
+        self.binarios
+            .escribir(&format!("contrasena_{host}"), contrasena);
     }
 
     /// El `PATH` de un proceso que debe ver este llavero y lo mínimo del sistema.
     pub fn path(&self) -> String {
-        format!("{}:/usr/bin:/bin", self.dir.path().join("bin").display())
+        format!("{}:/usr/bin:/bin", self.binarios.ruta().display())
     }
 
     /// Las consultas que recibió, una por línea.
     pub fn consultas(&self) -> Vec<String> {
-        std::fs::read_to_string(self.dir.path().join("estado").join("consultas"))
+        std::fs::read_to_string(self.binarios.estado().join("consultas"))
             .unwrap_or_default()
             .lines()
             .map(str::to_string)
@@ -1552,13 +1530,4 @@ pub fn buscar_en_ficheros(dir: &Path, marcador: &str, hallados: &mut Vec<PathBuf
             _ => {}
         }
     }
-}
-
-/// Lo que hay entre las marcas de datos del host de un texto de la puerta.
-pub fn contenido_entre_marcas(texto: &str) -> String {
-    let apertura = texto.find("⟧\n").expect("marca de apertura") + "⟧\n".len();
-    let fin = texto
-        .rfind("⟦fin de los datos de")
-        .expect("marca de cierre");
-    texto[apertura..fin].to_string()
 }

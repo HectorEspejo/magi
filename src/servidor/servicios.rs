@@ -934,6 +934,12 @@ async fn privilegio_conocido(
     Ok(privilegio)
 }
 
+/// El aviso del listado de la vista cuando no se pudo leer el privilegio del
+/// host (plazo, canal o un `MAGI_PRIV=desconocido`): el listado sale con lo que
+/// se lee sin sudo y la próxima vez se vuelve a preguntar (D504).
+const AVISO_PRIVILEGIO_DESCONOCIDO: &str =
+    "privilegio desconocido: no se pudo comprobar sudo en el host (se reintenta al refrescar)";
+
 /// Lo que dice la vista cuando el script sale con `ERROR sin_privilegio`: está
 /// dirigido a la persona (la tecla `!` es de la vista). Un agente no lo recibe
 /// nunca tal cual: la puerta lo traduce con [`MENSAJE_SIN_PRIVILEGIO`].
@@ -1048,6 +1054,13 @@ async fn listar(
                 listado
                     .avisos
                     .push("lista incompleta: la salida del host pasó de 2 MiB".to_string());
+            }
+            if !privilegio_averiguado {
+                // El `MAGI_PRIV` de este listado es solo el eco de la pista por
+                // defecto: la vista lo dice «desconocido», nunca «sin sudo» (D504).
+                listado
+                    .avisos
+                    .push(AVISO_PRIVILEGIO_DESCONOCIDO.to_string());
             }
             {
                 let mut estado_bloqueado = estado.lock().await;

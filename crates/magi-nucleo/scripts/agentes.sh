@@ -29,6 +29,13 @@
 #       orden: 124 si venció el plazo (137 si hubo que matarla), 127 si no
 #       existe. Qué órdenes se pueden ejecutar lo decide MAGI antes de mandarla
 #       (src/agentes/ordenes_lectura.rs), no este script.
+#   ejecutar_linux <plazo_seg> <orden>
+#       Como «ejecutar», solo en un host Linux: lo primero, antes de validar o
+#       ejecutar nada, mira «uname -s» (con su plazo, 10 s) y, si no dice
+#       exactamente «Linux» (o «uname» no está, falla o pasa el plazo), sale con
+#       91 sin ejecutar nada. Es la de las órdenes de lectura que solo valen en
+#       Linux, como «ps» (en macOS y BSD, «-e» o «-E» enseñan el entorno de los
+#       procesos; D504).
 #   logs unidad <nombre> <líneas> <desde|->
 #       Las últimas <líneas> del diario de la unidad (journalctl, sin seguir),
 #       desde hace <desde> (N seguido de s, m, h o d; «-» = sin límite de fecha).
@@ -169,11 +176,13 @@
 # destino cambió desde que MAGI lo leyó (su SHA-256 ya no es el del original, o
 # existe y no debía): nada se puso en su sitio; 88 (escribir) el directorio del
 # destino ya no es el real (un componente de la ruta es ahora un enlace) o el
-# destino es un enlace: nada se puso en su sitio; 124 una comprobación previa
+# destino es un enlace: nada se puso en su sitio; 91 (ejecutar_linux) el host no
+# es Linux, o no se pudo saber: no se ejecutó nada; 124 una comprobación previa
 # pasó su plazo; 143 (las de sudo) el canal se cerró (MAGI cortó la petición o
-# pasó su plazo) y el script se paró sin seguir. Los de «ejecutar» y
-# «ejecutar_sudo» son los de la orden (salvo el 81 y el 86 con su marca, en
-# «ejecutar_sudo»).
+# pasó su plazo) y el script se paró sin seguir. Los de «ejecutar»,
+# «ejecutar_linux» y «ejecutar_sudo» son los de la orden (salvo el 91 de
+# «ejecutar_linux», que sale antes de ejecutarla, y el 81 y el 86 con su marca,
+# en «ejecutar_sudo»).
 #
 # Solo «permission denied» (o equivalente) es un problema de permisos: un motor
 # que no contesta, un plazo o un error raro nunca mandan a pedir permisos ni la
@@ -212,6 +221,8 @@ SALIDA_SIN_HASH=85
 # «ejecutar_sudo» con contraseña, con su número escrito dentro.
 SALIDA_CAMBIADO=87
 SALIDA_DESTINO_MOVIDO=88
+# El de SALIDA_NO_ES_LINUX en src/servidor/puerta_exec.rs.
+SALIDA_NO_ES_LINUX=91
 SALIDA_PLAZO=124
 
 # Plazo de la lectura de un log, y de cada comprobación previa, en el host. Y el
@@ -230,7 +241,7 @@ rechazar() {
 }
 
 uso() {
-    rechazar 'ejecutar|ejecutar_sudo|logs|sudo_n|sudo_validar|escribible|escribir [argumentos]'
+    rechazar 'ejecutar|ejecutar_linux|ejecutar_sudo|logs|sudo_n|sudo_validar|escribible|escribir [argumentos]'
 }
 
 # numero_valido <texto> <mínimo> <máximo>: solo dígitos, sin ceros a la
@@ -731,6 +742,16 @@ hacer_ejecutar() {
     esac
 }
 
+# ejecutar_linux <plazo> <orden>: «ejecutar», solo si el host es Linux (D504).
+# Lo primero, «uname -s» con su plazo: si no dice exactamente «Linux», o uname
+# no está, falla o pasa el plazo, sale con 91 sin validar ni ejecutar nada (un
+# fallo al preguntar no se toma por Linux).
+hacer_ejecutar_linux() {
+    sistema=$(con_plazo "$PLAZO_COMPROBACION" uname -s 2>/dev/null) || exit "$SALIDA_NO_ES_LINUX"
+    [ "$sistema" = Linux ] || exit "$SALIDA_NO_ES_LINUX"
+    hacer_ejecutar "$1" "$2"
+}
+
 # ejecutar_sudo <plazo> <orden> [<argumento>…]: la orden y sus argumentos van
 # tal cual a sudo (nunca por un shell), siempre con la entrada estándar en
 # /dev/null: la contraseña nunca llega a la orden. Con contraseña, por el
@@ -1182,6 +1203,9 @@ SUBORDEN=${1:-}
 case "$SUBORDEN:$#" in
     ejecutar:3)
         hacer_ejecutar "$2" "$3"
+        ;;
+    ejecutar_linux:3)
+        hacer_ejecutar_linux "$2" "$3"
         ;;
     logs:5)
         [ "$2" = unidad ] || rechazar 'logs unidad <nombre> <líneas> <desde|->'

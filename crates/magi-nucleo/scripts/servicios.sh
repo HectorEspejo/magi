@@ -6,7 +6,7 @@
 # canal.
 #
 # Salida (la lee crates/magi-nucleo/src/servicios/lectura.rs):
-#   privilegio → MAGI_UID=<uid>, MAGI_PRIV=<privilegio>, MAGI_FIN
+#   privilegio → MAGI_UID=<uid>, MAGI_PRIV=<privilegio>|desconocido, MAGI_FIN
 #   sudo       → MAGI_SUDO=ok|rechazada|sin_sudo, MAGI_FIN
 #   listar     → MAGI_PRIV, MAGI_SYSTEMD=<versión>|no, MAGI_DIARIO, MAGI_RELOJ,
 #                MAGI_BLOQUE servicio|timer … MAGI_FIN_BLOQUE, MAGI_MOTOR,
@@ -43,9 +43,10 @@ esac
 IFS= read -r CLAVE || CLAVE=
 
 # --------------------------------------------------------------- validación
+# Con «-» delante sería una opción (D504).
 es_unidad() {
   case $1 in
-    ''|*[!A-Za-z0-9@._-]*) return 1 ;;
+    ''|-*|*[!A-Za-z0-9@._-]*) return 1 ;;
   esac
   [ "${#1}" -le 256 ] || return 1
   case $1 in
@@ -314,6 +315,7 @@ sub_privilegio() {
     printf 'MAGI_UID=%s\nMAGI_PRIV=root\nMAGI_FIN\n' "$uid"
     return
   fi
+  # Lo que no se reconoce (plazo, PAM…) es «desconocido», nunca «sin_sudo» (D504).
   efectivo=sin_sudo
   if command -v sudo >/dev/null 2>&1; then
     err=$(timeout 5 sudo -n -v 2>&1 >/dev/null)
@@ -323,7 +325,10 @@ sub_privilegio() {
     else
       case $err in
         *"password is required"*) efectivo=sudo_con_clave ;;
-        *) efectivo=sin_sudo ;;
+        *"not in the sudoers"*|*"not allowed to"*|*"may not run sudo"*|*"is not allowed"*)
+          efectivo=sin_sudo
+          ;;
+        *) efectivo=desconocido ;;
       esac
     fi
   fi

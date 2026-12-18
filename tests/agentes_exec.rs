@@ -29,6 +29,7 @@ use magi::agentes::claves;
 use magi::agentes::protocolo::{
     ClientePuerta, CodigoError, MensajePuertaCliente, MensajePuertaServidor, VERSION_PUERTA,
 };
+use magi::agentes::salida::bloques_de_datos;
 use magi::almacen::agentes::{DestinoPermiso, NivelAgente};
 use magi::config::Rutas;
 use magi::modelo::{DatosHost, IdentidadRef};
@@ -152,44 +153,6 @@ fn sembrar_agente(rutas: &Rutas, nivel: NivelAgente, hosts: &[i64]) -> String {
 
 // ----------------------------------------------------------- el banco
 
-/// Un journalctl falso para la puerta: graba sus llamadas y se porta según los
-/// marcadores del directorio de estado (`@DIR@` lo pone el banco).
-const JOURNALCTL_FALSO: &str = r#"#!/bin/sh
-ESTADO="@DIR@"
-printf 'journalctl %s\n' "$*" >> "$ESTADO/llamadas"
-if [ -f "$ESTADO/journal_sin_permiso" ] && [ "$MAGI_SUDO_FAKE" != si ]; then
-  echo "No journal files were opened due to insufficient permissions." >&2
-  exit 1
-fi
-case "$*" in
-  *"-n 0"*) exit 0 ;;
-esac
-if [ -f "$ESTADO/journal_cuelga" ]; then
-  echo $$ > "$ESTADO/pid_journalctl"
-  exec sleep 300
-fi
-if [ -f "$ESTADO/journal_enorme" ]; then
-  yes 0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz | head -c 6291456
-  exit 0
-fi
-if [ -f "$ESTADO/journal_texto" ]; then
-  cat "$ESTADO/journal_texto"
-  exit 0
-fi
-unidad=
-anterior=
-for argumento in "$@"; do
-  if [ "$anterior" = "-u" ]; then
-    unidad=$argumento
-  fi
-  anterior=$argumento
-done
-if [ -f "$ESTADO/journal_salida/$unidad" ]; then
-  cat "$ESTADO/journal_salida/$unidad"
-fi
-exit 0
-"#;
-
 /// Una orden de la tabla de lectura que «no existe» en el host: sale con 127.
 const NPROC_AUSENTE: &str = "#!/bin/sh\necho 'nproc: orden no encontrada' >&2\nexit 127\n";
 
@@ -229,10 +192,7 @@ impl Banco {
     async fn con(opciones: OpcionesBanco) -> Banco {
         let binarios = BinariosFalsos::nuevos();
         binarios.preparar_estado();
-        instalar(
-            &binarios.ruta().join("journalctl"),
-            &JOURNALCTL_FALSO.replace("@DIR@", &binarios.estado().to_string_lossy()),
-        );
+        binarios.instalar_journalctl_de_agentes();
         instalar(&binarios.ruta().join("nproc"), NPROC_AUSENTE);
         let config = opciones.tope_salida_kib.map(|tope| {
             let mut config = magi::config::Config::default();
@@ -464,11 +424,24 @@ async fn ejecutar_uname_id_y_df_dan_su_salida_real_con_codigo_0() {
         assert_eq!(datos["codigo"], codigo.expect("código"), "{orden}");
         assert_eq!(datos["truncado"], false, "{orden}");
         let salida = datos["salida"].as_str().expect("salida");
+        // Un solo bloque, con el mismo nonce en la apertura y en el fin (D504).
+        let bloques = bloques_de_datos(salida);
+        assert_eq!(bloques.len(), 1, "{orden}: {salida}");
         assert!(
-            salida.contains("⟦datos de prueba-1: salida de la orden"),
+            bloques[0]
+                .apertura
+                .starts_with("⟦datos de prueba-1: salida de la orden"),
             "{orden}"
         );
-        assert!(salida.contains("⟦fin de los datos de prueba-1⟧"), "{orden}");
+        assert_eq!(
+            bloques[0].cierre,
+            format!(
+                "⟦fin de los datos de prueba-1 · marca {}⟧",
+                bloques[0].marca
+            ),
+            "{orden}"
+        );
+        assert!(salida.ends_with(bloques[0].cierre), "{orden}");
         assert!(texto.contains("la orden terminó con código"), "{texto}");
         assert!(datos["duracion_ms"].is_u64(), "{orden}");
     }
@@ -2244,4 +2217,121 @@ fn sin_timeout_lo_que_acaba_a_tiempo_da_su_codigo_y_su_salida_de_siempre() {
         &path,
     );
     assert_eq!(salida.codigo, 69, "{}", salida.stderr);
+}
+
+// ---- Cierre de la F18, D504: ps solo en Linux (pista D3)
+
+/// Un `uname` falso que dice que el host es un macOS (y apunta su llamada).
+const UNAME_DARWIN_D504: &str =
+    "#!/bin/sh\nprintf 'uname %s\\n' \"$*\" >> \"@DIR@/llamadas\"\necho Darwin\n";
+
+/// Un `ps` falso que apunta su llamada: así se sabe si llegó a correr.
+const PS_FALSO_D504: &str = "#!/bin/sh\nprintf 'ps %s\\n' \"$*\" >> \"@DIR@/llamadas\"\n\
+printf 'USER PID %%CPU COMMAND\\nusuario1 1 0.0 init\\n'\n";
+
+/// Instala en el directorio de binarios del host de prueba un falso con `@DIR@`
+/// sustituido por su directorio de estado.
+fn instalar_falso_d504(banco: &Banco, nombre: &str, guion: &str) {
+    let estado = banco.binarios.estado().to_string_lossy().to_string();
+    instalar(
+        &banco.binarios.ruta().join(nombre),
+        &guion.replace("@DIR@", &estado),
+    );
+}
+
+/// ¿Corrió el `ps` falso? (Las líneas que apunta empiezan por «ps ».)
+fn corrio_ps_d504(llamadas: &str) -> bool {
+    llamadas.lines().any(|linea| linea.starts_with("ps "))
+}
+
+#[tokio::test]
+async fn ps_en_un_host_que_no_es_linux_da_nivel_insuficiente_sin_ejecutarse() {
+    let mut banco = Banco::nuevo().await;
+    instalar_falso_d504(&banco, "ps", PS_FALSO_D504);
+    instalar_falso_d504(&banco, "uname", UNAME_DARWIN_D504);
+    let respuesta = banco.ejecutar("ps aux").await;
+    banco.sin_datos_del_inventario(&respuesta);
+    let (codigo, mensaje) = como_error(respuesta);
+    assert_eq!(codigo, CodigoError::NivelInsuficiente, "{mensaje}");
+    assert!(
+        mensaje.contains("ps solo se admite como orden de lectura en hosts Linux"),
+        "{mensaje}"
+    );
+    assert!(mensaje.contains("entorno de los procesos"), "{mensaje}");
+    let llamadas = banco.llamadas();
+    assert!(!corrio_ps_d504(&llamadas), "ps no debía correr: {llamadas}");
+    assert!(
+        llamadas.lines().any(|linea| linea.starts_with("uname")),
+        "el script debía mirar el sistema con uname: {llamadas}"
+    );
+    // Las demás órdenes de lectura no miran el sistema: siguen corriendo.
+    let (texto, datos, codigo) = como_resultado(banco.ejecutar("id").await);
+    assert_eq!(codigo, Some(0), "{texto}");
+    assert!(
+        datos["salida"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("uid="),
+        "{datos}"
+    );
+}
+
+#[tokio::test]
+async fn ps_en_un_host_linux_corre() {
+    if !cfg!(target_os = "linux") {
+        // El host de prueba es esta misma máquina: con el uname de verdad, solo
+        // en Linux es un host Linux.
+        return;
+    }
+    let mut banco = Banco::nuevo().await;
+    instalar_falso_d504(&banco, "ps", PS_FALSO_D504);
+    let (texto, datos, codigo) = como_resultado(banco.ejecutar("ps aux").await);
+    assert_eq!(codigo, Some(0), "{texto}");
+    let salida = datos["salida"].as_str().unwrap_or_default();
+    assert!(salida.contains("USER PID"), "{salida}");
+    let llamadas = banco.llamadas();
+    assert!(
+        llamadas.lines().any(|linea| linea == "ps aux"),
+        "ps debía correr con sus argumentos: {llamadas}"
+    );
+}
+
+// D504 también: un privilegio que no se pudo leer es «desconocido» (pista D3).
+
+/// Un sudo que falla de una forma que `servicios.sh` no reconoce (ni «no está en
+/// sudoers» ni «hace falta contraseña»).
+const SUDO_RARO_D504: &str = "#!/bin/sh\nprintf 'sudo %s\\n' \"$*\" >> \"@DIR@/llamadas\"\n\
+echo 'sudo: PAM account management error: Authentication service cannot retrieve authentication info' >&2\n\
+exit 1\n";
+
+#[tokio::test]
+async fn servicios_con_un_privilegio_que_no_se_pudo_leer_dice_desconocido() {
+    let mut banco = Banco::nuevo().await;
+    instalar_falso_d504(&banco, "sudo", SUDO_RARO_D504);
+    let (texto, datos) = como_servicios(banco.servicios().await);
+    assert_eq!(datos["privilegio"], "desconocido", "{datos}");
+    assert!(
+        texto.contains("privilegio en el host: desconocido"),
+        "{texto}"
+    );
+    assert!(!texto.contains("sin sudo"), "{texto}");
+    // El listado sale igual con lo que se lee sin sudo.
+    assert!(texto.contains("unidades ("), "{texto}");
+    // No se guarda: la siguiente vez se vuelve a preguntar al host.
+    let antes = banco
+        .llamadas()
+        .lines()
+        .filter(|linea| linea.starts_with("sudo -n -v"))
+        .count();
+    let (_, datos) = como_servicios(banco.servicios().await);
+    assert_eq!(datos["privilegio"], "desconocido", "{datos}");
+    let despues = banco
+        .llamadas()
+        .lines()
+        .filter(|linea| linea.starts_with("sudo -n -v"))
+        .count();
+    assert!(
+        despues > antes,
+        "el privilegio desconocido no debía quedar guardado ({antes} → {despues})"
+    );
 }

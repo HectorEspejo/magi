@@ -36,20 +36,38 @@ fn campo<'a>(linea: &'a str, prefijo: &str) -> Option<&'a str> {
     linea.strip_prefix(prefijo)
 }
 
+/// Lo que escribe `servicios.sh privilegio` cuando no sabe si el usuario puede
+/// usar sudo (el plazo de `sudo -n -v` vencido o un fallo que no reconoce).
+pub const PRIVILEGIO_DESCONOCIDO: &str = "desconocido";
+
+/// El mensaje de [`privilegio`] cuando el host dice [`PRIVILEGIO_DESCONOCIDO`].
+pub const MENSAJE_PRIVILEGIO_DESCONOCIDO: &str =
+    "privilegio desconocido: el host no pudo comprobar si el usuario puede usar sudo";
+
 /// Privilegio y uid del host a partir de la salida de `privilegio`
 /// (`MAGI_UID=`, `MAGI_PRIV=`).
+///
+/// `MAGI_PRIV=desconocido` es un error, no un [`Privilegio`] (D504): así nadie
+/// lo guarda como `sin_sudo` ni lo usa como pista. Quien llama lo dice como
+/// «desconocido» y lo vuelve a preguntar la próxima vez.
 pub fn privilegio(salida: &str) -> Result<(u32, Privilegio), ErrorLectura> {
     let mut uid = None;
     let mut privilegio = None;
+    let mut desconocido = false;
     for linea in salida.lines() {
         let linea = linea.trim_end_matches('\r');
         if let Some(valor) = campo(linea, "MAGI_UID=") {
             uid = valor.trim().parse::<u32>().ok();
         } else if let Some(valor) = campo(linea, "MAGI_PRIV=") {
-            privilegio = Privilegio::desde_texto(valor.trim());
+            let valor = valor.trim();
+            desconocido = valor == PRIVILEGIO_DESCONOCIDO;
+            privilegio = Privilegio::desde_texto(valor);
         }
     }
     let uid = uid.ok_or_else(|| ErrorLectura("falta MAGI_UID o no es un número".to_string()))?;
+    if desconocido {
+        return Err(ErrorLectura(MENSAJE_PRIVILEGIO_DESCONOCIDO.to_string()));
+    }
     let privilegio =
         privilegio.ok_or_else(|| ErrorLectura("falta MAGI_PRIV o no es válido".to_string()))?;
     Ok((uid, privilegio))

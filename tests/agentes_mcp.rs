@@ -12,6 +12,9 @@
 #[path = "fijos/puerta_falsa/mod.rs"]
 mod puerta_falsa;
 
+#[path = "../crates/magi-nucleo/tests/fijos/servicios/binarios.rs"]
+mod binarios;
+
 use std::collections::BTreeSet;
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -25,6 +28,8 @@ use magi::agentes::protocolo::{
     CodigoError, EstadoPeticion, MensajePuertaCliente, MensajePuertaServidor,
 };
 
+#[cfg(target_os = "linux")]
+use binarios::BinariosFalsos;
 use puerta_falsa::{
     bienvenida, error, id_de, mudo, rechazo, resultado, Disposicion, Entorno, Manejador,
     PuertaFalsa, Reaccion, CLAVE,
@@ -1142,34 +1147,14 @@ fn una_orden_cortada_por_magi_es_un_error_con_fallo_remoto() {
 
 // ------------------------------------ PideLlavero acotado (llavero falso)
 
-/// Un `secret-tool` de mentira: apunta cuántos hay vivos a la vez y qué
-/// entorno tuvo, y tarda un segundo.
-#[cfg(target_os = "linux")]
-fn secret_tool_falso(carpeta: &std::path::Path) {
-    use std::os::unix::fs::PermissionsExt as _;
-    let ruta = carpeta.join("secret-tool");
-    std::fs::write(
-        &ruta,
-        "#!/bin/sh\n\
-         d=$(dirname \"$0\")\n\
-         : > \"$d/vivo.$$\"\n\
-         n=$(ls \"$d\" | grep -c '^vivo[.]')\n\
-         echo \"$n\" >> \"$d/conteo\"\n\
-         env > \"$d/entorno.$$\"\n\
-         sleep 1\n\
-         rm -f \"$d/vivo.$$\"\n\
-         exit 1\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&ruta, std::fs::Permissions::from_mode(0o755)).unwrap();
-}
-
 #[cfg(target_os = "linux")]
 #[test]
 fn tres_mil_peticiones_de_llavero_no_dejan_mas_de_dos_procesos_y_no_heredan_la_clave() {
     let entorno = Entorno::nuevo();
-    let falsos = tempfile::Builder::new().prefix("mst").tempdir().unwrap();
-    secret_tool_falso(falsos.path());
+    // El `secret-tool` falso de las pruebas de los agentes, que tarda un
+    // segundo: apunta cuántos hay vivos a la vez y qué entorno tuvo.
+    let llavero = BinariosFalsos::llavero();
+    llavero.escribir("espera", "1");
     let manejador: Manejador = Arc::new(|mensaje| match mensaje {
         MensajePuertaCliente::Hosts { id } => {
             let mut reacciones: Vec<Reaccion> = (0..3000u64)
@@ -1192,7 +1177,10 @@ fn tres_mil_peticiones_de_llavero_no_dejan_mas_de_dos_procesos_y_no_heredan_la_c
     });
     let puerta = PuertaFalsa::arrancar(&entorno, bienvenida(), manejador);
     let mut comando = entorno.comando(&["mcp"], Some(CLAVE));
-    comando.env("PATH", format!("{}:/usr/bin:/bin", falsos.path().display()));
+    comando.env(
+        "PATH",
+        format!("{}:/usr/bin:/bin", llavero.ruta().display()),
+    );
     let mut mcp = ProcesoMcp::arrancar_con_comando(comando, Some(CLAVE));
     let llamada = mcp.herramienta("hosts", json!({}));
     assert_eq!(llamada["isError"], false, "{llamada}");
@@ -1216,7 +1204,7 @@ fn tres_mil_peticiones_de_llavero_no_dejan_mas_de_dos_procesos_y_no_heredan_la_c
     }
     // Y se espera a que acaben los procesos que hubiera.
     let vivos = || {
-        std::fs::read_dir(falsos.path())
+        std::fs::read_dir(llavero.estado())
             .unwrap()
             .flatten()
             .filter(|e| e.file_name().to_string_lossy().starts_with("vivo."))
@@ -1226,7 +1214,7 @@ fn tres_mil_peticiones_de_llavero_no_dejan_mas_de_dos_procesos_y_no_heredan_la_c
         assert!(Instant::now() < limite, "siguen {} procesos", vivos());
         std::thread::sleep(Duration::from_millis(50));
     }
-    let conteo = std::fs::read_to_string(falsos.path().join("conteo")).unwrap_or_default();
+    let conteo = std::fs::read_to_string(llavero.estado().join("conteo")).unwrap_or_default();
     let simultaneos: Vec<usize> = conteo
         .lines()
         .filter_map(|l| l.trim().parse().ok())
@@ -1244,7 +1232,7 @@ fn tres_mil_peticiones_de_llavero_no_dejan_mas_de_dos_procesos_y_no_heredan_la_c
 
     // Ningún proceso del llavero heredó la clave del agente.
     let mut revisados = 0;
-    for entrada in std::fs::read_dir(falsos.path()).unwrap().flatten() {
+    for entrada in std::fs::read_dir(llavero.estado()).unwrap().flatten() {
         if entrada
             .file_name()
             .to_string_lossy()

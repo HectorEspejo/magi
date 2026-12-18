@@ -75,18 +75,29 @@ impl From<super::validadores::Comprobacion> for Comprobacion {
 }
 
 /// ¿Es un nombre de unidad válido para acciones? `[A-Za-z0-9@._-]+`,
-/// hasta 256 caracteres, acabado en `.service` o `.timer` (§7.11).
+/// hasta 256 caracteres, acabado en `.service` o `.timer` (§7.11), y nunca
+/// empezando por `-`.
+///
+/// El nombre llega a `systemctl` y a `journalctl` como un argumento, y uno que
+/// empiece por `-` sería una opción (`-H.service` es «`-H` con el host
+/// `.service`»). Ninguna unidad ni timer legítimos se llaman así (D504: la
+/// vista Servicios, el móvil y la puerta lo admitían hasta la Fase 18).
 pub fn nombre_unidad_valido(nombre: &str) -> bool {
-    if nombre.is_empty() || nombre.len() > limites::MAX_NOMBRE {
-        return false;
-    }
-    if !nombre
-        .bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'@' | b'.' | b'_' | b'-'))
-    {
+    if !caracteres_de_unidad_validos(nombre) {
         return false;
     }
     nombre.ends_with(".service") || nombre.ends_with(".timer")
+}
+
+/// Lo común de los nombres de unidad: 1 a 256 bytes de `[A-Za-z0-9@._-]` y sin
+/// `-` al principio (sería una opción para `systemctl`).
+fn caracteres_de_unidad_validos(nombre: &str) -> bool {
+    !nombre.is_empty()
+        && nombre.len() <= limites::MAX_NOMBRE
+        && !nombre.starts_with('-')
+        && nombre
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'@' | b'.' | b'_' | b'-'))
 }
 
 /// ¿Es un nombre de contenedor válido? Id hexadecimal de 12 a 64 caracteres o
@@ -129,13 +140,11 @@ pub fn nombre_proyecto_valido(nombre: &str) -> bool {
 }
 
 /// ¿Es un nombre de unidad válido para el sondeo o para una crítica (acepta
-/// nombres que no acaban en `.service` o `.timer`, como los targets)?
+/// nombres que no acaban en `.service` o `.timer`, como los targets)? Tampoco
+/// empieza por `-`, por lo mismo que [`nombre_unidad_valido`]: así se quedan
+/// fuera `-.mount` y `-.slice`, que no se pueden pasar a `systemctl` sin `--`.
 pub fn nombre_unidad_critica_valido(nombre: &str) -> bool {
-    !nombre.is_empty()
-        && nombre.len() <= limites::MAX_NOMBRE
-        && nombre
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'@' | b'.' | b'_' | b'-'))
+    caracteres_de_unidad_validos(nombre)
 }
 
 /// Valida el objetivo completo según su tipo.
@@ -474,4 +483,66 @@ pub fn tipo_objetivo_admite_accion(tipo: TipoObjetivo) -> bool {
             | TipoObjetivo::Contenedor
             | TipoObjetivo::Proyecto
     )
+}
+
+#[cfg(test)]
+mod pruebas {
+    use super::*;
+
+    /// D504: un objetivo que empieza por `-` sería una opción para `systemctl`
+    /// o `journalctl`; el núcleo lo rechaza para la vista, el móvil y la puerta.
+    #[test]
+    fn un_objetivo_que_empieza_por_guion_no_vale() {
+        for malo in ["-H.service", "--root=x.service", "-.timer", "-x.service"] {
+            assert!(!nombre_unidad_valido(malo), "no debía valer: {malo}");
+            assert!(
+                !nombre_unidad_critica_valido(malo),
+                "no debía valer como crítica: {malo}"
+            );
+            let error = validar_objetivo(&Objetivo::unidad(malo)).expect_err("se rechaza");
+            assert!(error.contains("nombre no admitido"), "{error}");
+            let timer = Objetivo {
+                tipo: TipoObjetivo::Timer,
+                nombre: malo.to_string(),
+            };
+            assert!(validar_objetivo(&timer).is_err(), "timer {malo}");
+        }
+        // Las críticas aceptan targets, pero tampoco con «-» delante.
+        for malo in ["-.mount", "-.slice", "-H"] {
+            assert!(!nombre_unidad_critica_valido(malo), "{malo}");
+        }
+        // Un contenedor y un proyecto ya exigían letra o cifra al principio.
+        assert!(validar_objetivo(&Objetivo::contenedor("-web")).is_err());
+        assert!(validar_objetivo(&Objetivo::proyecto("-web")).is_err());
+        // El guion sigue valiendo dentro del nombre.
+        for bueno in [
+            "wg-quick@wg0.service",
+            "a-1_2@.service",
+            "copia-diaria.timer",
+        ] {
+            assert!(nombre_unidad_valido(bueno), "{bueno}");
+            assert!(
+                validar_objetivo(&Objetivo::unidad(bueno)).is_ok(),
+                "{bueno}"
+            );
+        }
+        assert!(nombre_unidad_critica_valido("multi-user.target"));
+    }
+
+    /// Lo que valida el núcleo es lo que llega al script: una suborden o una
+    /// pestaña con un objetivo que empieza por `-` no se arma.
+    #[test]
+    fn ni_las_subordenes_ni_las_pestanas_llevan_un_objetivo_con_guion() {
+        let objetivo = Objetivo::unidad("-H.service");
+        assert!(validar_suborden(&Suborden::Detalle(objetivo.clone())).is_err());
+        assert!(validar_suborden(&Suborden::Logs {
+            objetivo,
+            lineas_iniciales: 10,
+        })
+        .is_err());
+        let pestana = OrdenPestana::SeguirDiario {
+            unidad: "-H.service".to_string(),
+        };
+        assert_eq!(comando_pestana(&pestana, Privilegio::Root), None);
+    }
 }

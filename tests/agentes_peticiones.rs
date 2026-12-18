@@ -31,6 +31,7 @@ use magi::agentes::protocolo::{
     ClientePuerta, CodigoError, EstadoPeticion, MensajePuertaCliente, MensajePuertaServidor,
     VERSION_PUERTA,
 };
+use magi::agentes::salida::bloques_de_datos;
 use magi::almacen::agentes::{DestinoPermiso, NivelAgente};
 use magi::config::{AvisoEscritorioAgentes, Config, Rutas};
 use magi::deliberacion::{
@@ -610,7 +611,7 @@ async fn una_orden_libre_queda_pendiente_se_aprueba_y_el_agente_recibe_la_salida
     let resolucion = banco.aprobar(peticion).await;
     assert_eq!(resolucion.estado, EstadoPeticion::EnCurso);
     assert_eq!(resolucion.codigo, None);
-    match banco.hasta_el_final(peticion).await {
+    let marca_vista = match banco.hasta_el_final(peticion).await {
         MensajePuertaServidor::Resultado {
             peticion: id,
             estado,
@@ -628,9 +629,12 @@ async fn una_orden_libre_queda_pendiente_se_aprueba_y_el_agente_recibe_la_salida
                 "marcas del host: {texto}"
             );
             assert_eq!(datos["codigo"], 0);
+            let bloques = bloques_de_datos(&texto);
+            assert_eq!(bloques.len(), 1, "{texto}");
+            bloques[0].marca.to_owned()
         }
         otro => panic!("{otro:?}"),
-    }
+    };
     assert_eq!(banco.ejecuciones_con("salida-"), 1);
 
     // REGISTRO: con el efecto, la aprobación y sin la salida.
@@ -673,7 +677,14 @@ async fn una_orden_libre_queda_pendiente_se_aprueba_y_el_agente_recibe_la_salida
     let (texto, truncado, tapados) = banco.salida(peticion).await;
     let texto = texto.expect("la salida sigue en memoria");
     assert!(texto.contains("salida-42"), "{texto}");
-    assert!(texto.contains("⟦fin de los datos de prueba-1⟧"), "{texto}");
+    // Lo mismo que vio el agente, con sus marcas y su nonce.
+    let bloques = bloques_de_datos(&texto);
+    assert_eq!(bloques.len(), 1, "{texto}");
+    assert_eq!(bloques[0].marca, marca_vista, "{texto}");
+    assert_eq!(
+        bloques[0].cierre,
+        format!("⟦fin de los datos de prueba-1 · marca {marca_vista}⟧")
+    );
     assert!(!truncado);
     assert_eq!(tapados, 0);
     // El mismo resultado, otra vez, por esperar (se guarda 10 min).
