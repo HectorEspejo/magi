@@ -49,6 +49,7 @@ async fn arrancar_sin_ssh(
     let saludo = MensajeCliente::Hola {
         version: VERSION_PROTOCOLO,
         pid: 42,
+        interactiva: false,
     };
     enviar(&mut stream, &saludo).await;
     let (lectura, escritura) = stream.into_split();

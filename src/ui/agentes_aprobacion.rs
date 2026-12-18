@@ -442,7 +442,8 @@ fn cabecera_de(
 ) -> Vec<LineaConPrioridad> {
     let ascii = tema.ascii;
     let host = dato(&detalle.host, ascii);
-    let nivel = dato(&detalle.nivel, ascii);
+    // CONTRATO-S1-U: el rótulo pasa a «Modo».
+    let nivel = dato(&detalle.modo, ascii);
     let sudo = texto_de_sudo(detalle.sudo);
     let punto = tema.glifos.punto_medio;
     let mut lineas: Vec<LineaConPrioridad> = Vec::new();

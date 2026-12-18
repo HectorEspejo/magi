@@ -1,40 +1,41 @@
-//! Almacén de la puerta para agentes de IA (Fase 18): AGENTES, PERMISOS_AGENTE
-//! y PERMISO_DESTINOS (migración 12, informe §3).
+//! Almacén de la puerta para agentes de IA (Fase 18b): CLAVE_AGENTES,
+//! MODOS_AGENTES y MODO_DESTINOS (migración 13, informe §3).
 //!
 //! Las tres tablas son propias del equipo: no viajan con la sincronización, no
 //! llevan `uuid`, `version` ni `vector` y solo las escribe el cliente. El
 //! servidor de sesiones las lee, con su propia conexión, para evaluar cada
 //! petición de un agente.
 //!
-//! - **Fichas.** Una ficha de agente nunca se borra: se retira (baja lógica,
-//!   final) y su nombre no se reutiliza. Retirarla retira en la misma
-//!   transacción sus permisos vigentes: no queda nada colgando. La clave del
-//!   agente no se guarda en ningún sitio: aquí solo viven su SHA-256 (64
-//!   hexadecimales en minúscula) y su prefijo (12 caracteres que empiezan por
-//!   `magi_ag_`), que calcula quien la genera y que se validan al guardarlos. La
-//!   huella no puede ser ya de otra ficha (retirada o no): la columna no es
-//!   `UNIQUE`, así que lo comprueban `crear_agente` y `cambiar_clave`.
-//! - **Permisos.** Un permiso da un nivel (`mirar`, `operar` o `shell`) sobre
-//!   unos destinos hasta una fecha. «Caducado» no se escribe: se deriva de
-//!   `caduca_en` en cada lectura ([`PermisoAgente::vigente`]). Un permiso
-//!   retirado no vuelve; se da otro. Un caducado sí se puede renovar.
-//! - **Destinos.** Exactamente uno de tres: un host `ssh` (los escritorios
-//!   remotos no tienen agente), un grupo (con los hosts que entren después) o
+//! - **La clave.** Una sola por equipo, para todos los agentes: una fila como
+//!   mucho (`id = 1`). Aquí solo viven su SHA-256 (64 hexadecimales en
+//!   minúscula) y su prefijo (12 caracteres que empiezan por `magi_ag_`), que
+//!   calcula quien la genera y que se validan al guardarlos; la clave va en
+//!   `agentes.clave`, que escribe el escritorio y que el servidor no lee nunca.
+//!   Rehacerla sustituye la fila y conserva `creada_en`.
+//! - **Modos.** Un modo (*mirar*, *con aprobación* o *libre*) sobre unos
+//!   destinos hasta una fecha. «Caducado» no se escribe: se deriva de
+//!   `caduca_en` en cada lectura ([`ModoDado::vigente`]). Un modo quitado no
+//!   vuelve; se da otro. Uno caducado sí se puede renovar. En un host vale el
+//!   mayor de los vigentes que lo cubren (eso lo decide la puerta, no el
+//!   almacén).
+//! - **Destinos.** Exactamente uno de cuatro: un host `ssh` (los escritorios
+//!   remotos no tienen agente), un grupo (con los hosts que entren después),
 //!   una etiqueta por su nombre, en minúsculas y recortada (sobrevive a quedarse
-//!   sin hosts). `sin-agentes` no vale como destino: esa etiqueta saca al host de
-//!   todo permiso. Si el host o el grupo se borran, el destino cae en cascada y
-//!   el permiso se queda «sin destinos»: sigue existiendo, pero no cubre nada.
+//!   sin hosts), o «todos los hosts» (`todos = 1`), que nunca vale para *libre*.
+//!   `sin-agentes` no vale como etiqueta de destino: esa etiqueta saca al host
+//!   de todo modo, también de «todos». Si el host o el grupo se borran, el
+//!   destino cae en cascada y el modo se queda «sin destinos»: sigue existiendo,
+//!   pero no cubre nada.
 //!
-//! **Lectura tolerante (T38).** La escribe otro proceso, así que cada fila se
-//! valida al leerla y las ilegibles (un nivel desconocido, un destino con dos
-//! campos rellenos o con ninguno, una fecha vacía, una columna con otro tipo, un
-//! texto que no es UTF-8...) se saltan con un aviso en el log, una sola vez por
-//! fila mientras siga rota: una fila mala no deja sin listar a las demás ni
-//! provoca un pánico. Saltarla es siempre del lado seguro: una fila que no se
-//! entiende nunca concede nada. Pasado un tope de filas recordadas, el aviso es
-//! uno por lectura, con el recuento. La nota de un agente es solo decoración:
-//! una nota con caracteres de control o marcas invisibles no tira la ficha, se
-//! lee con esos caracteres sustituidos.
+//! **Lectura tolerante (T38).** Las escribe otro proceso, así que cada fila se
+//! valida al leerla y las ilegibles (un modo desconocido, un destino con dos
+//! campos rellenos o con ninguno, un `todos` que no es 0 ni 1, una fecha vacía,
+//! una huella que no es un SHA-256, una columna con otro tipo, un texto que no
+//! es UTF-8...) se saltan con un aviso en el log, una sola vez por fila mientras
+//! siga rota: una fila mala no deja sin listar a las demás ni provoca un
+//! pánico. Saltarla es siempre del lado seguro: una fila que no se entiende
+//! nunca concede nada, y una clave ilegible cuenta como «sin clave». Pasado un
+//! tope de filas recordadas, el aviso es uno por lectura, con el recuento.
 //!
 //! **Fechas.** Son texto en el formato de [`crate::modelo::fecha_ahora`]
 //! (ISO 8601 con el desfase local). Se comparan como instantes, no como
@@ -42,7 +43,12 @@
 //! dependen del reloj reciben `ahora` para poder probarse.
 //!
 //! Este módulo no escribe en REGISTRO: lo anotan el cliente y el servidor con
-//! `registro::anotar`, cuando el efecto ya se ha producido.
+//! `registro::anotar`, cuando el efecto ya se ha producido. La única excepción
+//! es la propia migración 13 (`agentes_migrados`), que no pasa por aquí.
+//!
+//! LEGADO-S1: lo de la Fase 18 (fichas, niveles y permisos) vive tal cual en
+//! `agentes_legado.rs` y se reexporta desde aquí para que el escritorio siga
+//! compilando hasta que lo retire la última pista del sprint.
 
 use std::collections::HashSet;
 use std::fmt;
@@ -51,169 +57,177 @@ use std::sync::{Mutex, PoisonError};
 use anyhow::{anyhow, bail, Result};
 use chrono::{DateTime, FixedOffset, TimeDelta};
 use rusqlite::{params, Connection, OptionalExtension, Row};
+use serde::{Deserialize, Serialize};
 
 use crate::almacen::transaccion;
 use crate::escritorio::TipoHost;
 
-/// Longitud máxima del nombre de un agente (`^[a-z0-9][a-z0-9-]{0,31}$`).
-pub const NOMBRE_MAX_CARACTERES: usize = 32;
-/// Longitud máxima de la nota de un agente.
-pub const NOTA_MAX_CARACTERES: usize = 200;
-/// Duración mínima de un permiso, en horas.
-pub const DURACION_MIN_HORAS: u32 = 1;
-/// Duración máxima de un permiso, en horas (7 días).
-pub const DURACION_MAX_HORAS: u32 = 168;
+// LEGADO-S1: fichas, niveles y permisos de la Fase 18. Se retira al cerrar el
+// Sprint 1 de la Fase 18b.
+pub use super::agentes_legado::*;
+
+/// Quién quita un modo: el usuario (`x` en la vista, `t` o `m` en el panel).
+pub const QUITADO_POR_USUARIO: &str = "usuario";
+/// Quién quita un modo: un corte (`X` o `magi agentes cortar`).
+pub const QUITADO_POR_CORTE: &str = "corte";
+/// Duración mínima de *mirar* y *con aprobación*, en horas.
+pub const MODO_MIN_HORAS: u32 = 1;
+/// Duración máxima de *mirar* y *con aprobación*, en horas (7 días).
+pub const MODO_MAX_HORAS: u32 = 168;
+/// Las únicas duraciones de la vía libre, en minutos (15 min, 1 h y 4 h).
+pub const DURACIONES_LIBRE_MIN: [u32; 3] = [15, 60, 240];
 /// Longitud máxima del nombre de una etiqueta de destino: la de los nombres
 /// del inventario (255), porque las etiquetas de los hosts no tienen otro tope
-/// y un permiso tiene que poder apuntar a cualquiera de ellas.
+/// y un modo tiene que poder apuntar a cualquiera de ellas.
 pub const ETIQUETA_MAX_CARACTERES: usize = 255;
-/// La etiqueta que saca a un host de todo permiso. No vale como destino: nunca
-/// podría cubrir un host visible para el agente.
+/// La etiqueta que saca a un host de todo modo, también de «todos». No vale
+/// como destino: nunca podría cubrir un host visible para el agente.
 pub const ETIQUETA_SIN_AGENTES: &str = "sin-agentes";
-/// Cómo empieza toda clave de agente y, por tanto, su prefijo.
+/// Cómo empieza la clave de agentes y, por tanto, su prefijo.
 pub const PREFIJO_CLAVE: &str = "magi_ag_";
 /// Caracteres del prefijo que se guarda de la clave (`magi_ag_` y cuatro más).
 pub const LONGITUD_PREFIJO_CLAVE: usize = 12;
 /// Caracteres de la huella de la clave: un SHA-256 en hexadecimal.
 pub const LONGITUD_HUELLA_CLAVE: usize = 64;
-/// Quién retira un permiso: el usuario, con `x`.
-pub const RETIRADO_POR_USUARIO: &str = "usuario";
-/// Quién retira un permiso: un corte (`X` o `magi agentes cortar`).
-pub const RETIRADO_POR_CORTE: &str = "corte";
 
 /// Formato de las fechas que escribe este módulo: el de `fecha_ahora()`.
 const FORMATO_FECHA: &str = "%Y-%m-%dT%H:%M:%S%:z";
 
 // ---------------------------------------------------------------------- tipos
 
-/// Nivel de un permiso. El orden de las variantes es el de los niveles: el
-/// efectivo en un host es el mayor de los permisos vigentes que lo cubren.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum NivelAgente {
-    /// Solo leer.
+/// Modo de los agentes en un host (D510). El orden de las variantes es su
+/// rango: en un host vale el mayor de los modos vigentes que lo cubren.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModoAgente {
+    /// Solo leer, sin aprobación (ni ficheros sensibles).
     Mirar,
-    /// Además, escribir, acciones de servicio y snippets (con aprobación).
-    Operar,
-    /// Además, órdenes libres (con aprobación).
-    Shell,
+    /// Leer sin aprobación; todo lo demás, cada cosa con `Ctrl+K`.
+    ConAprobacion,
+    /// La vía libre: nada pide aprobación salvo sudo.
+    Libre,
 }
 
-impl NivelAgente {
-    /// El valor que se guarda en `PERMISOS_AGENTE.nivel`.
+impl ModoAgente {
+    /// El valor que se guarda en `MODOS_AGENTES.modo` (y el de la puerta).
     #[must_use]
     pub const fn como_texto(self) -> &'static str {
         match self {
             Self::Mirar => "mirar",
-            Self::Operar => "operar",
-            Self::Shell => "shell",
+            Self::ConAprobacion => "con_aprobacion",
+            Self::Libre => "libre",
         }
     }
 
-    /// El nivel de un texto guardado; `None` si no es uno de los tres (sin
+    /// El modo de un texto guardado; `None` si no es uno de los tres (sin
     /// distinguir nada más: ni mayúsculas ni espacios).
     #[must_use]
     pub fn desde_texto(texto: &str) -> Option<Self> {
         match texto {
             "mirar" => Some(Self::Mirar),
-            "operar" => Some(Self::Operar),
-            "shell" => Some(Self::Shell),
+            "con_aprobacion" => Some(Self::ConAprobacion),
+            "libre" => Some(Self::Libre),
             _ => None,
         }
     }
 
-    /// 1 (`mirar`), 2 (`operar`) o 3 (`shell`).
+    /// 1 (*mirar*), 2 (*con aprobación*) o 3 (*libre*).
     #[must_use]
     pub const fn rango(self) -> u8 {
         match self {
             Self::Mirar => 1,
-            Self::Operar => 2,
-            Self::Shell => 3,
+            Self::ConAprobacion => 2,
+            Self::Libre => 3,
+        }
+    }
+
+    /// Cómo se escribe para la persona: «mirar», «con aprobación» o «libre».
+    #[must_use]
+    pub const fn para_persona(self) -> &'static str {
+        match self {
+            Self::Mirar => "mirar",
+            Self::ConAprobacion => "con aprobación",
+            Self::Libre => "libre",
         }
     }
 }
 
-/// Una ficha de agente (fila de AGENTES).
+/// La clave de agentes del equipo (la fila de CLAVE_AGENTES).
 #[derive(Clone, PartialEq, Eq)]
-pub struct Agente {
-    pub id: i64,
-    pub nombre: String,
-    pub nota: String,
-    /// SHA-256 de la clave, en hexadecimal. La clave no se guarda nunca.
+pub struct ClaveAgentes {
+    /// SHA-256 de la clave, en hexadecimal. La clave no se guarda aquí.
     pub clave_hash: String,
     /// Los 12 primeros caracteres de la clave, para reconocerla.
     pub clave_prefijo: String,
-    pub clave_cambiada_en: String,
-    pub creado_en: String,
-    pub retirado_en: Option<String>,
+    /// Cuándo se creó la primera.
+    pub creada_en: String,
+    /// Cuándo se hizo la vigente.
+    pub cambiada_en: String,
 }
 
 /// `Debug` a mano: la huella de la clave no sale nunca (ni en un `{:?}` perdido
 /// en un log ni dentro de otro tipo que derive `Debug`). El prefijo sí.
-impl fmt::Debug for Agente {
+impl fmt::Debug for ClaveAgentes {
     fn fmt(&self, formato: &mut fmt::Formatter<'_>) -> fmt::Result {
         formato
-            .debug_struct("Agente")
-            .field("id", &self.id)
-            .field("nombre", &self.nombre)
-            .field("nota", &self.nota)
+            .debug_struct("ClaveAgentes")
             .field("clave_prefijo", &self.clave_prefijo)
-            .field("clave_cambiada_en", &self.clave_cambiada_en)
-            .field("creado_en", &self.creado_en)
-            .field("retirado_en", &self.retirado_en)
+            .field("creada_en", &self.creada_en)
+            .field("cambiada_en", &self.cambiada_en)
             .finish_non_exhaustive()
     }
 }
 
-impl Agente {
-    /// ¿La ficha está retirada? Es final: no se reactiva.
-    #[must_use]
-    pub fn esta_retirada(&self) -> bool {
-        self.retirado_en.is_some()
-    }
+/// Qué hizo [`fijar_clave`]: crear la primera clave del equipo o sustituir la
+/// que había (de ahí `clave_agentes_creada` o `clave_agentes_cambiada`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CambioClave {
+    Creada,
+    Cambiada,
 }
 
-/// Un destino de un permiso: exactamente uno de los tres.
+/// Un destino de un modo: exactamente uno de los cuatro.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum DestinoPermiso {
+pub enum DestinoModo {
     /// Un host `ssh` suelto, por su id.
     Host(i64),
     /// Un grupo entero, con los hosts que entren en él después.
     Grupo(i64),
     /// Una etiqueta por su nombre, en minúsculas y recortada.
     Etiqueta(String),
+    /// Todos los hosts `ssh` sin `sin-agentes`, también los que se añadan
+    /// después. Nunca en un modo libre.
+    Todos,
 }
 
-/// Un permiso de un agente (fila de PERMISOS_AGENTE con sus destinos).
+/// Un modo dado (fila de MODOS_AGENTES con sus destinos).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PermisoAgente {
+pub struct ModoDado {
     pub id: i64,
-    pub agente_id: i64,
-    pub nivel: NivelAgente,
-    /// Puede leer ficheros sensibles, y escribirlos con aprobación.
-    pub sensibles: bool,
+    pub modo: ModoAgente,
     pub creado_en: String,
     pub caduca_en: String,
     pub renovado_en: Option<String>,
-    pub retirado_en: Option<String>,
-    /// `usuario` o `corte` (si está retirado).
-    pub retirado_por: Option<String>,
-    /// Vacío si el host o el grupo se borraron: el permiso no cubre nada.
-    pub destinos: Vec<DestinoPermiso>,
+    pub quitado_en: Option<String>,
+    /// `usuario` o `corte` (si está quitado).
+    pub quitado_por: Option<String>,
+    /// Vacío si el host o el grupo se borraron: el modo no cubre nada.
+    pub destinos: Vec<DestinoModo>,
 }
 
-impl PermisoAgente {
-    /// ¿Está retirado? Es final: se da otro permiso.
+impl ModoDado {
+    /// ¿Está quitado? Es final: se da otro modo.
     #[must_use]
-    pub fn esta_retirado(&self) -> bool {
-        self.retirado_en.is_some()
+    pub fn esta_quitado(&self) -> bool {
+        self.quitado_en.is_some()
     }
 
-    /// ¿Autoriza algo en `ahora`? Sin retirar y con `caduca_en` posterior a
+    /// ¿Autoriza algo en `ahora`? Sin quitar y con `caduca_en` posterior a
     /// `ahora`. Un `ahora` o un `caduca_en` que no se entienden no autorizan
     /// nada.
     #[must_use]
     pub fn vigente(&self, ahora: &str) -> bool {
-        if self.retirado_en.is_some() {
+        if self.quitado_en.is_some() {
             return false;
         }
         match (parsear_fecha(&self.caduca_en), parsear_fecha(ahora)) {
@@ -223,87 +237,18 @@ impl PermisoAgente {
     }
 }
 
+/// Lo que quitó un corte ([`cortar_modos`]): los modos vigentes y, de ellos,
+/// cuántos eran vías libres.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CorteModos {
+    pub modos: usize,
+    pub libres: usize,
+}
+
 // ----------------------------------------------------------------- validación
 
-/// Valida el nombre de un agente: `^[a-z0-9][a-z0-9-]{0,31}$`.
-pub fn validar_nombre(nombre: &str) -> Result<()> {
-    let bytes = nombre.as_bytes();
-    let valido = match bytes.split_first() {
-        Some((primero, resto)) => {
-            bytes.len() <= NOMBRE_MAX_CARACTERES
-                && matches!(primero, b'a'..=b'z' | b'0'..=b'9')
-                && resto
-                    .iter()
-                    .all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'-'))
-        }
-        None => false,
-    };
-    if valido {
-        Ok(())
-    } else {
-        bail!(
-            "el nombre del agente tiene de 1 a {NOMBRE_MAX_CARACTERES} caracteres: letras \
-             minúsculas sin acentos, cifras y guiones, y empieza por una letra o una cifra"
-        )
-    }
-}
-
-/// ¿Es un carácter que una nota no puede llevar? Los de control (también los
-/// C1: NEL y el CSI de 8 bits), los saltos de línea y de párrafo Unicode, las
-/// marcas invisibles (ancho cero, marcas de dirección, separadores de
-/// aislamiento, orden de bytes), las que cambian la dirección del texto (bidi)
-/// y las etiquetas U+E0000 a U+E007F. Con ellos una nota podría mover el cursor
-/// o repintar la pantalla del terminal (`ESC [2J`, OSC 52), partir una fila de
-/// la vista o disfrazar su texto (`U+202E`).
-fn es_caracter_peligroso(caracter: char) -> bool {
-    caracter.is_control()
-        || matches!(
-            caracter,
-            '\u{061C}'            // marca de letra árabe
-            | '\u{180E}'          // separador de vocales mongol
-            | '\u{200B}'..='\u{200F}' // ancho cero, ZWNJ, ZWJ y marcas LRM y RLM
-            | '\u{2028}'..='\u{202E}' // separadores de línea y de párrafo, bidi
-            | '\u{2060}'..='\u{206F}' // unión de palabras, operadores y bidi obsoletos
-            | '\u{FEFF}'          // orden de bytes / ancho cero sin salto
-            | '\u{FFF9}'..='\u{FFFB}' // anotaciones interlineales
-            | '\u{E0000}'..='\u{E007F}' // etiquetas
-        )
-}
-
-/// Valida la nota de un agente: hasta 200 caracteres y sin caracteres de
-/// control ni marcas invisibles o de dirección del texto (§7.14).
-pub fn validar_nota(nota: &str) -> Result<()> {
-    if nota.chars().count() > NOTA_MAX_CARACTERES {
-        bail!("la nota del agente admite hasta {NOTA_MAX_CARACTERES} caracteres");
-    }
-    if nota.chars().any(es_caracter_peligroso) {
-        bail!(
-            "la nota del agente no admite caracteres de control, saltos de línea ni marcas \
-             invisibles o de cambio de dirección del texto"
-        );
-    }
-    Ok(())
-}
-
-/// La nota de una fila leída: recortada a su tope y con cada carácter peligroso
-/// sustituido por U+FFFD. Una nota rara no es motivo para dejar sin ficha a un
-/// agente (la escribió otro proceso y solo decora), pero tampoco llega tal cual
-/// a la pantalla.
-fn limpiar_nota(nota: &str) -> String {
-    nota.chars()
-        .take(NOTA_MAX_CARACTERES)
-        .map(|caracter| {
-            if es_caracter_peligroso(caracter) {
-                '\u{FFFD}'
-            } else {
-                caracter
-            }
-        })
-        .collect()
-}
-
 /// ¿Es una huella válida? SHA-256 en hexadecimal: 64 caracteres en minúscula.
-fn es_huella_valida(huella: &str) -> bool {
+pub(crate) fn es_huella_valida(huella: &str) -> bool {
     huella.len() == LONGITUD_HUELLA_CLAVE
         && huella
             .bytes()
@@ -312,7 +257,7 @@ fn es_huella_valida(huella: &str) -> bool {
 
 /// ¿Es un prefijo válido? `magi_ag_` y cuatro caracteres del alfabeto de la
 /// clave (base64url): 12 en total. Nunca es la clave entera.
-fn es_prefijo_valido(prefijo: &str) -> bool {
+pub(crate) fn es_prefijo_valido(prefijo: &str) -> bool {
     prefijo.len() == LONGITUD_PREFIJO_CLAVE
         && prefijo.starts_with(PREFIJO_CLAVE)
         && prefijo
@@ -323,80 +268,105 @@ fn es_prefijo_valido(prefijo: &str) -> bool {
 
 /// Comprueba la huella y el prefijo antes de guardarlos. Los mensajes no repiten
 /// lo recibido: podría ser la clave entera.
-fn validar_clave(clave_hash: &str, clave_prefijo: &str) -> Result<()> {
+pub(crate) fn validar_clave(clave_hash: &str, clave_prefijo: &str) -> Result<()> {
     if !es_huella_valida(clave_hash) {
         bail!(
-            "la huella de la clave del agente es un SHA-256: {LONGITUD_HUELLA_CLAVE} caracteres \
+            "la huella de la clave de agentes es un SHA-256: {LONGITUD_HUELLA_CLAVE} caracteres \
              hexadecimales en minúscula"
         );
     }
     if !es_prefijo_valido(clave_prefijo) {
         bail!(
-            "el prefijo de la clave del agente son sus {LONGITUD_PREFIJO_CLAVE} primeros \
+            "el prefijo de la clave de agentes son sus {LONGITUD_PREFIJO_CLAVE} primeros \
              caracteres y empieza por «{PREFIJO_CLAVE}»"
         );
     }
     Ok(())
 }
 
-fn validar_duracion(duracion_horas: u32) -> Result<()> {
-    if !(DURACION_MIN_HORAS..=DURACION_MAX_HORAS).contains(&duracion_horas) {
-        bail!("la duración de un permiso va de {DURACION_MIN_HORAS} a {DURACION_MAX_HORAS} horas");
+/// Valida la duración de un modo, en minutos: la vía libre dura 15, 60 o 240;
+/// *mirar* y *con aprobación*, horas enteras de 1 a 168 (60 a 10 080 minutos).
+pub fn validar_duracion(modo: ModoAgente, duracion_min: u32) -> Result<()> {
+    match modo {
+        ModoAgente::Libre => {
+            if !DURACIONES_LIBRE_MIN.contains(&duracion_min) {
+                bail!("la vía libre dura 15 minutos, 1 hora o 4 horas");
+            }
+        }
+        ModoAgente::Mirar | ModoAgente::ConAprobacion => {
+            let minimo = MODO_MIN_HORAS * 60;
+            let maximo = MODO_MAX_HORAS * 60;
+            if duracion_min % 60 != 0 || !(minimo..=maximo).contains(&duracion_min) {
+                bail!(
+                    "un modo «{}» dura de {MODO_MIN_HORAS} a {MODO_MAX_HORAS} horas, en horas \
+                     enteras",
+                    modo.para_persona()
+                );
+            }
+        }
     }
     Ok(())
 }
 
 /// La fecha de un texto guardado, o `None` si no es una fecha ISO 8601.
-fn parsear_fecha(texto: &str) -> Option<DateTime<FixedOffset>> {
+pub(crate) fn parsear_fecha(texto: &str) -> Option<DateTime<FixedOffset>> {
     DateTime::parse_from_rfc3339(texto).ok()
 }
 
 /// El `ahora` que recibe una operación. Un reloj que no se entiende es un error
 /// de quien llama, nunca algo que escribir en la base.
-fn exigir_ahora(ahora: &str) -> Result<DateTime<FixedOffset>> {
+pub(crate) fn exigir_ahora(ahora: &str) -> Result<DateTime<FixedOffset>> {
     parsear_fecha(ahora).ok_or_else(|| anyhow!("la fecha de la operación no es válida"))
 }
 
-fn formatear_fecha(fecha: &DateTime<FixedOffset>) -> String {
+pub(crate) fn formatear_fecha(fecha: &DateTime<FixedOffset>) -> String {
     fecha.format(FORMATO_FECHA).to_string()
 }
 
-/// `ahora` más una duración en horas, en el formato de las fechas guardadas.
-fn sumar_horas(ahora: &DateTime<FixedOffset>, duracion_horas: u32) -> Result<String> {
-    let desplazamiento = TimeDelta::try_hours(i64::from(duracion_horas))
-        .ok_or_else(|| anyhow!("la duración del permiso no es válida"))?;
+/// `ahora` más una duración en minutos, en el formato de las fechas guardadas.
+fn sumar_minutos(ahora: &DateTime<FixedOffset>, duracion_min: u32) -> Result<String> {
+    let desplazamiento = TimeDelta::try_minutes(i64::from(duracion_min))
+        .ok_or_else(|| anyhow!("la duración del modo no es válida"))?;
     let caduca = ahora
         .checked_add_signed(desplazamiento)
         .ok_or_else(|| anyhow!("la fecha de caducidad queda fuera de rango"))?;
     Ok(formatear_fecha(&caduca))
 }
 
-/// Normaliza y valida los destinos de un permiso: etiquetas recortadas y en
-/// minúsculas (como `etiquetas::normalizar`), sin repetidos y al menos uno.
-/// `sin-agentes` no vale como destino: esa etiqueta saca a los hosts de todo
-/// permiso, así que nunca cubriría un host visible.
-fn normalizar_destinos(destinos: &[DestinoPermiso]) -> Result<Vec<DestinoPermiso>> {
-    let mut normalizados: Vec<DestinoPermiso> = Vec::with_capacity(destinos.len());
+/// Una etiqueta de destino normalizada (recortada y en minúsculas, como
+/// `etiquetas::normalizar`) o por qué no vale: vacía, de más de 255
+/// caracteres o `sin-agentes`.
+fn normalizar_etiqueta(etiqueta: &str) -> std::result::Result<String, &'static str> {
+    let etiqueta = etiqueta.trim().to_lowercase();
+    if etiqueta.is_empty() {
+        return Err("una etiqueta de destino no puede estar vacía");
+    }
+    if etiqueta.chars().count() > ETIQUETA_MAX_CARACTERES {
+        return Err("una etiqueta de destino admite hasta 255 caracteres");
+    }
+    if etiqueta == ETIQUETA_SIN_AGENTES {
+        return Err(
+            "la etiqueta «sin-agentes» no puede ser un destino: esa etiqueta saca a los hosts \
+             de todo modo",
+        );
+    }
+    Ok(etiqueta)
+}
+
+/// Normaliza y valida los destinos de un modo: etiquetas recortadas y en
+/// minúsculas, sin repetidos y al menos uno. `sin-agentes` no vale como
+/// destino (nunca cubriría un host visible) y «todos» no vale para la vía
+/// libre (D512).
+fn normalizar_destinos(modo: ModoAgente, destinos: &[DestinoModo]) -> Result<Vec<DestinoModo>> {
+    let mut normalizados: Vec<DestinoModo> = Vec::with_capacity(destinos.len());
     for destino in destinos {
         let destino = match destino {
-            DestinoPermiso::Etiqueta(etiqueta) => {
-                let etiqueta = etiqueta.trim().to_lowercase();
-                if etiqueta.is_empty() {
-                    bail!("una etiqueta de destino no puede estar vacía");
-                }
-                if etiqueta.chars().count() > ETIQUETA_MAX_CARACTERES {
-                    bail!(
-                        "una etiqueta de destino admite hasta {ETIQUETA_MAX_CARACTERES} caracteres"
-                    );
-                }
-                if etiqueta == ETIQUETA_SIN_AGENTES {
-                    bail!(
-                        "la etiqueta «{ETIQUETA_SIN_AGENTES}» no puede ser un destino: esa \
-                         etiqueta saca a los hosts de todo permiso"
-                    );
-                }
-                DestinoPermiso::Etiqueta(etiqueta)
-            }
+            DestinoModo::Etiqueta(etiqueta) => DestinoModo::Etiqueta(
+                normalizar_etiqueta(etiqueta).map_err(|motivo| anyhow!(motivo))?,
+            ),
+            DestinoModo::Todos if modo == ModoAgente::Libre => bail!(
+                "«todos los hosts» no vale para la vía libre: elige hosts, grupos o etiquetas"
+            ),
             otro => otro.clone(),
         };
         if !normalizados.contains(&destino) {
@@ -404,7 +374,7 @@ fn normalizar_destinos(destinos: &[DestinoPermiso]) -> Result<Vec<DestinoPermiso
         }
     }
     if normalizados.is_empty() {
-        bail!("un permiso necesita al menos un destino (host, grupo o etiqueta)");
+        bail!("un modo necesita al menos un destino (host, grupo, etiqueta o todos los hosts)");
     }
     Ok(normalizados)
 }
@@ -414,12 +384,12 @@ fn normalizar_destinos(destinos: &[DestinoPermiso]) -> Result<Vec<DestinoPermiso
 /// Una fila que no se puede interpretar: su id y por qué (sin datos de la fila:
 /// el motivo va al log).
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Ilegible {
+pub(crate) struct Ilegible {
     id: i64,
     motivo: String,
 }
 
-fn fila_ilegible<T>(
+pub(crate) fn fila_ilegible<T>(
     id: i64,
     motivo: impl Into<String>,
 ) -> rusqlite::Result<std::result::Result<T, Ilegible>> {
@@ -434,7 +404,7 @@ fn fila_ilegible<T>(
 /// texto que no es UTF-8 o un entero fuera de rango. Solo lo que viene del
 /// propio SQLite (un fallo de entrada y salida, una base ocupada) se propaga: no
 /// es culpa de la fila. El motivo nunca lleva el valor.
-fn tolerar<T>(
+pub(crate) fn tolerar<T>(
     id: i64,
     leido: rusqlite::Result<std::result::Result<T, Ilegible>>,
 ) -> rusqlite::Result<std::result::Result<T, Ilegible>> {
@@ -485,7 +455,7 @@ static AVISADAS: Mutex<Vec<Avisada>> = Mutex::new(Vec::new());
 /// sin límite ni el log se inunda (600 filas rotas no son 600 líneas por cada
 /// lectura). Una base en memoria no tiene ruta con la que distinguirla de otra:
 /// avisa de cada fila en cada lectura, con el mismo tope y el mismo resumen.
-fn avisar_ilegibles(
+pub(crate) fn avisar_ilegibles(
     conexion: &Connection,
     tabla: &'static str,
     legibles: &[i64],
@@ -566,393 +536,9 @@ fn avisar_ilegibles(
     }
 }
 
-// --------------------------------------------------------------------- fichas
-
-const SELECCION_AGENTE: &str = "SELECT id, nombre, nota, clave_hash, clave_prefijo, \
-                                clave_cambiada_en, creado_en, retirado_en FROM AGENTES";
-
-type FilaAgente = std::result::Result<Agente, Ilegible>;
-
-fn mapear_agente(fila: &Row<'_>) -> rusqlite::Result<FilaAgente> {
-    let id: i64 = fila.get(0)?;
-    tolerar(id, leer_agente(fila, id))
-}
-
-fn leer_agente(fila: &Row<'_>, id: i64) -> rusqlite::Result<FilaAgente> {
-    let nombre: String = fila.get(1)?;
-    let nota: String = fila.get(2)?;
-    let clave_hash: String = fila.get(3)?;
-    let clave_prefijo: String = fila.get(4)?;
-    let clave_cambiada_en: String = fila.get(5)?;
-    let creado_en: String = fila.get(6)?;
-    let retirado_en: Option<String> = fila.get(7)?;
-
-    if validar_nombre(&nombre).is_err() {
-        return fila_ilegible(id, "el nombre no es válido");
-    }
-    if !es_huella_valida(&clave_hash) || !es_prefijo_valido(&clave_prefijo) {
-        return fila_ilegible(id, "no tiene la huella o el prefijo de la clave");
-    }
-    if clave_cambiada_en.trim().is_empty() || creado_en.trim().is_empty() {
-        return fila_ilegible(id, "tiene una fecha vacía");
-    }
-    if retirado_en
-        .as_deref()
-        .is_some_and(|fecha| fecha.trim().is_empty())
-    {
-        return fila_ilegible(id, "tiene la fecha de retirada vacía");
-    }
-    Ok(Ok(Agente {
-        id,
-        nombre,
-        // Una nota demasiado larga o con caracteres peligrosos (la base tocada
-        // a mano) se corrige: no es motivo para dejar sin ficha a un agente.
-        nota: limpiar_nota(&nota),
-        clave_hash,
-        clave_prefijo,
-        clave_cambiada_en,
-        creado_en,
-        retirado_en,
-    }))
-}
-
-/// Lee fichas de una consulta, saltando (con un aviso) las ilegibles. Un error
-/// real de SQLite sí se propaga.
-fn consultar_agentes(
-    conexion: &Connection,
-    resto: &str,
-    parametros: &[&dyn rusqlite::ToSql],
-) -> Result<Vec<Agente>> {
-    let mut sentencia = conexion.prepare(&format!("{SELECCION_AGENTE} {resto}"))?;
-    let filas = sentencia.query_map(parametros, mapear_agente)?;
-    let mut agentes = Vec::new();
-    let mut ilegibles = Vec::new();
-    for fila in filas {
-        match fila? {
-            Ok(agente) => agentes.push(agente),
-            Err(ilegible) => ilegibles.push(ilegible),
-        }
-    }
-    let legibles: Vec<i64> = agentes.iter().map(|agente| agente.id).collect();
-    avisar_ilegibles(conexion, "AGENTES", &legibles, ilegibles);
-    Ok(agentes)
-}
-
-fn conflicto_nombre(nombre: &str, error: rusqlite::Error) -> anyhow::Error {
-    if crate::almacen::es_conflicto_unico(&error) {
-        anyhow!("ya existe un agente con el nombre «{nombre}»")
-    } else {
-        anyhow::Error::new(error)
-    }
-}
-
-/// La huella de una clave no puede ser ya de **otra** ficha (retirada o no):
-/// `AGENTES.clave_hash` no es `UNIQUE` en el esquema (no se añade migración) y la
-/// puerta busca la ficha por huella, así que dos fichas con la misma confundirían
-/// sus identidades (y si una está retirada, la activa se quedaría con
-/// `agente_retirado`). `propia` es la ficha que cambia su clave: su huella
-/// actual no cuenta. El error no lleva la huella.
-fn exigir_huella_libre(conexion: &Connection, clave_hash: &str, propia: Option<i64>) -> Result<()> {
-    let de_otra: Option<i64> = conexion
-        .query_row(
-            "SELECT id FROM AGENTES WHERE clave_hash = ?1 AND id <> ?2 LIMIT 1",
-            params![clave_hash, propia.unwrap_or(-1)],
-            |fila| fila.get(0),
-        )
-        .optional()?;
-    if de_otra.is_some() {
-        bail!(
-            "esa clave ya es de otra ficha de agente: genera una clave nueva (una clave no se \
-             comparte entre fichas)"
-        );
-    }
-    Ok(())
-}
-
-/// Crea una ficha de agente y devuelve su id. El nombre es único y el de una
-/// ficha retirada no se reutiliza. `clave_hash` (SHA-256, 64 hexadecimales en
-/// minúscula) y `clave_prefijo` (12 caracteres que empiezan por `magi_ag_`) los
-/// calcula quien genera la clave: aquí nunca llega la clave, y lo que no tiene
-/// esa forma se rechaza, igual que una huella que ya es de otra ficha.
-pub fn crear_agente(
-    conexion: &Connection,
-    nombre: &str,
-    nota: &str,
-    clave_hash: &str,
-    clave_prefijo: &str,
-    ahora: &str,
-) -> Result<i64> {
-    validar_nombre(nombre)?;
-    let nota = nota.trim();
-    validar_nota(nota)?;
-    validar_clave(clave_hash, clave_prefijo)?;
-    let ahora = formatear_fecha(&exigir_ahora(ahora)?);
-
-    let transaccion = transaccion(conexion)?;
-    let existente: Option<Option<String>> = transaccion
-        .query_row(
-            "SELECT retirado_en FROM AGENTES WHERE nombre = ?1",
-            params![nombre],
-            |fila| fila.get(0),
-        )
-        .optional()?;
-    match existente {
-        Some(None) => bail!("ya existe un agente con el nombre «{nombre}»"),
-        Some(Some(_)) => bail!(
-            "el nombre «{nombre}» es de una ficha de agente retirada y no se reutiliza: \
-             elige otro"
-        ),
-        None => {}
-    }
-    exigir_huella_libre(&transaccion, clave_hash, None)?;
-    transaccion
-        .execute(
-            "INSERT INTO AGENTES (nombre, nota, clave_hash, clave_prefijo, clave_cambiada_en, \
-             creado_en, retirado_en) VALUES (?1, ?2, ?3, ?4, ?5, ?5, NULL)",
-            params![nombre, nota, clave_hash, clave_prefijo, ahora],
-        )
-        .map_err(|error| conflicto_nombre(nombre, error))?;
-    let id = transaccion.last_insert_rowid();
-    transaccion.commit()?;
-    Ok(id)
-}
-
-/// Todas las fichas, retiradas incluidas, por id. Las filas ilegibles se saltan
-/// con un aviso en el log.
-pub fn listar_agentes(conexion: &Connection) -> Result<Vec<Agente>> {
-    consultar_agentes(conexion, "ORDER BY id", &[])
-}
-
-/// Una ficha por su id. `None` si no existe o no se puede leer.
-pub fn obtener_agente(conexion: &Connection, id: i64) -> Result<Option<Agente>> {
-    Ok(consultar_agentes(conexion, "WHERE id = ?1", &[&id])?
-        .into_iter()
-        .next())
-}
-
-/// Una ficha por su nombre exacto. `None` si no existe o no se puede leer.
-pub fn agente_por_nombre(conexion: &Connection, nombre: &str) -> Result<Option<Agente>> {
-    Ok(
-        consultar_agentes(conexion, "WHERE nombre = ?1", &[&nombre])?
-            .into_iter()
-            .next(),
-    )
-}
-
-/// Sustituye la huella y el prefijo de la clave de una ficha (la clave
-/// anterior deja de valer desde la siguiente petición). `false` si la ficha
-/// está retirada o no existe: nunca se cambia la clave de una retirada. La
-/// huella y el prefijo se validan como al crear la ficha, y la huella no puede
-/// ser ya de otra ficha (error claro, sin imprimirla).
-pub fn cambiar_clave(
-    conexion: &Connection,
-    id: i64,
-    clave_hash: &str,
-    clave_prefijo: &str,
-    ahora: &str,
-) -> Result<bool> {
-    validar_clave(clave_hash, clave_prefijo)?;
-    let ahora = formatear_fecha(&exigir_ahora(ahora)?);
-    // La comprobación y el cambio, juntos.
-    let transaccion = transaccion(conexion)?;
-    let activa: Option<i64> = transaccion
-        .query_row(
-            "SELECT id FROM AGENTES WHERE id = ?1 AND retirado_en IS NULL",
-            params![id],
-            |fila| fila.get(0),
-        )
-        .optional()?;
-    if activa.is_none() {
-        return Ok(false);
-    }
-    exigir_huella_libre(&transaccion, clave_hash, Some(id))?;
-    let cambiadas = transaccion.execute(
-        "UPDATE AGENTES SET clave_hash = ?1, clave_prefijo = ?2, clave_cambiada_en = ?3 \
-         WHERE id = ?4 AND retirado_en IS NULL",
-        params![clave_hash, clave_prefijo, ahora, id],
-    )?;
-    transaccion.commit()?;
-    Ok(cambiadas > 0)
-}
-
-/// Retira una ficha (baja lógica). Es final: no se reactiva ni se borra, y su
-/// nombre no se reutiliza. Retira también, en la misma transacción, todos sus
-/// permisos vigentes (`retirado_por = usuario`, `retirado_en = ahora`): sin
-/// ficha no hay permisos colgando que sigan contando. Los caducados y los que
-/// ya estaban retirados no se tocan. `false` si ya estaba retirada o no existe.
-pub fn retirar_agente(conexion: &Connection, id: i64, ahora: &str) -> Result<bool> {
-    let ahora_fecha = exigir_ahora(ahora)?;
-    let ahora = formatear_fecha(&ahora_fecha);
-    let transaccion = transaccion(conexion)?;
-    let cambiadas = transaccion.execute(
-        "UPDATE AGENTES SET retirado_en = ?1 WHERE id = ?2 AND retirado_en IS NULL",
-        params![ahora, id],
-    )?;
-    if cambiadas == 0 {
-        return Ok(false);
-    }
-    retirar_vigentes(
-        &transaccion,
-        Some(id),
-        &ahora_fecha,
-        &ahora,
-        RETIRADO_POR_USUARIO,
-    )?;
-    transaccion.commit()?;
-    Ok(true)
-}
-
-// ------------------------------------------------------------------- permisos
-
-const SELECCION_PERMISO: &str = "SELECT id, agente_id, nivel, sensibles, creado_en, caduca_en, \
-                                 renovado_en, retirado_en, retirado_por FROM PERMISOS_AGENTE";
-
-type FilaPermiso = std::result::Result<PermisoAgente, Ilegible>;
-
-fn mapear_permiso(fila: &Row<'_>) -> rusqlite::Result<FilaPermiso> {
-    let id: i64 = fila.get(0)?;
-    tolerar(id, leer_permiso(fila, id))
-}
-
-fn leer_permiso(fila: &Row<'_>, id: i64) -> rusqlite::Result<FilaPermiso> {
-    let agente_id: i64 = fila.get(1)?;
-    let nivel: String = fila.get(2)?;
-    let sensibles: i64 = fila.get(3)?;
-    let creado_en: String = fila.get(4)?;
-    let caduca_en: String = fila.get(5)?;
-    let renovado_en: Option<String> = fila.get(6)?;
-    let retirado_en: Option<String> = fila.get(7)?;
-    let retirado_por: Option<String> = fila.get(8)?;
-
-    let Some(nivel) = NivelAgente::desde_texto(&nivel) else {
-        return fila_ilegible(id, "el nivel es desconocido");
-    };
-    // Solo 0 y 1: cualquier otro valor no se interpreta como un «sí».
-    let sensibles = match sensibles {
-        0 => false,
-        1 => true,
-        _ => return fila_ilegible(id, "el valor de «sensibles» no es válido"),
-    };
-    if creado_en.trim().is_empty() || caduca_en.trim().is_empty() {
-        return fila_ilegible(id, "tiene una fecha vacía");
-    }
-    if parsear_fecha(&caduca_en).is_none() {
-        return fila_ilegible(id, "la fecha de caducidad no es válida");
-    }
-    let vacia = |fecha: &Option<String>| fecha.as_deref().is_some_and(|f| f.trim().is_empty());
-    if vacia(&renovado_en) || vacia(&retirado_en) {
-        return fila_ilegible(id, "tiene una fecha vacía");
-    }
-    Ok(Ok(PermisoAgente {
-        id,
-        agente_id,
-        nivel,
-        sensibles,
-        creado_en,
-        caduca_en,
-        renovado_en,
-        retirado_en,
-        retirado_por,
-        destinos: Vec::new(),
-    }))
-}
-
-/// Un destino leído de una fila: uno de los tres, o por qué no se entiende.
-fn leer_destino(fila: &Row<'_>) -> rusqlite::Result<std::result::Result<DestinoPermiso, Ilegible>> {
-    let id: i64 = fila.get(0)?;
-    tolerar(id, leer_destino_columnas(fila, id))
-}
-
-fn leer_destino_columnas(
-    fila: &Row<'_>,
-    id: i64,
-) -> rusqlite::Result<std::result::Result<DestinoPermiso, Ilegible>> {
-    let host_id: Option<i64> = fila.get(1)?;
-    let grupo_id: Option<i64> = fila.get(2)?;
-    let etiqueta: Option<String> = fila.get(3)?;
-    match (host_id, grupo_id, etiqueta) {
-        (Some(host), None, None) => Ok(Ok(DestinoPermiso::Host(host))),
-        (None, Some(grupo), None) => Ok(Ok(DestinoPermiso::Grupo(grupo))),
-        (None, None, Some(etiqueta)) => {
-            let etiqueta = etiqueta.trim().to_lowercase();
-            if etiqueta.is_empty() {
-                fila_ilegible(id, "la etiqueta del destino está vacía")
-            } else {
-                Ok(Ok(DestinoPermiso::Etiqueta(etiqueta)))
-            }
-        }
-        (None, None, None) => fila_ilegible(id, "el destino está vacío"),
-        _ => fila_ilegible(id, "el destino tiene más de un campo rellenado"),
-    }
-}
-
-/// Rellena los destinos de unos permisos, en el orden en que se guardaron,
-/// saltando (con un aviso) los que no se entienden y sin repetir los que dicen
-/// lo mismo. Una sola sentencia preparada para todos, que busca por el índice de
-/// `permiso_id`, y un solo aviso por lectura.
-fn cargar_destinos(conexion: &Connection, permisos: &mut [PermisoAgente]) -> Result<()> {
-    if permisos.is_empty() {
-        return Ok(());
-    }
-    let mut sentencia = conexion.prepare_cached(
-        "SELECT id, host_id, grupo_id, etiqueta FROM PERMISO_DESTINOS \
-         WHERE permiso_id = ?1 ORDER BY id",
-    )?;
-    let mut legibles = Vec::new();
-    let mut ilegibles = Vec::new();
-    for permiso in permisos.iter_mut() {
-        let filas = sentencia.query_map(params![permiso.id], |fila| {
-            let id: i64 = fila.get(0)?;
-            Ok((id, leer_destino(fila)?))
-        })?;
-        for fila in filas {
-            let (id, destino) = fila?;
-            match destino {
-                Ok(destino) => {
-                    legibles.push(id);
-                    if !permiso.destinos.contains(&destino) {
-                        permiso.destinos.push(destino);
-                    }
-                }
-                Err(ilegible) => ilegibles.push(ilegible),
-            }
-        }
-    }
-    drop(sentencia);
-    avisar_ilegibles(conexion, "PERMISO_DESTINOS", &legibles, ilegibles);
-    Ok(())
-}
-
-/// Lee permisos de una consulta, saltando (con un aviso) los ilegibles, y se
-/// queda con los que cumplen `conservar` antes de cargar sus destinos: así los
-/// destinos de los que no interesan (los caducados, que pueden ser miles) no se
-/// leen. Un error real de SQLite sí se propaga.
-fn consultar_permisos(
-    conexion: &Connection,
-    resto: &str,
-    parametros: &[&dyn rusqlite::ToSql],
-    conservar: impl Fn(&PermisoAgente) -> bool,
-) -> Result<Vec<PermisoAgente>> {
-    let mut sentencia = conexion.prepare(&format!("{SELECCION_PERMISO} {resto}"))?;
-    let filas = sentencia.query_map(parametros, mapear_permiso)?;
-    let mut permisos = Vec::new();
-    let mut ilegibles = Vec::new();
-    for fila in filas {
-        match fila? {
-            Ok(permiso) => permisos.push(permiso),
-            Err(ilegible) => ilegibles.push(ilegible),
-        }
-    }
-    let legibles: Vec<i64> = permisos.iter().map(|permiso| permiso.id).collect();
-    avisar_ilegibles(conexion, "PERMISOS_AGENTE", &legibles, ilegibles);
-    permisos.retain(|permiso| conservar(permiso));
-    cargar_destinos(conexion, &mut permisos)?;
-    Ok(permisos)
-}
-
 /// ¿Existe una fila con ese id en la tabla? Solo se llama con un nombre de
 /// tabla fijo del código (GRUPOS), nunca con texto de fuera.
-fn existe(conexion: &Connection, tabla: &str, id: i64) -> Result<bool> {
+pub(crate) fn existe(conexion: &Connection, tabla: &str, id: i64) -> Result<bool> {
     Ok(conexion
         .query_row(
             &format!("SELECT 1 FROM {tabla} WHERE id = ?1"),
@@ -963,46 +549,276 @@ fn existe(conexion: &Connection, tabla: &str, id: i64) -> Result<bool> {
         .is_some())
 }
 
-/// Da un permiso a un agente y devuelve su id: nivel, destinos, duración (de 1
-/// a 168 horas desde `ahora`) y si puede leer ficheros sensibles. Exige una
-/// ficha activa, al menos un destino y que los hosts (de tipo `ssh`: los
-/// escritorios remotos no tienen agente) y los grupos existan; las etiquetas se
-/// guardan recortadas y en minúsculas, sin repetir, y `sin-agentes` no vale.
-/// Todo va en una transacción, la comprobación de la ficha incluida: o se guarda
-/// el permiso con todos sus destinos, o nada, y un permiso nunca nace en una
-/// ficha que se retira a la vez.
-pub fn dar_permiso(
-    conexion: &Connection,
-    agente_id: i64,
-    nivel: NivelAgente,
-    sensibles: bool,
-    destinos: &[DestinoPermiso],
-    duracion_horas: u32,
-    ahora: &str,
-) -> Result<i64> {
-    validar_duracion(duracion_horas)?;
-    let ahora = exigir_ahora(ahora)?;
-    let caduca_en = sumar_horas(&ahora, duracion_horas)?;
-    let ahora = formatear_fecha(&ahora);
-    let destinos = normalizar_destinos(destinos)?;
+/// ¿Es una fecha opcional que está, pero vacía?
+fn fecha_vacia(fecha: Option<&String>) -> bool {
+    fecha.is_some_and(|fecha| fecha.trim().is_empty())
+}
 
-    let transaccion = transaccion(conexion)?;
-    let ficha: Option<Option<String>> = transaccion
+// ---------------------------------------------------------------------- clave
+
+/// El id de la única fila de CLAVE_AGENTES.
+const ID_CLAVE: i64 = 1;
+
+type FilaClave = std::result::Result<ClaveAgentes, Ilegible>;
+
+fn mapear_clave(fila: &Row<'_>) -> rusqlite::Result<FilaClave> {
+    let id: i64 = fila.get(0)?;
+    tolerar(id, leer_fila_clave(fila, id))
+}
+
+fn leer_fila_clave(fila: &Row<'_>, id: i64) -> rusqlite::Result<FilaClave> {
+    let clave_hash: String = fila.get(1)?;
+    let clave_prefijo: String = fila.get(2)?;
+    let creada_en: String = fila.get(3)?;
+    let cambiada_en: String = fila.get(4)?;
+    if !es_huella_valida(&clave_hash) || !es_prefijo_valido(&clave_prefijo) {
+        return fila_ilegible(id, "no tiene la huella o el prefijo de la clave");
+    }
+    if creada_en.trim().is_empty() || cambiada_en.trim().is_empty() {
+        return fila_ilegible(id, "tiene una fecha vacía");
+    }
+    Ok(Ok(ClaveAgentes {
+        clave_hash,
+        clave_prefijo,
+        creada_en,
+        cambiada_en,
+    }))
+}
+
+/// La clave de agentes del equipo, o `None` si no hay. Una fila que no se puede
+/// leer (una huella que no es un SHA-256, un prefijo raro, una fecha vacía, una
+/// columna con otro tipo) también da `None`, con un aviso en el log: falla
+/// cerrado, porque sin una huella válida ninguna clave casa con ella.
+pub fn leer_clave(conexion: &Connection) -> Result<Option<ClaveAgentes>> {
+    let fila = conexion
         .query_row(
-            "SELECT retirado_en FROM AGENTES WHERE id = ?1",
-            params![agente_id],
-            |fila| fila.get(0),
+            "SELECT id, clave_hash, clave_prefijo, creada_en, cambiada_en FROM CLAVE_AGENTES \
+             WHERE id = ?1",
+            params![ID_CLAVE],
+            mapear_clave,
         )
         .optional()?;
-    match ficha {
-        None => bail!("ese agente ya no existe"),
-        Some(Some(_)) => bail!("la ficha del agente está retirada: no se le pueden dar permisos"),
-        Some(None) => {}
+    match fila {
+        Some(Ok(clave)) => {
+            avisar_ilegibles(conexion, "CLAVE_AGENTES", &[ID_CLAVE], Vec::new());
+            Ok(Some(clave))
+        }
+        Some(Err(ilegible)) => {
+            avisar_ilegibles(conexion, "CLAVE_AGENTES", &[], vec![ilegible]);
+            Ok(None)
+        }
+        None => Ok(None),
     }
-    for destino in &destinos {
+}
+
+/// Guarda la huella y el prefijo de la clave de agentes: crea la fila si no
+/// había ninguna (`Creada`) o la sustituye (`Cambiada`), conservando
+/// `creada_en`; `cambiada_en` pasa a ser `ahora`. Una fila que había pero no se
+/// podía leer se sustituye igual (y si su `creada_en` no servía, se rehace con
+/// `ahora`). La huella (SHA-256, 64 hexadecimales en minúscula) y el prefijo
+/// (12 caracteres que empiezan por `magi_ag_`) los calcula quien genera la
+/// clave: aquí nunca llega la clave, y lo que no tiene esa forma se rechaza.
+/// Va en su propia transacción `IMMEDIATE`: quien llama no puede tener otra
+/// abierta en la misma conexión.
+pub fn fijar_clave(
+    conexion: &Connection,
+    clave_hash: &str,
+    clave_prefijo: &str,
+    ahora: &str,
+) -> Result<CambioClave> {
+    validar_clave(clave_hash, clave_prefijo)?;
+    let ahora = formatear_fecha(&exigir_ahora(ahora)?);
+    let transaccion = transaccion(conexion)?;
+    let habia: bool = transaccion
+        .query_row(
+            "SELECT 1 FROM CLAVE_AGENTES WHERE id = ?1",
+            params![ID_CLAVE],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some();
+    transaccion.execute(
+        "INSERT INTO CLAVE_AGENTES (id, clave_hash, clave_prefijo, creada_en, cambiada_en) \
+         VALUES (?1, ?2, ?3, ?4, ?4) \
+         ON CONFLICT(id) DO UPDATE SET \
+           clave_hash = excluded.clave_hash, \
+           clave_prefijo = excluded.clave_prefijo, \
+           cambiada_en = excluded.cambiada_en, \
+           creada_en = CASE \
+             WHEN typeof(creada_en) = 'text' AND trim(creada_en) <> '' THEN creada_en \
+             ELSE excluded.creada_en END",
+        params![ID_CLAVE, clave_hash, clave_prefijo, ahora],
+    )?;
+    transaccion.commit()?;
+    Ok(if habia {
+        CambioClave::Cambiada
+    } else {
+        CambioClave::Creada
+    })
+}
+
+// ---------------------------------------------------------------------- modos
+
+const SELECCION_MODO: &str = "SELECT id, modo, creado_en, caduca_en, renovado_en, quitado_en, \
+                              quitado_por FROM MODOS_AGENTES";
+
+type FilaModo = std::result::Result<ModoDado, Ilegible>;
+
+fn mapear_modo(fila: &Row<'_>) -> rusqlite::Result<FilaModo> {
+    let id: i64 = fila.get(0)?;
+    tolerar(id, leer_fila_modo(fila, id))
+}
+
+fn leer_fila_modo(fila: &Row<'_>, id: i64) -> rusqlite::Result<FilaModo> {
+    let modo: String = fila.get(1)?;
+    let creado_en: String = fila.get(2)?;
+    let caduca_en: String = fila.get(3)?;
+    let renovado_en: Option<String> = fila.get(4)?;
+    let quitado_en: Option<String> = fila.get(5)?;
+    let quitado_por: Option<String> = fila.get(6)?;
+
+    let Some(modo) = ModoAgente::desde_texto(&modo) else {
+        return fila_ilegible(id, "el modo es desconocido");
+    };
+    if creado_en.trim().is_empty() || caduca_en.trim().is_empty() {
+        return fila_ilegible(id, "tiene una fecha vacía");
+    }
+    if parsear_fecha(&caduca_en).is_none() {
+        return fila_ilegible(id, "la fecha de caducidad no es válida");
+    }
+    if fecha_vacia(renovado_en.as_ref()) || fecha_vacia(quitado_en.as_ref()) {
+        return fila_ilegible(id, "tiene una fecha vacía");
+    }
+    // Quitado y quién lo quitó van juntos, y solo lo quitan el usuario o un
+    // corte. Una fila a medias se salta: nunca concede nada.
+    match (&quitado_en, quitado_por.as_deref()) {
+        (None, None) | (Some(_), Some(QUITADO_POR_USUARIO | QUITADO_POR_CORTE)) => {}
+        _ => return fila_ilegible(id, "no se sabe si está quitado ni quién lo quitó"),
+    }
+    Ok(Ok(ModoDado {
+        id,
+        modo,
+        creado_en,
+        caduca_en,
+        renovado_en,
+        quitado_en,
+        quitado_por,
+        destinos: Vec::new(),
+    }))
+}
+
+/// Un destino leído de una fila: uno de los cuatro, o por qué no se entiende.
+fn leer_destino(fila: &Row<'_>) -> rusqlite::Result<std::result::Result<DestinoModo, Ilegible>> {
+    let id: i64 = fila.get(0)?;
+    tolerar(id, leer_destino_columnas(fila, id))
+}
+
+fn leer_destino_columnas(
+    fila: &Row<'_>,
+    id: i64,
+) -> rusqlite::Result<std::result::Result<DestinoModo, Ilegible>> {
+    let host_id: Option<i64> = fila.get(1)?;
+    let grupo_id: Option<i64> = fila.get(2)?;
+    let etiqueta: Option<String> = fila.get(3)?;
+    let todos: i64 = fila.get(4)?;
+    // Solo 0 y 1: cualquier otro valor no se interpreta como un «sí».
+    let todos = match todos {
+        0 => false,
+        1 => true,
+        _ => return fila_ilegible(id, "el valor de «todos» no es válido"),
+    };
+    match (host_id, grupo_id, etiqueta, todos) {
+        (Some(host), None, None, false) => Ok(Ok(DestinoModo::Host(host))),
+        (None, Some(grupo), None, false) => Ok(Ok(DestinoModo::Grupo(grupo))),
+        (None, None, Some(etiqueta), false) => match normalizar_etiqueta(&etiqueta) {
+            Ok(etiqueta) => Ok(Ok(DestinoModo::Etiqueta(etiqueta))),
+            Err(_) => fila_ilegible(id, "la etiqueta del destino no vale como destino"),
+        },
+        (None, None, None, true) => Ok(Ok(DestinoModo::Todos)),
+        (None, None, None, false) => fila_ilegible(id, "el destino está vacío"),
+        _ => fila_ilegible(id, "el destino tiene más de un campo rellenado"),
+    }
+}
+
+/// Rellena los destinos de unos modos, en el orden en que se guardaron,
+/// saltando (con un aviso) los que no se entienden y sin repetir los que dicen
+/// lo mismo. «Todos» en un modo libre (la base tocada a mano) también se salta:
+/// la vía libre nunca cubre toda la flota. Una sola sentencia preparada para
+/// todos, que busca por el índice de `modo_id`, y un solo aviso por lectura.
+fn cargar_destinos(conexion: &Connection, modos: &mut [ModoDado]) -> Result<()> {
+    if modos.is_empty() {
+        return Ok(());
+    }
+    let mut sentencia = conexion.prepare_cached(
+        "SELECT id, host_id, grupo_id, etiqueta, todos FROM MODO_DESTINOS \
+         WHERE modo_id = ?1 ORDER BY id",
+    )?;
+    let mut legibles = Vec::new();
+    let mut ilegibles = Vec::new();
+    for modo in modos.iter_mut() {
+        let filas = sentencia.query_map(params![modo.id], |fila| {
+            let id: i64 = fila.get(0)?;
+            Ok((id, leer_destino(fila)?))
+        })?;
+        for fila in filas {
+            let (id, destino) = fila?;
+            match destino {
+                Ok(DestinoModo::Todos) if modo.modo == ModoAgente::Libre => {
+                    ilegibles.push(Ilegible {
+                        id,
+                        motivo: "«todos los hosts» no vale en un modo libre".to_string(),
+                    });
+                }
+                Ok(destino) => {
+                    legibles.push(id);
+                    if !modo.destinos.contains(&destino) {
+                        modo.destinos.push(destino);
+                    }
+                }
+                Err(ilegible) => ilegibles.push(ilegible),
+            }
+        }
+    }
+    drop(sentencia);
+    avisar_ilegibles(conexion, "MODO_DESTINOS", &legibles, ilegibles);
+    Ok(())
+}
+
+/// Lee modos de una consulta, saltando (con un aviso) los ilegibles, y se queda
+/// con los que cumplen `conservar` antes de cargar sus destinos: así los
+/// destinos de los que no interesan (los caducados, que pueden ser miles) no se
+/// leen. Un error real de SQLite sí se propaga.
+fn consultar_modos(
+    conexion: &Connection,
+    resto: &str,
+    parametros: &[&dyn rusqlite::ToSql],
+    conservar: impl Fn(&ModoDado) -> bool,
+) -> Result<Vec<ModoDado>> {
+    let mut sentencia = conexion.prepare(&format!("{SELECCION_MODO} {resto}"))?;
+    let filas = sentencia.query_map(parametros, mapear_modo)?;
+    let mut modos = Vec::new();
+    let mut ilegibles = Vec::new();
+    for fila in filas {
+        match fila? {
+            Ok(modo) => modos.push(modo),
+            Err(ilegible) => ilegibles.push(ilegible),
+        }
+    }
+    let legibles: Vec<i64> = modos.iter().map(|modo| modo.id).collect();
+    avisar_ilegibles(conexion, "MODOS_AGENTES", &legibles, ilegibles);
+    modos.retain(|modo| conservar(modo));
+    cargar_destinos(conexion, &mut modos)?;
+    Ok(modos)
+}
+
+/// Comprueba, dentro de la transacción de quien llama, que los hosts de los
+/// destinos existen y son `ssh` (los escritorios remotos no tienen agente) y
+/// que los grupos existen.
+fn comprobar_destinos(conexion: &Connection, destinos: &[DestinoModo]) -> Result<()> {
+    for destino in destinos {
         match destino {
-            DestinoPermiso::Host(id) => {
-                let tipo: Option<String> = transaccion
+            DestinoModo::Host(id) => {
+                let tipo: Option<String> = conexion
                     .query_row(
                         "SELECT tipo FROM HOSTS WHERE id = ?1",
                         params![id],
@@ -1012,195 +828,216 @@ pub fn dar_permiso(
                 match tipo {
                     None => bail!("ese host ya no existe"),
                     Some(tipo) if TipoHost::desde_texto(&tipo) != Some(TipoHost::Ssh) => bail!(
-                        "ese host no es un host ssh: un permiso de agente solo cubre hosts ssh, \
+                        "ese host no es un host ssh: un modo para agentes solo cubre hosts ssh, \
                          no escritorios remotos"
                     ),
                     Some(_) => {}
                 }
             }
-            DestinoPermiso::Grupo(id) if !existe(&transaccion, "GRUPOS", *id)? => {
+            DestinoModo::Grupo(id) if !existe(conexion, "GRUPOS", *id)? => {
                 bail!("ese grupo ya no existe")
             }
             _ => {}
         }
     }
+    Ok(())
+}
+
+/// Da un modo y devuelve su id: modo, destinos y duración en minutos desde
+/// `ahora` (la vía libre, 15, 60 o 240; los demás, horas enteras de 1 a 168).
+/// Exige al menos un destino y que los hosts (de tipo `ssh`) y los grupos
+/// existan; las etiquetas se guardan recortadas y en minúsculas, sin repetir,
+/// `sin-agentes` no vale y «todos» no vale para la vía libre. Todo va en una
+/// transacción: o se guarda el modo con todos sus destinos, o nada.
+pub fn dar_modo(
+    conexion: &Connection,
+    modo: ModoAgente,
+    destinos: &[DestinoModo],
+    duracion_min: u32,
+    ahora: &str,
+) -> Result<i64> {
+    validar_duracion(modo, duracion_min)?;
+    let ahora = exigir_ahora(ahora)?;
+    let caduca_en = sumar_minutos(&ahora, duracion_min)?;
+    let ahora = formatear_fecha(&ahora);
+    let destinos = normalizar_destinos(modo, destinos)?;
+
+    let transaccion = transaccion(conexion)?;
+    comprobar_destinos(&transaccion, &destinos)?;
     transaccion.execute(
-        "INSERT INTO PERMISOS_AGENTE (agente_id, nivel, sensibles, creado_en, caduca_en, \
-         renovado_en, retirado_en, retirado_por) VALUES (?1, ?2, ?3, ?4, ?5, NULL, NULL, NULL)",
-        params![
-            agente_id,
-            nivel.como_texto(),
-            i64::from(sensibles),
-            ahora,
-            caduca_en
-        ],
+        "INSERT INTO MODOS_AGENTES (modo, creado_en, caduca_en, renovado_en, quitado_en, \
+         quitado_por) VALUES (?1, ?2, ?3, NULL, NULL, NULL)",
+        params![modo.como_texto(), ahora, caduca_en],
     )?;
-    let permiso_id = transaccion.last_insert_rowid();
+    let modo_id = transaccion.last_insert_rowid();
     for destino in &destinos {
         match destino {
-            DestinoPermiso::Host(id) => transaccion.execute(
-                "INSERT INTO PERMISO_DESTINOS (permiso_id, host_id, grupo_id, etiqueta) \
-                 VALUES (?1, ?2, NULL, NULL)",
-                params![permiso_id, id],
+            DestinoModo::Host(id) => transaccion.execute(
+                "INSERT INTO MODO_DESTINOS (modo_id, host_id, grupo_id, etiqueta, todos) \
+                 VALUES (?1, ?2, NULL, NULL, 0)",
+                params![modo_id, id],
             )?,
-            DestinoPermiso::Grupo(id) => transaccion.execute(
-                "INSERT INTO PERMISO_DESTINOS (permiso_id, host_id, grupo_id, etiqueta) \
-                 VALUES (?1, NULL, ?2, NULL)",
-                params![permiso_id, id],
+            DestinoModo::Grupo(id) => transaccion.execute(
+                "INSERT INTO MODO_DESTINOS (modo_id, host_id, grupo_id, etiqueta, todos) \
+                 VALUES (?1, NULL, ?2, NULL, 0)",
+                params![modo_id, id],
             )?,
-            DestinoPermiso::Etiqueta(etiqueta) => transaccion.execute(
-                "INSERT INTO PERMISO_DESTINOS (permiso_id, host_id, grupo_id, etiqueta) \
-                 VALUES (?1, NULL, NULL, ?2)",
-                params![permiso_id, etiqueta],
+            DestinoModo::Etiqueta(etiqueta) => transaccion.execute(
+                "INSERT INTO MODO_DESTINOS (modo_id, host_id, grupo_id, etiqueta, todos) \
+                 VALUES (?1, NULL, NULL, ?2, 0)",
+                params![modo_id, etiqueta],
+            )?,
+            DestinoModo::Todos => transaccion.execute(
+                "INSERT INTO MODO_DESTINOS (modo_id, host_id, grupo_id, etiqueta, todos) \
+                 VALUES (?1, NULL, NULL, NULL, 1)",
+                params![modo_id],
             )?,
         };
     }
     transaccion.commit()?;
-    Ok(permiso_id)
+    Ok(modo_id)
 }
 
-/// Renueva un permiso: `caduca_en` pasa a ser `ahora` más la duración (de 1 a
-/// 168 horas) y `renovado_en`, `ahora`. Un permiso caducado sí se puede
-/// renovar. `false` si está retirado, si su ficha de agente está retirada o si
-/// no existe: un retirado no vuelve (se da otro permiso).
-pub fn renovar_permiso(
+/// Renueva un modo: `caduca_en` pasa a ser `ahora` más la duración (en minutos,
+/// la que admite su modo) y `renovado_en`, `ahora`. Uno caducado sí se puede
+/// renovar. `false` si está quitado, si no existe o si su fila no se puede leer:
+/// un quitado no vuelve (se da otro modo).
+pub fn renovar_modo(
     conexion: &Connection,
-    permiso_id: i64,
-    duracion_horas: u32,
+    id: i64,
+    duracion_min: u32,
     ahora: &str,
 ) -> Result<bool> {
-    validar_duracion(duracion_horas)?;
     let ahora = exigir_ahora(ahora)?;
-    let caduca_en = sumar_horas(&ahora, duracion_horas)?;
+    let caduca_en = sumar_minutos(&ahora, duracion_min)?;
     let ahora = formatear_fecha(&ahora);
-    let cambiadas = conexion.execute(
-        "UPDATE PERMISOS_AGENTE SET caduca_en = ?1, renovado_en = ?2 \
-         WHERE id = ?3 AND retirado_en IS NULL \
-           AND agente_id IN (SELECT id FROM AGENTES WHERE retirado_en IS NULL)",
-        params![caduca_en, ahora, permiso_id],
+    // La lectura del modo (para validar la duración) y el cambio, juntos.
+    let transaccion = transaccion(conexion)?;
+    let fila: Option<(Option<String>, Option<String>)> = transaccion
+        .query_row(
+            "SELECT modo, quitado_en FROM MODOS_AGENTES WHERE id = ?1",
+            params![id],
+            // Lo que no es texto no se entiende: no hay modo que renovar.
+            |fila| Ok((fila.get(0).ok(), fila.get(1).ok())),
+        )
+        .optional()?;
+    let Some((Some(modo), None)) = fila else {
+        return Ok(false);
+    };
+    let Some(modo) = ModoAgente::desde_texto(&modo) else {
+        return Ok(false);
+    };
+    validar_duracion(modo, duracion_min)?;
+    let cambiadas = transaccion.execute(
+        "UPDATE MODOS_AGENTES SET caduca_en = ?1, renovado_en = ?2 \
+         WHERE id = ?3 AND quitado_en IS NULL",
+        params![caduca_en, ahora, id],
     )?;
+    transaccion.commit()?;
     Ok(cambiadas > 0)
 }
 
-/// Retira un permiso (es final). `por` es `usuario` (con `x`) o `corte` (con `X`
-/// o `magi agentes cortar`); cualquier otro valor es un error. `false` si ya
-/// estaba retirado o no existe.
-pub fn retirar_permiso(
-    conexion: &Connection,
-    permiso_id: i64,
-    por: &str,
-    ahora: &str,
-) -> Result<bool> {
-    if por != RETIRADO_POR_USUARIO && por != RETIRADO_POR_CORTE {
-        bail!("un permiso solo lo retira «{RETIRADO_POR_USUARIO}» o un «{RETIRADO_POR_CORTE}»");
+/// Quita un modo (es final). `por` es `usuario` (con `x`, `t` o `m`) o `corte`
+/// (con `X` o `magi agentes cortar`); cualquier otro valor es un error. `false`
+/// si ya estaba quitado o no existe.
+pub fn quitar_modo(conexion: &Connection, id: i64, por: &str, ahora: &str) -> Result<bool> {
+    if por != QUITADO_POR_USUARIO && por != QUITADO_POR_CORTE {
+        bail!("un modo solo lo quita «{QUITADO_POR_USUARIO}» o un «{QUITADO_POR_CORTE}»");
     }
     let ahora = formatear_fecha(&exigir_ahora(ahora)?);
     let cambiadas = conexion.execute(
-        "UPDATE PERMISOS_AGENTE SET retirado_en = ?1, retirado_por = ?2 \
-         WHERE id = ?3 AND retirado_en IS NULL",
-        params![ahora, por, permiso_id],
+        "UPDATE MODOS_AGENTES SET quitado_en = ?1, quitado_por = ?2 \
+         WHERE id = ?3 AND quitado_en IS NULL",
+        params![ahora, por, id],
     )?;
     Ok(cambiadas > 0)
 }
 
-/// Retira, dentro de la transacción de quien llama, los permisos vigentes en
-/// `ahora_fecha` (sin retirar y sin caducar) de un agente o de todos, con el
-/// `por` dado, y devuelve cuántos. Los caducados no se tocan: ya no autorizan
-/// nada. Lo que no se puede leer (una caducidad que no es texto o fecha) no
-/// cuenta como vigente. Un permiso con un nivel que no se entiende sí se retira
-/// si su caducidad es válida: retirar siempre es del lado seguro.
-fn retirar_vigentes(
-    conexion: &Connection,
-    agente_id: Option<i64>,
-    ahora_fecha: &DateTime<FixedOffset>,
-    ahora: &str,
-    por: &str,
-) -> Result<usize> {
-    let candidatos: Vec<(i64, Option<String>)> = {
-        let mut sentencia = match agente_id {
-            Some(_) => conexion.prepare(
-                "SELECT id, caduca_en FROM PERMISOS_AGENTE \
-                 WHERE retirado_en IS NULL AND agente_id = ?1 ORDER BY id",
-            )?,
-            None => conexion.prepare(
-                "SELECT id, caduca_en FROM PERMISOS_AGENTE WHERE retirado_en IS NULL ORDER BY id",
-            )?,
-        };
-        let leer = |fila: &Row<'_>| -> rusqlite::Result<(i64, Option<String>)> {
-            // Una caducidad con otro tipo no se entiende: no cuenta como vigente.
-            Ok((fila.get::<_, i64>(0)?, fila.get::<_, String>(1).ok()))
-        };
-        let filas = match agente_id {
-            Some(agente_id) => sentencia.query_map(params![agente_id], leer)?,
-            None => sentencia.query_map([], leer)?,
-        };
-        filas.collect::<rusqlite::Result<Vec<_>>>()?
-    };
-    let mut retirados = 0;
-    for (id, caduca_en) in candidatos {
-        let vigente = caduca_en
-            .as_deref()
-            .and_then(parsear_fecha)
-            .is_some_and(|caduca| caduca > *ahora_fecha);
-        if !vigente {
-            continue;
-        }
-        retirados += conexion.execute(
-            "UPDATE PERMISOS_AGENTE SET retirado_en = ?1, retirado_por = ?2 \
-             WHERE id = ?3 AND retirado_en IS NULL",
-            params![ahora, por, id],
-        )?;
-    }
-    Ok(retirados)
-}
-
-/// Retira todos los permisos vigentes en `ahora` (sin retirar y sin caducar)
-/// con `retirado_por = corte` y devuelve cuántos. Los caducados no se tocan:
-/// ya no autorizan nada. Es la mitad de `X` y de `magi agentes cortar`.
-pub fn cortar_permisos(conexion: &Connection, ahora: &str) -> Result<usize> {
+/// Quita todos los modos vigentes en `ahora` (sin quitar y sin caducar) con
+/// `quitado_por = corte` y dice cuántos, y cuántos de ellos eran vías libres.
+/// Los caducados no se tocan: ya no autorizan nada. Lo que no se puede leer
+/// (una caducidad que no es texto o fecha) no cuenta como vigente; un modo con
+/// un valor que no se entiende sí se quita si su caducidad es válida (quitar
+/// siempre es del lado seguro), pero no cuenta como vía libre. Es la mitad de
+/// `X` y de `magi agentes cortar`; la otra la hace el servidor.
+pub fn cortar_modos(conexion: &Connection, ahora: &str) -> Result<CorteModos> {
     let ahora_fecha = exigir_ahora(ahora)?;
     let ahora = formatear_fecha(&ahora_fecha);
     let transaccion = transaccion(conexion)?;
-    let retirados = retirar_vigentes(&transaccion, None, &ahora_fecha, &ahora, RETIRADO_POR_CORTE)?;
+    let candidatos: Vec<(i64, Option<String>, Option<String>)> = {
+        let mut sentencia = transaccion.prepare(
+            "SELECT id, modo, caduca_en FROM MODOS_AGENTES WHERE quitado_en IS NULL ORDER BY id",
+        )?;
+        let filas = sentencia.query_map([], |fila| {
+            // Lo que tiene otro tipo no se entiende: ni vigente ni libre.
+            Ok((
+                fila.get::<_, i64>(0)?,
+                fila.get::<_, String>(1).ok(),
+                fila.get::<_, String>(2).ok(),
+            ))
+        })?;
+        filas.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let mut corte = CorteModos::default();
+    for (id, modo, caduca_en) in candidatos {
+        let vigente = caduca_en
+            .as_deref()
+            .and_then(parsear_fecha)
+            .is_some_and(|caduca| caduca > ahora_fecha);
+        if !vigente {
+            continue;
+        }
+        let quitadas = transaccion.execute(
+            "UPDATE MODOS_AGENTES SET quitado_en = ?1, quitado_por = ?2 \
+             WHERE id = ?3 AND quitado_en IS NULL",
+            params![ahora, QUITADO_POR_CORTE, id],
+        )?;
+        if quitadas > 0 {
+            corte.modos += 1;
+            if modo.as_deref().and_then(ModoAgente::desde_texto) == Some(ModoAgente::Libre) {
+                corte.libres += 1;
+            }
+        }
+    }
     transaccion.commit()?;
-    Ok(retirados)
+    Ok(corte)
 }
 
-/// Todos los permisos de un agente, con sus destinos, por id: vigentes,
-/// caducados y retirados. Los ilegibles se saltan con un aviso.
-pub fn listar_permisos(conexion: &Connection, agente_id: i64) -> Result<Vec<PermisoAgente>> {
-    consultar_permisos(
-        conexion,
-        "WHERE agente_id = ?1 ORDER BY id",
-        &[&agente_id],
-        |_| true,
-    )
+/// Los modos con sus destinos, por id: vigentes y caducados y, con
+/// `incluir_quitados`, también los quitados. Los ilegibles se saltan con un
+/// aviso.
+pub fn listar_modos(conexion: &Connection, incluir_quitados: bool) -> Result<Vec<ModoDado>> {
+    if incluir_quitados {
+        consultar_modos(conexion, "ORDER BY id", &[], |_| true)
+    } else {
+        consultar_modos(
+            conexion,
+            "WHERE quitado_en IS NULL ORDER BY id",
+            &[],
+            |_| true,
+        )
+    }
 }
 
-/// Un permiso por su id. `None` si no existe o no se puede leer.
-pub fn obtener_permiso(conexion: &Connection, permiso_id: i64) -> Result<Option<PermisoAgente>> {
+/// Un modo por su id. `None` si no existe o no se puede leer.
+pub fn obtener_modo(conexion: &Connection, id: i64) -> Result<Option<ModoDado>> {
     Ok(
-        consultar_permisos(conexion, "WHERE id = ?1", &[&permiso_id], |_| true)?
+        consultar_modos(conexion, "WHERE id = ?1", &[&id], |_| true)?
             .into_iter()
             .next(),
     )
 }
 
-/// Los permisos de un agente que autorizan algo en `ahora`: sin retirar y con
-/// `caduca_en` posterior a `ahora`, comparados como instantes. Solo carga los
-/// destinos de esos: los caducados, que pueden ser muchos, no se leen más allá
-/// de su fila.
-pub fn permisos_vigentes(
-    conexion: &Connection,
-    agente_id: i64,
-    ahora: &str,
-) -> Result<Vec<PermisoAgente>> {
+/// Los modos que autorizan algo en `ahora`: sin quitar y con `caduca_en`
+/// posterior a `ahora`, comparados como instantes. Solo carga los destinos de
+/// esos: los caducados, que pueden ser muchos, no se leen más allá de su fila.
+pub fn modos_vigentes(conexion: &Connection, ahora: &str) -> Result<Vec<ModoDado>> {
     exigir_ahora(ahora)?;
-    consultar_permisos(
+    consultar_modos(
         conexion,
-        "WHERE agente_id = ?1 AND retirado_en IS NULL ORDER BY id",
-        &[&agente_id],
-        |permiso| permiso.vigente(ahora),
+        "WHERE quitado_en IS NULL ORDER BY id",
+        &[],
+        |modo| modo.vigente(ahora),
     )
 }
 
@@ -1209,94 +1046,45 @@ mod pruebas {
     use super::*;
 
     #[test]
-    fn el_nombre_valido_es_minusculas_cifras_y_guiones() {
-        for bueno in [
-            "a",
-            "claude",
-            "0",
-            "agente-1",
-            "a-",
-            "a--b",
-            &"a".repeat(32),
+    fn los_modos_van_y_vienen_del_texto_y_se_ordenan_por_rango() {
+        for (modo, texto, rango, persona) in [
+            (ModoAgente::Mirar, "mirar", 1, "mirar"),
+            (
+                ModoAgente::ConAprobacion,
+                "con_aprobacion",
+                2,
+                "con aprobación",
+            ),
+            (ModoAgente::Libre, "libre", 3, "libre"),
         ] {
-            assert!(validar_nombre(bueno).is_ok(), "{bueno}");
+            assert_eq!(modo.como_texto(), texto);
+            assert_eq!(ModoAgente::desde_texto(texto), Some(modo));
+            assert_eq!(modo.rango(), rango);
+            assert_eq!(modo.para_persona(), persona);
+            // Lo que va por la puerta y el protocolo es el mismo texto.
+            assert_eq!(
+                serde_json::to_string(&modo).unwrap(),
+                format!("\"{texto}\"")
+            );
+            assert_eq!(
+                serde_json::from_str::<ModoAgente>(&format!("\"{texto}\"")).unwrap(),
+                modo
+            );
         }
-    }
-
-    #[test]
-    fn el_nombre_invalido_se_rechaza_sin_panico() {
-        let largo = "a".repeat(33);
+        assert!(ModoAgente::Mirar < ModoAgente::ConAprobacion);
+        assert!(ModoAgente::ConAprobacion < ModoAgente::Libre);
         for malo in [
             "",
-            "-a",
-            "A",
-            "Claude",
-            "con espacio",
-            "con_guion_bajo",
-            "a.b",
-            "ñu",
-            "añ",
-            "a\n",
-            "a\0",
-            "日本",
-            "🙂",
-            largo.as_str(),
-            "a\u{200b}",
+            "Mirar",
+            "MIRAR",
+            " mirar",
+            "con aprobación",
+            "con-aprobacion",
+            "operar",
+            "shell",
         ] {
-            assert!(validar_nombre(malo).is_err(), "{malo:?}");
+            assert_eq!(ModoAgente::desde_texto(malo), None, "{malo:?}");
         }
-    }
-
-    #[test]
-    fn la_nota_admite_hasta_200_caracteres_no_bytes() {
-        assert!(validar_nota("").is_ok());
-        assert!(validar_nota(&"ñ".repeat(200)).is_ok());
-        assert!(validar_nota(&"🙂".repeat(200)).is_ok());
-        assert!(validar_nota(&"a".repeat(201)).is_err());
-        assert!(validar_nota(&"ñ".repeat(201)).is_err());
-    }
-
-    #[test]
-    fn la_nota_rechaza_controles_y_marcas_invisibles_pero_no_texto_corriente() {
-        for mala in [
-            "\x1b[2J",
-            "\x1b]52;c;SGVsbG8=\x07",
-            "a\nb",
-            "a\rb",
-            "a\tb",
-            "a\0b",
-            "a\u{7f}b",
-            "a\u{85}b",
-            "a\u{9b}b",
-            "a\u{202e}b",
-            "a\u{2066}b",
-            "a\u{2069}b",
-            "a\u{2028}b",
-            "a\u{2029}b",
-            "a\u{200b}b",
-            "a\u{200f}b",
-            "a\u{2060}b",
-            "a\u{feff}b",
-            "a\u{e0041}b",
-            "a\u{e007f}b",
-        ] {
-            assert!(validar_nota(mala).is_err(), "{mala:?}");
-            assert!(limpiar_nota(mala)
-                .chars()
-                .all(|c| !es_caracter_peligroso(c)));
-        }
-        for buena in ["", "Niño — «prueba» (1/2) 🙂", "日本語", "a b  c"] {
-            assert!(validar_nota(buena).is_ok(), "{buena:?}");
-            assert_eq!(limpiar_nota(buena), buena);
-        }
-        // Lo leído se corrige sin cambiar de largo ni pasar del tope.
-        assert_eq!(limpiar_nota("a\x1bb"), "a\u{fffd}b");
-        assert_eq!(
-            limpiar_nota(&"x".repeat(NOTA_MAX_CARACTERES + 50))
-                .chars()
-                .count(),
-            NOTA_MAX_CARACTERES
-        );
     }
 
     #[test]
@@ -1336,74 +1124,6 @@ mod pruebas {
     }
 
     #[test]
-    fn sin_agentes_no_vale_como_destino_ni_con_otras_mayusculas() {
-        for etiqueta in ["sin-agentes", " SIN-Agentes ", "Sin-Agentes\t"] {
-            let error =
-                normalizar_destinos(&[DestinoPermiso::Etiqueta(etiqueta.to_string())]).unwrap_err();
-            assert!(
-                error
-                    .to_string()
-                    .contains("saca a los hosts de todo permiso"),
-                "{etiqueta:?}: {error}"
-            );
-        }
-        assert!(normalizar_destinos(&[DestinoPermiso::Etiqueta("sin-agente".to_string())]).is_ok());
-        let tope = "x".repeat(ETIQUETA_MAX_CARACTERES);
-        assert!(normalizar_destinos(&[DestinoPermiso::Etiqueta(tope)]).is_ok());
-    }
-
-    #[test]
-    fn el_debug_de_una_ficha_no_lleva_la_huella() {
-        let ficha = Agente {
-            id: 1,
-            nombre: "claude".to_string(),
-            nota: String::new(),
-            clave_hash: "f".repeat(64),
-            clave_prefijo: "magi_ag_AbCd".to_string(),
-            clave_cambiada_en: "2026-12-05T10:00:00+01:00".to_string(),
-            creado_en: "2026-12-05T10:00:00+01:00".to_string(),
-            retirado_en: None,
-        };
-        let texto = format!("{ficha:?}");
-        assert!(!texto.contains(&ficha.clave_hash), "{texto}");
-        assert!(!texto.contains("clave_hash"), "{texto}");
-        assert!(texto.contains("magi_ag_AbCd"), "{texto}");
-    }
-
-    #[test]
-    fn los_niveles_van_y_vienen_del_texto_y_se_ordenan() {
-        for (nivel, texto, rango) in [
-            (NivelAgente::Mirar, "mirar", 1),
-            (NivelAgente::Operar, "operar", 2),
-            (NivelAgente::Shell, "shell", 3),
-        ] {
-            assert_eq!(nivel.como_texto(), texto);
-            assert_eq!(NivelAgente::desde_texto(texto), Some(nivel));
-            assert_eq!(nivel.rango(), rango);
-        }
-        assert!(NivelAgente::Mirar < NivelAgente::Operar);
-        assert!(NivelAgente::Operar < NivelAgente::Shell);
-        for malo in ["", "Mirar", "MIRAR", " mirar", "mirar ", "root", "admin"] {
-            assert_eq!(NivelAgente::desde_texto(malo), None, "{malo:?}");
-        }
-    }
-
-    #[test]
-    fn sumar_horas_conserva_el_desfase_y_el_formato() {
-        let ahora = exigir_ahora("2026-12-05T10:00:00+01:00").unwrap();
-        assert_eq!(sumar_horas(&ahora, 8).unwrap(), "2026-12-05T18:00:00+01:00");
-        assert_eq!(
-            sumar_horas(&ahora, 168).unwrap(),
-            "2026-12-12T10:00:00+01:00"
-        );
-        let en_utc = exigir_ahora("2026-12-05T23:30:00Z").unwrap();
-        assert_eq!(
-            sumar_horas(&en_utc, 1).unwrap(),
-            "2026-12-06T00:30:00+00:00"
-        );
-    }
-
-    #[test]
     fn un_reloj_que_no_se_entiende_es_un_error() {
         for malo in ["", "ayer", "2026-12-05", "2026-13-45T00:00:00+01:00", "\0"] {
             assert!(exigir_ahora(malo).is_err(), "{malo:?}");
@@ -1411,52 +1131,147 @@ mod pruebas {
     }
 
     #[test]
-    fn las_fechas_se_comparan_como_instantes_no_como_cadenas() {
-        let permiso = |caduca_en: &str| PermisoAgente {
-            id: 1,
-            agente_id: 1,
-            nivel: NivelAgente::Mirar,
-            sensibles: false,
-            creado_en: "2026-10-25T00:00:00+02:00".to_string(),
-            caduca_en: caduca_en.to_string(),
-            renovado_en: None,
-            retirado_en: None,
-            retirado_por: None,
-            destinos: Vec::new(),
-        };
-        // Cambio de hora: 02:30+02:00 (00:30 UTC) es anterior a 02:10+01:00
-        // (01:10 UTC) aunque como texto «02:30» sea mayor que «02:10».
-        assert!(permiso("2026-10-25T02:10:00+01:00").vigente("2026-10-25T02:30:00+02:00"));
-        assert!(!permiso("2026-10-25T02:30:00+02:00").vigente("2026-10-25T02:10:00+01:00"));
-        // El instante exacto de la caducidad ya no autoriza.
-        assert!(!permiso("2026-12-05T10:00:00+01:00").vigente("2026-12-05T09:00:00Z"));
-        assert!(permiso("2026-12-05T10:00:00+01:00").vigente("2026-12-05T08:59:59Z"));
-        // Lo que no se entiende no autoriza.
-        assert!(!permiso("mañana").vigente("2026-12-05T10:00:00+01:00"));
-        assert!(!permiso("2026-12-05T10:00:00+01:00").vigente("ahora"));
+    fn las_duraciones_dependen_del_modo() {
+        for buena in DURACIONES_LIBRE_MIN {
+            assert!(
+                validar_duracion(ModoAgente::Libre, buena).is_ok(),
+                "{buena}"
+            );
+        }
+        for mala in [0, 14, 16, 30, 59, 61, 120, 239, 241, 480, 10_080] {
+            assert!(validar_duracion(ModoAgente::Libre, mala).is_err(), "{mala}");
+        }
+        for modo in [ModoAgente::Mirar, ModoAgente::ConAprobacion] {
+            for buena in [60, 120, 480, 1_440, 10_080] {
+                assert!(validar_duracion(modo, buena).is_ok(), "{modo:?} {buena}");
+            }
+            for mala in [0, 15, 59, 61, 90, 10_020 + 61, 10_140, u32::MAX] {
+                assert!(validar_duracion(modo, mala).is_err(), "{modo:?} {mala}");
+            }
+        }
     }
 
     #[test]
-    fn los_destinos_se_normalizan_y_no_se_repiten() {
-        let destinos = normalizar_destinos(&[
-            DestinoPermiso::Etiqueta("  Prod ".to_string()),
-            DestinoPermiso::Etiqueta("prod".to_string()),
-            DestinoPermiso::Host(3),
-            DestinoPermiso::Host(3),
-            DestinoPermiso::Grupo(3),
-        ])
+    fn sumar_minutos_conserva_el_desfase_y_el_formato() {
+        let ahora = exigir_ahora("2026-12-05T10:00:00+01:00").unwrap();
+        assert_eq!(
+            sumar_minutos(&ahora, 15).unwrap(),
+            "2026-12-05T10:15:00+01:00"
+        );
+        assert_eq!(
+            sumar_minutos(&ahora, 480).unwrap(),
+            "2026-12-05T18:00:00+01:00"
+        );
+        assert_eq!(
+            sumar_minutos(&ahora, 10_080).unwrap(),
+            "2026-12-12T10:00:00+01:00"
+        );
+        let en_utc = exigir_ahora("2026-12-05T23:30:00Z").unwrap();
+        assert_eq!(
+            sumar_minutos(&en_utc, 60).unwrap(),
+            "2026-12-06T00:30:00+00:00"
+        );
+    }
+
+    #[test]
+    fn los_destinos_se_normalizan_no_se_repiten_y_todos_no_vale_para_libre() {
+        let destinos = normalizar_destinos(
+            ModoAgente::ConAprobacion,
+            &[
+                DestinoModo::Etiqueta("  Prod ".to_string()),
+                DestinoModo::Etiqueta("prod".to_string()),
+                DestinoModo::Host(3),
+                DestinoModo::Host(3),
+                DestinoModo::Grupo(3),
+                DestinoModo::Todos,
+                DestinoModo::Todos,
+            ],
+        )
         .unwrap();
         assert_eq!(
             destinos,
             vec![
-                DestinoPermiso::Etiqueta("prod".to_string()),
-                DestinoPermiso::Host(3),
-                DestinoPermiso::Grupo(3),
+                DestinoModo::Etiqueta("prod".to_string()),
+                DestinoModo::Host(3),
+                DestinoModo::Grupo(3),
+                DestinoModo::Todos,
             ]
         );
-        assert!(normalizar_destinos(&[]).is_err());
-        assert!(normalizar_destinos(&[DestinoPermiso::Etiqueta("   ".to_string())]).is_err());
+        assert!(normalizar_destinos(ModoAgente::Mirar, &[]).is_err());
+        assert!(normalizar_destinos(
+            ModoAgente::Mirar,
+            &[DestinoModo::Etiqueta("   ".to_string())]
+        )
+        .is_err());
         let enorme = "x".repeat(ETIQUETA_MAX_CARACTERES + 1);
-        assert!(normalizar_destinos(&[DestinoPermiso::Etiqueta(enorme)]).is_err());
+        assert!(normalizar_destinos(ModoAgente::Mirar, &[DestinoModo::Etiqueta(enorme)]).is_err());
+        let tope = "x".repeat(ETIQUETA_MAX_CARACTERES);
+        assert!(normalizar_destinos(ModoAgente::Mirar, &[DestinoModo::Etiqueta(tope)]).is_ok());
+        let error = normalizar_destinos(ModoAgente::Libre, &[DestinoModo::Todos]).unwrap_err();
+        assert!(error.to_string().contains("vía libre"), "{error}");
+        assert!(normalizar_destinos(ModoAgente::Libre, &[DestinoModo::Host(1)]).is_ok());
+    }
+
+    #[test]
+    fn sin_agentes_no_vale_como_destino_ni_con_otras_mayusculas() {
+        for etiqueta in ["sin-agentes", " SIN-Agentes ", "Sin-Agentes\t"] {
+            let error = normalizar_destinos(
+                ModoAgente::Mirar,
+                &[DestinoModo::Etiqueta(etiqueta.to_string())],
+            )
+            .unwrap_err();
+            assert!(
+                error.to_string().contains("saca a los hosts de todo modo"),
+                "{etiqueta:?}: {error}"
+            );
+        }
+        assert!(normalizar_destinos(
+            ModoAgente::Mirar,
+            &[DestinoModo::Etiqueta("sin-agente".to_string())]
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn el_debug_de_la_clave_no_lleva_la_huella() {
+        let clave = ClaveAgentes {
+            clave_hash: "f".repeat(64),
+            clave_prefijo: "magi_ag_AbCd".to_string(),
+            creada_en: "2026-12-05T10:00:00+01:00".to_string(),
+            cambiada_en: "2026-12-05T10:00:00+01:00".to_string(),
+        };
+        let texto = format!("{clave:?}");
+        assert!(!texto.contains(&clave.clave_hash), "{texto}");
+        assert!(!texto.contains("clave_hash"), "{texto}");
+        assert!(texto.contains("magi_ag_AbCd"), "{texto}");
+    }
+
+    #[test]
+    fn las_fechas_de_un_modo_se_comparan_como_instantes_no_como_cadenas() {
+        let modo = |caduca_en: &str| ModoDado {
+            id: 1,
+            modo: ModoAgente::Mirar,
+            creado_en: "2026-10-25T00:00:00+02:00".to_string(),
+            caduca_en: caduca_en.to_string(),
+            renovado_en: None,
+            quitado_en: None,
+            quitado_por: None,
+            destinos: Vec::new(),
+        };
+        // Cambio de hora: 02:30+02:00 (00:30 UTC) es anterior a 02:10+01:00
+        // (01:10 UTC) aunque como texto «02:30» sea mayor que «02:10».
+        assert!(modo("2026-10-25T02:10:00+01:00").vigente("2026-10-25T02:30:00+02:00"));
+        assert!(!modo("2026-10-25T02:30:00+02:00").vigente("2026-10-25T02:10:00+01:00"));
+        // El instante exacto de la caducidad ya no autoriza.
+        assert!(!modo("2026-12-05T10:00:00+01:00").vigente("2026-12-05T09:00:00Z"));
+        assert!(modo("2026-12-05T10:00:00+01:00").vigente("2026-12-05T08:59:59Z"));
+        // Lo que no se entiende no autoriza, ni lo quitado.
+        assert!(!modo("mañana").vigente("2026-12-05T10:00:00+01:00"));
+        assert!(!modo("2026-12-05T10:00:00+01:00").vigente("ahora"));
+        let mut quitado = modo("2026-12-06T10:00:00+01:00");
+        quitado.quitado_en = Some("2026-12-05T09:00:00+01:00".to_string());
+        quitado.quitado_por = Some(QUITADO_POR_USUARIO.to_string());
+        assert!(quitado.esta_quitado());
+        assert!(!quitado.vigente("2026-12-05T10:00:00+01:00"));
     }
 }

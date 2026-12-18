@@ -297,13 +297,16 @@ fn peticion(
         host_id: 1,
         host: host.to_string(),
         herramienta: herramienta.to_string(),
-        nivel: "shell".to_string(),
+        modo: "shell".to_string(),
         resumen: resumen.to_string(),
         creada_epoca: ahora - 40,
         caduca_epoca: ahora + 560,
         delibera: false,
         sudo: NecesidadSudo::No,
         estado: EstadoPeticion::Pendiente,
+        libre: false,
+        sudo_libre: false,
+        aviso_arranque: None,
     }
 }
 
@@ -328,6 +331,7 @@ fn actividad(
         estado,
         duracion_ms: Some(200),
         resumen: resumen.to_string(),
+        libre: false,
     }
 }
 
@@ -1134,10 +1138,10 @@ fn p_sin_ningun_agente_dice_que_se_cree_uno() {
 }
 
 #[test]
-fn la_duracion_por_defecto_es_la_de_permiso_horas() {
+fn la_duracion_por_defecto_es_la_de_modo_horas() {
     let mut entorno_config = Prueba::nueva();
     entorno_config.sembrar_agente("claude", "");
-    entorno_config.app.config.agentes.permiso_horas = 12;
+    entorno_config.app.config.agentes.modo_horas = 12;
     entorno_config.abrir_vista();
     entorno_config.tecla(KeyCode::Char('p'));
     let texto = entorno_config.texto();
@@ -1362,6 +1366,7 @@ fn x_mayuscula_lo_corta_todo_sin_confirmar_y_manda_cortar_al_servidor() {
         peticion_id: cortar[0],
         pendientes: 2,
         en_curso: 1,
+        libres: 0,
     });
     assert!(
         prueba.barra().contains("Cortado: 2 pendientes, 1 en curso"),
@@ -1382,11 +1387,13 @@ fn x_mayuscula_lo_corta_todo_sin_confirmar_y_manda_cortar_al_servidor() {
         peticion_id: cortar[0],
         pendientes: 9,
         en_curso: 9,
+        libres: 0,
     });
     prueba.servidor(MensajeServidor::AgentesCortados {
         peticion_id: 77,
         pendientes: 9,
         en_curso: 9,
+        libres: 0,
     });
     assert_eq!(prueba.registro("agentes_cortados").len(), 1);
 }
@@ -1412,6 +1419,7 @@ fn x_mayuscula_funciona_desde_cualquier_bloque_y_sin_nada_que_cortar() {
         peticion_id: cortar,
         pendientes: 0,
         en_curso: 0,
+        libres: 0,
     });
     assert!(
         prueba.barra().contains("Cortado: 0 pendientes, 0 en curso"),
@@ -1566,6 +1574,7 @@ fn x_con_la_base_rota_no_dice_que_retiro_los_permisos_y_lo_anota_como_error() {
         peticion_id: cortar,
         pendientes: 1,
         en_curso: 0,
+        libres: 0,
     });
     // Ni la respuesta del servidor lo da por bueno.
     let (texto, error) = mensaje_de_la_barra(&prueba);

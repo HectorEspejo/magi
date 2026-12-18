@@ -5975,6 +5975,15 @@ impl App {
             | protocolo::MensajeServidor::PeticionAgenteResuelta { .. }
             | protocolo::MensajeServidor::SalidaAgente { .. }
             | protocolo::MensajeServidor::AgentesCortados { .. } => {}
+            // Los de la Fase 18b (v12): CONTRATO-S1-U (los conectados, en la vista
+            // Agentes) y CONTRATO-S2-LIBRE (la vía libre). Hasta entonces se
+            // descartan.
+            protocolo::MensajeServidor::AgentesConectados { .. }
+            | protocolo::MensajeServidor::LibrePreparado { .. }
+            | protocolo::MensajeServidor::LibreAceptada { .. }
+            | protocolo::MensajeServidor::LibreAgentes { .. }
+            | protocolo::MensajeServidor::ResumenLibre(_)
+            | protocolo::MensajeServidor::SudoLibreOlvidado { .. } => {}
         }
     }
 

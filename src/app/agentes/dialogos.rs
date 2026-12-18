@@ -18,7 +18,7 @@ use crate::modelo::{Grupo, Host};
 use crate::ui::componentes::CampoTexto;
 
 /// Las duraciones de siempre, en horas: 1 h, 8 h, 24 h y 7 días. A ellas se
-/// suma, si es otra, la de `[agentes] permiso_horas` (informe §7.14).
+/// suma, si es otra, la de `[agentes] modo_horas` (informe §7.14).
 pub const DURACIONES_BASE: [u32; 4] = [1, 8, 24, 168];
 
 /// Tope de lo que se teclea en el buscador de destinos.
@@ -348,7 +348,7 @@ fn detalle_de_conjunto(clase: &str, cuantos: usize, sin_agentes: usize) -> Strin
 }
 
 /// Las duraciones que ofrece el diálogo: las de siempre y, si es otra, la de
-/// `[agentes] permiso_horas`, ordenadas.
+/// `[agentes] modo_horas`, ordenadas.
 #[must_use]
 pub fn duraciones_ofrecidas(horas_por_defecto: u32) -> Vec<u32> {
     let mut duraciones = DURACIONES_BASE.to_vec();
@@ -384,7 +384,7 @@ pub struct FormularioPermiso {
     pub duraciones: Vec<u32>,
     /// La duración elegida, como índice de `duraciones`.
     pub duracion: usize,
-    /// La de `[agentes] permiso_horas`: la que sale marcada al abrir.
+    /// La de `[agentes] modo_horas`: la que sale marcada al abrir.
     pub horas_por_defecto: u32,
     pub sensibles: bool,
     pub foco: CampoPermiso,
@@ -394,7 +394,7 @@ pub struct FormularioPermiso {
 impl FormularioPermiso {
     /// El diálogo para dar un permiso a `agente` con el inventario de ahora.
     /// Empieza por el nivel más bajo (*mirar*: el menor privilegio) y con la
-    /// duración de `[agentes] permiso_horas` marcada.
+    /// duración de `[agentes] modo_horas` marcada.
     #[must_use]
     pub fn nuevo(
         agente_id: i64,

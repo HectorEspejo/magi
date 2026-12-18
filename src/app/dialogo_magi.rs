@@ -942,7 +942,7 @@ mod pruebas {
             host_id: 7,
             host: "web-01".to_string(),
             herramienta: "accion_servicio".to_string(),
-            nivel: "operar".to_string(),
+            modo: "operar".to_string(),
             creada_epoca: 1,
             caduca_epoca: 601,
             sudo: NecesidadSudo::No,
@@ -959,6 +959,9 @@ mod pruebas {
             snippet: None,
             comando: None,
             plan,
+            libre: false,
+            sudo_libre: false,
+            aviso_arranque: None,
         }
     }
 

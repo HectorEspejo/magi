@@ -78,6 +78,7 @@ impl Puerta {
                 cliente,
                 version_app: Some("1.7.0".into()),
                 pid: Some(4242),
+                nombre: None,
             })
             .await;
         let respuesta = puerta.leer().await.expect("respuesta al Hola");
@@ -356,6 +357,7 @@ impl Banco {
                 motivo: motivo.map(str::to_string),
                 sudo: sudo.map(Secreto::nuevo),
                 deliberacion,
+                sudo_hasta_fin: false,
             })
             .await;
         let respuesta = self
@@ -516,6 +518,7 @@ async fn ventana_nueva(rutas: &Rutas) -> (Ventana, MensajeServidor, Option<Mensa
         &MensajeCliente::Hola {
             version: VERSION_PROTOCOLO,
             pid: 44,
+            interactiva: false,
         },
     )
     .await;
@@ -575,7 +578,7 @@ async fn una_orden_libre_queda_pendiente_se_aprueba_y_el_agente_recibe_la_salida
     assert_eq!(info.agente, "claude");
     assert_eq!(info.host, "prueba-1");
     assert_eq!(info.herramienta, "ejecutar");
-    assert_eq!(info.nivel, "shell");
+    assert_eq!(info.modo, "con_aprobacion");
     assert_eq!(info.resumen, orden);
     assert_eq!(info.estado, EstadoPeticion::Pendiente);
     assert!(!info.delibera);
@@ -602,7 +605,7 @@ async fn una_orden_libre_queda_pendiente_se_aprueba_y_el_agente_recibe_la_salida
     assert_eq!(detalle.agente, "claude");
     assert_eq!(detalle.host, "prueba-1");
     assert_eq!(detalle.herramienta, "ejecutar");
-    assert_eq!(detalle.nivel, "shell");
+    assert_eq!(detalle.modo, "con_aprobacion");
     assert_eq!(detalle.sudo, NecesidadSudo::No);
     assert!(detalle.plan.is_none());
     assert_eq!(banco.ejecuciones_con("salida-"), 0, "aún no se ejecutó");
@@ -1358,6 +1361,7 @@ async fn dos_ventanas_que_resuelven_a_la_vez_dejan_ganar_a_una_sola() {
         motivo: None,
         sudo: None,
         deliberacion: None,
+        sudo_hasta_fin: false,
     };
     let mia = banco.siguiente_ventana();
     banco.escenario.enviar(&mensaje(mia)).await;
@@ -1410,6 +1414,7 @@ async fn dos_ventanas_que_resuelven_a_la_vez_dejan_ganar_a_una_sola() {
         motivo: Some("no".into()),
         sudo: None,
         deliberacion: None,
+        sudo_hasta_fin: false,
     };
     let mia = banco.siguiente_ventana();
     banco.escenario.enviar(&mensaje_para(mia, otra)).await;
@@ -1453,6 +1458,7 @@ fn mensaje_para(peticion_id: u64, peticion: u64) -> MensajeCliente {
         motivo: None,
         sudo: None,
         deliberacion: None,
+        sudo_hasta_fin: false,
     }
 }
 
@@ -1515,7 +1521,8 @@ async fn aprobar_recomprueba_ficha_clave_host_nivel_y_etiqueta_sin_agentes() {
     });
     let resolucion = banco.aprobar(peticion).await;
     assert_eq!(resolucion.estado, EstadoPeticion::Denegada);
-    assert_eq!(resolucion.codigo, Some(CodigoError::AgenteRetirado));
+    // LEGADO-S1: sin fichas en la 18b, una retirada es una clave que no vale.
+    assert_eq!(resolucion.codigo, Some(CodigoError::ClaveNoValida));
     assert_eq!(banco.ejecuciones_con("echo ficha"), 0);
 
     // La clave se rehace: la sesión que la pidió ya no vale.
@@ -2061,6 +2068,7 @@ async fn la_fila_de_la_deliberacion_queda_con_el_resultado_real_aunque_la_ventan
                 forzada: false,
                 motivo: None,
             }),
+            sudo_hasta_fin: false,
         })
         .await;
     drop(ventana);
@@ -3193,6 +3201,7 @@ async fn trabajo_de_agentes(rutas: &Rutas) -> u32 {
         &MensajeCliente::Hola {
             version: VERSION_PROTOCOLO + 1,
             pid: 77,
+            interactiva: false,
         },
     )
     .await;
@@ -3872,6 +3881,7 @@ async fn en_termux_cada_peticion_pendiente_publica_su_aviso_de_android_y_se_reti
             motivo: None,
             sudo: None,
             deliberacion: None,
+            sudo_hasta_fin: false,
         })
         .await;
     esperar_llamadas(&dobles, "termux-notification-remove", 2).await;

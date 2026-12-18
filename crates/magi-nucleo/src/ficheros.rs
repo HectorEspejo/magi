@@ -112,6 +112,55 @@ pub fn escribir_atomico_con(
     Ok(permisos_ignorados)
 }
 
+/// Un temporal ya escrito junto a su destino, a la espera de colocarse (Fase
+/// 18b, la clave de agentes): primero se escribe el temporal, después se hace lo
+/// que tenga que ir en medio (la transacción de `CLAVE_AGENTES`) y solo si eso
+/// sale bien se renombra encima del destino. Si no se coloca, al soltarlo se
+/// borra: nunca queda un temporal a medias ni un destino con un contenido que
+/// no casa con lo demás.
+///
+/// CONTRATO-S1-F1: esqueleto; lo implementa la pista de la clave (temporal con
+/// `create_new`, el modo pedido y `sync`; `colocar` hace el `rename` y
+/// sincroniza el directorio).
+#[derive(Debug)]
+pub struct TemporalPreparado {
+    /// El temporal, en el mismo directorio que el destino.
+    temporal: std::path::PathBuf,
+    /// Dónde se coloca.
+    destino: std::path::PathBuf,
+    /// El directorio de los dos, para sincronizarlo tras el `rename`.
+    directorio: std::path::PathBuf,
+    /// Ya se colocó: al soltarlo no se borra nada.
+    colocado: bool,
+}
+
+/// Escribe `contenido` en un temporal nuevo junto a `ruta`, con `modo`, sin
+/// tocar `ruta` todavía.
+///
+/// CONTRATO-S1-F1: esqueleto.
+#[expect(unused_variables, reason = "CONTRATO-S1-F1")]
+pub fn preparar_temporal(ruta: &Path, contenido: &[u8], modo: u32) -> Result<TemporalPreparado> {
+    todo!("CONTRATO-S1-F1: preparar_temporal")
+}
+
+impl TemporalPreparado {
+    /// Renombra el temporal encima del destino y sincroniza el directorio.
+    ///
+    /// CONTRATO-S1-F1: esqueleto.
+    pub fn colocar(self) -> Result<()> {
+        let _ = (&self.destino, &self.directorio, self.colocado);
+        todo!("CONTRATO-S1-F1: TemporalPreparado::colocar")
+    }
+}
+
+impl Drop for TemporalPreparado {
+    fn drop(&mut self) {
+        if !self.colocado {
+            let _ = fs::remove_file(&self.temporal);
+        }
+    }
+}
+
 /// Ajusta los permisos de un fichero existente.
 pub fn asegurar_permisos(ruta: &Path, modo: u32) -> Result<()> {
     if ruta.exists() {

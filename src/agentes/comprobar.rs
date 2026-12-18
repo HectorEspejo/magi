@@ -1386,6 +1386,7 @@ fn saludar(mut flujo: UnixStream, clave: &Secreto, plazo: Duration) -> Saludo {
         cliente: ClientePuerta::Cli,
         version_app: Some(env!("CARGO_PKG_VERSION").to_string()),
         pid: Some(std::process::id()),
+        nombre: None,
     };
     // La línea lleva la clave: en `Zeroizing`.
     let Ok(linea) = codificar(&hola).map(Zeroizing::new) else {
@@ -2328,8 +2329,9 @@ mod pruebas {
 
     #[test]
     fn el_saludo_manda_solo_el_hola_y_entiende_la_bienvenida() {
-        let bienvenida = r#"{"tipo":"Bienvenida","agente":"claude","version":1}"#;
-        let (saludo, recibido) = saludo_con(Some(bienvenida), false);
+        let bienvenida =
+            format!(r#"{{"tipo":"Bienvenida","agente":"claude","version":{VERSION_PUERTA}}}"#);
+        let (saludo, recibido) = saludo_con(Some(&bienvenida), false);
         assert_eq!(
             saludo,
             Saludo::Acepta {

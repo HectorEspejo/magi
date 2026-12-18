@@ -18,6 +18,7 @@ pub mod puerta_acciones;
 pub mod puerta_escritura;
 pub mod puerta_exec;
 pub mod puerta_herramientas;
+pub mod puerta_libre;
 pub mod puerta_orden;
 pub mod puerta_peticiones;
 pub mod puerta_servicio;
@@ -215,6 +216,10 @@ pub struct EstadoServidor {
     /// Las pendientes y las en curso son trabajo del servidor
     /// (`TrabajoServidor.agentes`).
     pub peticiones_agentes: puerta_peticiones::Peticiones,
+    /// Los modos de agentes tal como se leyeron la última vez (Fase 18b): para
+    /// la vía libre, que los rearma con cada `ModosCambiados`. La evaluación de
+    /// cada petición no la usa: lee las tablas en el momento.
+    pub modos_agentes: puerta::InstantaneaModos,
 }
 
 impl EstadoServidor {
@@ -329,7 +334,7 @@ impl EstadoServidor {
             .any(|conexion| conexion.tareas.load(std::sync::atomic::Ordering::SeqCst) > 0)
             || self
                 .peticiones_agentes
-                .hay_guardadas_de(self.puertas.values().map(|conexion| conexion.agente_id))
+                .hay_guardadas_de(self.puertas.values().map(|conexion| conexion.clave))
     }
 }
 
@@ -478,6 +483,7 @@ pub async fn arrancar_con(
         puerta_control: Arc::new(puerta::ControlPuerta::default()),
         puerta_fallos: HashMap::new(),
         peticiones_agentes: puerta_peticiones::Peticiones::default(),
+        modos_agentes: puerta::InstantaneaModos::default(),
     }));
 
     // La puerta para agentes (Fase 18): su socket propio, después del de
@@ -1028,7 +1034,9 @@ async fn tarea_conexion(stream: UnixStream, estado: Arc<tokio::sync::Mutex<Estad
         _ => return,
     };
     let pid_cliente = match saludo {
-        Ok(MensajeCliente::Hola { version, pid }) if version == VERSION_PROTOCOLO => pid,
+        // CONTRATO-S2-LIBRE: `interactiva` (v12) decide a quién se entrega un
+        // resumen de la vía libre guardado.
+        Ok(MensajeCliente::Hola { version, pid, .. }) if version == VERSION_PROTOCOLO => pid,
         Ok(MensajeCliente::Hola { version, .. }) => {
             info!("un cliente v{version} no coopera con este servidor v{VERSION_PROTOCOLO}");
             // El cliente recibe la versión del servidor (protocolo y app): es
@@ -1190,6 +1198,10 @@ fn enviar_bienvenida(estado_bloqueado: &mut EstadoServidor, cliente_id: u32) {
         peticiones_agente: estado_bloqueado.peticiones_agentes.lista(),
     };
     difusion::enviar(cliente, mensaje);
+    // CONTRATO-S1-PUERTA: `AgentesConectados` (v12) va siempre detrás de la
+    // Bienvenida, aunque esté vacía, en este mismo bloqueo
+    // (`puerta::conectados`). CONTRATO-S2-LIBRE: después, `LibreAgentes` y los
+    // resúmenes de la vía libre guardados (solo a una ventana interactiva).
     // La actividad de los agentes va detrás de la Bienvenida, en el mismo
     // bloqueo, cuando hay alguna (otra difusión completa, T27).
     if !actividad_agentes.is_empty() {
@@ -1889,6 +1901,8 @@ async fn manejar_mensaje(
             }
         }
         MensajeCliente::CortarAgentes { peticion_id } => {
+            // CONTRATO-S2-LIBRE: también corta las vías libres
+            // (`puerta_libre::cortar`) y las cuenta en `libres`.
             let (pendientes, en_curso) = {
                 let mut estado_bloqueado = estado.lock().await;
                 puerta_peticiones::cortar(&mut estado_bloqueado)
@@ -1904,6 +1918,7 @@ async fn manejar_mensaje(
                         peticion_id,
                         pendientes,
                         en_curso,
+                        libres: 0,
                     },
                 );
             }
@@ -1919,6 +1934,7 @@ async fn manejar_mensaje(
             motivo,
             sudo,
             deliberacion,
+            sudo_hasta_fin,
         } => {
             let estado_tarea = estado.clone();
             tokio::spawn(async move {
@@ -1930,6 +1946,7 @@ async fn manejar_mensaje(
                         motivo,
                         sudo,
                         deliberacion,
+                        sudo_hasta_fin,
                     },
                 )
                 .await;
@@ -1951,6 +1968,32 @@ async fn manejar_mensaje(
                 };
                 difusion::enviar(cliente, mensaje);
             });
+        }
+        // La ventana escribió MODOS_AGENTES (v12): el servidor relee en una tarea
+        // aparte, por la lectura propia de la puerta (nunca aquí, en el bucle de
+        // mensajes de la ventana). No tiene respuesta.
+        MensajeCliente::ModosCambiados => {
+            let estado_tarea = estado.clone();
+            tokio::spawn(async move {
+                puerta::modos_cambiados(&estado_tarea).await;
+            });
+        }
+        // La vía libre (v12) llega con el Sprint 2 de la 18b: mientras tanto,
+        // `Error` con su `peticion_id` (CONTRATO-S2-LIBRE).
+        MensajeCliente::PrepararLibre { peticion_id, .. }
+        | MensajeCliente::AceptarLibre { peticion_id, .. }
+        | MensajeCliente::ReintentarComprobacion { peticion_id, .. }
+        | MensajeCliente::OlvidarSudoLibre { peticion_id, .. } => {
+            let estado_bloqueado = estado.lock().await;
+            if let Some(cliente) = estado_bloqueado.clientes.get(&cliente_id) {
+                difusion::enviar(
+                    cliente,
+                    MensajeServidor::Error {
+                        mensaje: puerta_libre::AUN_NO.to_string(),
+                        peticion_id: Some(peticion_id),
+                    },
+                );
+            }
         }
         // El saludo ya se consumió en `tarea_conexion`.
         MensajeCliente::Hola { .. } => {
@@ -4444,6 +4487,7 @@ async fn saludo_y_envio(stream: &mut UnixStream) -> Result<()> {
     let saludo = MensajeCliente::Hola {
         version: VERSION_PROTOCOLO,
         pid: std::process::id(),
+        interactiva: false,
     };
     let linea = codificar(&saludo).context("serializando el saludo")?;
     stream.write_all(linea.as_bytes()).await?;
@@ -4512,13 +4556,16 @@ mod pruebas {
             host_id,
             host: "web-01".into(),
             herramienta: "ejecutar".into(),
-            nivel: "shell".into(),
+            modo: "shell".into(),
             resumen: "systemctl restart nginx".into(),
             creada_epoca: 0,
             caduca_epoca: 600,
             delibera: false,
             sudo: crate::agentes::peticiones::NecesidadSudo::No,
             estado: crate::agentes::protocolo::EstadoPeticion::Pendiente,
+            libre: false,
+            sudo_libre: false,
+            aviso_arranque: None,
         }
     }
 
@@ -4536,6 +4583,7 @@ mod pruebas {
             estado,
             duracion_ms: None,
             resumen: String::new(),
+            libre: false,
         }
     }
 

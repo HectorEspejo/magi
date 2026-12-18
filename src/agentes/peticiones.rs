@@ -1,6 +1,8 @@
 //! Tipos de las peticiones de agente que viajan entre el servidor y las
-//! ventanas (protocolo v11, informe de la Fase 18, §5.4) y los que fijan lo que
-//! hará una petición una vez aprobada.
+//! ventanas (protocolo v11, informe de la Fase 18, §5.4; v12, Fase 18b, §5.4) y
+//! los que fijan lo que hará una petición una vez aprobada. Desde la v12 también
+//! los de la vía libre (preparar, abrir, su estado y su resumen) y los agentes
+//! conectados.
 //!
 //! Las peticiones, su detalle y la actividad viven **en la memoria del
 //! servidor**: nada de esto va a disco ni al log (T44). Lo que las ventanas ven
@@ -10,7 +12,8 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::protocolo::{CodigoError, EstadoPeticion};
+use super::foto::{CambioFoto, Grupo, ProcesoVivo};
+use super::protocolo::{ClientePuerta, CodigoError, EstadoPeticion};
 
 /// Si una petición usa sudo y qué hace falta para ello.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -35,10 +38,12 @@ pub struct InfoPeticionAgente {
     pub host_id: i64,
     /// Nombre del host en el inventario.
     pub host: String,
-    /// `ejecutar`, `escribir_fichero`, `accion_servicio` o `lanzar_snippet`.
+    /// `ejecutar`, `escribir_fichero`, `accion_servicio`, `lanzar_snippet` o
+    /// (desde la v12, un sensible en *con aprobación*) `leer_fichero`.
     pub herramienta: String,
-    /// Nivel efectivo del agente en ese host: `mirar`, `operar` o `shell`.
-    pub nivel: String,
+    /// Modo efectivo en ese host (v12, en lugar del nivel): `mirar`,
+    /// `con_aprobacion` o `libre`.
+    pub modo: String,
     /// El objetivo en una línea, ya saneado y tapado: la orden, la ruta, la
     /// unidad con su acción o el snippet.
     pub resumen: String,
@@ -50,6 +55,17 @@ pub struct InfoPeticionAgente {
     pub sudo: NecesidadSudo,
     /// `pendiente` (espera la aprobación) o `en_curso` (aprobada y corriendo).
     pub estado: EstadoPeticion,
+    /// Va por la vía libre (v12).
+    #[serde(default)]
+    pub libre: bool,
+    /// Pide el permiso de sudo del host con vía libre (v12): se aprueba con
+    /// «solo esta orden» o «hasta que acabe la ventana».
+    #[serde(default)]
+    pub sudo_libre: bool,
+    /// El arranque del host cambió desde la foto de antes (v12): la contraseña
+    /// no se manda hasta que la persona lo vea.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aviso_arranque: Option<AvisoArranque>,
 }
 
 /// Una fila de la actividad: lo que ha hecho o está haciendo un agente, sin su
@@ -69,6 +85,9 @@ pub struct InfoActividadAgente {
     /// Lo corto que sale a la derecha de la fila («3,1 KiB», «0 · 0,2 s»,
     /// «200 lín.», «sensible»...).
     pub resumen: String,
+    /// Se hizo con la vía libre (v12): la vista lo marca.
+    #[serde(default)]
+    pub libre: bool,
 }
 
 /// Lo que la deliberación MAGI necesita saber de una petición que delibera: la
@@ -89,10 +108,20 @@ pub struct DetallePeticionAgente {
     pub host_id: i64,
     pub host: String,
     pub herramienta: String,
-    pub nivel: String,
+    /// Modo efectivo en ese host (v12, en lugar del nivel).
+    pub modo: String,
     pub creada_epoca: i64,
     pub caduca_epoca: i64,
     pub sudo: NecesidadSudo,
+    /// Va por la vía libre (v12).
+    #[serde(default)]
+    pub libre: bool,
+    /// Pide el permiso de sudo del host con vía libre (v12).
+    #[serde(default)]
+    pub sudo_libre: bool,
+    /// El arranque cambió desde la foto de antes (v12), con lo que cambió.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aviso_arranque: Option<AvisoArranque>,
     /// `ejecutar`: la orden entera, sin recortar (con `sudo --` delante si va
     /// con sudo, escapada como se ejecutará).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -100,7 +129,8 @@ pub struct DetallePeticionAgente {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plazo_seg: Option<u32>,
     /// `escribir_fichero`: la ruta y la cabecera con el modo, el dueño y si
-    /// irá con sudo («644 root:root · con sudo»).
+    /// irá con sudo («644 root:root · con sudo»). `leer_fichero` (v12, un
+    /// sensible en *con aprobación*): la ruta que se leerá.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ruta: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -146,13 +176,290 @@ pub struct ResolucionAgente {
     /// vale (`denegada`, `caducada`, `cortada`...).
     pub estado: EstadoPeticion,
     /// Por qué no se aprobó, si no se aprobó por una evaluación nueva
-    /// (`sin_permiso`, `agente_retirado`, `nivel_insuficiente`...).
+    /// (`sin_permiso`, `clave_no_valida`, `nivel_insuficiente`...).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codigo: Option<CodigoError>,
     /// Un mensaje para la persona, en castellano («ya resuelta en otra
-    /// ventana», «el permiso se retiró»...).
+    /// ventana», «el modo se quitó»...).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mensaje: Option<String>,
+}
+
+// ------------------------------------------------------- conectados (v12)
+
+/// Una conexión de la puerta, tal como la ven las ventanas en
+/// `AgentesConectados{lista}` (v12): el nombre declarado (normalizado), el
+/// cliente, el `pid` que dio, desde cuándo, su última llamada y cuántas
+/// peticiones suyas siguen vivas. Ni la clave ni su prefijo.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InfoAgenteConectado {
+    /// Id de la conexión en el servidor (para ordenar y distinguir dos del
+    /// mismo nombre).
+    pub puerta_id: u32,
+    pub nombre: String,
+    pub cliente: ClientePuerta,
+    #[serde(default)]
+    pub pid: Option<u32>,
+    /// Segundos desde la época.
+    pub desde_epoca: i64,
+    #[serde(default)]
+    pub ultima_llamada_epoca: Option<i64>,
+    pub peticiones_vivas: u32,
+}
+
+/// Lo que la fila `agente_accion` de REGISTRO dice del sudo (informe §3): `no`,
+/// `si` (con el permiso de esa petición) o `si_ventana` (con el permiso «hasta
+/// que acabe la ventana» de una vía libre).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SudoRegistro {
+    No,
+    Si,
+    SiVentana,
+}
+
+impl SudoRegistro {
+    /// `si` o `no`, según la petición use sudo (sin la vía libre).
+    #[must_use]
+    pub const fn segun(usa_sudo: bool) -> Self {
+        if usa_sudo {
+            Self::Si
+        } else {
+            Self::No
+        }
+    }
+
+    /// El texto de REGISTRO.
+    #[must_use]
+    pub const fn como_texto(self) -> &'static str {
+        match self {
+            Self::No => "no",
+            Self::Si => "si",
+            Self::SiVentana => "si_ventana",
+        }
+    }
+}
+
+// ------------------------------------------------------- vía libre (v12)
+//
+// CONTRATO-S2-LIBRE: los tipos de la vía libre se fijan aquí con el protocolo
+// v12; los usa el Sprint 2. Dentro de la v12 (sin publicar) solo se les añaden
+// campos con `#[serde(default)]`.
+
+/// Cómo se bloquea sudo en las órdenes libres de un host (informe §7.5): la
+/// bandera *no new privileges* con `setpriv` o con `python3`, o ninguna (`no`,
+/// aceptado al abrir).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Bloqueo {
+    Setpriv,
+    Python3,
+    No,
+}
+
+/// La clase de un host al preparar la vía libre (informe §7.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClasePreparado {
+    /// ✓ Con bloqueo, sin root ni grupos que equivalen a root: marcado.
+    Verde,
+    /// ⚠ Sin bloqueo, pero sudo pide contraseña: marcado.
+    Amarillo,
+    /// ⚠ Root, sin bloqueo con sudo sin contraseña, o grupos que equivalen a
+    /// root: sin marcar.
+    Rojo,
+    /// · No respondió a tiempo: se prepara en su primera acción.
+    SinRespuesta,
+    /// ✕ Verificaciones previas: queda *con aprobación*, sin casilla.
+    Verificaciones,
+}
+
+/// Lo que se supo de un host al preparar la vía libre (`LibrePreparado`). No
+/// cambia nada en el host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostPreparado {
+    pub host_id: i64,
+    pub host: String,
+    pub clase: ClasePreparado,
+    /// Lo que dice la fila («sudo bloqueado (setpriv) · sudo pide
+    /// contraseña», «grupo docker: con vía libre puede ser root»...).
+    pub texto: String,
+    pub alcanzable: bool,
+    pub root: bool,
+    #[serde(default)]
+    pub bloqueo: Option<Bloqueo>,
+    pub sudo_sin_clave: bool,
+    /// Los grupos que equivalen a root (`docker`, `lxd`, `incus`, `libvirt`,
+    /// `disk`).
+    #[serde(default)]
+    pub grupos_root: Vec<String>,
+    pub verificaciones: bool,
+    /// Hay `sha256sum` o `shasum`.
+    pub foto_posible: bool,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+/// El permiso de sudo de un host con vía libre (informe §7.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SudoLibre {
+    PidePermiso,
+    Permitido,
+}
+
+/// El estado de la vía libre en un host, tal como lo ven las ventanas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EstadoLibre {
+    Abierta,
+    /// El modo libre lo cubre, pero cuenta como *con aprobación* hasta que
+    /// alguien lo acepte (`AceptarLibre`).
+    Suspendida,
+    Cerrando,
+}
+
+/// Lo que hizo un agente por la vía libre en un host.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RecuentosLibre {
+    pub lecturas: u32,
+    pub ordenes: u32,
+    pub ordenes_libres: u32,
+    pub escrituras: u32,
+    pub acciones: u32,
+    pub snippets: u32,
+    pub sudo: u32,
+}
+
+/// Un host con vía libre, en `LibreAgentes{lista}`. La cuenta atrás la calcula
+/// la ventana con `hasta_epoca`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InfoLibreHost {
+    pub modo_id: i64,
+    pub host_id: i64,
+    pub host: String,
+    pub hasta_epoca: i64,
+    pub estado: EstadoLibre,
+    /// Se preparó (si no, se prepara en su primera acción).
+    #[serde(default)]
+    pub preparado: bool,
+    /// Ya pasó el aviso de `[agentes] aviso_libre_min` antes del final.
+    #[serde(default)]
+    pub aviso_fin: bool,
+    #[serde(default)]
+    pub bloqueo: Option<Bloqueo>,
+    pub sudo: SudoLibre,
+    #[serde(default)]
+    pub avisos: Vec<String>,
+    #[serde(default)]
+    pub recuentos: RecuentosLibre,
+    /// Los agentes que la usaron (por su nombre declarado).
+    #[serde(default)]
+    pub agentes: Vec<String>,
+}
+
+/// El arranque del host cambió desde la foto de antes (o no la hay, o no se
+/// pudo comprobar): la contraseña de sudo no se manda hasta que lo vea la
+/// persona (informe §7.6).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AvisoArranque {
+    #[serde(default)]
+    pub sin_foto_de_antes: bool,
+    #[serde(default)]
+    pub no_comprobado: bool,
+    /// 20 como mucho.
+    #[serde(default)]
+    pub cambios: Vec<CambioFoto>,
+    /// Los cambios que no caben en la lista.
+    #[serde(default)]
+    pub mas: u32,
+}
+
+/// Por qué acabó una vía libre.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MotivoFin {
+    Caducado,
+    Quitado,
+    Cortado,
+    /// El host dejó de estar cubierto.
+    Descubierto,
+    /// El servidor arrancó y la encontró acabada.
+    Arranque,
+}
+
+/// Qué se pudo comprobar de un host al acabar su vía libre.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Comprobacion {
+    /// Nada que comprobar: no hizo nada.
+    Nada,
+    SoloLectura,
+    SinCambios,
+    ConCambios,
+    SinComprobar {
+        motivo: String,
+    },
+    SinFotoDeAntes,
+    Reintentando,
+}
+
+/// El resumen de un host al acabar su vía libre (informe §7.8).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResumenHostLibre {
+    pub host_id: i64,
+    pub host: String,
+    #[serde(default)]
+    pub recuentos: RecuentosLibre,
+    /// Hubo permiso de sudo «hasta que acabe la ventana».
+    #[serde(default)]
+    pub sudo_ventana: bool,
+    /// 20 como mucho cada una.
+    #[serde(default)]
+    pub rutas_escritas: Vec<String>,
+    #[serde(default)]
+    pub acciones: Vec<String>,
+    #[serde(default)]
+    pub snippets: Vec<String>,
+    pub comprobacion: Comprobacion,
+    /// 50 como mucho.
+    #[serde(default)]
+    pub cambios: Vec<CambioFoto>,
+    #[serde(default)]
+    pub cambios_mas: u32,
+    /// 20 como mucho.
+    #[serde(default)]
+    pub procesos: Vec<ProcesoVivo>,
+    #[serde(default)]
+    pub procesos_mas: u32,
+    #[serde(default)]
+    pub procesos_disponibles: bool,
+    #[serde(default)]
+    pub sin_hash: bool,
+    #[serde(default)]
+    pub sin_mirar: u32,
+    #[serde(default)]
+    pub grupos_sin_comprobar: Vec<Grupo>,
+    /// Algo cambió o sigue vivo.
+    #[serde(default)]
+    pub en_rojo: bool,
+}
+
+/// El resumen de una vía libre que acaba (`ResumenLibre`): se guarda hasta que
+/// lo recibe una ventana, y siempre va a REGISTRO.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResumenLibre {
+    pub modo_id: i64,
+    pub desde_epoca: i64,
+    pub hasta_epoca: i64,
+    pub motivo: MotivoFin,
+    #[serde(default)]
+    pub agentes: Vec<String>,
+    #[serde(default)]
+    pub hosts: Vec<ResumenHostLibre>,
+    /// Cuándo se armó (para que la ventana no repita uno ya visto).
+    pub generado_epoca: i64,
 }
 
 #[cfg(test)]
@@ -179,10 +486,13 @@ mod pruebas {
             host_id: 1,
             host: "web-01".into(),
             herramienta: "ejecutar".into(),
-            nivel: "shell".into(),
+            modo: "con_aprobacion".into(),
             creada_epoca: 1,
             caduca_epoca: 601,
             sudo: NecesidadSudo::ConClave,
+            libre: false,
+            sudo_libre: false,
+            aviso_arranque: None,
             orden: Some("sudo -- systemctl restart nginx".into()),
             plazo_seg: Some(60),
             ruta: None,
@@ -198,7 +508,14 @@ mod pruebas {
             plan: None,
         };
         let json = serde_json::to_value(&detalle).unwrap();
-        for ausente in ["ruta", "diff", "snippet", "plan", "objetivo"] {
+        for ausente in [
+            "ruta",
+            "diff",
+            "snippet",
+            "plan",
+            "objetivo",
+            "aviso_arranque",
+        ] {
             assert!(json.get(ausente).is_none(), "{ausente} no debe salir");
         }
         assert_eq!(json["orden"], "sudo -- systemctl restart nginx");
@@ -216,5 +533,147 @@ mod pruebas {
         let texto = serde_json::to_string(&r).unwrap();
         assert!(texto.contains("\"sin_permiso\""), "{texto}");
         assert_eq!(serde_json::from_str::<ResolucionAgente>(&texto).unwrap(), r);
+    }
+
+    /// v12: lo que llega de un servidor de la F18 (sin `libre`, `sudo_libre` ni
+    /// `aviso_arranque`) se lee con sus valores por defecto.
+    #[test]
+    fn los_campos_nuevos_de_la_v12_tienen_valor_por_defecto() {
+        let linea = r#"{"id":1,"agente":"claude","host_id":7,"host":"web-01","herramienta":"ejecutar","modo":"con_aprobacion","resumen":"df -h","creada_epoca":1,"caduca_epoca":2,"delibera":false,"sudo":"no","estado":"pendiente"}"#;
+        let info: InfoPeticionAgente = serde_json::from_str(linea).unwrap();
+        assert!(!info.libre && !info.sudo_libre);
+        assert!(info.aviso_arranque.is_none());
+        let linea = r#"{"id":1,"epoca":1,"agente":"claude","host":"web-01","herramienta":"hosts","objetivo":"","estado":"hecha","duracion_ms":null,"resumen":""}"#;
+        let actividad: InfoActividadAgente = serde_json::from_str(linea).unwrap();
+        assert!(!actividad.libre);
+    }
+
+    #[test]
+    fn el_sudo_de_registro_tiene_los_textos_del_informe() {
+        for (valor, texto) in [
+            (SudoRegistro::No, "no"),
+            (SudoRegistro::Si, "si"),
+            (SudoRegistro::SiVentana, "si_ventana"),
+        ] {
+            assert_eq!(valor.como_texto(), texto);
+            assert_eq!(
+                serde_json::to_string(&valor).unwrap(),
+                format!("\"{texto}\"")
+            );
+        }
+    }
+
+    /// Los tipos de la vía libre y de los conectados hacen ida y vuelta por
+    /// JSON (contrato de la v12).
+    #[test]
+    fn los_tipos_de_la_v12_hacen_ida_y_vuelta() {
+        use crate::agentes::foto::{Aspectos, ClaseCambio};
+        fn ida_y_vuelta<T>(valor: &T)
+        where
+            T: Serialize + serde::de::DeserializeOwned + PartialEq + std::fmt::Debug,
+        {
+            let texto = serde_json::to_string(valor).unwrap();
+            assert_eq!(
+                &serde_json::from_str::<T>(&texto).unwrap(),
+                valor,
+                "{texto}"
+            );
+        }
+        ida_y_vuelta(&InfoAgenteConectado {
+            puerta_id: 3,
+            nombre: "claude-code".into(),
+            cliente: ClientePuerta::Mcp,
+            pid: Some(4242),
+            desde_epoca: 1_700_000_000,
+            ultima_llamada_epoca: None,
+            peticiones_vivas: 2,
+        });
+        ida_y_vuelta(&HostPreparado {
+            host_id: 1,
+            host: "web-01".into(),
+            clase: ClasePreparado::Verde,
+            texto: "sudo bloqueado (setpriv) · sudo pide contraseña".into(),
+            alcanzable: true,
+            root: false,
+            bloqueo: Some(Bloqueo::Setpriv),
+            sudo_sin_clave: false,
+            grupos_root: vec![],
+            verificaciones: false,
+            foto_posible: true,
+            error: None,
+        });
+        let cambio = CambioFoto {
+            clase: ClaseCambio::Cambiado,
+            grupo: Grupo::B,
+            ruta: "~/.bashrc".into(),
+            aspectos: Aspectos {
+                contenido: true,
+                ..Aspectos::default()
+            },
+        };
+        ida_y_vuelta(&InfoLibreHost {
+            modo_id: 4,
+            host_id: 1,
+            host: "web-01".into(),
+            hasta_epoca: 1_700_003_600,
+            estado: EstadoLibre::Suspendida,
+            preparado: true,
+            aviso_fin: false,
+            bloqueo: None,
+            sudo: SudoLibre::PidePermiso,
+            avisos: vec!["grupo docker".into()],
+            recuentos: RecuentosLibre {
+                ordenes_libres: 3,
+                ..RecuentosLibre::default()
+            },
+            agentes: vec!["claude-code".into()],
+        });
+        ida_y_vuelta(&AvisoArranque {
+            sin_foto_de_antes: false,
+            no_comprobado: false,
+            cambios: vec![cambio.clone()],
+            mas: 0,
+        });
+        ida_y_vuelta(&ResumenLibre {
+            modo_id: 4,
+            desde_epoca: 1_700_000_000,
+            hasta_epoca: 1_700_003_600,
+            motivo: MotivoFin::Caducado,
+            agentes: vec!["claude-code".into()],
+            hosts: vec![ResumenHostLibre {
+                host_id: 1,
+                host: "web-01".into(),
+                recuentos: RecuentosLibre::default(),
+                sudo_ventana: true,
+                rutas_escritas: vec!["/etc/ejemplo.conf".into()],
+                acciones: vec![],
+                snippets: vec![],
+                comprobacion: Comprobacion::SinComprobar {
+                    motivo: "no responde".into(),
+                },
+                cambios: vec![cambio],
+                cambios_mas: 0,
+                procesos: vec![ProcesoVivo {
+                    pid: 4121,
+                    inicio_epoca: Some(1_700_001_000),
+                    argumentos: "python3 -m http.server 8000".into(),
+                }],
+                procesos_mas: 0,
+                procesos_disponibles: true,
+                sin_hash: false,
+                sin_mirar: 0,
+                grupos_sin_comprobar: vec![Grupo::E],
+                en_rojo: true,
+            }],
+            generado_epoca: 1_700_003_601,
+        });
+        assert_eq!(
+            serde_json::to_string(&Bloqueo::Python3).unwrap(),
+            "\"python3\""
+        );
+        assert_eq!(
+            serde_json::to_string(&ClasePreparado::SinRespuesta).unwrap(),
+            "\"sin_respuesta\""
+        );
     }
 }

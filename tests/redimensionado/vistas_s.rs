@@ -41,7 +41,7 @@ fn base(peticion: u64, herramienta: &str, sudo: NecesidadSudo) -> DetallePeticio
         host_id: 1,
         host: "web-01".to_string(),
         herramienta: herramienta.to_string(),
-        nivel: "shell".to_string(),
+        modo: "shell".to_string(),
         // Hace 1 min y caduca en 9: a mitad de su minuto.
         creada_epoca: ahora() - 90,
         caduca_epoca: ahora() + 570,
@@ -59,6 +59,9 @@ fn base(peticion: u64, herramienta: &str, sudo: NecesidadSudo) -> DetallePeticio
         snippet: None,
         comando: None,
         plan: None,
+        libre: false,
+        sudo_libre: false,
+        aviso_arranque: None,
     }
 }
 
@@ -100,7 +103,7 @@ fn escritura() -> DetallePeticionAgente {
         sha256_actual: Some(
             "4f9c0a1b2c3d4e5f60718293a4b5c6d7e8f9a0b1c2d3e4f5061728394a5be21a".to_string(),
         ),
-        nivel: "operar".to_string(),
+        modo: "operar".to_string(),
         ..base(
             RANGO_AGENTES + 2,
             "escribir_fichero",
@@ -113,7 +116,7 @@ fn servicio() -> DetallePeticionAgente {
     DetallePeticionAgente {
         objetivo: Some("unidad nginx.service".to_string()),
         accion: Some("reiniciar".to_string()),
-        nivel: "operar".to_string(),
+        modo: "operar".to_string(),
         ..base(
             RANGO_AGENTES + 3,
             "accion_servicio",
@@ -126,7 +129,7 @@ fn snippet() -> DetallePeticionAgente {
     DetallePeticionAgente {
         snippet: Some("limpiar-logs".to_string()),
         comando: Some("journalctl --vacuum-time=7d && docker system prune -f".to_string()),
-        nivel: "operar".to_string(),
+        modo: "operar".to_string(),
         ..base(RANGO_AGENTES + 4, "lanzar_snippet", NecesidadSudo::No)
     }
 }

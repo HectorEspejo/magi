@@ -1,6 +1,11 @@
 //! Evaluación de las peticiones de un agente (informe de la Fase 18, §7.1 y
 //! §7.2).
 //!
+//! LEGADO-S1: la evaluación por fichas y niveles de la F18. La sustituye
+//! `agentes::modos` (Fase 18b) y se retira al cerrar el Sprint 1 de la 18b; sus
+//! tablas ya no existen desde la migración 13. `Herramienta` vive ahora en
+//! `modos` y aquí solo se reexporta.
+//!
 //! Toda petición se evalúa entera **en el servidor y en el momento**, leyendo
 //! las tablas (las escribe el cliente): no hay cachés que avisar. Retirar una
 //! ficha, retirar o caducar un permiso o poner `sin-agentes` vale desde la
@@ -29,23 +34,8 @@ pub struct Cobertura {
     pub sensibles: bool,
 }
 
-/// Qué herramienta pide el agente (informe §5.1).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Herramienta {
-    Hosts,
-    EstadoHost,
-    ListarDirectorio,
-    LeerFichero,
-    Logs,
-    Servicios,
-    Snippets,
-    Ejecutar,
-    EscribirFichero,
-    AccionServicio,
-    LanzarSnippet,
-    Esperar,
-    Cancelar,
-}
+// LEGADO-S1: se mudó a `modos`; se reexporta mientras viva este módulo.
+pub use super::modos::Herramienta;
 
 /// Lo que cambia el requisito de una herramienta según la petición concreta.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -82,8 +72,10 @@ pub fn comprobar_agente<'a>(
     if !claves::iguales_tiempo_constante(&agente.clave_hash, hash_sesion) {
         return Err(CodigoError::ClaveNoValida);
     }
+    // Sin fichas desde la 18b: una ficha retirada es una clave que no vale
+    // (`agente_retirado` salió de los códigos).
     if agente.esta_retirada() {
-        return Err(CodigoError::AgenteRetirado);
+        return Err(CodigoError::ClaveNoValida);
     }
     Ok(agente)
 }
@@ -324,11 +316,11 @@ mod pruebas {
     }
 
     #[test]
-    fn una_ficha_retirada_da_agente_retirado_y_la_valida_pasa() {
+    fn una_ficha_retirada_da_clave_no_valida_y_la_valida_pasa() {
         let hash = claves::hash_de("magi_ag_x");
         assert_eq!(
             comprobar_agente(Some(&agente(&hash, true)), &hash).unwrap_err(),
-            CodigoError::AgenteRetirado
+            CodigoError::ClaveNoValida
         );
         let activa = agente(&hash, false);
         assert_eq!(comprobar_agente(Some(&activa), &hash).unwrap().id, 1);

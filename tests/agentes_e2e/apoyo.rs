@@ -1079,6 +1079,7 @@ impl Banco {
                 motivo: motivo.map(str::to_string),
                 sudo: sudo.map(Secreto::nuevo),
                 deliberacion,
+                sudo_hasta_fin: false,
             })
             .await;
         let respuesta = self

@@ -1,16 +1,21 @@
-//! Las fichas de agentes y sus permisos son del equipo y no viajan con la
-//! sincronización (Fase 18, §3 y checklist «Fichas y permisos son del equipo:
-//! no viajan y el `formato` no cambia»): AGENTES, PERMISOS_AGENTE y
-//! PERMISO_DESTINOS no llevan `uuid`, `version` ni `vector`, no entran en lo
-//! que se exporta, no suben la versión de los hosts que cubren y no cambian el
-//! `formato` que se escribe.
+//! La clave de agentes y los modos son del equipo y no viajan con la
+//! sincronización (Fase 18b, §3: «todas propias del equipo: no viajan con la
+//! sincronización, no llevan `uuid`, `version` ni `vector`, y el `formato` no
+//! cambia»): CLAVE_AGENTES, MODOS_AGENTES y MODO_DESTINOS no entran en lo que
+//! se exporta, no suben la versión de los hosts que cubren y no cambian el
+//! `formato` que se escribe. La etiqueta `sin-agentes` viaja como siempre, como
+//! cualquier etiqueta.
 //!
 //! Todo va contra almacenes en memoria: no se abre ninguna conexión.
+//!
+//! CONTRATO-S1-ALMACEN: la pista del almacén amplía estas pruebas si hace falta
+//! (por ejemplo, con una vía libre cortada).
 
 use std::path::Path;
 
 use magi_nucleo::almacen::agentes::{
-    cortar_permisos, crear_agente, dar_permiso, retirar_agente, DestinoPermiso, NivelAgente,
+    cortar_modos, dar_modo, fijar_clave, quitar_modo, renovar_modo, DestinoModo, ModoAgente,
+    QUITADO_POR_USUARIO,
 };
 use magi_nucleo::almacen::versiones::Tabla;
 use magi_nucleo::almacen::Almacen;
@@ -50,133 +55,123 @@ fn lo_que_viaja(almacen: &Almacen) -> (Vec<String>, u32) {
 }
 
 #[test]
-fn las_fichas_y_los_permisos_de_agentes_no_cambian_lo_que_se_exporta() {
+fn la_clave_y_los_modos_de_agentes_no_cambian_lo_que_se_exporta() {
     let almacen = almacen();
     let web = crear_host(&almacen, "web-01", &["produccion"]);
     let db = crear_host(&almacen, "db-01", &[]);
+    let grupo = almacen.crear_grupo("pruebas").expect("grupo");
     let (antes, formato_antes) = lo_que_viaja(&almacen);
     assert!(!antes.is_empty(), "el estado local lleva los hosts");
 
     let ahora = fecha_ahora();
     let conexion = almacen.conexion();
-    let claude = crear_agente(
+    fijar_clave(conexion, &"a".repeat(64), "magi_ag_Ab1Z", &ahora).expect("clave");
+    dar_modo(
         conexion,
-        "claude",
-        "pruebas",
-        &"a".repeat(64),
-        "magi_ag_Ab1Z",
-        &ahora,
-    )
-    .expect("ficha");
-    let otro = crear_agente(
-        conexion,
-        "otro",
-        "",
-        &"b".repeat(64),
-        "magi_ag_Cd2Y",
-        &ahora,
-    )
-    .expect("otra ficha");
-    dar_permiso(
-        conexion,
-        claude,
-        NivelAgente::Shell,
-        true,
+        ModoAgente::Libre,
         &[
-            DestinoPermiso::Host(web),
-            DestinoPermiso::Etiqueta("produccion".to_string()),
+            DestinoModo::Host(web),
+            DestinoModo::Etiqueta("produccion".to_string()),
+            DestinoModo::Grupo(grupo),
         ],
-        8,
+        60,
         &ahora,
     )
-    .expect("permiso");
-    dar_permiso(
+    .expect("modo libre");
+    dar_modo(
         conexion,
-        otro,
-        NivelAgente::Mirar,
-        false,
-        &[DestinoPermiso::Host(db)],
-        24,
+        ModoAgente::ConAprobacion,
+        &[DestinoModo::Host(db)],
+        24 * 60,
         &ahora,
     )
-    .expect("otro permiso");
+    .expect("modo con aprobación");
+    dar_modo(
+        conexion,
+        ModoAgente::Mirar,
+        &[DestinoModo::Todos],
+        8 * 60,
+        &ahora,
+    )
+    .expect("mirar en todos");
+    // Rehacer la clave tampoco cambia nada de lo que viaja.
+    fijar_clave(conexion, &"b".repeat(64), "magi_ag_Cd2Y", &ahora).expect("clave nueva");
 
     let (despues, formato_despues) = lo_que_viaja(&almacen);
     assert_eq!(
         antes, despues,
-        "dar fichas y permisos no cambia ni una versión ni un campo de lo que viaja"
+        "la clave y los modos no cambian ni una versión ni un campo de lo que viaja"
     );
     assert_eq!(formato_antes, formato_despues, "el `formato` no cambia");
 }
 
 #[test]
-fn retirar_una_ficha_o_cortar_los_permisos_tampoco_cambia_lo_que_viaja() {
+fn renovar_quitar_o_cortar_los_modos_tampoco_cambia_lo_que_viaja() {
     let almacen = almacen();
     let web = crear_host(&almacen, "web-01", &[]);
     let ahora = fecha_ahora();
     let conexion = almacen.conexion();
-    let ficha = crear_agente(
+    let uno = dar_modo(
         conexion,
-        "claude",
-        "",
-        &"c".repeat(64),
-        "magi_ag_Ef3X",
+        ModoAgente::ConAprobacion,
+        &[DestinoModo::Host(web)],
+        60,
         &ahora,
     )
-    .expect("ficha");
-    dar_permiso(
+    .expect("modo");
+    dar_modo(
         conexion,
-        ficha,
-        NivelAgente::Operar,
-        false,
-        &[DestinoPermiso::Host(web)],
-        1,
+        ModoAgente::Libre,
+        &[DestinoModo::Host(web)],
+        15,
         &ahora,
     )
-    .expect("permiso");
-    let (con_permiso, formato) = lo_que_viaja(&almacen);
+    .expect("libre");
+    dar_modo(
+        conexion,
+        ModoAgente::Mirar,
+        &[DestinoModo::Todos],
+        60,
+        &ahora,
+    )
+    .expect("todos");
+    let (con_modos, formato) = lo_que_viaja(&almacen);
 
-    assert_eq!(cortar_permisos(conexion, &ahora).expect("cortar"), 1);
-    assert!(retirar_agente(conexion, ficha, &ahora).expect("retirar"));
+    assert!(renovar_modo(conexion, uno, 8 * 60, &ahora).expect("renovar"));
+    assert!(quitar_modo(conexion, uno, QUITADO_POR_USUARIO, &ahora).expect("quitar"));
+    let corte = cortar_modos(conexion, &ahora).expect("cortar");
+    assert_eq!((corte.modos, corte.libres), (2, 1));
 
     let (despues, formato_despues) = lo_que_viaja(&almacen);
-    assert_eq!(con_permiso, despues);
+    assert_eq!(con_modos, despues);
     assert_eq!(formato, formato_despues);
 }
 
 #[test]
-fn borrar_un_host_cubierto_por_un_permiso_no_deja_rastro_de_agentes_en_lo_que_viaja() {
+fn borrar_un_host_cubierto_por_un_modo_no_deja_rastro_de_agentes_en_lo_que_viaja() {
     let almacen = almacen();
     let web = crear_host(&almacen, "web-01", &[]);
     let db = crear_host(&almacen, "db-01", &[]);
     let ahora = fecha_ahora();
-    let ficha = crear_agente(
+    fijar_clave(almacen.conexion(), &"d".repeat(64), "magi_ag_Gh4W", &ahora).expect("clave");
+    dar_modo(
         almacen.conexion(),
-        "claude",
-        "",
-        &"d".repeat(64),
-        "magi_ag_Gh4W",
+        ModoAgente::ConAprobacion,
+        &[DestinoModo::Host(web), DestinoModo::Host(db)],
+        8 * 60,
         &ahora,
     )
-    .expect("ficha");
-    dar_permiso(
-        almacen.conexion(),
-        ficha,
-        NivelAgente::Mirar,
-        false,
-        &[DestinoPermiso::Host(web), DestinoPermiso::Host(db)],
-        8,
-        &ahora,
-    )
-    .expect("permiso");
+    .expect("modo");
 
-    // La cascada de PERMISO_DESTINOS al borrar el host no cuenta como una
-    // edición de nada que viaje: el borrado deja su lápida como siempre y los
-    // demás elementos no cambian.
+    // La cascada de MODO_DESTINOS al borrar el host no cuenta como una edición
+    // de nada que viaje: el borrado deja su lápida como siempre y los demás
+    // elementos no cambian.
     almacen.borrar_host(web).expect("borrar host");
     let (texto, _) = lo_que_viaja(&almacen);
     assert!(
-        texto.iter().all(|t| !t.contains("claude")),
+        texto
+            .iter()
+            .all(|t| !t.contains("magi_ag_") && !t.contains("con_aprobacion")),
         "ningún candidato lleva datos de agentes: {texto:?}"
     );
 }
@@ -186,7 +181,7 @@ fn las_tablas_de_agentes_no_estan_entre_las_que_llevan_version() {
     for tabla in Tabla::todas() {
         let nombre = format!("{tabla:?}").to_lowercase();
         assert!(
-            !nombre.contains("agente") && !nombre.contains("permiso"),
+            !nombre.contains("agente") && !nombre.contains("modo") && !nombre.contains("clave"),
             "{nombre} no debería versionar datos de agentes"
         );
     }
@@ -195,7 +190,7 @@ fn las_tablas_de_agentes_no_estan_entre_las_que_llevan_version() {
 #[test]
 fn las_tablas_de_agentes_no_tienen_columnas_de_sincronizacion() {
     let almacen = almacen();
-    for tabla in ["AGENTES", "PERMISOS_AGENTE", "PERMISO_DESTINOS"] {
+    for tabla in ["CLAVE_AGENTES", "MODOS_AGENTES", "MODO_DESTINOS"] {
         let mut consulta = almacen
             .conexion()
             .prepare(&format!("PRAGMA table_info({tabla})"))

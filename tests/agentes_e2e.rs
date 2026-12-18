@@ -914,7 +914,7 @@ async fn c_una_orden_libre_queda_pendiente_la_ventana_la_aprueba_y_esperar_da_la
         ),
         ("claude", HOST, "ejecutar")
     );
-    assert_eq!(info.nivel, "shell");
+    assert_eq!(info.modo, "con_aprobacion");
     assert_eq!(info.resumen, orden);
     assert_eq!(info.estado, EstadoPeticion::Pendiente);
     assert!(!info.delibera);

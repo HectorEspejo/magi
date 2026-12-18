@@ -2266,7 +2266,11 @@ mod pruebas {
     fn peticion() -> PeticionRemota {
         PeticionRemota {
             puerta_id: 1,
-            agente: "claude".to_string(),
+            identidad: crate::agentes::nombre::IdentidadAgente {
+                nombre: "claude".to_string(),
+                prefijo_clave: "magi_ag_AbCd".to_string(),
+                cliente: crate::agentes::protocolo::ClientePuerta::Mcp,
+            },
             host: host("web-01"),
             hosts: std::collections::HashMap::new(),
             config: crate::config::SeccionAgentes::default(),

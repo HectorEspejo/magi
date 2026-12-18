@@ -9,6 +9,9 @@
 
 #![allow(dead_code)]
 
+/// La clave, los modos y el `Hola` de la puerta v2 (Fase 18b).
+pub mod agentes;
+
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -79,6 +82,7 @@ pub async fn cliente(ruta: &Path, version: u32) -> BufReader<UnixStream> {
     let saludo = MensajeCliente::Hola {
         version,
         pid: std::process::id(),
+        interactiva: false,
     };
     enviar(&mut stream, &saludo).await;
     BufReader::new(stream)
@@ -1355,6 +1359,7 @@ pub async fn escenario(opciones: OpcionesEscenario) -> Escenario {
         &MensajeCliente::Hola {
             version: VERSION_PROTOCOLO,
             pid: 42,
+            interactiva: false,
         },
     )
     .await;
@@ -1398,6 +1403,7 @@ impl Escenario {
             &MensajeCliente::Hola {
                 version: VERSION_PROTOCOLO,
                 pid: 43,
+                interactiva: false,
             },
         )
         .await;

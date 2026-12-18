@@ -409,7 +409,7 @@ fn peticion_de_fuera(info: &InfoPeticionAgente) -> InfoPeticionAgente {
         agente: texto_de_fuera(&info.agente),
         host: texto_de_fuera(&info.host),
         herramienta: texto_de_fuera(&info.herramienta),
-        nivel: texto_de_fuera(&info.nivel),
+        modo: texto_de_fuera(&info.modo),
         resumen: texto_de_fuera(&info.resumen),
         ..info.clone()
     }
@@ -906,10 +906,12 @@ impl App {
                 );
                 true
             }
+            // CONTRATO-S1-U: «Cortado: N modos (M vías libres)…», con `libres`.
             MensajeServidor::AgentesCortados {
                 peticion_id,
                 pendientes,
                 en_curso,
+                ..
             } => {
                 self.cortados_recibidos(*peticion_id, *pendientes, *en_curso);
                 true
@@ -1468,7 +1470,7 @@ impl App {
             self.mensaje("no hay ningún agente: n crea uno", true);
             return;
         };
-        let horas = u32::try_from(self.config.agentes.permiso_horas_efectivo()).unwrap_or(8);
+        let horas = self.config.agentes.modo_horas_efectivo();
         let formulario = FormularioPermiso::nuevo(
             ficha.id,
             &ficha.nombre,
@@ -1591,7 +1593,7 @@ impl App {
             .ficha_actual()
             .map(|ficha| ficha.nombre.clone())
             .unwrap_or_default();
-        let horas = u32::try_from(self.config.agentes.permiso_horas_efectivo()).unwrap_or(8);
+        let horas = self.config.agentes.modo_horas_efectivo();
         match self.almacen.renovar_permiso_agente(permiso.id, horas) {
             Ok(true) => {
                 let nuevo = self
@@ -2225,13 +2227,16 @@ mod pruebas {
             host_id: 7,
             host: "web-01".to_string(),
             herramienta: "ejecutar".to_string(),
-            nivel: "shell".to_string(),
+            modo: "shell".to_string(),
             resumen: "rm -rf /\u{7}".to_string(),
             creada_epoca: 5,
             caduca_epoca: 605,
             delibera: true,
             sudo: crate::agentes::peticiones::NecesidadSudo::ConClave,
             estado: EstadoPeticion::Pendiente,
+            libre: false,
+            sudo_libre: false,
+            aviso_arranque: None,
         };
         let limpia = peticion_de_fuera(&info);
         assert_eq!(limpia.agente, "cla\u{fffd}ude");
@@ -2252,13 +2257,16 @@ mod pruebas {
             host_id: 1,
             host: "web-01".to_string(),
             herramienta: "ejecutar".to_string(),
-            nivel: "shell".to_string(),
+            modo: "shell".to_string(),
             resumen: "df -h".to_string(),
             creada_epoca: 0,
             caduca_epoca: 600,
             delibera: false,
             sudo: crate::agentes::peticiones::NecesidadSudo::No,
             estado: EstadoPeticion::Pendiente,
+            libre: false,
+            sudo_libre: false,
+            aviso_arranque: None,
         };
         let mut en_curso = base.clone();
         en_curso.id += 1;

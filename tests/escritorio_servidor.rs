@@ -54,6 +54,7 @@ async fn arrancar(
     let saludo = MensajeCliente::Hola {
         version: VERSION_PROTOCOLO,
         pid: 42,
+        interactiva: false,
     };
     enviar(&mut stream, &saludo).await;
     let (lectura, escritura) = stream.into_split();
@@ -627,6 +628,7 @@ async fn un_servidor_con_escritorios_no_se_deja_sustituir_sin_preguntar() {
         &MensajeCliente::Hola {
             version: 5,
             pid: 43,
+            interactiva: false,
         },
     )
     .await;

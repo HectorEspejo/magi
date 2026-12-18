@@ -68,6 +68,7 @@ impl Puerta {
                 cliente: ClientePuerta::Mcp,
                 version_app: Some("1.7.0".into()),
                 pid: Some(4242),
+                nombre: None,
             })
             .await;
         let respuesta = puerta.leer().await.expect("respuesta al Hola");

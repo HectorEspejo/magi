@@ -172,13 +172,16 @@ fn peticion(
         host_id: 1,
         host: host.to_string(),
         herramienta: herramienta.to_string(),
-        nivel: "shell".to_string(),
+        modo: "shell".to_string(),
         resumen: resumen.to_string(),
         creada_epoca: ahora - segundos,
         caduca_epoca: ahora + 600 - segundos,
         delibera: false,
         sudo: NecesidadSudo::No,
         estado: EstadoPeticion::Pendiente,
+        libre: false,
+        sudo_libre: false,
+        aviso_arranque: None,
     }
 }
 
@@ -204,6 +207,7 @@ fn fila(
         estado,
         duracion_ms,
         resumen: resumen.to_string(),
+        libre: false,
     }
 }
 

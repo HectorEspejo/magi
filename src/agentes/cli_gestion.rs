@@ -454,7 +454,8 @@ fn fila_de_peticion(info: &InfoPeticionAgente) -> FilaPeticion {
         agente: limpio(&info.agente),
         host: limpio(&info.host),
         herramienta: limpio(&info.herramienta),
-        nivel: limpio(&info.nivel),
+        // CONTRATO-S1-C: la columna pasa a ser `modo`.
+        nivel: limpio(&info.modo),
         estado: match info.estado {
             EstadoPeticion::EnCurso => "en_curso",
             // Una lista de peticiones solo trae pendientes y en curso; lo
@@ -825,6 +826,7 @@ async fn conectar(rutas: &Rutas, fin: Instant) -> Contestacion<Conexion> {
     let saludo = MensajeCliente::Hola {
         version: VERSION_PROTOCOLO,
         pid: std::process::id(),
+        interactiva: false,
     };
     match tokio::time::timeout_at(fin, escribir(&mut escritura, &saludo)).await {
         Ok(Ok(())) => {}
@@ -932,10 +934,13 @@ pub async fn cortar_en_servidor(rutas: &Rutas) -> ResultadoCorte {
                 // Lo que no se entiende (una difusión de otra cosa) no es el
                 // corte: se salta, y el plazo manda.
                 match protocolo::decodificar::<MensajeServidor>(&linea) {
+                    // CONTRATO-S1-C: «Cortado: 2 modos (1 vía libre), …», con
+                    // los modos quitados y `libres`.
                     Ok(MensajeServidor::AgentesCortados {
                         peticion_id,
                         pendientes,
                         en_curso,
+                        ..
                     }) if peticion_id == PETICION_CORTE => {
                         break Contestacion::Hecho((pendientes, en_curso));
                     }
@@ -1561,13 +1566,16 @@ mod pruebas {
             host_id: 7,
             host: "web-01".to_string(),
             herramienta: "ejecutar".to_string(),
-            nivel: "shell".to_string(),
+            modo: "shell".to_string(),
             resumen: resumen.to_string(),
             creada_epoca: 1_796_558_000,
             caduca_epoca: 1_796_558_600,
             delibera: true,
             sudo: NecesidadSudo::ConClave,
             estado,
+            libre: false,
+            sudo_libre: false,
+            aviso_arranque: None,
         }
     }
 

@@ -317,6 +317,7 @@ async fn montar_con(reenvio: ModoReenvio, multiplexar: bool) -> Montaje {
         &MensajeCliente::Hola {
             version: VERSION_PROTOCOLO,
             pid: 42,
+            interactiva: false,
         },
     )
     .await;

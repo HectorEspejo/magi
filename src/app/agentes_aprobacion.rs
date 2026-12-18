@@ -939,6 +939,8 @@ impl App {
                 motivo: None,
                 sudo: plan.sudo.clone(),
                 deliberacion,
+                // CONTRATO-S2-LIBRE: «hasta que acabe la ventana» de la vía libre.
+                sudo_hasta_fin: false,
             });
         let dialogo = DialogoAprobacion::resolviendo(*plan.detalle, espera);
         self.mostrar_dialogo_servidor(Dialogo::Aprobacion(Box::new(dialogo)));
@@ -1295,6 +1297,8 @@ impl App {
                 motivo: None,
                 sudo: sudo.map(|contrasena| Secreto::nuevo(contrasena.as_str())),
                 deliberacion: None,
+                // CONTRATO-S2-LIBRE: «hasta que acabe la ventana» de la vía libre.
+                sudo_hasta_fin: false,
             });
         dialogo.fase = FaseAprobacion::Aprobando;
         dialogo.espera = Some(espera);
@@ -1320,6 +1324,7 @@ impl App {
                 motivo: (!motivo.is_empty()).then_some(motivo),
                 sudo: None,
                 deliberacion: None,
+                sudo_hasta_fin: false,
             });
         dialogo.fase = FaseAprobacion::Rechazando;
         dialogo.espera = Some(espera);

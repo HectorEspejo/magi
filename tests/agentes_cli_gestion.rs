@@ -1619,6 +1619,7 @@ impl Puerta {
                 cliente: ClientePuerta::Mcp,
                 version_app: Some("1.7.0".into()),
                 pid: Some(4242),
+                nombre: None,
             })
             .await;
         let respuesta = puerta.leer().await.expect("respuesta al Hola");
@@ -1720,6 +1721,7 @@ impl Ventana {
             &MensajeCliente::Hola {
                 version: VERSION_PROTOCOLO,
                 pid: 44,
+                interactiva: false,
             },
         )
         .await;
@@ -1749,6 +1751,7 @@ impl Ventana {
                 motivo: None,
                 sudo: None,
                 deliberacion: None,
+                sudo_hasta_fin: false,
             },
         )
         .await;

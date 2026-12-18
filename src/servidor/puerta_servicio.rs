@@ -191,7 +191,10 @@ fn detalle_base(peticion: &PeticionRemota, herramienta: &str) -> DetallePeticion
         host_id: peticion.host.id,
         host: peticion.host.nombre.clone(),
         herramienta: herramienta.to_string(),
-        nivel: String::new(),
+        modo: String::new(),
+        libre: false,
+        sudo_libre: false,
+        aviso_arranque: None,
         creada_epoca: 0,
         caduca_epoca: 0,
         sudo: NecesidadSudo::No,
@@ -433,7 +436,7 @@ fn plan_de_deliberacion(
 ) -> PlanDeliberacionAgente {
     PlanDeliberacionAgente {
         accion: accion_de_deliberacion(
-            &peticion.agente,
+            &peticion.identidad.nombre,
             herramienta,
             resumen,
             &peticion.host.nombre,
@@ -1351,7 +1354,11 @@ mod pruebas {
         host.nombre = "web-01".to_string();
         PeticionRemota {
             puerta_id: 1,
-            agente: "claude".to_string(),
+            identidad: crate::agentes::nombre::IdentidadAgente {
+                nombre: "claude".to_string(),
+                prefijo_clave: "magi_ag_AbCd".to_string(),
+                cliente: crate::agentes::protocolo::ClientePuerta::Mcp,
+            },
             host,
             hosts: std::collections::HashMap::new(),
             config: crate::config::SeccionAgentes::default(),

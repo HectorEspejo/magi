@@ -124,6 +124,7 @@ impl Puerta {
                 cliente,
                 version_app: Some("1.7.0".into()),
                 pid: Some(4242),
+                nombre: None,
             })
             .await;
         let respuesta = puerta.leer().await.expect("respuesta al Hola");
@@ -502,7 +503,7 @@ async fn una_ficha_retirada_es_agente_retirado() {
     assert!(matches!(
         respuesta,
         MensajePuertaServidor::Rechazo {
-            codigo: CodigoError::AgenteRetirado,
+            codigo: CodigoError::ClaveNoValida,
             ..
         }
     ));
@@ -563,6 +564,7 @@ async fn sin_hola_con_un_segundo_hola_o_con_un_mensaje_desconocido_hay_error_y_c
             cliente: ClientePuerta::Mcp,
             version_app: None,
             pid: None,
+            nombre: None,
         })
         .await;
     assert!(matches!(
@@ -626,6 +628,7 @@ async fn el_socket_de_la_puerta_no_entiende_el_protocolo_de_siempre_ni_al_reves(
             &magi::protocolo::codificar(&MensajeCliente::Hola {
                 version: VERSION_PROTOCOLO,
                 pid: 1234,
+                interactiva: false,
             })
             .unwrap(),
         )
@@ -646,6 +649,7 @@ async fn el_socket_de_la_puerta_no_entiende_el_protocolo_de_siempre_ni_al_reves(
         cliente: ClientePuerta::Mcp,
         version_app: None,
         pid: None,
+        nombre: None,
     };
     stream
         .write_all(format!("{}\n", magi::protocolo::codificar(&hola).unwrap()).as_bytes())
@@ -736,7 +740,7 @@ async fn retirar_la_ficha_con_la_conexion_abierta_da_agente_retirado() {
     });
     assert_eq!(
         puerta.error_de(MensajePuertaCliente::Hosts { id: 1 }).await,
-        CodigoError::AgenteRetirado
+        CodigoError::ClaveNoValida
     );
 }
 
@@ -1662,6 +1666,7 @@ async fn trabajo_de_agentes(rutas: &Rutas) -> u32 {
         &MensajeCliente::Hola {
             version: VERSION_PROTOCOLO + 1,
             pid: 77,
+            interactiva: false,
         },
     )
     .await;
@@ -2565,7 +2570,7 @@ async fn el_ruido_de_claves_sin_formato_no_oculta_el_uso_de_una_clave_retirada()
         assert!(almacen.retirar_agente(agente.id).unwrap());
     });
     let (mut puerta, respuesta) = Puerta::saludar(rutas, &agente.clave).await;
-    assert_eq!(rechazo_de(&respuesta), CodigoError::AgenteRetirado);
+    assert_eq!(rechazo_de(&respuesta), CodigoError::ClaveNoValida);
     puerta.debe_cerrarse().await;
     let rechazos = filas(&escenario, "agente_clave_rechazada");
     assert_eq!(rechazos.len(), 2, "{rechazos:?}");
@@ -2784,7 +2789,7 @@ async fn la_clave_en_claro_no_esta_en_la_base_ni_en_el_log_ni_en_registro_solo_s
         assert!(almacen.retirar_agente(agente_id).unwrap());
     });
     let (mut retirada, respuesta) = Puerta::saludar(&rutas, &clave).await;
-    assert_eq!(rechazo_de(&respuesta), CodigoError::AgenteRetirado);
+    assert_eq!(rechazo_de(&respuesta), CodigoError::ClaveNoValida);
     retirada.debe_cerrarse().await;
 
     // REGISTRO: nada con la clave; el prefijo, solo donde toca.

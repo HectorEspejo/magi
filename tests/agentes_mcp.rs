@@ -507,8 +507,10 @@ fn una_llamada_hecha_lleva_el_texto_y_el_contenido_estructurado() {
             cliente,
             version_app,
             pid,
+            // CONTRATO-S1-C: el nombre del cliente MCP (`clientInfo.name`).
+            nombre: _,
         } => {
-            assert_eq!(*version, 1);
+            assert_eq!(*version, 2);
             assert_eq!(clave.como_str(), CLAVE);
             assert_eq!(format!("{cliente:?}"), "Mcp");
             assert_eq!(version_app.as_deref(), Some(env!("CARGO_PKG_VERSION")));
@@ -951,9 +953,9 @@ fn un_rechazo_en_el_saludo_da_su_codigo_en_cada_llamada() {
             "Reinicia el agente tras actualizar MAGI.",
         ),
         (
-            CodigoError::AgenteRetirado,
-            "agente_retirado",
-            "El agente está retirado.",
+            CodigoError::SinClave,
+            "sin_clave",
+            "MAGI no tiene clave de agentes.",
         ),
     ] {
         let entorno = Entorno::nuevo();

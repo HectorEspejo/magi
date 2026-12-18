@@ -8,6 +8,7 @@ use serde_json::Value;
 use crate::config::SeccionAgentes;
 use crate::modelo::Host;
 
+use super::nombre::IdentidadAgente;
 use super::protocolo::CodigoError;
 
 /// Lo que devuelve una herramienta que terminó bien: el texto que ve el agente
@@ -44,16 +45,17 @@ impl ErrorPuerta {
 }
 
 /// Lo que una herramienta remota necesita saber de la petición, ya evaluada
-/// por el núcleo de la puerta (ficha, permiso vigente, host `ssh` cubierto,
-/// `sin-agentes`, nivel y rutas).
+/// por el núcleo de la puerta (clave, modo vigente, host `ssh` cubierto,
+/// `sin-agentes`, modo del host y rutas).
 #[derive(Debug, Clone)]
 pub struct PeticionRemota {
     /// Id de esta conexión de la puerta en `EstadoServidor.puertas`: es el
     /// «solicitante» de las políticas de conexión no interactivas y de
     /// `PideLlavero`. No es un cliente de ventana.
     pub puerta_id: u32,
-    /// Nombre de la ficha del agente (para anotar y para las marcas).
-    pub agente: String,
+    /// Quién la pide (nombre declarado, prefijo de la clave y cliente): para
+    /// anotar en REGISTRO y para los avisos y la deliberación (solo el nombre).
+    pub identidad: IdentidadAgente,
     /// El host al que va la petición, entero (el servidor sí ve su dirección;
     /// el agente nunca).
     pub host: Host,
@@ -62,7 +64,8 @@ pub struct PeticionRemota {
     pub hosts: HashMap<i64, Host>,
     /// `[agentes]` de `config.toml`: topes y plazos.
     pub config: SeccionAgentes,
-    /// El permiso incluye «sensibles».
+    /// Puede tocar ficheros sensibles (Fase 18b: lo decide el modo,
+    /// `modos::sensibles_permitidos`; LEGADO-S1: la casilla de la F18).
     pub sensibles: bool,
     /// Patrones de ficheros sensibles: la unión de `[archivos] avisar` con los
     /// de por defecto (así vaciar `avisar` para las subidas no deja a los

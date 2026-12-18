@@ -245,7 +245,7 @@ fn base(
         host_id,
         host: "web-01".to_string(),
         herramienta: herramienta.to_string(),
-        nivel: "shell".to_string(),
+        modo: "shell".to_string(),
         creada_epoca: ahora() - 100,
         caduca_epoca: ahora() + 500,
         sudo,
@@ -262,6 +262,9 @@ fn base(
         snippet: None,
         comando: None,
         plan: None,
+        libre: false,
+        sudo_libre: false,
+        aviso_arranque: None,
     }
 }
 
@@ -291,7 +294,7 @@ fn servicio(peticion: u64, host_id: i64) -> DetallePeticionAgente {
     DetallePeticionAgente {
         objetivo: Some("unidad nginx.service".to_string()),
         accion: Some("reiniciar".to_string()),
-        nivel: "operar".to_string(),
+        modo: "operar".to_string(),
         ..base(peticion, host_id, "accion_servicio", NecesidadSudo::No)
     }
 }
@@ -300,7 +303,7 @@ fn snippet(peticion: u64, host_id: i64) -> DetallePeticionAgente {
     DetallePeticionAgente {
         snippet: Some("limpiar-logs".to_string()),
         comando: Some("journalctl --vacuum-time=7d".to_string()),
-        nivel: "operar".to_string(),
+        modo: "operar".to_string(),
         ..base(peticion, host_id, "lanzar_snippet", NecesidadSudo::No)
     }
 }
@@ -321,13 +324,16 @@ fn info(id: u64, host_id: i64, estado: EstadoPeticion) -> InfoPeticionAgente {
         host_id,
         host: "web-01".to_string(),
         herramienta: "ejecutar".to_string(),
-        nivel: "shell".to_string(),
+        modo: "shell".to_string(),
         resumen: "systemctl restart nginx".to_string(),
         creada_epoca: ahora() - 100,
         caduca_epoca: ahora() + 500,
         delibera: false,
         sudo: NecesidadSudo::No,
         estado,
+        libre: false,
+        sudo_libre: false,
+        aviso_arranque: None,
     }
 }
 
@@ -341,13 +347,16 @@ fn info_de(detalle: &DetallePeticionAgente, estado: EstadoPeticion) -> InfoPetic
         host_id: detalle.host_id,
         host: detalle.host.clone(),
         herramienta: detalle.herramienta.clone(),
-        nivel: detalle.nivel.clone(),
+        modo: detalle.modo.clone(),
         resumen: "lo que sea".to_string(),
         creada_epoca: detalle.creada_epoca,
         caduca_epoca: detalle.caduca_epoca,
         delibera: detalle.plan.is_some(),
         sudo: detalle.sudo,
         estado,
+        libre: false,
+        sudo_libre: false,
+        aviso_arranque: None,
     }
 }
 
@@ -380,6 +389,7 @@ fn resoluciones(mensajes: &[MensajeCliente]) -> Vec<Resolucion> {
                 motivo,
                 sudo,
                 deliberacion,
+                ..
             } => Some(Resolucion {
                 peticion_id: *peticion_id,
                 peticion: *peticion,
@@ -2742,6 +2752,7 @@ fn actividad_fallida(id: u64, resumen: &str) -> MensajeServidor {
             estado: EstadoPeticion::Fallida,
             duracion_ms: Some(40),
             resumen: resumen.to_string(),
+            libre: false,
         }],
     }
 }

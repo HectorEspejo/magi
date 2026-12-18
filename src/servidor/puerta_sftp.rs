@@ -1208,6 +1208,33 @@ async fn leer_bytes_fichero(
     resultado
 }
 
+/// Prepara la lectura de un sensible en *con aprobación* (Fase 18b, §7.3): el
+/// detalle dice la ruta y que lo leído sale hacia el proveedor del modelo.
+///
+/// CONTRATO-S1-PETICIONES: esqueleto.
+#[expect(unused_variables, reason = "CONTRATO-S1-PETICIONES")]
+pub(super) async fn preparar_lectura(
+    estado: &Estado,
+    peticion: &PeticionRemota,
+    solicitud: &super::puerta_acciones::Solicitud,
+) -> Result<super::puerta_acciones::PeticionPreparada, ErrorPuerta> {
+    todo!("CONTRATO-S1-PETICIONES: puerta_sftp::preparar_lectura")
+}
+
+/// Hace la lectura aprobada de un sensible: `leer_fichero` con los sensibles
+/// permitidos, cancelable.
+///
+/// CONTRATO-S1-PETICIONES: esqueleto.
+#[expect(unused_variables, reason = "CONTRATO-S1-PETICIONES")]
+pub(super) async fn ejecutar_lectura_aprobada(
+    estado: &Estado,
+    peticion: &PeticionRemota,
+    plan: &super::puerta_acciones::PlanLectura,
+    cancelar: &tokio_util::sync::CancellationToken,
+) -> Result<RespuestaHerramienta, ErrorPuerta> {
+    todo!("CONTRATO-S1-PETICIONES: puerta_sftp::ejecutar_lectura_aprobada")
+}
+
 /// `leer_fichero`: un tramo de un fichero de texto por SFTP. `ruta` llega ya
 /// normalizada y comprobada contra la ruta PEDIDA; esta función resuelve
 /// además el `realpath` por SFTP y vuelve a clasificar con la real

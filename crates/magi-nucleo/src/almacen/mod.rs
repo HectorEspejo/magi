@@ -6,6 +6,8 @@ use anyhow::{Context, Result};
 use rusqlite::Connection;
 
 pub mod agentes;
+// LEGADO-S1: el almacén de agentes de la Fase 18, reexportado desde `agentes`.
+mod agentes_legado;
 pub mod comprobaciones_servicio;
 pub mod conflictos;
 pub mod deliberaciones;
@@ -388,7 +390,95 @@ impl Almacen {
         hosts::fijar_sesiones_persistentes(&self.conexion, id, marcado)
     }
 
-    // Agentes de IA (Fase 18) -------------------------------------------------
+    // Agentes de IA (Fase 18b) ------------------------------------------------
+
+    /// La clave de agentes del equipo (solo su huella y su prefijo), o `None`
+    /// si no hay o si su fila no se puede leer.
+    pub fn clave_agentes(&self) -> Result<Option<agentes::ClaveAgentes>> {
+        agentes::leer_clave(&self.conexion)
+    }
+
+    /// Guarda la huella (SHA-256 en hexadecimal minúscula, 64 caracteres) y el
+    /// prefijo (12 caracteres que empiezan por `magi_ag_`) de la clave de
+    /// agentes recién generada, que no se guarda aquí: crea la fila o la
+    /// sustituye, conservando cuándo se creó la primera.
+    pub fn fijar_clave_agentes(
+        &self,
+        clave_hash: &str,
+        clave_prefijo: &str,
+    ) -> Result<agentes::CambioClave> {
+        agentes::fijar_clave(
+            &self.conexion,
+            clave_hash,
+            clave_prefijo,
+            &crate::modelo::fecha_ahora(),
+        )
+    }
+
+    /// Da un modo para agentes y devuelve su id: la vía libre por 15, 60 o 240
+    /// minutos; *mirar* y *con aprobación*, por horas enteras de 1 a 168. Los
+    /// hosts destino son `ssh`, `sin-agentes` no vale como destino y «todos»
+    /// no vale para la vía libre.
+    pub fn dar_modo_agentes(
+        &self,
+        modo: agentes::ModoAgente,
+        destinos: &[agentes::DestinoModo],
+        duracion_min: u32,
+    ) -> Result<i64> {
+        agentes::dar_modo(
+            &self.conexion,
+            modo,
+            destinos,
+            duracion_min,
+            &crate::modelo::fecha_ahora(),
+        )
+    }
+
+    /// Renueva un modo desde ahora (también uno caducado): `false` si está
+    /// quitado.
+    pub fn renovar_modo_agentes(&self, id: i64, duracion_min: u32) -> Result<bool> {
+        agentes::renovar_modo(
+            &self.conexion,
+            id,
+            duracion_min,
+            &crate::modelo::fecha_ahora(),
+        )
+    }
+
+    /// Quita un modo a petición del usuario (final): `false` si ya estaba
+    /// quitado.
+    pub fn quitar_modo_agentes(&self, id: i64) -> Result<bool> {
+        agentes::quitar_modo(
+            &self.conexion,
+            id,
+            agentes::QUITADO_POR_USUARIO,
+            &crate::modelo::fecha_ahora(),
+        )
+    }
+
+    /// Corta todos los modos vigentes (`X` o `magi agentes cortar`) y dice
+    /// cuántos quitó y cuántos de ellos eran vías libres.
+    pub fn cortar_modos_agentes(&self) -> Result<agentes::CorteModos> {
+        agentes::cortar_modos(&self.conexion, &crate::modelo::fecha_ahora())
+    }
+
+    /// Los modos sin quitar, con sus destinos: vigentes y caducados.
+    pub fn listar_modos_agentes(&self) -> Result<Vec<agentes::ModoDado>> {
+        agentes::listar_modos(&self.conexion, false)
+    }
+
+    /// Los modos que autorizan algo ahora mismo.
+    pub fn modos_vigentes_agentes(&self) -> Result<Vec<agentes::ModoDado>> {
+        agentes::modos_vigentes(&self.conexion, &crate::modelo::fecha_ahora())
+    }
+
+    pub fn obtener_modo_agentes(&self, id: i64) -> Result<Option<agentes::ModoDado>> {
+        agentes::obtener_modo(&self.conexion, id)
+    }
+
+    // LEGADO-S1: fichas y permisos de agentes de la Fase 18. Sus tablas ya no
+    // existen tras la migración 13; se retiran al cerrar el Sprint 1 de la
+    // Fase 18b.
 
     /// Crea la ficha de un agente. `clave_hash` (SHA-256 en hexadecimal
     /// minúscula, 64 caracteres) y `clave_prefijo` (12 caracteres que empiezan

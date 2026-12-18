@@ -75,6 +75,7 @@ impl Puerta {
                 cliente: ClientePuerta::Mcp,
                 version_app: Some("1.7.0".into()),
                 pid: Some(4242),
+                nombre: None,
             })
             .await;
         let respuesta = puerta.leer().await.expect("respuesta al Hola");
@@ -499,6 +500,7 @@ impl Banco {
                 motivo: None,
                 sudo: sudo.map(Secreto::nuevo),
                 deliberacion,
+                sudo_hasta_fin: false,
             })
             .await;
         let respuesta = self
@@ -1696,6 +1698,7 @@ async fn otra_accion_sobre_el_mismo_objetivo_da_ocupado_y_la_vista_la_ve() {
         &MensajeCliente::Hola {
             version: VERSION_PROTOCOLO + 1,
             pid: 77,
+            interactiva: false,
         },
     )
     .await;
@@ -2904,6 +2907,7 @@ async fn un_snippet_en_marcha_cuenta_como_trabajo_del_servidor() {
         &MensajeCliente::Hola {
             version: VERSION_PROTOCOLO + 1,
             pid: 77,
+            interactiva: false,
         },
     )
     .await;

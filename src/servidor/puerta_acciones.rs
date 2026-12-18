@@ -16,7 +16,8 @@
 //!    aquí hacia el agente, el log ni REGISTRO.
 //!
 //! Este módulo solo reparte: cada herramienta vive en su módulo
-//! (`puerta_orden`, `puerta_escritura` y `puerta_servicio`).
+//! (`puerta_orden`, `puerta_escritura`, `puerta_servicio` y, desde la Fase 18b,
+//! `puerta_sftp` para la lectura de un sensible en *con aprobación*).
 
 use std::time::Duration;
 
@@ -27,7 +28,7 @@ use crate::agentes::peticiones::{DetallePeticionAgente, NecesidadSudo, PlanDelib
 use crate::protocolo::{Accion, Objetivo, Secreto};
 
 use super::puerta_herramientas::Estado;
-use super::{puerta_escritura, puerta_orden, puerta_servicio};
+use super::{puerta_escritura, puerta_orden, puerta_servicio, puerta_sftp};
 
 /// Lo que pide el agente y necesita aprobación (la parte de la petición de la
 /// puerta que ya pasó la evaluación y cuyos argumentos están validados).
@@ -55,6 +56,16 @@ pub(super) enum Solicitud {
     LanzarSnippet {
         nombre: String,
         variables: std::collections::BTreeMap<String, String>,
+    },
+    /// `leer_fichero` de un sensible en *con aprobación* (Fase 18b, §7.3): la
+    /// ruta ya normalizada, el byte desde el que leer y el tope ya validado.
+    /// CONTRATO-S1-PETICIONES: lo arma `solicitud_de` y lo prepara
+    /// `puerta_sftp::preparar_lectura`.
+    #[expect(dead_code, reason = "CONTRATO-S1-PETICIONES")]
+    Leer {
+        ruta: String,
+        desde: u64,
+        tope_kib: usize,
     },
 }
 
@@ -122,6 +133,16 @@ pub(super) struct PlanSnippet {
     pub timeout_seg: u32,
 }
 
+/// Lo que hará la lectura aprobada de un sensible (Fase 18b): se lee con los
+/// sensibles permitidos y se contesta con un `Resultado`.
+#[derive(Debug, Clone)]
+#[expect(dead_code, reason = "CONTRATO-S1-PETICIONES")]
+pub(super) struct PlanLectura {
+    pub ruta: String,
+    pub desde: u64,
+    pub tope_kib: usize,
+}
+
 /// El plan fijado de una petición.
 #[derive(Debug, Clone)]
 pub(super) enum PlanPeticion {
@@ -129,6 +150,9 @@ pub(super) enum PlanPeticion {
     Escritura(PlanEscritura),
     Servicio(PlanServicio),
     Snippet(PlanSnippet),
+    /// CONTRATO-S1-PETICIONES: lo crea `puerta_sftp::preparar_lectura`.
+    #[expect(dead_code, reason = "CONTRATO-S1-PETICIONES")]
+    Lectura(PlanLectura),
 }
 
 /// El resultado de `preparar`.
@@ -149,7 +173,8 @@ pub(super) struct PeticionPreparada {
     /// necesita. El ciclo de vida añade lo de los hosts con verificaciones.
     pub deliberacion: Option<PlanDeliberacionAgente>,
     /// Esta petición no pide aprobación (un snippet que no es crítico): se
-    /// ejecuta al momento.
+    /// ejecuta al momento. CONTRATO-S1-PETICIONES: sale en la 18b; lo decide
+    /// `Admision.requisito.aprobacion` (D510).
     pub sin_aprobacion: bool,
 }
 
@@ -165,6 +190,7 @@ pub(super) async fn preparar(
         Solicitud::AccionServicio { .. } | Solicitud::LanzarSnippet { .. } => {
             puerta_servicio::preparar(estado, peticion, solicitud).await
         }
+        Solicitud::Leer { .. } => puerta_sftp::preparar_lectura(estado, peticion, solicitud).await,
     }
 }
 
@@ -188,6 +214,9 @@ pub(super) async fn ejecutar(
         }
         PlanPeticion::Snippet(plan) => {
             puerta_servicio::ejecutar_snippet(estado, peticion, plan, cancelar).await
+        }
+        PlanPeticion::Lectura(plan) => {
+            puerta_sftp::ejecutar_lectura_aprobada(estado, peticion, plan, cancelar).await
         }
     }
 }

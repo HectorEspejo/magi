@@ -320,6 +320,7 @@ async fn el_apagado_por_orden_borra_socket_y_lock() {
         &MensajeCliente::Hola {
             version: VERSION_PROTOCOLO,
             pid: std::process::id(),
+            interactiva: false,
         },
     )
     .await;
@@ -412,6 +413,7 @@ async fn el_dialogo_de_contrasena_viaja_y_la_respuesta_abre_la_sesion() {
         &MensajeCliente::Hola {
             version: VERSION_PROTOCOLO,
             pid: 42,
+            interactiva: false,
         },
     )
     .await;

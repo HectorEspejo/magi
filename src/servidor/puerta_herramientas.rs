@@ -111,7 +111,7 @@ pub(super) const ESPERA_LLAVERO: Duration = Duration::from_secs(10 * 60);
 ///
 /// `magi mcp` solo puede aportar la contraseña del llavero con una llamada en
 /// vuelo, y una persona puede aprobar entre dos llamadas del agente. Si el host
-/// pide la contraseña y ninguna conexión `magi mcp` del agente (`agente_id`)
+/// pide la contraseña y ninguna conexión `magi mcp` con su clave (`clave`)
 /// tiene una llamada en vuelo, `sesiones::decidir` no la pide: la marca como
 /// aplazada ([`super::puerta::destino_de_dialogo`]). Lo mismo si se la pide a
 /// una conexión que el servidor aún cuenta con llamada pero que `magi mcp` ya
@@ -129,7 +129,7 @@ pub(super) const ESPERA_LLAVERO: Duration = Duration::from_secs(10 * 60);
 pub(super) async fn preconectar(
     estado: &Estado,
     peticion: &PeticionRemota,
-    agente_id: i64,
+    clave: super::puerta::IdClave,
 ) -> Result<(), ErrorPuerta> {
     if let Some(error) = fallo_reciente(estado, peticion.host.id).await {
         return Err(error);
@@ -153,7 +153,7 @@ pub(super) async fn preconectar(
                 bloqueado.puerta_control.clone(),
             )
         };
-        let guarda = control.registrar_llavero(id_solicitud, Some(agente_id));
+        let guarda = control.registrar_llavero(id_solicitud, Some(clave));
         let politica = PoliticaConexion::NoInteractiva {
             solicitante: Some(peticion.puerta_id),
             id_solicitud,
@@ -183,7 +183,7 @@ pub(super) async fn preconectar(
             return Err(error);
         }
         let limite = *limite.get_or_insert_with(|| tokio::time::Instant::now() + espera);
-        if !super::puerta::esperar_llamada_mcp(estado, agente_id, limite).await {
+        if !super::puerta::esperar_llamada_mcp(estado, clave, limite).await {
             return Err(error);
         }
     }
@@ -303,7 +303,7 @@ pub(super) async fn recordar_fallo(
     let solicitante = bloqueado
         .puertas
         .get(&puerta_id)
-        .map(|conexion| conexion.cliente);
+        .map(|conexion| conexion.identidad.cliente);
     if !se_recuerda_para(error.codigo, solicitante) {
         return;
     }

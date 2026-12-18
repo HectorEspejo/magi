@@ -191,8 +191,10 @@ fn hosts_imprime_el_texto_y_con_json_el_contenido_estructurado() {
                 cliente,
                 version_app,
                 pid,
+                // CONTRATO-S1-C: `--nombre` y `MAGI_AGENTE_NOMBRE`.
+                nombre: _,
             } => {
-                assert_eq!(version, 1);
+                assert_eq!(version, 2);
                 assert_eq!(clave.como_str(), CLAVE);
                 assert_eq!(cliente, ClientePuerta::Cli);
                 assert_eq!(version_app.as_deref(), Some(env!("CARGO_PKG_VERSION")));
@@ -618,7 +620,6 @@ fn un_error_de_la_puerta_sale_con_su_codigo_estable() {
         let ejecucion = orden(&entorno, &["estado", nombre]);
         let esperado = match codigo {
             CodigoError::ClaveNoValida
-            | CodigoError::AgenteRetirado
             | CodigoError::SinPermiso
             | CodigoError::HostNoDisponible
             | CodigoError::NivelInsuficiente
@@ -658,7 +659,7 @@ fn cancelar_con_exito_sale_con_0() {
 fn un_rechazo_en_el_saludo_sale_con_su_codigo() {
     for (codigo, nombre, esperado) in [
         (CodigoError::ClaveNoValida, "clave_no_valida", 77),
-        (CodigoError::AgenteRetirado, "agente_retirado", 77),
+        (CodigoError::SinPermiso, "sin_permiso", 77),
         (CodigoError::VersionIncompatible, "version_incompatible", 1),
     ] {
         let entorno = Entorno::nuevo();

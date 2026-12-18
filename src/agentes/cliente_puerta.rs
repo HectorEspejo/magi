@@ -1,5 +1,5 @@
 //! Cliente de la puerta: la conexión por la que `magi mcp` y `magi agente`
-//! hablan con el servidor de sesiones (protocolo de la puerta v1,
+//! hablan con el servidor de sesiones (protocolo de la puerta v2,
 //! `agentes::protocolo`; informe de la Fase 18, §5.2, §5.3, §7.9 y §7.10).
 //!
 //! Es un cliente fino: no abre conexiones a los hosts, no decide permisos y no
@@ -199,7 +199,6 @@ impl ErrorCliente {
         match self.codigo() {
             Some(
                 CodigoError::ClaveNoValida
-                | CodigoError::AgenteRetirado
                 | CodigoError::SinPermiso
                 | CodigoError::HostNoDisponible
                 | CodigoError::NivelInsuficiente
@@ -1801,6 +1800,9 @@ impl Puerta {
             cliente: self.cliente,
             version_app: Some(env!("CARGO_PKG_VERSION").to_string()),
             pid: Some(std::process::id()),
+            // CONTRATO-S1-C: el nombre (`MAGI_AGENTE_NOMBRE`, el del cliente MCP
+            // o `--nombre`).
+            nombre: None,
         };
         // La línea lleva la clave: en `Zeroizing`.
         let linea = codificar(&hola).map(Zeroizing::new).map_err(|_| {
@@ -2280,6 +2282,8 @@ mod pruebas {
                 cliente,
                 version_app,
                 pid,
+                // CONTRATO-S1-C: el nombre declarado.
+                nombre: _,
             } => {
                 assert_eq!(*version, VERSION_PUERTA);
                 assert_eq!(clave.como_str(), clave_de_prueba().como_str());
@@ -2303,7 +2307,7 @@ mod pruebas {
                 CodigoError::VersionIncompatible,
                 "la puerta es de otra versión",
             ),
-            (CodigoError::AgenteRetirado, "el agente está retirado"),
+            (CodigoError::SinClave, "MAGI no tiene clave de agentes"),
         ] {
             let falso = arrancar(
                 MensajePuertaServidor::Rechazo {

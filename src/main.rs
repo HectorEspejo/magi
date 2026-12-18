@@ -1520,6 +1520,7 @@ fn saludo() -> MensajeCliente {
     MensajeCliente::Hola {
         version: VERSION_PROTOCOLO,
         pid: std::process::id(),
+        interactiva: false,
     }
 }
 

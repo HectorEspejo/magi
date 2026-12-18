@@ -337,6 +337,7 @@ async fn montar_con(sftp: bool, por_contrasena: bool) -> Option<Montaje> {
         &MensajeCliente::Hola {
             version: VERSION_PROTOCOLO,
             pid: 42,
+            interactiva: false,
         },
     )
     .await;

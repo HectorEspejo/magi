@@ -1,6 +1,19 @@
 //! La puerta para agentes de IA (Fase 18): un segundo socket Unix del servidor
-//! de sesiones, con su propio protocolo (`agentes::protocolo`, v1), por el que
-//! `magi mcp` y `magi agente` usan los hosts sin ver nunca una credencial.
+//! de sesiones, con su propio protocolo (`agentes::protocolo`, v2 desde la Fase
+//! 18b), por el que `magi mcp` y `magi agente` usan los hosts sin ver nunca una
+//! credencial.
+//!
+//! # Fase 18b (Sprint 1, contrato)
+//!
+//! Desde la 18b no hay fichas: una sola clave por equipo (`CLAVE_AGENTES`) y
+//! modos (`MODOS_AGENTES`). Cada conexión lleva su [`IdClave`] (un contador por
+//! hash admitido: los topes y las cuentas van por clave, sea cual sea el nombre
+//! que declare el agente) y su [`IdentidadAgente`] (nombre declarado, prefijo de
+//! la clave y cliente, para leer). CONTRATO-S1-F2: la admisión, la lectura y la
+//! evaluación siguen con la F18 (fichas y niveles, LEGADO-S1) hasta que la
+//! pista de la evaluación las pase a `agentes::modos`; el modo que llevan
+//! `Admision`, `Denegacion` y `Registro` sale mientras tanto del nivel
+//! ([`modo_de_nivel`]).
 //!
 //! # Qué hay aquí (el núcleo de la puerta)
 //!
@@ -25,7 +38,7 @@
 //! - **Evaluación** (informe §7.1), en cada petición y leyendo las tablas en el
 //!   momento (nada de cachés; la lectura va por la **conexión de lectura propia
 //!   de la puerta**, no por `estado.lectura`, dentro de `spawn_blocking` y con un
-//!   turno por agente: ver [`LecturaPuerta`]): ficha y clave de la sesión (`comprobar_agente`: rehacer
+//!   turno por clave: ver [`LecturaPuerta`]): ficha y clave de la sesión (`comprobar_agente`: rehacer
 //!   la clave invalida la conexión en su siguiente petición), permisos
 //!   vigentes, host `ssh` cubierto y sin `sin-agentes`, nivel y rutas.
 //! - **Herramientas.** `hosts` y `snippets` se resuelven aquí, solo con la base
@@ -37,13 +50,13 @@
 //!   `cancelar` también son suyos. Toda herramienta que termina deja su fila en
 //!   la actividad (lo que vio el agente, en memoria), con el tope de las
 //!   consultas de inventario que explica el apartado de decisiones.
-//! - **Límites.** Operaciones a la vez por agente (suma de todas sus
+//! - **Límites.** Operaciones a la vez por clave (suma de todas sus
 //!   conexiones) = `[agentes] simultaneas`; la que no cabe recibe `ocupado`.
 //!   Ninguna llamada espera más de [`TRAMO_ESPERA_SEG`]. Al cerrarse la
 //!   conexión se cancelan sus tareas (`CancellationToken`) y se libera todo.
 //!   Conexiones: como mucho [`MAX_SIN_HOLA`] sin saludar a la vez (el exceso se
 //!   cierra sin hablarle), [`MAX_CONEXIONES`] admitidas y
-//!   [`MAX_CONEXIONES_POR_AGENTE`] por agente (el exceso, con un `Hola` bueno,
+//!   [`MAX_CONEXIONES_POR_CLAVE`] por clave (el exceso, con un `Hola` bueno,
 //!   recibe `Rechazo{ocupado}`; la comprobación va después de la de la clave).
 //!   Respuestas: cada conexión tiene un presupuesto de [`PRESUPUESTO_COLA_BYTES`]
 //!   para lo encolado y lo que se escribe ([`ColaPuerta`]); quien no cabe espera,
@@ -81,7 +94,7 @@
 //! - **Lecturas de la base de datos.** La puerta lee con su propia conexión, no
 //!   con la de las ventanas (`estado.lectura`, que varias rutas toman con el
 //!   cerrojo del estado en la mano: una puerta inundada por un agente no fiable
-//!   no debe poder pararlas), y cada agente tiene [`LECTURAS_POR_AGENTE`] lecturas
+//!   no debe poder pararlas), y cada clave tiene [`LECTURAS_POR_CLAVE`] lecturas
 //!   a la vez; las demás esperan su turno sin ocupar un hilo.
 //! - **`ocupado` no se anota en REGISTRO** (es control de flujo, no una
 //!   denegación de permiso, y un agente impaciente llenaría el historial).
@@ -142,14 +155,16 @@
 //! contestar (`OrdenBd::Barrera`), una fila `agente_accion`:
 //!
 //! ```text
-//! agente claude · leer_fichero · nivel mirar · aprobación no_hace_falta ·
-//!   hecha · código - · 84 ms · 312 B · tapados 0 · host «web-01» ·
-//!   objetivo «/etc/hostname»
+//! agente claude-code · clave magi_ag_AbCd · cliente mcp · leer_fichero ·
+//!   modo mirar · aprobación no_hace_falta · hecha · código - · 84 ms ·
+//!   312 B · tapados 0 · host «web-01» · objetivo «/etc/hostname»
 //! ```
 //!
-//! Primero van los **campos del sistema**, siempre en ese orden (agente,
-//! herramienta, nivel, aprobación, resultado, código, duración, bytes y
-//! tapados), y **al final**, entre comillas `«…»`, el texto libre que puso el
+//! Primero van los **campos del sistema**, siempre en ese orden (la identidad:
+//! nombre declarado, prefijo de la clave y cliente; herramienta, modo,
+//! aprobación, resultado, código, duración, bytes y tapados, y `sudo no`, `si`
+//! o `si_ventana` en lo que pasa por aprobación), y **al final**, entre comillas
+//! `«…»`, el texto libre que puso el
 //! agente: `host`, el nombre que pidió (falta en `hosts` y `snippets`), y
 //! `objetivo`. Así lo que escribe el agente no puede empujar fuera de la
 //! pantalla ni suplantar a los campos reales, y ni siquiera puede traer un
@@ -169,10 +184,10 @@
 //! sale en la siguiente fila de ese motivo («N rechazos suprimidos»). Ni la
 //! clave ni la salida van nunca a REGISTRO.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -187,18 +202,25 @@ use tracing::{debug, info, warn};
 
 use crate::agentes::claves;
 use crate::agentes::herramientas::{ErrorPuerta, PeticionRemota, RespuestaHerramienta};
-use crate::agentes::permisos::{self, Cobertura, ContextoPeticion, Herramienta, Requisito};
+use crate::agentes::modos::{self, Clase, Herramienta};
+use crate::agentes::nombre::IdentidadAgente;
+// LEGADO-S1: la evaluación por fichas y niveles de la F18, hasta que la pista de
+// la evaluación (F2) la cambie por `modos`.
+use crate::agentes::permisos::{self, Cobertura, ContextoPeticion, Requisito as RequisitoLegado};
+use crate::agentes::peticiones::{InfoAgenteConectado, SudoRegistro};
 use crate::agentes::protocolo::{
     ClientePuerta, CodigoError, EstadoPeticion, MensajePuertaCliente, MensajePuertaServidor,
     TRAMO_ESPERA_SEG, VERSION_PUERTA,
 };
 use crate::agentes::salida::{salida_para_agente, tratar_texto_libre, Origen};
 use crate::agentes::{ordenes_lectura, rutas as rutas_agentes, tapar};
-use crate::almacen::agentes::{Agente, NivelAgente, PermisoAgente};
+use crate::almacen::agentes::{
+    Agente, ClaveAgentes, ModoAgente, ModoDado, NivelAgente, PermisoAgente,
+};
 use crate::almacen::Almacen;
 use crate::config::{Rutas, SeccionAgentes};
 use crate::modelo::{Grupo, Host, ResultadoRegistro, Sondeo, UltimoEstado};
-use crate::protocolo::{codificar, decodificar, Secreto, LINEA_MAXIMA};
+use crate::protocolo::{codificar, decodificar, MensajeServidor, Secreto, LINEA_MAXIMA};
 use crate::snippets::Snippet;
 
 use super::sesiones::DecisionDialogo;
@@ -232,8 +254,9 @@ const SITIO_PARA_LEER_BYTES: usize = 1024 * 1024;
 const MAX_SIN_HOLA: usize = 16;
 /// Conexiones admitidas (con su `Hola` bueno) en todo el servidor.
 const MAX_CONEXIONES: usize = 32;
-/// Conexiones admitidas de un mismo agente.
-const MAX_CONEXIONES_POR_AGENTE: usize = 8;
+/// Conexiones admitidas con una misma clave (Fase 18b: por clave, sea cual sea
+/// el nombre que declare cada agente).
+pub(super) const MAX_CONEXIONES_POR_CLAVE: usize = 16;
 /// Filas `agente_accion` de denegaciones que se anotan por agente y ventana; las
 /// demás se cuentan y salen en una fila de resumen al terminar la ventana.
 const MAX_DENEGACIONES_ANOTADAS: u32 = 30;
@@ -253,13 +276,13 @@ const MAX_SIN_EJECUTAR_ANOTADAS: u32 = MAX_DENEGACIONES_ANOTADAS;
 /// la actividad, para que unas llamadas baratas no desplacen del anillo lo que sí
 /// importa.
 const MAX_CONSULTAS_ANOTADAS: u32 = MAX_DENEGACIONES_ANOTADAS;
-/// Lecturas de la base de datos que un mismo agente puede tener en curso a la vez
+/// Lecturas de la base de datos que una misma clave puede tener en curso a la vez
 /// (evaluar una petición lee el inventario entero): las demás esperan su turno
 /// sin ocupar un hilo. La puerta lee con su propia conexión, así que un agente
 /// que inunde de peticiones no compite con las ventanas, pero sin este tope haría
 /// cola de cientos de hilos de bloqueo detrás de su propio cerrojo.
-const LECTURAS_POR_AGENTE: usize = 4;
-/// Agentes con semáforo de lecturas a la vez antes de tirar los que no se usan.
+const LECTURAS_POR_CLAVE: usize = 4;
+/// Claves con semáforo de lecturas a la vez antes de tirar los que no se usan.
 const MAX_SEMAFOROS_DE_LECTURA: usize = 64;
 /// Largo máximo (en bytes) del nombre de un host que pide el agente (§7.14).
 const MAX_HOST_BYTES: usize = 255;
@@ -321,22 +344,50 @@ pub fn ruta_puerta(rutas: &Rutas) -> PathBuf {
 
 // --------------------------------------------------------------- estado
 
+/// La clave con la que entró una conexión, para las cuentas y los topes «por
+/// clave» (Fase 18b): un contador que el servidor da a cada hash admitido
+/// ([`ControlPuerta::id_de_clave`]), así que no sale nada del hash. Tras rehacer
+/// la clave, las conexiones que siguen con la anterior cuentan contra su propio
+/// cupo (que ya no les sirve) hasta que se van.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct IdClave(u64);
+
+#[cfg(test)]
+impl IdClave {
+    /// Un id cualquiera, para las pruebas de las cuentas por clave.
+    pub(super) fn de_prueba(numero: u64) -> Self {
+        Self(numero)
+    }
+}
+
+/// `Debug` a mano: solo el número del contador.
+impl std::fmt::Debug for IdClave {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "IdClave({})", self.0)
+    }
+}
+
 /// Una conexión de un agente a la puerta, en `EstadoServidor.puertas`.
 pub struct ConexionPuerta {
     /// Cola, con presupuesto de bytes, hacia la tarea que escribe en su socket.
     pub tx: ColaPuerta,
-    pub agente_id: i64,
-    /// Nombre de la ficha.
-    pub agente: String,
+    /// La clave con la que entró (para las cuentas y los topes por clave).
+    pub clave: IdClave,
+    /// Quién dice ser: nombre declarado (normalizado), prefijo de la clave y
+    /// cliente. Sirve para leer, no da permisos.
+    pub identidad: IdentidadAgente,
     /// SHA-256 de la clave con la que se abrió la conexión: cada petición lo
-    /// compara con el de la ficha de ese momento.
+    /// compara con el de `CLAVE_AGENTES` de ese momento.
     pub hash_clave: String,
-    /// Los 12 primeros caracteres de esa clave (para anotar un rechazo).
-    pub prefijo_clave: String,
-    pub cliente: ClientePuerta,
     pub pid: Option<u32>,
+    /// Cuándo se admitió (segundos desde la época), para `AgentesConectados`.
+    pub desde_epoca: i64,
+    /// Su última llamada (segundos desde la época; 0, ninguna todavía), para
+    /// `AgentesConectados`. CONTRATO-S1-PUERTA: la pone la pista de la puerta
+    /// en cada llamada, y la difusión va agrupada.
+    pub ultima_llamada: Arc<AtomicI64>,
     /// Operaciones en marcha de esta conexión (las que ocupan hueco). El tope
-    /// es por agente: se suman las de todas sus conexiones.
+    /// es por clave: se suman las de todas las conexiones con esa clave.
     pub en_vuelo: Arc<AtomicUsize>,
     /// Peticiones en trámite (leyendo, ejecutando o esperando).
     pub tareas: Arc<AtomicUsize>,
@@ -356,13 +407,75 @@ pub struct ConexionPuerta {
 impl std::fmt::Debug for ConexionPuerta {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ConexionPuerta")
-            .field("agente_id", &self.agente_id)
-            .field("agente", &self.agente)
-            .field("prefijo_clave", &self.prefijo_clave)
-            .field("cliente", &self.cliente)
+            .field("clave", &self.clave)
+            .field("identidad", &self.identidad)
             .field("pid", &self.pid)
             .finish_non_exhaustive()
     }
+}
+
+/// Los modos de agentes tal como los leyó el servidor la última vez (Fase 18b),
+/// en `EstadoServidor.modos_agentes`. La evaluación de cada petición **no** la
+/// usa (lee las tablas en el momento): es para lo que va por su cuenta, la vía
+/// libre del Sprint 2, que la rearma con cada `ModosCambiados` y cada 30 s.
+#[derive(Debug, Default)]
+pub struct InstantaneaModos {
+    /// Sube con cada relectura.
+    pub generacion: u64,
+    pub modos: Vec<ModoDado>,
+    /// Cuándo se leyó; `None`, nunca.
+    pub leida: Option<Instant>,
+}
+
+/// La ventana escribió MODOS_AGENTES (`ModosCambiados`): el servidor relee los
+/// modos por la lectura propia de la puerta, en una tarea aparte (nunca en el
+/// bucle de mensajes de la ventana ni por `estado.lectura`), sube la
+/// `generacion` de [`InstantaneaModos`] y avisa a la vía libre
+/// (`puerta_libre::modos_releidos`).
+///
+/// CONTRATO-S1-PUERTA: la pista de la puerta la implementa, con la relectura
+/// cada 30 s y su gancho de pruebas. Hasta entonces no hace nada: la evaluación
+/// lee las tablas en cada petición.
+pub(super) async fn modos_cambiados(estado: &Estado) {
+    let _ = estado;
+}
+
+/// Las conexiones de la puerta tal como las ven las ventanas
+/// (`AgentesConectados`), por orden de llegada.
+#[expect(dead_code, reason = "CONTRATO-S1-PUERTA")]
+pub(super) fn conectados(estado: &EstadoServidor) -> Vec<InfoAgenteConectado> {
+    let mut lista: Vec<InfoAgenteConectado> = estado
+        .puertas
+        .iter()
+        .map(|(puerta_id, conexion)| {
+            let ultima = conexion.ultima_llamada.load(Ordering::Relaxed);
+            InfoAgenteConectado {
+                puerta_id: *puerta_id,
+                nombre: conexion.identidad.nombre.clone(),
+                cliente: conexion.identidad.cliente,
+                pid: conexion.pid,
+                desde_epoca: conexion.desde_epoca,
+                ultima_llamada_epoca: (ultima > 0).then_some(ultima),
+                peticiones_vivas: estado.peticiones_agentes.vivas_de_conexion(*puerta_id),
+            }
+        })
+        .collect();
+    lista.sort_by_key(|conectado| conectado.puerta_id);
+    lista
+}
+
+/// Difunde `AgentesConectados` a todas las ventanas (lista completa, T27).
+///
+/// CONTRATO-S1-PUERTA: la llama la pista de la puerta al admitir y al cerrar
+/// una conexión, y agrupada a 4 por segundo con la última llamada.
+#[expect(dead_code, reason = "CONTRATO-S1-PUERTA")]
+pub(super) fn difundir_conectados(estado: &EstadoServidor) {
+    super::difusion::difundir(
+        &estado.clientes,
+        MensajeServidor::AgentesConectados {
+            lista: conectados(estado),
+        },
+    );
 }
 
 /// Un hueco de operación: se libera al soltarlo, también si la tarea muere.
@@ -383,25 +496,22 @@ pub(super) enum PideHueco {
     SinConexion,
 }
 
-/// Operaciones en marcha de un agente: las de todas sus conexiones y las que
-/// corren fuera de ellas (estas viven en el registro de peticiones: lo que
-/// aprobó la persona y lo que dejó corriendo una conexión de línea de órdenes
-/// que ya se cerró; sobreviven a la conexión que las pidió y por eso no cuentan
-/// en el `en_vuelo` de ninguna).
-pub(super) fn en_marcha_del_agente(estado: &EstadoServidor, agente_id: i64) -> usize {
+/// Operaciones en marcha de una clave: las de todas sus conexiones (sea cual sea
+/// el nombre de cada una) y las que corren fuera de ellas (estas viven en el
+/// registro de peticiones: lo que aprobó la persona y lo que dejó corriendo una
+/// conexión de línea de órdenes que ya se cerró; sobreviven a la conexión que
+/// las pidió y por eso no cuentan en el `en_vuelo` de ninguna).
+pub(super) fn en_marcha_de_la_clave(estado: &EstadoServidor, clave: IdClave) -> usize {
     let de_conexiones: usize = estado
         .puertas
         .values()
-        .filter(|otra| otra.agente_id == agente_id)
+        .filter(|otra| otra.clave == clave)
         .map(|otra| otra.en_vuelo.load(Ordering::SeqCst))
         .sum();
-    de_conexiones
-        + estado
-            .peticiones_agentes
-            .en_curso_fuera_de_conexion(agente_id)
+    de_conexiones + estado.peticiones_agentes.en_curso_fuera_de_conexion(clave)
 }
 
-/// Pide un hueco para el agente de esa conexión: la suma de las operaciones de
+/// Pide un hueco para la clave de esa conexión: la suma de las operaciones de
 /// todas sus conexiones (y de lo aprobado que sigue corriendo) tiene que ser
 /// menor que `limite`. Se llama con el estado bloqueado, así que dos peticiones
 /// a la vez no se cuelan las dos.
@@ -409,7 +519,7 @@ pub(super) fn reservar_hueco(estado: &EstadoServidor, puerta_id: u32, limite: us
     let Some(conexion) = estado.puertas.get(&puerta_id) else {
         return PideHueco::SinConexion;
     };
-    let en_marcha = en_marcha_del_agente(estado, conexion.agente_id);
+    let en_marcha = en_marcha_de_la_clave(estado, conexion.clave);
     if en_marcha >= limite {
         return PideHueco::Lleno(limite);
     }
@@ -592,13 +702,15 @@ struct RanuraRechazo {
     suprimidos: u32,
 }
 
-/// Las denegaciones de un agente en la ventana actual.
+/// Las denegaciones de una clave en la ventana actual.
 #[derive(Debug)]
 struct VentanaDenegaciones {
     inicio: Instant,
     /// Distingue esta ventana de la siguiente: el temporizador que la cierra solo
     /// vale para la suya.
     generacion: u64,
+    /// Con qué se anota su resumen. CONTRATO-S1-PUERTA: la pista de la puerta
+    /// lo cambia por el prefijo de la clave («clave magi_ag_AbCd»).
     nombre: String,
     anotadas: u32,
     suprimidas: u32,
@@ -617,7 +729,7 @@ enum VeredictoDenegacion {
     },
 }
 
-/// Qué cuenta una ventana de filas de REGISTRO por agente.
+/// Qué cuenta una ventana de filas de REGISTRO por clave.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ClaseFila {
     /// Denegaciones de la evaluación.
@@ -629,25 +741,27 @@ enum ClaseFila {
     Consulta,
 }
 
+/// El ritmo de lo que se anota en REGISTRO por culpa de los agentes, por clave
+/// (Fase 18b): cambiar de nombre no esquiva el tope.
 #[derive(Debug, Default)]
 struct Ritmo {
-    denegaciones: HashMap<i64, VentanaDenegaciones>,
+    denegaciones: HashMap<IdClave, VentanaDenegaciones>,
     /// Lo mismo, para lo que no llegó a ejecutarse: otra cuenta y otro resumen,
     /// con el mismo mecanismo.
-    sin_ejecutar: HashMap<i64, VentanaDenegaciones>,
+    sin_ejecutar: HashMap<IdClave, VentanaDenegaciones>,
     /// Lo mismo, para las consultas de inventario que terminan bien.
-    consultas: HashMap<i64, VentanaDenegaciones>,
+    consultas: HashMap<IdClave, VentanaDenegaciones>,
     rechazos: [Option<RanuraRechazo>; 4],
     siguiente_generacion: u64,
 }
 
-/// Una fila más de un agente en una ventana: la anota hasta `maximo` por ventana
+/// Una fila más de una clave en una ventana: la anota hasta `maximo` por ventana
 /// y cuenta el resto. Es el mecanismo de las denegaciones (D-21), común a todo lo
-/// que se limita por agente y minuto.
+/// que se limita por clave y minuto.
 fn contar_en_ventana(
-    ventanas: &mut HashMap<i64, VentanaDenegaciones>,
+    ventanas: &mut HashMap<IdClave, VentanaDenegaciones>,
     siguiente_generacion: &mut u64,
-    agente_id: i64,
+    clave: IdClave,
     nombre: &str,
     ahora: Instant,
     ventana: Duration,
@@ -655,22 +769,22 @@ fn contar_en_ventana(
 ) -> VeredictoDenegacion {
     let mut resumen_previo = None;
     let vencida = ventanas
-        .get(&agente_id)
+        .get(&clave)
         .is_some_and(|actual| ahora.saturating_duration_since(actual.inicio) >= ventana);
     if vencida {
         // Su temporizador aún no la cerró: la cierra quien llega, y el
         // temporizador (de otra generación) ya no hará nada.
         resumen_previo = ventanas
-            .remove(&agente_id)
+            .remove(&clave)
             .map(|vieja| vieja.suprimidas)
             .filter(|suprimidas| *suprimidas > 0);
     }
     let generacion = *siguiente_generacion;
-    if !ventanas.contains_key(&agente_id) {
+    if !ventanas.contains_key(&clave) {
         *siguiente_generacion += 1;
     }
     let actual = ventanas
-        .entry(agente_id)
+        .entry(clave)
         .or_insert_with(|| VentanaDenegaciones {
             inicio: ahora,
             generacion,
@@ -693,18 +807,18 @@ fn contar_en_ventana(
     VeredictoDenegacion::Suprimir { programar_resumen }
 }
 
-/// Cierra la ventana de esa generación y da sus suprimidas, con el nombre del
-/// agente. `None` si ya no es la ventana actual o no hubo suprimidas.
+/// Cierra la ventana de esa generación y da sus suprimidas, con el nombre con
+/// que se anota. `None` si ya no es la ventana actual o no hubo suprimidas.
 fn cerrar_ventana_de(
-    ventanas: &mut HashMap<i64, VentanaDenegaciones>,
-    agente_id: i64,
+    ventanas: &mut HashMap<IdClave, VentanaDenegaciones>,
+    clave: IdClave,
     generacion: u64,
 ) -> Option<(String, u32)> {
-    let actual = ventanas.get(&agente_id)?;
+    let actual = ventanas.get(&clave)?;
     if actual.generacion != generacion {
         return None;
     }
-    let cerrada = ventanas.remove(&agente_id)?;
+    let cerrada = ventanas.remove(&clave)?;
     (cerrada.suprimidas > 0).then_some((cerrada.nombre, cerrada.suprimidas))
 }
 
@@ -713,7 +827,7 @@ impl Ritmo {
     /// cuenta el resto.
     fn denegacion(
         &mut self,
-        agente_id: i64,
+        clave: IdClave,
         nombre: &str,
         ahora: Instant,
         ventana: Duration,
@@ -722,7 +836,7 @@ impl Ritmo {
         contar_en_ventana(
             &mut self.denegaciones,
             &mut self.siguiente_generacion,
-            agente_id,
+            clave,
             nombre,
             ahora,
             ventana,
@@ -734,7 +848,7 @@ impl Ritmo {
     /// límite, en su propia ventana.
     fn sin_ejecutar(
         &mut self,
-        agente_id: i64,
+        clave: IdClave,
         nombre: &str,
         ahora: Instant,
         ventana: Duration,
@@ -743,7 +857,7 @@ impl Ritmo {
         contar_en_ventana(
             &mut self.sin_ejecutar,
             &mut self.siguiente_generacion,
-            agente_id,
+            clave,
             nombre,
             ahora,
             ventana,
@@ -755,7 +869,7 @@ impl Ritmo {
     /// límite, en su propia ventana.
     fn consulta(
         &mut self,
-        agente_id: i64,
+        clave: IdClave,
         nombre: &str,
         ahora: Instant,
         ventana: Duration,
@@ -764,7 +878,7 @@ impl Ritmo {
         contar_en_ventana(
             &mut self.consultas,
             &mut self.siguiente_generacion,
-            agente_id,
+            clave,
             nombre,
             ahora,
             ventana,
@@ -773,26 +887,26 @@ impl Ritmo {
     }
 
     /// Cierra la ventana de denegaciones de esa generación.
-    fn cerrar_ventana(&mut self, agente_id: i64, generacion: u64) -> Option<(String, u32)> {
-        cerrar_ventana_de(&mut self.denegaciones, agente_id, generacion)
+    fn cerrar_ventana(&mut self, clave: IdClave, generacion: u64) -> Option<(String, u32)> {
+        cerrar_ventana_de(&mut self.denegaciones, clave, generacion)
     }
 
     /// Cierra la ventana de lo que no llegó a ejecutarse de esa generación.
     fn cerrar_ventana_sin_ejecutar(
         &mut self,
-        agente_id: i64,
+        clave: IdClave,
         generacion: u64,
     ) -> Option<(String, u32)> {
-        cerrar_ventana_de(&mut self.sin_ejecutar, agente_id, generacion)
+        cerrar_ventana_de(&mut self.sin_ejecutar, clave, generacion)
     }
 
     /// Cierra la ventana de las consultas de inventario de esa generación.
     fn cerrar_ventana_consulta(
         &mut self,
-        agente_id: i64,
+        clave: IdClave,
         generacion: u64,
     ) -> Option<(String, u32)> {
-        cerrar_ventana_de(&mut self.consultas, agente_id, generacion)
+        cerrar_ventana_de(&mut self.consultas, clave, generacion)
     }
 
     /// Un rechazo de clave: `Some(n)` si toca anotar la fila (con los `n` que se
@@ -823,7 +937,7 @@ impl Ritmo {
 
 /// La lectura de la base de datos de la puerta: **su propia conexión** (no la
 /// `EstadoServidor.lectura` que usan las ventanas y todo lo demás del servidor) y
-/// un turno por agente.
+/// un turno por clave.
 ///
 /// Por qué: varias rutas del servidor toman `lectura.lock()` (un `Mutex` de la
 /// biblioteca estándar, bloqueante y no justo) con el cerrojo del estado en la
@@ -831,7 +945,7 @@ impl Ritmo {
 /// (cada una lee todos los hosts) tendría ese cerrojo siempre ocupado y hecho cola
 /// de hilos, y la ventana que abre o reconecta una pestaña pararía el servidor
 /// entero hasta que le tocara. Con conexión propia, la puerta solo compite
-/// consigo misma; el turno por agente ([`LECTURAS_POR_AGENTE`]) evita que esa cola
+/// consigo misma; el turno por clave ([`LECTURAS_POR_CLAVE`]) evita que esa cola
 /// propia ocupe cientos de hilos de bloqueo.
 ///
 /// La conexión se abre en la primera lectura (en un hilo de bloqueo) y solo se
@@ -839,7 +953,7 @@ impl Ritmo {
 #[derive(Default)]
 struct LecturaPuerta {
     almacen: std::sync::Mutex<Option<Arc<std::sync::Mutex<Almacen>>>>,
-    turnos: std::sync::Mutex<HashMap<i64, Arc<Semaphore>>>,
+    turnos: std::sync::Mutex<HashMap<IdClave, Arc<Semaphore>>>,
     /// Hilos de bloqueo que ahora mismo leen o esperan el cerrojo de la conexión.
     en_curso: AtomicUsize,
     /// El máximo que llegó a haber a la vez (solo para las pruebas).
@@ -886,6 +1000,9 @@ pub struct ControlPuerta {
     /// Avisa de cada llamada nueva de una conexión `magi mcp`: lo que espera al
     /// llavero vuelve a mirar si ya hay a quién preguntar.
     llamadas_mcp: AvisoLlamadas,
+    /// El [`IdClave`] de cada hash de clave admitido (Fase 18b). Solo crece con
+    /// las claves que se rehacen, que es cosa de la persona.
+    claves: std::sync::Mutex<HashMap<String, IdClave>>,
 }
 
 /// Una conexión a un host que abre la puerta y que puede pedir la contraseña del
@@ -893,14 +1010,14 @@ pub struct ControlPuerta {
 /// `sesiones::decidir`.
 #[derive(Debug)]
 struct SolicitudLlavero {
-    /// El agente de una petición en marcha (lo aprobado) de `magi mcp`: puede
-    /// preguntarse a otra conexión `magi mcp` suya aunque la que la pidió ya no
-    /// esté. `None` en la conexión de una llamada en vuelo
+    /// La clave de una petición en marcha (lo aprobado) de `magi mcp`: puede
+    /// preguntarse a otra conexión `magi mcp` con esa clave aunque la que la
+    /// pidió ya no esté. `None` en la conexión de una llamada en vuelo
     /// (`puerta_herramientas::tomar_conexion`), que muere con su conexión y solo
     /// se registra para saber si se aplazó.
-    agente_id: Option<i64>,
-    /// `decidir` no encontró a quién preguntar (ninguna conexión `magi mcp` del
-    /// agente tenía una llamada en vuelo) y descartó el diálogo, o `magi mcp`
+    clave: Option<IdClave>,
+    /// `decidir` no encontró a quién preguntar (ninguna conexión `magi mcp` con
+    /// esa clave tenía una llamada en vuelo) y descartó el diálogo, o `magi mcp`
     /// contestó con `aplazar`: el fallo de esta conexión no es «no hay
     /// contraseña», es «aún no».
     aplazada: bool,
@@ -969,19 +1086,19 @@ impl ControlPuerta {
         self.llavero.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Registra la solicitud de conexión `id_solicitud`: con `agente_id`, de una
-    /// petición en marcha de ese agente, que puede esperar a su siguiente llamada
-    /// para pedir el llavero; sin él, de una llamada en vuelo (solo para saber si
-    /// el llavero se aplazó). Se quita al soltar la guarda.
+    /// Registra la solicitud de conexión `id_solicitud`: con `clave`, de una
+    /// petición en marcha de esa clave, que puede esperar a su siguiente llamada
+    /// para pedir el llavero; sin ella, de una llamada en vuelo (solo para saber
+    /// si el llavero se aplazó). Se quita al soltar la guarda.
     pub(super) fn registrar_llavero(
         self: &Arc<Self>,
         id_solicitud: u32,
-        agente_id: Option<i64>,
+        clave: Option<IdClave>,
     ) -> GuardaLlavero {
         self.solicitudes_llavero().insert(
             id_solicitud,
             SolicitudLlavero {
-                agente_id,
+                clave,
                 aplazada: false,
             },
         );
@@ -989,6 +1106,17 @@ impl ControlPuerta {
             control: self.clone(),
             id_solicitud,
         }
+    }
+
+    /// El [`IdClave`] de un hash de clave admitido: el mismo para todas las
+    /// conexiones que entran con esa clave, sea cual sea su nombre, y otro para
+    /// la que la sustituye al rehacerla. Es un contador: no sale nada del hash.
+    pub(super) fn id_de_clave(&self, hash: &str) -> IdClave {
+        let mut claves = self.claves.lock().unwrap_or_else(PoisonError::into_inner);
+        let siguiente = u64::try_from(claves.len())
+            .unwrap_or(u64::MAX)
+            .saturating_add(1);
+        *claves.entry(hash.to_string()).or_insert(IdClave(siguiente))
     }
 
     /// Una conexión `magi mcp` acaba de empezar una llamada.
@@ -1017,10 +1145,10 @@ impl ControlPuerta {
         Ok(abierto)
     }
 
-    /// Espera el turno de lectura de un agente (hasta [`LECTURAS_POR_AGENTE`] a la
+    /// Espera el turno de lectura de una clave (hasta [`LECTURAS_POR_CLAVE`] a la
     /// vez; las demás esperan sin ocupar un hilo). `None` solo si el semáforo se
     /// cerrara, que nunca ocurre: se lee igualmente.
-    async fn turno_de_lectura(&self, agente_id: i64) -> Option<OwnedSemaphorePermit> {
+    async fn turno_de_lectura(&self, clave: IdClave) -> Option<OwnedSemaphorePermit> {
         let semaforo = {
             let mut turnos = self
                 .lectura
@@ -1032,23 +1160,23 @@ impl ControlPuerta {
                 turnos.retain(|_, semaforo| Arc::strong_count(semaforo) > 1);
             }
             turnos
-                .entry(agente_id)
-                .or_insert_with(|| Arc::new(Semaphore::new(LECTURAS_POR_AGENTE)))
+                .entry(clave)
+                .or_insert_with(|| Arc::new(Semaphore::new(LECTURAS_POR_CLAVE)))
                 .clone()
         };
         semaforo.acquire_owned().await.ok()
     }
 
     /// Lee la base de datos con la conexión propia de la puerta, en un hilo de
-    /// bloqueo y, si se da el agente, con su turno. Nunca toma `estado.lectura`.
+    /// bloqueo y, si se da la clave, con su turno. Nunca toma `estado.lectura`.
     async fn leer_en_bloqueo<T: Send + 'static>(
         self: &Arc<Self>,
         base: std::path::PathBuf,
-        agente_id: Option<i64>,
+        clave: Option<IdClave>,
         trabajo: impl FnOnce(&Almacen) -> anyhow::Result<T> + Send + 'static,
     ) -> anyhow::Result<T> {
-        let _turno = match agente_id {
-            Some(agente_id) => self.turno_de_lectura(agente_id).await,
+        let _turno = match clave {
+            Some(clave) => self.turno_de_lectura(clave).await,
             None => None,
         };
         let control = self.clone();
@@ -1595,6 +1723,8 @@ pub(super) async fn tarea_conexion(stream: UnixStream, estado: Estado) {
     let primera = zeroize::Zeroizing::new(primera);
     let (version, clave, cliente, pid_mensaje) = match decodificar::<MensajePuertaCliente>(&primera)
     {
+        // CONTRATO-S1-F2: `Hola.nombre` (v2) lo normaliza la admisión y va a la
+        // identidad de la conexión y a la `Bienvenida`.
         Ok(MensajePuertaCliente::Hola {
             version,
             clave,
@@ -1607,7 +1737,7 @@ pub(super) async fn tarea_conexion(stream: UnixStream, estado: Estado) {
         Ok(_) | Err(_) => {
             let _ = cola.intentar_enviar(error_sin_id(
                 CodigoError::PeticionInvalida,
-                "Se esperaba Hola como primer mensaje (puerta v1).",
+                "Se esperaba Hola como primer mensaje (puerta v2).",
             ));
             return;
         }
@@ -1682,7 +1812,7 @@ pub(super) async fn tarea_conexion(stream: UnixStream, estado: Estado) {
                 let _ = cola
                     .enviar(error_sin_id(
                         CodigoError::PeticionInvalida,
-                        "Mensaje no válido o desconocido para la puerta v1: se cierra la conexión.",
+                        "Mensaje no válido o desconocido para la puerta v2: se cierra la conexión.",
                     ))
                     .await;
                 break;
@@ -1785,16 +1915,22 @@ async fn limpiar_conexion(estado: &Estado, puerta_id: u32) {
     // Con `magi mcp`, sus peticiones pendientes pasan a canceladas, lo que corre
     // sin haber pedido aprobación se cancela y lo aprobado termina con su plazo.
     // Con `magi agente`, todo sigue vivo para el siguiente proceso (D502).
-    peticiones::conexion_cerrada(&mut estado_bloqueado, puerta_id, conexion.cliente);
+    peticiones::conexion_cerrada(&mut estado_bloqueado, puerta_id, conexion.identidad.cliente);
+    // CONTRATO-S1-PUERTA: se difunde `AgentesConectados` sin esta conexión.
 }
 
 /// Comprueba versión y clave y, si valen, registra la conexión y manda la
 /// `Bienvenida`. Devuelve el id de la conexión y el nombre del agente; `None`
 /// si se rechazó (el `Rechazo` ya va en camino). `token` es el de cancelación
 /// de la conexión. Con ya [`MAX_CONEXIONES`] admitidas en el servidor o
-/// [`MAX_CONEXIONES_POR_AGENTE`] del mismo agente, el `Hola` bueno recibe
+/// [`MAX_CONEXIONES_POR_CLAVE`] con la misma clave, el `Hola` bueno recibe
 /// `Rechazo{ocupado}`: la comprobación va después de la de la clave, así que a
 /// quien no tiene una buena no le dice nada del estado de la puerta.
+///
+/// CONTRATO-S1-F2: la clave aún se busca entre las fichas de la F18 (LEGADO-S1,
+/// cuyas tablas quitó la migración 13: hoy se rechaza todo con `fallo_remoto`);
+/// la pista de la evaluación la compara con el hash de `CLAVE_AGENTES` y toma el
+/// nombre de `Hola.nombre`.
 async fn admitir(
     estado: &Estado,
     cola: &ColaPuerta,
@@ -1874,9 +2010,17 @@ async fn admitir(
             cliente,
         )
         .await;
-        rechazar(CodigoError::AgenteRetirado, mensaje_agente_retirado());
+        // `agente_retirado` salió de los códigos (Fase 18b).
+        rechazar(CodigoError::ClaveNoValida, mensaje_clave_no_valida());
         return None;
     }
+    let id_clave = control.id_de_clave(&hash);
+    // LEGADO-S1: el nombre de la ficha; CONTRATO-S1-F2: el declarado, normalizado.
+    let identidad = IdentidadAgente {
+        nombre: ficha.nombre.clone(),
+        prefijo_clave: prefijo.clone().unwrap_or_default(),
+        cliente,
+    };
 
     // Admitida: topes, registro y bienvenida en el mismo bloqueo.
     let mut estado_bloqueado = estado.lock().await;
@@ -1888,20 +2032,20 @@ async fn admitir(
         );
         return None;
     }
-    let del_agente = estado_bloqueado
+    let de_la_clave = estado_bloqueado
         .puertas
         .values()
-        .filter(|conexion| conexion.agente_id == ficha.id)
+        .filter(|conexion| conexion.clave == id_clave)
         .count();
-    if estado_bloqueado.puertas.len() >= MAX_CONEXIONES || del_agente >= MAX_CONEXIONES_POR_AGENTE {
+    if estado_bloqueado.puertas.len() >= MAX_CONEXIONES || de_la_clave >= MAX_CONEXIONES_POR_CLAVE {
         drop(estado_bloqueado);
         // Ni `ocupado` ni los topes van a REGISTRO: es control de flujo.
         rechazar(
             CodigoError::Ocupado,
             &format!(
                 "Hay demasiadas conexiones abiertas a la puerta de MAGI (como mucho \
-                 {MAX_CONEXIONES} en total y {MAX_CONEXIONES_POR_AGENTE} por agente). Cierra \
-                 alguna de las tuyas y repite."
+                 {MAX_CONEXIONES} en total y {MAX_CONEXIONES_POR_CLAVE} con la misma clave). \
+                 Cierra alguna de las tuyas y repite."
             ),
         );
         return None;
@@ -1912,12 +2056,12 @@ async fn admitir(
         puerta_id,
         ConexionPuerta {
             tx: cola.clone(),
-            agente_id: ficha.id,
-            agente: ficha.nombre.clone(),
+            clave: id_clave,
+            identidad: identidad.clone(),
             hash_clave: hash,
-            prefijo_clave: prefijo.unwrap_or_default(),
-            cliente,
             pid,
+            desde_epoca: crate::modelo::fecha_ahora_epoca(),
+            ultima_llamada: Arc::new(AtomicI64::new(0)),
             en_vuelo: Arc::new(AtomicUsize::new(0)),
             tareas: Arc::new(AtomicUsize::new(0)),
             llamadas: Arc::new(AtomicU64::new(0)),
@@ -1926,11 +2070,13 @@ async fn admitir(
         },
     );
     let _ = cola.intentar_enviar(MensajePuertaServidor::Bienvenida {
-        agente: ficha.nombre.clone(),
+        agente: identidad.nombre.clone(),
         version: VERSION_PUERTA,
         version_app: Some(env!("CARGO_PKG_VERSION").to_string()),
     });
-    Some((puerta_id, ficha.nombre.clone()))
+    // CONTRATO-S1-PUERTA: con la conexión ya en `puertas`, se difunde
+    // `AgentesConectados` (y otra vez al cerrarla).
+    Some((puerta_id, identidad.nombre))
 }
 
 /// La ficha cuyo hash es el dado, comparando con todas en tiempo constante.
@@ -2011,7 +2157,7 @@ pub(super) fn atiende_llavero(estado: &EstadoServidor, puerta_id: u32) -> bool {
     estado
         .puertas
         .get(&puerta_id)
-        .is_some_and(|conexion| conexion.cliente == ClientePuerta::Mcp)
+        .is_some_and(|conexion| conexion.identidad.cliente == ClientePuerta::Mcp)
 }
 
 /// ¿Tiene esa conexión `magi mcp` una llamada en vuelo? Es lo único que la deja
@@ -2021,17 +2167,17 @@ pub(super) fn atiende_llavero(estado: &EstadoServidor, puerta_id: u32) -> bool {
 /// que `magi mcp` lo dijo con `aplazar` hasta su siguiente llamada
 /// ([`ConexionPuerta::sin_llamada_en`]).
 fn con_llamada_mcp(conexion: &ConexionPuerta) -> bool {
-    conexion.cliente == ClientePuerta::Mcp
+    conexion.identidad.cliente == ClientePuerta::Mcp
         && conexion.tareas.load(Ordering::SeqCst) > 0
         && conexion.sin_llamada_en != Some(conexion.llamadas.load(Ordering::SeqCst))
 }
 
-/// Una conexión `magi mcp` del agente con una llamada en vuelo, si la hay.
-fn conexion_mcp_con_llamada(estado: &EstadoServidor, agente_id: i64) -> Option<u32> {
+/// Una conexión `magi mcp` con esa clave y una llamada en vuelo, si la hay.
+fn conexion_mcp_con_llamada(estado: &EstadoServidor, clave: IdClave) -> Option<u32> {
     estado
         .puertas
         .iter()
-        .filter(|(_, conexion)| conexion.agente_id == agente_id && con_llamada_mcp(conexion))
+        .filter(|(_, conexion)| conexion.clave == clave && con_llamada_mcp(conexion))
         .map(|(id, _)| *id)
         .min()
 }
@@ -2051,12 +2197,12 @@ pub(super) enum DestinoDialogo {
 
 /// A quién se le pregunta un diálogo de conexión del solicitante `solicitante`
 /// (una conexión de la puerta, viva o ya cerrada si la solicitud se registró
-/// con [`ControlPuerta::registrar_llavero`] y su agente). Con el estado
+/// con [`ControlPuerta::registrar_llavero`] y su clave). Con el estado
 /// bloqueado.
 ///
 /// De la puerta solo sale el llavero, y solo hacia `magi mcp` con una llamada en
 /// vuelo (sin ella, contesta «aplazar»): la que lo pide o, si no tiene ninguna,
-/// otra conexión `magi mcp` del mismo agente que sí la tenga. La línea de
+/// otra conexión `magi mcp` con la misma clave que sí la tenga. La línea de
 /// órdenes nunca llega al llavero (ni por otra conexión). Si nadie puede
 /// contestar ahora y la solicitud está registrada, se marca como aplazada: lo
 /// aprobado esperará a la siguiente llamada del agente, y el fallo no se
@@ -2070,28 +2216,26 @@ pub(super) fn destino_de_dialogo(
     let conexion = estado.puertas.get(&solicitante);
     let mut solicitudes = estado.puerta_control.solicitudes_llavero();
     let registrada = solicitudes.get_mut(&id_solicitud);
-    let agente_id = match (
+    let clave = match (
         conexion,
-        registrada
-            .as_ref()
-            .and_then(|solicitud| solicitud.agente_id),
+        registrada.as_ref().and_then(|solicitud| solicitud.clave),
     ) {
-        (Some(conexion), _) => conexion.agente_id,
-        (None, Some(agente_id)) => agente_id,
+        (Some(conexion), _) => conexion.clave,
+        (None, Some(clave)) => clave,
         (None, None) => return DestinoDialogo::Ventana,
     };
     if !llavero {
         return DestinoDialogo::Descartar;
     }
     if let Some(conexion) = conexion {
-        if conexion.cliente != ClientePuerta::Mcp {
+        if conexion.identidad.cliente != ClientePuerta::Mcp {
             return DestinoDialogo::Descartar;
         }
         if con_llamada_mcp(conexion) {
             return DestinoDialogo::Puerta(solicitante);
         }
     }
-    if let Some(otra) = conexion_mcp_con_llamada(estado, agente_id) {
+    if let Some(otra) = conexion_mcp_con_llamada(estado, clave) {
         return DestinoDialogo::Puerta(otra);
     }
     if let Some(solicitud) = registrada {
@@ -2100,13 +2244,13 @@ pub(super) fn destino_de_dialogo(
     DestinoDialogo::Descartar
 }
 
-/// Espera, hasta `limite`, a que alguna conexión `magi mcp` del agente tenga una
-/// llamada en vuelo (la siguiente llamada del agente, D503). `false` si se
+/// Espera, hasta `limite`, a que alguna conexión `magi mcp` con esa clave tenga
+/// una llamada en vuelo (la siguiente llamada del agente, D503). `false` si se
 /// acabó el plazo o el servidor se apaga. Lo que la espera lo interrumpen
 /// también la `X` y el apagado, que abortan la tarea de la petición.
 pub(super) async fn esperar_llamada_mcp(
     estado: &Estado,
-    agente_id: i64,
+    clave: IdClave,
     limite: tokio::time::Instant,
 ) -> bool {
     let control = estado.lock().await.puerta_control.clone();
@@ -2118,7 +2262,7 @@ pub(super) async fn esperar_llamada_mcp(
             if estado_bloqueado.apagando {
                 return false;
             }
-            if conexion_mcp_con_llamada(&estado_bloqueado, agente_id).is_some() {
+            if conexion_mcp_con_llamada(&estado_bloqueado, clave).is_some() {
                 return true;
             }
         }
@@ -2376,14 +2520,11 @@ fn objetivo_completo(mensaje: &MensajePuertaCliente, ruta: Option<&str>) -> Stri
 
 // --------------------------------------------------------------- errores
 
+/// CONTRATO-S1-F2: los mensajes de §5.2 de la 18b los pone la pista de la
+/// evaluación.
 fn mensaje_clave_no_valida() -> &'static str {
     "La clave de este agente no vale (no es de ninguna ficha de MAGI o se rehízo). Pide a la \
      persona la configuración nueva (magi agentes config)."
-}
-
-fn mensaje_agente_retirado() -> &'static str {
-    "La ficha de este agente está retirada: ya no puede usar MAGI. Pide a la persona que cree \
-     una ficha nueva."
 }
 
 /// Los errores cuyo texto es fijo: no dependen de lo que pidió el agente. En
@@ -2392,7 +2533,6 @@ fn mensaje_agente_retirado() -> &'static str {
 pub(super) fn error_fijo(codigo: CodigoError) -> ErrorPuerta {
     let mensaje = match codigo {
         CodigoError::ClaveNoValida => mensaje_clave_no_valida(),
-        CodigoError::AgenteRetirado => mensaje_agente_retirado(),
         CodigoError::SinPermiso => {
             "Este agente no tiene ningún permiso vigente. Pide a la persona que te dé permiso en \
              MAGI (vista Agentes)."
@@ -2407,7 +2547,8 @@ pub(super) fn error_fijo(codigo: CodigoError) -> ErrorPuerta {
     ErrorPuerta::nuevo(codigo, mensaje)
 }
 
-fn error_nivel(requisito: Requisito, cobertura: Cobertura) -> ErrorPuerta {
+/// LEGADO-S1: el error por nivel de la F18.
+fn error_nivel(requisito: RequisitoLegado, cobertura: Cobertura) -> ErrorPuerta {
     ErrorPuerta::nuevo(
         CodigoError::NivelInsuficiente,
         format!(
@@ -2435,6 +2576,19 @@ pub(super) struct Necesita {
 /// Lo que se lee de las tablas para evaluar una petición, todo de una vez
 /// para que la evaluación y la respuesta vean lo mismo.
 pub(super) struct Lectura {
+    /// La clave de `CLAVE_AGENTES` (`None` sin fila o con una ilegible: falla
+    /// cerrado). CONTRATO-S1-F2: la lee y la usa la pista de la evaluación.
+    #[expect(dead_code, reason = "CONTRATO-S1-F2")]
+    pub(super) clave: Option<ClaveAgentes>,
+    /// Los modos vigentes, con sus destinos. CONTRATO-S1-F2.
+    #[expect(dead_code, reason = "CONTRATO-S1-F2")]
+    pub(super) modos: Vec<ModoDado>,
+    /// Los hosts con verificaciones previas: en ellos *libre* cuenta como *con
+    /// aprobación* (D515). CONTRATO-S2-LIBRE.
+    #[expect(dead_code, reason = "CONTRATO-S2-LIBRE")]
+    pub(super) con_verificaciones: HashSet<i64>,
+    /// LEGADO-S1: la ficha y los permisos de la F18, hasta que la pista de la
+    /// evaluación (F2) los cambie por `clave` y `modos`.
     pub(super) ficha: Option<Agente>,
     pub(super) permisos: Vec<PermisoAgente>,
     pub(super) hosts: Vec<Host>,
@@ -2445,14 +2599,17 @@ pub(super) struct Lectura {
 
 fn leer_almacen(
     almacen: &Almacen,
-    agente_id: i64,
+    hash_sesion: &str,
     necesita: Necesita,
 ) -> Result<Lectura, anyhow::Error> {
-    let ficha = almacen.obtener_agente(agente_id)?;
-    let permisos = if ficha.is_some() {
-        almacen.listar_permisos_agente(agente_id)?
-    } else {
-        Vec::new()
+    // LEGADO-S1: la ficha de la F18 cuyo hash es el de la sesión (sus tablas ya
+    // no existen desde la migración 13: falla). CONTRATO-S1-F2: `clave` y
+    // `modos` se leen de CLAVE_AGENTES y MODOS_AGENTES.
+    let fichas = almacen.listar_agentes()?;
+    let ficha = buscar_ficha(&fichas, hash_sesion).cloned();
+    let permisos = match &ficha {
+        Some(ficha) => almacen.listar_permisos_agente(ficha.id)?,
+        None => Vec::new(),
     };
     let hosts = almacen.listar_hosts()?;
     let (grupos, snippets) = if necesita.snippets {
@@ -2466,6 +2623,9 @@ fn leer_almacen(
         HashMap::new()
     };
     Ok(Lectura {
+        clave: None,
+        modos: Vec::new(),
+        con_verificaciones: HashSet::new(),
         ficha,
         permisos,
         hosts,
@@ -2486,17 +2646,21 @@ async fn datos_de_lectura(estado: &Estado) -> (Arc<ControlPuerta>, std::path::Pa
 }
 
 /// Lee las tablas en el momento, sin bloquear el runtime y sin escribir. Por la
-/// conexión de lectura **propia de la puerta** y con el turno del agente
+/// conexión de lectura **propia de la puerta** y con el turno de la clave
 /// ([`LecturaPuerta`]): nunca toma `estado.lectura`, que usan las ventanas.
+/// `hash_sesion` (LEGADO-S1) busca la ficha de la F18; la clave se compara en
+/// la evaluación.
 pub(super) async fn leer(
     estado: &Estado,
-    agente_id: i64,
+    clave: IdClave,
+    hash_sesion: &str,
     necesita: Necesita,
 ) -> Result<Lectura, ErrorPuerta> {
     let (control, base) = datos_de_lectura(estado).await;
+    let hash_sesion = hash_sesion.to_string();
     let hecha = control
-        .leer_en_bloqueo(base, Some(agente_id), move |almacen| {
-            leer_almacen(almacen, agente_id, necesita)
+        .leer_en_bloqueo(base, Some(clave), move |almacen| {
+            leer_almacen(almacen, &hash_sesion, necesita)
         })
         .await;
     match hecha {
@@ -2513,8 +2677,8 @@ pub(super) async fn leer(
 
 /// Lo mismo para lo que no son las lecturas de las herramientas (snippets,
 /// verificaciones previas, deliberaciones): por la conexión de lectura propia de
-/// la puerta, sin turno de agente, y nunca por `estado.lectura`, que usan las
-/// ventanas. Lo acotan ya el hueco de `simultaneas` y las pendientes del agente.
+/// la puerta, sin turno de clave, y nunca por `estado.lectura`, que usan las
+/// ventanas. Lo acotan ya el hueco de `simultaneas` y las pendientes de la clave.
 pub(super) async fn leer_propia<T: Send + 'static>(
     estado: &Estado,
     trabajo: impl FnOnce(&Almacen) -> anyhow::Result<T> + Send + 'static,
@@ -2529,8 +2693,8 @@ pub(super) struct Denegacion {
     pub(super) error: ErrorPuerta,
     /// El host, si existía y el agente lo ve (para la fila de REGISTRO).
     pub(super) host_id: Option<i64>,
-    /// El nivel que el agente tiene en ese host.
-    pub(super) nivel: Option<NivelAgente>,
+    /// El modo efectivo del agente en ese host.
+    pub(super) modo: Option<ModoAgente>,
 }
 
 impl Denegacion {
@@ -2538,23 +2702,30 @@ impl Denegacion {
         Self {
             error,
             host_id: None,
-            nivel: None,
+            modo: None,
         }
     }
 
-    fn en_host(mut self, host: &Host, nivel: NivelAgente) -> Self {
+    fn en_host(mut self, host: &Host, modo: ModoAgente) -> Self {
         self.host_id = Some(host.id);
-        self.nivel = Some(nivel);
+        self.modo = Some(modo);
         self
     }
 
-    /// Los errores de clave (`clave_no_valida`, `agente_retirado`) se anotan
-    /// como rechazo de clave, no como acción.
+    /// Los errores de clave (`clave_no_valida`) se anotan como rechazo de
+    /// clave, no como acción.
     fn es_de_clave(&self) -> bool {
-        matches!(
-            self.error.codigo,
-            CodigoError::ClaveNoValida | CodigoError::AgenteRetirado
-        )
+        self.error.codigo == CodigoError::ClaveNoValida
+    }
+}
+
+/// LEGADO-S1: el modo que corresponde a un nivel de la F18, para llenar los
+/// campos de la 18b mientras la evaluación siga siendo la de la F18 (la pista de
+/// la evaluación, F2, lo quita).
+pub(super) fn modo_de_nivel(nivel: NivelAgente) -> ModoAgente {
+    match nivel {
+        NivelAgente::Mirar => ModoAgente::Mirar,
+        NivelAgente::Operar | NivelAgente::Shell => ModoAgente::ConAprobacion,
     }
 }
 
@@ -2563,9 +2734,18 @@ impl Denegacion {
 pub(super) struct Admision {
     pub(super) herramienta: Herramienta,
     pub(super) host: Option<Host>,
-    pub(super) nivel: Option<NivelAgente>,
+    /// El modo efectivo en el host (`None` en lo que no va a un host).
+    pub(super) modo: Option<ModoAgente>,
+    /// Lectura, sensible, cambio o sudo (informe §7.1). CONTRATO-S1-F2: la da
+    /// `modos::clasificar`; hasta entonces sale de la aprobación de la F18.
+    #[expect(dead_code, reason = "CONTRATO-S1-F2")]
+    pub(super) clase: Clase,
+    /// Si la petición puede tocar ficheros sensibles (LEGADO-S1: la casilla de la
+    /// F18; CONTRATO-S1-F2: `modos::sensibles_permitidos`).
     pub(super) sensibles: bool,
-    pub(super) requisito: Requisito,
+    /// Si espera la aprobación de la persona, si va por la vía libre y si pide
+    /// el permiso de sudo del host (D510: lo decide esto, no la herramienta).
+    pub(super) requisito: modos::Requisito,
     /// La ruta ya normalizada, en las herramientas con ruta.
     pub(super) ruta: Option<String>,
     /// `leer_fichero`: tope en KiB, ya validado.
@@ -2581,9 +2761,10 @@ impl Admision {
         Self {
             herramienta,
             host: None,
-            nivel: None,
+            modo: None,
+            clase: Clase::Lectura,
             sensibles: false,
-            requisito: permisos::requisito(herramienta, ContextoPeticion::default()),
+            requisito: modos::Requisito::default(),
             ruta: None,
             tope_kib: 0,
             lineas: 0,
@@ -2644,7 +2825,9 @@ pub(super) fn evaluar(
     let (host, cobertura) =
         permisos::cobertura_en_host(&lectura.permisos, &lectura.hosts, nombre, ahora)
             .map_err(denegar)?;
-    let en_host = |codigo: Denegacion| codigo.en_host(host, cobertura.nivel);
+    // LEGADO-S1: el modo sale del nivel de la F18 hasta que F2 evalúe por modos.
+    let modo = modo_de_nivel(cobertura.nivel);
+    let en_host = |codigo: Denegacion| codigo.en_host(host, modo);
 
     // El nivel (el del snippet crítico no cambia el mínimo, pero sí la
     // aprobación). Un snippet solo existe para el agente si el host pedido es
@@ -2676,9 +2859,19 @@ pub(super) fn evaluar(
     let mut admision = Admision {
         herramienta,
         host: Some(host.clone()),
-        nivel: Some(cobertura.nivel),
+        modo: Some(modo),
+        // LEGADO-S1: provisional, de la aprobación de la F18.
+        clase: if requisito.aprobacion {
+            Clase::Cambio
+        } else {
+            Clase::Lectura
+        },
         sensibles: cobertura.sensibles,
-        requisito,
+        requisito: modos::Requisito {
+            aprobacion: requisito.aprobacion,
+            libre: false,
+            sudo_libre: false,
+        },
         ruta: None,
         tope_kib: 0,
         lineas: 0,
@@ -2893,6 +3086,10 @@ fn estado_de_host(host: &Host) -> &'static str {
 
 /// `hosts`: nombre, grupo, etiquetas, estado y fecha del último sondeo, nivel
 /// y «sensibles». **Ni dirección, ni usuario, ni puerto, ni identidad** (D478).
+///
+/// CONTRATO-S1-PUERTA: en la puerta v2 cada host lleva `modo`, `libre_hasta`
+/// (UTC o `null`) y `sudo` (`pide_permiso`, `permitido` o `null`) en lugar de
+/// `nivel` y `sensibles`, en `datos` y en la línea de texto.
 fn respuesta_hosts(lectura: &Lectura, ahora: &str, tope_kib: usize) -> RespuestaHerramienta {
     let visibles =
         permisos::hosts_visibles(&lectura.permisos, &lectura.hosts, ahora).unwrap_or_default();
@@ -3079,16 +3276,18 @@ pub(super) struct Registro {
     pub(super) host: Option<String>,
     /// El objetivo sin tapar ni recortar (`detalle_registro` lo trata).
     pub(super) objetivo: String,
-    pub(super) nivel: Option<NivelAgente>,
+    /// El modo efectivo en el host (Fase 18b, en lugar del nivel).
+    pub(super) modo: Option<ModoAgente>,
     pub(super) aprobacion: &'static str,
     pub(super) estado: &'static str,
     pub(super) codigo: String,
     pub(super) ms: u128,
     pub(super) bytes: usize,
     pub(super) tapados: usize,
-    /// Si la petición usa sudo (`sudo sí` o `sudo no`). `None` en lo que no pasa
-    /// por aprobación: la fila no lleva el segmento.
-    pub(super) sudo: Option<bool>,
+    /// Si la petición usa sudo (`sudo no`, `sudo si` o, con el permiso «hasta
+    /// que acabe la ventana» de una vía libre, `sudo si_ventana`). `None` en lo
+    /// que no pasa por aprobación: la fila no lleva el segmento.
+    pub(super) sudo: Option<SudoRegistro>,
     /// Una escritura hecha: bytes escritos y SHA-256 del contenido nuevo.
     pub(super) escritura: Option<(u64, String)>,
 }
@@ -3196,18 +3395,17 @@ pub(super) fn recortar(texto: &str, max: usize) -> String {
 }
 
 /// El detalle de una fila `agente_accion`. Primero van los campos del sistema,
-/// que son siempre los mismos y en este orden, y **al final**, entre comillas, el
-/// texto libre que puso el agente (host y objetivo): así lo que escribe no puede
-/// empujar fuera de la pantalla ni suplantar nada de lo real, y ni siquiera
-/// puede traer un separador de segmentos (ver [`caracter_para_registro`]).
-pub(super) fn detalle_registro(agente: &str, registro: &Registro) -> String {
+/// que son siempre los mismos y en este orden (desde la 18b, la identidad: el
+/// nombre declarado, el prefijo de la clave y el cliente), y **al final**, entre
+/// comillas, el texto libre que puso el agente (host y objetivo): así lo que
+/// escribe no puede empujar fuera de la pantalla ni suplantar nada de lo real, y
+/// ni siquiera puede traer un separador de segmentos (ver
+/// [`caracter_para_registro`]). El nombre normalizado solo lleva `[a-z0-9-]`.
+pub(super) fn detalle_registro(identidad: &IdentidadAgente, registro: &Registro) -> String {
     let mut partes = vec![
-        format!("agente {agente}"),
+        identidad.para_registro(),
         registro.herramienta.to_string(),
-        format!(
-            "nivel {}",
-            registro.nivel.map_or("-", NivelAgente::como_texto)
-        ),
+        format!("modo {}", registro.modo.map_or("-", ModoAgente::como_texto)),
         format!("aprobación {}", registro.aprobacion),
         registro.estado.to_string(),
         format!("código {}", registro.codigo),
@@ -3216,7 +3414,7 @@ pub(super) fn detalle_registro(agente: &str, registro: &Registro) -> String {
         format!("tapados {}", registro.tapados),
     ];
     if let Some(sudo) = registro.sudo {
-        partes.push(format!("sudo {}", if sudo { "sí" } else { "no" }));
+        partes.push(format!("sudo {}", sudo.como_texto()));
     }
     if let Some((bytes, sha256)) = &registro.escritura {
         // Solo cifras y hexadecimal: nada que haya escrito el agente.
@@ -3241,13 +3439,13 @@ pub(super) fn detalle_registro(agente: &str, registro: &Registro) -> String {
 /// quien lea REGISTRO al recibir la respuesta la encuentra.
 pub(super) async fn anotar_accion(
     estado: &Estado,
-    agente: &str,
+    identidad: &IdentidadAgente,
     host_id: Option<i64>,
     ok: bool,
     registro: Registro,
 ) {
     let bd = estado.lock().await.bd.clone();
-    encolar_accion(&bd, agente, host_id, ok, &registro);
+    encolar_accion(&bd, identidad, host_id, ok, &registro);
     super::confirmar_escritura(estado).await;
 }
 
@@ -3256,7 +3454,7 @@ pub(super) async fn anotar_accion(
 /// por `confirmar_escritura`).
 pub(super) fn encolar_accion(
     bd: &std::sync::mpsc::Sender<OrdenBd>,
-    agente: &str,
+    identidad: &IdentidadAgente,
     host_id: Option<i64>,
     ok: bool,
     registro: &Registro,
@@ -3265,7 +3463,7 @@ pub(super) fn encolar_accion(
         tipo: crate::registro::AGENTE_ACCION.to_string(),
         host_id,
         identidad_id: None,
-        detalle: detalle_registro(agente, registro),
+        detalle: detalle_registro(identidad, registro),
         resultado: if ok {
             ResultadoRegistro::Ok
         } else {
@@ -3278,11 +3476,9 @@ pub(super) fn encolar_accion(
 
 /// Datos de la conexión que una petición necesita, copiados del estado.
 pub(super) struct DatosConexion {
-    pub(super) agente_id: i64,
-    pub(super) agente: String,
+    pub(super) clave: IdClave,
+    pub(super) identidad: IdentidadAgente,
     pub(super) hash_clave: String,
-    pub(super) prefijo_clave: String,
-    pub(super) cliente: ClientePuerta,
     pub(super) config: SeccionAgentes,
     pub(super) patrones_sensibles: Vec<String>,
     pub(super) rutas: Rutas,
@@ -3296,11 +3492,9 @@ pub(super) async fn datos_de_conexion(estado: &Estado, puerta_id: u32) -> Option
     let estado_bloqueado = estado.lock().await;
     let conexion = estado_bloqueado.puertas.get(&puerta_id)?;
     Some(DatosConexion {
-        agente_id: conexion.agente_id,
-        agente: conexion.agente.clone(),
+        clave: conexion.clave,
+        identidad: conexion.identidad.clone(),
         hash_clave: conexion.hash_clave.clone(),
-        prefijo_clave: conexion.prefijo_clave.clone(),
-        cliente: conexion.cliente,
         config: estado_bloqueado.config.agentes.clone(),
         patrones_sensibles: estado_bloqueado.config.archivos.avisar.clone(),
         rutas: estado_bloqueado.rutas.clone(),
@@ -3327,12 +3521,12 @@ pub(super) enum FalloReevaluacion {
 }
 
 /// Vuelve a evaluar entera una petición que esperaba aprobación (informe §7.1 y
-/// §4.3), leyendo las tablas en el momento: ficha y clave de la sesión que la
-/// pidió, permiso vigente, host `ssh` cubierto y sin `sin-agentes`, nivel y
-/// ruta. Es la misma evaluación de una petición nueva, no una copia.
+/// §4.3), leyendo las tablas en el momento: la clave de la sesión que la pidió,
+/// el modo vigente, host `ssh` cubierto y sin `sin-agentes`, modo y ruta. Es la
+/// misma evaluación de una petición nueva, no una copia.
 pub(super) async fn reevaluar(
     estado: &Estado,
-    agente_id: i64,
+    clave: IdClave,
     hash_clave: &str,
     mensaje: &MensajePuertaCliente,
 ) -> Result<Reevaluada, FalloReevaluacion> {
@@ -3347,7 +3541,7 @@ pub(super) async fn reevaluar(
         snippets: matches!(mensaje, MensajePuertaCliente::LanzarSnippet { .. }),
         sondeos: false,
     };
-    let lectura = leer(estado, agente_id, necesita)
+    let lectura = leer(estado, clave, hash_clave, necesita)
         .await
         .map_err(|_| FalloReevaluacion::Lectura)?;
     let ahora = crate::modelo::fecha_ahora();
@@ -3406,7 +3600,7 @@ async fn tramitar(
         ),
         sondeos: herramienta == Herramienta::Hosts,
     };
-    let lectura = match leer(estado, datos.agente_id, necesita).await {
+    let lectura = match leer(estado, datos.clave, &datos.hash_clave, necesita).await {
         Ok(lectura) => lectura,
         Err(error) => return Some(error_con_id(id, &error)),
     };
@@ -3487,14 +3681,14 @@ async fn tramitar(
                 return Some(error_con_id(id, &invalida("Petición no válida.")));
             };
             return Some(
-                peticiones::esperar(estado, datos.agente_id, token, id, *peticion, tramo).await,
+                peticiones::esperar(estado, datos.clave, token, id, *peticion, tramo).await,
             );
         }
         Herramienta::Cancelar => {
             let MensajePuertaCliente::Cancelar { peticion, .. } = &mensaje else {
                 return Some(error_con_id(id, &invalida("Petición no válida.")));
             };
-            return Some(peticiones::cancelar(estado, datos.agente_id, id, *peticion).await);
+            return Some(peticiones::cancelar(estado, datos.clave, id, *peticion).await);
         }
         _ => {}
     }
@@ -3507,13 +3701,15 @@ async fn tramitar(
     };
     let peticion = PeticionRemota {
         puerta_id,
-        agente: datos.agente.clone(),
+        identidad: datos.identidad.clone(),
         host,
         hosts: lectura.hosts.iter().map(|h| (h.id, h.clone())).collect(),
         config: datos.config.clone(),
         sensibles: admision.sensibles,
         patrones_sensibles: datos.patrones_sensibles.clone(),
     };
+    // CONTRATO-S1-F2: lo decide `admision.requisito.aprobacion` (D510), que
+    // incluye la lectura de un sensible en *con aprobación*.
     let con_aprobacion = matches!(
         admision.herramienta,
         Herramienta::EscribirFichero | Herramienta::AccionServicio | Herramienta::LanzarSnippet
@@ -3760,7 +3956,7 @@ async fn terminar_con(
         let mut estado_bloqueado = estado.lock().await;
         peticiones::registrar_simple(
             &mut estado_bloqueado,
-            &datos.agente,
+            &datos.identidad.nombre,
             nombre_herramienta(admision.herramienta),
             admision.host.as_ref().map(|host| host.nombre.as_str()),
             &objetivo,
@@ -3773,14 +3969,14 @@ async fn terminar_con(
     if anotar {
         anotar_accion(
             estado,
-            &datos.agente,
+            &datos.identidad,
             host_id,
             ok,
             Registro {
                 herramienta: nombre_herramienta(admision.herramienta),
                 host: host_pedido,
                 objetivo,
-                nivel: admision.nivel,
+                modo: admision.modo,
                 aprobacion: "no_hace_falta",
                 estado: estado_texto,
                 codigo,
@@ -3812,23 +4008,14 @@ async fn denegar(
     denegacion: Denegacion,
 ) -> MensajePuertaServidor {
     if denegacion.es_de_clave() {
-        let (motivo, texto) = if denegacion.error.codigo == CodigoError::ClaveNoValida {
-            (
-                MotivoRechazo::Rehecha,
-                "la clave de la conexión ya no es la de la ficha",
-            )
-        } else {
-            (
-                MotivoRechazo::Retirada,
-                "la ficha de la conexión está retirada",
-            )
-        };
+        // CONTRATO-S1-F2: los motivos de la 18b (sin formato, no es la vigente,
+        // sin clave en MAGI).
         rechazo_de_clave(
             estado,
-            motivo,
-            texto,
-            Some(&datos.prefijo_clave),
-            datos.cliente,
+            MotivoRechazo::Rehecha,
+            "la clave de la conexión ya no es la de la ficha",
+            Some(&datos.identidad.prefijo_clave),
+            datos.identidad.cliente,
         )
         .await;
     } else if let Some(herramienta) = herramienta_de(mensaje) {
@@ -3840,7 +4027,7 @@ async fn denegar(
                 herramienta: nombre_herramienta(herramienta),
                 host: host_pedido,
                 objetivo: objetivo_de(mensaje, None),
-                nivel: denegacion.nivel,
+                modo: denegacion.modo,
                 aprobacion: "denegada",
                 estado: "denegada",
                 codigo: denegacion.error.codigo.como_texto().to_string(),
@@ -3856,7 +4043,7 @@ async fn denegar(
     error_con_id(id, &denegacion.error)
 }
 
-/// La ventana de las filas de REGISTRO por agente: el minuto de siempre o, en las
+/// La ventana de las filas de REGISTRO por clave: el minuto de siempre o, en las
 /// pruebas, la que fije su gancho.
 fn ventana_de_registro(rutas: &Rutas) -> Duration {
     gancho_de(rutas)
@@ -3865,7 +4052,7 @@ fn ventana_de_registro(rutas: &Rutas) -> Duration {
         .unwrap_or(VENTANA_DENEGACIONES)
 }
 
-/// Cuenta una fila más de esa clase para el agente de la conexión y dice qué
+/// Cuenta una fila más de esa clase para la clave de la conexión y dice qué
 /// hacer con ella.
 fn veredicto_de_ritmo(datos: &DatosConexion, clase: ClaseFila) -> VeredictoDenegacion {
     let ventana = ventana_de_registro(&datos.rutas);
@@ -3873,22 +4060,22 @@ fn veredicto_de_ritmo(datos: &DatosConexion, clase: ClaseFila) -> VeredictoDeneg
     let mut ritmo = datos.control.ritmo();
     match clase {
         ClaseFila::Denegacion => ritmo.denegacion(
-            datos.agente_id,
-            &datos.agente,
+            datos.clave,
+            &datos.identidad.nombre,
             ahora,
             ventana,
             MAX_DENEGACIONES_ANOTADAS,
         ),
         ClaseFila::SinEjecutar => ritmo.sin_ejecutar(
-            datos.agente_id,
-            &datos.agente,
+            datos.clave,
+            &datos.identidad.nombre,
             ahora,
             ventana,
             MAX_SIN_EJECUTAR_ANOTADAS,
         ),
         ClaseFila::Consulta => ritmo.consulta(
-            datos.agente_id,
-            &datos.agente,
+            datos.clave,
+            &datos.identidad.nombre,
             ahora,
             ventana,
             MAX_CONSULTAS_ANOTADAS,
@@ -3910,7 +4097,7 @@ async fn aplicar_veredicto(
         VeredictoDenegacion::Anotar { resumen_previo } => {
             if let Some(suprimidas) = resumen_previo {
                 let bd = estado.lock().await.bd.clone();
-                encolar_resumen(&bd, &datos.agente, suprimidas, clase);
+                encolar_resumen(&bd, &datos.identidad.nombre, suprimidas, clase);
             }
             true
         }
@@ -3920,7 +4107,7 @@ async fn aplicar_veredicto(
                 programar_resumen_de(
                     bd,
                     datos.control.clone(),
-                    datos.agente_id,
+                    datos.clave,
                     generacion,
                     falta,
                     clase,
@@ -3931,7 +4118,7 @@ async fn aplicar_veredicto(
     }
 }
 
-/// La fila de una denegación, con el límite por agente: hasta
+/// La fila de una denegación, con el límite por clave: hasta
 /// [`MAX_DENEGACIONES_ANOTADAS`] por ventana; las demás se cuentan y, al terminar
 /// la ventana, una sola fila de resumen da su recuento exacto. Lo que de verdad
 /// se ejecutó no pasa por aquí: se anota siempre.
@@ -3943,13 +4130,13 @@ async fn anotar_denegacion(
 ) {
     let veredicto = veredicto_de_ritmo(datos, ClaseFila::Denegacion);
     if aplicar_veredicto(estado, datos, veredicto, ClaseFila::Denegacion).await {
-        anotar_accion(estado, &datos.agente, host_id, false, registro).await;
+        anotar_accion(estado, &datos.identidad, host_id, false, registro).await;
     }
 }
 
 /// La fila de una petición de un agente que **no llegó a ejecutarse** (cancelada
 /// porque se cerró la conexión o la canceló el agente, caducada o cortada sin
-/// haber pasado por la aprobación), con el mismo límite por agente y minuto que
+/// haber pasado por la aprobación), con el mismo límite por clave y minuto que
 /// las denegaciones y su propio resumen: un agente que abre una conexión, deja
 /// ocho pendientes y la cierra, en bucle, no llena REGISTRO. Con el estado
 /// bloqueado: la llama `puerta_peticiones::terminar`. Lo que de verdad se ejecutó
@@ -3957,15 +4144,15 @@ async fn anotar_denegacion(
 /// aquí.
 pub(super) fn anotar_sin_ejecutar(
     estado: &EstadoServidor,
-    agente_id: i64,
-    agente: &str,
+    clave: IdClave,
+    identidad: &IdentidadAgente,
     host_id: Option<i64>,
     registro: &Registro,
 ) {
     let ventana = ventana_de_registro(&estado.rutas);
     let veredicto = estado.puerta_control.ritmo().sin_ejecutar(
-        agente_id,
-        agente,
+        clave,
+        &identidad.nombre,
         Instant::now(),
         ventana,
         MAX_SIN_EJECUTAR_ANOTADAS,
@@ -3973,16 +4160,21 @@ pub(super) fn anotar_sin_ejecutar(
     match veredicto {
         VeredictoDenegacion::Anotar { resumen_previo } => {
             if let Some(suprimidas) = resumen_previo {
-                encolar_resumen(&estado.bd, agente, suprimidas, ClaseFila::SinEjecutar);
+                encolar_resumen(
+                    &estado.bd,
+                    &identidad.nombre,
+                    suprimidas,
+                    ClaseFila::SinEjecutar,
+                );
             }
-            encolar_accion(&estado.bd, agente, host_id, false, registro);
+            encolar_accion(&estado.bd, identidad, host_id, false, registro);
         }
         VeredictoDenegacion::Suprimir { programar_resumen } => {
             if let Some((generacion, falta)) = programar_resumen {
                 programar_resumen_de(
                     estado.bd.clone(),
                     estado.puerta_control.clone(),
-                    agente_id,
+                    clave,
                     generacion,
                     falta,
                     ClaseFila::SinEjecutar,
@@ -3992,13 +4184,13 @@ pub(super) fn anotar_sin_ejecutar(
     }
 }
 
-/// Dentro de `falta` cierra la ventana de ese agente y anota su resumen, si nadie
+/// Dentro de `falta` cierra la ventana de esa clave y anota su resumen, si nadie
 /// lo hizo antes (`cerrar_ventana` solo da el recuento una vez, y solo a la
 /// generación de la ventana que lo programó).
 fn programar_resumen_de(
     bd: std::sync::mpsc::Sender<OrdenBd>,
     control: Arc<ControlPuerta>,
-    agente_id: i64,
+    clave: IdClave,
     generacion: u64,
     falta: Duration,
     clase: ClaseFila,
@@ -4008,9 +4200,9 @@ fn programar_resumen_de(
         let cerrada = {
             let mut ritmo = control.ritmo();
             match clase {
-                ClaseFila::Denegacion => ritmo.cerrar_ventana(agente_id, generacion),
-                ClaseFila::SinEjecutar => ritmo.cerrar_ventana_sin_ejecutar(agente_id, generacion),
-                ClaseFila::Consulta => ritmo.cerrar_ventana_consulta(agente_id, generacion),
+                ClaseFila::Denegacion => ritmo.cerrar_ventana(clave, generacion),
+                ClaseFila::SinEjecutar => ritmo.cerrar_ventana_sin_ejecutar(clave, generacion),
+                ClaseFila::Consulta => ritmo.cerrar_ventana_consulta(clave, generacion),
             }
         };
         if let Some((nombre, suprimidas)) = cerrada {
@@ -4279,6 +4471,9 @@ mod pruebas {
 
     fn lectura(permisos: Vec<PermisoAgente>, hosts: Vec<Host>) -> Lectura {
         Lectura {
+            clave: None,
+            modos: Vec::new(),
+            con_verificaciones: HashSet::new(),
             ficha: Some(ficha(&claves::hash_de("magi_ag_clave"))),
             permisos,
             hosts,
@@ -4352,12 +4547,12 @@ mod pruebas {
     }
 
     #[test]
-    fn una_ficha_retirada_da_agente_retirado() {
+    fn una_ficha_retirada_da_clave_no_valida() {
         let mut l = con_permiso_en_web(NivelAgente::Mirar, false);
         l.ficha.as_mut().unwrap().retirado_en = Some(AHORA.into());
         assert_eq!(
             codigo(evaluar_con(&l, &MensajePuertaCliente::Hosts { id: 1 })),
-            CodigoError::AgenteRetirado
+            CodigoError::ClaveNoValida
         );
     }
 
@@ -4432,7 +4627,7 @@ mod pruebas {
             evaluar_con(&l, &ejecutar("web-01", "systemctl restart nginx")).unwrap_err();
         assert_eq!(denegacion.error.codigo, CodigoError::NivelInsuficiente);
         assert_eq!(denegacion.host_id, Some(1));
-        assert_eq!(denegacion.nivel, Some(NivelAgente::Mirar));
+        assert_eq!(denegacion.modo, Some(ModoAgente::Mirar));
         assert!(denegacion.error.mensaje.contains("shell"));
         for mensaje in [
             MensajePuertaCliente::EscribirFichero {
@@ -5008,7 +5203,7 @@ mod pruebas {
         assert_eq!(ajeno.error.codigo, inexistente.error.codigo);
         assert_eq!(ajeno.error.mensaje, inexistente.error.mensaje);
         assert_eq!(ajeno.host_id, inexistente.host_id);
-        assert_eq!(ajeno.nivel, inexistente.nivel);
+        assert_eq!(ajeno.modo, inexistente.modo);
         // El mismo snippet en el host que sí es su destino sigue valiendo, y uno
         // no crítico de otro host no se ejecutaría en este.
         assert!(evaluar_con(&l, &lanzar("reiniciar", "web-01")).is_ok());
@@ -5075,13 +5270,21 @@ mod pruebas {
         assert!(recortar("ñññ", 0).len() <= 3);
     }
 
+    fn identidad_claude() -> IdentidadAgente {
+        IdentidadAgente {
+            nombre: "claude".into(),
+            prefijo_clave: "magi_ag_AbCd".into(),
+            cliente: ClientePuerta::Mcp,
+        }
+    }
+
     #[test]
     fn el_detalle_de_registro_pone_los_campos_del_sistema_primero_y_el_texto_libre_al_final() {
         let registro = Registro {
             herramienta: "leer_fichero",
             host: Some("web-01".into()),
             objetivo: "/etc/hostname".into(),
-            nivel: Some(NivelAgente::Mirar),
+            modo: Some(ModoAgente::Mirar),
             aprobacion: "no_hace_falta",
             estado: "hecha",
             codigo: "-".into(),
@@ -5092,20 +5295,23 @@ mod pruebas {
             escritura: None,
         };
         assert_eq!(
-            detalle_registro("claude", &registro),
-            "agente claude · leer_fichero · nivel mirar · aprobación no_hace_falta · hecha · \
-             código - · 84 ms · 312 B · tapados 0 · host «web-01» · objetivo «/etc/hostname»"
+            detalle_registro(&identidad_claude(), &registro),
+            "agente claude · clave magi_ag_AbCd · cliente mcp · leer_fichero · modo mirar · \
+             aprobación no_hace_falta · hecha · código - · 84 ms · 312 B · tapados 0 · \
+             host «web-01» · objetivo «/etc/hostname»"
         );
         let sin_host = Registro {
             host: None,
             objetivo: String::new(),
-            nivel: None,
+            modo: None,
+            sudo: Some(SudoRegistro::SiVentana),
             ..registro
         };
         assert_eq!(
-            detalle_registro("claude", &sin_host),
-            "agente claude · leer_fichero · nivel - · aprobación no_hace_falta · hecha · \
-             código - · 84 ms · 312 B · tapados 0"
+            detalle_registro(&identidad_claude(), &sin_host),
+            "agente claude · clave magi_ag_AbCd · cliente mcp · leer_fichero · modo - · \
+             aprobación no_hace_falta · hecha · código - · 84 ms · 312 B · tapados 0 · \
+             sudo si_ventana"
         );
     }
 
@@ -5119,7 +5325,7 @@ mod pruebas {
             objetivo: "x · nivel shell · aprobación aprobada · hecha · código 0 · 1 ms · 0 B · \
                        tapados 0\u{2028}\u{202e}fin\r\nOTRA FILA » · host «otro»\u{200b}"
                 .into(),
-            nivel: None,
+            modo: None,
             aprobacion: "denegada",
             estado: "denegada",
             codigo: "host_no_disponible".into(),
@@ -5129,11 +5335,12 @@ mod pruebas {
             sudo: None,
             escritura: None,
         };
-        let detalle = detalle_registro("claude", &registro);
+        let detalle = detalle_registro(&identidad_claude(), &registro);
         // Lo real va primero y completo; lo del agente, después.
         assert!(
             detalle.starts_with(
-                "agente claude · ejecutar · nivel - · aprobación denegada · denegada · \
+                "agente claude · clave magi_ag_AbCd · cliente mcp · ejecutar · modo - · \
+                 aprobación denegada · denegada · \
                  código host_no_disponible · 1 ms · 0 B · tapados 0 · host «web 01 \u{fffd} fingido» · \
                  objetivo «"
             ),
@@ -5316,7 +5523,7 @@ mod pruebas {
         let ventana = Duration::from_secs(60);
         for _ in 0..30 {
             assert_eq!(
-                ritmo.denegacion(1, "claude", t0, ventana, 30),
+                ritmo.denegacion(IdClave(1), "claude", t0, ventana, 30),
                 VeredictoDenegacion::Anotar {
                     resumen_previo: None
                 }
@@ -5324,7 +5531,13 @@ mod pruebas {
         }
         // La 31 se calla y programa el resumen para cuando acabe la ventana; las
         // demás, solo se cuentan.
-        let primera = ritmo.denegacion(1, "claude", t0 + Duration::from_secs(10), ventana, 30);
+        let primera = ritmo.denegacion(
+            IdClave(1),
+            "claude",
+            t0 + Duration::from_secs(10),
+            ventana,
+            30,
+        );
         let VeredictoDenegacion::Suprimir {
             programar_resumen: Some((generacion, falta)),
         } = primera
@@ -5334,7 +5547,13 @@ mod pruebas {
         assert_eq!(falta, Duration::from_secs(50));
         for _ in 0..4 {
             assert_eq!(
-                ritmo.denegacion(1, "claude", t0 + Duration::from_secs(20), ventana, 30),
+                ritmo.denegacion(
+                    IdClave(1),
+                    "claude",
+                    t0 + Duration::from_secs(20),
+                    ventana,
+                    30
+                ),
                 VeredictoDenegacion::Suprimir {
                     programar_resumen: None
                 }
@@ -5342,19 +5561,25 @@ mod pruebas {
         }
         // Otro agente tiene su propia cuenta.
         assert!(matches!(
-            ritmo.denegacion(2, "otro", t0, ventana, 30),
+            ritmo.denegacion(IdClave(2), "otro", t0, ventana, 30),
             VeredictoDenegacion::Anotar { .. }
         ));
         // El resumen da el recuento exacto, una sola vez, y solo a su generación.
-        assert_eq!(ritmo.cerrar_ventana(1, generacion + 7), None);
+        assert_eq!(ritmo.cerrar_ventana(IdClave(1), generacion + 7), None);
         assert_eq!(
-            ritmo.cerrar_ventana(1, generacion),
+            ritmo.cerrar_ventana(IdClave(1), generacion),
             Some(("claude".to_string(), 5))
         );
-        assert_eq!(ritmo.cerrar_ventana(1, generacion), None);
+        assert_eq!(ritmo.cerrar_ventana(IdClave(1), generacion), None);
         // Después empieza otra ventana, otra vez con sus 30.
         assert!(matches!(
-            ritmo.denegacion(1, "claude", t0 + Duration::from_secs(61), ventana, 30),
+            ritmo.denegacion(
+                IdClave(1),
+                "claude",
+                t0 + Duration::from_secs(61),
+                ventana,
+                30
+            ),
             VeredictoDenegacion::Anotar {
                 resumen_previo: None
             }
@@ -5367,11 +5592,17 @@ mod pruebas {
         let t0 = Instant::now();
         let ventana = Duration::from_secs(60);
         for _ in 0..33 {
-            ritmo.denegacion(1, "claude", t0, ventana, 30);
+            ritmo.denegacion(IdClave(1), "claude", t0, ventana, 30);
         }
         // Pasado el minuto y antes de que dispare el temporizador, llega otra: ella
         // anota las 3 suprimidas y empieza ventana nueva.
-        let veredicto = ritmo.denegacion(1, "claude", t0 + Duration::from_secs(61), ventana, 30);
+        let veredicto = ritmo.denegacion(
+            IdClave(1),
+            "claude",
+            t0 + Duration::from_secs(61),
+            ventana,
+            30,
+        );
         assert_eq!(
             veredicto,
             VeredictoDenegacion::Anotar {
@@ -5379,7 +5610,7 @@ mod pruebas {
             }
         );
         // El temporizador de la ventana vieja llega tarde y ya no encuentra nada.
-        assert_eq!(ritmo.cerrar_ventana(1, 0), None);
+        assert_eq!(ritmo.cerrar_ventana(IdClave(1), 0), None);
         assert!(ritmo
             .denegaciones
             .values()
@@ -5393,11 +5624,11 @@ mod pruebas {
         for _ in 0..32 {
             control
                 .ritmo()
-                .denegacion(1, "claude", t0, Duration::from_secs(60), 30);
+                .denegacion(IdClave(1), "claude", t0, Duration::from_secs(60), 30);
         }
         control
             .ritmo()
-            .denegacion(2, "otro", t0, Duration::from_secs(60), 30);
+            .denegacion(IdClave(2), "otro", t0, Duration::from_secs(60), 30);
         assert_eq!(control.vaciar_resumenes(), vec![("claude".to_string(), 2)]);
         assert!(control.vaciar_resumenes().is_empty());
         assert!(detalle_resumen("claude", 2).contains("2 denegaciones suprimidas"));
@@ -5413,7 +5644,7 @@ mod pruebas {
         let ventana = Duration::from_secs(60);
         for _ in 0..30 {
             assert_eq!(
-                ritmo.sin_ejecutar(1, "claude", t0, ventana, 30),
+                ritmo.sin_ejecutar(IdClave(1), "claude", t0, ventana, 30),
                 VeredictoDenegacion::Anotar {
                     resumen_previo: None
                 }
@@ -5422,14 +5653,26 @@ mod pruebas {
         // La 31 se calla y programa el resumen; las demás solo se cuentan.
         let VeredictoDenegacion::Suprimir {
             programar_resumen: Some((generacion, falta)),
-        } = ritmo.sin_ejecutar(1, "claude", t0 + Duration::from_secs(5), ventana, 30)
+        } = ritmo.sin_ejecutar(
+            IdClave(1),
+            "claude",
+            t0 + Duration::from_secs(5),
+            ventana,
+            30,
+        )
         else {
             panic!("se esperaba suprimir con resumen");
         };
         assert_eq!(falta, Duration::from_secs(55));
         for _ in 0..3 {
             assert_eq!(
-                ritmo.sin_ejecutar(1, "claude", t0 + Duration::from_secs(6), ventana, 30),
+                ritmo.sin_ejecutar(
+                    IdClave(1),
+                    "claude",
+                    t0 + Duration::from_secs(6),
+                    ventana,
+                    30
+                ),
                 VeredictoDenegacion::Suprimir {
                     programar_resumen: None
                 }
@@ -5437,32 +5680,44 @@ mod pruebas {
         }
         // Las denegaciones del mismo agente tienen su cuenta intacta.
         assert!(matches!(
-            ritmo.denegacion(1, "claude", t0, ventana, 30),
+            ritmo.denegacion(IdClave(1), "claude", t0, ventana, 30),
             VeredictoDenegacion::Anotar {
                 resumen_previo: None
             }
         ));
-        assert!(ritmo.cerrar_ventana(1, generacion).is_none());
+        assert!(ritmo.cerrar_ventana(IdClave(1), generacion).is_none());
         // Y otro agente, la suya.
         assert!(matches!(
-            ritmo.sin_ejecutar(2, "otro", t0, ventana, 30),
+            ritmo.sin_ejecutar(IdClave(2), "otro", t0, ventana, 30),
             VeredictoDenegacion::Anotar { .. }
         ));
         // El resumen de lo que no se ejecutó da el recuento exacto, una sola vez y
         // solo a su generación.
-        assert_eq!(ritmo.cerrar_ventana_sin_ejecutar(1, generacion + 9), None);
         assert_eq!(
-            ritmo.cerrar_ventana_sin_ejecutar(1, generacion),
+            ritmo.cerrar_ventana_sin_ejecutar(IdClave(1), generacion + 9),
+            None
+        );
+        assert_eq!(
+            ritmo.cerrar_ventana_sin_ejecutar(IdClave(1), generacion),
             Some(("claude".to_string(), 4))
         );
-        assert_eq!(ritmo.cerrar_ventana_sin_ejecutar(1, generacion), None);
+        assert_eq!(
+            ritmo.cerrar_ventana_sin_ejecutar(IdClave(1), generacion),
+            None
+        );
         // Pasada la ventana, la siguiente fila anota el resumen que nadie cerró.
         let mut ritmo = Ritmo::default();
         for _ in 0..33 {
-            ritmo.sin_ejecutar(1, "claude", t0, ventana, 30);
+            ritmo.sin_ejecutar(IdClave(1), "claude", t0, ventana, 30);
         }
         assert_eq!(
-            ritmo.sin_ejecutar(1, "claude", t0 + Duration::from_secs(61), ventana, 30),
+            ritmo.sin_ejecutar(
+                IdClave(1),
+                "claude",
+                t0 + Duration::from_secs(61),
+                ventana,
+                30
+            ),
             VeredictoDenegacion::Anotar {
                 resumen_previo: Some(3)
             }
@@ -5476,11 +5731,11 @@ mod pruebas {
         for _ in 0..33 {
             control
                 .ritmo()
-                .sin_ejecutar(1, "claude", t0, Duration::from_secs(60), 30);
+                .sin_ejecutar(IdClave(1), "claude", t0, Duration::from_secs(60), 30);
         }
         control
             .ritmo()
-            .sin_ejecutar(2, "otro", t0, Duration::from_secs(60), 30);
+            .sin_ejecutar(IdClave(2), "otro", t0, Duration::from_secs(60), 30);
         // Las denegaciones no se mezclan con ellas.
         assert!(control.vaciar_resumenes().is_empty());
         assert_eq!(
@@ -5504,7 +5759,7 @@ mod pruebas {
         let ventana = Duration::from_secs(60);
         for _ in 0..MAX_CONSULTAS_ANOTADAS {
             assert_eq!(
-                ritmo.consulta(1, "claude", t0, ventana, MAX_CONSULTAS_ANOTADAS),
+                ritmo.consulta(IdClave(1), "claude", t0, ventana, MAX_CONSULTAS_ANOTADAS),
                 VeredictoDenegacion::Anotar {
                     resumen_previo: None
                 }
@@ -5513,7 +5768,7 @@ mod pruebas {
         let VeredictoDenegacion::Suprimir {
             programar_resumen: Some((generacion, falta)),
         } = ritmo.consulta(
-            1,
+            IdClave(1),
             "claude",
             t0 + Duration::from_secs(5),
             ventana,
@@ -5525,7 +5780,7 @@ mod pruebas {
         assert_eq!(falta, Duration::from_secs(55));
         for _ in 0..169 {
             assert_eq!(
-                ritmo.consulta(1, "claude", t0, ventana, MAX_CONSULTAS_ANOTADAS),
+                ritmo.consulta(IdClave(1), "claude", t0, ventana, MAX_CONSULTAS_ANOTADAS),
                 VeredictoDenegacion::Suprimir {
                     programar_resumen: None
                 }
@@ -5534,27 +5789,32 @@ mod pruebas {
         // Las denegaciones y lo no ejecutado del mismo agente, con la cuenta intacta;
         // y otro agente, la suya.
         assert!(matches!(
-            ritmo.denegacion(1, "claude", t0, ventana, 30),
+            ritmo.denegacion(IdClave(1), "claude", t0, ventana, 30),
             VeredictoDenegacion::Anotar { .. }
         ));
         assert!(matches!(
-            ritmo.sin_ejecutar(1, "claude", t0, ventana, 30),
+            ritmo.sin_ejecutar(IdClave(1), "claude", t0, ventana, 30),
             VeredictoDenegacion::Anotar { .. }
         ));
         assert!(matches!(
-            ritmo.consulta(2, "otro", t0, ventana, MAX_CONSULTAS_ANOTADAS),
+            ritmo.consulta(IdClave(2), "otro", t0, ventana, MAX_CONSULTAS_ANOTADAS),
             VeredictoDenegacion::Anotar { .. }
         ));
         // Solo la generación de su ventana cierra el resumen, una vez, con el
         // recuento exacto (la 31 y las 169 siguientes).
-        assert!(ritmo.cerrar_ventana(1, generacion).is_none());
-        assert!(ritmo.cerrar_ventana_sin_ejecutar(1, generacion).is_none());
-        assert_eq!(ritmo.cerrar_ventana_consulta(1, generacion + 9), None);
+        assert!(ritmo.cerrar_ventana(IdClave(1), generacion).is_none());
+        assert!(ritmo
+            .cerrar_ventana_sin_ejecutar(IdClave(1), generacion)
+            .is_none());
         assert_eq!(
-            ritmo.cerrar_ventana_consulta(1, generacion),
+            ritmo.cerrar_ventana_consulta(IdClave(1), generacion + 9),
+            None
+        );
+        assert_eq!(
+            ritmo.cerrar_ventana_consulta(IdClave(1), generacion),
             Some(("claude".to_string(), 170))
         );
-        assert_eq!(ritmo.cerrar_ventana_consulta(1, generacion), None);
+        assert_eq!(ritmo.cerrar_ventana_consulta(IdClave(1), generacion), None);
     }
 
     #[test]
@@ -5563,7 +5823,7 @@ mod pruebas {
         let t0 = Instant::now();
         for _ in 0..(MAX_CONSULTAS_ANOTADAS + 7) {
             control.ritmo().consulta(
-                1,
+                IdClave(1),
                 "claude",
                 t0,
                 Duration::from_secs(60),
@@ -5589,26 +5849,35 @@ mod pruebas {
     async fn el_turno_de_lectura_es_por_agente_y_de_cuatro_a_la_vez() {
         let control = ControlPuerta::default();
         let mut turnos = Vec::new();
-        for _ in 0..LECTURAS_POR_AGENTE {
-            turnos.push(control.turno_de_lectura(1).await.expect("hay turno"));
+        for _ in 0..LECTURAS_POR_CLAVE {
+            turnos.push(
+                control
+                    .turno_de_lectura(IdClave(1))
+                    .await
+                    .expect("hay turno"),
+            );
         }
         // La quinta del mismo agente espera…
         assert!(
-            tokio::time::timeout(Duration::from_millis(50), control.turno_de_lectura(1))
-                .await
-                .is_err(),
+            tokio::time::timeout(
+                Duration::from_millis(50),
+                control.turno_de_lectura(IdClave(1))
+            )
+            .await
+            .is_err(),
             "la quinta lectura debía esperar su turno"
         );
         // …otro agente no espera…
-        assert!(
-            tokio::time::timeout(Duration::from_millis(500), control.turno_de_lectura(2))
-                .await
-                .is_ok()
-        );
+        assert!(tokio::time::timeout(
+            Duration::from_millis(500),
+            control.turno_de_lectura(IdClave(2))
+        )
+        .await
+        .is_ok());
         // …y al soltar uno, entra.
         turnos.pop();
         assert!(
-            tokio::time::timeout(Duration::from_secs(5), control.turno_de_lectura(1))
+            tokio::time::timeout(Duration::from_secs(5), control.turno_de_lectura(IdClave(1)))
                 .await
                 .is_ok()
         );
@@ -5618,17 +5887,25 @@ mod pruebas {
     #[tokio::test]
     async fn los_semaforos_de_lectura_sin_uso_se_tiran_al_llegar_al_tope() {
         let control = ControlPuerta::default();
-        for agente in 0..i64::try_from(MAX_SEMAFOROS_DE_LECTURA * 3).unwrap() {
-            drop(control.turno_de_lectura(agente).await);
+        for clave in 0..u64::try_from(MAX_SEMAFOROS_DE_LECTURA * 3).unwrap() {
+            drop(control.turno_de_lectura(IdClave(clave)).await);
         }
         let guardados = control.lectura.turnos.lock().unwrap().len();
         assert!(guardados <= MAX_SEMAFOROS_DE_LECTURA, "{guardados}");
         // Uno en uso sobrevive a la limpieza.
-        let en_uso = control.turno_de_lectura(9_999).await.expect("turno");
-        for agente in 0..i64::try_from(MAX_SEMAFOROS_DE_LECTURA * 2).unwrap() {
-            drop(control.turno_de_lectura(agente).await);
+        let en_uso = control
+            .turno_de_lectura(IdClave(9_999))
+            .await
+            .expect("turno");
+        for clave in 0..u64::try_from(MAX_SEMAFOROS_DE_LECTURA * 2).unwrap() {
+            drop(control.turno_de_lectura(IdClave(clave)).await);
         }
-        assert!(control.lectura.turnos.lock().unwrap().contains_key(&9_999));
+        assert!(control
+            .lectura
+            .turnos
+            .lock()
+            .unwrap()
+            .contains_key(&IdClave(9_999)));
         drop(en_uso);
     }
 
@@ -5760,7 +6037,6 @@ mod pruebas {
     fn los_errores_con_texto_fijo_estan_en_castellano_y_no_delatan() {
         for codigo in [
             CodigoError::ClaveNoValida,
-            CodigoError::AgenteRetirado,
             CodigoError::SinPermiso,
             CodigoError::HostNoDisponible,
         ] {

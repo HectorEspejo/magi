@@ -864,6 +864,7 @@ fn observar_servidor(rutas: &Rutas) -> ServidorObservado {
     let saludo = MensajeCliente::Hola {
         version: VERSION_PROTOCOLO,
         pid: std::process::id(),
+        interactiva: false,
     };
     let Ok(linea) = crate::protocolo::codificar(&saludo) else {
         return ServidorObservado::SinRespuesta;
