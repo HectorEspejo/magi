@@ -2527,6 +2527,7 @@ async fn escuchar_sin_llamada(puerta: &mut Puerta, plazo: Duration) -> Vec<Mensa
                 .enviar(&MensajePuertaCliente::Llavero {
                     peticion: *peticion,
                     contrasena: None,
+                    aplazar: false,
                 })
                 .await;
         }
@@ -2581,6 +2582,7 @@ async fn una_aprobada_sin_llamada_en_vuelo_pide_el_llavero_en_la_siguiente_llama
                     .enviar(&MensajePuertaCliente::Llavero {
                         peticion: *solicitud,
                         contrasena: Some(Secreto::nuevo(contrasena_de_prueba())),
+                        aplazar: false,
                     })
                     .await;
                 continue;

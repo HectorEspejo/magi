@@ -1678,6 +1678,8 @@ pub(super) async fn tarea_conexion(stream: UnixStream, estado: Estado) {
             Ok(MensajePuertaCliente::Llavero {
                 peticion,
                 contrasena,
+                // CONTRATO-S0-LLAVERO: la pista del servidor lo atiende.
+                aplazar: _,
             }) => {
                 // Solo `magi mcp` tiene llavero: a `magi agente` no se le
                 // preguntó nada, y lo que conteste a la fuerza se ignora (la

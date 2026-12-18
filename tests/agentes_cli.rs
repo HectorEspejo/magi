@@ -981,7 +981,8 @@ fn la_linea_de_ordenes_no_resuelve_el_llavero() {
         m,
         MensajePuertaCliente::Llavero {
             peticion: 5,
-            contrasena: None
+            contrasena: None,
+            ..
         }
     )));
 }

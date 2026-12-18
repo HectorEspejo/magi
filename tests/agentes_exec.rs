@@ -1115,6 +1115,7 @@ async fn la_contrasena_del_llavero_abre_la_conexion_y_no_aparece_en_ninguna_part
         .enviar(&MensajePuertaCliente::Llavero {
             peticion,
             contrasena: Some(Secreto::nuevo("secreta")),
+            aplazar: false,
         })
         .await;
     let respuesta = banco.puerta.esperar_id(id).await;
@@ -1207,6 +1208,7 @@ async fn sin_contrasena_en_el_llavero_da_sin_credenciales() {
             .enviar(&MensajePuertaCliente::Llavero {
                 peticion,
                 contrasena: None,
+                aplazar: false,
             })
             .await;
         let respuesta = banco.puerta.esperar_id(id).await;

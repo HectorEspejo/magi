@@ -1854,6 +1854,7 @@ async fn pide_llavero_llega_a_la_puerta_y_su_respuesta_abre_la_conexion() {
         .enviar(&MensajePuertaCliente::Llavero {
             peticion,
             contrasena: Some(Secreto::nuevo("secreta")),
+            aplazar: false,
         })
         .await;
     let respuesta = puerta.esperar_id(1).await;
@@ -1923,6 +1924,7 @@ async fn sin_contrasena_en_el_llavero_la_conexion_falla_con_su_motivo() {
         .enviar(&MensajePuertaCliente::Llavero {
             peticion,
             contrasena: None,
+            aplazar: false,
         })
         .await;
     let MensajePuertaServidor::Error { codigo, .. } = puerta.esperar_id(1).await else {
@@ -2000,6 +2002,7 @@ async fn un_llavero_ajeno_o_sin_peticion_no_resuelve_nada() {
             .enviar(&MensajePuertaCliente::Llavero {
                 peticion,
                 contrasena: Some(Secreto::nuevo("secreta")),
+                aplazar: false,
             })
             .await;
     }
@@ -2856,6 +2859,7 @@ async fn mandar_llavero(puerta: &mut Puerta, peticion: u64, contrasena: Option<&
         .enviar(&MensajePuertaCliente::Llavero {
             peticion,
             contrasena: contrasena.map(Secreto::nuevo),
+            aplazar: false,
         })
         .await;
 }

@@ -307,6 +307,14 @@ pub enum MensajePuertaCliente {
         peticion: u64,
         #[serde(default)]
         contrasena: Option<Secreto>,
+        /// Sin contraseña porque el cliente no tiene ahora ninguna llamada en
+        /// vuelo (no porque no esté en el llavero): el servidor lo trata como
+        /// aplazado y vuelve a pedirla en la siguiente llamada, sin recordar el
+        /// fallo (D503). Opcional y aditivo: la puerta sigue en v1.
+        // CONTRATO-S0-LLAVERO: lo manda la pista de clientes y lo lee la del
+        // servidor.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        aplazar: bool,
     },
 }
 
@@ -476,6 +484,7 @@ mod pruebas {
         let llavero = MensajePuertaCliente::Llavero {
             peticion: 7,
             contrasena: Some(Secreto::nuevo("hunter2")),
+            aplazar: false,
         };
         assert!(!format!("{llavero:?}").contains("hunter2"));
     }
@@ -588,10 +597,17 @@ mod pruebas {
             MensajePuertaCliente::Llavero {
                 peticion: 99,
                 contrasena: None,
+                aplazar: false,
+            },
+            MensajePuertaCliente::Llavero {
+                peticion: 99,
+                contrasena: None,
+                aplazar: true,
             },
             MensajePuertaCliente::Llavero {
                 peticion: 99,
                 contrasena: Some(Secreto::nuevo("p")),
+                aplazar: false,
             },
         ];
         for mensaje in &mensajes {

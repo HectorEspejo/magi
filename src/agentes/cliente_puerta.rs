@@ -1293,6 +1293,7 @@ async fn bucle_lectura(
                     let respuesta = MensajePuertaCliente::Llavero {
                         peticion,
                         contrasena,
+                        aplazar: false,
                     };
                     // La línea lleva la contraseña: en `Zeroizing`, y no se
                     // escribe en ningún sitio más.
@@ -2886,6 +2887,7 @@ mod pruebas {
             MensajePuertaCliente::Llavero {
                 peticion: 9,
                 contrasena,
+                ..
             } => Some(contrasena.as_ref().map(|c| c.como_str().to_string())),
             _ => None,
         })
@@ -3023,6 +3025,7 @@ mod pruebas {
         let mensaje = MensajePuertaCliente::Llavero {
             peticion: 1,
             contrasena: Some(contrasena),
+            aplazar: false,
         };
         assert!(!format!("{mensaje:?}").contains("hunter2"));
         let resuelta = resolver_contrasena(
@@ -3657,7 +3660,8 @@ mod pruebas {
             m,
             MensajePuertaCliente::Llavero {
                 peticion: 9,
-                contrasena: Some(_)
+                contrasena: Some(_),
+                ..
             }
         )));
     }
