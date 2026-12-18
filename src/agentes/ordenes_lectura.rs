@@ -263,6 +263,16 @@ pub fn nombres_de_ordenes() -> impl Iterator<Item = &'static str> {
     TABLA.iter().map(|(nombre, _)| *nombre)
 }
 
+/// ¿Es una orden de lectura que solo vale en un host Linux? Hoy, `ps`: en
+/// macOS y BSD `-e` o `-E` enseñan el entorno de los procesos (D504), así que
+/// `agentes.sh` la corre con `ejecutar_linux`, que sale con
+/// `SALIDA_NO_ES_LINUX` sin ejecutar nada si el host no es Linux.
+// CONTRATO-S0-PS: lo completa la pista de órdenes de lectura.
+pub fn requiere_linux(orden: &str) -> bool {
+    let _ = orden;
+    false
+}
+
 /// `true` si `texto` es una orden de lectura (§7.3): se puede ejecutar sin
 /// aprobación en cualquier nivel. Nunca entra en pánico, sea cual sea el
 /// texto.

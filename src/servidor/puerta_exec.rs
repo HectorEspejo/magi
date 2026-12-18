@@ -169,6 +169,16 @@ const SALIDA_NECESITA_SUDO: i32 = 77;
 const SALIDA_SIN_HERRAMIENTA: i32 = 78;
 /// El motor de contenedores no contesta (demonio parado o sin socket).
 const SALIDA_MOTOR_CAIDO: i32 = 79;
+/// `agentes.sh ejecutar_linux` en un host que no es Linux: no se ejecutó nada
+/// (las órdenes de lectura que solo valen en Linux, como `ps`; D504). La
+/// puerta lo contesta como `nivel_insuficiente`.
+// CONTRATO-S0-PS: lo usan la pista del script y la de servicios.
+#[expect(dead_code, reason = "CONTRATO-S0-PS")]
+pub(super) const SALIDA_NO_ES_LINUX: i32 = 91;
+/// La suborden de `agentes.sh` para esas órdenes: como `ejecutar`, con la
+/// comprobación de `uname -s` delante.
+#[expect(dead_code, reason = "CONTRATO-S0-PS")]
+pub(super) const SUBORDEN_EJECUTAR_LINUX: &str = "ejecutar_linux";
 /// Lo que da `timeout` al vencer el plazo, y al tener que matar con KILL.
 const SALIDA_PLAZO: i32 = 124;
 const SALIDA_PLAZO_KILL: i32 = 137;
