@@ -659,7 +659,7 @@ async fn la_linea_de_ordenes_del_host_lleva_solo_el_arranque_y_los_argumentos() 
     let ruta = format!(
         "{}:{}",
         banco.binarios.ruta().display(),
-        magi::servidor::puerta_exec::RUTA_SISTEMA
+        magi::servidor::puerta_exec::RUTA_SISTEMA_DE_PRUEBAS
     );
     assert!(
         linea.starts_with(&format!("PATH='{ruta}':\"$PATH\" command sh -c ")),

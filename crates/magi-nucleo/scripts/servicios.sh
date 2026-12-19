@@ -28,8 +28,10 @@
 # Lo primero (18b, R2): sin traza y sin las funciones que bash importó del
 # entorno (un «read» exportado se quedaría la contraseña); ver ARRANQUE_AGENTES.
 set +xv
-# shellcheck disable=SC2046,SC3044
-case ${BASH_VERSION-} in ?*) unset -f compgen; unset -f -- $(compgen -A function 2>/dev/null) ;; esac
+# El bash 3.2 de macOS no quita en modo POSIX las de nombres raros («[»):
+# quitadas «unset», «set» y «compgen», se sale un momento de ese modo.
+# shellcheck disable=SC2046,SC3040,SC3044
+case ${BASH_VERSION-} in ?*) unset -f unset set compgen; set +o posix; unset -f -- $(compgen -A function 2>/dev/null); set -o posix ;; esac
 set -u
 LC_ALL=C; export LC_ALL
 

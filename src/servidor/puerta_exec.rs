@@ -275,9 +275,18 @@ fn delante_de_pruebas(rutas: &Rutas) -> Option<PathBuf> {
         .cloned()
 }
 
-/// `RUTA_SISTEMA` con `delante` antes de las carpetas del sistema.
+/// Las carpetas del sistema del gancho de pruebas: las de [`RUTA_SISTEMA`] sin
+/// `/usr/local` ni las de NixOS y Guix. En los runners de la CI de GitHub,
+/// `/usr/local/bin` lo puede escribir su usuario, y el host de prueba saldría
+/// en rojo al preparar (revisión de cierre, R4) aunque no se pruebe eso. Las
+/// pruebas de caja del script usan la lista entera.
+#[doc(hidden)]
+pub const RUTA_SISTEMA_DE_PRUEBAS: &str = "/usr/sbin:/usr/bin:/sbin:/bin";
+
+/// La `RUTA_SISTEMA` del gancho de pruebas: `delante` antes de las carpetas
+/// del sistema de las pruebas ([`RUTA_SISTEMA_DE_PRUEBAS`]).
 fn ruta_con_delante(delante: &Path) -> String {
-    format!("{}:{RUTA_SISTEMA}", delante.display())
+    format!("{}:{RUTA_SISTEMA_DE_PRUEBAS}", delante.display())
 }
 
 /// La `RUTA_SISTEMA` del gancho de pruebas del servidor de esas rutas (solo en
@@ -351,11 +360,16 @@ const PROGRAMA: &str = "magi-agentes";
 /// nombre con `*` o `?` podría expandirse y quedarse, pero el script no llama a
 /// nada con esos nombres. Con dash o BusyBox, `BASH_VERSION` está vacía (no
 /// importan funciones) y no se hace nada más. Va en la línea de órdenes del
-/// `exec`: tiene que caber corta.
+/// `exec`: tiene que caber corta. El bash 3.2 de macOS importa funciones con
+/// nombres que no son identificadores (`[`), pero en modo POSIX `unset -f` no
+/// las quita: por eso, quitadas primero `unset`, `set` y `compgen` (en modo
+/// POSIX, `unset` y `set` son especiales y les ganan a las funciones), se sale
+/// un momento del modo POSIX para quitar las demás y se vuelve a él. El script
+/// lo interpreta siempre un `sh`: si es bash, ya está en modo POSIX.
 macro_rules! limpieza_de_arranque {
     () => {
-        "set +xv; case ${BASH_VERSION-} in ?*) unset -f compgen; \
-unset -f -- $(compgen -A function 2>/dev/null);; esac; "
+        "set +xv; case ${BASH_VERSION-} in ?*) unset -f unset set compgen; set +o \
+posix; unset -f -- $(compgen -A function 2>/dev/null); set -o posix;; esac; "
     };
 }
 
