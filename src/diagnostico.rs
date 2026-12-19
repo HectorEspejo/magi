@@ -178,7 +178,7 @@ pub struct HerramientaAvisos {
 pub enum InventarioAgentes {
     /// `magi.db` no existe todavía: no hay clave, modos ni etiquetas.
     SinBaseDatos,
-    /// No se pudo leer (versión futura, anterior a la Fase 18b, error de
+    /// No se pudo leer (versión futura, anterior a la de los modos, error de
     /// apertura o de lectura): sin cifras, con el motivo.
     SinDatos(String),
     Leido {
@@ -1118,7 +1118,7 @@ fn observar_inventario_agentes(
         ResultadoBaseDatos::Error(_) => sin_datos("no se pudo leer magi.db".to_string()),
         ResultadoBaseDatos::Version(version) if *version < VERSION_BD_AGENTES => {
             sin_datos(format!(
-                "magi.db es de la versión {version}, anterior a la Fase 18b: MAGI la migrará al abrirse"
+                "magi.db es de la versión {version}, de un MAGI anterior: la migrará al abrirse"
             ))
         }
         ResultadoBaseDatos::Version(_) => match leer_inventario_agentes(ruta) {

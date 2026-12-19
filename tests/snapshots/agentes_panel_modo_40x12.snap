@@ -1,0 +1,14 @@
+---
+source: tests/redimensionado/vistas_r.rs
+---
+ MAGI · SESIÓN ──────────────── web-01 ─
+▸┌ MODO PARA AGENTES · web-01 ────────┐
+▸│ Modo      (•) mirar                │─
+█│           ( ) con aprobación       │
+ │           ( ) libre                │
+ │ Destino   web-01 (este host)       │
+ │           también lo cubre: grupo  │
+ │                                    │
+ │ ⇥ campo   ↵ dar   x quitar         │
+ │ esc cancelar                       │
+ └────────────────────────────── 1/13 ┘

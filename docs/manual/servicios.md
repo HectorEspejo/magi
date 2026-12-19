@@ -85,21 +85,28 @@ configuración» con la salida del validador. Las comprobaciones propias se crea
 editan y borran en la ficha del host y con `c` sobre el servicio o el proyecto;
 borrar pide confirmación.
 
-**Agentes de IA.** Desde la Fase 18, un agente con permiso puede leer esta
-información sin aprobación (`servicios`: las tres listas con su estado; `logs`:
-las últimas líneas del diario de una unidad o de un contenedor, hasta 500, sin
-seguimiento y sin contraseña de sudo) y, con permiso *operar*, pedir una acción
+**Agentes de IA.** Desde la Fase 18, un agente con cualquier modo sobre el host
+puede leer esta información sin aprobación (`servicios`: las tres listas con su
+estado; `logs`: las últimas líneas del diario de una unidad o de un contenedor,
+hasta 500, sin seguimiento y sin contraseña de sudo) y, en *con aprobación* o
+con vía libre, pedir una acción
 (`accion_servicio`: arrancar, parar, reiniciar, recargar, activar, desactivar o
 lanzar; el objetivo es el nombre completo de una unidad o de un timer
 (`nginx.service`, `backup.timer`) o lleva el prefijo `contenedor:` o
-`proyecto:`). Una acción siempre espera tu aprobación en MAGI y, si deja algo
-parado, pasa además por la deliberación, con las reglas de arriba: comprobación
+`proyecto:`). En *con aprobación*, una acción espera tu aprobación en MAGI y,
+si deja algo parado, pasa además por la deliberación; con vía libre, una que no
+necesita sudo corre sin aprobar y una con sudo pide el permiso de sudo del host.
+Valen las reglas de arriba: comprobación
 de configuración, una sola acción por objetivo y sudo orden a orden, con la
 contraseña que escribes tú al aprobar (el agente nunca la ve). Con un agente,
 cualquier acción sobre una unidad que apaga, reinicia o suspende el host
 (`systemd-poweroff`, `systemd-reboot`, `systemd-suspend`, los `*.target` de
-apagado y reposo, `rescue` o `emergency`, entre otras) delibera siempre. Ver
-[Agentes de IA](agentes.md).
+apagado y reposo, `rescue` o `emergency`, entre otras) delibera siempre.
+Mientras se cierra una vía libre en un host, o si su comprobación quedó «sin
+comprobar», esta vista no le manda la contraseña de sudo: lo dice al pedirla.
+Desde la 1.7.0, el script de Servicios se lanza con las carpetas del sistema
+delante del `PATH`, así que con `csh` o `tcsh` como shell de acceso la vista no
+puede lanzarlo. Ver [Agentes de IA](agentes.md).
 
 **Permisos que hacen falta en el host.** MAGI usa lo que el host ya tiene y no
 instala nada:

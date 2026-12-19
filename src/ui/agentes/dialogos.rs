@@ -648,14 +648,15 @@ fn bloque_preparado(
         ));
         return activo.then_some(cabecera_linea);
     }
+    let marcados = preparado.filas.iter().filter(|fila| fila.marcado).count();
     cuerpo.push(cabecera(format!(
-        " {punto} {} {punto} {} marcados",
+        " {punto} {} {punto} {marcados} {}",
         if preparado.filas.len() == 1 {
             "1 host".to_string()
         } else {
             format!("{} hosts", preparado.filas.len())
         },
-        preparado.filas.iter().filter(|fila| fila.marcado).count()
+        if marcados == 1 { "marcado" } else { "marcados" }
     )));
     // Lo que significa dejar un rojo sin marcar, antes de las filas (que van
     // las últimas).

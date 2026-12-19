@@ -32,15 +32,16 @@ días · `x` exportar CSV/JSON.
 Ficha: `Tab` / `Shift+Tab` campos · `↵` abrir desplegable · `Espacio`
 marcar casilla · `Ctrl+S` guardar · `Ctrl+T` probar la conexión · `Esc`
 descartar. En un host `ssh`, la casilla «Nunca para agentes» (`Espacio`) pone o
-quita la etiqueta `sin-agentes`, y debajo se ven los permisos de agentes que
-cubren el host.
+quita la etiqueta `sin-agentes`, y debajo se ven los modos de agentes que cubren
+el host (modo, por qué destino y cuánto queda).
 
 Sesión: todas las teclas van al host remoto salvo el prefijo configurado
 (`Ctrl+]` por defecto). Con el prefijo: navegación de pestañas (`1-9`, `n`,
-`p`), lista (`l`), agentes de IA (`a`), nueva sesión (`c`), archivos (`f`),
-cerrar pestaña (`x`), reconectar (`r`), ventana nueva (`w`), volver
-(`q`/`Esc`) y el prefijo literal (`prefijo prefijo`). Las sesiones viven en el
-servidor: cerrar la ventana no las cierra.
+`p`), lista (`l`), agentes de IA (`a`, la vista), el panel de agentes del host
+de la pestaña (`k`), nueva sesión (`c`), archivos (`f`), cerrar pestaña (`x`),
+reconectar (`r`), ventana nueva (`w`), volver (`q`/`Esc`) y el prefijo literal
+(`prefijo prefijo`). Las sesiones viven en el servidor: cerrar la ventana no las
+cierra.
 
 Sesiones (`prefijo l`), bloque Persistentes: `↵` engancharse soltando a los
 demás · `c` compartir · `v` vista previa · `n` nueva · `e` editar la ficha · `,`
@@ -91,35 +92,60 @@ alterna stdout/stderr; con menos de 24 filas es la única forma de verla) ·
 `q` volver.
 
 Agentes (`F11`; en una sesión, `prefijo a`): `Tab` / `Shift+Tab` cambia de
-bloque (peticiones, agentes, permisos, actividad) · `↑` `↓` / `j` `k`, `PgUp`
-`PgDn`, `Home` `End` mover · `↵` revisar la petición, pasar a los permisos del
-agente elegido o ver lo que vio el agente en la actividad · `n` nuevo agente ·
-`p` dar permiso · `r` renovar y `x` retirar el permiso elegido (desde AGENTES o
-PERMISOS, sin confirmar) · `R` rehacer la clave y `D` retirar la ficha (los dos
-confirman) · `X` cortarlo todo, sin confirmar · `/` filtrar (no en PERMISOS;
-`↵` acepta, `Esc` lo quita) · `q` / `Esc` quitar el filtro o volver.
+bloque (peticiones, modos, conectados, actividad) · `↑` `↓` / `j` `k`, `PgUp`
+`PgDn`, `Home` `End` mover · `↵` revisar la petición o ver lo que vio el agente
+en la actividad · `m` dar un modo (mirar, con aprobación o libre) · `r` renovar
+el modo elegido en MODOS (cuenta desde ahora) · `x` quitarlo, sin confirmar
+(sobre una vía libre, la termina y dice a qué hosts afecta) · `a` aceptar un
+host suspendido de la vía libre elegida · `s` olvidar su sudo «hasta que acabe
+la ventana» · `c` configurar un agente (crea la clave si no la hay) · `R`
+rehacer la clave (confirma) · `X` cortarlo todo, sin confirmar · `/` filtrar el
+bloque (`↵` acepta, `Esc` lo quita) · `q` / `Esc` quitar el filtro o volver. Ya
+no existen `n` (nuevo agente), `p` (dar permiso) ni `D` (retirar la ficha): hay
+una sola clave y los permisos son modos.
 
-NUEVO AGENTE: `Tab` / `Shift+Tab` nombre y nota · `↵` crear · `Esc` cancelar.
-Después se enseña la clave, una sola vez: `c` copia el bloque de Claude Code y
-`g` el genérico; solo `Esc` la cierra. DAR PERMISO: `Tab` / `Shift+Tab` nivel,
-destinos, duración y sensibles · `←` `→` o `Espacio` cambian el nivel y la
-duración · en los destinos, escribir busca, `↑` `↓` `PgUp` `PgDn` mueven y
-`Espacio` marca · `Espacio` alterna «sensibles» · `↵` dar · `Esc` cancelar.
+CONFIGURAR UN AGENTE (`c`): `Tab` cambia de campo (para qué cliente y nombre) ·
+`←` `→` o `Espacio` eligen Claude Code u otro cliente MCP · `↵` (y `c`, fuera
+del campo del nombre) copia el bloque · `Esc` cierra. MODO PARA AGENTES (`m`): `Tab` / `Shift+Tab` modo,
+destinos, duración (y PREPARADO, con *libre*) · `←` `→` o `Espacio` cambian el
+modo y la duración · en los destinos, escribir busca, `↑` `↓` `PgUp` `PgDn`
+mueven y `Espacio` marca · `↵` da el modo; con *libre*, `↵` prepara · en
+PREPARADO, `↑` `↓` mueven y `Espacio` marca o desmarca un host · `Ctrl+K` abre la
+vía libre (solo con lo preparado a la vista) · `Esc` cancela. Abierto desde el
+panel de la pestaña, el destino es el host y no se cambia, y `x` quita su modo
+propio. ACEPTAR LA VÍA LIBRE (`a`): `←` `→` otro host suspendido · `↑` `↓`
+desplazar · `Ctrl+K` aceptar · `Esc` cerrar. FIN DE LA VÍA LIBRE: `↑` `↓`
+elegir · `↵` abrir la ruta en Archivos · `r` volver a comprobar un host «sin
+comprobar» · `Esc` cerrar.
 
-Aprobar una petición de agente (`↵` en PETICIONES): `Ctrl+K` aprobar, la única
-tecla que aprueba (`↵` no) · `x` rechazar, con un motivo opcional que recibe el
-agente (`↵` rechaza, `Esc` vuelve sin rechazar) · `↑` `↓` `PgUp` `PgDn`
-desplazar la orden o el diff · si hace falta la contraseña de sudo, `Tab` pasa
-al campo y `↵` la comprueba · `Esc` la deja pendiente. Si la petición ya
+Aprobar una petición de agente (`↵` en PETICIONES, o en el panel de la
+pestaña): `Ctrl+K` aprobar, la única tecla que aprueba (`↵` no) · `x` rechazar,
+con un motivo opcional que recibe el agente (`↵` rechaza, `Esc` vuelve sin
+rechazar) · `↑` `↓` `PgUp` `PgDn` desplazar la orden o el diff (en el panel,
+`PgUp` `PgDn`) · si hace falta la contraseña de sudo, `Tab` pasa al campo (la
+contraseña va con la aprobación; si la petición delibera, `↵` abre la
+deliberación) · con vía libre, `←` `→` o `Espacio` eligen «solo esta orden» o
+«hasta que acabe la ventana» · `Esc` la deja pendiente. Si la petición ya
 deliberaba (snippet crítico, acción que deja algo parado, o cualquier petición
-o snippet en un host con verificaciones), en lugar de ese diálogo sale la
-deliberación MAGI. Si la petición deja de estar pendiente con la contraseña o el
-motivo a medias, el diálogo queda abierto como «YA NO PENDIENTE» (no aprueba ni
-rechaza y lo escrito se descarta): `Esc`, `↵` o `Ctrl+K` lo cierran. Tras un
-cierre automático que no pediste, durante 1,5 s las letras, `↵`, `Esc`, `⌫`,
-`Del`, `⇥` y el pegado no llegan a los atajos de la vista (las flechas, las
-teclas de función y `Ctrl` pasan). Lo que vio el agente (`↵` en ACTIVIDAD): `↑`
-`↓` `PgUp` `PgDn` desplazar · `Esc` cerrar.
+en un host con verificaciones), en lugar de ese diálogo sale la deliberación
+MAGI. Si la petición deja de estar pendiente con la contraseña o el motivo a
+medias, el diálogo queda abierto como «YA NO PENDIENTE» (no aprueba ni rechaza y
+lo escrito se descarta): `Esc`, `↵` o `Ctrl+K` lo cierran. Tras un cierre
+automático que no pediste, durante 1,5 s las letras, `↵`, `Esc`, `⌫`, `Del`,
+`⇥` y el pegado no llegan a los atajos de la vista (las flechas, las teclas de
+función y `Ctrl` pasan). Lo que vio el agente (`↵` en ACTIVIDAD): `↑` `↓`
+`PgUp` `PgDn` desplazar · `Esc` cerrar.
+
+Panel de agentes de la pestaña (`prefijo k`, en la Sesión; nunca se abre solo):
+`↑` `↓` elegir la fila (una petición, una del resumen de la vía libre o una de
+lo último) · `PgUp` `PgDn` `Inicio` `Fin` desplazar la petición elegida ·
+`Ctrl+K` aprobar lo que se ha visto entero · `x` rechazar con motivo · `⇥` la
+contraseña · `←` `→` `Espacio` «solo esta orden / hasta que acabe la ventana» ·
+`↵` abrir la petición, ver lo que vio el agente o abrir una ruta del resumen en
+Archivos · `r` volver a comprobar un host «sin comprobar» · `m` cambiar el modo
+del host · `t` terminar su vía libre (sin confirmar) · `s` olvidar su sudo · `a`
+aceptar el host suspendido · `Esc`, `q` o `prefijo k` cerrar. Mientras está
+abierto, ninguna tecla, pegado ni clic llega al terminal.
 
 Deliberación: `Ctrl+K` ejecutar (solo con consenso o forzada) · `f` forzar con
 motivo · `↑` `↓` recorrer hosts · `v` enseñar la orden, el diff o el comando de

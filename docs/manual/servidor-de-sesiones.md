@@ -50,7 +50,9 @@ un socket Unix en `$XDG_RUNTIME_DIR/magi/servidor.sock` (macOS:
   `magi servidor estado` la cuenta (`· agentes N`), `magi servidor parar` pregunta
   antes si hay alguna (`--si` no pregunta; se cancelan) y, tras actualizar MAGI,
   un servidor anterior con trabajo de agentes no se sustituye sin preguntar,
-  como con las sesiones. El protocolo entre el servidor y las ventanas es el 11.
+  como con las sesiones. Lo mismo vale para una vía libre con actividad: el
+  servidor sigue vivo hasta cerrarla con su resumen. El protocolo entre el
+  servidor y las ventanas es el 12.
   Si el servidor se reinicia o muere, las peticiones pendientes y en curso se
   pierden y el agente recibe `peticion_desconocida` al preguntar por ellas;
   `magi mcp` vuelve a conectar (y arranca el servidor si hace falta) en su

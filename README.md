@@ -77,8 +77,9 @@ El [manual](docs/manual/README.md) cuenta cada parte con detalle:
 - [Escritorio remoto](docs/manual/escritorio-remoto.md) y
   [servicios, contenedores y logs](docs/manual/servicios.md)
 - [Agentes de IA](docs/manual/agentes.md): una puerta para que Claude Code y
-  otros agentes usen tus hosts, con permisos que caducan, aprobación en MAGI y
-  sin ver nunca una credencial
+  otros agentes usen tus hosts, con modos que caducan (*mirar*, *con
+  aprobación* o una vía libre con plazo), aprobación en MAGI (también desde la
+  pestaña del host) y sin ver nunca una credencial
 - [App Android](docs/manual/app-android.md) y [Termux](docs/manual/termux.md)
 - [Atajos](docs/manual/atajos.md), [`Include` de `~/.ssh/config`](docs/manual/ssh-config.md)
   y [seguridad](docs/manual/seguridad.md)

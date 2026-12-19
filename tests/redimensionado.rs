@@ -65,6 +65,9 @@ mod vistas_s;
 // Fase 18b: la barra con la vía libre y FIN DE LA VÍA LIBRE.
 #[path = "redimensionado/vistas_t.rs"]
 mod vistas_t;
+// Fase 18b: el panel de agentes de la pestaña y MODO con el destino fijo.
+#[path = "redimensionado/vistas_u.rs"]
+mod vistas_u;
 
 #[path = "redimensionado/remoto.rs"]
 mod remoto;

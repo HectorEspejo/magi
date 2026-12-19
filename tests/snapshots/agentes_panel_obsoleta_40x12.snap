@@ -1,0 +1,15 @@
+---
+source: tests/redimensionado/vistas_r.rs
+---
+ MAGI · SESIÓN ──────────────── web-01 ─
+▸┌ AGENTES · web-01 ── libre · 42 min ┐
+▸│ PENDIENTE · nada que aprobar · 1/2 │─
+█│ YA NO PENDIENTE · claude ·         │
+ │ ejecutar                           │
+ │ web-01 · libre · sudo sí · 120 s   │
+ │ Ya no está pendiente: el agente la │
+ │ canceló, caducó, la cortaron o la  │
+ │ resolvió otra ventana.             │
+ │ ↑↓ elegir · Esc volver             │
+ └────────────────────────────────────┘
+ la petición de claude en w…  LIBRE 42m

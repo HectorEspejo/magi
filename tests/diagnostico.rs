@@ -3307,10 +3307,10 @@ fn si_no_se_puede_leer_la_base_el_bloque_dice_sin_datos() {
     let (datos, _temporal) = datos_con_base_danada(|_| {}, ResultadoBaseDatos::Version(12));
     comprobar_sin_datos(
         &datos,
-        "magi.db es de la versión 12, anterior a la Fase 18b: MAGI la migrará al abrirse",
+        "magi.db es de la versión 12, de un MAGI anterior: la migrará al abrirse",
     );
     let (datos, _temporal) = datos_con_base_danada(|_| {}, ResultadoBaseDatos::Version(11));
-    comprobar_sin_datos(&datos, "anterior a la Fase 18b");
+    comprobar_sin_datos(&datos, "de un MAGI anterior: la migrará al abrirse");
     let (datos, _temporal) =
         datos_con_base_danada(|_| {}, ResultadoBaseDatos::Error("x".to_string()));
     comprobar_sin_datos(&datos, "no se pudo leer magi.db");

@@ -48,7 +48,7 @@ use crate::app::ficha_agentes::texto_de_restante;
 use crate::app::persistentes::hace;
 use crate::app::App;
 use crate::tema::Tema;
-use crate::ui::agentes::fin_libre;
+use crate::ui::agentes::{fin_libre, glifo_de_estado, palabra_de_estado};
 use crate::ui::agentes_aprobacion::{self, sanear_linea, Incrustado};
 use crate::ui::centrar;
 use crate::ui::dialogos::{atajo, envolver, linea_ascii, medidas};
@@ -455,44 +455,6 @@ fn fila_de_peticion(
     a_tema(fila_con_derecha(izquierda, derecha, ancho, ascii), tema)
 }
 
-/// El glifo de un estado de la actividad y su color (`✓` es `ok` en ASCII,
-/// como en PREPARADO; los demás los degrada `texto_ascii`).
-fn glifo_de_estado(estado: EstadoPeticion, tema: &Tema) -> (&'static str, Color) {
-    match estado {
-        EstadoPeticion::Hecha => (crate::ui::tecla(tema, "✓", "ok"), tema.paleta.correcto),
-        EstadoPeticion::Pendiente => ("⚠", tema.paleta.acento),
-        EstadoPeticion::EnCurso => ("…", tema.paleta.acento),
-        EstadoPeticion::Denegada
-        | EstadoPeticion::Rechazada
-        | EstadoPeticion::Caducada
-        | EstadoPeticion::Cancelada
-        | EstadoPeticion::Cortada
-        | EstadoPeticion::Fallida => ("✕", tema.paleta.critico),
-    }
-}
-
-/// Lo que dice una fila de ÚLTIMO de su estado, como ACTIVIDAD en la vista: lo
-/// que mandó el servidor («0», «3,1 KiB»…) y, si no mandó nada, la palabra.
-fn palabra_de_estado(fila: &InfoActividadAgente) -> String {
-    let palabra = match fila.estado {
-        EstadoPeticion::Hecha => "hecha",
-        EstadoPeticion::Pendiente => "pendiente",
-        EstadoPeticion::EnCurso => "en curso",
-        EstadoPeticion::Denegada => "denegada",
-        EstadoPeticion::Rechazada => "rechazada",
-        EstadoPeticion::Caducada => "caducada",
-        EstadoPeticion::Cancelada => "cancelada",
-        EstadoPeticion::Cortada => "cortada",
-        EstadoPeticion::Fallida => "fallida",
-    };
-    let resumen = fila.resumen.trim();
-    match fila.estado {
-        EstadoPeticion::Pendiente | EstadoPeticion::EnCurso => palabra.to_string(),
-        _ if resumen.is_empty() => palabra.to_string(),
-        _ => resumen.to_string(),
-    }
-}
-
 /// «14:02» en la hora de este equipo.
 fn hora_corta(epoca: i64) -> String {
     chrono::DateTime::from_timestamp(epoca, 0)
@@ -558,6 +520,13 @@ fn fila_de_ultimo(
     ));
     izquierda.push(Span::styled(sanear_linea(&fila.objetivo, ascii), texto));
     let (glifo, color) = glifo_de_estado(fila.estado, tema);
+    // En ASCII, `✓` es `ok`, como en PREPARADO (en ACTIVIDAD, `texto_ascii` lo
+    // deja en `+`); los demás los degrada `texto_ascii`.
+    let glifo = if fila.estado == EstadoPeticion::Hecha {
+        crate::ui::tecla(tema, glifo, "ok")
+    } else {
+        glifo
+    };
     let mut derecha = vec![Span::styled(
         format!("{glifo} {}", sanear_linea(&palabra_de_estado(fila), ascii)),
         estilo(color),
@@ -1085,14 +1054,26 @@ pub(crate) fn pintar_con(
         ancho_titulos,
         ascii,
     );
-    let derecha = disposicion::adaptar(&texto_modo, ascii);
+    // Si el modo con lo que queda no cabe junto al título (a 40 columnas,
+    // «con aprobación · 8 h»), al menos el modo: la cabecera no lo repite.
+    let cabe = |derecha: &str| {
+        columnas(&titulo) + 2 + columnas(derecha) + 2 < usize::from(recta.width.saturating_sub(2))
+    };
+    let mut derecha = disposicion::adaptar(&texto_modo, ascii);
+    if !cabe(&derecha) {
+        let corto = datos
+            .cabecera
+            .modo
+            .map_or("sin modo", |modo| modo.para_persona());
+        derecha = disposicion::adaptar(corto, ascii);
+    }
     let mut bloque = Block::default()
         .borders(Borders::ALL)
         .border_set(tema.bordes())
         .border_style(estilo(color))
         .title(Span::styled(format!(" {titulo} "), negrita(color)));
     // « titulo » y « derecha » con al menos una raya entre los dos.
-    if columnas(&titulo) + 2 + columnas(&derecha) + 2 < usize::from(recta.width.saturating_sub(2)) {
+    if cabe(&derecha) {
         bloque = bloque.title(
             Line::from(Span::styled(
                 format!(" {derecha} "),

@@ -13,6 +13,8 @@ El prefijo (por defecto `Ctrl+]`) manda:
 | `prefijo 1-9` | ir a la pestaña N |
 | `prefijo n` / `prefijo p` | pestaña siguiente / anterior |
 | `prefijo l` | lista de sesiones |
+| `prefijo a` | vista Agentes (agentes de IA) |
+| `prefijo k` | [panel de agentes](#agentes-de-ia-en-la-pestaña) del host de la pestaña |
 | `prefijo c` | nueva sesión (paleta filtrada a hosts) |
 | `prefijo N` | nueva [sesión persistente](sesiones-persistentes.md#sesiones-persistentes) (diálogo) |
 | `prefijo x` | cerrar la pestaña (confirma) |
@@ -181,6 +183,45 @@ un host quiere copiar, la barra avisa «<host> quiere copiar al portapapeles ·
 han pasado 60 s. Leer el portapapeles, nunca. Al salir, al ceder la terminal
 (visor, paginador) y tras un pánico, MAGI deja el terminal exterior como
 estaba.
+
+Con un diálogo, la paleta, la ayuda, una deliberación o el panel de agentes
+encima del terminal, el ratón no llega al remoto: ni clics, ni rueda, ni cambio
+de panel. Lo que está encima es lo que se usa.
+
+### Agentes de IA en la pestaña
+
+Desde la 1.7.0, lo que un [agente de IA](agentes.md#agentes-de-ia) pide en el
+host de una pestaña se aprueba sin salir del terminal, con el mismo patrón que
+el portapapeles del remoto: un aviso en la barra y una tecla con el prefijo.
+**Nada que pida tu atención se abre solo encima de un terminal.**
+
+- **El aviso.** Si la petición es del host del panel enfocado (o de otro panel
+  visible), la barra dice el agente, la clase de petición y el host, nunca la
+  orden ni la ruta: «⚠ claude pide sudo en web-01 · ^] k», o «⚠ claude pide
+  escribir en db-01 (otro panel) · ^] k». No coge el teclado: lo que escribes
+  sigue yendo al host. Las peticiones de hosts que no se ven dicen `^] a` (la
+  vista Agentes). Lo mismo con una vía libre que está a punto de acabar, que
+  acabó (con su resumen) o que quedó suspendida en ese host.
+- **El panel.** `prefijo k` abre, encima del terminal, el panel de agentes del
+  host de la pestaña (o el del aviso, si es de otro panel visible): el modo del
+  host y lo que le queda, el sudo de su vía libre, sus peticiones con la elegida
+  entera (con la contraseña de sudo si hace falta), el resumen de su vía libre si
+  acabó y lo último que hizo el agente. `Ctrl+K` aprueba, `x` rechaza, `m`
+  cambia el modo del host, `t` termina su vía libre, `s` olvida su sudo y `a`
+  acepta el host si la vía está suspendida. Se cierra con `Esc`, `q` o `prefijo
+  k`. En una pestaña de escritorio remoto, `prefijo k` dice que los escritorios
+  no tienen agentes. Por debajo de 60 columnas enseña un bloque cada vez.
+- **Nada se cuela.** Mientras el panel está abierto, todas las teclas (también
+  el prefijo seguido de otra tecla), el pegado y el ratón son suyos: nada llega
+  al remoto, tampoco la tecla que lo cierra. No se cierra solo: si la petición
+  deja de estar pendiente mientras escribes la contraseña o un motivo, se queda
+  en rojo («YA NO PENDIENTE») hasta que lo cierras, y lo escrito se descarta.
+- El resumen de una vía libre que acaba y lo que vio un agente no se abren
+  solos sobre el terminal: el resumen espera en la barra (`^] k`), y fuera de la
+  Sesión sale como diálogo.
+
+Las teclas y las reglas del panel, con detalle, están en [El panel de agentes de
+la pestaña](agentes.md#el-panel-de-agentes-de-la-pestaña).
 
 ### Configuración
 

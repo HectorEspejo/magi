@@ -965,7 +965,13 @@ impl App {
                 drop(elegida);
                 return self.cerrar_panel(panel);
             }
-            Siguiente::Cerrar => panel.cargar_al_elegir = false,
+            // Se suelta la elegida obsoleta (↵ o Ctrl+K sobre «YA NO
+            // PENDIENTE»): ese cierre no lo pidió la persona, que tecleaba la
+            // contraseña o el motivo; la guarda se traga lo que siga.
+            Siguiente::Cerrar => {
+                panel.cargar_al_elegir = false;
+                panel.guarda.armar(Instant::now());
+            }
         }
         Some(panel)
     }
@@ -2172,6 +2178,17 @@ mod pruebas {
             ventana.app.dialogo,
             Some(Dialogo::PanelAgentes(_))
         ));
+        // `↵` soltó la elegida obsoleta: un cierre que la persona no pidió,
+        // así que la guarda se traga también el `Esc` que llega enseguida.
+        assert!(ventana.panel().guarda.hasta.is_some(), "guarda armada");
+        ventana.tecla(KeyCode::Esc);
+        assert!(
+            ventana.app.panel_agentes().is_some(),
+            "la guarda se lo traga"
+        );
+        if let Some(Dialogo::PanelAgentes(panel)) = ventana.app.dialogo.as_mut() {
+            panel.guarda.hasta = Some(Instant::now() - Duration::from_millis(1));
+        }
         ventana.tecla(KeyCode::Esc);
         assert!(ventana.app.panel_agentes().is_none());
         let enviados = ventana.drenar();

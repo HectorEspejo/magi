@@ -34,8 +34,9 @@ leer secretos del llavero:
   de IA y su longitud (aviso desde 100 bytes y error si no cabe: el servidor
   arrancaría sin la puerta), la herramienta con la que MAGI avisa de una
   petición de un agente cuando no hay ninguna ventana abierta (`notify-send`,
-  `osascript` o `termux-notification`), las fichas de agente activas, los
-  permisos vigentes y los hosts con la etiqueta `sin-agentes`. Busca la
+  `osascript` o `termux-notification`), la clave de los agentes (prefijo, ruta y
+  permisos de `agentes.clave`), los modos vigentes, las vías libres y los hosts
+  con la etiqueta `sin-agentes`. Busca la
   herramienta de avisos en el `PATH` del proceso que ejecuta `magi
   diagnostico`, no en el del servidor, y si falta sale un aviso (con
   `[agentes] aviso_escritorio = "nunca"` no se comprueba). Si `magi.db` no se

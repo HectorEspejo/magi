@@ -1129,8 +1129,10 @@ fn bloque_actividad(marco: &mut Frame, area: Rect, app: &App, disp: &mut Disposi
     );
 }
 
-/// El glifo de un estado y su color.
-fn glifo_de_estado(estado: EstadoPeticion, tema: &Tema) -> (&'static str, Color) {
+/// El glifo de un estado y su color, para ACTIVIDAD (aquí) y para ÚLTIMO (el
+/// panel de agentes de la pestaña). En ASCII, `texto_ascii` degrada `✓` a `+`;
+/// el panel dice `ok`, como PREPARADO.
+pub(crate) fn glifo_de_estado(estado: EstadoPeticion, tema: &Tema) -> (&'static str, Color) {
     match estado {
         EstadoPeticion::Hecha => ("✓", tema.paleta.correcto),
         EstadoPeticion::Pendiente => ("⚠", tema.paleta.acento),
@@ -1144,9 +1146,10 @@ fn glifo_de_estado(estado: EstadoPeticion, tema: &Tema) -> (&'static str, Color)
     }
 }
 
-/// Lo que dice la fila de su estado: lo que mandó el servidor y, si no mandó
-/// nada, la palabra del estado.
-fn palabra_de_estado(fila: &InfoActividadAgente) -> String {
+/// Lo que dice una fila de ACTIVIDAD (o de ÚLTIMO, en el panel de agentes de la
+/// pestaña) de su estado: lo que mandó el servidor («0», «3,1 KiB»…) y, si no
+/// mandó nada, la palabra del estado.
+pub(crate) fn palabra_de_estado(fila: &InfoActividadAgente) -> String {
     let palabra = match fila.estado {
         EstadoPeticion::Hecha => "hecha",
         EstadoPeticion::Pendiente => "pendiente",

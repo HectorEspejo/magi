@@ -1,0 +1,15 @@
+---
+source: tests/redimensionado/vistas_r.rs
+---
+ MAGI · SESIÓN ──────────────── web-01 ─
+▸┌ AGENTES · web-01 ──────── sin modo ┐
+▸│ sin modo: los agentes no lo ven    │─
+█│ FIN DE LA VÍA LIBRE · web-01 · 1/2 │
+ │ ▸ web-01 · 14 órdenes · 2 escritu… │
+ │     escribió  /etc/nginx/conf.d/a… │
+ │               /etc/fail2ban/jail.… │
+ │     acción    nginx.service · rei… │
+ │     ⚠ cambiado ~/.bashrc (conteni… │
+ │ ↑↓ elegir · m modo · Esc volver    │
+ └────────────────────────────────────┘
+ vía libre acabada · ⚠ 2 cambios · ^] k

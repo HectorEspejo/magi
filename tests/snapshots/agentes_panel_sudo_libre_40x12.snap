@@ -1,0 +1,15 @@
+---
+source: tests/redimensionado/vistas_r.rs
+---
+ MAGI · SESIÓN ──────────────── web-01 ─
+▸┌ AGENTES · web-01 ── libre · 42 min ┐
+▸│ PENDIENTE · 2 · 1/2                │─
+█│ web-01 · libre · sudo sí · 120 s   │
+ │   sudo -- apt install -y fail2ban  │
+ │                                    │
+ │                                    │
+ │ ( ) esta orden  (•) hasta el fin   │
+ │ Clave sudo [ •••••••••••••••• ]    │
+ │ ^K · x · ←→ · ⇥ · ↑↓ · m · t · Esc │
+ └────────────────────────────────────┘
+ ⚠ 3 peticiones · ^] k        LIBRE 42m
