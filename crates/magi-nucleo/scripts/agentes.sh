@@ -7,11 +7,14 @@
 # en la línea solo van ese arranque y los argumentos validados, nunca el script
 # (Dropbear limita su longitud, D357). Todo argumento se valida aquí y en Rust y
 # va siempre como argumento: nunca se interpola en una orden. En el host solo se
-# usa sh POSIX y, si existen, coreutils (timeout), systemctl, journalctl, docker,
-# podman y sudo, siempre por el nombre (el del PATH, nunca una ruta absoluta).
-# Las subórdenes que llaman a sudo («sudo_n», «sudo_validar», «ejecutar_sudo» y
-# «escribir») cambian antes de nada su PATH por el de las carpetas del sistema
-# (RUTA_SISTEMA, más abajo; Fase 18b, T166).
+# usa sh POSIX y, si existen, coreutils (timeout, stat, sha256sum…), awk,
+# systemctl, journalctl, docker, podman y sudo y, para la vía libre (Fase 18b),
+# setpriv o python3, shasum, readlink, crontab, atq, ps y getconf, siempre por
+# el nombre (el del PATH, nunca una ruta absoluta). Las subórdenes que llaman a
+# sudo o miran el sistema («sudo_n», «sudo_validar», «ejecutar_sudo»,
+# «escribir», «preparar_libre», «foto» y «foto_sudo») cambian antes de nada su
+# PATH por el de las carpetas del sistema (RUTA_SISTEMA, más abajo; Fase 18b,
+# T166), y «setpriv» y «python3» se buscan siempre ahí.
 #
 # Sin rangos de caracteres (de la «a» a la «z», del 0 al 9…): dependen del idioma
 # del host, y un canal exec no lo fija. Las listas van escritas carácter a
@@ -122,7 +125,72 @@
 #       arrancó; ese caso lo vigila MAGI (lee el destino por SFTP tras el corte y,
 #       si es el nuevo, anota la escritura en REGISTRO).
 #
-# La contraseña de sudo (solo «sudo_validar», «ejecutar_sudo» y «escribir»)
+# La vía libre (Fase 18b):
+#
+#   preparar_libre
+#       Lo que MAGI necesita saber de un host antes de abrirle la vía libre, sin
+#       cambiar nada (MAGI le da 10 s en total). Escribe, campos separados por
+#       un tabulador:
+#           MAGI-LIBRE  1  <época del host>
+#           root        si|no                  («id -u» es 0)
+#           grupos      <nombres>|-            (los de «id -Gn» que equivalen a
+#                                               root: docker, lxd, incus,
+#                                               libvirt y disk, separados por un
+#                                               espacio y en el orden del host)
+#           bloqueo     setpriv|python3|no     (si «setpriv --no-new-privs» deja
+#                                               NoNewPrivs a 1; si no, si python3
+#                                               -I -S puede ponerla con prctl)
+#           sudo        sin_clave|con_clave|no_permitido|sin_sudo|plazo|root
+#                                              («sudo -n true», con 5 s; un fallo
+#                                               que no se entiende cuenta como
+#                                               con_clave: sudo -n no vale)
+#           hash        sha256sum|shasum|no
+#           procesos    proc|ps|no             (de dónde saldrían los de la foto)
+#           FIN
+#       Sin FIN no vale: si no puede leer la hora, «id -u» o «id -Gn», sale con 1
+#       sin escribirlo (un fallo de lectura nunca se parece a «no hay»).
+#   foto <grupos> <inicio_epoca|->
+#       La foto de la vía libre de los <grupos> (letras de «ABCDF», en ese orden,
+#       sin repetir: A accesos, B arranque del shell, C tareas del usuario, D del
+#       sistema y F los procesos del usuario que empezaron en <inicio_epoca> o
+#       después, época del host; con F y «-», «Q no_disponible»). Tipo, tamaño,
+#       fecha y SHA-256 de una lista fija de entradas, NUNCA su contenido, con la
+#       gramática de src/agentes/foto.rs («MAGI-FOTO», «G», «E», «H», «R», «P»,
+#       «PN», «Q» y «FIN», campos separados por un tabulador y la ruta siempre la
+#       última; sin «FIN», la foto no vale). Topes: 400 entradas (las demás,
+#       «R»), 4 MiB por fichero para el SHA-256 (con «sha256sum» o «shasum», por
+#       lotes de un directorio con 10 s; sin ninguno, solo tamaño y fecha) y 200
+#       procesos.
+#       Un nombre con algo que no sea letra o cifra ASCII ni uno de «._+,@=:%~#-»
+#       es «raro» (x): se enseña con «?» en su lugar y no se le calcula el
+#       SHA-256 (así ninguna ruta lleva tabulador, salto, retorno ni «\» y dos
+#       rutas distintas nunca se escriben igual; si dos raros se escribirían
+#       igual, el segundo cuenta como sin mirar). MAGI le da 15 s.
+#   foto_sudo
+#       La foto del grupo E (/etc/sudoers, /etc/sudoers.d a un nivel,
+#       /root/.ssh/authorized_keys y el fichero del crontab de root, sea cual sea
+#       su carpeta), con sudo, ORDEN A ORDEN (nunca «sudo sh») y la contraseña
+#       como «sudo_validar» (la prueba UNA vez con «sudo -S -p '' -v»). Ni el
+#       contenido del crontab de root ni el de ningún fichero pasa por un proceso
+#       del usuario: solo nombres, «stat» y SHA-256 calculados con sudo. Si sudo
+#       no deja, escribe «G E no_disponible <motivo>» (pide_clave, rechazada,
+#       no_permitido, sin_sudo, plazo, fallo o sin_stat) y su «FIN», y sale con
+#       0. Tope de 100 entradas.
+#   ejecutar_libre <plazo_seg> <bloqueo> <orden>
+#       Una orden libre de la vía libre: como «ejecutar» (plazo de 1 a 1200 s,
+#       orden de 16384 caracteres como mucho, vigilante si no hay «timeout»),
+#       pero con el shell de acceso del usuario ($SHELL si es una ruta absoluta
+#       ejecutable; si no, sh) y, con <bloqueo> «setpriv» o «python3», con la
+#       bandera «no new privileges» puesta POR FUERA de todo (de «timeout», del
+#       shell y de la orden): ni sudo, ni su, ni nada con setuid o capacidades
+#       gana privilegios. «setpriv» y «python3» se buscan en RUTA_SISTEMA (nunca
+#       en el PATH del usuario) y python3 va con -I -S. Antes de nada comprueba
+#       que el bloqueo pedido sigue funcionando: si no, escribe «MAGI-BLOQUEO
+#       90» (ella sola) en la salida de error y sale con 90 sin ejecutar nada.
+#       Con «no» (aceptado sin bloqueo al abrir la vía libre), como «ejecutar».
+#
+# La contraseña de sudo (solo «sudo_validar», «ejecutar_sudo», «escribir» y
+# «foto_sudo»)
 # -------------------------------------------------------------------------
 # Un agente no es de fiar y cualquier otro proceso del mismo usuario del host
 # puede leer una tubería abierta por un proceso normal (por /proc/<pid>/fd/0: el
@@ -179,13 +247,15 @@
 # destino cambió desde que MAGI lo leyó (su SHA-256 ya no es el del original, o
 # existe y no debía): nada se puso en su sitio; 88 (escribir) el directorio del
 # destino ya no es el real (un componente de la ruta es ahora un enlace) o el
-# destino es un enlace: nada se puso en su sitio; 91 (ejecutar_linux) el host no
-# es Linux, o no se pudo saber: no se ejecutó nada; 124 una comprobación previa
-# pasó su plazo; 143 (las de sudo) el canal se cerró (MAGI cortó la petición o
-# pasó su plazo) y el script se paró sin seguir. Los de «ejecutar»,
-# «ejecutar_linux» y «ejecutar_sudo» son los de la orden (salvo el 91 de
-# «ejecutar_linux», que sale antes de ejecutarla, y el 81 y el 86 con su marca,
-# en «ejecutar_sudo»).
+# destino es un enlace: nada se puso en su sitio; 90 (ejecutar_libre, con su
+# marca «MAGI-BLOQUEO 90») el bloqueo pedido ya no está: no se ejecutó nada;
+# 91 (ejecutar_linux) el host no es Linux, o no se pudo saber: no se ejecutó
+# nada; 124 una comprobación previa pasó su plazo; 143 (las de sudo y las fotos)
+# el canal se cerró (MAGI cortó la petición o pasó su plazo) y el script se paró
+# sin seguir. Los de «ejecutar», «ejecutar_linux», «ejecutar_sudo» y
+# «ejecutar_libre» son los de la orden (salvo el 91 de «ejecutar_linux», que sale
+# antes de ejecutarla, el 81 y el 86 con su marca, en «ejecutar_sudo», y el 90
+# con su marca, en «ejecutar_libre»).
 #
 # Solo «permission denied» (o equivalente) es un problema de permisos: un motor
 # que no contesta, un plazo o un error raro nunca mandan a pedir permisos ni la
@@ -211,20 +281,19 @@ RUTA_SISTEMA=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 # script y este «read», menos tiempo hay para que otro proceso se cuele en la
 # lectura. Si escribir la marca falla, el canal ya se cerró: no se lee ni se hace
 # nada. CLAVE es una variable del shell (nunca exportada). Antes, el PATH del
-# sistema (arriba).
-#
-# CONTRATO-S2-T1: «foto_sudo» entra en la primera rama (marca y contraseña) y
-# «preparar_libre» y «foto», en la segunda (solo el PATH del sistema), con sus
-# subórdenes, su despacho y su línea en «uso» (diseño del Sprint 2, §3).
+# sistema (arriba). Las que no reciben contraseña pero llaman a «sudo -n» o miran
+# el sistema para la vía libre («sudo_n», «preparar_libre» y «foto») fijan solo
+# el PATH: un «stat», un «sha256sum» o un «id» falsos en ~/.local/bin no
+# falsean lo que dicen. «ejecutar_libre» no: la orden del agente usa su PATH.
 CLAVE=
 case "${1:-}" in
-    sudo_validar|ejecutar_sudo|escribir)
+    sudo_validar|ejecutar_sudo|escribir|foto_sudo)
         PATH=$RUTA_SISTEMA
         export PATH
         printf 'MAGI-LISTO\n' || exit 143
         IFS= read -r CLAVE || :
         ;;
-    sudo_n)
+    sudo_n|preparar_libre|foto)
         PATH=$RUTA_SISTEMA
         export PATH
         ;;
@@ -246,6 +315,8 @@ SALIDA_SIN_HASH=85
 # «ejecutar_sudo» con contraseña, con su número escrito dentro.
 SALIDA_CAMBIADO=87
 SALIDA_DESTINO_MOVIDO=88
+# El bloqueo de la vía libre ya no está (con su marca, «MAGI-BLOQUEO 90»).
+SALIDA_SIN_BLOQUEO=90
 # El de SALIDA_NO_ES_LINUX en src/servidor/puerta_exec.rs.
 SALIDA_NO_ES_LINUX=91
 SALIDA_PLAZO=124
@@ -255,10 +326,25 @@ SALIDA_PLAZO=124
 PLAZO_LECTURA=30
 PLAZO_COMPROBACION=10
 PLAZO_ORDEN_SUDO=30
+# La vía libre: «sudo -n true» al preparar; «crontab -l» y «atq» en la foto; cada
+# lote de SHA-256 de la foto (un directorio).
+PLAZO_SUDO_PREPARAR=5
+PLAZO_FOTO_ORDEN=5
+PLAZO_LOTE_SHA=10
 
-# Un salto de línea en una variable (no se escribe suelto en ningún argumento).
+# Topes de la foto (informe de la Fase 18b, §7.7): entradas de A a D juntas, del
+# grupo E, procesos y bytes de un fichero al que se calcula el SHA-256.
+TOPE_FOTO=400
+TOPE_FOTO_E=100
+TOPE_PROCESOS=200
+TOPE_SHA=4194304
+
+# Un salto de línea, un tabulador y un retorno en una variable (no se escriben
+# sueltos en ningún argumento).
 NL='
 '
+TAB=$(printf '\t')
+CR=$(printf '\r')
 
 rechazar() {
     printf 'uso: agentes.sh %s\n' "$1" >&2
@@ -266,7 +352,7 @@ rechazar() {
 }
 
 uso() {
-    rechazar 'ejecutar|ejecutar_linux|ejecutar_sudo|logs|sudo_n|sudo_validar|escribible|escribir [argumentos]'
+    rechazar 'ejecutar|ejecutar_linux|ejecutar_sudo|ejecutar_libre|logs|sudo_n|sudo_validar|escribible|escribir|preparar_libre|foto|foto_sudo [argumentos]'
 }
 
 # numero_valido <texto> <mínimo> <máximo>: solo dígitos, sin ceros a la
@@ -643,8 +729,10 @@ abandonar_ejecucion() {
 
 # Cómo se lanza la orden bajo el vigilante: «texto» (sh -c <orden>), «sudo_clave»
 # (un subshell con los tres pasos de sudo y la contraseña, ver más abajo), «sudo»
-# (sudo -n -- <orden> <argumentos>, sin contraseña) o «directo» (<orden>
-# <argumentos>, sin sudo: ya se es root).
+# (sudo -n -- <orden> <argumentos>, sin contraseña), «directo» (<orden>
+# <argumentos>, sin sudo: ya se es root) o, en la vía libre, «libre_setpriv»,
+# «libre_python3» y «libre_no» (el shell de acceso con la orden, con el bloqueo
+# por fuera; ver «ejecutar_libre»).
 MODO_ORDEN=texto
 
 # ejecutar_con_vigilante <plazo> <orden> [<argumento>…]: sin un timeout que
@@ -697,6 +785,16 @@ ejecutar_con_vigilante() {
             ;;
         directo)
             ( exec "$@" ) &
+            ;;
+        libre_setpriv)
+            # La vía libre: el bloqueo por fuera de todo (ver «ejecutar_libre»).
+            "$SETPRIV_LIBRE" --no-new-privs -- "$SHELL_LIBRE" -c "$1" &
+            ;;
+        libre_python3)
+            "$PYTHON_LIBRE" -I -S -c "$PY_NNP" "$SHELL_LIBRE" -c "$1" &
+            ;;
+        libre_no)
+            "$SHELL_LIBRE" -c "$1" &
             ;;
         *)
             sh -c "$1" &
@@ -1221,6 +1319,1212 @@ hacer_logs() {
     esac
 }
 
+# ------------------------------------------------- vía libre: el bloqueo
+
+# Lo que ejecuta «python3 -I -S -c» para poner la bandera «no new privileges»
+# (prctl PR_SET_NO_NEW_PRIVS, 38) y comprobarla (PR_GET_NO_NEW_PRIVS, 39) antes
+# de hacer «execvp» de lo que reciba como argumentos (sin argumentos sale con 0:
+# es la prueba de «preparar_libre»). Si no puede, escribe la marca del bloqueo y
+# sale con 90 sin ejecutar nada. Con -I -S no lee PYTHON*, ni el directorio de
+# trabajo, ni site, ni lo del usuario: un «ctypes» falso no se carga. Los
+# argumentos de prctl van como unsigned long: el núcleo rechaza los que deben
+# ser 0 si llevan basura.
+PY_NNP='import sys
+try:
+    import ctypes
+    u = ctypes.c_ulong
+    l = ctypes.CDLL(None, use_errno=True)
+    puesto = l.prctl(38, u(1), u(0), u(0), u(0)) == 0 and l.prctl(39, u(0), u(0), u(0), u(0)) == 1
+except Exception:
+    puesto = False
+if not puesto:
+    sys.stderr.write("MAGI-BLOQUEO 90\n")
+    sys.exit(90)
+a = sys.argv[1:]
+if not a:
+    sys.exit(0)
+import os
+try:
+    os.execvp(a[0], a)
+except OSError:
+    sys.exit(127)'
+
+# del_sistema <orden>: la ruta absoluta de <orden> en las carpetas del sistema
+# (RUTA_SISTEMA), nunca en el PATH del usuario: un «setpriv» o un «python3»
+# falsos en ~/.local/bin no pueden hacerse pasar por el bloqueo. Falla si no
+# está.
+del_sistema() {
+    ds_ruta=$(PATH=$RUTA_SISTEMA; command -v "$1" 2>/dev/null) || return 1
+    case "$ds_ruta" in
+        /*) printf '%s\n' "$ds_ruta" ;;
+        *) return 1 ;;
+    esac
+}
+
+# bloqueo_setpriv_vale <setpriv>: ¿deja «setpriv --no-new-privs» la bandera
+# puesta? Lo dice el núcleo, en /proc/self/status del proceso que lanza
+# (NoNewPrivs: 1), leído con el «cat» del sistema.
+bloqueo_setpriv_vale() {
+    bs_cat=$(del_sistema cat) || return 1
+    bs_estado=$(con_plazo "$PLAZO_COMPROBACION" "$1" --no-new-privs -- "$bs_cat" /proc/self/status 2>/dev/null </dev/null) || return 1
+    while IFS=$TAB read -r bs_clave bs_valor; do
+        if [ "$bs_clave" = NoNewPrivs: ]; then
+            [ "$bs_valor" = 1 ]
+            return
+        fi
+    done <<FIN_ESTADO
+$bs_estado
+FIN_ESTADO
+    return 1
+}
+
+# bloqueo_python3_vale <python3>: ¿puede python3 poner la bandera con prctl?
+bloqueo_python3_vale() {
+    con_plazo "$PLAZO_COMPROBACION" "$1" -I -S -c "$PY_NNP" </dev/null >/dev/null 2>&1
+}
+
+# La hora del host (segundos desde 1970), en EPOCA: «date +%s» y, si no, el
+# truco de awk con «srand» (POSIX). Falla si no hay forma de saberla.
+EPOCA=
+epoca_host() {
+    EPOCA=$(date +%s 2>/dev/null) || EPOCA=
+    epoca_valida "$EPOCA" && return 0
+    EPOCA=$(awk 'BEGIN { srand(); print srand() }' 2>/dev/null) || EPOCA=
+    epoca_valida "$EPOCA"
+}
+
+# Una época: solo cifras, sin ceros a la izquierda y de 2^40 como mucho.
+epoca_valida() {
+    case "$1" in
+        ''|*[!0123456789]*|0?*) return 1 ;;
+    esac
+    [ "${#1}" -le 13 ] && [ "$1" -le 1099511627776 ]
+}
+
+# Lo que la foto no puede leer y no es una ausencia (la hora, «id»): sale con 1
+# sin escribir «FIN».
+fallo_lectura() {
+    printf 'agentes.sh: %s\n' "$1" >&2
+    exit 1
+}
+
+# Con qué calcula el host los SHA-256 (CALC): «sha256sum», «shasum -a 256» o
+# «no». Se comprueba con el resumen de nada.
+SHA_VACIO=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+CALC=no
+detectar_calculadora() {
+    CALC=no
+    if command -v sha256sum >/dev/null 2>&1; then
+        case "$(printf '' | sha256sum 2>/dev/null)" in
+            "$SHA_VACIO"*)
+                CALC=sha256sum
+                return 0
+                ;;
+        esac
+    fi
+    if command -v shasum >/dev/null 2>&1; then
+        case "$(printf '' | shasum -a 256 2>/dev/null)" in
+            "$SHA_VACIO"*) CALC=shasum ;;
+        esac
+    fi
+    return 0
+}
+
+# BTIME: el arranque del host en época, de /proc/stat. Falla sin /proc.
+BTIME=
+btime_de_proc() {
+    BTIME=$(awk '$1 == "btime" { print $2; exit }' /proc/stat 2>/dev/null) || BTIME=
+    epoca_valida "$BTIME"
+}
+
+# preparar_libre: lo que MAGI necesita saber de un host para la vía libre, sin
+# cambiar nada (ver la cabecera). Sale con 1, sin «FIN», si no puede leer la
+# hora, el uid o los grupos: no saberlo no es «no es root».
+hacer_preparar_libre() {
+    epoca_host || fallo_lectura 'no se pudo leer la hora del host'
+    pl_uid=$(con_plazo "$PLAZO_COMPROBACION" id -u 2>/dev/null </dev/null) || pl_uid=
+    case "$pl_uid" in
+        ''|*[!0123456789]*) fallo_lectura 'no se pudo leer «id -u»' ;;
+    esac
+    pl_grupos=$(con_plazo "$PLAZO_COMPROBACION" id -Gn 2>/dev/null </dev/null) ||
+        fallo_lectura 'no se pudo leer «id -Gn»'
+    pl_root=no
+    if [ "$pl_uid" = 0 ]; then
+        pl_root=si
+    fi
+    # Los grupos que equivalen a root (GRUPOS_ROOT de puerta_libre.rs), por su
+    # nombre exacto y en el orden del host.
+    pl_lista=
+    set -f
+    for pl_grupo in $pl_grupos; do
+        case "$pl_grupo" in
+            docker|lxd|incus|libvirt|disk)
+                case " $pl_lista " in
+                    *" $pl_grupo "*) ;;
+                    *) pl_lista="${pl_lista:+$pl_lista }$pl_grupo" ;;
+                esac
+                ;;
+        esac
+    done
+    set +f
+    [ -n "$pl_lista" ] || pl_lista=-
+    # El bloqueo: setpriv y, si no, python3, los dos del sistema.
+    pl_bloqueo=no
+    if pl_ruta=$(del_sistema setpriv) && bloqueo_setpriv_vale "$pl_ruta"; then
+        pl_bloqueo=setpriv
+    elif pl_ruta=$(del_sistema python3) && bloqueo_python3_vale "$pl_ruta"; then
+        pl_bloqueo=python3
+    fi
+    # sudo: «sudo -n true», con su plazo y LC_ALL=C (solo para leer su mensaje).
+    if [ "$pl_uid" = 0 ]; then
+        pl_sudo=root
+    elif ! hay_sudo; then
+        pl_sudo=sin_sudo
+    else
+        pl_avisos=$( (
+            LC_ALL=C
+            export LC_ALL
+            con_plazo "$PLAZO_SUDO_PREPARAR" sudo -n -- true 2>&1 >/dev/null </dev/null
+        ))
+        pl_codigo=$?
+        case "$pl_codigo" in
+            0) pl_sudo=sin_clave ;;
+            124|137) pl_sudo=plazo ;;
+            *)
+                clasificar_fallo_sudo "$pl_avisos"
+                if [ "$FALLO_SUDO" = no_permitido ]; then
+                    pl_sudo=no_permitido
+                else
+                    # Pide contraseña, o un fallo que no se entiende: en los dos,
+                    # «sudo -n» no vale.
+                    pl_sudo=con_clave
+                fi
+                ;;
+        esac
+    fi
+    detectar_calculadora
+    if [ -r /proc/self/stat ] && btime_de_proc; then
+        pl_procesos=proc
+    elif con_plazo "$PLAZO_COMPROBACION" ps -A -o uid= -o pid= -o ppid= -o etime= -o args= </dev/null >/dev/null 2>&1; then
+        pl_procesos='ps'
+    else
+        pl_procesos=no
+    fi
+    printf 'MAGI-LIBRE\t1\t%s\nroot\t%s\ngrupos\t%s\nbloqueo\t%s\nsudo\t%s\nhash\t%s\nprocesos\t%s\nFIN\n' \
+        "$EPOCA" "$pl_root" "$pl_lista" "$pl_bloqueo" "$pl_sudo" "$CALC" "$pl_procesos" || exit 143
+    exit 0
+}
+
+# Lo que usa «ejecutar_libre»: setpriv o python3 (rutas absolutas de
+# RUTA_SISTEMA) y el shell de acceso.
+SETPRIV_LIBRE=
+PYTHON_LIBRE=
+SHELL_LIBRE='sh'
+
+# sin_bloqueo: el bloqueo pedido no está o no funciona: la marca, ella sola, en
+# la salida de error, y 90, sin ejecutar nada.
+sin_bloqueo() {
+    printf 'MAGI-BLOQUEO 90\n' >&2
+    exit "$SALIDA_SIN_BLOQUEO"
+}
+
+# ejecutar_libre <plazo> <bloqueo> <orden>: una orden libre de la vía libre (ver
+# la cabecera). El bloqueo va POR FUERA de «timeout» y del shell: un «timeout»
+# falso en ~/.local/bin ya corre con la bandera puesta. Sin «timeout» que sirva,
+# el vigilante de «ejecutar» con el mismo bloqueo.
+hacer_ejecutar_libre() {
+    numero_valido "$1" 1 1200 || rechazar 'ejecutar_libre <plazo de 1 a 1200 s> <setpriv|python3|no> <orden>'
+    case "$2" in
+        setpriv|python3|no) ;;
+        *) rechazar 'ejecutar_libre <plazo de 1 a 1200 s> <setpriv|python3|no> <orden>' ;;
+    esac
+    [ -n "$3" ] || rechazar 'ejecutar_libre <plazo de 1 a 1200 s> <setpriv|python3|no> <orden>'
+    [ "${#3}" -le 16384 ] || rechazar 'orden de hasta 16384 caracteres'
+    # El shell de acceso del usuario (el que daría una sesión SSH), si es una
+    # ruta absoluta ejecutable; si no, sh.
+    case "${SHELL:-}" in
+        /*)
+            if [ -f "$SHELL" ] && [ -x "$SHELL" ]; then
+                SHELL_LIBRE=$SHELL
+            fi
+            ;;
+    esac
+    # Antes de nada, que el bloqueo pedido siga ahí y funcione.
+    case "$2" in
+        setpriv)
+            SETPRIV_LIBRE=$(del_sistema setpriv) || sin_bloqueo
+            bloqueo_setpriv_vale "$SETPRIV_LIBRE" || sin_bloqueo
+            ;;
+        python3)
+            PYTHON_LIBRE=$(del_sistema python3) || sin_bloqueo
+            bloqueo_python3_vale "$PYTHON_LIBRE" || sin_bloqueo
+            ;;
+    esac
+    case "$TIMEOUT:$2" in
+        con_kill:setpriv) exec "$SETPRIV_LIBRE" --no-new-privs -- timeout -k 2 "$1" "$SHELL_LIBRE" -c "$3" ;;
+        simple:setpriv) exec "$SETPRIV_LIBRE" --no-new-privs -- timeout "$1" "$SHELL_LIBRE" -c "$3" ;;
+        con_kill:python3) exec "$PYTHON_LIBRE" -I -S -c "$PY_NNP" timeout -k 2 "$1" "$SHELL_LIBRE" -c "$3" ;;
+        simple:python3) exec "$PYTHON_LIBRE" -I -S -c "$PY_NNP" timeout "$1" "$SHELL_LIBRE" -c "$3" ;;
+        con_kill:no) exec timeout -k 2 "$1" "$SHELL_LIBRE" -c "$3" ;;
+        simple:no) exec timeout "$1" "$SHELL_LIBRE" -c "$3" ;;
+        *)
+            MODO_ORDEN=libre_$2
+            ejecutar_con_vigilante "$1" "$3"
+            ;;
+    esac
+}
+
+# --------------------------------------------------- vía libre: la foto
+
+# Los caracteres de un nombre «normal» de la foto (escritos uno a uno: sin
+# rangos, R159). Un nombre con cualquier otro (también «?», «\», «/», espacios,
+# tabuladores, saltos, retornos o letras fuera de ASCII) es «raro».
+NORMALES='abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._+,@=:%~#-'
+TILDE='~'
+
+# El estado de una foto en curso.
+FOTO_GRUPO=
+FOTO_TOPE=$TOPE_FOTO
+FOTO_CONTADOR=0
+FOTO_SIN_MIRAR=0
+FOTO_RAROS=$NL
+FOTO_COLA=
+HOME_FOTO=
+STAT=no
+LEER_ENLACE=no
+TMPF=
+LOTE_DIR=
+LOTE_VIS=
+LOTE=
+LOTE_ENLACES=
+VIS=
+ST_TIPO=
+ST_TAM=
+ST_FECHA=
+
+# limpiar_foto: al salir por la vía que sea, el temporal propio fuera y la
+# contraseña (si la hubo) olvidada.
+limpiar_foto() {
+    case "$TMPF" in
+        /?*) rm -rf -- "$TMPF" ;;
+    esac
+    unset CLAVE
+    return 0
+}
+
+# preparar_foto: lo común de «foto» y «foto_sudo»: la hora (sin ella, sale con
+# 1), la calculadora, cómo se lee «stat» (GNU y BusyBox con -c, BSD con -f, o
+# solo «test» y «wc»), si hay «readlink», el HOME y un directorio temporal
+# propio (de «mktemp -d», 700) que se borra al salir.
+preparar_foto() {
+    epoca_host || fallo_lectura 'no se pudo leer la hora del host'
+    detectar_calculadora
+    if stat -c '%f %s %Y' -- / >/dev/null 2>&1; then
+        STAT=gnu
+    elif stat -f '%p %z %m' -- / >/dev/null 2>&1; then
+        STAT=bsd
+    fi
+    if command -v readlink >/dev/null 2>&1; then
+        LEER_ENLACE=si
+    fi
+    hogar_de_la_foto
+    trap limpiar_foto EXIT
+    trap 'exit 143' HUP INT TERM PIPE
+    TMPF=$(mktemp -d 2>/dev/null) || TMPF=
+    case "$TMPF" in
+        /?*) ;;
+        *) TMPF= ;;
+    esac
+}
+
+# hogar_de_la_foto: el HOME, sin barras al final, en HOME_FOTO, si es una ruta
+# absoluta (no «/»), sin tabuladores, saltos ni retornos y un directorio; si no,
+# HOME_FOTO queda vacío y los grupos A, B y C salen «no_disponible».
+hogar_de_la_foto() {
+    hf_ruta=${HOME:-}
+    while :; do
+        case "$hf_ruta" in
+            /) break ;;
+            */) hf_ruta=${hf_ruta%/} ;;
+            *) break ;;
+        esac
+    done
+    case "$hf_ruta" in
+        /|*"$TAB"*|*"$NL"*|*"$CR"*) return 0 ;;
+        /*) ;;
+        *) return 0 ;;
+    esac
+    [ -d "$hf_ruta" ] || return 0
+    HOME_FOTO=$hf_ruta
+}
+
+# calcular_visible <ruta real>: cómo va en la foto, en VIS: lo del hogar como
+# «~/…» (se compara igual aunque cambie el HOME, y REGISTRO no lleva
+# /home/usuario); lo demás, tal cual.
+calcular_visible() {
+    VIS=$1
+    [ -n "$HOME_FOTO" ] || return 0
+    case "$1" in
+        "$HOME_FOTO") VIS=$TILDE ;;
+        "$HOME_FOTO"/*) VIS="$TILDE/${1#"$HOME_FOTO"/}" ;;
+    esac
+}
+
+# escribir_e <tipo> <tamaño> <fecha> <ruta visible>: la línea «E» de una entrada
+# del grupo en curso. Si el canal ya se cerró, sale.
+escribir_e() {
+    printf 'E\t%s\t%s\t%s\t%s\t%s\n' "$FOTO_GRUPO" "$1" "$2" "$3" "$4" || exit 143
+    FOTO_CONTADOR=$((FOTO_CONTADOR + 1))
+}
+
+# hay_cupo: ¿cabe otra entrada en el tope? Si no, cuenta una más sin mirar.
+hay_cupo() {
+    [ "$FOTO_CONTADOR" -lt "$FOTO_TOPE" ] && return 0
+    FOTO_SIN_MIRAR=$((FOTO_SIN_MIRAR + 1))
+    return 1
+}
+
+# tipo_de_stat <modo> <tamaño> <fecha>: lo que dio «stat» de una entrada (el modo
+# en hexadecimal con GNU y BusyBox, en octal con BSD), en ST_TIPO (f d l o),
+# ST_TAM y ST_FECHA («-» si no es una época). Falla si no se entiende.
+tipo_de_stat() {
+    case "$STAT" in
+        gnu)
+            case "$1" in
+                ''|*[!0123456789abcdefABCDEF]*) return 1 ;;
+            esac
+            [ "${#1}" -le 8 ] || return 1
+            ts_bits=$((0x$1 & 61440))
+            ;;
+        bsd)
+            case "$1" in
+                ''|*[!01234567]*) return 1 ;;
+            esac
+            [ "${#1}" -le 11 ] || return 1
+            ts_bits=$((0$1 & 61440))
+            ;;
+        *) return 1 ;;
+    esac
+    case "$2" in
+        ''|*[!0123456789]*) return 1 ;;
+    esac
+    [ "${#2}" -le 18 ] || return 1
+    ST_TAM=$2
+    ST_FECHA=-
+    if epoca_valida "$3"; then
+        ST_FECHA=$3
+    fi
+    case "$ts_bits" in
+        32768) ST_TIPO=f ;;
+        16384) ST_TIPO=d ;;
+        40960) ST_TIPO=l ;;
+        *) ST_TIPO=o ;;
+    esac
+}
+
+# leer_stat <ruta>: tipo, tamaño y fecha de la entrada, sin seguir enlaces (un
+# «stat» por entrada), en ST_TIPO, ST_TAM y ST_FECHA. Sin «stat», con «test» y
+# el tamaño de «wc -c» (sin fecha). Falla si no se pudo leer.
+leer_stat() {
+    case "$STAT" in
+        gnu) ls_datos=$(stat -c '%f %s %Y' -- "$1" 2>/dev/null) || return 1 ;;
+        bsd) ls_datos=$(stat -f '%p %z %m' -- "$1" 2>/dev/null) || return 1 ;;
+        *)
+            leer_stat_sin_stat "$1"
+            return
+            ;;
+    esac
+    set -f
+    # shellcheck disable=SC2086
+    set -- $ls_datos
+    set +f
+    [ "$#" -eq 3 ] || return 1
+    tipo_de_stat "$1" "$2" "$3"
+}
+
+leer_stat_sin_stat() {
+    ST_TAM=-
+    ST_FECHA=-
+    if [ -L "$1" ]; then
+        ST_TIPO=l
+    elif [ -d "$1" ]; then
+        ST_TIPO=d
+    elif [ -f "$1" ]; then
+        ST_TIPO=f
+        # Con «wc» abriendo el fichero bajo su plazo (si lo cambian por un FIFO
+        # entre medias, no se queda esperando).
+        sn_tam=$(con_plazo "$PLAZO_FOTO_ORDEN" wc -c -- "$1" 2>/dev/null </dev/null) || return 1
+        set -f
+        # shellcheck disable=SC2086
+        set -- $sn_tam
+        set +f
+        case "${1:-}" in
+            ''|*[!0123456789]*) return 1 ;;
+        esac
+        ST_TAM=$1
+    elif [ -e "$1" ]; then
+        ST_TIPO=o
+    else
+        return 1
+    fi
+}
+
+# encolar <niveles> <directorio real>: lo mira «vaciar_cola» al acabar el lote en
+# curso (sin recursión: las variables son globales).
+encolar() {
+    FOTO_COLA="$FOTO_COLA$1 $2$NL"
+}
+
+vaciar_cola() {
+    while [ -n "$FOTO_COLA" ]; do
+        vc_linea=${FOTO_COLA%%"$NL"*}
+        FOTO_COLA=${FOTO_COLA#*"$NL"}
+        vc_niveles=${vc_linea%% *}
+        listar "${vc_linea#* }" "$vc_niveles"
+    done
+}
+
+# listar <directorio real> <niveles>: sus entradas (también las ocultas: «.[!.]*»
+# y «..?*», sin rangos), con su lote de SHA-256.
+listar() {
+    l_niveles=$(($2 - 1))
+    lote_empezar "$1"
+    set -- "$1"/* "$1"/.[!.]* "$1"/..?*
+    for l_hijo do
+        # Un patrón sin nada que casar queda tal cual: no existe.
+        [ -e "$l_hijo" ] || [ -L "$l_hijo" ] || continue
+        entrada "$l_hijo" "$l_niveles"
+    done
+    lote_terminar
+}
+
+# entrada <ruta real> <niveles>: la línea «E» de una entrada si existe (lo que no
+# está no tiene línea) y cabe en el tope. Un fichero regular de 4 MiB como mucho
+# va al lote de SHA-256 de su directorio; un enlace, con el texto de «readlink»
+# al de los enlaces; un directorio de verdad (no un enlace) con <niveles> > 0, a
+# la cola. Un directorio que habría que mirar y no se puede leer sale «?» (no se
+# pudo leer), nunca vacío.
+entrada() {
+    e_real=$1
+    e_niveles=$2
+    [ -e "$e_real" ] || [ -L "$e_real" ] || return 0
+    if ! hay_cupo; then
+        # Lo de dentro también cuenta como sin mirar.
+        if [ "$e_niveles" -gt 0 ] && [ -d "$e_real" ] && [ ! -L "$e_real" ]; then
+            encolar "$e_niveles" "$e_real"
+        fi
+        return 0
+    fi
+    e_nombre=${e_real##*/}
+    calcular_visible "${e_real%/*}"
+    e_vis_dir=$VIS
+    case "$e_nombre" in
+        *[!$NORMALES]*)
+            entrada_rara
+            return 0
+            ;;
+    esac
+    e_vis="$e_vis_dir/$e_nombre"
+    if ! leer_stat "$e_real"; then
+        escribir_e '?' - - "$e_vis"
+        return 0
+    fi
+    case "$ST_TIPO" in
+        d)
+            if [ "$e_niveles" -gt 0 ] && { [ ! -r "$e_real" ] || [ ! -x "$e_real" ]; }; then
+                escribir_e '?' - - "$e_vis"
+                return 0
+            fi
+            escribir_e d - - "$e_vis"
+            if [ "$e_niveles" -gt 0 ]; then
+                encolar "$e_niveles" "$e_real"
+            fi
+            ;;
+        f)
+            escribir_e f "$ST_TAM" "$ST_FECHA" "$e_vis"
+            if [ "$CALC" != no ] && [ "$ST_TAM" != - ] && [ "$ST_TAM" -le "$TOPE_SHA" ]; then
+                LOTE="$LOTE./$e_nombre$NL"
+            fi
+            ;;
+        l)
+            escribir_e l "$ST_TAM" "$ST_FECHA" "$e_vis"
+            apuntar_enlace "$e_real" "$e_nombre"
+            ;;
+        *)
+            escribir_e o "$ST_TAM" "$ST_FECHA" "$e_vis"
+            ;;
+    esac
+}
+
+# entrada_rara: la de un nombre raro (e_real, e_nombre y e_vis_dir de «entrada»):
+# tipo «x», con «?» en lugar de cada carácter que no es normal, sin SHA-256 y sin
+# mirar dentro. Si otro raro del mismo directorio se escribiría igual, este
+# cuenta como sin mirar (una ruta no se repite nunca).
+entrada_rara() {
+    e_mostrado=$(printf '%s' "$e_nombre" | LC_ALL=C tr -c "$NORMALES" '?')
+    e_vis="$e_vis_dir/$e_mostrado"
+    case "$FOTO_RAROS" in
+        *"$NL$e_vis$NL"*)
+            FOTO_SIN_MIRAR=$((FOTO_SIN_MIRAR + 1))
+            return 0
+            ;;
+    esac
+    FOTO_RAROS="$FOTO_RAROS$e_vis$NL"
+    if ! leer_stat "$e_real"; then
+        escribir_e '?' - - "$e_vis"
+        return 0
+    fi
+    case "$ST_TIPO" in
+        f|l) escribir_e x "$ST_TAM" "$ST_FECHA" "$e_vis" ;;
+        *) escribir_e x - - "$e_vis" ;;
+    esac
+}
+
+# apuntar_enlace <ruta real> <nombre>: el texto del enlace («readlink»), en un
+# fichero del temporal propio con el nombre del enlace, para el lote de los
+# enlaces de su directorio. Sin «readlink» ni temporal, el enlace se compara solo
+# por tamaño y fecha.
+apuntar_enlace() {
+    [ "$CALC" != no ] && [ "$LEER_ENLACE" = si ] && [ -n "$TMPF" ] || return 0
+    ae_destino=$(readlink -- "$1" 2>/dev/null) || return 0
+    [ -d "$TMPF/e" ] || mkdir -- "$TMPF/e" 2>/dev/null || return 0
+    printf '%s' "$ae_destino" >"$TMPF/e/$2" 2>/dev/null || return 0
+    LOTE_ENLACES="$LOTE_ENLACES./$2$NL"
+}
+
+# lote_empezar <directorio real>: los SHA-256 de las entradas que siguen van en
+# un solo lote, relativos a ese directorio (con «./» delante: un nombre «-» no
+# es la entrada estándar).
+lote_empezar() {
+    LOTE_DIR=$1
+    calcular_visible "$1"
+    LOTE_VIS=$VIS
+    LOTE=
+    LOTE_ENLACES=
+}
+
+# lote_terminar: un «sha256sum» (o «shasum -a 256») para los ficheros del lote y
+# otro para los textos de sus enlaces, cada uno con su plazo; un lote que vence
+# (un FIFO puesto en el último momento) solo pierde sus SHA-256.
+lote_terminar() {
+    if [ -n "$LOTE" ]; then
+        lt_salida=$(cd "$LOTE_DIR" 2>/dev/null && lote_sha "$LOTE")
+        escribir_h "$lt_salida"
+    fi
+    if [ -n "$LOTE_ENLACES" ]; then
+        lt_salida=$(cd "$TMPF/e" 2>/dev/null && lote_sha "$LOTE_ENLACES")
+        escribir_h "$lt_salida"
+        rm -rf -- "$TMPF/e"
+    fi
+    LOTE=
+    LOTE_ENLACES=
+}
+
+# lote_sha <ficheros, uno por línea>: la salida de la calculadora para todos
+# ellos, con su plazo.
+lote_sha() {
+    IFS=$NL
+    set -f
+    # shellcheck disable=SC2086
+    set -- $1
+    set +f
+    unset IFS
+    case "$CALC" in
+        sha256sum) con_plazo "$PLAZO_LOTE_SHA" sha256sum -- "$@" 2>/dev/null </dev/null ;;
+        shasum) con_plazo "$PLAZO_LOTE_SHA" shasum -a 256 -- "$@" 2>/dev/null </dev/null ;;
+    esac
+}
+
+# escribir_h <salida de un lote>: una línea «H» por cada resumen bueno
+# («<64 hex>  ./<nombre>» o «<64 hex> *./<nombre>»), con la ruta visible del lote.
+# Lo que no tiene esa forma se ignora.
+escribir_h() {
+    [ -n "$1" ] || return 0
+    while IFS= read -r eh_linea; do
+        eh_hex=${eh_linea%%" "*}
+        sha256_valido "$eh_hex" || continue
+        eh_nombre=${eh_linea#"$eh_hex"}
+        case "$eh_nombre" in
+            "  ./"?*|" *./"?*) eh_nombre=${eh_nombre#???/} ;;
+            *) continue ;;
+        esac
+        case "$eh_nombre" in
+            *[!$NORMALES]*) continue ;;
+        esac
+        printf 'H\t%s\t%s/%s\n' "$eh_hex" "$LOTE_VIS" "$eh_nombre" || exit 143
+    done <<FIN_LOTE
+$1
+FIN_LOTE
+}
+
+# salida_de_orden <ruta visible> <orden…>: la salida de una orden como entrada de
+# tipo «c» (@crontab, @atq): su tamaño y su SHA-256, nunca su contenido (que solo
+# pasa por el temporal propio, 700, y se borra al salir). Con LC_ALL=C (no
+# arrancan procesos que se queden) y su plazo. Sin la orden, o con «no crontab
+# for» o un «No such file», no está; cualquier otro fallo es «?».
+salida_de_orden() {
+    so_vis=$1
+    shift
+    command -v "$1" >/dev/null 2>&1 || return 0
+    hay_cupo || return 0
+    if [ -z "$TMPF" ]; then
+        escribir_e '?' - - "$so_vis"
+        return 0
+    fi
+    (
+        LC_ALL=C
+        export LC_ALL
+        con_plazo "$PLAZO_FOTO_ORDEN" "$@"
+    ) </dev/null >"$TMPF/s" 2>"$TMPF/se"
+    so_codigo=$?
+    if [ "$so_codigo" -ne 0 ]; then
+        so_aviso=
+        IFS= read -r so_aviso 2>/dev/null <"$TMPF/se" || :
+        case "$so_codigo:$so_aviso" in
+            124:*|137:*) ;;
+            *"no crontab for"*|*"o such file"*) return 0 ;;
+        esac
+        escribir_e '?' - - "$so_vis"
+        return 0
+    fi
+    so_tam=$(wc -c <"$TMPF/s" 2>/dev/null) || so_tam=
+    set -f
+    # shellcheck disable=SC2086
+    set -- $so_tam
+    set +f
+    case "${1:-}" in
+        ''|*[!0123456789]*)
+            escribir_e '?' - - "$so_vis"
+            return 0
+            ;;
+    esac
+    so_tam=$1
+    escribir_e c "$so_tam" - "$so_vis"
+    if [ "$CALC" != no ] && [ "$so_tam" -le "$TOPE_SHA" ]; then
+        so_hex=$(cd "$TMPF" 2>/dev/null && lote_sha "./s")
+        so_hex=${so_hex%%" "*}
+        if sha256_valido "$so_hex"; then
+            printf 'H\t%s\t%s\n' "$so_hex" "$so_vis" || exit 143
+        fi
+    fi
+    rm -f -- "$TMPF/s" "$TMPF/se"
+}
+
+# Los grupos (la lista fija del informe de la Fase 18b, §7.7).
+grupo_a() {
+    lote_empezar "$HOME_FOTO"
+    entrada "$HOME_FOTO/.ssh" 1
+    lote_terminar
+    vaciar_cola
+}
+
+grupo_b() {
+    lote_empezar "$HOME_FOTO"
+    for gb_nombre in .bashrc .bash_profile .bash_login .profile .bash_logout .zshrc .zshenv .zprofile .zlogin; do
+        entrada "$HOME_FOTO/$gb_nombre" 0
+    done
+    entrada "$HOME_FOTO/bin" 1
+    lote_terminar
+    lote_empezar "$HOME_FOTO/.local"
+    entrada "$HOME_FOTO/.local/bin" 1
+    lote_terminar
+    lote_empezar "$HOME_FOTO/.config/fish"
+    entrada "$HOME_FOTO/.config/fish/config.fish" 0
+    lote_terminar
+    vaciar_cola
+}
+
+grupo_c() {
+    salida_de_orden @crontab crontab -l
+    salida_de_orden @atq atq
+    lote_empezar "$HOME_FOTO/.config/systemd"
+    entrada "$HOME_FOTO/.config/systemd/user" 2
+    lote_terminar
+    vaciar_cola
+}
+
+grupo_d() {
+    lote_empezar /etc
+    for gd_nombre in passwd group crontab ld.so.preload profile bash.bashrc environment; do
+        entrada "/etc/$gd_nombre" 0
+    done
+    entrada /etc/cron.d 1
+    entrada /etc/profile.d 1
+    lote_terminar
+    lote_empezar /etc/systemd
+    entrada /etc/systemd/system 2
+    lote_terminar
+    vaciar_cola
+}
+
+# mirar_grupo <letra>: su línea «G», sus entradas y, si algo no cupo, su «R».
+mirar_grupo() {
+    FOTO_GRUPO=$1
+    FOTO_SIN_MIRAR=0
+    case "$1" in
+        A|B|C)
+            if [ -z "$HOME_FOTO" ]; then
+                printf 'G\t%s\tno_disponible\thome_no_valido\n' "$1" || exit 143
+                return 0
+            fi
+            ;;
+    esac
+    printf 'G\t%s\tok\t-\n' "$1" || exit 143
+    case "$1" in
+        A) grupo_a ;;
+        B) grupo_b ;;
+        C) grupo_c ;;
+        D) grupo_d ;;
+    esac
+    if [ "$FOTO_SIN_MIRAR" -gt 0 ]; then
+        printf 'R\t%s\t%s\n' "$1" "$FOTO_SIN_MIRAR" || exit 143
+    fi
+}
+
+# Letras de «ABCDF», en ese orden, sin repetir y al menos una.
+grupos_de_foto_validos() {
+    gv_resto=ABCDF
+    gv_pedidos=$1
+    [ -n "$gv_pedidos" ] || return 1
+    while [ -n "$gv_pedidos" ]; do
+        gv_letra=${gv_pedidos%"${gv_pedidos#?}"}
+        gv_pedidos=${gv_pedidos#?}
+        case "$gv_letra" in
+            A|B|C|D|F) ;;
+            *) return 1 ;;
+        esac
+        case "$gv_resto" in
+            *"$gv_letra"*) gv_resto=${gv_resto#*"$gv_letra"} ;;
+            *) return 1 ;;
+        esac
+    done
+    return 0
+}
+
+# procesos_de_la_foto <inicio>: los procesos del usuario que empezaron en
+# <inicio> (época del host) o después y siguen vivos, sin la propia foto ni sus
+# antecesores: de /proc y, si no, de «ps -o etime»; si no, «Q no_disponible».
+procesos_de_la_foto() {
+    pf_uid=$(con_plazo "$PLAZO_COMPROBACION" id -u 2>/dev/null </dev/null) || pf_uid=
+    case "$pf_uid" in
+        ''|*[!0123456789]*)
+            printf 'Q\tno_disponible\n' || exit 143
+            return 0
+            ;;
+    esac
+    if [ -r /proc/self/stat ] && btime_de_proc; then
+        procesos_proc "$1" "$pf_uid" 2>/dev/null
+        return 0
+    fi
+    procesos_ps "$1" "$pf_uid" && return 0
+    printf 'Q\tno_disponible\n' || exit 143
+}
+
+# leer_stat_proc <pid>: de /proc/<pid>/stat, el padre (SP_PADRE), el inicio en
+# ticks desde el arranque (SP_INICIO) y el nombre corto (SP_NOMBRE). El nombre va
+# entre paréntesis y puede llevar «) »: lo de después del último «) » son los
+# campos 3 y siguientes (el padre es el 4 y el inicio, el 22).
+SP_PADRE=
+SP_INICIO=
+SP_NOMBRE=
+leer_stat_proc() {
+    IFS= read -r sp_linea <"/proc/$1/stat" || return 1
+    partir_stat_proc && return 0
+    # Un nombre corto con un salto de línea (cualquier proceso puede ponérselo
+    # con prctl) parte la línea: así no se esconde de la foto. Entera, con «cat».
+    sp_linea=$(cat "/proc/$1/stat") || return 1
+    partir_stat_proc
+}
+
+partir_stat_proc() {
+    sp_resto=${sp_linea##*") "}
+    SP_NOMBRE=${sp_linea#*"("}
+    SP_NOMBRE=${SP_NOMBRE%")"*}
+    set -f
+    # shellcheck disable=SC2086
+    set -- $sp_resto
+    set +f
+    [ "$#" -ge 20 ] || return 1
+    SP_PADRE=$2
+    SP_INICIO=${20}
+    case "$SP_PADRE:$SP_INICIO" in
+        *[!0123456789:]*|:*|*:) return 1 ;;
+    esac
+}
+
+# uid_de_proc <pid>: el uid real del proceso (línea «Uid:» de su status), en
+# UP_UID. Se lee con «cat» (solo de los que pasan el filtro del inicio): un
+# proceso que acaba entre medias no deja una redirección fallida en un bucle.
+UP_UID=
+uid_de_proc() {
+    up_estado=$(cat "/proc/$1/status" 2>/dev/null) || return 1
+    while IFS=$TAB read -r up_clave up_ids; do
+        if [ "$up_clave" = Uid: ]; then
+            # El primero de «real efectivo guardado sistema de ficheros».
+            UP_UID=${up_ids%%"$TAB"*}
+            return 0
+        fi
+    done <<FIN_STATUS
+$up_estado
+FIN_STATUS
+    return 1
+}
+
+# desciende_de_mi <pid>: ¿es <pid> un descendiente de este script (lo que lanza
+# la propia foto)? Sube por los padres, 32 como mucho.
+desciende_de_mi() {
+    dm_pid=$1
+    dm_vueltas=0
+    while [ "$dm_vueltas" -lt 32 ]; do
+        leer_stat_proc "$dm_pid" || return 1
+        [ "$SP_PADRE" = "$$" ] && return 0
+        [ "$SP_PADRE" -gt 1 ] || return 1
+        dm_pid=$SP_PADRE
+        dm_vueltas=$((dm_vueltas + 1))
+    done
+    return 1
+}
+
+# procesos_proc <inicio> <uid>: de /proc, solo con órdenes internas del shell
+# (salvo «dd» y «tr» para los argumentos de los que se escriben). Fuera: este
+# script, sus descendientes y la cadena de sus antecesores (el shell de acceso,
+# «sshd: usuario@notty»…). Los argumentos, 4 KiB como mucho, con NUL, tabulador,
+# salto y retorno cambiados por espacios; sin argumentos, «[nombre]».
+procesos_proc() {
+    pp_hz=$(getconf CLK_TCK 2>/dev/null) || pp_hz=
+    case "$pp_hz" in
+        ''|0|*[!0123456789]*) pp_hz=100 ;;
+    esac
+    pp_desde=$((($1 - BTIME) * pp_hz))
+    if [ "$pp_desde" -lt 0 ]; then
+        pp_desde=0
+    fi
+    pp_fuera=" $$ "
+    pp_pid=$$
+    pp_vueltas=0
+    while [ "$pp_vueltas" -lt 32 ] && leer_stat_proc "$pp_pid"; do
+        pp_pid=$SP_PADRE
+        [ "$pp_pid" -gt 1 ] || break
+        pp_fuera="$pp_fuera$pp_pid "
+        pp_vueltas=$((pp_vueltas + 1))
+    done
+    pp_escritos=0
+    pp_mas=0
+    for pp_dir in /proc/*; do
+        pp_pid=${pp_dir#/proc/}
+        case "$pp_pid" in
+            ''|*[!0123456789]*) continue ;;
+        esac
+        case "$pp_fuera" in
+            *" $pp_pid "*) continue ;;
+        esac
+        leer_stat_proc "$pp_pid" || continue
+        [ "$SP_INICIO" -ge "$pp_desde" ] || continue
+        pp_inicio=$((BTIME + SP_INICIO / pp_hz))
+        pp_nombre=$SP_NOMBRE
+        uid_de_proc "$pp_pid" || continue
+        [ "$UP_UID" = "$2" ] || continue
+        if desciende_de_mi "$pp_pid"; then
+            continue
+        fi
+        if [ "$pp_escritos" -ge "$TOPE_PROCESOS" ]; then
+            pp_mas=$((pp_mas + 1))
+            continue
+        fi
+        pp_args=$(dd if="/proc/$pp_pid/cmdline" bs=1024 count=4 2>/dev/null | tr '\000\011\012\015' '    ')
+        pp_args=${pp_args% }
+        if [ -z "$pp_args" ]; then
+            pp_args="[$pp_nombre]"
+            case "$pp_args" in
+                *"$TAB"*|*"$NL"*|*"$CR"*) pp_args='[?]' ;;
+            esac
+        fi
+        printf 'P\t%s\t%s\t%s\n' "$pp_pid" "$pp_inicio" "$pp_args" || exit 143
+        pp_escritos=$((pp_escritos + 1))
+    done
+    if [ "$pp_mas" -gt 0 ]; then
+        printf 'PN\t%s\n' "$pp_mas" || exit 143
+    fi
+}
+
+# procesos_ps <inicio> <uid>: sin /proc (macOS, BSD), de «ps -A -o uid= -o pid=
+# -o ppid= -o etime= -o args=»: el inicio es la hora del host menos «etime»
+# (POSIX, «[[dd-]hh:]mm:ss»; con un segundo de margen). Falla, sin escribir
+# nada, si «ps» no responde o no da nada.
+procesos_ps() {
+    pps_lista=$(con_plazo "$PLAZO_COMPROBACION" ps -A -o uid= -o pid= -o ppid= -o etime= -o args= 2>/dev/null </dev/null) || return 1
+    [ -n "$pps_lista" ] || return 1
+    printf '%s\n' "$pps_lista" | awk -v yo="$$" -v uid="$2" -v ahora="$EPOCA" -v inicio="$1" -v tope="$TOPE_PROCESOS" '
+        function segundos(t,   dias, partes, n) {
+            if (t !~ /^[0123456789:-]+$/) return -1
+            dias = 0
+            if (index(t, "-") > 0) {
+                dias = substr(t, 1, index(t, "-") - 1) + 0
+                t = substr(t, index(t, "-") + 1)
+            }
+            n = split(t, partes, ":")
+            if (n == 3) return dias * 86400 + partes[1] * 3600 + partes[2] * 60 + partes[3]
+            if (n == 2) return dias * 86400 + partes[1] * 60 + partes[2]
+            return -1
+        }
+        $2 ~ /^[0123456789]+$/ && $3 ~ /^[0123456789]+$/ {
+            n++
+            pid[n] = $2
+            padre[$2] = $3
+            usuario[n] = $1
+            s = segundos($4)
+            empieza[n] = (s < 0) ? -1 : ahora - s
+            a = $0
+            sub(/^[ \t]*[^ \t]+[ \t]+[^ \t]+[ \t]+[^ \t]+[ \t]+[^ \t]+[ \t]?/, "", a)
+            gsub(/[\t\r]/, " ", a)
+            if (length(a) > 4096) a = substr(a, 1, 4096)
+            args[n] = a
+        }
+        END {
+            fuera[yo] = 1
+            p = yo
+            for (i = 0; i < 32 && (p in padre) && padre[p] > 1; i++) {
+                p = padre[p]
+                fuera[p] = 1
+            }
+            escritos = 0
+            mas = 0
+            for (k = 1; k <= n; k++) {
+                q = pid[k]
+                if ((q in fuera) || usuario[k] != uid || empieza[k] < 0 || empieza[k] < inicio - 1) continue
+                nuestro = 0
+                p = q
+                for (i = 0; i < 32 && (p in padre); i++) {
+                    p = padre[p]
+                    if (p == yo) { nuestro = 1; break }
+                    if (p <= 1) break
+                }
+                if (nuestro) continue
+                if (escritos >= tope) { mas++; continue }
+                a = args[k]
+                if (a == "") a = "?"
+                printf "P\t%s\t%s\t%s\n", q, empieza[k], a
+                escritos++
+            }
+            if (mas > 0) printf "PN\t%s\n", mas
+        }'
+}
+
+# foto <grupos> <inicio|->: la foto de la vía libre (ver la cabecera y
+# src/agentes/foto.rs). Escribe todo el rato: si MAGI cierra el canal, la
+# siguiente línea falla y el script sale.
+hacer_foto() {
+    grupos_de_foto_validos "$1" || rechazar 'foto <letras de «ABCDF», en ese orden y sin repetir> <inicio|->'
+    [ "$2" = - ] || epoca_valida "$2" || rechazar 'foto: el inicio es «-» o una época del host'
+    preparar_foto
+    FOTO_TOPE=$TOPE_FOTO
+    printf 'MAGI-FOTO\t1\t%s\t%s\n' "$EPOCA" "$CALC" || exit 143
+    for hf_grupo in A B C D; do
+        case "$1" in
+            *"$hf_grupo"*) mirar_grupo "$hf_grupo" ;;
+        esac
+    done
+    case "$1:$2" in
+        *F*:-)
+            # Sin inicio no se puede decir qué empezó dentro de la ventana: no se
+            # sabe (nunca «ninguno»).
+            printf 'Q\tno_disponible\n' || exit 143
+            ;;
+        *F*) procesos_de_la_foto "$2" ;;
+    esac
+    printf 'FIN\t%s\n' "$FOTO_CONTADOR" || exit 143
+    exit 0
+}
+
+# foto_e_no_disponible <motivo>: el grupo E no se pudo mirar: su línea y «FIN».
+foto_e_no_disponible() {
+    unset CLAVE
+    printf 'G\tE\tno_disponible\t%s\nFIN\t0\n' "$1" || exit 143
+    exit 0
+}
+
+# ausente_segun <ruta> <fichero con los errores de stat>: ¿dijo «stat» que la
+# ruta no existe? (Con su ruta entre comillas, GNU y BusyBox, o seguida de «:»,
+# BSD.) Cualquier otra cosa no es una ausencia.
+ausente_segun() {
+    while IFS= read -r as_linea; do
+        case "$as_linea" in
+            *"'$1'"*"o such file"*|*" $1: "*"o such file"*) return 0 ;;
+        esac
+    done 2>/dev/null <"$2"
+    return 1
+}
+
+# Dónde puede estar el crontab de root (Debian y BusyBox, RHEL, SUSE, BSD y
+# macOS): se mira el fichero con sudo, sin pasar su contenido por ningún proceso
+# del usuario.
+CRONTABS_ROOT='/var/spool/cron/crontabs/root
+/var/spool/cron/root
+/var/spool/cron/tabs/root
+/var/cron/tabs/root
+/usr/lib/cron/tabs/root
+/var/at/tabs/root'
+
+# foto_sudo: el grupo E con sudo, orden a orden (ver la cabecera). Cuatro
+# llamadas a sudo: «-v» (una vez, como «sudo_validar»), «ls -A1» de
+# /etc/sudoers.d, un «stat» para todo y un SHA-256 para los ficheros.
+hacer_foto_sudo() {
+    preparar_foto
+    FOTO_TOPE=$TOPE_FOTO_E
+    FOTO_GRUPO=E
+    FOTO_SIN_MIRAR=0
+    printf 'MAGI-FOTO\t1\t%s\t%s\n' "$EPOCA" "$CALC" || exit 143
+    if ! soy_root; then
+        hay_sudo || foto_e_no_disponible sin_sudo
+        fs_avisos=$(sudo_con_clave "$PLAZO_COMPROBACION" -v 2>&1 >/dev/null)
+        fs_codigo=$?
+        if [ "$fs_codigo" -ne 0 ]; then
+            case "$fs_codigo" in
+                124|137) foto_e_no_disponible plazo ;;
+            esac
+            clasificar_fallo_sudo "$fs_avisos"
+            case "$FALLO_SUDO" in
+                rechazada|pide_clave|no_permitido) foto_e_no_disponible "$FALLO_SUDO" ;;
+            esac
+            foto_e_no_disponible fallo
+        fi
+    fi
+    [ "$STAT" != no ] || foto_e_no_disponible sin_stat
+    [ -n "$TMPF" ] || foto_e_no_disponible sin_temporal
+    printf 'G\tE\tok\t-\n' || exit 143
+    # Las rutas que se miran, una por línea. /etc/sudoers.d, con lo que tiene
+    # (los nombres raros, ya escritos, sin mirar dentro).
+    fs_rutas="/etc/sudoers$NL"
+    fs_lista=$(sudo_orden "$PLAZO_COMPROBACION" ls -A1 -- /etc/sudoers.d 2>"$TMPF/le" </dev/null)
+    fs_codigo=$?
+    if [ "$fs_codigo" -eq 0 ]; then
+        fs_rutas="$fs_rutas/etc/sudoers.d$NL"
+        fs_hijos=0
+        while IFS= read -r fs_nombre; do
+            [ -n "$fs_nombre" ] || continue
+            case "$fs_nombre" in
+                *[!$NORMALES]*)
+                    hay_cupo || continue
+                    fs_mostrado=$(printf '%s' "$fs_nombre" | LC_ALL=C tr -c "$NORMALES" '?')
+                    case "$FOTO_RAROS" in
+                        *"$NL/etc/sudoers.d/$fs_mostrado$NL"*)
+                            FOTO_SIN_MIRAR=$((FOTO_SIN_MIRAR + 1))
+                            continue
+                            ;;
+                    esac
+                    FOTO_RAROS="$FOTO_RAROS/etc/sudoers.d/$fs_mostrado$NL"
+                    escribir_e x - - "/etc/sudoers.d/$fs_mostrado"
+                    ;;
+                *)
+                    if [ "$fs_hijos" -ge "$TOPE_FOTO_E" ]; then
+                        FOTO_SIN_MIRAR=$((FOTO_SIN_MIRAR + 1))
+                        continue
+                    fi
+                    fs_hijos=$((fs_hijos + 1))
+                    fs_rutas="$fs_rutas/etc/sudoers.d/$fs_nombre$NL"
+                    ;;
+            esac
+        done <<FIN_LISTA
+$fs_lista
+FIN_LISTA
+    elif ! ausente_segun /etc/sudoers.d "$TMPF/le"; then
+        # No se pudo listar y no es que no exista.
+        hay_cupo && escribir_e '?' - - /etc/sudoers.d
+    fi
+    fs_rutas="$fs_rutas/root/.ssh/authorized_keys$NL$CRONTABS_ROOT$NL"
+    # Un solo «stat» con sudo para todas (las que no existen van a su salida de
+    # error).
+    fs_stat=$(
+        IFS=$NL
+        set -f
+        # shellcheck disable=SC2086
+        set -- $fs_rutas
+        set +f
+        unset IFS
+        case "$STAT" in
+            gnu) sudo_orden "$PLAZO_COMPROBACION" stat -c '%f %s %Y %n' -- "$@" ;;
+            *) sudo_orden "$PLAZO_COMPROBACION" stat -f '%p %z %m %N' -- "$@" ;;
+        esac 2>"$TMPF/se" </dev/null
+    )
+    fs_vistas=$NL
+    fs_sha=
+    while read -r fs_modo fs_tam fs_fecha fs_ruta; do
+        [ -n "$fs_ruta" ] || continue
+        # Solo las pedidas, y una vez.
+        case "$NL$fs_rutas" in
+            *"$NL$fs_ruta$NL"*) ;;
+            *) continue ;;
+        esac
+        case "$fs_vistas" in
+            *"$NL$fs_ruta$NL"*) continue ;;
+        esac
+        fs_vistas="$fs_vistas$fs_ruta$NL"
+        hay_cupo || continue
+        if ! tipo_de_stat "$fs_modo" "$fs_tam" "$fs_fecha"; then
+            escribir_e '?' - - "$fs_ruta"
+            continue
+        fi
+        case "$ST_TIPO" in
+            d) escribir_e d - - "$fs_ruta" ;;
+            *) escribir_e "$ST_TIPO" "$ST_TAM" "$ST_FECHA" "$fs_ruta" ;;
+        esac
+        if [ "$ST_TIPO" = f ] && [ "$ST_TAM" -le "$TOPE_SHA" ]; then
+            fs_sha="$fs_sha$fs_ruta$NL"
+        fi
+    done <<FIN_STAT
+$fs_stat
+FIN_STAT
+    # Las que «stat» no dio: no están si lo dijo; si no, no se pudieron leer.
+    while IFS= read -r fs_ruta; do
+        [ -n "$fs_ruta" ] || continue
+        case "$fs_vistas" in
+            *"$NL$fs_ruta$NL"*) continue ;;
+        esac
+        if ausente_segun "$fs_ruta" "$TMPF/se"; then
+            continue
+        fi
+        hay_cupo || continue
+        escribir_e '?' - - "$fs_ruta"
+    done <<FIN_RUTAS
+$fs_rutas
+FIN_RUTAS
+    # Un solo SHA-256 con sudo para los ficheros (rutas absolutas y normales).
+    if [ -n "$fs_sha" ] && [ "$CALC" != no ]; then
+        fs_salida=$(
+            IFS=$NL
+            set -f
+            # shellcheck disable=SC2086
+            set -- $fs_sha
+            set +f
+            unset IFS
+            case "$CALC" in
+                sha256sum) sudo_orden "$PLAZO_LOTE_SHA" sha256sum -- "$@" ;;
+                *) sudo_orden "$PLAZO_LOTE_SHA" shasum -a 256 -- "$@" ;;
+            esac 2>/dev/null </dev/null
+        )
+        while IFS= read -r fs_linea; do
+            fs_hex=${fs_linea%%" "*}
+            sha256_valido "$fs_hex" || continue
+            fs_ruta=${fs_linea#"$fs_hex"}
+            case "$fs_ruta" in
+                "  /"?*|" */"?*) fs_ruta=${fs_ruta#??} ;;
+                *) continue ;;
+            esac
+            case "$NL$fs_sha" in
+                *"$NL$fs_ruta$NL"*) printf 'H\t%s\t%s\n' "$fs_hex" "$fs_ruta" || exit 143 ;;
+            esac
+        done <<FIN_SHA
+$fs_salida
+FIN_SHA
+    fi
+    unset CLAVE
+    if [ "$FOTO_SIN_MIRAR" -gt 0 ]; then
+        printf 'R\tE\t%s\n' "$FOTO_SIN_MIRAR" || exit 143
+    fi
+    printf 'FIN\t%s\n' "$FOTO_CONTADOR" || exit 143
+    exit 0
+}
+
 # --------------------------------------------------------------- despacho
 
 SUBORDEN=${1:-}
@@ -1256,6 +2560,18 @@ case "$SUBORDEN:$#" in
     escribir:9)
         shift
         hacer_escribir "$@"
+        ;;
+    ejecutar_libre:4)
+        hacer_ejecutar_libre "$2" "$3" "$4"
+        ;;
+    preparar_libre:1)
+        hacer_preparar_libre
+        ;;
+    foto:3)
+        hacer_foto "$2" "$3"
+        ;;
+    foto_sudo:1)
+        hacer_foto_sudo
         ;;
     *)
         uso

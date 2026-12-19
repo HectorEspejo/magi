@@ -1,0 +1,63 @@
+---
+source: tests/redimensionado/vistas_r.rs
+---
+┌ MAGI · AGENTES ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
+│ PETICIONES · 0 ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────│
+│  sin peticiones                                                                                                                                                                                      │
+│ MODOS · 3 ───────────────────────────────────────────────────────────────────────────────────────────────────────│ CONECTADOS · 0 ─────────────────────────────────────────────── clave magi_ag_EJEM │
+│▸● libre          etiqueta staging                                     4 h         sudo: hasta el fin 1 suspendida│  ningún agente conectado: c configura uno                                         │
+│ ● con aprobación web-01                                               01/01 18:00                                │                                                                                   │
+│ ● mirar          grupo produccion                                     02/01 10:00                                │                                                                                   │
+│  ▸ libre · etiqueta staging · quedan 4 h                                                                         │                                                                                   │
+│    web-01 · sudo: hasta el fin (s lo olvida)                                                                     │                                                                                   │
+│    app-01 · suspendida: grupo docker: con vía libre puede ser root (a la acepta)                                 │                                                                                   │
+│ ACTIVIDAD · 0 ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────│
+│  sin actividad: lo que hagan los agentes sale aquí                                                                                                                                                   │
+│                                                                                                                                                                                                      │
+│                                                                                                                                                                                                      │
+│                                                                                                                                                                                                      │
+│                                                                                                                                                                                                      │
+│                                                                                                                                                                                                      │
+│                                                                                                                                                                                                      │
+│                                                                                                                                                                                                      │
+│                                                                                                                                                                                                      │
+│                                                                                                                                                                                                      │
+│                                                                                                                                                                                                      │
+│                                                                ┌ ACEPTAR LA VÍA LIBRE ──────────────────────────────────────────────┐                                                                │
+│                                                                │                                                                    │                                                                │
+│                                                                │  Host      app-01                                                  │                                                                │
+│                                                                │  Vía libre etiqueta staging                                        │                                                                │
+│                                                                │                                                                    │                                                                │
+│                                                                │  Está suspendida («con aprobación») porque:                        │                                                                │
+│                                                                │  ⚠ grupo docker: con vía libre puede ser root                      │                                                                │
+│                                                                │                                                                    │                                                                │
+│                                                                │  Si la aceptas, el agente puede hacer en app-01 todo lo que puede  │                                                                │
+│                                                                │  tu usuario sin pedir permiso (salvo sudo, que va por MAGI) hasta  │                                                                │
+│                                                                │  que acabe la vía libre.                                           │                                                                │
+│                                                                │                                                                    │                                                                │
+│                                                                │  Ctrl+K aceptar   ↑↓ desplazar   esc cerrar                        │                                                                │
+│                                                                │                                                                    │                                                                │
+│                                                                └────────────────────────────────────────────────────────────────────┘                                                                │
+│                                                                                                                                                                                                      │
+│                                                                                                                                                                                                      │
+│                                                                                                                                                                                                      │
+│                                                                                                                                                                                                      │
+│                                                                                                                                                                                                      │
+│                                                                                                                                                                                                      │
+│                                                                                                                                                                                                      │
+│                                                                                                                                                                                                      │
+│                                                                                                                                                                                                      │
+│                                                                                                                                                                                                      │
+│                                                                                                                                                                                                      │
+│                                                                                                                                                                                                      │
+│                                                                                                                                                                                                      │
+│                                                                                                                                                                                                      │
+│                                                                                                                                                                                                      │
+│                                                                                                                                                                                                      │
+│                                                                                                                                                                                                      │
+│                                                                                                                                                                                                      │
+│                                                                                                                                                                                                      │
+│                                                                                                                                                                                                      │
+│                                                                                                                                                                                                      │
+└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+ m modo  r renovar  x quitar  a aceptar  s olvidar sudo  c configurar  X cortar  / filtrar  ↓↑ mover  q volver  ? ayuda

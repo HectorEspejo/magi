@@ -1,7 +1,10 @@
 //! Instantáneas de la Fase 18 (con los modos y la clave única de la 18b),
 //! grupo R: la vista Agentes (`F11`) y sus diálogos a 40×12, 80×24 y 200×60
 //! (T45), más un ancho intermedio (60×20) para el modo estrecho, la barra
-//! global de peticiones y el modo ASCII.
+//! global de peticiones y el modo ASCII. Desde el Sprint 2 de la 18b, la vía
+//! libre: MODO PARA AGENTES con PREPARADO (las cinco clases, armadas con
+//! `puerta_libre::clasificar_preparacion`, la del servidor), MODOS con una vía
+//! libre y su sudo (`LibreAgentes`) y ACEPTAR LA VÍA LIBRE.
 //!
 //! Todo con App::de_prueba (AppPrueba): sin hilos, red ni servidor. Las listas
 //! del servidor se inyectan como las mandaría él, y los hosts, la clave y los
@@ -15,18 +18,21 @@ use crossterm::event::{KeyCode, KeyModifiers};
 
 use magi::agentes::clave::EstadoFichero;
 use magi::agentes::claves::{self, ClaveGenerada};
+use magi::agentes::foto::Calculadora;
 use magi::agentes::peticiones::{
-    InfoActividadAgente, InfoAgenteConectado, InfoPeticionAgente, NecesidadSudo,
+    Bloqueo, EstadoLibre, HostPreparado, InfoActividadAgente, InfoAgenteConectado, InfoLibreHost,
+    InfoPeticionAgente, NecesidadSudo, RecuentosLibre, SudoLibre,
 };
 use magi::agentes::protocolo::{ClientePuerta, EstadoPeticion};
 use magi::almacen::agentes::{DestinoModo, ModoAgente};
 use magi::app::agentes::dialogos::{
-    DialogoAgentes, FormularioConfigurar, FormularioModo, VistaSalida,
+    DialogoAgentes, FormularioConfigurar, FormularioModo, Suspendido, VistaAceptar, VistaSalida,
 };
 use magi::app::{Dialogo, Evento};
 use magi::config::Rutas;
 use magi::modelo::{DatosHost, Origen};
-use magi::protocolo::{MensajeServidor, RANGO_AGENTES};
+use magi::protocolo::{MensajeCliente, MensajeServidor, RANGO_AGENTES};
+use magi::servidor::puerta_libre::{self, FuenteProcesos, SudoPreparado};
 use magi::tema::Tema;
 use magi::ui::disposicion::Lista;
 use zeroize::Zeroizing;
@@ -595,6 +601,263 @@ fn instantaneas_del_modo_con_error() {
     }
 }
 
+// ------------------------------------------------------- la vía libre (S2)
+
+/// Lo que mira `agentes.sh preparar_libre` en un host.
+fn preparacion(
+    bloqueo: Bloqueo,
+    sudo: SudoPreparado,
+    grupos: &[&str],
+) -> puerta_libre::Preparacion {
+    puerta_libre::Preparacion {
+        epoca_host: 1_700_000_000,
+        root: false,
+        grupos_root: grupos.iter().map(|grupo| (*grupo).to_string()).collect(),
+        bloqueo,
+        sudo,
+        calculadora: Calculadora::Sha256sum,
+        procesos: FuenteProcesos::Proc,
+    }
+}
+
+/// Lo preparado de cada host del grupo produccion, uno de cada clase, como lo
+/// clasifica el servidor: app-01 en rojo (grupo docker), db-01 en amarillo
+/// (bloqueo con NOPASSWD, con su aviso entero), db-02 con verificaciones,
+/// web-01 en verde y web-05 sin respuesta.
+fn las_cinco_clases(app: &magi::app::App, pedidos: &[i64]) -> Vec<HostPreparado> {
+    pedidos
+        .iter()
+        .map(|id| {
+            let nombre = app
+                .hosts
+                .iter()
+                .find(|host| host.id == *id)
+                .map(|host| host.nombre.clone())
+                .unwrap_or_default();
+            let resultado = match nombre.as_str() {
+                "app-01" => Ok(preparacion(
+                    Bloqueo::Setpriv,
+                    SudoPreparado::ConClave,
+                    &["docker"],
+                )),
+                "db-01" => Ok(preparacion(Bloqueo::Python3, SudoPreparado::SinClave, &[])),
+                "web-05" => Err("no respondió en 10 s".to_string()),
+                _ => Ok(preparacion(Bloqueo::Setpriv, SudoPreparado::ConClave, &[])),
+            };
+            puerta_libre::clasificar_preparacion(*id, &nombre, nombre == "db-02", &resultado)
+        })
+        .collect()
+}
+
+/// MODO PARA AGENTES con la vía libre en el grupo produccion (con tres hosts
+/// más) y lo preparado ya llegado, con el foco en PREPARADO.
+fn con_preparado(cols: u16, filas: u16) -> AppPrueba {
+    let entorno = arnes::entorno_fijo();
+    let ids = sembrar(&entorno.rutas, true);
+    {
+        let almacen = magi::almacen::abrir(&entorno.rutas.base_datos()).unwrap();
+        for nombre in ["app-01", "db-02", "web-05"] {
+            magi::almacen::hosts::crear(
+                almacen.conexion(),
+                &DatosHost {
+                    nombre: nombre.to_string(),
+                    direccion: "192.0.2.11".to_string(),
+                    grupo_id: Some(ids.produccion),
+                    ..DatosHost::default()
+                },
+                Origen::Manual,
+            )
+            .unwrap();
+        }
+    }
+    let mut prueba = AppPrueba::con_entorno_y_tema(entorno, cols, filas, Tema::respaldo());
+    prueba.app.agentes.generador = generar_clave_de_ejemplo;
+    abrir_modo(&mut prueba);
+    prueba.tecla(KeyCode::BackTab);
+    prueba.tecla(KeyCode::Left);
+    prueba.tecla(KeyCode::Tab);
+    for caracter in "grupo".chars() {
+        prueba.tecla(KeyCode::Char(caracter));
+    }
+    prueba.tecla(KeyCode::Char(' '));
+    for _ in 0.."grupo".len() {
+        prueba.tecla(KeyCode::Backspace);
+    }
+    prueba.enviados();
+    prueba.tecla(KeyCode::Enter);
+    let (peticion_id, pedidos) = prueba
+        .enviados()
+        .into_iter()
+        .find_map(|mensaje| match mensaje {
+            MensajeCliente::PrepararLibre { peticion_id, hosts } => Some((peticion_id, hosts)),
+            _ => None,
+        })
+        .expect("PrepararLibre");
+    let hosts = las_cinco_clases(&prueba.app, &pedidos);
+    prueba.servidor(MensajeServidor::LibrePreparado { peticion_id, hosts });
+    prueba
+}
+
+#[test]
+fn instantaneas_del_modo_con_lo_preparado_de_las_cinco_clases() {
+    for (cols, filas) in TAMANOS {
+        let prueba = con_preparado(cols, filas);
+        let texto = prueba.texto();
+        // El foco, en la primera fila de PREPARADO.
+        assert!(texto.contains("▸ [ ] ⚠ app-01"), "{cols}x{filas}:\n{texto}");
+        instantanea(&prueba, &format!("agentes_modo_preparado_{cols}x{filas}"));
+    }
+    // Con sitio, cada clase con su texto entero, los rojos sin marcar y los
+    // que tienen verificaciones sin casilla.
+    let prueba = con_preparado(200, 60);
+    let texto = prueba.texto();
+    for (host, esperado) in [
+        ("app-01", "[ ] ⚠ app-01"),
+        ("db-01", "[x] ⚠ db-01"),
+        ("db-02", "    ✕ db-02"),
+        ("web-01", "[x] ✓ web-01"),
+        ("web-05", "[x] · web-05"),
+    ] {
+        assert!(texto.contains(esperado), "{host}:\n{texto}");
+    }
+    // El aviso del amarillo de bloqueo con NOPASSWD, entero (aunque se parta).
+    let junto: String = texto
+        .split_whitespace()
+        .filter(|palabra| !palabra.chars().all(|c| c == '│'))
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        junto.contains("el bloqueo frena sudo en las órdenes, no lo que deje en el arranque"),
+        "{texto}"
+    );
+    assert!(
+        texto.contains("grupo docker: con vía libre puede ser root"),
+        "{texto}"
+    );
+}
+
+#[test]
+fn lo_preparado_en_ascii_dice_la_clase_con_su_palabra() {
+    let entorno = arnes::entorno_fijo();
+    sembrar(&entorno.rutas, true);
+    let mut prueba = AppPrueba::con_entorno_y_tema(entorno, 100, 40, arnes::tema_ascii());
+    prueba.app.agentes.generador = generar_clave_de_ejemplo;
+    abrir_modo(&mut prueba);
+    prueba.tecla(KeyCode::BackTab);
+    prueba.tecla(KeyCode::Left);
+    prueba.tecla(KeyCode::Tab);
+    for caracter in "grupo".chars() {
+        prueba.tecla(KeyCode::Char(caracter));
+    }
+    prueba.tecla(KeyCode::Char(' '));
+    prueba.enviados();
+    prueba.tecla(KeyCode::Enter);
+    let (peticion_id, pedidos) = prueba
+        .enviados()
+        .into_iter()
+        .find_map(|mensaje| match mensaje {
+            MensajeCliente::PrepararLibre { peticion_id, hosts } => Some((peticion_id, hosts)),
+            _ => None,
+        })
+        .expect("PrepararLibre");
+    let hosts = las_cinco_clases(&prueba.app, &pedidos);
+    prueba.servidor(MensajeServidor::LibrePreparado { peticion_id, hosts });
+    let texto = prueba.texto();
+    assert!(
+        texto.chars().all(|c| c.is_ascii() || c.is_alphabetic()),
+        "PREPARADO en ASCII:\n{texto}"
+    );
+    assert!(texto.contains("[x] ok web-01"), "{texto}");
+}
+
+/// Los hosts de la vía libre de ejemplo (la de la etiqueta staging), como los
+/// difunde el servidor: web-01 abierta con sudo «hasta que acabe la ventana» y
+/// app-01 suspendida.
+fn libres_de_ejemplo(prueba: &AppPrueba, web01: i64) -> Vec<InfoLibreHost> {
+    let modo_id = prueba
+        .app
+        .agentes
+        .modos
+        .iter()
+        .find(|modo| modo.modo == ModoAgente::Libre)
+        .expect("la vía libre de ejemplo")
+        .id;
+    let ahora = chrono::Utc::now().timestamp();
+    let host = |host_id: i64, host: &str, estado, sudo, avisos: Vec<String>| InfoLibreHost {
+        modo_id,
+        host_id,
+        host: host.to_string(),
+        hasta_epoca: ahora + 4 * 3_600,
+        estado,
+        preparado: true,
+        aviso_fin: false,
+        bloqueo: Some(Bloqueo::Setpriv),
+        sudo,
+        avisos,
+        recuentos: RecuentosLibre::default(),
+        agentes: vec!["claude".to_string()],
+    };
+    vec![
+        host(
+            web01,
+            "web-01",
+            EstadoLibre::Abierta,
+            SudoLibre::Permitido,
+            Vec::new(),
+        ),
+        host(
+            900,
+            "app-01",
+            EstadoLibre::Suspendida,
+            SudoLibre::PidePermiso,
+            vec!["grupo docker: con vía libre puede ser root".to_string()],
+        ),
+    ]
+}
+
+/// La vista con datos, la vía libre de ejemplo con sus hosts y el foco en
+/// MODOS (la vía libre es la primera: la mayor).
+fn con_via_libre(cols: u16, filas: u16) -> AppPrueba {
+    let (mut prueba, ids) = con_datos(cols, filas);
+    let lista = libres_de_ejemplo(&prueba, ids.web01);
+    prueba.servidor(MensajeServidor::LibreAgentes { lista });
+    prueba.tecla(KeyCode::Tab);
+    prueba
+}
+
+#[test]
+fn instantaneas_de_modos_con_una_via_libre_y_su_sudo() {
+    for (cols, filas) in TAMANOS {
+        let prueba = con_via_libre(cols, filas);
+        let texto = prueba.texto();
+        assert!(
+            texto.contains("sudo: hasta el fin"),
+            "{cols}x{filas}:\n{texto}"
+        );
+        instantanea(&prueba, &format!("agentes_modos_libre_{cols}x{filas}"));
+    }
+}
+
+#[test]
+fn instantaneas_de_aceptar_la_via_libre() {
+    for (cols, filas) in TAMANOS {
+        // Sin actividad debajo: sus horas, tapadas a medias por el diálogo,
+        // dependerían del reloj.
+        let (mut prueba, ids) = app(cols, filas, true);
+        prueba.tecla(KeyCode::F(11));
+        let lista = libres_de_ejemplo(&prueba, ids.web01);
+        prueba.servidor(MensajeServidor::LibreAgentes { lista });
+        prueba.tecla(KeyCode::Tab);
+        prueba.tecla(KeyCode::Char('a'));
+        let texto = prueba.texto();
+        assert!(
+            texto.contains("ACEPTAR LA VÍA LIBRE"),
+            "{cols}x{filas}:\n{texto}"
+        );
+        instantanea(&prueba, &format!("agentes_aceptar_libre_{cols}x{filas}"));
+    }
+}
+
 /// Los nombres de los destinos que se parecen: comparten los 16 primeros
 /// caracteres (el ancho de antes de la columna), así que cortados eran iguales.
 fn hosts_con_nombres_parecidos() -> Vec<magi::modelo::Host> {
@@ -811,8 +1074,22 @@ pub(crate) fn dialogos() -> Vec<(&'static str, FabricaDialogo)> {
             en_curso: false,
         })))
     };
+    let aceptar = || {
+        Dialogo::Agentes(Box::new(DialogoAgentes::Aceptar(VistaAceptar {
+            modo_id: 1,
+            destinos: "grupo produccion".to_string(),
+            hosts: vec![Suspendido {
+                host_id: 5,
+                host: "app-01".to_string(),
+                avisos: vec!["grupo docker: con vía libre puede ser root".to_string()],
+            }],
+            elegido: 0,
+            visto: false,
+        })))
+    };
     vec![
         ("MODO PARA AGENTES", Box::new(modo) as FabricaDialogo),
+        ("ACEPTAR LA VÍA LIBRE", Box::new(aceptar)),
         ("CONFIGURAR UN AGENTE", Box::new(configurar)),
         ("LO QUE VIO EL AGENTE", Box::new(salida)),
     ]

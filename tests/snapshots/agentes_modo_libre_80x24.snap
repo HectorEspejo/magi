@@ -3,25 +3,25 @@ source: tests/redimensionado/vistas_r.rs
 ---
 ┌ MAGI · AGENTES ──────────────────────────────────────────────────────────────┐
 │ P┌ MODO PARA AGENTES ─────────────────────────────────────────────────────┐──│
-│  │                                                                        │  │
-│ M│  Modo      ( ) mirar   ( ) con aprobación   (•) libre                  │M │
-│▸●│  Destinos  [ buscar host, grupo o etiqueta ]                           │  │
-│ ●│            [ ] db-01             host                                  │  │
+│  │  Modo      ( ) mirar   ( ) con aprobación   (•) libre                  │  │
+│ M│  Destinos  [ buscar host, grupo o etiqueta ]                           │M │
+│▸●│            [ ] db-01             host                                  │  │
 │ ●│            [ ] web-01            host                                  │  │
-│ ○│            [ ] web-02            host · sin-agentes                    │  │
-│ A│            [ ] produccion        grupo · 3 hosts (1 sin-agentes)       │──│
-│  │            [ ] staging           etiqueta · 2 hosts (1 sin-agentes)    │  │
+│ ●│            [ ] web-02            host · sin-agentes                    │  │
+│ ○│            [ ] produccion        grupo · 3 hosts (1 sin-agentes)       │  │
+│ A│            [ ] staging           etiqueta · 2 hosts (1 sin-agentes)    │──│
 │  │            sin-agentes: el agente no verá ese host.                    │  │
 │  │  Duración  ( ) 15 min  (•) 1 h  ( ) 4 h                                │  │
 │  │                                                                        │  │
 │  │  Nada pide permiso salvo sudo, una vez por host. El agente puede       │  │
 │  │  hacer todo lo que puede tu usuario en estos hosts, y lo que cambie    │  │
 │  │  puede durar. Al acabar verás qué hizo y si cambió algo.               │  │
-│  │  Por ahora se da sin preparar: hasta que se prepare, cuenta como «con  │  │
-│  │  aprobación».                                                          │  │
+│  │                                                                        │  │
+│  │  PREPARADO                                                             │  │
+│  │  ↵ la prepara en estos hosts sin cambiar nada en ellos; Ctrl+K la      │  │
+│  │  abre.                                                                 │  │
 │  │                                                                        │  │
 │  │  Destino  [ ] db-01  host                                              │  │
-│  │  espacio marcar   ⇥ campo   ↵ dar   esc cancelar                       │  │
-│  │                                                                        │  │
+│  │  espacio marcar   ⇥ campo   ↵ preparar   esc cancelar                  │  │
 └──└────────────────────────────────────────────────────────────────────────┘──┘
  ↵ revisar  m modo  c configurar  X cortar  / filtrar  q volver  ? más

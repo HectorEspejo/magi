@@ -4,7 +4,11 @@
 //! sudo, el motivo del rechazo y los estados de espera. Desde la Fase 18b, el
 //! modo del host (en lugar del nivel) y la lectura de un fichero sensible en
 //! *con aprobación*: la ruta y el aviso de que lo leído sale hacia el
-//! proveedor del modelo.
+//! proveedor del modelo. Con vía libre, el permiso de sudo del host da a elegir
+//! «solo esta orden» (por defecto) o «hasta que acabe la ventana», y si el
+//! arranque del host cambió desde la foto de antes (`aviso_arranque`), lo que
+//! cambió va en rojo al final de lo que se aprueba: `Ctrl+K` no aprueba sin
+//! haberlo pintado.
 //!
 //! Se deriva todo del área en cada pintado (T45):
 //!
@@ -42,7 +46,8 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use ratatui::Frame;
 
-use crate::agentes::peticiones::{DetallePeticionAgente, NecesidadSudo};
+use crate::agentes::foto::ClaseCambio;
+use crate::agentes::peticiones::{AvisoArranque, DetallePeticionAgente, NecesidadSudo};
 use crate::app::agentes::es_marca_peligrosa;
 use crate::app::agentes_aprobacion::{
     DialogoAprobacion, FaseAprobacion, MOTIVO_MAXIMO, PLAZO_RESPUESTA,
@@ -280,8 +285,30 @@ struct Region<'a> {
     /// destino del enlace, si lo es).
     texto: Cow<'a, str>,
     clase: Clase,
+    /// El aviso del arranque de una vía libre, si lo hay: va detrás del texto,
+    /// en rojo, con una línea en blanco delante (sin copiar el texto, que
+    /// puede ser un diff de megas).
+    aviso: Option<String>,
     /// Primer renglón que se pidió ver (se ajusta al máximo al pintar).
     inicio: usize,
+}
+
+impl Region<'_> {
+    /// Cada línea de la región y si es del aviso del arranque (en rojo).
+    fn lineas(&self) -> impl Iterator<Item = (&str, bool)> + '_ {
+        let aviso = self.aviso.as_deref();
+        let separador = aviso.filter(|_| !self.texto.is_empty()).map(|_| "");
+        self.texto
+            .lines()
+            .map(|linea| (linea, false))
+            .chain(separador.into_iter().map(|linea| (linea, true)))
+            .chain(
+                aviso
+                    .into_iter()
+                    .flat_map(str::lines)
+                    .map(|linea| (linea, true)),
+            )
+    }
 }
 
 /// Una línea con su prioridad: cuando no cabe todo, se pierden primero las de
@@ -432,7 +459,71 @@ const HERRAMIENTA_LEER: &str = "leer_fichero";
 /// que exigir.
 #[must_use]
 pub fn hay_que_verla_entera(detalle: &DetallePeticionAgente) -> bool {
-    forma_de(detalle) == Forma::Lectura && detalle.ruta.is_some()
+    (forma_de(detalle) == Forma::Lectura && detalle.ruta.is_some())
+        || detalle.aviso_arranque.is_some()
+}
+
+/// Las líneas del aviso del arranque de una vía libre (§7.6): qué cambió desde
+/// la foto de antes (o por qué no se pudo comparar) y lo que significa aprobar
+/// así. Cada ruta se sanea aquí, antes de juntarlas: un salto de línea en una
+/// ruta sale como `␊` y no puede fingir otra línea del aviso.
+#[must_use]
+pub fn lineas_del_aviso_arranque(aviso: &AvisoArranque, host: &str) -> Vec<String> {
+    let host = sanear_linea(host, false);
+    let mut lineas = vec![format!(
+        "El arranque de {host} no es el de la foto de antes:"
+    )];
+    if aviso.sin_foto_de_antes {
+        lineas.push("no hay foto de antes de la vía libre: no se puede comparar".to_string());
+    }
+    if aviso.no_comprobado {
+        lineas.push("no se pudo comprobar ahora".to_string());
+    }
+    for cambio in &aviso.cambios {
+        let verbo = match cambio.clase {
+            ClaseCambio::Nuevo => "apareció",
+            ClaseCambio::Cambiado => "cambió",
+            ClaseCambio::Borrado => "desapareció",
+        };
+        lineas.push(format!(
+            "{verbo} {} desde que abriste la vía libre",
+            sanear_linea(&cambio.ruta, false)
+        ));
+    }
+    if aviso.mas > 0 {
+        lineas.push(format!(
+            "y {} {} más",
+            aviso.mas,
+            if aviso.mas == 1 { "cambio" } else { "cambios" }
+        ));
+    }
+    lineas.push(
+        "Si apruebas, la contraseña de sudo va a un host cuyo arranque cambió: lo que se dejó \
+         ahí puede verla."
+            .to_string(),
+    );
+    lineas
+}
+
+/// La línea de la cabecera que avisa del arranque cambiado (el detalle va al
+/// final de lo que se aprueba). En estrecho, corta: lo que cuenta es la región.
+fn resumen_del_aviso(aviso: &AvisoArranque, host: &str, estrecho: bool) -> String {
+    let cambio = !aviso.cambios.is_empty() || aviso.mas > 0;
+    if estrecho {
+        return if cambio {
+            "⚠ arranque cambiado: ver al final".to_string()
+        } else {
+            "⚠ arranque sin comparar: ver al final".to_string()
+        };
+    }
+    let que = if cambio {
+        "cambió desde que abriste la vía libre"
+    } else if aviso.sin_foto_de_antes {
+        "no tiene foto de antes"
+    } else {
+        "no se pudo comprobar"
+    };
+    format!("⚠ El arranque de {host} {que}: míralo al final antes de aprobar.")
 }
 
 /// El fichero que de verdad se leerá, si es otro que la ruta pedida (un
@@ -646,6 +737,13 @@ fn cabecera_de(
             }
         }
     }
+    if let Some(aviso) = &detalle.aviso_arranque {
+        // Sin sitio, se pierde antes que la región, que es donde está el aviso.
+        lineas.push((
+            u8::from(estrecho),
+            en_critico(resumen_del_aviso(aviso, &host, estrecho), tema),
+        ));
+    }
     lineas
 }
 
@@ -680,14 +778,81 @@ fn region_de<'a>(
             Clase::Comando,
             "Comando:",
         ),
-        Forma::Servicio | Forma::Otra => return None,
+        // Sin orden ni diff, solo hay región si hay aviso del arranque.
+        Forma::Servicio | Forma::Otra => {
+            detalle.aviso_arranque.as_ref()?;
+            (Cow::Borrowed(""), Clase::Orden, "Arranque:")
+        }
     };
+    let aviso = detalle
+        .aviso_arranque
+        .as_ref()
+        .map(|aviso| lineas_del_aviso_arranque(aviso, &detalle.host).join("\n"));
     Some(Region {
         etiqueta: Some(en_acento(etiqueta, tema)),
         texto,
         clase,
+        aviso,
         inicio: dialogo.desplazamiento,
     })
+}
+
+/// Las líneas del permiso de sudo de una vía libre: las dos opciones (la
+/// elegida, marcada) y, con sitio, lo que significa cada una.
+fn pie_de_permiso_libre(
+    dialogo: &DialogoAprobacion,
+    detalle: &DetallePeticionAgente,
+    estrecho: bool,
+    tema: &Tema,
+) -> Vec<LineaConPrioridad> {
+    let opcion = |marcada: bool| if marcada { "(•)" } else { "( )" };
+    let estilo = |marcada: bool| {
+        let base = Style::default().fg(tema.paleta.texto);
+        if marcada {
+            base.fg(tema.paleta.acento).add_modifier(Modifier::BOLD)
+        } else {
+            base
+        }
+    };
+    let sola = !dialogo.hasta_fin;
+    // En estrecho, en un renglón (el que sobra es para lo que se aprueba).
+    let opciones = if estrecho {
+        Line::from(vec![
+            Span::styled(format!("{} esta orden", opcion(sola)), estilo(sola)),
+            Span::raw("  "),
+            Span::styled(format!("{} hasta el fin", opcion(!sola)), estilo(!sola)),
+        ])
+    } else {
+        Line::from(vec![
+            Span::styled(
+                "Permiso  ",
+                Style::default()
+                    .fg(tema.paleta.acento)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(format!("{} solo esta orden", opcion(sola)), estilo(sola)),
+            Span::raw("   "),
+            Span::styled(
+                format!("{} hasta que acabe la ventana", opcion(!sola)),
+                estilo(!sola),
+            ),
+        ])
+    };
+    vec![
+        (0, opciones),
+        (
+            2,
+            tenue(
+                format!(
+                    "Con vía libre, sudo pide permiso una vez por host: «hasta que acabe la \
+                     ventana» deja correr sin preguntar las siguientes con sudo en {} (s en \
+                     MODOS lo olvida).",
+                    dato(&detalle.host, tema.ascii)
+                ),
+                tema,
+            ),
+        ),
+    ]
 }
 
 /// `[ ••••┃ ]` de un campo enmascarado.
@@ -866,6 +1031,9 @@ fn plano<'a>(dialogo: &'a DialogoAprobacion, tema: &Tema, estrecho: bool, ahora:
     match dialogo.fase {
         FaseAprobacion::Cargando => {}
         FaseAprobacion::Revisando => {
+            if detalle.sudo_libre {
+                pie.extend(pie_de_permiso_libre(dialogo, detalle, estrecho, tema));
+            }
             pie.extend(pie_de_sudo(dialogo, detalle, estrecho, tema));
             pie.push(linea_de_edad(detalle, ahora, tema));
             let mut pares: Vec<(&str, &str)> = vec![("Ctrl+K", "aprobar")];
@@ -880,6 +1048,9 @@ fn plano<'a>(dialogo: &'a DialogoAprobacion, tema: &Tema, estrecho: bool, ahora:
                 } else {
                     ("↑↓ PgUp PgDn", "desplazar")
                 });
+            }
+            if detalle.sudo_libre && !(dialogo.sudo.campo_visible() && dialogo.sudo.foco) {
+                pares.push(("←→", "permiso"));
             }
             if dialogo.sudo.campo_visible() {
                 pares.push(if dialogo.sudo.foco {
@@ -1041,12 +1212,21 @@ fn estilo_de(linea: &str, clase: Clase, tema: &Tema) -> Style {
     Style::default().fg(color)
 }
 
-/// Renglones que ocupa el texto entero en `ancho` columnas: lo que el
+/// [`renglones_de_lineas`] de un texto entero (las pruebas).
+#[cfg(test)]
+fn renglones_del_texto(texto: &str, ancho: usize, ascii: bool) -> usize {
+    renglones_de_lineas(texto.lines(), ancho, ascii)
+}
+
+/// Renglones que ocupan las líneas de la región en `ancho` columnas: lo que el
 /// desplazamiento recorre. Cada línea se cuenta una vez y sin reservar memoria
 /// salvo las que hay que sanear.
-fn renglones_del_texto(texto: &str, ancho: usize, ascii: bool) -> usize {
-    texto
-        .lines()
+fn renglones_de_lineas<'a>(
+    lineas: impl Iterator<Item = &'a str>,
+    ancho: usize,
+    ascii: bool,
+) -> usize {
+    lineas
         .map(|linea| renglones_de_cruda(linea, ancho, ascii))
         .sum()
 }
@@ -1057,11 +1237,22 @@ fn inicio_maximo(total: usize, filas: usize) -> usize {
     total.saturating_sub(filas)
 }
 
-/// Renglones que pide el texto desde su primera línea, sin pasar de `tope` (para
-/// dimensionar el diálogo: solo mira las líneas que hagan falta).
+/// [`filas_previstas_de`] de un texto entero (las pruebas).
+#[cfg(test)]
 fn filas_previstas(texto: &str, ancho: usize, tope: usize, ascii: bool) -> usize {
+    filas_previstas_de(texto.lines(), ancho, tope, ascii)
+}
+
+/// Renglones que piden las líneas desde la primera, sin pasar de `tope` (para
+/// dimensionar el diálogo: solo mira las líneas que hagan falta).
+fn filas_previstas_de<'a>(
+    lineas: impl Iterator<Item = &'a str>,
+    ancho: usize,
+    tope: usize,
+    ascii: bool,
+) -> usize {
     let mut filas = 0;
-    for linea in texto.lines() {
+    for linea in lineas {
         filas += renglones_de_cruda(linea, ancho, ascii);
         if filas >= tope {
             return tope;
@@ -1071,9 +1262,10 @@ fn filas_previstas(texto: &str, ancho: usize, tope: usize, ascii: bool) -> usize
 }
 
 /// Pinta los renglones visibles desde el renglón `inicio` (el primero del texto
-/// es el 0): hasta llenar `filas`. Las líneas anteriores solo se cuentan.
-fn renglones_visibles(
-    texto: &str,
+/// es el 0): hasta llenar `filas`. Las líneas anteriores solo se cuentan. Las
+/// del aviso del arranque van en rojo.
+fn renglones_visibles<'a>(
+    lineas: impl Iterator<Item = (&'a str, bool)>,
     clase: Clase,
     inicio: usize,
     filas: usize,
@@ -1086,7 +1278,7 @@ fn renglones_visibles(
     let mut renglones: Vec<Line<'static>> = Vec::with_capacity(filas);
     // Renglones que quedan por saltar antes de empezar a pintar.
     let mut saltar = inicio;
-    for linea in texto.lines() {
+    for (linea, de_aviso) in lineas {
         if renglones.len() >= filas {
             break;
         }
@@ -1097,7 +1289,13 @@ fn renglones_visibles(
                 continue;
             }
         }
-        let estilo = estilo_de(linea, clase, tema);
+        let estilo = if de_aviso {
+            Style::default()
+                .fg(tema.paleta.critico)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            estilo_de(linea, clase, tema)
+        };
         let saneada = sanear_linea(linea, ascii);
         for (indice, trozo) in trocear(&saneada, hueco).into_iter().enumerate() {
             if indice < saltar {
@@ -1214,8 +1412,8 @@ fn pintar(marco: &mut Frame, area: Rect, tema: &Tema, plano: Plano<'_>, disp: &m
     let fijas = renglones_totales(&cabecera) + renglones_totales(&pie) + con_etiqueta + reglas;
     // Alto deseado: lo fijo más lo que pida el texto (hasta el área).
     let region_deseada = region.as_ref().map_or(0, |r| {
-        filas_previstas(
-            &r.texto,
+        filas_previstas_de(
+            r.lineas().map(|(linea, _)| linea),
             ancho_texto.saturating_sub(CANAL),
             usable_maximo,
             ascii,
@@ -1252,7 +1450,7 @@ fn pintar(marco: &mut Frame, area: Rect, tema: &Tema, plano: Plano<'_>, disp: &m
     if let Some(region) = &region {
         if filas_region > 0 {
             let hueco = ancho_texto.saturating_sub(CANAL).max(1);
-            let total = renglones_del_texto(&region.texto, hueco, ascii);
+            let total = renglones_de_lineas(region.lineas().map(|(linea, _)| linea), hueco, ascii);
             let maximo = inicio_maximo(total, filas_region);
             let inicio = region.inicio.min(maximo);
             disp.registrar(
@@ -1267,7 +1465,7 @@ fn pintar(marco: &mut Frame, area: Rect, tema: &Tema, plano: Plano<'_>, disp: &m
                 renglones_region.push(tenue("  (sin cambios)", tema));
             } else {
                 renglones_region = renglones_visibles(
-                    &region.texto,
+                    region.lineas(),
                     region.clase,
                     inicio,
                     filas_region,
@@ -1699,5 +1897,105 @@ mod pruebas {
         assert_eq!(caduca(-3), "caducada");
         assert_eq!(abreviar_suma(&"4f9c".repeat(16), false).chars().count(), 9);
         assert_eq!(abreviar_suma("abc", false), "abc");
+    }
+
+    // ------------------------------------------ el aviso del arranque (S2)
+
+    use crate::agentes::foto::{Aspectos, CambioFoto, Grupo};
+
+    fn cambio(clase: ClaseCambio, ruta: &str) -> CambioFoto {
+        CambioFoto {
+            clase,
+            grupo: Grupo::B,
+            ruta: ruta.to_string(),
+            aspectos: Aspectos::default(),
+        }
+    }
+
+    #[test]
+    fn el_aviso_del_arranque_dice_cada_cambio_sin_fingir_lineas() {
+        let aviso = AvisoArranque {
+            sin_foto_de_antes: false,
+            no_comprobado: false,
+            cambios: vec![
+                cambio(ClaseCambio::Cambiado, "~/.bashrc"),
+                cambio(ClaseCambio::Nuevo, "~/.ssh/rc\nfalsa"),
+                cambio(ClaseCambio::Borrado, "~/bin/x\u{202e}y"),
+            ],
+            mas: 1,
+        };
+        let lineas = lineas_del_aviso_arranque(&aviso, "web\u{1b}-01");
+        assert_eq!(
+            lineas[0],
+            "El arranque de web␛-01 no es el de la foto de antes:"
+        );
+        assert!(lineas.contains(&"cambió ~/.bashrc desde que abriste la vía libre".to_string()));
+        assert!(
+            lineas.contains(&"apareció ~/.ssh/rc␊falsa desde que abriste la vía libre".to_string())
+        );
+        assert!(lineas
+            .contains(&"desapareció ~/bin/x\u{fffd}y desde que abriste la vía libre".to_string()));
+        assert!(lineas.contains(&"y 1 cambio más".to_string()));
+        assert!(lineas.last().unwrap().contains("puede verla"));
+        // Ninguna línea lleva un salto (cada una es una línea de la región).
+        assert!(lineas.iter().all(|linea| !linea.contains('\n')));
+        // Sin foto de antes o sin comprobar, se dice.
+        let sin_foto = AvisoArranque {
+            sin_foto_de_antes: true,
+            no_comprobado: true,
+            ..AvisoArranque::default()
+        };
+        let lineas = lineas_del_aviso_arranque(&sin_foto, "web-01");
+        assert!(lineas
+            .iter()
+            .any(|linea| linea.contains("no hay foto de antes")));
+        assert!(lineas
+            .iter()
+            .any(|linea| linea.contains("no se pudo comprobar")));
+        assert!(resumen_del_aviso(&sin_foto, "web-01", false).contains("no tiene foto de antes"));
+        assert!(resumen_del_aviso(&aviso, "web-01", false).contains("cambió"));
+        assert!(resumen_del_aviso(&aviso, "web-01", true).chars().count() <= 34);
+    }
+
+    #[test]
+    fn la_region_lleva_el_aviso_detras_del_texto_y_marcado() {
+        let region = Region {
+            etiqueta: None,
+            texto: Cow::Borrowed("sudo -- apt install -y fail2ban"),
+            clase: Clase::Orden,
+            aviso: Some("uno\ndos".to_string()),
+            inicio: 0,
+        };
+        let lineas: Vec<(&str, bool)> = region.lineas().collect();
+        assert_eq!(
+            lineas,
+            vec![
+                ("sudo -- apt install -y fail2ban", false),
+                ("", true),
+                ("uno", true),
+                ("dos", true),
+            ]
+        );
+        // Sin texto (una acción), solo el aviso, sin la línea en blanco.
+        let solo = Region {
+            texto: Cow::Borrowed(""),
+            ..region
+        };
+        assert_eq!(
+            solo.lineas().collect::<Vec<_>>(),
+            vec![("uno", true), ("dos", true)]
+        );
+        // Sin aviso, el texto tal cual.
+        let sin_aviso = Region {
+            etiqueta: None,
+            texto: Cow::Borrowed("a\nb"),
+            clase: Clase::Diff,
+            aviso: None,
+            inicio: 0,
+        };
+        assert_eq!(
+            sin_aviso.lineas().collect::<Vec<_>>(),
+            vec![("a", false), ("b", false)]
+        );
     }
 }

@@ -1,5 +1,11 @@
 //! Pintado de los diálogos de la vista Agentes (informe de la Fase 18b, §6.4 y
-//! §6.6): MODO PARA AGENTES, CONFIGURAR UN AGENTE y LO QUE VIO EL AGENTE.
+//! §6.6): MODO PARA AGENTES (con PREPARADO, la vía libre preparada), ACEPTAR
+//! LA VÍA LIBRE, CONFIGURAR UN AGENTE y LO QUE VIO EL AGENTE.
+//!
+//! PREPARADO va al final del cuerpo de MODO PARA AGENTES: lo que se abre con
+//! `Ctrl+K` tiene que haberse pintado hasta su última fila (lo apunta
+//! `App::sincronizar_agentes`), y cada host dice su clase con glifo, color y
+//! texto (T5: nunca solo con el color).
 //!
 //! Todos son una `Hoja` de `dialogos.rs`: encogen al área, el pie con las
 //! teclas queda fijo abajo y el cuerpo se desplaza (siguiendo el foco en los
@@ -16,10 +22,11 @@ use ratatui::Frame;
 use crate::agentes::clave::EstadoFichero;
 use crate::agentes::config_claude::ClienteBloque;
 use crate::agentes::modos::frase_del_modo;
+use crate::agentes::peticiones::ClasePreparado;
 use crate::almacen::agentes::ModoAgente;
 use crate::app::agentes::dialogos::{
-    texto_de_duracion, CampoConfigurar, CampoModo, DialogoAgentes, FormularioConfigurar,
-    FormularioModo, OpcionDestino, VistaSalida,
+    texto_de_duracion, CampoConfigurar, CampoModo, DialogoAgentes, FilaPreparada,
+    FormularioConfigurar, FormularioModo, OpcionDestino, Preparacion, VistaAceptar, VistaSalida,
 };
 use crate::app::App;
 use crate::tema::Tema;
@@ -32,8 +39,12 @@ use crate::ui::disposicion::{
 
 /// Ancho que pide cada diálogo con sitio.
 const ANCHO_MODO: u16 = 74;
+const ANCHO_ACEPTAR: u16 = 70;
 const ANCHO_CONFIGURAR: u16 = 64;
 const ANCHO_SALIDA: u16 = 100;
+/// Lo más que se rellena la columna del nombre de un host en PREPARADO: uno
+/// más largo va entero y su texto, detrás (la línea se parte, nada se recorta).
+const ANCHO_NOMBRE_PREPARADO: usize = 20;
 /// Ancho de la columna de rótulos de los formularios.
 const ROTULO: usize = 10;
 /// Destinos visibles a la vez en MODO PARA AGENTES.
@@ -53,6 +64,7 @@ pub fn minimo(dialogo: &DialogoAgentes) -> Minimo {
         tamano: MINIMO_DIALOGO_AGENTES,
         exige: match dialogo {
             DialogoAgentes::Modo(_) => "modo para agentes",
+            DialogoAgentes::Aceptar(_) => "aceptar la vía libre",
             DialogoAgentes::Configurar(_) => "configurar un agente",
             DialogoAgentes::Salida(_) => "lo que vio el agente",
         },
@@ -77,6 +89,7 @@ pub fn dibujar_dialogo(
                 hoja_modo(formulario, estrecho, ancho_texto, tema),
             )
         }
+        DialogoAgentes::Aceptar(vista) => (ANCHO_ACEPTAR, hoja_aceptar(vista, estrecho, tema)),
         DialogoAgentes::Configurar(formulario) => (
             ANCHO_CONFIGURAR,
             hoja_configurar(formulario, estrecho, tema),
@@ -376,14 +389,11 @@ fn hoja_modo(formulario: &FormularioModo, estrecho: bool, ancho_texto: usize, te
         frase,
     )));
     if formulario.modo == ModoAgente::Libre {
-        // CONTRATO-S2-T4: aquí irá el bloque PREPARADO (cada host con su clase,
-        // de `LibrePreparado`, que arma `puerta_libre::clasificar_preparacion`)
-        // y `Ctrl+K` abrirá la vía libre. Hasta entonces se da sin preparar y el
-        // servidor la trata como «con aprobación».
-        cuerpo.push(tenue(
-            "Por ahora se da sin preparar: hasta que se prepare, cuenta como «con aprobación».",
-            tema,
-        ));
+        // PREPARADO, al final del cuerpo: lo que se abre se ve hasta su última
+        // fila antes de `Ctrl+K`.
+        if let Some(linea) = bloque_preparado(formulario, estrecho, tema, &mut cuerpo) {
+            linea_con_foco = linea;
+        }
     } else {
         cuerpo.push(tenue(
             "Lo que lea sale hacia el proveedor de su modelo.",
@@ -395,25 +405,312 @@ fn hoja_modo(formulario: &FormularioModo, estrecho: bool, ancho_texto: usize, te
     if let Some(error) = &formulario.error {
         pie.push(en_error(error.clone(), tema));
     }
-    // Siempre, el nombre completo del destino resaltado (saneado y partido en
-    // renglones por columnas por la `Hoja`): dos destinos con el mismo
-    // comienzo no se distinguen en la lista, y lo que se marca da acceso a
-    // ese host.
-    if let Some(destino) = resaltado {
+    // El nombre completo del destino resaltado (saneado y partido en renglones
+    // por columnas por la `Hoja`): dos destinos con el mismo comienzo no se
+    // distinguen en la lista, y lo que se marca da acceso a ese host. En
+    // PREPARADO cada host ya va con su nombre entero.
+    if let Some(destino) = resaltado.filter(|_| !activo(CampoModo::Preparado)) {
         pie.push(linea_del_destino(destino, estrecho, tema));
     }
-    pie.push(teclas(
-        &[
+    let pares: Vec<(&str, &str)> = match (&formulario.modo, &formulario.preparacion) {
+        (ModoAgente::Libre, Preparacion::Lista(_)) => vec![
+            (
+                "Ctrl+K",
+                if estrecho {
+                    "abrir"
+                } else {
+                    "abrir la vía libre"
+                },
+            ),
+            ("espacio", "marcar"),
+            ("⇥", "campo"),
+            (
+                "↵",
+                if estrecho {
+                    "preparar"
+                } else {
+                    "preparar otra vez"
+                },
+            ),
+            ("esc", "cancelar"),
+        ],
+        (ModoAgente::Libre, _) => vec![
+            ("espacio", "marcar"),
+            ("⇥", "campo"),
+            ("↵", "preparar"),
+            ("esc", "cancelar"),
+        ],
+        _ => vec![
             ("espacio", "marcar"),
             ("⇥", "campo"),
             ("↵", "dar"),
             ("esc", "cancelar"),
         ],
-        tema,
-    ));
+    };
+    pie.push(teclas(&pares, tema));
     Hoja::nueva("MODO PARA AGENTES", cuerpo, pie)
         .peligro(formulario.modo == ModoAgente::Libre)
         .foco(linea_con_foco)
+}
+
+// --------------------------------------------------------------- PREPARADO
+
+/// El glifo de una clase de PREPARADO y su color (T5: la clase la dice
+/// también el texto de la fila). En ASCII, `ok`, `!`, `-` y `x`.
+fn glifo_de_clase(clase: ClasePreparado, tema: &Tema) -> (&'static str, ratatui::style::Color) {
+    match clase {
+        ClasePreparado::Verde => (crate::ui::tecla(tema, "✓", "ok"), tema.paleta.correcto),
+        ClasePreparado::Amarillo => ("⚠", tema.paleta.acento),
+        ClasePreparado::Rojo => ("⚠", tema.paleta.critico),
+        ClasePreparado::SinRespuesta => ("·", tema.paleta.inactivo),
+        ClasePreparado::Verificaciones => ("✕", tema.paleta.inactivo),
+    }
+}
+
+/// Añade al cuerpo el bloque PREPARADO de la vía libre (§6.4) y devuelve la
+/// línea con el foco si lo tiene: cada host con su casilla (sin ella los que
+/// tienen verificaciones previas), su clase y lo que dice, con los rojos sin
+/// marcar y, delante, la frase de lo que significa dejarlos así.
+fn bloque_preparado(
+    formulario: &FormularioModo,
+    estrecho: bool,
+    tema: &Tema,
+    cuerpo: &mut Vec<Line<'static>>,
+) -> Option<usize> {
+    let activo = formulario.foco == CampoModo::Preparado;
+    let punto = tema.glifos.punto_medio;
+    let cabecera = |extra: String| {
+        Line::from(vec![
+            Span::styled(
+                "PREPARADO".to_string(),
+                Style::default()
+                    .fg(if activo {
+                        tema.paleta.acento
+                    } else {
+                        tema.paleta.texto
+                    })
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(extra, Style::default().fg(tema.paleta.inactivo)),
+        ])
+    };
+    cuerpo.push(Line::from(""));
+    let preparado = match &formulario.preparacion {
+        Preparacion::Nada => {
+            cuerpo.push(cabecera(String::new()));
+            cuerpo.push(tenue(
+                if estrecho {
+                    "↵ la prepara (sin cambiar nada); Ctrl+K la abre."
+                } else {
+                    "↵ la prepara en estos hosts sin cambiar nada en ellos; Ctrl+K la abre."
+                },
+                tema,
+            ));
+            return None;
+        }
+        Preparacion::Preparando { hosts, .. } => {
+            let linea = cuerpo.len();
+            cuerpo.push(cabecera(format!(
+                " {punto} preparando {}…",
+                if hosts.len() == 1 {
+                    "1 host".to_string()
+                } else {
+                    format!("{} hosts", hosts.len())
+                }
+            )));
+            cuerpo.push(tenue(
+                "Mira cada host sin cambiar nada: root, sudo y si se puede bloquear.",
+                tema,
+            ));
+            return activo.then_some(linea);
+        }
+        Preparacion::Lista(preparado) => preparado,
+    };
+    let cabecera_linea = cuerpo.len();
+    if preparado.filas.is_empty() {
+        cuerpo.push(cabecera(String::new()));
+        cuerpo.push(tenue(
+            "Ningún host ahora: los que entren se preparan en su primera acción.",
+            tema,
+        ));
+        return activo.then_some(cabecera_linea);
+    }
+    cuerpo.push(cabecera(format!(
+        " {punto} {} {punto} {} marcados",
+        if preparado.filas.len() == 1 {
+            "1 host".to_string()
+        } else {
+            format!("{} hosts", preparado.filas.len())
+        },
+        preparado.filas.iter().filter(|fila| fila.marcado).count()
+    )));
+    // Lo que significa dejar un rojo sin marcar, antes de las filas (que van
+    // las últimas).
+    if preparado
+        .filas
+        .iter()
+        .any(|fila| fila.host.clase == ClasePreparado::Rojo)
+    {
+        cuerpo.push(Line::from(Span::styled(
+            if estrecho {
+                "Un rojo sin marcar queda suspendido («con aprobación»).".to_string()
+            } else {
+                "Un host en rojo sin marcar queda suspendido («con aprobación») hasta que lo \
+                 aceptes (a en MODOS)."
+                    .to_string()
+            },
+            Style::default().fg(tema.paleta.critico),
+        )));
+    }
+    let ancho_nombre = preparado
+        .filas
+        .iter()
+        .map(|fila| columnas(&sanear_linea(&fila.host.host, tema.ascii)))
+        .max()
+        .unwrap_or(0)
+        .min(if estrecho {
+            ANCHO_NOMBRE_DESTINO_ESTRECHO
+        } else {
+            ANCHO_NOMBRE_PREPARADO
+        });
+    let cursor = formulario
+        .cursor_preparado
+        .min(preparado.filas.len().saturating_sub(1));
+    let mut con_foco = None;
+    for (indice, fila) in preparado.filas.iter().enumerate() {
+        let resaltada = activo && indice == cursor;
+        if resaltada {
+            con_foco = Some(cuerpo.len());
+        }
+        cuerpo.push(fila_preparada(fila, resaltada, ancho_nombre, tema));
+    }
+    con_foco.or_else(|| activo.then_some(cabecera_linea))
+}
+
+/// Una fila de PREPARADO: `▸ [x] ✓ web-01   sudo bloqueado (setpriv) · …`.
+fn fila_preparada(
+    fila: &FilaPreparada,
+    resaltada: bool,
+    ancho_nombre: usize,
+    tema: &Tema,
+) -> Line<'static> {
+    let (glifo, color) = glifo_de_clase(fila.host.clase, tema);
+    let negrita = |estilo: Style| {
+        if resaltada {
+            estilo.add_modifier(Modifier::BOLD)
+        } else {
+            estilo
+        }
+    };
+    let casilla_o_hueco = if fila.tiene_casilla() {
+        casilla(fila.marcado)
+    } else {
+        "   "
+    };
+    let nombre = sanear_linea(&fila.host.host, tema.ascii);
+    let color_texto = match fila.host.clase {
+        ClasePreparado::Rojo => tema.paleta.critico,
+        ClasePreparado::Amarillo => tema.paleta.acento,
+        ClasePreparado::Verde => tema.paleta.texto,
+        ClasePreparado::SinRespuesta | ClasePreparado::Verificaciones => tema.paleta.inactivo,
+    };
+    // La marca de la fila resaltada va sola en el primer tramo (dos columnas,
+    // acabadas en blanco), como los blancos de las demás: al partir la fila,
+    // la `Hoja` sangra lo que sigue lo mismo en todas.
+    let marca = if resaltada {
+        tema.glifos.seleccion
+    } else {
+        " "
+    };
+    let spans = vec![
+        Span::styled(
+            format!("{marca} "),
+            negrita(Style::default().fg(tema.paleta.acento)),
+        ),
+        Span::styled(
+            format!("{casilla_o_hueco} {glifo} "),
+            negrita(Style::default().fg(color)),
+        ),
+        Span::styled(
+            rellenar(&nombre, ancho_nombre),
+            negrita(Style::default().fg(color)),
+        ),
+        Span::raw("  "),
+        Span::styled(
+            sanear_linea(&fila.host.texto, tema.ascii),
+            negrita(Style::default().fg(color_texto)),
+        ),
+    ];
+    Line::from(spans)
+}
+
+// ---------------------------------------------------- ACEPTAR LA VÍA LIBRE
+
+fn hoja_aceptar(vista: &VistaAceptar, estrecho: bool, tema: &Tema) -> Hoja {
+    let ascii = tema.ascii;
+    let mut cuerpo: Vec<Line<'static>> = Vec::new();
+    let Some(host) = vista.actual() else {
+        return Hoja::nueva(
+            "ACEPTAR LA VÍA LIBRE",
+            vec![tenue("No queda ningún host suspendido.", tema)],
+            vec![teclas(&[("esc", "cerrar")], tema)],
+        );
+    };
+    let nombre = sanear_linea(&host.host, ascii);
+    let mut linea_host = vec![
+        rotulo("Host", false, tema),
+        Span::styled(
+            nombre.clone(),
+            Style::default()
+                .fg(tema.paleta.critico)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ];
+    if vista.hosts.len() > 1 {
+        linea_host.push(Span::styled(
+            format!("  {} de {}", vista.elegido + 1, vista.hosts.len()),
+            Style::default().fg(tema.paleta.inactivo),
+        ));
+    }
+    cuerpo.push(Line::from(linea_host));
+    cuerpo.push(Line::from(vec![
+        rotulo("Vía libre", false, tema),
+        Span::styled(
+            sanear_linea(&vista.destinos, ascii),
+            Style::default().fg(tema.paleta.texto),
+        ),
+    ]));
+    cuerpo.push(Line::from(""));
+    cuerpo.push(Line::from(Span::styled(
+        "Está suspendida («con aprobación») porque:".to_string(),
+        Style::default().fg(tema.paleta.acento),
+    )));
+    if host.avisos.is_empty() {
+        cuerpo.push(tenue("(el servidor no dijo por qué)", tema));
+    }
+    for aviso in &host.avisos {
+        cuerpo.push(Line::from(Span::styled(
+            format!("⚠ {}", sanear_linea(aviso, ascii)),
+            Style::default()
+                .fg(tema.paleta.critico)
+                .add_modifier(Modifier::BOLD),
+        )));
+    }
+    cuerpo.push(Line::from(""));
+    cuerpo.push(normal(
+        format!(
+            "Si la aceptas, el agente puede hacer en {nombre} todo lo que puede tu usuario sin \
+             pedir permiso (salvo sudo, que va por MAGI) hasta que acabe la vía libre."
+        ),
+        tema,
+    ));
+    let mut pares: Vec<(&str, &str)> = vec![("Ctrl+K", "aceptar")];
+    if vista.hosts.len() > 1 {
+        pares.push(("←→", if estrecho { "otro" } else { "otro host" }));
+    }
+    pares.push(("↑↓", "desplazar"));
+    pares.push(("esc", "cerrar"));
+    Hoja::nueva("ACEPTAR LA VÍA LIBRE", cuerpo, vec![teclas(&pares, tema)]).peligro(true)
 }
 
 // ------------------------------------------------- CONFIGURAR UN AGENTE

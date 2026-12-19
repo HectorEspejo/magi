@@ -10,7 +10,14 @@
 //! (`agentes.clave`, 600) y copia su bloque sin la clave; rehacerla con
 //! confirmación; dar un modo con su frase y sus duraciones; lo que vio el
 //! agente; la barra global en todas las vistas; y entrada hostil (caracteres de
-//! control, respuestas que no se esperaban, listas enormes).
+//! control, respuestas que no se esperaban, listas enormes). Desde el Sprint 2
+//! de la 18b, la vía libre: `↵` la prepara (`PrepararLibre`) y PREPARADO enseña
+//! cada host con su clase y su casilla; `Ctrl+K` la abre con lo preparado (de
+//! menos de 10 min y visto hasta el final), avisa con `ModosCambiados` y acepta
+//! detrás los rojos marcados (`AceptarLibre`); MODOS la pinta con su sudo
+//! (`LibreAgentes`), `s` lo olvida y `a` acepta un host suspendido con su aviso
+//! a la vista. Lo de la vía libre se construye con
+//! `puerta_libre::clasificar_preparacion`, la misma que usa el servidor.
 
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
@@ -23,18 +30,22 @@ use ratatui::Terminal;
 use zeroize::Zeroizing;
 
 use magi::agentes::claves::{self, ClaveGenerada};
+use magi::agentes::foto::Calculadora;
 use magi::agentes::peticiones::{
-    InfoActividadAgente, InfoAgenteConectado, InfoPeticionAgente, NecesidadSudo,
+    Bloqueo, EstadoLibre, HostPreparado, InfoActividadAgente, InfoAgenteConectado, InfoLibreHost,
+    InfoPeticionAgente, NecesidadSudo, RecuentosLibre, SudoLibre,
 };
 use magi::agentes::protocolo::{ClientePuerta, EstadoPeticion};
 use magi::almacen::agentes::{DestinoModo, ModoAgente, QUITADO_POR_CORTE};
+use magi::app::agentes::dialogos::{DialogoAgentes, Preparacion};
 use magi::app::agentes::BloqueAgentes;
 use magi::app::{App, Dialogo, Evento};
 use magi::config::{Config, Rutas};
 use magi::modelo::{DatosHost, EntradaRegistro, Origen};
 use magi::protocolo::{
-    EstadoSesionRemota, InfoSesion, MensajeCliente, MensajeServidor, RANGO_AGENTES,
+    EstadoSesionRemota, InfoSesion, MensajeCliente, MensajeServidor, RANGO_AGENTES, RANGO_LIBRE,
 };
+use magi::servidor::puerta_libre::{self, FuenteProcesos, SudoPreparado};
 use magi::tema::Tema;
 use magi::ui::Vista;
 
@@ -475,6 +486,121 @@ fn corte_enviado(enviados: &[MensajeCliente]) -> Option<u64> {
         MensajeCliente::CortarAgentes { peticion_id } => Some(*peticion_id),
         _ => None,
     })
+}
+
+/// El `PrepararLibre` que se mandó: su `peticion_id` y los hosts.
+fn preparar_enviado(enviados: &[MensajeCliente]) -> Option<(u64, Vec<i64>)> {
+    enviados.iter().find_map(|mensaje| match mensaje {
+        MensajeCliente::PrepararLibre { peticion_id, hosts } => Some((*peticion_id, hosts.clone())),
+        _ => None,
+    })
+}
+
+/// Los `AceptarLibre` que se mandaron: `(peticion_id, host_id)`.
+fn aceptados(enviados: &[MensajeCliente]) -> Vec<(u64, i64)> {
+    enviados
+        .iter()
+        .filter_map(|mensaje| match mensaje {
+            MensajeCliente::AceptarLibre {
+                peticion_id,
+                host_id,
+            } => Some((*peticion_id, *host_id)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn ctrl_k(prueba: &mut Prueba) {
+    prueba.tecla_con(KeyCode::Char('k'), KeyModifiers::CONTROL);
+}
+
+/// Lo que mira `agentes.sh preparar_libre` en un host, sin root ni grupos.
+fn preparacion(bloqueo: Bloqueo, sudo: SudoPreparado) -> puerta_libre::Preparacion {
+    puerta_libre::Preparacion {
+        epoca_host: 1_700_000_000,
+        root: false,
+        grupos_root: Vec::new(),
+        bloqueo,
+        sudo,
+        calculadora: Calculadora::Sha256sum,
+        procesos: FuenteProcesos::Proc,
+    }
+}
+
+/// Un host ✓ (bloqueo con setpriv, sudo con contraseña), clasificado como lo
+/// clasifica el servidor.
+fn verde(host_id: i64, host: &str) -> HostPreparado {
+    puerta_libre::clasificar_preparacion(
+        host_id,
+        host,
+        false,
+        &Ok(preparacion(Bloqueo::Setpriv, SudoPreparado::ConClave)),
+    )
+}
+
+/// Un host rojo: su usuario está en el grupo `docker`.
+fn rojo_docker(host_id: i64, host: &str) -> HostPreparado {
+    let mut con_docker = preparacion(Bloqueo::Setpriv, SudoPreparado::ConClave);
+    con_docker.grupos_root = vec!["docker".to_string()];
+    puerta_libre::clasificar_preparacion(host_id, host, false, &Ok(con_docker))
+}
+
+/// MODO PARA AGENTES con la vía libre, estos destinos buscados y marcados y
+/// `↵`: devuelve lo que se mandó a preparar.
+fn preparar_libre(prueba: &mut Prueba, buscados: &[&str]) -> (u64, Vec<i64>) {
+    abrir_modo(prueba);
+    prueba.tecla(KeyCode::BackTab);
+    prueba.tecla(KeyCode::Left);
+    prueba.tecla(KeyCode::Tab);
+    for buscado in buscados {
+        prueba.escribir(buscado);
+        prueba.tecla(KeyCode::Char(' '));
+        for _ in 0..buscado.chars().count() {
+            prueba.tecla(KeyCode::Backspace);
+        }
+    }
+    prueba.drenar();
+    prueba.tecla(KeyCode::Enter);
+    preparar_enviado(&prueba.drenar()).expect("PrepararLibre")
+}
+
+/// El MODO PARA AGENTES abierto.
+fn formulario_modo(prueba: &mut Prueba) -> &mut magi::app::agentes::FormularioModo {
+    match prueba.app.dialogo.as_mut() {
+        Some(Dialogo::Agentes(dialogo)) => match dialogo.as_mut() {
+            DialogoAgentes::Modo(formulario) => formulario,
+            _ => panic!("no es MODO PARA AGENTES"),
+        },
+        _ => panic!("no hay diálogo de agentes"),
+    }
+}
+
+/// Un host de una vía libre, como lo difunde el servidor (`LibreAgentes`).
+fn libre(
+    modo_id: i64,
+    host_id: i64,
+    host: &str,
+    estado: EstadoLibre,
+    sudo: SudoLibre,
+) -> InfoLibreHost {
+    InfoLibreHost {
+        modo_id,
+        host_id,
+        host: host.to_string(),
+        hasta_epoca: ahora_epoca() + 3_600,
+        estado,
+        preparado: true,
+        aviso_fin: false,
+        bloqueo: Some(Bloqueo::Setpriv),
+        sudo,
+        avisos: if estado == EstadoLibre::Suspendida {
+            vec!["grupo docker: con vía libre puede ser root".to_string()]
+        } else {
+            Vec::new()
+        },
+        recuentos: RecuentosLibre::default(),
+        agentes: vec!["claude".to_string()],
+    }
 }
 
 fn mensaje_de_la_barra(prueba: &Prueba) -> (String, bool) {
@@ -1323,12 +1449,37 @@ fn m_con_la_via_libre_no_ofrece_todos_y_dura_15_60_o_240_minutos() {
         .listar_modos_agentes()
         .unwrap()
         .is_empty());
-    // Con un host, se da (sin preparar todavía: CONTRATO-S2-T4, con la vía libre
-    // `↵` prepara y `Ctrl+K` abre).
+    // Con un host, `↵` la prepara (no la da) y `Ctrl+K` la abre.
     prueba.tecla(KeyCode::Tab);
     prueba.escribir("db-01");
     prueba.tecla(KeyCode::Char(' '));
+    prueba.drenar();
     prueba.tecla(KeyCode::Enter);
+    let (peticion_id, hosts) = preparar_enviado(&prueba.drenar()).expect("PrepararLibre");
+    assert_eq!(hosts, vec![prueba.sembrado.db01]);
+    assert!(prueba
+        .app
+        .almacen
+        .listar_modos_agentes()
+        .unwrap()
+        .is_empty());
+    assert!(
+        prueba.texto().contains("preparando 1 host"),
+        "{}",
+        prueba.texto()
+    );
+    prueba.servidor(MensajeServidor::LibrePreparado {
+        peticion_id,
+        hosts: vec![verde(prueba.sembrado.db01, "db-01")],
+    });
+    let texto = prueba.texto();
+    assert!(texto.contains("PREPARADO"), "{texto}");
+    assert!(
+        texto.contains("sudo bloqueado (setpriv) · sudo pide contraseña"),
+        "{texto}"
+    );
+    ctrl_k(&mut prueba);
+    assert_eq!(modos_cambiados(&prueba.drenar()), 1);
     let modos = prueba.app.almacen.listar_modos_agentes().unwrap();
     assert_eq!(modos.len(), 1);
     assert_eq!(modos[0].modo, ModoAgente::Libre);
@@ -2701,6 +2852,583 @@ fn en_ascii_la_vista_y_sus_dialogos_no_pintan_ningun_glifo_fuera_de_ascii() {
         assert!(solo_ascii(&prueba.texto()), "{}", prueba.texto());
         prueba.tecla(KeyCode::Esc);
     }
+}
+
+// ------------------------------------------------------- la vía libre (S2)
+
+#[test]
+fn ctrl_k_abre_la_via_libre_en_lo_marcado_y_detras_acepta_los_rojos_marcados() {
+    let mut prueba = Prueba::con_tamano(100, 40);
+    prueba.abrir_vista();
+    let (peticion_id, hosts) = preparar_libre(&mut prueba, &["grupo"]);
+    // web-02 lleva sin-agentes: ni se prepara. Por nombre: db-01 y web-01.
+    let (db01, web01) = (prueba.sembrado.db01, prueba.sembrado.web01);
+    assert_eq!(hosts, vec![db01, web01]);
+    assert!(
+        (RANGO_LIBRE..RANGO_LIBRE + (1 << 47)).contains(&peticion_id),
+        "{peticion_id}"
+    );
+    prueba.servidor(MensajeServidor::LibrePreparado {
+        peticion_id,
+        hosts: vec![verde(db01, "db-01"), rojo_docker(web01, "web-01")],
+    });
+    let texto = prueba.texto();
+    let fila_roja = texto
+        .lines()
+        .find(|linea| linea.contains("web-01") && linea.contains("docker"))
+        .unwrap_or_else(|| panic!("la fila roja:\n{texto}"));
+    assert!(
+        fila_roja.contains("[ ]"),
+        "los rojos, sin marcar: {fila_roja}"
+    );
+    assert!(
+        fila_roja.contains("grupo docker: con vía libre puede ser root"),
+        "{fila_roja}"
+    );
+    assert!(
+        texto.contains("Un host en rojo sin marcar queda suspendido"),
+        "{texto}"
+    );
+    // `↵` lo prepararía otra vez; marcar el rojo (el foco ya está en PREPARADO).
+    prueba.tecla(KeyCode::Down);
+    prueba.tecla(KeyCode::Char(' '));
+    prueba.drenar();
+    ctrl_k(&mut prueba);
+    let enviados = prueba.drenar();
+    // Primero que relea los modos y, detrás, la aceptación del rojo.
+    let modos = enviados
+        .iter()
+        .position(|mensaje| matches!(mensaje, MensajeCliente::ModosCambiados))
+        .expect("ModosCambiados");
+    let aceptacion = enviados
+        .iter()
+        .position(|mensaje| matches!(mensaje, MensajeCliente::AceptarLibre { .. }))
+        .expect("AceptarLibre");
+    assert!(modos < aceptacion, "{enviados:?}");
+    let aceptados = aceptados(&enviados);
+    assert_eq!(aceptados.len(), 1);
+    assert_eq!(aceptados[0].1, web01);
+    let dados = prueba.app.almacen.listar_modos_agentes().unwrap();
+    assert_eq!(dados.len(), 1);
+    assert_eq!(dados[0].modo, ModoAgente::Libre);
+    assert_eq!(
+        dados[0].destinos,
+        vec![DestinoModo::Grupo(prueba.sembrado.produccion)]
+    );
+    let entradas = prueba.registro("modo_agentes_dado");
+    assert_eq!(entradas.len(), 1);
+    assert!(
+        entradas[0]
+            .detalle
+            .starts_with("libre · grupo produccion · hasta "),
+        "{}",
+        entradas[0].detalle
+    );
+    assert!(prueba.app.dialogo.is_none());
+    let (barra, error) = mensaje_de_la_barra(&prueba);
+    assert!(!error);
+    assert!(
+        barra.contains("vía libre abierta en grupo produccion"),
+        "{barra}"
+    );
+    assert!(barra.contains("aceptando en rojo: web-01"), "{barra}");
+    // Contesta el servidor: se dice. Una respuesta repetida o de otro host no.
+    prueba.servidor(MensajeServidor::LibreAceptada {
+        peticion_id: aceptados[0].0,
+        host_id: web01,
+    });
+    assert!(
+        mensaje_de_la_barra(&prueba)
+            .0
+            .contains("vía libre aceptada en web-01"),
+        "{}",
+        prueba.barra()
+    );
+    prueba.app.mensaje = None;
+    prueba.servidor(MensajeServidor::LibreAceptada {
+        peticion_id: aceptados[0].0,
+        host_id: web01,
+    });
+    assert!(prueba.app.mensaje.is_none());
+}
+
+#[test]
+fn un_host_propio_desmarcado_sale_de_los_destinos_y_un_rojo_sin_marcar_se_queda() {
+    let mut prueba = Prueba::con_tamano(100, 40);
+    prueba.abrir_vista();
+    let (peticion_id, hosts) = preparar_libre(&mut prueba, &["db-01", "web-01"]);
+    let (db01, web01) = (prueba.sembrado.db01, prueba.sembrado.web01);
+    assert_eq!(hosts, vec![db01, web01]);
+    prueba.servidor(MensajeServidor::LibrePreparado {
+        peticion_id,
+        hosts: vec![verde(db01, "db-01"), rojo_docker(web01, "web-01")],
+    });
+    // Desmarca db-01 (verde y solo por sí mismo) y deja el rojo sin marcar.
+    prueba.tecla(KeyCode::Char(' '));
+    prueba.drenar();
+    ctrl_k(&mut prueba);
+    let enviados = prueba.drenar();
+    assert!(
+        aceptados(&enviados).is_empty(),
+        "el rojo sin marcar no se acepta"
+    );
+    let dados = prueba.app.almacen.listar_modos_agentes().unwrap();
+    assert_eq!(dados.len(), 1);
+    // web-01 se queda (suspendido); db-01 sale.
+    assert_eq!(dados[0].destinos, vec![DestinoModo::Host(web01)]);
+}
+
+#[test]
+fn ctrl_k_sin_preparar_o_con_lo_preparado_viejo_prepara_y_no_abre() {
+    let mut prueba = Prueba::con_tamano(100, 40);
+    prueba.abrir_vista();
+    abrir_modo(&mut prueba);
+    prueba.tecla(KeyCode::BackTab);
+    prueba.tecla(KeyCode::Left);
+    prueba.tecla(KeyCode::Tab);
+    prueba.escribir("db-01");
+    prueba.tecla(KeyCode::Char(' '));
+    prueba.drenar();
+    // Sin preparar, `Ctrl+K` prepara.
+    ctrl_k(&mut prueba);
+    let (primera, _) = preparar_enviado(&prueba.drenar()).expect("prepara");
+    assert!(prueba
+        .app
+        .almacen
+        .listar_modos_agentes()
+        .unwrap()
+        .is_empty());
+    assert!(
+        mensaje_de_la_barra(&prueba)
+            .0
+            .contains("antes de abrirla se prepara"),
+        "{}",
+        prueba.barra()
+    );
+    // Mientras se prepara, no abre ni pide otra vez.
+    ctrl_k(&mut prueba);
+    assert!(prueba.drenar().is_empty());
+    assert!(
+        prueba.texto().contains("todavía se está preparando"),
+        "{}",
+        prueba.texto()
+    );
+    prueba.servidor(MensajeServidor::LibrePreparado {
+        peticion_id: primera,
+        hosts: vec![verde(prueba.sembrado.db01, "db-01")],
+    });
+    // Lo preparado hace más de 10 min: se pide otra vez y no se abre.
+    if let Preparacion::Lista(preparado) = &mut formulario_modo(&mut prueba).preparacion {
+        preparado.en = Instant::now() - std::time::Duration::from_secs(11 * 60);
+    } else {
+        panic!("sin preparar");
+    }
+    ctrl_k(&mut prueba);
+    let (segunda, _) = preparar_enviado(&prueba.drenar()).expect("prepara otra vez");
+    assert_ne!(segunda, primera);
+    assert!(
+        mensaje_de_la_barra(&prueba).0.contains("más de 10 min"),
+        "{}",
+        prueba.barra()
+    );
+    assert!(prueba
+        .app
+        .almacen
+        .listar_modos_agentes()
+        .unwrap()
+        .is_empty());
+    // La respuesta de la primera, si llega tarde, se descarta.
+    prueba.servidor(MensajeServidor::LibrePreparado {
+        peticion_id: primera,
+        hosts: vec![verde(prueba.sembrado.db01, "db-01")],
+    });
+    assert!(matches!(
+        formulario_modo(&mut prueba).preparacion,
+        Preparacion::Preparando { peticion_id, .. } if peticion_id == segunda
+    ));
+}
+
+/// Cinco hosts más en el grupo produccion, para que PREPARADO no quepa.
+fn mas_hosts(prueba: &mut Prueba) -> Vec<i64> {
+    let ids: Vec<i64> = ["app-01", "app-02", "app-03", "app-04", "app-05"]
+        .iter()
+        .map(|nombre| {
+            prueba
+                .app
+                .almacen
+                .crear_host(
+                    &DatosHost {
+                        nombre: (*nombre).to_string(),
+                        direccion: "192.0.2.20".to_string(),
+                        grupo_id: Some(prueba.sembrado.produccion),
+                        ..DatosHost::default()
+                    },
+                    Origen::Manual,
+                )
+                .expect("host de prueba")
+        })
+        .collect();
+    prueba.app.recargar_inventario().unwrap();
+    ids
+}
+
+#[test]
+fn ctrl_k_no_abre_lo_preparado_hasta_que_se_ve_su_ultima_fila() {
+    let mut prueba = Prueba::con_tamano(40, 12);
+    mas_hosts(&mut prueba);
+    prueba.abrir_vista();
+    let (peticion_id, hosts) = preparar_libre(&mut prueba, &["grupo"]);
+    assert_eq!(hosts.len(), 7);
+    let llegados: Vec<HostPreparado> = hosts
+        .iter()
+        .map(|id| {
+            let nombre = prueba
+                .app
+                .hosts
+                .iter()
+                .find(|host| host.id == *id)
+                .unwrap()
+                .nombre
+                .clone();
+            verde(*id, &nombre)
+        })
+        .collect();
+    prueba.servidor(MensajeServidor::LibrePreparado {
+        peticion_id,
+        hosts: llegados,
+    });
+    // A 40×12 no cabe: con el foco en la primera fila, la última no se ve.
+    prueba.drenar();
+    ctrl_k(&mut prueba);
+    assert!(prueba.drenar().is_empty(), "no abre lo que no se ha visto");
+    assert!(prueba
+        .app
+        .almacen
+        .listar_modos_agentes()
+        .unwrap()
+        .is_empty());
+    assert!(
+        formulario_modo(&mut prueba)
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("baja hasta el final de PREPARADO")),
+        "{}",
+        prueba.texto()
+    );
+    // Bajando fila a fila hasta la última, se ve entero y abre.
+    for _ in 0..hosts.len() {
+        prueba.tecla(KeyCode::Down);
+    }
+    ctrl_k(&mut prueba);
+    assert_eq!(modos_cambiados(&prueba.drenar()), 1);
+    assert_eq!(prueba.app.almacen.listar_modos_agentes().unwrap().len(), 1);
+}
+
+#[test]
+fn sin_servidor_no_se_prepara_ni_se_abre_y_si_cae_lo_preparado_no_vale() {
+    let mut prueba = Prueba::con_tamano(100, 40);
+    prueba.abrir_vista();
+    let (peticion_id, _) = preparar_libre(&mut prueba, &["db-01"]);
+    prueba.servidor(MensajeServidor::LibrePreparado {
+        peticion_id,
+        hosts: vec![verde(prueba.sembrado.db01, "db-01")],
+    });
+    // Una conexión nueva con el servidor: lo preparado era del de antes (en
+    // memoria) y ya no vale.
+    prueba.servidor(bienvenida(Vec::new(), Vec::new()));
+    let formulario = formulario_modo(&mut prueba);
+    assert_eq!(formulario.preparacion, Preparacion::Nada);
+    assert!(
+        formulario
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("conexión nueva")),
+        "{:?}",
+        formulario.error
+    );
+    // Cae el servidor (su diálogo ocupa el sitio del formulario): sin
+    // servidor, ni se prepara ni se abre.
+    prueba.evento(Evento::ServidorCaido);
+    prueba.tecla(KeyCode::Char('n'));
+    prueba.drenar();
+    prueba.tecla(KeyCode::F(11));
+    abrir_modo(&mut prueba);
+    prueba.tecla(KeyCode::BackTab);
+    prueba.tecla(KeyCode::Left);
+    prueba.tecla(KeyCode::Tab);
+    prueba.escribir("db-01");
+    prueba.tecla(KeyCode::Char(' '));
+    prueba.tecla(KeyCode::Enter);
+    ctrl_k(&mut prueba);
+    assert!(preparar_enviado(&prueba.drenar()).is_none());
+    assert!(
+        formulario_modo(&mut prueba)
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("sin conexión con el servidor")),
+        "{}",
+        prueba.texto()
+    );
+    assert!(prueba
+        .app
+        .almacen
+        .listar_modos_agentes()
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn un_error_al_preparar_se_dice_en_el_dialogo_y_no_lo_coge_otro() {
+    let mut prueba = Prueba::con_tamano(100, 40);
+    prueba.abrir_vista();
+    let (peticion_id, _) = preparar_libre(&mut prueba, &["db-01"]);
+    prueba.servidor(MensajeServidor::Error {
+        mensaje: "la vía libre todavía no está".to_string(),
+        peticion_id: Some(peticion_id),
+    });
+    let formulario = formulario_modo(&mut prueba);
+    assert_eq!(formulario.preparacion, Preparacion::Nada);
+    assert!(
+        formulario
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("no se pudo preparar la vía libre")),
+        "{:?}",
+        formulario.error
+    );
+    // Un error del tramo que nadie espera se descarta: no sale como si fuera
+    // de Archivos ni de los escritorios.
+    prueba.app.mensaje = None;
+    prueba.servidor(MensajeServidor::Error {
+        mensaje: "de nadie".to_string(),
+        peticion_id: Some(RANGO_LIBRE + 999_999),
+    });
+    assert!(prueba.app.mensaje.is_none(), "{}", prueba.barra());
+}
+
+/// Da una vía libre en web-01 y devuelve su id.
+fn con_via_libre(prueba: &mut Prueba) -> i64 {
+    prueba.dar(
+        ModoAgente::Libre,
+        &[DestinoModo::Host(prueba.sembrado.web01)],
+        60,
+    )
+}
+
+#[test]
+fn modos_pinta_la_via_libre_con_su_sudo_y_s_lo_olvida() {
+    let mut prueba = Prueba::con_tamano(100, 30);
+    let modo_id = con_via_libre(&mut prueba);
+    let web01 = prueba.sembrado.web01;
+    prueba.servidor(MensajeServidor::LibreAgentes {
+        lista: vec![libre(
+            modo_id,
+            web01,
+            "web-01",
+            EstadoLibre::Abierta,
+            SudoLibre::Permitido,
+        )],
+    });
+    prueba.abrir_vista();
+    prueba.ir_al_bloque(BloqueAgentes::Modos);
+    let texto = prueba.texto();
+    let fila = texto
+        .lines()
+        .find(|linea| linea.contains("libre") && linea.contains("sudo: hasta el fin"))
+        .unwrap_or_else(|| panic!("la fila de la vía libre con su sudo:\n{texto}"));
+    assert!(fila.contains("web-01"), "{fila}");
+    // Bajo MODOS, cada host con lo suyo.
+    assert!(texto.contains("s lo olvida"), "{texto}");
+    assert!(
+        prueba.barra().contains("olvidar sudo"),
+        "{}",
+        prueba.barra()
+    );
+    prueba.drenar();
+    prueba.tecla(KeyCode::Char('s'));
+    let enviados = prueba.drenar();
+    let olvidos: Vec<(u64, i64)> = enviados
+        .iter()
+        .filter_map(|mensaje| match mensaje {
+            MensajeCliente::OlvidarSudoLibre {
+                peticion_id,
+                host_id,
+            } => Some((*peticion_id, *host_id)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(olvidos.len(), 1);
+    assert_eq!(olvidos[0].1, web01);
+    prueba.servidor(MensajeServidor::SudoLibreOlvidado {
+        peticion_id: olvidos[0].0,
+        host_id: web01,
+    });
+    assert!(
+        mensaje_de_la_barra(&prueba)
+            .0
+            .contains("sudo de la vía libre olvidado en web-01"),
+        "{}",
+        prueba.barra()
+    );
+    // Sin sudo que olvidar, `s` lo dice y no manda nada.
+    prueba.servidor(MensajeServidor::LibreAgentes {
+        lista: vec![libre(
+            modo_id,
+            web01,
+            "web-01",
+            EstadoLibre::Abierta,
+            SudoLibre::PidePermiso,
+        )],
+    });
+    assert!(prueba.texto().contains("sudo: pide permiso"));
+    prueba.tecla(KeyCode::Char('s'));
+    assert!(prueba.drenar().is_empty());
+    assert!(
+        mensaje_de_la_barra(&prueba).0.contains("nada que olvidar"),
+        "{}",
+        prueba.barra()
+    );
+}
+
+#[test]
+fn a_acepta_un_host_suspendido_con_su_aviso_a_la_vista_y_ctrl_k() {
+    let mut prueba = Prueba::con_tamano(100, 30);
+    let modo_id = con_via_libre(&mut prueba);
+    let web01 = prueba.sembrado.web01;
+    prueba.servidor(MensajeServidor::LibreAgentes {
+        lista: vec![libre(
+            modo_id,
+            web01,
+            "web-01",
+            EstadoLibre::Suspendida,
+            SudoLibre::PidePermiso,
+        )],
+    });
+    prueba.abrir_vista();
+    // Fuera de MODOS, `a` dice dónde.
+    prueba.tecla(KeyCode::Char('a'));
+    assert!(prueba.app.dialogo.is_none());
+    assert!(mensaje_de_la_barra(&prueba).0.contains("MODOS"));
+    prueba.ir_al_bloque(BloqueAgentes::Modos);
+    assert!(
+        prueba.texto().contains("1 suspendida"),
+        "{}",
+        prueba.texto()
+    );
+    prueba.tecla(KeyCode::Char('a'));
+    let texto = prueba.texto();
+    assert!(texto.contains("ACEPTAR LA VÍA LIBRE"), "{texto}");
+    assert!(
+        texto.contains("grupo docker: con vía libre puede ser root"),
+        "{texto}"
+    );
+    // `↵` no acepta; `Ctrl+K`, sí (con todo a la vista).
+    prueba.drenar();
+    prueba.tecla(KeyCode::Enter);
+    assert!(prueba.drenar().is_empty());
+    ctrl_k(&mut prueba);
+    let enviados = prueba.drenar();
+    let aceptados = aceptados(&enviados);
+    assert_eq!(aceptados.len(), 1);
+    assert_eq!(aceptados[0].1, web01);
+    assert!(prueba.app.dialogo.is_none());
+    // Un error a la aceptación se dice con lo que se pidió.
+    prueba.servidor(MensajeServidor::Error {
+        mensaje: "ya no está suspendida".to_string(),
+        peticion_id: Some(aceptados[0].0),
+    });
+    let (barra, error) = mensaje_de_la_barra(&prueba);
+    assert!(error);
+    assert!(
+        barra.contains("no se pudo aceptar la vía libre en web-01: ya no está suspendida"),
+        "{barra}"
+    );
+}
+
+#[test]
+fn a_no_acepta_sin_haber_visto_el_aviso_entero() {
+    let mut prueba = Prueba::con_tamano(40, 12);
+    let modo_id = con_via_libre(&mut prueba);
+    let web01 = prueba.sembrado.web01;
+    let mut suspendido = libre(
+        modo_id,
+        web01,
+        "web-01",
+        EstadoLibre::Suspendida,
+        SudoLibre::PidePermiso,
+    );
+    suspendido.avisos = (0..6)
+        .map(|n| format!("aviso {n}: con vía libre puede ser root"))
+        .collect();
+    prueba.servidor(MensajeServidor::LibreAgentes {
+        lista: vec![suspendido],
+    });
+    prueba.abrir_vista();
+    prueba.ir_al_bloque(BloqueAgentes::Modos);
+    prueba.tecla(KeyCode::Char('a'));
+    assert!(matches!(prueba.app.dialogo, Some(Dialogo::Agentes(_))));
+    prueba.drenar();
+    ctrl_k(&mut prueba);
+    assert!(
+        prueba.drenar().is_empty(),
+        "no acepta lo que no se ha visto"
+    );
+    assert!(
+        mensaje_de_la_barra(&prueba)
+            .0
+            .contains("baja hasta el final"),
+        "{}",
+        prueba.barra()
+    );
+    for _ in 0..30 {
+        prueba.tecla(KeyCode::Down);
+    }
+    ctrl_k(&mut prueba);
+    assert_eq!(aceptados(&prueba.drenar()).len(), 1);
+}
+
+#[test]
+fn las_vias_libres_se_sanean_y_se_olvidan_con_el_servidor() {
+    let mut prueba = Prueba::con_tamano(100, 30);
+    let modo_id = con_via_libre(&mut prueba);
+    let mut sucia = libre(
+        modo_id,
+        prueba.sembrado.web01,
+        "web\u{1b}[2J-01",
+        EstadoLibre::Suspendida,
+        SudoLibre::PidePermiso,
+    );
+    sucia.avisos = vec!["x\u{202e}y".to_string(); 100];
+    prueba.servidor(MensajeServidor::LibreAgentes {
+        lista: vec![sucia; 1000],
+    });
+    assert!(prueba.app.agentes.libres.len() <= 256);
+    let primera = &prueba.app.agentes.libres[0];
+    assert!(!primera.host.chars().any(char::is_control));
+    assert!(primera.avisos.len() <= 16);
+    assert!(primera
+        .avisos
+        .iter()
+        .all(|aviso| !aviso.contains('\u{202e}')));
+    prueba.abrir_vista();
+    prueba.ir_al_bloque(BloqueAgentes::Modos);
+    assert!(!prueba.texto().contains('\u{1b}'));
+    // Con el servidor caído no se afirma nada de ellas.
+    prueba.evento(Evento::ServidorCaido);
+    assert!(prueba.app.agentes.libres.is_empty());
+    // Ni con una conexión nueva hasta que el servidor las diga.
+    prueba.servidor(MensajeServidor::LibreAgentes {
+        lista: vec![libre(
+            modo_id,
+            prueba.sembrado.web01,
+            "web-01",
+            EstadoLibre::Abierta,
+            SudoLibre::PidePermiso,
+        )],
+    });
+    assert_eq!(prueba.app.agentes.libres.len(), 1);
+    prueba.servidor(bienvenida(Vec::new(), Vec::new()));
+    assert!(prueba.app.agentes.libres.is_empty());
 }
 
 // --------------------------------------------------- el resto de las teclas

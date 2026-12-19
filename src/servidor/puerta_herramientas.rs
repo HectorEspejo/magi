@@ -22,6 +22,7 @@ use tokio::sync::Mutex;
 
 use crate::agentes::herramientas::{ErrorPuerta, PeticionRemota, RespuestaHerramienta};
 use crate::agentes::protocolo::{ClientePuerta, CodigoError};
+use crate::modelo::Host;
 
 use super::conexiones::{conexion_para_canal, ConexionTomada, PoliticaConexion, UsoCanal};
 use super::EstadoServidor;
@@ -133,7 +134,43 @@ pub(super) async fn tomar_conexion(
     peticion: &PeticionRemota,
     uso: UsoCanal,
 ) -> Result<ConexionTomada, ErrorPuerta> {
-    if let Some(error) = fallo_reciente(estado, peticion.host.id).await {
+    tomar_conexion_para(
+        estado,
+        &peticion.host,
+        &peticion.hosts,
+        Some(peticion.puerta_id),
+        uso,
+    )
+    .await
+}
+
+/// Como [`tomar_conexion`], para lo que la puerta hace en un host sin una
+/// petición detrás o con otro solicitante (la vía libre, Fase 18b: preparar el
+/// host y las fotos de antes y de después). La conexión es igual de **no
+/// interactiva**: el `solicitante` solo puede recibir `PideLlavero`, que nunca
+/// abre un diálogo (huella, frase y contraseña se descartan). Puede ser:
+///
+/// - una conexión de la puerta (`magi mcp`), como en [`tomar_conexion`]: el
+///   llavero lo resuelve `magi mcp` si tiene una llamada en vuelo
+///   (`puerta::destino_de_dialogo`);
+/// - una ventana (la que prepara la vía libre con `PrepararLibre`): el
+///   llavero lo resuelve ella, sin diálogo, como en una operación masiva;
+/// - nadie (`None`: el cierre sin una conexión `magi mcp` viva), que solo
+///   puede usar el pool o claves.
+///
+/// Comparte la caché de fallos con [`tomar_conexion`] (`sin_credenciales` solo
+/// se recuerda si lo provocó `magi mcp`: ni una ventana ni nadie dicen nada de
+/// lo que haría su llavero) y la comprobación de cobertura de una lectura
+/// directa. Sin plazo propio más allá de los de la conexión no interactiva:
+/// quien necesite uno menor (preparar, 10 s para todo) la envuelve.
+pub(super) async fn tomar_conexion_para(
+    estado: &Estado,
+    host: &Host,
+    hosts: &HashMap<i64, Host>,
+    solicitante: Option<u32>,
+    uso: UsoCanal,
+) -> Result<ConexionTomada, ErrorPuerta> {
+    if let Some(error) = fallo_reciente(estado, host.id).await {
         return Err(error);
     }
     let (rutas, id_solicitud, control) = {
@@ -150,30 +187,23 @@ pub(super) async fn tomar_conexion(
     // su conexión y no se pregunta a otra).
     let guarda = control.registrar_llavero(id_solicitud, None);
     let politica = PoliticaConexion::NoInteractiva {
-        solicitante: Some(peticion.puerta_id),
+        solicitante,
         id_solicitud,
     };
-    let resultado = conexion_para_canal(
-        estado,
-        &peticion.host,
-        &peticion.hosts,
-        &rutas,
-        politica,
-        uso,
-    )
-    .await
-    .map_err(|motivo| clasificar_error_conexion(&motivo));
+    let resultado = conexion_para_canal(estado, host, hosts, &rutas, politica, uso)
+        .await
+        .map_err(|motivo| clasificar_error_conexion(&motivo));
     match &resultado {
-        Ok(_) => olvidar_fallo(estado, peticion.host.id).await,
+        Ok(_) => olvidar_fallo(estado, host.id).await,
         // `magi mcp` ya no tenía la llamada (la abandonó su anfitrión) o nadie
         // pudo contestar: «aún no», no «no hay contraseña». No se recuerda: la
         // siguiente llamada vuelve a preguntar (D503).
         Err(error) if error.codigo == CodigoError::SinCredenciales && guarda.aplazada() => {}
-        Err(error) => recordar_fallo(estado, peticion.host.id, error, peticion.puerta_id).await,
+        Err(error) => recordar_fallo_de(estado, host.id, error, solicitante).await,
     }
     drop(guarda);
     let tomada = resultado?;
-    if let Err(error) = comprobar_al_conectar(estado, peticion.host.id).await {
+    if let Err(error) = comprobar_al_conectar(estado, host.id).await {
         tomada.soltar().await;
         return Err(error);
     }
@@ -378,10 +408,20 @@ pub(super) async fn recordar_fallo(
     error: &ErrorPuerta,
     puerta_id: u32,
 ) {
+    recordar_fallo_de(estado, host_id, error, Some(puerta_id)).await;
+}
+
+/// Como [`recordar_fallo`], con el solicitante de [`tomar_conexion_para`]: una
+/// ventana o nadie cuentan como una conexión de la puerta que ya no está.
+async fn recordar_fallo_de(
+    estado: &Estado,
+    host_id: i64,
+    error: &ErrorPuerta,
+    solicitante: Option<u32>,
+) {
     let mut bloqueado = estado.lock().await;
-    let solicitante = bloqueado
-        .puertas
-        .get(&puerta_id)
+    let solicitante = solicitante
+        .and_then(|id| bloqueado.puertas.get(&id))
         .map(|conexion| conexion.identidad.cliente);
     if !se_recuerda_para(error.codigo, solicitante) {
         return;

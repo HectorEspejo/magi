@@ -18,6 +18,13 @@
 //! - **La clave en claro** no pasa nunca por aquí: la escribe y la lee
 //!   `agentes::clave`. La vista enseña su prefijo, y REGISTRO lleva solo eso.
 //!
+//! - **Las vías libres** (Fase 18b, §6.3-6.4) viven en el servidor y llegan como
+//!   lista completa (`LibreAgentes`): MODOS las pinta en rojo con su sudo, `a`
+//!   acepta un host suspendido (`AceptarLibre`, con su aviso a la vista y
+//!   `Ctrl+K`) y `s` olvida el sudo «hasta que acabe la ventana»
+//!   (`OlvidarSudoLibre`). Darla pasa por prepararla: `↵` en MODO PARA AGENTES
+//!   manda `PrepararLibre` y `Ctrl+K` la abre con lo preparado.
+//!
 //! Ninguna tecla de esta vista cambia nada en un host. Lo que aprueba una
 //! petición no está aquí: lo hace el diálogo de aprobación
 //! (`agentes_aprobacion`), con `Ctrl+K`.
@@ -32,19 +39,23 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use crate::agentes::clave::{self, EstadoFichero};
 use crate::agentes::claves;
 use crate::agentes::config_claude::{self, ClienteBloque};
-use crate::agentes::peticiones::{InfoActividadAgente, InfoAgenteConectado, InfoPeticionAgente};
+use crate::agentes::peticiones::{
+    EstadoLibre, HostPreparado, InfoActividadAgente, InfoAgenteConectado, InfoLibreHost,
+    InfoPeticionAgente, SudoLibre,
+};
 use crate::agentes::protocolo::{ClientePuerta, CodigoError, EstadoPeticion};
 use crate::almacen::agentes::{
     CambioClave, ClaveAgentes, CorteModos, DestinoModo, ModoAgente, ModoDado,
 };
 use crate::app::portapapeles::ParaQue;
 use crate::modelo::{Grupo, Host, ResultadoRegistro};
-use crate::protocolo::{MensajeCliente, MensajeServidor, RANGO_AGENTES};
+use crate::protocolo::{MensajeCliente, MensajeServidor, RANGO_AGENTES, RANGO_LIBRE};
 use crate::ui::disposicion::{Disposicion, Lista};
 use crate::ui::Vista;
 
 pub use dialogos::{
-    AccionConfigurar, AccionModo, DialogoAgentes, FormularioConfigurar, FormularioModo, VistaSalida,
+    AccionAceptar, AccionConfigurar, AccionModo, DialogoAgentes, FormularioConfigurar,
+    FormularioModo, Preparacion, Suspendido, VistaAceptar, VistaSalida,
 };
 
 use super::{AccionDialogo, App, Dialogo};
@@ -66,6 +77,16 @@ const TOPE_TEXTO: usize = 1024;
 /// Respuestas esperadas a la vez: por encima, se olvidan las más viejas (un
 /// servidor que no contesta no llena el mapa).
 const TOPE_EN_VUELO: usize = 16;
+/// Lo máximo que se guarda de `LibreAgentes` (un host por fila) y de los
+/// avisos y agentes de cada host.
+const TOPE_LIBRES: usize = 256;
+const TOPE_AVISOS: usize = 16;
+/// Lo que ocupa el tramo de la vía libre (2^50 + 2^47, `RANGO_LIBRE`): sus
+/// `peticion_id` los genera esta ventana y no llegan al siguiente.
+const TRAMO_LIBRE: u64 = 1 << 47;
+/// Lo que se espera a la vez de la vía libre fuera de un diálogo (aceptar un
+/// host, olvidar su sudo, volver a comprobar).
+const TOPE_PEDIDOS_LIBRES: usize = 64;
 /// Caracteres que admite el filtro.
 const TOPE_FILTRO: usize = 100;
 
@@ -276,6 +297,35 @@ impl<Id: Copy + PartialEq> Cursor<Id> {
 /// las pruebas ponen una con valor conocido.
 pub type GeneradorClave = clave::Generador;
 
+/// Lo que esta ventana pidió de una vía libre fuera de un diálogo y espera su
+/// respuesta (en el tramo [`RANGO_LIBRE`]). El nombre del host es el de cuando
+/// se pidió.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PedidoLibre {
+    /// `AceptarLibre` de un host suspendido → `LibreAceptada`.
+    Aceptar { host_id: i64, host: String },
+    /// `OlvidarSudoLibre` → `SudoLibreOlvidado`.
+    OlvidarSudo { host_id: i64, host: String },
+    /// `ReintentarComprobacion` de un host «sin comprobar» → `ResumenLibre`
+    /// (FIN DE LA VÍA LIBRE).
+    Reintentar { host_id: i64, host: String },
+}
+
+impl PedidoLibre {
+    /// Lo que se pidió, para decir que no se pudo («aceptar la vía libre en
+    /// web-05»).
+    #[must_use]
+    pub fn que(&self) -> String {
+        match self {
+            PedidoLibre::Aceptar { host, .. } => format!("aceptar la vía libre en {host}"),
+            PedidoLibre::OlvidarSudo { host, .. } => {
+                format!("olvidar el sudo de la vía libre en {host}")
+            }
+            PedidoLibre::Reintentar { host, .. } => format!("volver a comprobar {host}"),
+        }
+    }
+}
+
 /// Lo que se pidió de una fila de la actividad y espera su respuesta.
 #[derive(Debug, Clone)]
 struct SalidaPedida {
@@ -336,6 +386,13 @@ pub struct EstadoAgentes {
     /// La huella de lo que decide qué hosts cubre un modo, de la última vez que
     /// se releyó el inventario (`None` antes de la primera lectura).
     huella_cobertura: Option<u64>,
+    /// Los hosts con vía libre (la última `LibreAgentes`, saneada): MODOS, la
+    /// barra y el panel de la pestaña los leen de aquí. Vacía sin vías libres
+    /// o sin servidor (no se afirma lo que no se sabe).
+    pub libres: Vec<InfoLibreHost>,
+    siguiente_libre: u64,
+    /// Lo pedido de la vía libre fuera de un diálogo, por `peticion_id`.
+    pedidos_libres: HashMap<u64, PedidoLibre>,
 }
 
 impl Default for EstadoAgentes {
@@ -363,6 +420,9 @@ impl Default for EstadoAgentes {
             cortes: HashMap::new(),
             con_sudo_en_vuelo: HashMap::new(),
             huella_cobertura: None,
+            libres: Vec::new(),
+            siguiente_libre: RANGO_LIBRE,
+            pedidos_libres: HashMap::new(),
         }
     }
 }
@@ -476,6 +536,29 @@ fn conectado_de_fuera(info: &InfoAgenteConectado) -> InfoAgenteConectado {
     }
 }
 
+fn libre_de_fuera(info: &InfoLibreHost) -> InfoLibreHost {
+    let acotados = |textos: &[String]| -> Vec<String> {
+        textos
+            .iter()
+            .take(TOPE_AVISOS)
+            .map(|texto| texto_de_fuera(texto))
+            .collect()
+    };
+    InfoLibreHost {
+        host: texto_de_fuera(&info.host),
+        avisos: acotados(&info.avisos),
+        agentes: acotados(&info.agentes),
+        ..info.clone()
+    }
+}
+
+/// ¿Es de la vía libre este `peticion_id`? (Los genera la ventana en el tramo
+/// `RANGO_LIBRE`.)
+#[must_use]
+pub fn es_de_la_via_libre(peticion_id: u64) -> bool {
+    (RANGO_LIBRE..RANGO_LIBRE + TRAMO_LIBRE).contains(&peticion_id)
+}
+
 /// Cómo se llama el cliente de una conexión de la puerta: `mcp` (`magi mcp`)
 /// o `cli` (`magi agente`).
 #[must_use]
@@ -572,6 +655,43 @@ impl EstadoAgentes {
     #[must_use]
     pub fn es_de_la_vista(&self, peticion_id: u64) -> bool {
         self.salidas.contains_key(&peticion_id) || self.cortes.contains_key(&peticion_id)
+    }
+
+    /// Un `peticion_id` nuevo de la vía libre (`PrepararLibre`, `AceptarLibre`,
+    /// `ReintentarComprobacion`, `OlvidarSudoLibre`): el tramo es uno solo para
+    /// toda la ventana (la vista, el panel de la pestaña, el resumen).
+    pub fn nueva_peticion_libre(&mut self) -> u64 {
+        let id = self.siguiente_libre;
+        // Nunca sale del tramo (harían falta 2^47 peticiones).
+        self.siguiente_libre = RANGO_LIBRE + (self.siguiente_libre + 1 - RANGO_LIBRE) % TRAMO_LIBRE;
+        id
+    }
+
+    /// Apunta algo que se pide de la vía libre fuera de un diálogo y devuelve
+    /// su `peticion_id`: su respuesta (o su `Error`) se dice en la barra con el
+    /// nombre de cuando se pidió. Acotado: si se acumulan sin respuesta, se
+    /// olvidan de golpe.
+    pub fn pedir_libre(&mut self, pedido: PedidoLibre) -> u64 {
+        if self.pedidos_libres.len() >= TOPE_PEDIDOS_LIBRES {
+            self.pedidos_libres.clear();
+        }
+        let id = self.nueva_peticion_libre();
+        self.pedidos_libres.insert(id, pedido);
+        id
+    }
+
+    /// Lo pedido con ese `peticion_id`, si sigue en vuelo (y deja de estarlo).
+    pub fn respuesta_libre(&mut self, peticion_id: u64) -> Option<PedidoLibre> {
+        self.pedidos_libres.remove(&peticion_id)
+    }
+
+    /// Los hosts de la vía libre del modo `modo_id`, en el orden del servidor.
+    #[must_use]
+    pub fn libres_del_modo(&self, modo_id: i64) -> Vec<&InfoLibreHost> {
+        self.libres
+            .iter()
+            .filter(|libre| libre.modo_id == modo_id)
+            .collect()
     }
 
     /// Apunta una petición aprobada con contraseña de sudo (acotado: si se
@@ -749,6 +869,8 @@ impl EstadoAgentes {
         self.conectados.clear();
         self.salidas.clear();
         self.con_sudo_en_vuelo.clear();
+        self.libres.clear();
+        self.pedidos_libres.clear();
         self.reanclar_peticiones();
         self.reanclar_actividad();
         self.reanclar_conectados();
@@ -984,9 +1106,56 @@ impl App {
         // conexión que se fue: los ids de petición vuelven a empezar en el
         // servidor nuevo y `Ctrl+K` aprobaría una petición que no se vio.
         self.cerrar_aprobaciones_de_agentes("el servidor cayó", false);
+        self.olvidar_preparaciones("el servidor cayó: lo preparado ya no vale; ↵ prepara otra vez");
         self.agentes.olvidar_lo_del_servidor();
         self.agentes.sin_servidor = true;
         self.sucio = true;
+    }
+
+    /// Lo preparado de la vía libre en un MODO PARA AGENTES abierto (arriba o
+    /// en la pila) era del servidor de antes, que lo tenía en memoria: deja de
+    /// valer y el diálogo dice por qué. Lo que estuviera en vuelo se descarta.
+    fn olvidar_preparaciones(&mut self, motivo: &str) {
+        let olvidar = |dialogo: &mut Dialogo| {
+            if let Dialogo::Agentes(agentes) = dialogo {
+                if let DialogoAgentes::Modo(formulario) = agentes.as_mut() {
+                    formulario.olvidar_preparacion(motivo);
+                }
+            }
+        };
+        if let Some(dialogo) = self.dialogo.as_mut() {
+            olvidar(dialogo);
+        }
+        for dialogo in &mut self.pila_dialogos {
+            olvidar(dialogo);
+        }
+    }
+
+    /// El MODO PARA AGENTES abierto (arriba o en la pila) que espera la
+    /// preparación `peticion_id`.
+    fn formulario_que_prepara(&mut self, peticion_id: u64) -> Option<&mut FormularioModo> {
+        let espera = |dialogo: &Dialogo| {
+            matches!(
+                dialogo,
+                Dialogo::Agentes(agentes)
+                    if matches!(agentes.as_ref(), DialogoAgentes::Modo(formulario)
+                        if formulario.espera_preparacion(peticion_id))
+            )
+        };
+        let dialogo = if self.dialogo.as_ref().is_some_and(espera) {
+            self.dialogo.as_mut()
+        } else {
+            self.pila_dialogos
+                .iter_mut()
+                .find(|dialogo| espera(dialogo))
+        }?;
+        match dialogo {
+            Dialogo::Agentes(agentes) => match agentes.as_mut() {
+                DialogoAgentes::Modo(formulario) => Some(formulario),
+                _ => None,
+            },
+            _ => None,
+        }
     }
 
     /// Cada tick (200 ms), con la vista a la vista: repinta cada segundo (las
@@ -1011,6 +1180,7 @@ impl App {
         // El detalle de lo que delibera una petición de agente, si es lo que se
         // acaba de pintar con su orden, su diff o su comando a la vista.
         self.detalle_visto_tras_pintar(disposicion);
+        self.libre_visto_tras_pintar(disposicion);
         let inicio = |lista| disposicion.lista(lista).map(|ventana| ventana.inicio);
         if let Some(inicio) = inicio(Lista::AgentesPeticiones) {
             self.agentes.cursor_peticiones.inicio = inicio;
@@ -1023,6 +1193,35 @@ impl App {
         }
         if let Some(inicio) = inicio(Lista::AgentesActividad) {
             self.agentes.cursor_actividad.inicio = inicio;
+        }
+    }
+
+    /// Tras pintar: si arriba está MODO PARA AGENTES con lo preparado (que va
+    /// al final de su cuerpo) o ACEPTAR LA VÍA LIBRE y su hoja llegó a pintarse
+    /// hasta el último renglón, queda visto: `Ctrl+K` no abre ni acepta lo que
+    /// no se ha visto (como una aprobación). Sin sitio (el aviso de tamaño) no
+    /// se pinta nada y nada cuenta como visto.
+    fn libre_visto_tras_pintar(&mut self, disposicion: &Disposicion) {
+        if disposicion.aviso {
+            return;
+        }
+        let Some(ventana) = disposicion.lista(Lista::Modal) else {
+            return;
+        };
+        if ventana.filas == 0 || ventana.inicio + ventana.filas < ventana.total {
+            return;
+        }
+        let Some(Dialogo::Agentes(dialogo)) = self.dialogo.as_mut() else {
+            return;
+        };
+        match dialogo.as_mut() {
+            DialogoAgentes::Modo(formulario) if formulario.modo == ModoAgente::Libre => {
+                if let Preparacion::Lista(preparado) = &mut formulario.preparacion {
+                    preparado.visto = true;
+                }
+            }
+            DialogoAgentes::Aceptar(vista) => vista.visto = true,
+            _ => {}
         }
     }
 
@@ -1084,21 +1283,130 @@ impl App {
                 self.error_de_agentes(*peticion_id, mensaje);
                 true
             }
+            // La vía libre (v12).
+            MensajeServidor::LibrePreparado { peticion_id, hosts } => {
+                self.libre_preparado_recibido(*peticion_id, hosts);
+                true
+            }
+            MensajeServidor::LibreAceptada {
+                peticion_id,
+                host_id,
+            } => {
+                self.libre_aceptada_recibida(*peticion_id, *host_id);
+                true
+            }
+            MensajeServidor::LibreAgentes { lista } => {
+                self.libres_recibidas(lista);
+                true
+            }
+            MensajeServidor::SudoLibreOlvidado {
+                peticion_id,
+                host_id,
+            } => {
+                self.sudo_libre_olvidado_recibido(*peticion_id, *host_id);
+                true
+            }
+            MensajeServidor::Error {
+                peticion_id: Some(peticion_id),
+                mensaje,
+            } if es_de_la_via_libre(*peticion_id) => {
+                self.error_de_la_via_libre(*peticion_id, mensaje)
+            }
             MensajeServidor::Bienvenida {
                 peticiones_agente, ..
             } => {
                 // Lo que estaba en vuelo se perdió con la conexión anterior; la
                 // lista de peticiones es la del servidor al que nos hemos unido,
-                // y la de conectados llega justo detrás (`AgentesConectados`).
+                // y la de conectados llega justo detrás (`AgentesConectados`),
+                // precedida de la de vías libres si hay alguna (`LibreAgentes`).
                 self.agentes.sin_servidor = false;
                 self.agentes.salidas.clear();
                 self.agentes.conectados.clear();
+                self.agentes.libres.clear();
+                self.agentes.pedidos_libres.clear();
+                self.olvidar_preparaciones(
+                    "conexión nueva con el servidor: lo preparado ya no vale; ↵ prepara otra vez",
+                );
                 self.agentes.reanclar_conectados();
                 self.peticiones_recibidas(peticiones_agente);
                 false
             }
             _ => false,
         }
+    }
+
+    // --------------------------------------------------- la vía libre (v12)
+
+    /// Llega `LibrePreparado`: va al MODO PARA AGENTES que lo pidió (arriba o
+    /// en la pila); si ya no lo espera nadie (se cerró, cambiaron los
+    /// destinos, se pidió otra vez), se descarta.
+    fn libre_preparado_recibido(&mut self, peticion_id: u64, hosts: &[HostPreparado]) {
+        let Some(formulario) = self.formulario_que_prepara(peticion_id) else {
+            return;
+        };
+        formulario.poner_preparado(peticion_id, hosts, Instant::now());
+        self.sucio = true;
+    }
+
+    /// Llega `LibreAceptada`: si casa con lo que se pidió (el mismo host), se
+    /// dice; una respuesta que no casa no se da por buena.
+    fn libre_aceptada_recibida(&mut self, peticion_id: u64, host_id: i64) {
+        let Some(PedidoLibre::Aceptar {
+            host_id: pedido,
+            host,
+        }) = self.agentes.respuesta_libre(peticion_id)
+        else {
+            return;
+        };
+        if pedido != host_id {
+            return;
+        }
+        self.mensaje(
+            format!("vía libre aceptada en {host}: ya no pide aprobación (salvo sudo)"),
+            false,
+        );
+    }
+
+    fn sudo_libre_olvidado_recibido(&mut self, peticion_id: u64, host_id: i64) {
+        let Some(PedidoLibre::OlvidarSudo {
+            host_id: pedido,
+            host,
+        }) = self.agentes.respuesta_libre(peticion_id)
+        else {
+            return;
+        };
+        if pedido != host_id {
+            return;
+        }
+        self.mensaje(
+            format!(
+                "sudo de la vía libre olvidado en {host}: la próxima orden con sudo pide permiso"
+            ),
+            false,
+        );
+    }
+
+    /// Llega `LibreAgentes`: la lista completa de los hosts con vía libre.
+    fn libres_recibidas(&mut self, lista: &[InfoLibreHost]) {
+        self.agentes.libres = lista.iter().take(TOPE_LIBRES).map(libre_de_fuera).collect();
+        self.sucio = true;
+    }
+
+    /// Un `Error` a algo de la vía libre: lo que preparaba un MODO PARA
+    /// AGENTES se dice en el diálogo; lo demás, en la barra con lo que se
+    /// pidió. Un error del tramo que nadie espera (de algo que ya no está en
+    /// vuelo) se descarta: no es de otro subsistema.
+    fn error_de_la_via_libre(&mut self, peticion_id: u64, mensaje: &str) -> bool {
+        let mensaje = texto_de_fuera(mensaje);
+        if let Some(formulario) = self.formulario_que_prepara(peticion_id) {
+            formulario.olvidar_preparacion(format!("no se pudo preparar la vía libre: {mensaje}"));
+            self.sucio = true;
+            return true;
+        }
+        if let Some(pedido) = self.agentes.respuesta_libre(peticion_id) {
+            self.mensaje(format!("no se pudo {}: {mensaje}", pedido.que()), true);
+        }
+        true
     }
 
     fn peticiones_recibidas(&mut self, lista: &[InfoPeticionAgente]) {
@@ -1346,6 +1654,8 @@ impl App {
             KeyCode::Char('m') => self.abrir_dar_modo(),
             KeyCode::Char('r') => self.renovar_modo_elegido(),
             KeyCode::Char('x') => self.quitar_modo_elegido(),
+            KeyCode::Char('a') => self.abrir_aceptar_libre(),
+            KeyCode::Char('s') => self.olvidar_sudo_libre_elegida(),
             KeyCode::Char('c') => self.abrir_configurar_agente(),
             KeyCode::Char('R') => self.preguntar_rehacer_clave(),
             KeyCode::Char('X') => self.cortar_todo_agentes(),
@@ -1551,16 +1861,15 @@ impl App {
         )))));
     }
 
-    /// `↵` en MODO PARA AGENTES: lo da con lo que había marcado al abrir. Si
-    /// el almacén lo rechaza (un host que no es `ssh`, `sin-agentes`, «todos»
-    /// con la vía libre...), enseña su error en el diálogo.
-    ///
-    /// CONTRATO-S2-T4: con *libre*, `↵` dará paso a la preparación
-    /// (`PrepararLibre`, con el bloque PREPARADO y sus casillas) y la vía libre
-    /// se abrirá con `Ctrl+K` (y `AceptarLibre` para los rojos marcados, justo
-    /// detrás de `ModosCambiados`). Hasta entonces se da sin preparar, y el
-    /// servidor la trata como *con aprobación*.
+    /// `↵` en MODO PARA AGENTES con *mirar* o *con aprobación*: lo da con lo
+    /// que había marcado al abrir. Si el almacén lo rechaza (un host que no es
+    /// `ssh`, `sin-agentes`...), enseña su error en el diálogo. La vía libre
+    /// nunca se da así: se prepara (`↵`) y se abre con `Ctrl+K`.
     fn dar_modo_desde(&mut self, mut formulario: Box<FormularioModo>) {
+        if formulario.modo == ModoAgente::Libre {
+            self.preparar_libre_desde(formulario);
+            return;
+        }
         let destinos = formulario.marcados();
         if destinos.is_empty() {
             formulario.error = Some("marca al menos un destino (espacio)".to_string());
@@ -1621,6 +1930,325 @@ impl App {
             .collect();
         self.agentes.cursor_modos.elegir(id, &ids);
         self.agentes.bloque = BloqueAgentes::Modos;
+    }
+
+    // ------------------------------------------------- la vía libre (v12)
+
+    /// `↵` en MODO PARA AGENTES con la vía libre: la prepara en los hosts que
+    /// cubren los destinos marcados (`PrepararLibre`, sin cambiar nada en
+    /// ellos) y PREPARADO enseña lo que llegue. Sin servidor no se puede: es él
+    /// quien mira los hosts y lo recuerda al abrirla.
+    fn preparar_libre_desde(&mut self, mut formulario: Box<FormularioModo>) {
+        if formulario.marcados().is_empty() {
+            formulario.error = Some("marca al menos un destino (espacio)".to_string());
+            self.reabrir_dialogo_agentes(DialogoAgentes::Modo(formulario));
+            return;
+        }
+        if !self.servidor_de_agentes_vivo() {
+            formulario.error = Some(
+                "sin conexión con el servidor de sesiones: no se puede preparar la vía libre"
+                    .to_string(),
+            );
+            self.reabrir_dialogo_agentes(DialogoAgentes::Modo(formulario));
+            return;
+        }
+        let peticion_id = self.agentes.nueva_peticion_libre();
+        let hosts = formulario.empezar_preparacion(peticion_id, Instant::now());
+        if !hosts.is_empty() {
+            self.servidor
+                .enviar(MensajeCliente::PrepararLibre { peticion_id, hosts });
+        }
+        self.reabrir_dialogo_agentes(DialogoAgentes::Modo(formulario));
+    }
+
+    /// `Ctrl+K` en MODO PARA AGENTES con la vía libre: la abre con lo
+    /// preparado, si vale (de menos de 10 min, de estos destinos y visto hasta
+    /// el final). Escribe el modo (sin los hosts desmarcados que solo llegaban
+    /// por sí mismos), lo anota, avisa al servidor con `ModosCambiados` y,
+    /// detrás, acepta los rojos marcados (`AceptarLibre`); los rojos sin marcar
+    /// quedan suspendidos. Sin preparar, o con lo preparado viejo, prepara (no
+    /// abre).
+    fn abrir_libre_desde(&mut self, mut formulario: Box<FormularioModo>) {
+        let ahora = Instant::now();
+        let preparado = match &formulario.preparacion {
+            Preparacion::Nada => {
+                self.mensaje(
+                    "antes de abrirla se prepara: Ctrl+K cuando llegue lo preparado",
+                    false,
+                );
+                self.preparar_libre_desde(formulario);
+                return;
+            }
+            Preparacion::Preparando { .. } => {
+                formulario.error =
+                    Some("todavía se está preparando: Ctrl+K cuando llegue".to_string());
+                self.reabrir_dialogo_agentes(DialogoAgentes::Modo(formulario));
+                return;
+            }
+            Preparacion::Lista(preparado) if !preparado.vigente(ahora) => {
+                self.mensaje(
+                    "lo preparado tiene más de 10 min: se prepara otra vez (Ctrl+K cuando llegue)",
+                    false,
+                );
+                self.preparar_libre_desde(formulario);
+                return;
+            }
+            Preparacion::Lista(preparado) => preparado.clone(),
+        };
+        // Lo que se abre se ha visto: con la ventana por debajo del mínimo no se
+        // ve nada, y PREPARADO tiene que haberse pintado hasta su última fila.
+        if self.disposicion.aviso {
+            formulario.error = Some(
+                "la ventana es demasiado pequeña para ver lo que se abre: amplíala".to_string(),
+            );
+            self.reabrir_dialogo_agentes(DialogoAgentes::Modo(formulario));
+            return;
+        }
+        if !preparado.visto {
+            formulario.error = Some(
+                "baja hasta el final de PREPARADO (⇥ y ↓): la vía libre se abre en lo que ves"
+                    .to_string(),
+            );
+            formulario.foco = dialogos::CampoModo::Preparado;
+            self.reabrir_dialogo_agentes(DialogoAgentes::Modo(formulario));
+            return;
+        }
+        if !self.servidor_de_agentes_vivo() {
+            formulario.error = Some(
+                "sin conexión con el servidor de sesiones: no se puede abrir la vía libre"
+                    .to_string(),
+            );
+            self.reabrir_dialogo_agentes(DialogoAgentes::Modo(formulario));
+            return;
+        }
+        let destinos = preparado.destinos_finales();
+        if destinos.is_empty() {
+            formulario.error =
+                Some("sin destinos: desmarcaste todos los hosts (marca alguno o Esc)".to_string());
+            self.reabrir_dialogo_agentes(DialogoAgentes::Modo(formulario));
+            return;
+        }
+        let resultado =
+            self.almacen
+                .dar_modo_agentes(ModoAgente::Libre, &destinos, formulario.duracion_min());
+        let modo_id = match resultado {
+            Ok(modo_id) => modo_id,
+            Err(error) => {
+                formulario.error = Some(error.to_string());
+                self.reabrir_dialogo_agentes(DialogoAgentes::Modo(formulario));
+                return;
+            }
+        };
+        let caduca = self
+            .almacen
+            .obtener_modo_agentes(modo_id)
+            .ok()
+            .flatten()
+            .map(|dado| dado.caduca_en)
+            .unwrap_or_default();
+        let nombres = texto_de_destinos(&destinos, &self.hosts, &self.grupos);
+        self.anotar(
+            crate::registro::MODO_AGENTES_DADO,
+            None,
+            None,
+            &format!(
+                "{} · {nombres} · hasta {caduca}",
+                ModoAgente::Libre.como_texto()
+            ),
+            ResultadoRegistro::Ok,
+        );
+        // Primero que relea los modos (abre la vía con lo preparado) y,
+        // detrás, en orden, los rojos que la persona aceptó.
+        self.modos_cambiados();
+        let mut aceptados = Vec::new();
+        for (host_id, host) in preparado.rojos_marcados() {
+            let peticion_id = self.agentes.pedir_libre(PedidoLibre::Aceptar {
+                host_id,
+                host: host.clone(),
+            });
+            self.servidor.enviar(MensajeCliente::AceptarLibre {
+                peticion_id,
+                host_id,
+            });
+            aceptados.push(host);
+        }
+        self.agentes.filtros[BloqueAgentes::Modos.indice()].clear();
+        self.recargar_agentes();
+        self.elegir_modo(modo_id);
+        let hasta = texto_de_fecha(&caduca)
+            .map(|fecha| format!(" hasta {fecha}"))
+            .unwrap_or_default();
+        let aceptando = if aceptados.is_empty() {
+            String::new()
+        } else {
+            format!(" · aceptando en rojo: {}", aceptados.join(", "))
+        };
+        self.mensaje(
+            format!("vía libre abierta en {nombres}{hasta}{aceptando}"),
+            false,
+        );
+    }
+
+    /// La vía libre elegida en MODOS, vigente, o por qué no hay ninguna (`a` y
+    /// `s` solo actúan desde MODOS, donde se ve cuál es).
+    fn via_libre_elegida(&mut self, verbo: &str) -> Option<ModoDado> {
+        if self.agentes.bloque != BloqueAgentes::Modos {
+            self.mensaje(
+                format!("para {verbo}, elige su vía libre en MODOS (⇥)"),
+                true,
+            );
+            return None;
+        }
+        let ahora = crate::modelo::fecha_ahora();
+        let modo = self
+            .agentes
+            .modo_actual(&self.hosts, &self.grupos, &ahora)
+            .cloned();
+        match modo {
+            Some(modo) if modo.modo == ModoAgente::Libre && modo.vigente(&ahora) => Some(modo),
+            _ => {
+                self.mensaje(
+                    format!("para {verbo}, elige en MODOS una vía libre vigente"),
+                    true,
+                );
+                None
+            }
+        }
+    }
+
+    /// `a` en MODOS: ACEPTAR LA VÍA LIBRE con los hosts suspendidos de la vía
+    /// libre elegida (de `LibreAgentes`) y su aviso. Aceptar es `Ctrl+K` en el
+    /// diálogo, con el aviso visto.
+    fn abrir_aceptar_libre(&mut self) {
+        let Some(modo) = self.via_libre_elegida("aceptar un host suspendido") else {
+            return;
+        };
+        if !self.servidor_de_agentes_vivo() {
+            self.mensaje(
+                "sin conexión con el servidor: no se sabe qué hosts están suspendidos",
+                true,
+            );
+            return;
+        }
+        let hosts: Vec<Suspendido> = self
+            .agentes
+            .libres_del_modo(modo.id)
+            .into_iter()
+            .filter(|libre| libre.estado == EstadoLibre::Suspendida)
+            .map(|libre| Suspendido {
+                host_id: libre.host_id,
+                host: libre.host.clone(),
+                avisos: libre.avisos.clone(),
+            })
+            .collect();
+        if hosts.is_empty() {
+            self.mensaje("esa vía libre no tiene hosts suspendidos", false);
+            return;
+        }
+        self.desplazamiento_modal = 0;
+        self.dialogo = Some(Dialogo::Agentes(Box::new(DialogoAgentes::Aceptar(
+            VistaAceptar {
+                modo_id: modo.id,
+                destinos: texto_de_destinos(&modo.destinos, &self.hosts, &self.grupos),
+                hosts,
+                elegido: 0,
+                visto: false,
+            },
+        ))));
+    }
+
+    /// `Ctrl+K` en ACEPTAR LA VÍA LIBRE: acepta el host que se ve, si su aviso
+    /// se ha visto entero (`AceptarLibre`; el servidor recomprueba que siga
+    /// suspendido).
+    fn aceptar_desde(&mut self, vista: VistaAceptar) {
+        if self.disposicion.aviso {
+            self.mensaje(
+                "la ventana es demasiado pequeña para ver lo que se acepta: amplíala",
+                true,
+            );
+            self.reabrir_dialogo_agentes(DialogoAgentes::Aceptar(vista));
+            return;
+        }
+        if !vista.visto {
+            self.mensaje(
+                "baja hasta el final (↓): aceptas la vía libre con su aviso a la vista",
+                true,
+            );
+            self.reabrir_dialogo_agentes(DialogoAgentes::Aceptar(vista));
+            return;
+        }
+        if !self.servidor_de_agentes_vivo() {
+            self.mensaje(
+                "sin conexión con el servidor: no se puede aceptar la vía libre",
+                true,
+            );
+            self.reabrir_dialogo_agentes(DialogoAgentes::Aceptar(vista));
+            return;
+        }
+        let Some(suspendido) = vista.actual().cloned() else {
+            return;
+        };
+        let peticion_id = self.agentes.pedir_libre(PedidoLibre::Aceptar {
+            host_id: suspendido.host_id,
+            host: suspendido.host.clone(),
+        });
+        self.servidor.enviar(MensajeCliente::AceptarLibre {
+            peticion_id,
+            host_id: suspendido.host_id,
+        });
+        self.mensaje(
+            format!("aceptando la vía libre en {}…", suspendido.host),
+            false,
+        );
+    }
+
+    /// `s` en MODOS: olvida el sudo «hasta que acabe la ventana» de la vía
+    /// libre elegida en cada host que lo tiene (`OlvidarSudoLibre`), sin
+    /// confirmar: solo quita acceso. La próxima orden con sudo pide permiso.
+    fn olvidar_sudo_libre_elegida(&mut self) {
+        let Some(modo) = self.via_libre_elegida("olvidar su sudo") else {
+            return;
+        };
+        let con_sudo: Vec<(i64, String)> = self
+            .agentes
+            .libres_del_modo(modo.id)
+            .into_iter()
+            .filter(|libre| libre.sudo == SudoLibre::Permitido)
+            .map(|libre| (libre.host_id, libre.host.clone()))
+            .collect();
+        if con_sudo.is_empty() {
+            self.mensaje(
+                "esa vía libre no tiene sudo «hasta que acabe la ventana»: nada que olvidar",
+                false,
+            );
+            return;
+        }
+        if !self.servidor_de_agentes_vivo() {
+            self.mensaje(
+                "sin conexión con el servidor: el sudo de la vía libre se fue con él",
+                true,
+            );
+            return;
+        }
+        let mut nombres = Vec::new();
+        for (host_id, host) in con_sudo {
+            let peticion_id = self.agentes.pedir_libre(PedidoLibre::OlvidarSudo {
+                host_id,
+                host: host.clone(),
+            });
+            self.servidor.enviar(MensajeCliente::OlvidarSudoLibre {
+                peticion_id,
+                host_id,
+            });
+            nombres.push(host);
+        }
+        self.mensaje(
+            format!(
+                "olvidando el sudo de la vía libre en {}…",
+                nombres.join(", ")
+            ),
+            false,
+        );
     }
 
     /// `r`: renueva el modo elegido desde ahora, con la duración con la que se
@@ -2078,7 +2706,23 @@ impl App {
                 AccionModo::Nada => self.reabrir_dialogo_agentes(DialogoAgentes::Modo(formulario)),
                 AccionModo::Cancelar => {}
                 AccionModo::Dar => self.dar_modo_desde(formulario),
+                AccionModo::Preparar => self.preparar_libre_desde(formulario),
+                AccionModo::Abrir => self.abrir_libre_desde(formulario),
             },
+            DialogoAgentes::Aceptar(mut vista) => {
+                let antes = vista.elegido;
+                match vista.manejar(&tecla) {
+                    AccionAceptar::Nada => {
+                        // Otro host: su aviso se lee desde arriba.
+                        if vista.elegido != antes {
+                            self.desplazamiento_modal = 0;
+                        }
+                        self.reabrir_dialogo_agentes(DialogoAgentes::Aceptar(vista));
+                    }
+                    AccionAceptar::Cerrar => {}
+                    AccionAceptar::Aceptar => self.aceptar_desde(vista),
+                }
+            }
             DialogoAgentes::Configurar(mut formulario) => match formulario.manejar(&tecla) {
                 AccionConfigurar::Nada => {
                     self.reabrir_dialogo_agentes(DialogoAgentes::Configurar(formulario));

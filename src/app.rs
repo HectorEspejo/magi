@@ -5883,24 +5883,25 @@ impl App {
             // resuelven `evento_agentes` y `evento_aprobacion_agente`; lo que no
             // reclama nadie (la respuesta de algo que ya no está en vuelo) se
             // descarta.
+            // La vía libre (Fase 18b, v12) también: `LibrePreparado` va al MODO
+            // PARA AGENTES que lo pidió, `LibreAceptada` y `SudoLibreOlvidado`
+            // a la barra, y `LibreAgentes` queda en `agentes.libres` (MODOS en
+            // rojo, la barra y el panel de la pestaña la leen de ahí).
             protocolo::MensajeServidor::PeticionesAgente { .. }
             | protocolo::MensajeServidor::ActividadAgentes { .. }
             | protocolo::MensajeServidor::AgentesConectados { .. }
             | protocolo::MensajeServidor::DetallePeticion { .. }
             | protocolo::MensajeServidor::PeticionAgenteResuelta { .. }
             | protocolo::MensajeServidor::SalidaAgente { .. }
-            | protocolo::MensajeServidor::AgentesCortados { .. } => {}
-            // Los de la vía libre de la Fase 18b (v12): se descartan hasta sus
-            // pistas. CONTRATO-S2-T4: `LibrePreparado`, `LibreAceptada`,
-            // `LibreAgentes` (MODOS en rojo, el panel) y `SudoLibreOlvidado`.
-            // CONTRATO-S2-T8: `ResumenLibre` (FIN DE LA VÍA LIBRE fuera de la
-            // Sesión; en ella, la barra y `prefijo k`) y la barra con
-            // `LibreAgentes` («LIBRE 42m»).
-            protocolo::MensajeServidor::LibrePreparado { .. }
+            | protocolo::MensajeServidor::AgentesCortados { .. }
+            | protocolo::MensajeServidor::LibrePreparado { .. }
             | protocolo::MensajeServidor::LibreAceptada { .. }
             | protocolo::MensajeServidor::LibreAgentes { .. }
-            | protocolo::MensajeServidor::ResumenLibre(_)
             | protocolo::MensajeServidor::SudoLibreOlvidado { .. } => {}
+            // CONTRATO-S2-T8: `ResumenLibre` (FIN DE LA VÍA LIBRE fuera de la
+            // Sesión; en ella, la barra y `prefijo k`) y la barra con
+            // `agentes.libres` («LIBRE 42m»). Hasta entonces se descarta.
+            protocolo::MensajeServidor::ResumenLibre(_) => {}
         }
     }
 

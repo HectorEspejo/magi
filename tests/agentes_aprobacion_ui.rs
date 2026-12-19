@@ -10,7 +10,11 @@
 //! el depurado, en el pintado ni en lo enviado salvo donde debe; la deliberación
 //! MAGI de lo que ya deliberaba (aprobar, forzar y cancelar); y lo hostil: la
 //! petición que desaparece, el detalle vacío, las respuestas sin dueño, la doble
-//! resolución y el texto del agente con caracteres de control.
+//! resolución y el texto del agente con caracteres de control. Desde el Sprint 2
+//! de la 18b, el permiso de sudo de una vía libre: «solo esta orden» (por
+//! defecto) o «hasta que acabe la ventana» (`sudo_hasta_fin`), y el aviso del
+//! arranque cambiado, en rojo al final de lo que se aprueba y visto antes de
+//! `Ctrl+K`.
 
 use std::time::{Duration, Instant};
 
@@ -19,6 +23,8 @@ use ratatui::backend::TestBackend;
 use ratatui::Terminal;
 use zeroize::Zeroizing;
 
+use magi::agentes::foto::{Aspectos, CambioFoto, ClaseCambio, Grupo};
+use magi::agentes::peticiones::AvisoArranque;
 use magi::agentes::protocolo::{CodigoError, EstadoPeticion};
 use magi::almacen::agentes::{DestinoModo, ModoAgente};
 use magi::app::agentes_aprobacion::{DialogoAprobacion, FaseAprobacion, RANGO_APROBACIONES};
@@ -3672,4 +3678,235 @@ fn el_motivo_de_un_forzado_a_medias_no_se_convierte_en_atajos_si_la_peticion_des
 
 fn agente_id_de_prueba(n: u64) -> u64 {
     agente(100 + n)
+}
+
+// ------------------------------------------------- sudo con vía libre (S2)
+
+/// Una orden con sudo por la vía libre: pide el permiso de sudo del host.
+fn sudo_libre(peticion: u64, host_id: i64, sudo: NecesidadSudo) -> DetallePeticionAgente {
+    DetallePeticionAgente {
+        modo: "libre".to_string(),
+        libre: true,
+        sudo_libre: true,
+        ..orden(peticion, host_id, "sudo -- apt install -y fail2ban", sudo)
+    }
+}
+
+/// El `sudo_hasta_fin` de cada `ResolverPeticionAgente` que se mandó.
+fn hasta_fin_enviado(mensajes: &[MensajeCliente]) -> Vec<bool> {
+    mensajes
+        .iter()
+        .filter_map(|mensaje| match mensaje {
+            MensajeCliente::ResolverPeticionAgente { sudo_hasta_fin, .. } => Some(*sudo_hasta_fin),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn con_via_libre_el_sudo_da_a_elegir_y_por_defecto_es_solo_esta_orden() {
+    let mut prueba = Prueba::nueva(100, 30);
+    let host = prueba.host_id("web-01");
+    let id = agente(81);
+    prueba.abrir(id, sudo_libre(id, host, NecesidadSudo::SinClave));
+    let texto = prueba.texto();
+    assert!(texto.contains("(•) solo esta orden"), "{texto}");
+    assert!(texto.contains("( ) hasta que acabe la ventana"), "{texto}");
+    assert!(texto.contains("←→ permiso"), "{texto}");
+    prueba.ctrl_k();
+    assert_eq!(hasta_fin_enviado(&prueba.drenar()), vec![false]);
+
+    // «Hasta que acabe la ventana», con las flechas (o espacio, que vuelve).
+    let id = agente(82);
+    prueba.abrir(id, sudo_libre(id, host, NecesidadSudo::SinClave));
+    prueba.tecla(KeyCode::Right);
+    assert!(prueba.texto().contains("(•) hasta que acabe la ventana"));
+    prueba.tecla(KeyCode::Char(' '));
+    assert!(prueba.texto().contains("(•) solo esta orden"));
+    prueba.tecla(KeyCode::Left);
+    assert!(prueba.aprobacion().unwrap().hasta_fin);
+    prueba.ctrl_k();
+    assert_eq!(hasta_fin_enviado(&prueba.drenar()), vec![true]);
+}
+
+#[test]
+fn sin_via_libre_no_hay_opciones_y_nunca_va_hasta_el_fin() {
+    let mut prueba = Prueba::nueva(100, 30);
+    let host = prueba.host_id("web-01");
+    let id = agente(83);
+    prueba.abrir(
+        id,
+        orden(
+            id,
+            host,
+            "sudo -- systemctl restart nginx",
+            NecesidadSudo::SinClave,
+        ),
+    );
+    assert!(!prueba.texto().contains("hasta que acabe la ventana"));
+    prueba.tecla(KeyCode::Right);
+    assert!(!prueba.aprobacion().unwrap().hasta_fin);
+    prueba.ctrl_k();
+    assert_eq!(hasta_fin_enviado(&prueba.drenar()), vec![false]);
+}
+
+#[test]
+fn con_la_contrasena_a_medias_las_flechas_son_del_campo_y_tab_las_devuelve() {
+    let mut prueba = Prueba::nueva(100, 30);
+    let host = prueba.host_id("web-01");
+    let id = agente(84);
+    prueba.abrir(id, sudo_libre(id, host, NecesidadSudo::ConClave));
+    // El foco empieza en la contraseña: espacio y flechas son suyos.
+    prueba.escribir("a b");
+    prueba.tecla(KeyCode::Left);
+    prueba.tecla(KeyCode::Right);
+    assert!(!prueba.aprobacion().unwrap().hasta_fin);
+    assert_eq!(prueba.aprobacion().unwrap().sudo.campo.longitud(), 3);
+    // Fuera del campo, cambian el permiso.
+    prueba.tecla(KeyCode::Tab);
+    prueba.tecla(KeyCode::Right);
+    assert!(prueba.aprobacion().unwrap().hasta_fin);
+    // La contraseña se comprueba antes de aprobar, con el permiso elegido.
+    prueba.ctrl_k();
+    let comprobacion = comprobaciones(&prueba.drenar());
+    assert_eq!(comprobacion.len(), 1);
+    prueba.servidor(sudo_ok(comprobacion[0].0));
+    let enviados = prueba.drenar();
+    assert_eq!(hasta_fin_enviado(&enviados), vec![true]);
+    assert_eq!(
+        resoluciones(&enviados)[0].sudo.as_deref(),
+        Some("a b"),
+        "la contraseña va dentro de la resolución"
+    );
+}
+
+fn aviso_bashrc() -> AvisoArranque {
+    AvisoArranque {
+        sin_foto_de_antes: false,
+        no_comprobado: false,
+        cambios: vec![
+            CambioFoto {
+                clase: ClaseCambio::Cambiado,
+                grupo: Grupo::B,
+                ruta: "~/.bashrc".to_string(),
+                aspectos: Aspectos {
+                    contenido: true,
+                    ..Aspectos::default()
+                },
+            },
+            CambioFoto {
+                clase: ClaseCambio::Nuevo,
+                grupo: Grupo::B,
+                // Un salto de línea en la ruta no puede fingir otra línea.
+                ruta: "~/.local/bin/sudo\nfalsa".to_string(),
+                aspectos: Aspectos::default(),
+            },
+        ],
+        mas: 3,
+    }
+}
+
+/// ¿Está en rojo (crítico) la celda donde empieza `aguja` en pantalla?
+fn en_rojo(prueba: &Prueba, aguja: &str) -> bool {
+    let buffer = prueba.terminal.backend().buffer();
+    let critico = Tema::respaldo().paleta.critico;
+    for y in 0..buffer.area.height {
+        let mut linea = String::new();
+        let mut columnas = Vec::new();
+        for x in 0..buffer.area.width {
+            let simbolo = buffer[(x, y)].symbol();
+            for _ in simbolo.chars() {
+                columnas.push(x);
+            }
+            linea.push_str(simbolo);
+        }
+        if let Some(byte) = linea.find(aguja) {
+            let caracter = linea[..byte].chars().count();
+            return buffer[(columnas[caracter], y)].fg == critico;
+        }
+    }
+    false
+}
+
+#[test]
+fn el_aviso_del_arranque_va_en_rojo_al_final_de_lo_que_se_aprueba() {
+    let mut prueba = Prueba::nueva(100, 40);
+    let host = prueba.host_id("web-01");
+    let id = agente(85);
+    let mut detalle = sudo_libre(id, host, NecesidadSudo::SinClave);
+    detalle.aviso_arranque = Some(aviso_bashrc());
+    prueba.abrir(id, detalle);
+    let texto = prueba.texto();
+    assert!(
+        texto.contains("cambió ~/.bashrc desde que abriste la vía libre"),
+        "{texto}"
+    );
+    assert!(
+        texto.contains("apareció ~/.local/bin/sudo␊falsa"),
+        "{texto}"
+    );
+    assert!(texto.contains("y 3 cambios más"), "{texto}");
+    // En la cabecera, siempre a la vista, que hay que mirarlo.
+    assert!(
+        texto.contains("El arranque de web-01 cambió desde que abriste la vía libre"),
+        "{texto}"
+    );
+    assert!(en_rojo(&prueba, "cambió ~/.bashrc"), "{texto}");
+    // Todo a la vista: `Ctrl+K` aprueba.
+    prueba.ctrl_k();
+    assert_eq!(hasta_fin_enviado(&prueba.drenar()).len(), 1);
+}
+
+#[test]
+fn ctrl_k_no_aprueba_con_el_arranque_cambiado_sin_haber_visto_el_aviso() {
+    let mut prueba = Prueba::nueva(40, 12);
+    let host = prueba.host_id("web-01");
+    let id = agente(86);
+    let mut detalle = sudo_libre(id, host, NecesidadSudo::SinClave);
+    detalle.aviso_arranque = Some(aviso_bashrc());
+    prueba.abrir(id, detalle);
+    prueba.ctrl_k();
+    assert!(
+        resoluciones(&prueba.drenar()).is_empty(),
+        "{}",
+        prueba.texto()
+    );
+    assert!(
+        prueba.mensaje().contains("baja hasta el final"),
+        "{}",
+        prueba.mensaje()
+    );
+    prueba.tecla(KeyCode::End);
+    assert!(
+        prueba.aprobacion().unwrap().final_visto,
+        "el final del aviso:\n{}",
+        prueba.texto()
+    );
+    prueba.ctrl_k();
+    assert_eq!(resoluciones(&prueba.drenar()).len(), 1);
+}
+
+#[test]
+fn una_accion_sin_orden_con_el_arranque_cambiado_lleva_el_aviso_como_lo_que_se_aprueba() {
+    let mut prueba = Prueba::nueva(100, 40);
+    let host = prueba.host_id("web-01");
+    let id = agente(87);
+    let mut detalle = servicio(id, host);
+    detalle.sudo = NecesidadSudo::SinClave;
+    detalle.libre = true;
+    detalle.sudo_libre = true;
+    detalle.aviso_arranque = Some(AvisoArranque {
+        sin_foto_de_antes: true,
+        ..AvisoArranque::default()
+    });
+    prueba.abrir(id, detalle);
+    let texto = prueba.texto();
+    assert!(texto.contains("Arranque:"), "{texto}");
+    assert!(
+        texto.contains("no hay foto de antes de la vía libre"),
+        "{texto}"
+    );
+    assert!(texto.contains("no tiene foto de antes"), "{texto}");
+    prueba.ctrl_k();
+    assert_eq!(resoluciones(&prueba.drenar()).len(), 1);
 }

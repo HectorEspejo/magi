@@ -1,23 +1,33 @@
 //! Los diálogos de la vista Agentes (Fase 18b, informe §6.3, §6.4 y §6.6): dar
-//! un modo (MODO PARA AGENTES), configurar un agente (CONFIGURAR UN AGENTE) y lo
-//! que vio el agente.
+//! un modo (MODO PARA AGENTES, con la vía libre preparada), aceptar un host
+//! suspendido de una vía libre (ACEPTAR LA VÍA LIBRE), configurar un agente
+//! (CONFIGURAR UN AGENTE) y lo que vio el agente.
 //!
 //! Aquí vive solo el estado y lo que hace cada tecla; lo que cambia algo (el
 //! almacén, la clave, el portapapeles, el servidor) lo hace `App` en
 //! `agentes.rs` al recibir la acción que devuelve cada formulario. Cada diálogo
 //! lleva fijados los datos sobre los que actúa (T33): los destinos que había al
-//! abrir, el prefijo de la clave, la fila de actividad que se pidió.
+//! abrir, lo que se preparó y para qué destinos, el host suspendido que se
+//! acepta, el prefijo de la clave, la fila de actividad que se pidió.
+
+use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::agentes::clave::EstadoFichero;
 use crate::agentes::config_claude::ClienteBloque;
+use crate::agentes::modos;
 use crate::agentes::nombre;
+use crate::agentes::peticiones::{ClasePreparado, HostPreparado};
 use crate::almacen::agentes::{
-    DestinoModo, ModoAgente, DURACIONES_LIBRE_MIN, ETIQUETA_SIN_AGENTES,
+    DestinoModo, ModoAgente, ModoDado, DURACIONES_LIBRE_MIN, ETIQUETA_SIN_AGENTES,
 };
 use crate::modelo::{Grupo, Host};
 use crate::ui::componentes::CampoTexto;
+
+/// Lo que vale lo preparado de una vía libre (informe §7.4): pasado ese rato,
+/// `Ctrl+K` lo pide otra vez en lugar de abrir con datos viejos.
+pub const VIGENCIA_PREPARADO: Duration = Duration::from_secs(10 * 60);
 
 /// Las duraciones de siempre de *mirar* y *con aprobación*, en horas: 1 h,
 /// 8 h, 24 h y 7 días. A ellas se suma, si es otra, la de `[agentes]
@@ -34,8 +44,12 @@ const PEGADO_MAX: usize = 4096;
 
 /// Un diálogo propio de la vista Agentes. Va dentro de `Dialogo::Agentes`.
 pub enum DialogoAgentes {
-    /// MODO PARA AGENTES (§6.4): modo, destinos y duración.
+    /// MODO PARA AGENTES (§6.4): modo, destinos y duración y, con la vía
+    /// libre, lo preparado (PREPARADO).
     Modo(Box<FormularioModo>),
+    /// ACEPTAR LA VÍA LIBRE (§7.4): un host suspendido con su aviso, que
+    /// `Ctrl+K` acepta (`AceptarLibre`).
+    Aceptar(VistaAceptar),
     /// CONFIGURAR UN AGENTE (§6.6): para qué cliente, su nombre y copiar el
     /// bloque.
     Configurar(FormularioConfigurar),
@@ -51,7 +65,7 @@ impl DialogoAgentes {
         match self {
             DialogoAgentes::Modo(formulario) => formulario.pegar_texto(texto),
             DialogoAgentes::Configurar(formulario) => formulario.pegar_texto(texto),
-            DialogoAgentes::Salida(_) => false,
+            DialogoAgentes::Aceptar(_) | DialogoAgentes::Salida(_) => false,
         }
     }
 
@@ -59,7 +73,7 @@ impl DialogoAgentes {
     /// siguen al campo con el foco.
     #[must_use]
     pub fn es_informativo(&self) -> bool {
-        matches!(self, DialogoAgentes::Salida(_))
+        matches!(self, DialogoAgentes::Salida(_) | DialogoAgentes::Aceptar(_))
     }
 }
 
@@ -74,31 +88,15 @@ fn texto_para_campo(texto: &str) -> String {
 
 // ------------------------------------------------------------ dar un modo
 
-/// Las tres zonas del diálogo MODO PARA AGENTES, en el orden en que las recorre
-/// `Tab`.
+/// Las zonas del diálogo MODO PARA AGENTES, en el orden en que las recorre
+/// `Tab`. PREPARADO solo con la vía libre y algo preparado (o preparándose).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CampoModo {
     Modo,
     Destinos,
     Duracion,
-}
-
-impl CampoModo {
-    fn siguiente(self) -> Self {
-        match self {
-            CampoModo::Modo => CampoModo::Destinos,
-            CampoModo::Destinos => CampoModo::Duracion,
-            CampoModo::Duracion => CampoModo::Modo,
-        }
-    }
-
-    fn anterior(self) -> Self {
-        match self {
-            CampoModo::Modo => CampoModo::Duracion,
-            CampoModo::Destinos => CampoModo::Modo,
-            CampoModo::Duracion => CampoModo::Destinos,
-        }
-    }
+    /// Los hosts de PREPARADO, con sus casillas.
+    Preparado,
 }
 
 /// Qué pide una tecla del diálogo MODO PARA AGENTES.
@@ -106,8 +104,207 @@ impl CampoModo {
 pub enum AccionModo {
     Nada,
     Cancelar,
-    /// `↵`: dar el modo con lo marcado.
+    /// `↵` con *mirar* o *con aprobación*: dar el modo con lo marcado.
     Dar,
+    /// `↵` con la vía libre: prepararla en los hosts que cubren los destinos
+    /// marcados, sin cambiar nada en ellos (`PrepararLibre`).
+    Preparar,
+    /// `Ctrl+K` con la vía libre: abrirla con lo preparado (§7.4). `↵` nunca
+    /// la abre.
+    Abrir,
+}
+
+// ------------------------------------------------------- lo preparado
+
+/// Un host de PREPARADO con su casilla.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FilaPreparada {
+    /// Lo que dijo el servidor, saneado; el nombre es el del inventario al
+    /// abrir el diálogo.
+    pub host: HostPreparado,
+    /// Se abre la vía libre en él. Un rojo marcado se acepta (`AceptarLibre`)
+    /// justo después de abrirla; uno sin marcar queda suspendido.
+    pub marcado: bool,
+    /// El destino marcado, que no es el propio host, por el que llega («grupo
+    /// produccion»): sin quitar ese destino no se puede dejar fuera. `None` si
+    /// solo llega por sí mismo.
+    pub llega_por: Option<String>,
+}
+
+impl FilaPreparada {
+    /// Los que tienen verificaciones previas no tienen casilla: la vía libre
+    /// no entra en ellos (quedan *con aprobación*).
+    #[must_use]
+    pub fn tiene_casilla(&self) -> bool {
+        self.host.clase != ClasePreparado::Verificaciones
+    }
+
+    /// ¿Lo deja fuera de los destinos estar sin marcar? Solo a los que no son
+    /// rojos (un rojo sin marcar se queda, suspendido) y llegan solo por sí
+    /// mismos.
+    fn sale_si_se_desmarca(&self) -> bool {
+        !matches!(
+            self.host.clase,
+            ClasePreparado::Rojo | ClasePreparado::Verificaciones
+        ) && self.llega_por.is_none()
+    }
+}
+
+/// Lo que llegó de preparar la vía libre, fijado con los destinos para los que
+/// se pidió (T33).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Preparado {
+    pub destinos: Vec<DestinoModo>,
+    pub filas: Vec<FilaPreparada>,
+    /// Cuándo llegó: vale [`VIGENCIA_PREPARADO`].
+    pub en: Instant,
+    /// Se llegó a pintar hasta su última fila: `Ctrl+K` no abre lo que no se
+    /// ha visto (lo apunta el pintado).
+    pub visto: bool,
+}
+
+impl Preparado {
+    /// ¿Vale todavía en `ahora`?
+    #[must_use]
+    pub fn vigente(&self, ahora: Instant) -> bool {
+        ahora.saturating_duration_since(self.en) < VIGENCIA_PREPARADO
+    }
+
+    /// Los destinos con los que se abre: los que se prepararon, sin el propio
+    /// host de cada fila que se desmarcó y solo llegaba por sí misma (un rojo
+    /// sin marcar no sale: queda suspendido).
+    #[must_use]
+    pub fn destinos_finales(&self) -> Vec<DestinoModo> {
+        let fuera: Vec<i64> = self
+            .filas
+            .iter()
+            .filter(|fila| !fila.marcado && fila.sale_si_se_desmarca())
+            .map(|fila| fila.host.host_id)
+            .collect();
+        self.destinos
+            .iter()
+            .filter(|destino| !matches!(destino, DestinoModo::Host(id) if fuera.contains(id)))
+            .cloned()
+            .collect()
+    }
+
+    /// Los rojos que la persona marcó: se aceptan al abrir.
+    #[must_use]
+    pub fn rojos_marcados(&self) -> Vec<(i64, String)> {
+        self.filas
+            .iter()
+            .filter(|fila| fila.marcado && fila.host.clase == ClasePreparado::Rojo)
+            .map(|fila| (fila.host.host_id, fila.host.host.clone()))
+            .collect()
+    }
+
+    /// Los hosts en los que se abre sin más: marcados y que no son rojos.
+    #[must_use]
+    pub fn abiertos(&self) -> Vec<String> {
+        self.filas
+            .iter()
+            .filter(|fila| fila.marcado && fila.host.clase != ClasePreparado::Rojo)
+            .map(|fila| fila.host.host.clone())
+            .collect()
+    }
+}
+
+/// En qué punto está la preparación de la vía libre del diálogo.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Preparacion {
+    /// No se ha preparado (o lo preparado dejó de valer: cambiaron el modo o
+    /// los destinos, o la conexión con el servidor).
+    #[default]
+    Nada,
+    /// Pedida (`PrepararLibre`), esperando `LibrePreparado`.
+    Preparando {
+        peticion_id: u64,
+        destinos: Vec<DestinoModo>,
+        hosts: Vec<i64>,
+    },
+    /// Llegó.
+    Lista(Preparado),
+}
+
+impl Preparacion {
+    /// Los destinos para los que se pidió, si se pidió.
+    fn destinos(&self) -> Option<&[DestinoModo]> {
+        match self {
+            Preparacion::Nada => None,
+            Preparacion::Preparando { destinos, .. } => Some(destinos),
+            Preparacion::Lista(preparado) => Some(&preparado.destinos),
+        }
+    }
+}
+
+/// Un modo de mentira con esos destinos, para preguntar a `agentes::modos` qué
+/// hosts cubren (la misma evaluación que el servidor).
+fn modo_con(destinos: &[DestinoModo]) -> ModoDado {
+    ModoDado {
+        id: 0,
+        modo: ModoAgente::Libre,
+        creado_en: String::new(),
+        caduca_en: String::new(),
+        renovado_en: None,
+        quitado_en: None,
+        quitado_por: None,
+        destinos: destinos.to_vec(),
+    }
+}
+
+/// Tope de grupos que se guardan de un host preparado (los que equivalen a
+/// root son cinco).
+const TOPE_GRUPOS_ROOT: usize = 8;
+
+/// Lo que llega del servidor de un host preparado, saneado y acotado: el texto
+/// se pinta y el resto se lee.
+fn saneado(llegado: &HostPreparado) -> HostPreparado {
+    HostPreparado {
+        host: super::texto_de_fuera(&llegado.host),
+        texto: super::texto_de_fuera(&llegado.texto),
+        grupos_root: llegado
+            .grupos_root
+            .iter()
+            .take(TOPE_GRUPOS_ROOT)
+            .map(|grupo| super::texto_de_fuera(grupo))
+            .collect(),
+        error: llegado.error.as_deref().map(super::texto_de_fuera),
+        ..llegado.clone()
+    }
+}
+
+/// Un host pedido del que el servidor no dijo nada: como uno que no respondió
+/// (se prepara en su primera acción, y nunca corre una orden libre sin
+/// conocer su bloqueo).
+fn sin_respuesta_del_servidor(host: &Host) -> HostPreparado {
+    HostPreparado {
+        host_id: host.id,
+        host: host.nombre.clone(),
+        clase: ClasePreparado::SinRespuesta,
+        texto: "sin respuesta del servidor: se prepara en su primera acción".to_string(),
+        alcanzable: false,
+        root: false,
+        bloqueo: None,
+        sudo_sin_clave: false,
+        grupos_root: Vec::new(),
+        verificaciones: false,
+        foto_posible: false,
+        error: None,
+    }
+}
+
+/// Cómo se nombra un destino que no es un host («grupo produccion»,
+/// «etiqueta staging»).
+fn nombre_de_destino(destino: &DestinoModo, grupos: &[(i64, String)]) -> String {
+    match destino {
+        DestinoModo::Host(id) => format!("host #{id}"),
+        DestinoModo::Grupo(id) => grupos.iter().find(|(grupo, _)| grupo == id).map_or_else(
+            || format!("grupo #{id}"),
+            |(_, nombre)| format!("grupo {nombre}"),
+        ),
+        DestinoModo::Etiqueta(etiqueta) => format!("etiqueta {etiqueta}"),
+        DestinoModo::Todos => NOMBRE_TODOS.to_string(),
+    }
 }
 
 /// Una cosa que se puede marcar como destino: «todos los hosts», un host, un
@@ -310,6 +507,15 @@ pub struct FormularioModo {
     pub indice_libre: usize,
     pub foco: CampoModo,
     pub error: Option<String>,
+    /// Los hosts a los que puede llegar un agente (`ssh` y sin `sin-agentes`)
+    /// tal como estaban al abrir, por nombre: de ellos sale qué se prepara.
+    pub inventario: Vec<Host>,
+    /// Los grupos al abrir (id y nombre), para decir por dónde llega un host.
+    pub grupos: Vec<(i64, String)>,
+    /// La preparación de la vía libre (§6.4).
+    pub preparacion: Preparacion,
+    /// La fila resaltada de PREPARADO.
+    pub cursor_preparado: usize,
 }
 
 impl FormularioModo {
@@ -333,6 +539,17 @@ impl FormularioModo {
             .iter()
             .position(|m| *m == libre_por_defecto_min)
             .unwrap_or(1);
+        let mut visibles: Vec<Host> = inventario
+            .iter()
+            .filter(|host| modos::es_visible(host))
+            .cloned()
+            .collect();
+        visibles.sort_by(|a, b| {
+            a.nombre
+                .to_lowercase()
+                .cmp(&b.nombre.to_lowercase())
+                .then(a.id.cmp(&b.id))
+        });
         Self {
             modo: ModoAgente::Mirar,
             opciones: opciones_de_destino(inventario, grupos, etiquetas),
@@ -343,7 +560,234 @@ impl FormularioModo {
             indice_libre,
             foco: CampoModo::Destinos,
             error: None,
+            inventario: visibles,
+            grupos: grupos
+                .iter()
+                .map(|grupo| (grupo.id, grupo.nombre.clone()))
+                .collect(),
+            preparacion: Preparacion::Nada,
+            cursor_preparado: 0,
         }
+    }
+
+    /// Los hosts a los que llegan estos destinos (la misma evaluación que el
+    /// servidor), por nombre.
+    #[must_use]
+    pub fn hosts_cubiertos(&self, destinos: &[DestinoModo]) -> Vec<&Host> {
+        let modo = modo_con(destinos);
+        self.inventario
+            .iter()
+            .filter(|host| modos::cubre(&modo, host))
+            .collect()
+    }
+
+    /// ¿Se ve (y se recorre con `Tab`) el bloque PREPARADO?
+    #[must_use]
+    pub fn con_preparado(&self) -> bool {
+        self.modo == ModoAgente::Libre && self.preparacion != Preparacion::Nada
+    }
+
+    /// Lo preparado, si llegó.
+    #[must_use]
+    pub fn preparado(&self) -> Option<&Preparado> {
+        match &self.preparacion {
+            Preparacion::Lista(preparado) => Some(preparado),
+            _ => None,
+        }
+    }
+
+    /// Pide preparar: apunta lo que se pidió (los destinos de ahora y sus
+    /// hosts) con su `peticion_id`, o, si los destinos no llegan a ningún
+    /// host, lo deja preparado sin hosts (los que entren se preparan en su
+    /// primera acción). Devuelve los hosts que hay que mandar.
+    pub fn empezar_preparacion(&mut self, peticion_id: u64, ahora: Instant) -> Vec<i64> {
+        let destinos = self.marcados();
+        let hosts: Vec<i64> = self
+            .hosts_cubiertos(&destinos)
+            .iter()
+            .map(|host| host.id)
+            .collect();
+        self.cursor_preparado = 0;
+        self.preparacion = if hosts.is_empty() {
+            Preparacion::Lista(Preparado {
+                destinos,
+                filas: Vec::new(),
+                en: ahora,
+                visto: false,
+            })
+        } else {
+            Preparacion::Preparando {
+                peticion_id,
+                destinos,
+                hosts: hosts.clone(),
+            }
+        };
+        self.foco = CampoModo::Preparado;
+        hosts
+    }
+
+    /// Llega `LibrePreparado`: si es lo que se pidió, queda PREPARADO con cada
+    /// host pedido (en el orden en que se pidió) y su casilla: marcados los
+    /// verdes, los amarillos y los que no respondieron; sin marcar los rojos;
+    /// sin casilla los que tienen verificaciones previas. Lo que llega de un
+    /// host que no se pidió se ignora, y un host pedido del que no llega nada
+    /// cuenta como sin respuesta. Devuelve si era lo que se esperaba.
+    pub fn poner_preparado(
+        &mut self,
+        peticion_id: u64,
+        llegados: &[HostPreparado],
+        ahora: Instant,
+    ) -> bool {
+        let Preparacion::Preparando {
+            peticion_id: esperada,
+            destinos,
+            hosts,
+        } = &self.preparacion
+        else {
+            return false;
+        };
+        if *esperada != peticion_id {
+            return false;
+        }
+        let destinos = destinos.clone();
+        let filas: Vec<FilaPreparada> = hosts
+            .iter()
+            .filter_map(|id| self.inventario.iter().find(|host| host.id == *id))
+            .map(|host| {
+                let mut preparado = llegados
+                    .iter()
+                    .find(|llegado| llegado.host_id == host.id)
+                    .map_or_else(|| sin_respuesta_del_servidor(host), saneado);
+                preparado.host.clone_from(&host.nombre);
+                let llega_por = destinos
+                    .iter()
+                    .filter(|destino| !matches!(destino, DestinoModo::Host(_)))
+                    .find(|destino| modos::cubre(&modo_con(&[(*destino).clone()]), host))
+                    .map(|destino| nombre_de_destino(destino, &self.grupos));
+                let marcado = matches!(
+                    preparado.clase,
+                    ClasePreparado::Verde | ClasePreparado::Amarillo | ClasePreparado::SinRespuesta
+                );
+                FilaPreparada {
+                    host: preparado,
+                    marcado,
+                    llega_por,
+                }
+            })
+            .collect();
+        self.preparacion = Preparacion::Lista(Preparado {
+            destinos,
+            filas,
+            en: ahora,
+            visto: false,
+        });
+        self.cursor_preparado = 0;
+        true
+    }
+
+    /// ¿Espera este `peticion_id`?
+    #[must_use]
+    pub fn espera_preparacion(&self, peticion_id: u64) -> bool {
+        matches!(
+            &self.preparacion,
+            Preparacion::Preparando { peticion_id: esperada, .. } if *esperada == peticion_id
+        )
+    }
+
+    /// Lo preparado deja de valer (el servidor cayó, otra conexión, un error):
+    /// se dice por qué y hay que preparar otra vez.
+    pub fn olvidar_preparacion(&mut self, motivo: impl Into<String>) {
+        if self.preparacion == Preparacion::Nada {
+            return;
+        }
+        self.preparacion = Preparacion::Nada;
+        self.cursor_preparado = 0;
+        if self.foco == CampoModo::Preparado {
+            self.foco = CampoModo::Duracion;
+        }
+        self.error = Some(motivo.into());
+    }
+
+    /// Si cambiaron el modo o los destinos marcados, lo preparado (o lo que se
+    /// está preparando) ya no es de ellos: se olvida sin más.
+    fn invalidar_si_cambio(&mut self) {
+        let cambio = match self.preparacion.destinos() {
+            None => return,
+            Some(destinos) => self.modo != ModoAgente::Libre || destinos != self.marcados(),
+        };
+        if cambio {
+            self.preparacion = Preparacion::Nada;
+            self.cursor_preparado = 0;
+            if self.foco == CampoModo::Preparado {
+                self.foco = CampoModo::Duracion;
+            }
+        }
+    }
+
+    /// Los campos que recorre `Tab`, en su orden.
+    fn campos(&self) -> Vec<CampoModo> {
+        let mut campos = vec![CampoModo::Modo, CampoModo::Destinos, CampoModo::Duracion];
+        if self.con_preparado() {
+            campos.push(CampoModo::Preparado);
+        }
+        campos
+    }
+
+    fn cambiar_campo(&mut self, adelante: bool) {
+        let campos = self.campos();
+        let actual = campos
+            .iter()
+            .position(|campo| *campo == self.foco)
+            .unwrap_or(0);
+        let total = campos.len();
+        let siguiente = if adelante {
+            (actual + 1) % total
+        } else {
+            (actual + total - 1) % total
+        };
+        self.foco = campos[siguiente];
+    }
+
+    /// Marca o desmarca el host resaltado de PREPARADO. Uno con verificaciones
+    /// no tiene casilla, y uno que llega por un grupo o una etiqueta solo se
+    /// deja fuera quitando ese destino: se dice por qué.
+    fn alternar_preparado(&mut self) {
+        let Preparacion::Lista(preparado) = &mut self.preparacion else {
+            return;
+        };
+        let Some(fila) = preparado.filas.get_mut(self.cursor_preparado) else {
+            return;
+        };
+        if !fila.tiene_casilla() {
+            self.error = Some(format!(
+                "{} tiene verificaciones previas: la vía libre no entra, queda «con aprobación»",
+                fila.host.host
+            ));
+            return;
+        }
+        let es_rojo = fila.host.clase == ClasePreparado::Rojo;
+        if fila.marcado && !es_rojo {
+            if let Some(destino) = &fila.llega_por {
+                self.error = Some(format!(
+                    "{} llega por {destino}: para dejarlo fuera, desmarca ese destino",
+                    fila.host.host
+                ));
+                return;
+            }
+        }
+        fila.marcado = !fila.marcado;
+    }
+
+    fn mover_preparado(&mut self, delta: isize) {
+        let total = self
+            .preparado()
+            .map_or(0, |preparado| preparado.filas.len());
+        if total == 0 {
+            self.cursor_preparado = 0;
+            return;
+        }
+        let nuevo = (self.cursor_preparado as isize + delta).clamp(0, total as isize - 1);
+        self.cursor_preparado = nuevo as usize;
     }
 
     /// ¿Se ofrece esta opción con el modo elegido? «Todos los hosts» no vale
@@ -481,28 +925,55 @@ impl FormularioModo {
 
     /// Procesa una tecla.
     pub fn manejar(&mut self, tecla: &KeyEvent) -> AccionModo {
+        let accion = self.manejar_sin_comprobar(tecla);
+        // Lo preparado es de unos destinos y de la vía libre: si la tecla los
+        // cambió, ya no vale (y lo que esté en vuelo se descartará al llegar).
+        self.invalidar_si_cambio();
+        accion
+    }
+
+    fn manejar_sin_comprobar(&mut self, tecla: &KeyEvent) -> AccionModo {
+        let control = tecla.modifiers.contains(KeyModifiers::CONTROL);
         match tecla.code {
             KeyCode::Esc => return AccionModo::Cancelar,
+            // Con la vía libre, `↵` prepara y nunca abre.
+            KeyCode::Enter if self.modo == ModoAgente::Libre => return AccionModo::Preparar,
             KeyCode::Enter => return AccionModo::Dar,
             KeyCode::Tab => {
                 self.error = None;
-                self.foco = self.foco.siguiente();
+                self.cambiar_campo(true);
                 return AccionModo::Nada;
             }
             KeyCode::BackTab => {
                 self.error = None;
-                self.foco = self.foco.anterior();
+                self.cambiar_campo(false);
                 return AccionModo::Nada;
+            }
+            // `Ctrl+K` es la única tecla que abre la vía libre (T41); con los
+            // demás modos no hace nada.
+            KeyCode::Char('k' | 'K') if control => {
+                return if self.modo == ModoAgente::Libre {
+                    AccionModo::Abrir
+                } else {
+                    AccionModo::Nada
+                };
             }
             _ => {}
         }
-        // Con Ctrl no se escribe nada (y `Ctrl+K` no da nada aquí: abrirá la
-        // vía libre preparada, CONTRATO-S2-T4).
-        if tecla.modifiers.contains(KeyModifiers::CONTROL) {
+        // Con Ctrl no se escribe nada.
+        if control {
             return AccionModo::Nada;
         }
         self.error = None;
         match self.foco {
+            CampoModo::Preparado => match tecla.code {
+                KeyCode::Up => self.mover_preparado(-1),
+                KeyCode::Down => self.mover_preparado(1),
+                KeyCode::PageUp => self.mover_preparado(-5),
+                KeyCode::PageDown => self.mover_preparado(5),
+                KeyCode::Char(' ') => self.alternar_preparado(),
+                _ => {}
+            },
             CampoModo::Modo => match tecla.code {
                 KeyCode::Left => self.cambiar_modo(false),
                 KeyCode::Right | KeyCode::Char(' ') => self.cambiar_modo(true),
@@ -665,6 +1136,73 @@ impl FormularioConfigurar {
             }
         }
         AccionConfigurar::Nada
+    }
+}
+
+// --------------------------------------------- aceptar un host suspendido
+
+/// Un host suspendido de una vía libre, tal como estaba al abrir el diálogo.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Suspendido {
+    pub host_id: i64,
+    pub host: String,
+    /// Por qué quedó suspendido («grupo docker: con vía libre puede ser
+    /// root»...), saneado.
+    pub avisos: Vec<String>,
+}
+
+/// ACEPTAR LA VÍA LIBRE (`a` en MODOS): los hosts suspendidos de la vía libre
+/// elegida, uno a la vista con su aviso. `Ctrl+K` acepta el que se ve, y solo
+/// después de haberlo pintado hasta el final (como una aprobación). Lleva
+/// fijados la vía libre y sus hosts (T33): el servidor recomprueba al aceptar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VistaAceptar {
+    pub modo_id: i64,
+    /// Los destinos de la vía libre, en una línea.
+    pub destinos: String,
+    pub hosts: Vec<Suspendido>,
+    /// El host que se ve (`←` `→` cambian).
+    pub elegido: usize,
+    /// El host que se ve se llegó a pintar hasta el final (lo apunta el
+    /// pintado; cambiar de host lo pone a `false`).
+    pub visto: bool,
+}
+
+/// Qué pide una tecla de ACEPTAR LA VÍA LIBRE.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccionAceptar {
+    Nada,
+    Cerrar,
+    /// `Ctrl+K`: aceptar el host que se ve.
+    Aceptar,
+}
+
+impl VistaAceptar {
+    /// El host que se ve.
+    #[must_use]
+    pub fn actual(&self) -> Option<&Suspendido> {
+        self.hosts.get(self.elegido)
+    }
+
+    /// Procesa una tecla (el desplazamiento con `↑ ↓ PgUp PgDn` lo hace la
+    /// ventana: es un diálogo informativo).
+    pub fn manejar(&mut self, tecla: &KeyEvent) -> AccionAceptar {
+        let control = tecla.modifiers.contains(KeyModifiers::CONTROL);
+        match tecla.code {
+            KeyCode::Char('k' | 'K') if control => AccionAceptar::Aceptar,
+            KeyCode::Esc | KeyCode::Char('q') if !control => AccionAceptar::Cerrar,
+            KeyCode::Left | KeyCode::Right if self.hosts.len() > 1 => {
+                let total = self.hosts.len();
+                self.elegido = if tecla.code == KeyCode::Right {
+                    (self.elegido + 1) % total
+                } else {
+                    (self.elegido + total - 1) % total
+                };
+                self.visto = false;
+                AccionAceptar::Nada
+            }
+            _ => AccionAceptar::Nada,
+        }
     }
 }
 
@@ -950,5 +1488,374 @@ mod pruebas {
         assert_eq!(formulario.nombre.texto.chars().count(), NOMBRE_MAX);
         assert!(formulario.pegar_texto(&"b".repeat(100)));
         assert_eq!(formulario.nombre.texto.chars().count(), NOMBRE_MAX);
+    }
+
+    // ------------------------------------------------- la vía libre (§6.4)
+
+    use crate::agentes::peticiones::Bloqueo;
+
+    fn ctrl_k() -> KeyEvent {
+        KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL)
+    }
+
+    /// Lo que diría el servidor de un host al prepararlo (sin más datos que la
+    /// clase y su texto).
+    fn preparado(host_id: i64, clase: ClasePreparado, texto: &str) -> HostPreparado {
+        HostPreparado {
+            host_id,
+            host: format!("del-servidor-{host_id}"),
+            clase,
+            texto: texto.to_string(),
+            alcanzable: clase != ClasePreparado::SinRespuesta,
+            root: false,
+            bloqueo: Some(Bloqueo::Setpriv),
+            sudo_sin_clave: false,
+            grupos_root: Vec::new(),
+            verificaciones: clase == ClasePreparado::Verificaciones,
+            foto_posible: true,
+            error: None,
+        }
+    }
+
+    /// Un formulario con la vía libre elegida y estos destinos marcados.
+    fn libre_con(destinos: &[DestinoModo]) -> FormularioModo {
+        let mut formulario = formulario();
+        formulario.foco = CampoModo::Modo;
+        formulario.manejar(&tecla(KeyCode::Left));
+        assert_eq!(formulario.modo, ModoAgente::Libre);
+        for opcion in &mut formulario.opciones {
+            opcion.marcado = destinos.contains(&opcion.destino);
+        }
+        formulario
+    }
+
+    #[test]
+    fn con_la_via_libre_intro_prepara_y_solo_ctrl_k_abre() {
+        let mut formulario = formulario();
+        // Con *mirar*, `↵` da y `Ctrl+K` no hace nada.
+        assert_eq!(formulario.manejar(&tecla(KeyCode::Enter)), AccionModo::Dar);
+        assert_eq!(formulario.manejar(&ctrl_k()), AccionModo::Nada);
+        let mut formulario = libre_con(&[DestinoModo::Host(1)]);
+        assert_eq!(
+            formulario.manejar(&tecla(KeyCode::Enter)),
+            AccionModo::Preparar
+        );
+        assert_eq!(formulario.manejar(&ctrl_k()), AccionModo::Abrir);
+        assert_eq!(
+            formulario.manejar(&KeyEvent::new(KeyCode::Char('K'), KeyModifiers::CONTROL)),
+            AccionModo::Abrir
+        );
+    }
+
+    #[test]
+    fn se_preparan_los_hosts_que_cubren_los_destinos_sin_los_sin_agentes() {
+        let mut formulario = libre_con(&[DestinoModo::Grupo(1)]);
+        let hosts = formulario.empezar_preparacion(RANGO_PRUEBA, Instant::now());
+        // web-02 lleva sin-agentes: ni se prepara. Por nombre: db-01, web-01.
+        assert_eq!(hosts, vec![3, 1]);
+        assert!(formulario.espera_preparacion(RANGO_PRUEBA));
+        assert!(!formulario.espera_preparacion(RANGO_PRUEBA + 1));
+        assert_eq!(formulario.foco, CampoModo::Preparado);
+        assert!(formulario.con_preparado());
+        // Unos destinos que no llegan a ningún host quedan preparados sin
+        // hosts (los que entren se preparan en su primera acción).
+        let mut vacio = libre_con(&[DestinoModo::Etiqueta("nadie".to_string())]);
+        assert!(vacio
+            .empezar_preparacion(RANGO_PRUEBA, Instant::now())
+            .is_empty());
+        assert!(vacio.preparado().is_some_and(|p| p.filas.is_empty()));
+    }
+
+    const RANGO_PRUEBA: u64 = crate::protocolo::RANGO_LIBRE + 7;
+
+    #[test]
+    fn lo_preparado_pone_cada_host_pedido_con_su_casilla_y_el_nombre_del_inventario() {
+        let mut formulario = libre_con(&[DestinoModo::Host(1), DestinoModo::Host(3)]);
+        formulario.empezar_preparacion(RANGO_PRUEBA, Instant::now());
+        // Lo de otra petición no vale.
+        assert!(!formulario.poner_preparado(RANGO_PRUEBA + 1, &[], Instant::now()));
+        let llegados = [
+            preparado(
+                1,
+                ClasePreparado::Rojo,
+                "grupo docker: con vía libre puede ser root",
+            ),
+            // Un host que no se pidió se ignora.
+            preparado(2, ClasePreparado::Verde, "sudo bloqueado (setpriv)"),
+            // De db-01 (3) no llega nada: cuenta como sin respuesta.
+        ];
+        assert!(formulario.poner_preparado(RANGO_PRUEBA, &llegados, Instant::now()));
+        let preparado = formulario.preparado().expect("preparado");
+        let filas: Vec<(&str, ClasePreparado, bool)> = preparado
+            .filas
+            .iter()
+            .map(|fila| (fila.host.host.as_str(), fila.host.clase, fila.marcado))
+            .collect();
+        assert_eq!(
+            filas,
+            vec![
+                ("db-01", ClasePreparado::SinRespuesta, true),
+                ("web-01", ClasePreparado::Rojo, false),
+            ]
+        );
+        assert!(!preparado.visto, "nadie lo ha visto todavía");
+        // Ya no se espera nada.
+        assert!(!formulario.espera_preparacion(RANGO_PRUEBA));
+    }
+
+    #[test]
+    fn lo_que_llega_del_servidor_se_sanea() {
+        let mut formulario = libre_con(&[DestinoModo::Host(1)]);
+        formulario.empezar_preparacion(RANGO_PRUEBA, Instant::now());
+        let mut sucio = preparado(1, ClasePreparado::Amarillo, "sudo\u{1b}[2J \u{202e}x");
+        sucio.grupos_root = vec!["dock\u{7}er".to_string(); 50];
+        formulario.poner_preparado(RANGO_PRUEBA, &[sucio], Instant::now());
+        let fila = &formulario.preparado().unwrap().filas[0];
+        assert!(!fila.host.texto.chars().any(char::is_control));
+        assert!(!fila.host.texto.contains('\u{202e}'));
+        assert!(fila.host.grupos_root.len() <= TOPE_GRUPOS_ROOT);
+        assert!(fila
+            .host
+            .grupos_root
+            .iter()
+            .all(|grupo| !grupo.chars().any(char::is_control)));
+    }
+
+    #[test]
+    fn cambiar_el_modo_o_los_destinos_olvida_lo_preparado_y_la_duracion_no() {
+        let mut formulario = libre_con(&[DestinoModo::Host(1)]);
+        formulario.empezar_preparacion(RANGO_PRUEBA, Instant::now());
+        formulario.poner_preparado(
+            RANGO_PRUEBA,
+            &[preparado(1, ClasePreparado::Verde, "bien")],
+            Instant::now(),
+        );
+        formulario.foco = CampoModo::Duracion;
+        formulario.manejar(&tecla(KeyCode::Right));
+        assert!(
+            formulario.preparado().is_some(),
+            "la duración no cambia hosts"
+        );
+        // Marcar otro destino: lo preparado era de otros.
+        formulario.foco = CampoModo::Destinos;
+        formulario.manejar(&tecla(KeyCode::Char(' ')));
+        assert_eq!(formulario.preparacion, Preparacion::Nada);
+        // Y lo que se estaba preparando, también.
+        let mut formulario = libre_con(&[DestinoModo::Host(1)]);
+        formulario.empezar_preparacion(RANGO_PRUEBA, Instant::now());
+        formulario.foco = CampoModo::Modo;
+        formulario.manejar(&tecla(KeyCode::Right));
+        assert_eq!(formulario.modo, ModoAgente::Mirar);
+        assert_eq!(formulario.preparacion, Preparacion::Nada);
+        assert_ne!(formulario.foco, CampoModo::Preparado);
+        assert!(!formulario.poner_preparado(RANGO_PRUEBA, &[], Instant::now()));
+    }
+
+    #[test]
+    fn tab_solo_pasa_por_preparado_cuando_lo_hay() {
+        let mut formulario = libre_con(&[DestinoModo::Host(1)]);
+        formulario.foco = CampoModo::Modo;
+        for _ in 0..3 {
+            formulario.manejar(&tecla(KeyCode::Tab));
+        }
+        assert_eq!(
+            formulario.foco,
+            CampoModo::Modo,
+            "sin PREPARADO, tres campos"
+        );
+        formulario.empezar_preparacion(RANGO_PRUEBA, Instant::now());
+        formulario.foco = CampoModo::Duracion;
+        formulario.manejar(&tecla(KeyCode::Tab));
+        assert_eq!(formulario.foco, CampoModo::Preparado);
+        formulario.manejar(&tecla(KeyCode::Tab));
+        assert_eq!(formulario.foco, CampoModo::Modo);
+        formulario.manejar(&tecla(KeyCode::BackTab));
+        assert_eq!(formulario.foco, CampoModo::Preparado);
+    }
+
+    /// Lo preparado de cuatro hosts del grupo produccion y uno suelto (web-09,
+    /// que solo llega por sí mismo).
+    fn preparado_de_cinco() -> FormularioModo {
+        let (mut hosts, grupos, etiquetas) = inventario();
+        hosts.push(host(5, "app-01", Some(1), &[], TipoHost::Ssh));
+        hosts.push(host(6, "db-02", Some(1), &[], TipoHost::Ssh));
+        hosts.push(host(9, "web-09", None, &[], TipoHost::Ssh));
+        let mut formulario = FormularioModo::nuevo(&hosts, &grupos, &etiquetas, 8, 60);
+        formulario.foco = CampoModo::Modo;
+        formulario.manejar(&tecla(KeyCode::Left));
+        for opcion in &mut formulario.opciones {
+            opcion.marcado = matches!(opcion.destino, DestinoModo::Grupo(1) | DestinoModo::Host(9));
+        }
+        let pedidos = formulario.empezar_preparacion(RANGO_PRUEBA, Instant::now());
+        assert_eq!(pedidos, vec![5, 3, 6, 1, 9]);
+        let llegados = [
+            preparado(
+                5,
+                ClasePreparado::Rojo,
+                "grupo docker: con vía libre puede ser root",
+            ),
+            preparado(3, ClasePreparado::Verde, "sudo bloqueado (setpriv)"),
+            preparado(
+                6,
+                ClasePreparado::Verificaciones,
+                "verificaciones previas: queda con aprobación",
+            ),
+            preparado(
+                1,
+                ClasePreparado::Amarillo,
+                "sin bloqueo de sudo, pero sudo pide contraseña",
+            ),
+            preparado(9, ClasePreparado::Verde, "sudo bloqueado (python3)"),
+        ];
+        formulario.poner_preparado(RANGO_PRUEBA, &llegados, Instant::now());
+        formulario
+    }
+
+    fn marcar_fila(formulario: &mut FormularioModo, nombre: &str) {
+        let indice = formulario
+            .preparado()
+            .unwrap()
+            .filas
+            .iter()
+            .position(|fila| fila.host.host == nombre)
+            .unwrap();
+        formulario.foco = CampoModo::Preparado;
+        formulario.cursor_preparado = indice;
+        formulario.manejar(&tecla(KeyCode::Char(' ')));
+    }
+
+    fn marcado(formulario: &FormularioModo, nombre: &str) -> bool {
+        formulario
+            .preparado()
+            .unwrap()
+            .filas
+            .iter()
+            .find(|fila| fila.host.host == nombre)
+            .unwrap()
+            .marcado
+    }
+
+    #[test]
+    fn un_rojo_se_marca_para_aceptarlo_y_sin_marcar_queda_en_los_destinos() {
+        let mut formulario = preparado_de_cinco();
+        assert!(!marcado(&formulario, "app-01"), "los rojos, sin marcar");
+        let preparado = formulario.preparado().unwrap();
+        assert!(preparado.rojos_marcados().is_empty());
+        assert_eq!(
+            preparado.destinos_finales(),
+            vec![DestinoModo::Host(9), DestinoModo::Grupo(1)]
+        );
+        marcar_fila(&mut formulario, "app-01");
+        assert!(marcado(&formulario, "app-01"));
+        assert_eq!(
+            formulario.preparado().unwrap().rojos_marcados(),
+            vec![(5, "app-01".to_string())]
+        );
+        // Los abiertos sin más: los marcados que no son rojos.
+        assert_eq!(
+            formulario.preparado().unwrap().abiertos(),
+            vec!["db-01", "web-01", "web-09"]
+        );
+    }
+
+    #[test]
+    fn un_host_que_llega_por_un_grupo_no_se_desmarca_y_lo_dice() {
+        let mut formulario = preparado_de_cinco();
+        marcar_fila(&mut formulario, "db-01");
+        assert!(marcado(&formulario, "db-01"), "llega por el grupo");
+        let error = formulario.error.clone().expect("dice por qué");
+        assert!(error.contains("grupo produccion"), "{error}");
+        // Uno con verificaciones no tiene casilla.
+        marcar_fila(&mut formulario, "db-02");
+        assert!(!marcado(&formulario, "db-02"));
+        let fila = formulario
+            .preparado()
+            .unwrap()
+            .filas
+            .iter()
+            .find(|fila| fila.host.host == "db-02")
+            .cloned()
+            .unwrap();
+        assert!(!fila.tiene_casilla());
+        assert!(formulario
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("verificaciones"));
+    }
+
+    #[test]
+    fn desmarcar_un_host_que_solo_llega_por_si_mismo_lo_quita_de_los_destinos() {
+        let mut formulario = preparado_de_cinco();
+        marcar_fila(&mut formulario, "web-09");
+        assert!(!marcado(&formulario, "web-09"));
+        assert_eq!(
+            formulario.preparado().unwrap().destinos_finales(),
+            vec![DestinoModo::Grupo(1)]
+        );
+        // Lo preparado no se olvida por desmarcar una fila de PREPARADO.
+        assert!(formulario.preparado().is_some());
+    }
+
+    #[test]
+    fn lo_preparado_vale_diez_minutos() {
+        let formulario = preparado_de_cinco();
+        let preparado = formulario.preparado().unwrap();
+        assert!(preparado.vigente(preparado.en));
+        assert!(preparado.vigente(preparado.en + VIGENCIA_PREPARADO - Duration::from_secs(1)));
+        assert!(!preparado.vigente(preparado.en + VIGENCIA_PREPARADO));
+    }
+
+    #[test]
+    fn olvidar_lo_preparado_dice_por_que_y_saca_el_foco_de_preparado() {
+        let mut formulario = preparado_de_cinco();
+        formulario.foco = CampoModo::Preparado;
+        formulario.olvidar_preparacion("el servidor cayó");
+        assert_eq!(formulario.preparacion, Preparacion::Nada);
+        assert_ne!(formulario.foco, CampoModo::Preparado);
+        assert_eq!(formulario.error.as_deref(), Some("el servidor cayó"));
+        // Sin nada preparado no hay nada que decir.
+        let mut nuevo = libre_con(&[DestinoModo::Host(1)]);
+        nuevo.olvidar_preparacion("da igual");
+        assert!(nuevo.error.is_none());
+    }
+
+    fn aceptar_de(hosts: &[&str]) -> VistaAceptar {
+        VistaAceptar {
+            modo_id: 4,
+            destinos: "grupo produccion".to_string(),
+            hosts: hosts
+                .iter()
+                .enumerate()
+                .map(|(indice, nombre)| Suspendido {
+                    host_id: indice as i64 + 1,
+                    host: (*nombre).to_string(),
+                    avisos: vec!["grupo docker: con vía libre puede ser root".to_string()],
+                })
+                .collect(),
+            elegido: 0,
+            visto: true,
+        }
+    }
+
+    #[test]
+    fn aceptar_cambia_de_host_con_las_flechas_y_solo_ctrl_k_acepta() {
+        let mut vista = aceptar_de(&["app-01", "web-05"]);
+        assert_eq!(vista.manejar(&tecla(KeyCode::Enter)), AccionAceptar::Nada);
+        assert_eq!(vista.manejar(&ctrl_k()), AccionAceptar::Aceptar);
+        // Otro host: su aviso no se ha visto todavía.
+        assert_eq!(vista.manejar(&tecla(KeyCode::Right)), AccionAceptar::Nada);
+        assert_eq!(vista.actual().map(|s| s.host.as_str()), Some("web-05"));
+        assert!(!vista.visto);
+        vista.manejar(&tecla(KeyCode::Right));
+        assert_eq!(vista.elegido, 0, "da la vuelta");
+        vista.manejar(&tecla(KeyCode::Left));
+        assert_eq!(vista.elegido, 1);
+        assert_eq!(vista.manejar(&tecla(KeyCode::Esc)), AccionAceptar::Cerrar);
+        // Con uno solo, las flechas no hacen nada.
+        let mut sola = aceptar_de(&["app-01"]);
+        sola.manejar(&tecla(KeyCode::Right));
+        assert!(sola.visto);
+        assert!(DialogoAgentes::Aceptar(sola).es_informativo());
     }
 }

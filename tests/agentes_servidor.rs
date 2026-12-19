@@ -15,6 +15,9 @@
 
 mod comun;
 
+#[path = "../crates/magi-nucleo/tests/fijos/servicios/binarios.rs"]
+mod binarios;
+
 use std::os::unix::fs::{FileTypeExt as _, PermissionsExt as _};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -36,6 +39,7 @@ use magi::modelo::{DatosHost, IdentidadRef, Origen};
 use magi::protocolo::{MensajeCliente, MensajeServidor, Secreto, VERSION_PROTOCOLO};
 use magi::servidor::puerta::{self, marca_de_cola_de_pruebas, GanchoPruebas};
 
+use binarios::BinariosFalsos;
 use comun::agentes::{dar_modo, sembrar_clave};
 use comun::*;
 
@@ -1785,10 +1789,15 @@ async fn la_puerta_y_las_ventanas_conviven_sin_interferir() {
 
 #[tokio::test]
 async fn pide_llavero_llega_a_la_puerta_y_su_respuesta_abre_la_conexion() {
+    // `servicios` llega al host (`servicios.sh privilegio` llama a `sudo -n -v`):
+    // con los binarios falsos delante, nunca al sudo real de quien corre las
+    // pruebas.
+    let binarios = binarios_de_servicios();
     let mut escenario = escenario(OpcionesEscenario {
         hosts: 1,
         sftp: false,
         identidad: Some(IdentidadRef::ContrasenaLlavero),
+        binarios: Some(binarios.ruta().to_path_buf()),
         ..OpcionesEscenario::default()
     })
     .await;
@@ -2780,20 +2789,34 @@ async fn la_clave_en_claro_no_esta_en_la_base_ni_en_el_log_ni_en_registro_solo_s
 
 /// Un escenario con un host que pide la contraseña del llavero y un agente que
 /// lo ve, listo para probar quién recibe `PideLlavero`.
-async fn escenario_con_llavero() -> (Escenario, Agente) {
+/// Los binarios falsos de servicios (con su `sudo`), para las pruebas que llegan
+/// al host con `servicios`: `servicios.sh privilegio` llama a `sudo -n -v` con
+/// el PATH del usuario, y sin ellos llegaría al sudo real de quien corre las
+/// pruebas (en la CI de GitHub, sin contraseña).
+fn binarios_de_servicios() -> BinariosFalsos {
+    let binarios = BinariosFalsos::nuevos();
+    binarios.preparar_estado();
+    binarios
+}
+
+/// El escenario con un host de contraseña en el llavero, un agente en *mirar* y
+/// los binarios falsos de servicios, que hay que mantener vivos mientras dure.
+async fn escenario_con_llavero() -> (Escenario, Agente, BinariosFalsos) {
     escenario_con_llavero_y_sftp(false).await
 }
 
-async fn escenario_con_llavero_y_sftp(sftp: bool) -> (Escenario, Agente) {
+async fn escenario_con_llavero_y_sftp(sftp: bool) -> (Escenario, Agente, BinariosFalsos) {
+    let binarios = binarios_de_servicios();
     let escenario = escenario(OpcionesEscenario {
         hosts: 1,
         sftp,
         identidad: Some(IdentidadRef::ContrasenaLlavero),
+        binarios: Some(binarios.ruta().to_path_buf()),
         ..OpcionesEscenario::default()
     })
     .await;
     let agente = sembrar_en_hosts(escenario.rutas(), ModoAgente::Mirar, &[escenario.hosts[0]]);
-    (escenario, agente)
+    (escenario, agente, binarios)
 }
 
 /// Contesta (o no) a un `PideLlavero` como lo haría el cliente.
@@ -2818,7 +2841,7 @@ fn servicios_de(id: u64) -> MensajePuertaCliente {
 /// usuario del host), y el fallo que provoca no se le recuerda a `magi mcp`.
 #[tokio::test]
 async fn pide_llavero_no_sale_hacia_una_cli_y_su_fallo_no_se_le_sirve_a_mcp() {
-    let (escenario, agente) = escenario_con_llavero().await;
+    let (escenario, agente, _binarios) = escenario_con_llavero().await;
     let rutas = escenario.rutas().clone();
 
     // `magi agente` pide algo de ese host.
@@ -2888,7 +2911,7 @@ async fn pide_llavero_no_sale_hacia_una_cli_y_su_fallo_no_se_le_sirve_a_mcp() {
 /// también recuerda los fallos de conexión, y el de una cli no vale para mcp.
 #[tokio::test]
 async fn el_fallo_de_llavero_de_una_cli_por_sftp_tampoco_se_le_sirve_a_mcp() {
-    let (escenario, agente) = escenario_con_llavero_y_sftp(true).await;
+    let (escenario, agente, _binarios) = escenario_con_llavero_y_sftp(true).await;
     let rutas = escenario.rutas().clone();
     let (mut cli, _) =
         Puerta::saludar_con(&rutas, &agente.clave, VERSION_PUERTA, ClientePuerta::Cli).await;
@@ -2926,7 +2949,7 @@ async fn el_fallo_de_llavero_de_una_cli_por_sftp_tampoco_se_le_sirve_a_mcp() {
 /// nada) se ignora: ninguna contraseña suya abre una conexión.
 #[tokio::test]
 async fn un_llavero_que_contesta_una_cli_a_la_fuerza_se_ignora() {
-    let (escenario, agente) = escenario_con_llavero().await;
+    let (escenario, agente, _binarios) = escenario_con_llavero().await;
     let rutas = escenario.rutas().clone();
     let (mut cli, _) =
         Puerta::saludar_con(&rutas, &agente.clave, VERSION_PUERTA, ClientePuerta::Cli).await;

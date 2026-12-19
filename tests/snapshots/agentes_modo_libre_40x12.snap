@@ -9,7 +9,7 @@ source: tests/redimensionado/vistas_r.rs
 ││ Destinos  [ host, grupo o etiqueta ││
 ││                                    ││
 ││ Destino  [ ] db-01  host           ││
-││ espacio marcar   ⇥ campo   ↵ dar   ││
-││ esc cancelar                       ││
+││ espacio marcar   ⇥ campo           ││
+││ ↵ preparar   esc cancelar          ││
 └└────────────────────────────── 1/24 ┘┘
  ⇥ bloque  ↵ revisar  X cortar  ? más

@@ -28,7 +28,10 @@ use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::Frame;
 
 use crate::agentes::clave::EstadoFichero;
-use crate::agentes::peticiones::{InfoActividadAgente, InfoAgenteConectado, InfoPeticionAgente};
+use crate::agentes::peticiones::{
+    EstadoLibre, InfoActividadAgente, InfoAgenteConectado, InfoLibreHost, InfoPeticionAgente,
+    SudoLibre,
+};
 use crate::agentes::protocolo::EstadoPeticion;
 use crate::almacen::agentes::{ModoAgente, ModoDado};
 use crate::app::agentes::{texto_de_cliente, texto_de_destinos, texto_de_fecha, BloqueAgentes};
@@ -65,10 +68,17 @@ const PLANTILLA_PETICIONES: [PlantillaColumna; 5] = [
     (Columna::fija(9, 2), 9),
 ];
 
-const PLANTILLA_MODOS: [PlantillaColumna; 3] = [
+/// El modo, los destinos, lo que queda y, en las vías libres de las que el
+/// servidor ha dicho algo (`LibreAgentes`), su sudo y cuántos hosts tiene
+/// suspendidos (o si se está cerrando). Las dos últimas se ocultan si ninguna
+/// fila las usa y, sin sitio, primero la de los suspendidos (la línea del modo
+/// elegido lo dice entero).
+const PLANTILLA_MODOS: [PlantillaColumna; 5] = [
     (Columna::fija(5, 1), 14),
     (Columna::flexible(8, 1), 0),
     (Columna::fija(5, 1), 11),
+    (Columna::fija(18, 2), 18),
+    (Columna::fija(8, 2), 14),
 ];
 
 const PLANTILLA_CONECTADOS: [PlantillaColumna; 5] = [
@@ -715,7 +725,81 @@ fn lineas_del_modo_elegido(
             estilo.add_modifier(Modifier::BOLD),
         ),
     ]);
-    crate::ui::dialogos::envolver(&linea, usize::from(ancho), 4)
+    let mut lineas = crate::ui::dialogos::envolver(&linea, usize::from(ancho), 4);
+    // De una vía libre vigente, cada host con lo que dice el servidor: su
+    // sudo (`s` lo olvida) y, si está suspendido, por qué (`a` lo acepta).
+    if modo.modo == ModoAgente::Libre && modo.vigente(&ahora.texto) {
+        for libre in app.agentes.libres_del_modo(modo.id) {
+            let linea = Line::from(vec![
+                Span::raw("    "),
+                Span::styled(
+                    adaptar(&texto_del_host_libre(libre, tema), tema),
+                    Style::default().fg(tema.paleta.critico),
+                ),
+            ]);
+            lineas.extend(crate::ui::dialogos::envolver(&linea, usize::from(ancho), 6));
+        }
+    }
+    lineas
+}
+
+/// Lo que se dice de un host de una vía libre bajo MODOS: «web-01 · sudo:
+/// hasta el fin (s lo olvida)» o «web-05 · suspendida: grupo docker: … (a la
+/// acepta)».
+fn texto_del_host_libre(libre: &InfoLibreHost, tema: &Tema) -> String {
+    let punto = tema.glifos.punto_medio;
+    let estado = match libre.estado {
+        EstadoLibre::Abierta => match libre.sudo {
+            SudoLibre::Permitido => "sudo: hasta el fin (s lo olvida)".to_string(),
+            SudoLibre::PidePermiso => "sudo: pide permiso".to_string(),
+        },
+        EstadoLibre::Suspendida => {
+            let motivo = libre.avisos.join(&format!(" {punto} "));
+            if motivo.is_empty() {
+                "suspendida (a la acepta)".to_string()
+            } else {
+                format!("suspendida: {motivo} (a la acepta)")
+            }
+        }
+        EstadoLibre::Cerrando => "cerrando: mirando lo que cambió".to_string(),
+    };
+    format!("{} {punto} {estado}", libre.host)
+}
+
+/// Las columnas de una vía libre en su fila de MODOS: su sudo («sudo: hasta
+/// el fin» si algún host lo tiene, «sudo: pide permiso» si no) y cuántos hosts
+/// tiene suspendidos (o «cerrando»). Vacías si el servidor no ha dicho nada de
+/// ella: no se afirma lo que no se sabe.
+fn columnas_de_la_via_libre(app: &App, modo: &ModoDado, ahora: &Ahora) -> (String, String) {
+    if modo.modo != ModoAgente::Libre || !modo.vigente(&ahora.texto) {
+        return (String::new(), String::new());
+    }
+    let hosts = app.agentes.libres_del_modo(modo.id);
+    if hosts.is_empty() {
+        return (String::new(), String::new());
+    }
+    let sudo = if hosts.iter().any(|libre| libre.sudo == SudoLibre::Permitido) {
+        "sudo: hasta el fin"
+    } else {
+        "sudo: pide permiso"
+    };
+    let suspendidas = hosts
+        .iter()
+        .filter(|libre| libre.estado == EstadoLibre::Suspendida)
+        .count();
+    let estado = if hosts
+        .iter()
+        .any(|libre| libre.estado == EstadoLibre::Cerrando)
+    {
+        "cerrando".to_string()
+    } else {
+        match suspendidas {
+            0 => String::new(),
+            1 => "1 suspendida".to_string(),
+            n => format!("{n} suspendidas"),
+        }
+    };
+    (sudo.to_string(), estado)
 }
 
 /// Lo que dice MODOS sin filas.
@@ -774,6 +858,7 @@ fn fila_de_modo(app: &App, modo: &ModoDado, elegida: bool, ahora: &Ahora) -> Fil
         Span::styled(glifo.to_string(), Style::default().fg(color)),
         Span::raw(" "),
     ];
+    let (sudo, estado) = columnas_de_la_via_libre(app, modo, ahora);
     (
         prefijo,
         vec![
@@ -786,6 +871,8 @@ fn fila_de_modo(app: &App, modo: &ModoDado, elegida: bool, ahora: &Ahora) -> Fil
                 texto_de_caducidad(modo, ahora),
                 if vigente { tenue(tema) } else { base },
             ),
+            (sudo, base),
+            (estado, base),
         ],
     )
 }
@@ -1163,12 +1250,32 @@ pub fn atajos(app: &App, disp: &Disposicion) -> Vec<Atajo> {
             Atajo::new("m", "modo", 2),
             Atajo::new("c", "configurar", 2),
         ]),
-        BloqueAgentes::Modos => atajos.extend([
-            Atajo::new("m", "modo", 1),
-            Atajo::new("r", "renovar", 1),
-            Atajo::new("x", "quitar", 1),
-            Atajo::new("c", "configurar", 3),
-        ]),
+        BloqueAgentes::Modos => {
+            atajos.extend([
+                Atajo::new("m", "modo", 1),
+                Atajo::new("r", "renovar", 1),
+                Atajo::new("x", "quitar", 1),
+            ]);
+            // De la vía libre elegida, lo que se puede hacer con sus hosts.
+            let ahora = crate::modelo::fecha_ahora();
+            if let Some(modo) = app
+                .agentes
+                .modo_actual(&app.hosts, &app.grupos, &ahora)
+                .filter(|modo| modo.modo == ModoAgente::Libre && modo.vigente(&ahora))
+            {
+                let hosts = app.agentes.libres_del_modo(modo.id);
+                if hosts
+                    .iter()
+                    .any(|libre| libre.estado == EstadoLibre::Suspendida)
+                {
+                    atajos.push(Atajo::new("a", "aceptar", 1));
+                }
+                if hosts.iter().any(|libre| libre.sudo == SudoLibre::Permitido) {
+                    atajos.push(Atajo::new("s", "olvidar sudo", 1));
+                }
+            }
+            atajos.push(Atajo::new("c", "configurar", 3));
+        }
         BloqueAgentes::Conectados => atajos.extend([
             Atajo::new("c", "configurar", 1),
             Atajo::new("R", "rehacer clave", 2),

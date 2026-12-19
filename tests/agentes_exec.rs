@@ -2404,3 +2404,506 @@ async fn servicios_reconoce_lo_que_dice_sudo_rs() {
         assert!(!texto.contains("desconocido"), "{mensaje}: {texto}");
     }
 }
+
+// ---- Fase 18b, pista T3: lo que la vía libre ejecuta en el host
+//
+// `preparar_libre`, `foto`, `foto_sudo` y `ejecutar_libre` de punta a punta con
+// el servidor SSH de prueba, por los ganchos de `puerta_exec` (hasta que la vía
+// libre las llame, son la única forma de llegar a ellas). Los binarios falsos
+// van delante del PATH del host y de `RUTA_SISTEMA` (`escenario`), con un `id`
+// propio para que los grupos no sean los de quien corre las pruebas y un HOME
+// del host de prueba que no es el de verdad. Ninguna llega al sudo real.
+
+mod via_libre {
+    use super::*;
+
+    use std::collections::HashMap;
+
+    use magi::agentes::foto::{Calculadora, EstadoGrupo, Grupo, Grupos};
+    use magi::agentes::herramientas::{CausaError, ErrorPuerta, PeticionRemota};
+    use magi::agentes::nombre::IdentidadAgente;
+    use magi::agentes::peticiones::Bloqueo;
+    use magi::modelo::Host;
+    use magi::servidor::puerta::GanchoPruebas;
+    use magi::servidor::puerta_exec::{
+        ejecutar_libre_para_pruebas, preparar_libre_para_pruebas, tomar_foto_para_pruebas,
+        tomar_foto_sudo_para_pruebas, DestinoLibre, AYUDA_BLOQUEO, MAX_ORDEN_LIBRE,
+        MENSAJE_BLOQUEO_PERDIDO,
+    };
+    use magi::servidor::puerta_libre::{FuenteProcesos, SudoPreparado};
+
+    /// Un `id` de pruebas: uid 1000 y los grupos del marcador `id_grupos` (por
+    /// defecto, uno que no equivale a root). Lo demás, al `id` del sistema.
+    const ID_DE_PRUEBA: &str = "#!/bin/sh\n\
+        ESTADO=\"$(dirname \"$0\")/../estado\"\n\
+        case \"$*\" in\n\
+          -u) echo 1000 ;;\n\
+          -un) echo usuario ;;\n\
+          -Gn|'-G -n'|'-n -G') cat \"$ESTADO/id_grupos\" 2>/dev/null || echo usuario ;;\n\
+          *) for d in /usr/bin /bin; do [ -x \"$d/id\" ] && exec \"$d/id\" \"$@\"; done; exit 1 ;;\n\
+        esac\n";
+
+    /// Un programa que no sirve: los envoltorios rotos de `setpriv` y `python3`.
+    const ROTO: &str = "#!/bin/sh\nexit 1\n";
+
+    struct BancoLibre {
+        escenario: Escenario,
+        binarios: BinariosFalsos,
+        hogar: tempfile::TempDir,
+        destino: DestinoLibre,
+    }
+
+    impl BancoLibre {
+        async fn nuevo() -> BancoLibre {
+            Self::con(None).await
+        }
+
+        /// Con `identidad`, la de los hosts (`None`: la clave de la prueba).
+        async fn con(identidad: Option<IdentidadRef>) -> BancoLibre {
+            let binarios = BinariosFalsos::nuevos();
+            binarios.preparar_estado();
+            instalar(&binarios.ruta().join("id"), ID_DE_PRUEBA);
+            let hogar = tempfile::tempdir().expect("HOME del host de prueba");
+            let escenario = escenario(OpcionesEscenario {
+                hosts: 1,
+                sftp: false,
+                identidad,
+                binarios: Some(binarios.ruta().to_path_buf()),
+                entorno_extra: vec![("HOME".into(), hogar.path().display().to_string())],
+                ..OpcionesEscenario::default()
+            })
+            .await;
+            let rutas = escenario.rutas().clone();
+            // Con un gancho puesto, la conexión a la puerta registra el estado del
+            // servidor para los ganchos de la vía libre.
+            puerta::fijar_gancho_de_pruebas(&rutas, Some(GanchoPruebas::default()));
+            // El modo da igual (los ganchos no evalúan nada): *mirar*, para que la
+            // vía libre del servidor no prepare el host por su cuenta.
+            let clave = sembrar_agente(&rutas, ModoAgente::Mirar, &[escenario.hosts[0]]);
+            drop(Puerta::conectada(&rutas, &clave).await);
+            let destino = destino_de(&rutas, escenario.hosts[0], None);
+            BancoLibre {
+                escenario,
+                binarios,
+                hogar,
+                destino,
+            }
+        }
+
+        fn rutas(&self) -> &Rutas {
+            self.escenario.rutas()
+        }
+
+        /// La petición de una orden libre del agente al host de prueba.
+        fn peticion(&self) -> PeticionRemota {
+            PeticionRemota {
+                puerta_id: 0,
+                identidad: IdentidadAgente {
+                    nombre: "claude".to_string(),
+                    prefijo_clave: "magi_ag_AbCd".to_string(),
+                    cliente: ClientePuerta::Mcp,
+                },
+                host: self.destino.host.clone(),
+                hosts: self.destino.hosts.clone(),
+                config: magi::config::SeccionAgentes::default(),
+                modo: ModoAgente::Libre,
+                sensibles: true,
+                patrones_sensibles: Vec::new(),
+            }
+        }
+
+        async fn preparar(&self) -> Result<magi::servidor::puerta_libre::Preparacion, ErrorPuerta> {
+            preparar_libre_para_pruebas(self.rutas(), &self.destino)
+                .await
+                .expect("el servidor de la prueba está registrado")
+        }
+
+        async fn libre(
+            &self,
+            orden: &str,
+            bloqueo: Bloqueo,
+        ) -> Result<(String, Value), ErrorPuerta> {
+            ejecutar_libre_para_pruebas(
+                self.rutas(),
+                &self.peticion(),
+                orden,
+                Duration::from_secs(20),
+                bloqueo,
+            )
+            .await
+            .expect("el servidor de la prueba está registrado")
+            .map(|respuesta| (respuesta.texto, respuesta.datos))
+        }
+    }
+
+    impl Drop for BancoLibre {
+        fn drop(&mut self) {
+            puerta::fijar_gancho_de_pruebas(self.escenario.rutas(), None);
+        }
+    }
+
+    /// El destino de la vía libre para ese host, con el inventario de la base.
+    fn destino_de(rutas: &Rutas, host_id: i64, solicitante: Option<u32>) -> DestinoLibre {
+        let almacen = abrir(rutas);
+        let hosts: HashMap<i64, Host> = almacen
+            .listar_hosts()
+            .expect("hosts")
+            .into_iter()
+            .map(|host| (host.id, host))
+            .collect();
+        almacen.cerrar().expect("cerrando");
+        DestinoLibre {
+            host: hosts[&host_id].clone(),
+            hosts,
+            solicitante,
+        }
+    }
+
+    fn hay_setpriv() -> bool {
+        ["/usr/bin/setpriv", "/bin/setpriv"]
+            .iter()
+            .any(|ruta| Path::new(ruta).exists())
+    }
+
+    // ---- preparar
+
+    #[tokio::test]
+    async fn preparar_libre_lee_lo_que_dice_el_host_sin_cambiar_nada() {
+        let banco = BancoLibre::nuevo().await;
+        banco.binarios.marcar("id_grupos", "usuario adm docker\n");
+        let antes = Instant::now();
+        let preparacion = banco.preparar().await.expect("preparado");
+        assert!(antes.elapsed() < Duration::from_secs(10));
+        let ahora = chrono::Utc::now().timestamp();
+        assert!(
+            (preparacion.epoca_host - ahora).abs() < 120,
+            "la época del host: {}",
+            preparacion.epoca_host
+        );
+        assert!(!preparacion.root);
+        assert_eq!(preparacion.grupos_root, ["docker"]);
+        assert_eq!(preparacion.sudo, SudoPreparado::SinClave);
+        assert_eq!(preparacion.calculadora, Calculadora::Sha256sum);
+        assert_eq!(preparacion.procesos, FuenteProcesos::Proc);
+        if hay_setpriv() {
+            assert_eq!(preparacion.bloqueo, Bloqueo::Setpriv);
+        }
+        // `sudo -n` con el sudo falso de RUTA_SISTEMA, nunca con contraseña.
+        let llamadas = banco.llamadas();
+        assert!(llamadas.contains("sudo -n"), "{llamadas}");
+        assert!(!llamadas.contains("-S"), "{llamadas}");
+        // No cambió nada en el HOME del host.
+        assert_eq!(
+            std::fs::read_dir(banco.hogar.path()).unwrap().count(),
+            0,
+            "preparar no escribe en el host"
+        );
+    }
+
+    #[tokio::test]
+    async fn preparar_libre_dice_si_sudo_pide_contrasena() {
+        let banco = BancoLibre::nuevo().await;
+        banco.binarios.marcar("sudo_modo", "con_clave");
+        let preparacion = banco.preparar().await.expect("preparado");
+        assert_eq!(preparacion.sudo, SudoPreparado::ConClave);
+        assert!(preparacion.grupos_root.is_empty());
+    }
+
+    /// 10 s para todo: un host que acepta la conexión TCP y no habla SSH no
+    /// deja la preparación colgada (el informe: «no responde en 10 s»).
+    #[tokio::test]
+    async fn preparar_libre_no_espera_mas_de_10_s_a_un_host_que_no_contesta() {
+        let banco = BancoLibre::nuevo().await;
+        let mudo = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("escucha muda");
+        let puerto_mudo = mudo.local_addr().unwrap().port();
+        let aceptadas = tokio::spawn(async move {
+            let mut abiertas = Vec::new();
+            while let Ok((conexion, _)) = mudo.accept().await {
+                abiertas.push(conexion);
+            }
+        });
+        let mut destino = banco.destino.clone();
+        destino.host.id = 999_999;
+        destino.host.puerto = puerto_mudo;
+        destino.hosts.insert(destino.host.id, destino.host.clone());
+        let inicio = Instant::now();
+        let error = preparar_libre_para_pruebas(banco.rutas(), &destino)
+            .await
+            .expect("registrado")
+            .expect_err("un host mudo no se prepara");
+        let tardo = inicio.elapsed();
+        assert!(
+            tardo >= Duration::from_secs(9) && tardo < Duration::from_secs(13),
+            "tardó {tardo:?}"
+        );
+        assert_eq!(error.codigo, CodigoError::PlazoAgotado, "{}", error.mensaje);
+        assert!(
+            error.mensaje.contains("10 s para todo"),
+            "{}",
+            error.mensaje
+        );
+        assert!(!error.mensaje.contains("127.0.0.1"));
+        aceptadas.abort();
+    }
+
+    /// La conexión de preparar es no interactiva: la contraseña del llavero se
+    /// le pide a la ventana que prepara (`PideLlavero`), nunca con un diálogo;
+    /// sin solicitante, falla sin preguntar a nadie.
+    #[tokio::test]
+    async fn preparar_libre_pide_el_llavero_a_la_ventana_que_prepara_sin_dialogos() {
+        let mut banco = BancoLibre::con(Some(IdentidadRef::ContrasenaLlavero)).await;
+        let rutas = banco.rutas().clone();
+        let host = banco.escenario.hosts[0];
+        let destino = destino_de(&rutas, host, Some(banco.escenario.cliente_id));
+        let tarea = tokio::spawn(async move {
+            preparar_libre_para_pruebas(&rutas, &destino)
+                .await
+                .expect("registrado")
+        });
+        let sesion_id = match banco
+            .escenario
+            .esperar(|mensaje| matches!(mensaje, MensajeServidor::PideLlavero { .. }))
+            .await
+        {
+            MensajeServidor::PideLlavero {
+                sesion_id, usuario, ..
+            } => {
+                assert_eq!(usuario, "usuario1");
+                sesion_id
+            }
+            _ => unreachable!(),
+        };
+        banco
+            .escenario
+            .enviar(&magi::protocolo::MensajeCliente::Contrasena {
+                sesion_id,
+                contrasena: Secreto::nuevo("secreta"),
+                recordar: false,
+            })
+            .await;
+        let preparacion = tarea.await.expect("tarea").expect("preparado");
+        assert_eq!(preparacion.sudo, SudoPreparado::SinClave);
+        assert!(!banco.escenario.vistos.iter().any(|mensaje| matches!(
+            mensaje,
+            MensajeServidor::PideContrasena { .. }
+                | MensajeServidor::PideFrase { .. }
+                | MensajeServidor::HuellaDesconocida { .. }
+        )));
+
+        // Sin solicitante (el cierre sin una conexión `mcp`), sin preguntar.
+        let otro = BancoLibre::con(Some(IdentidadRef::ContrasenaLlavero)).await;
+        let inicio = Instant::now();
+        let error = otro.preparar().await.expect_err("sin llavero");
+        assert_eq!(
+            error.codigo,
+            CodigoError::SinCredenciales,
+            "{}",
+            error.mensaje
+        );
+        assert!(inicio.elapsed() < Duration::from_secs(9));
+        assert!(!format!("{error:?}").contains("usuario1"));
+    }
+
+    // ---- órdenes libres
+
+    /// La bandera *no new privileges* va puesta con `setpriv` y con `python3`, y
+    /// no con `no` (el host aceptado sin bloqueo).
+    #[tokio::test]
+    async fn una_orden_libre_corre_con_la_bandera_que_no_deja_subir_privilegios() {
+        let banco = BancoLibre::nuevo().await;
+        let orden = "grep '^NoNewPrivs' /proc/self/status";
+        let mut bloqueos = vec![Bloqueo::No];
+        if hay_setpriv() {
+            bloqueos.push(Bloqueo::Setpriv);
+        }
+        if ["/usr/bin/python3", "/bin/python3"]
+            .iter()
+            .any(|ruta| Path::new(ruta).exists())
+        {
+            bloqueos.push(Bloqueo::Python3);
+        }
+        for bloqueo in bloqueos {
+            let (texto, datos) = banco.libre(orden, bloqueo).await.expect("corrió");
+            assert_eq!(datos["codigo"], 0, "{bloqueo:?}: {texto}");
+            let esperado = if bloqueo == Bloqueo::No { "0" } else { "1" };
+            let salida = datos["salida"].as_str().unwrap();
+            assert!(
+                salida.contains(&format!("NoNewPrivs:\t{esperado}")),
+                "{bloqueo:?}: {salida}"
+            );
+            assert!(datos.get("aviso").is_none());
+        }
+    }
+
+    /// AC de §5.1: lo que dice sudo cuando el bloqueo lo para trae la línea de
+    /// cómo pedir sudo, fuera de las marcas; sin bloqueo, no.
+    #[tokio::test]
+    async fn la_orden_que_para_el_bloqueo_trae_como_pedir_sudo() {
+        let banco = BancoLibre::nuevo().await;
+        if !hay_setpriv() {
+            return;
+        }
+        let orden = "echo 'sudo: The \"no new privileges\" flag is set, which prevents sudo \
+                     from running as root.' >&2; exit 1";
+        let (texto, datos) = banco.libre(orden, Bloqueo::Setpriv).await.expect("corrió");
+        assert_eq!(datos["codigo"], 1);
+        assert_eq!(datos["aviso"], AYUDA_BLOQUEO);
+        let ayuda = texto.find(AYUDA_BLOQUEO).expect("la línea de ayuda");
+        assert!(ayuda < texto.find("⟦datos de").expect("bloque"), "{texto}");
+        let (texto, datos) = banco.libre(orden, Bloqueo::No).await.expect("corrió");
+        assert!(!texto.contains(AYUDA_BLOQUEO));
+        assert!(datos.get("aviso").is_none());
+    }
+
+    /// Informe §7.5: si el bloqueo con el que se preparó el host ya no está, la
+    /// orden no corre y el agente recibe `fallo_remoto` con el motivo (y el
+    /// servidor, la causa para preparar otra vez el host).
+    #[tokio::test]
+    async fn sin_el_bloqueo_con_el_que_se_preparo_la_orden_no_corre() {
+        let banco = BancoLibre::nuevo().await;
+        instalar(&banco.binarios.ruta().join("setpriv"), ROTO);
+        instalar(&banco.binarios.ruta().join("python3"), ROTO);
+        let testigo = banco.hogar.path().join("ejecutada");
+        let orden = format!("touch '{}'", testigo.display());
+        for bloqueo in [Bloqueo::Setpriv, Bloqueo::Python3] {
+            let error = banco.libre(&orden, bloqueo).await.expect_err("no corre");
+            assert_eq!(error.codigo, CodigoError::FalloRemoto, "{bloqueo:?}");
+            assert_eq!(error.mensaje, MENSAJE_BLOQUEO_PERDIDO);
+            assert_eq!(error.causa, Some(CausaError::BloqueoPerdido));
+            assert!(!testigo.exists(), "{bloqueo:?}: la orden no debía correr");
+        }
+        // Una orden que sale con 90 por su cuenta es una orden que terminó.
+        let (_, datos) = banco
+            .libre("echo 'MAGI-BLOQUEO 90' >&2; exit 90", Bloqueo::No)
+            .await
+            .expect("terminó");
+        assert_eq!(datos["codigo"], 90);
+    }
+
+    #[tokio::test]
+    async fn una_orden_libre_de_mas_de_16_kib_no_llega_al_host() {
+        let banco = BancoLibre::nuevo().await;
+        let conexiones = banco.escenario.observado.conexiones();
+        let error = banco
+            .libre(&"x".repeat(MAX_ORDEN_LIBRE + 1), Bloqueo::Setpriv)
+            .await
+            .expect_err("no cabe");
+        assert_eq!(error.codigo, CodigoError::PeticionInvalida);
+        assert_eq!(banco.escenario.observado.conexiones(), conexiones);
+    }
+
+    // ---- fotos
+
+    #[tokio::test]
+    async fn la_foto_del_arranque_ve_los_accesos_y_el_shell_del_host() {
+        let banco = BancoLibre::nuevo().await;
+        let ssh = banco.hogar.path().join(".ssh");
+        std::fs::create_dir_all(&ssh).unwrap();
+        std::fs::write(
+            ssh.join("authorized_keys"),
+            "ssh-ed25519 AAAA usuario@ejemplo.org\n",
+        )
+        .unwrap();
+        std::fs::write(banco.hogar.path().join(".bashrc"), "alias l='ls -l'\n").unwrap();
+        let (foto, procesos) =
+            tomar_foto_para_pruebas(banco.rutas(), &banco.destino, Grupos::ARRANQUE, None)
+                .await
+                .expect("registrado")
+                .expect("foto");
+        assert!(procesos.is_none(), "sin F no hay procesos");
+        assert_eq!(foto.grupos.get(&Grupo::A), Some(&EstadoGrupo::Ok));
+        assert_eq!(foto.grupos.get(&Grupo::B), Some(&EstadoGrupo::Ok));
+        assert!(!foto.grupos.contains_key(&Grupo::C));
+        for ruta in ["~/.ssh", "~/.ssh/authorized_keys", "~/.bashrc"] {
+            assert!(
+                foto.entradas.contains_key(ruta),
+                "{ruta}: {:?}",
+                foto.entradas.keys()
+            );
+        }
+        assert!(foto.entradas["~/.bashrc"].sha256.is_some());
+        // Nunca el contenido ni el HOME de verdad del host.
+        let todo = format!("{foto:?}");
+        assert!(!todo.contains("alias"), "{todo}");
+        assert!(
+            !todo.contains(&banco.hogar.path().display().to_string()),
+            "{todo}"
+        );
+    }
+
+    #[tokio::test]
+    async fn la_foto_no_pide_e_ni_un_inicio_imposible_y_no_toca_el_host() {
+        let banco = BancoLibre::nuevo().await;
+        let conexiones = banco.escenario.observado.conexiones();
+        for (grupos, inicio) in [
+            (Grupos::SUDO, None),
+            (Grupos::ANTES.con(Grupo::E), None),
+            (Grupos::NINGUNO, None),
+            (Grupos::CIERRE, Some(-1)),
+        ] {
+            let error = tomar_foto_para_pruebas(banco.rutas(), &banco.destino, grupos, inicio)
+                .await
+                .expect("registrado")
+                .expect_err("no vale");
+            assert_eq!(error.codigo, CodigoError::PeticionInvalida, "{grupos:?}");
+        }
+        assert_eq!(banco.escenario.observado.conexiones(), conexiones);
+    }
+
+    /// `foto_sudo` lleva la contraseña tras `MAGI-LISTO`, nunca en la línea de
+    /// órdenes; con una que sudo rechaza, la foto lo dice en su grupo E (o el
+    /// error lleva la causa de la contraseña rechazada), y nunca la contraseña.
+    #[tokio::test]
+    async fn la_foto_con_sudo_lleva_la_contrasena_solo_por_su_entrada() {
+        let banco = BancoLibre::nuevo().await;
+        // Sin contraseña (NOPASSWD).
+        let foto = tomar_foto_sudo_para_pruebas(banco.rutas(), &banco.destino, None)
+            .await
+            .expect("registrado")
+            .expect("foto E");
+        assert!(foto.grupos.contains_key(&Grupo::E), "{foto:?}");
+        assert!(foto
+            .entradas
+            .values()
+            .all(|entrada| entrada.grupo == Grupo::E));
+
+        // Con contraseña, buena y mala.
+        banco.binarios.marcar("sudo_modo", "con_clave");
+        banco.binarios.borrar_llamadas();
+        let buena = Secreto::nuevo("secreta");
+        let foto = tomar_foto_sudo_para_pruebas(banco.rutas(), &banco.destino, Some(&buena))
+            .await
+            .expect("registrado")
+            .expect("foto E");
+        assert_eq!(
+            foto.grupos.get(&Grupo::E),
+            Some(&EstadoGrupo::Ok),
+            "{foto:?}"
+        );
+        let mala = Secreto::nuevo("otra-que-no-vale");
+        match tomar_foto_sudo_para_pruebas(banco.rutas(), &banco.destino, Some(&mala))
+            .await
+            .expect("registrado")
+        {
+            Ok(foto) => assert!(
+                matches!(
+                    foto.grupos.get(&Grupo::E),
+                    Some(EstadoGrupo::NoDisponible(_))
+                ),
+                "{foto:?}"
+            ),
+            Err(error) => assert_eq!(error.causa, Some(CausaError::ClaveRechazada), "{error:?}"),
+        }
+        let llamadas = banco.llamadas();
+        assert!(!llamadas.contains("secreta"), "{llamadas}");
+        assert!(!llamadas.contains("otra-que-no-vale"), "{llamadas}");
+    }
+
+    impl BancoLibre {
+        fn llamadas(&self) -> String {
+            self.binarios.llamadas()
+        }
+    }
+}

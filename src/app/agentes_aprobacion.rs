@@ -62,8 +62,21 @@ use super::{App, Dialogo};
 /// la vista Agentes (2^50 + 2^44).
 pub const RANGO_APROBACIONES: u64 = crate::protocolo::RANGO_AGENTES + (1 << 45);
 
-// El rango de esta ventana queda por encima del de las peticiones de agente.
+/// Donde acaba el tramo de esta ventana (2^50 + 2^46, donde empieza el de
+/// `magi agentes cortar`): por encima viven el corte y la vía libre (2^50 +
+/// 2^47), cuyas respuestas no son de un diálogo de aprobación.
+pub const FIN_APROBACIONES: u64 = RANGO_APROBACIONES + (1 << 45);
+
+// El rango de esta ventana queda por encima del de las peticiones de agente y
+// por debajo del de la vía libre.
 const _: () = assert!(RANGO_APROBACIONES > crate::protocolo::RANGO_AGENTES);
+const _: () = assert!(FIN_APROBACIONES <= crate::protocolo::RANGO_LIBRE);
+
+/// ¿Es de lo que manda esta ventana en las aprobaciones?
+#[must_use]
+pub fn es_de_aprobaciones(peticion_id: u64) -> bool {
+    (RANGO_APROBACIONES..FIN_APROBACIONES).contains(&peticion_id)
+}
 
 /// Contador de los `peticion_id` de esta ventana. Solo necesitan ser únicos en
 /// la conexión: un contador de proceso basta.
@@ -342,6 +355,11 @@ pub struct DialogoAprobacion {
     pub motivo: CampoTexto,
     /// Un aviso o error del propio diálogo (por ejemplo, sin servidor).
     pub aviso: Option<String>,
+    /// Con vía libre y sudo (`sudo_libre`): el permiso vale «hasta que acabe la
+    /// ventana» (`sudo_hasta_fin`). Empieza en `false`: «solo esta orden», lo
+    /// que se da por defecto; lo cambian `←` `→` y espacio fuera del campo de
+    /// la contraseña.
+    pub hasta_fin: bool,
     /// La petición ya no se puede aprobar ni rechazar (el agente la canceló,
     /// caducó, la resolvió otra ventana, la conexión con el servidor cambió...)
     /// y el diálogo sigue abierto porque la persona tenía algo a medias (la
@@ -376,6 +394,7 @@ impl DialogoAprobacion {
             sudo: SudoAprobacion::default(),
             motivo: CampoTexto::default(),
             aviso: None,
+            hasta_fin: false,
             obsoleta: None,
             espera: None,
             enviada_en: None,
@@ -415,6 +434,7 @@ impl DialogoAprobacion {
         self.sudo = SudoAprobacion::de(detalle.sudo, en_memoria);
         self.detalle = Some(Box::new(detalle));
         self.fase = FaseAprobacion::Revisando;
+        self.hasta_fin = false;
         self.desplazamiento = 0;
         self.final_visto = false;
         self.espera = None;
@@ -436,6 +456,14 @@ impl DialogoAprobacion {
                 self.fase,
                 FaseAprobacion::Revisando | FaseAprobacion::PideSudo
             ) && self.sudo.campo_visible())
+    }
+
+    /// ¿Pide el permiso de sudo de una vía libre (las dos opciones)?
+    #[must_use]
+    pub fn pide_permiso_libre(&self) -> bool {
+        self.detalle
+            .as_deref()
+            .is_some_and(|detalle| detalle.sudo_libre)
     }
 
     /// Marca el diálogo como obsoleto: ya no se puede aprobar ni rechazar. Lo
@@ -638,7 +666,7 @@ impl App {
             MensajeServidor::Error {
                 mensaje,
                 peticion_id: Some(peticion_id),
-            } if *peticion_id >= RANGO_APROBACIONES => {
+            } if es_de_aprobaciones(*peticion_id) => {
                 self.error_de_aprobacion(*peticion_id, mensaje)
             }
             MensajeServidor::PeticionesAgente { lista } => {
@@ -826,7 +854,7 @@ impl App {
             dialogo.fase == FaseAprobacion::Cargando && dialogo.espera == Some(espera)
         }) else {
             // Mío y ya no está en vuelo (cerrado): se descarta.
-            return espera >= RANGO_APROBACIONES;
+            return es_de_aprobaciones(espera);
         };
         let Some(detalle) = detalle else {
             self.quitar_aprobacion(sitio);
@@ -961,8 +989,8 @@ impl App {
                 motivo: None,
                 sudo: plan.sudo.clone(),
                 deliberacion,
-                // CONTRATO-S2-T4: «hasta que acabe la ventana» de la vía libre
-                // (las dos opciones de sudo, con `aviso_arranque`).
+                // Con vía libre nada delibera: lo deliberado es siempre «solo
+                // esta orden».
                 sudo_hasta_fin: false,
             });
         let dialogo = DialogoAprobacion::resolviendo(*plan.detalle, espera);
@@ -985,7 +1013,7 @@ impl App {
                     FaseAprobacion::Aprobando | FaseAprobacion::Rechazando
                 )
         }) else {
-            return espera >= RANGO_APROBACIONES;
+            return es_de_aprobaciones(espera);
         };
         let Some(dialogo) = self.quitar_aprobacion(sitio) else {
             return true;
@@ -1064,7 +1092,7 @@ impl App {
                 .is_some_and(|(id, _)| *id == espera)
         }) else {
             // Mía y ya sin diálogo: se descarta. Si no, es de Servicios.
-            return espera >= RANGO_APROBACIONES;
+            return es_de_aprobaciones(espera);
         };
         // Lo que hay que saber del host antes de tocar el diálogo.
         let (host_id, host) = match self.detalle_en(sitio) {
@@ -1249,7 +1277,8 @@ impl App {
         let con_region = detalle.orden.is_some()
             || detalle.ruta.is_some()
             || detalle.diff.is_some()
-            || detalle.comando.is_some();
+            || detalle.comando.is_some()
+            || detalle.aviso_arranque.is_some();
         if con_region && self.disposicion.lista(Lista::Modal).is_none() {
             self.mensaje(
                 "no se ve lo que se aprueba (la cabecera ocupa todo el diálogo): amplía la ventana",
@@ -1258,10 +1287,15 @@ impl App {
             return;
         }
         // La lectura de un sensible, además, entera: una ruta larga no puede
-        // dejar sin ver el fichero al que apunta.
+        // dejar sin ver el fichero al que apunta. Lo mismo el aviso del
+        // arranque de una vía libre, que va al final de lo que se aprueba.
         if crate::ui::agentes_aprobacion::hay_que_verla_entera(detalle) && !dialogo.final_visto {
             self.mensaje(
-                "baja hasta el final de la ruta (↓): también apruebas el fichero al que apunta",
+                if detalle.aviso_arranque.is_some() {
+                    "baja hasta el final (↓): también apruebas con el arranque cambiado"
+                } else {
+                    "baja hasta el final de la ruta (↓): también apruebas el fichero al que apunta"
+                },
                 true,
             );
             return;
@@ -1321,6 +1355,13 @@ impl App {
             self.agentes
                 .apuntar_aprobacion_con_sudo(dialogo.peticion, detalle.host_id);
         }
+        // «Hasta que acabe la ventana» solo con el permiso de sudo de una vía
+        // libre; si no, «solo esta orden».
+        let sudo_hasta_fin = dialogo.hasta_fin
+            && dialogo
+                .detalle
+                .as_deref()
+                .is_some_and(|detalle| detalle.sudo_libre);
         self.servidor
             .enviar(MensajeCliente::ResolverPeticionAgente {
                 peticion_id: espera,
@@ -1329,9 +1370,7 @@ impl App {
                 motivo: None,
                 sudo: sudo.map(|contrasena| Secreto::nuevo(contrasena.as_str())),
                 deliberacion: None,
-                // CONTRATO-S2-T4: «hasta que acabe la ventana» de la vía libre
-                // (las dos opciones de sudo, con `aviso_arranque`).
-                sudo_hasta_fin: false,
+                sudo_hasta_fin,
             });
         dialogo.fase = FaseAprobacion::Aprobando;
         dialogo.espera = Some(espera);
@@ -1598,6 +1637,13 @@ impl App {
                     }
                     KeyCode::Char('x') if !control && !en_campo => {
                         dialogo.fase = FaseAprobacion::Motivo;
+                    }
+                    // El permiso de sudo de una vía libre: «solo esta orden» o
+                    // «hasta que acabe la ventana».
+                    KeyCode::Left | KeyCode::Right | KeyCode::Char(' ')
+                        if !control && !en_campo && dialogo.pide_permiso_libre() =>
+                    {
+                        dialogo.hasta_fin = !dialogo.hasta_fin;
                     }
                     _ if control => {}
                     _ if en_campo && !dialogo.sudo.comprobando() => {

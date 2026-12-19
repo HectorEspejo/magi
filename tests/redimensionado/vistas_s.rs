@@ -2,7 +2,9 @@
 //! 40×12, 80×24 y 200×60 (T45): la orden (sin y con contraseña de sudo), la
 //! escritura con un diff largo desplazado, la acción de servicio, el snippet,
 //! la contraseña rechazada, el motivo del rechazo, «aprobando…», la
-//! deliberación MAGI de una petición de agente y su detalle con `v`.
+//! deliberación MAGI de una petición de agente y su detalle con `v`. Desde el
+//! Sprint 2 de la 18b, el permiso de sudo de una vía libre con sus dos opciones
+//! y el aviso del arranque cambiado.
 //!
 //! Todo con datos de ejemplo (`web-01`, `ejemplo.org`, `/etc/nginx/...`). Las
 //! horas son relativas (la petición se pidió hace 1 min y caduca en 9) y están
@@ -14,10 +16,11 @@ use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyModifiers};
 
+use magi::agentes::foto::{Aspectos, CambioFoto, ClaseCambio, Grupo};
 use magi::app::Dialogo;
 use magi::protocolo::{
-    ComprobacionSudo, DetallePeticionAgente, MensajeCliente, MensajeServidor, NecesidadSudo,
-    PlanDeliberacionAgente, RANGO_AGENTES,
+    AvisoArranque, ComprobacionSudo, DetallePeticionAgente, MensajeCliente, MensajeServidor,
+    NecesidadSudo, PlanDeliberacionAgente, RANGO_AGENTES,
 };
 
 use crate::arnes::{self, AppPrueba};
@@ -156,6 +159,44 @@ fn lectura_por_enlace() -> DetallePeticionAgente {
                 .to_string(),
         ),
         ..lectura_sensible()
+    }
+}
+
+/// Una orden con sudo por una vía libre (con contraseña): pide el permiso de
+/// sudo del host, con sus dos opciones.
+fn sudo_libre() -> DetallePeticionAgente {
+    DetallePeticionAgente {
+        orden: Some("sudo -- apt install -y fail2ban".to_string()),
+        plazo_seg: Some(120),
+        modo: "libre".to_string(),
+        libre: true,
+        sudo_libre: true,
+        ..base(RANGO_AGENTES + 8, "ejecutar", NecesidadSudo::ConClave)
+    }
+}
+
+/// La misma, con el arranque de web-01 cambiado desde la foto de antes.
+fn sudo_libre_con_aviso() -> DetallePeticionAgente {
+    let cambio = |clase, ruta: &str| CambioFoto {
+        clase,
+        grupo: Grupo::B,
+        ruta: ruta.to_string(),
+        aspectos: Aspectos {
+            contenido: true,
+            ..Aspectos::default()
+        },
+    };
+    DetallePeticionAgente {
+        aviso_arranque: Some(AvisoArranque {
+            sin_foto_de_antes: false,
+            no_comprobado: false,
+            cambios: vec![
+                cambio(ClaseCambio::Cambiado, "~/.bashrc"),
+                cambio(ClaseCambio::Nuevo, "~/.local/bin/copia.sh"),
+            ],
+            mas: 0,
+        }),
+        ..sudo_libre()
     }
 }
 
@@ -445,6 +486,46 @@ fn instantaneas_de_la_clave_antes_de_deliberar() {
     });
 }
 
+// ------------------------------------------------- sudo con vía libre
+
+#[test]
+fn instantaneas_del_sudo_con_via_libre_y_sus_dos_opciones() {
+    por_tamano("sudo_libre", |cols, filas| {
+        let mut prueba = con_detalle(cols, filas, sudo_libre());
+        // Fuera del campo de la contraseña, «hasta que acabe la ventana».
+        prueba.tecla(KeyCode::Tab);
+        prueba.tecla(KeyCode::Right);
+        prueba
+    });
+}
+
+#[test]
+fn instantaneas_del_sudo_con_via_libre_y_el_arranque_cambiado() {
+    por_tamano("sudo_libre_aviso", |cols, filas| {
+        let mut prueba = con_detalle(cols, filas, sudo_libre_con_aviso());
+        // Fuera del campo de la contraseña, al final de lo que se aprueba: el
+        // aviso en rojo.
+        prueba.tecla(KeyCode::Tab);
+        prueba.tecla(KeyCode::End);
+        prueba
+    });
+}
+
+#[test]
+fn el_sudo_con_via_libre_tambien_se_ve_en_ascii() {
+    for (cols, filas) in TAMANOS {
+        let mut prueba =
+            con_detalle_y_tema(cols, filas, sudo_libre_con_aviso(), arnes::tema_ascii());
+        prueba.tecla(KeyCode::Tab);
+        prueba.tecla(KeyCode::End);
+        let texto = prueba.texto();
+        assert!(
+            texto.chars().all(|c| c.is_ascii() || c.is_alphabetic()),
+            "sudo con vía libre en ASCII a {cols}×{filas}:\n{texto}"
+        );
+    }
+}
+
 // ------------------------------------------------- red de seguridad
 
 /// Los diálogos de aprobación, hechos a mano, para el barrido de tamaños de
@@ -466,6 +547,7 @@ pub(crate) fn dialogos() -> Vec<(&'static str, FabricaDialogo)> {
         ("DETALLE", Box::new(|| abierto(snippet()))),
         ("DETALLE", Box::new(|| abierto(lectura_sensible()))),
         ("DETALLE", Box::new(|| abierto(lectura_por_enlace()))),
+        ("DETALLE", Box::new(|| abierto(sudo_libre_con_aviso()))),
     ]
 }
 

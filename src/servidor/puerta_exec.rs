@@ -46,6 +46,11 @@
 //!   contraseña (en *mirar* nunca se pide: la contraseña es siempre `None`).
 //! - **`estado_host`** usa el script de Flota (`sondeo.sh`), como el sondeo, y
 //!   **no escribe nada** (ni `SONDEOS` ni `HOSTS.ultimo_estado`).
+//! - **La vía libre** (Fase 18b, las usa `puerta_libre`): `preparar_libre` y las
+//!   fotos (`foto` y, con la contraseña tras `MAGI-LISTO`, `foto_sudo`), con el
+//!   solicitante que toque y sin diálogos (`tomar_conexion_para`), y las órdenes
+//!   libres del agente (`ejecutar_libre`, con la bandera *no new privileges*:
+//!   el 90 con su marca es el bloqueo que ya no está). Ver su sección.
 //!
 //! Lo que llega del host es entrada no fiable: cada flujo se guarda con un tope
 //! de 4 MiB (el resto se lee y se descarta, contado, para que el proceso remoto
@@ -80,8 +85,10 @@ use magi_nucleo::servicios::lectura::PrivilegioLeido;
 use magi_nucleo::terminal::tmux::{linea_de_exec, ARRANQUE};
 use zeroize::Zeroizing;
 
-use crate::agentes::foto::{Foto, Grupos, Procesos};
-use crate::agentes::herramientas::{ErrorPuerta, PeticionRemota, RespuestaHerramienta};
+use crate::agentes::foto::{
+    parsear_salida, Calculadora, ErrorFoto, Foto, Grupos, Procesos, MAX_EPOCA,
+};
+use crate::agentes::herramientas::{CausaError, ErrorPuerta, PeticionRemota, RespuestaHerramienta};
 use crate::agentes::ordenes_lectura::{es_orden_de_lectura, requiere_linux};
 use crate::agentes::peticiones::{Bloqueo, NecesidadSudo};
 use crate::agentes::protocolo::CodigoError;
@@ -93,10 +100,10 @@ use crate::protocolo::Secreto;
 
 use super::conexiones::{ConexionTomada, UsoCanal};
 use super::puerta_herramientas::{
-    acotar_respuesta, clasificar_error_conexion, tomar_conexion, Estado, Resultado,
-    MENSAJE_FALLO_CONEXION, MENSAJE_INALCANZABLE,
+    acotar_respuesta, clasificar_error_conexion, tomar_conexion, tomar_conexion_para, Estado,
+    Resultado, MENSAJE_FALLO_CONEXION, MENSAJE_INALCANZABLE,
 };
-use super::puerta_libre::Preparacion;
+use super::puerta_libre::{FuenteProcesos, Preparacion, SudoPreparado, GRUPOS_ROOT};
 use super::servicios::{ejecutar_suborden_en, SalidaCanal};
 use super::tmux::lanzar_exec_con_entrada;
 
@@ -901,17 +908,19 @@ async fn ejecutar_con_suborden(
         EntradaScript::Ninguna,
         segundos,
         MARGEN_PLAZO_REMOTO,
+        None,
     )
     .await;
     tomada.soltar().await;
     resultado
 }
 
-/// Corre una orden del agente (`ejecutar` o `ejecutar_sudo`) en la conexión
-/// tomada de quien llama (que la suelta ella) y arma la respuesta. Un código
-/// distinto de 0 no es un error de la herramienta: la orden terminó. Lo son el
-/// plazo vencido (124 con el plazo cumplido, o el canal sin cerrar a tiempo) y
-/// el canal cortado sin código de salida.
+/// Corre una orden del agente (`ejecutar`, `ejecutar_sudo` o, con `bloqueo`,
+/// `ejecutar_libre`) en la conexión tomada de quien llama (que la suelta ella) y
+/// arma la respuesta. Un código distinto de 0 no es un error de la
+/// herramienta: la orden terminó. Lo son el plazo vencido (124 con el plazo
+/// cumplido, o el canal sin cerrar a tiempo), el canal cortado sin código de
+/// salida y, en una orden libre, el bloqueo que ya no está (90 con su marca).
 async fn correr_orden(
     tomada: &ConexionTomada,
     peticion: &PeticionRemota,
@@ -919,6 +928,7 @@ async fn correr_orden(
     entrada: EntradaScript<'_>,
     segundos: u64,
     margen: Duration,
+    bloqueo: Option<Bloqueo>,
 ) -> Resultado {
     let inicio = Instant::now();
     let limite = inicio + Duration::from_secs(segundos) + margen;
@@ -938,6 +948,12 @@ async fn correr_orden(
         if let Some(error) = fallo_de_sudo_del_script(codigo, &captura.stderr) {
             return Err(error);
         }
+    }
+    // Con vía libre, el bloqueo que ya no está: no se ejecutó nada.
+    if let Some(error) =
+        bloqueo.and_then(|bloqueo| bloqueo_perdido_del_script(bloqueo, codigo, &captura.stderr))
+    {
+        return Err(error);
     }
     let vencio = matches!(codigo, Some(SALIDA_PLAZO | SALIDA_PLAZO_KILL))
         && duracion >= Duration::from_secs(segundos);
@@ -960,22 +976,39 @@ async fn correr_orden(
             MENSAJE_INALCANZABLE,
         ));
     }
-    Ok(respuesta_de_orden(peticion, &captura, codigo, duracion))
+    let ayuda = bloqueo.is_some_and(|bloqueo| el_bloqueo_paro_la_orden(bloqueo, codigo, &captura));
+    Ok(respuesta_de_orden_con(
+        peticion, &captura, codigo, duracion, ayuda,
+    ))
 }
 
-/// La respuesta de `ejecutar`: texto legible con los dos flujos y el JSON
-/// `{salida, salida_error, codigo, duracion_ms, truncado, tapados,
-/// neutralizados}`. Si con el `tope_salida_kib` de `[agentes]` no cabe en un
-/// mensaje de la puerta (cada flujo va dos veces y el escapado duplica los
-/// saltos de línea), se rehace con un tope menor hasta que quepa.
+/// [`respuesta_de_orden_con`] sin la línea de ayuda (las pruebas de siempre).
+#[cfg(test)]
 fn respuesta_de_orden(
     peticion: &PeticionRemota,
     captura: &Captura,
     codigo: Option<i32>,
     duracion: Duration,
 ) -> RespuestaHerramienta {
+    respuesta_de_orden_con(peticion, captura, codigo, duracion, false)
+}
+
+/// La respuesta de `ejecutar`: texto legible con los dos flujos y el JSON
+/// `{salida, salida_error, codigo, duracion_ms, truncado, tapados,
+/// neutralizados}`. Si con el `tope_salida_kib` de `[agentes]` no cabe en un
+/// mensaje de la puerta (cada flujo va dos veces y el escapado duplica los
+/// saltos de línea), se rehace con un tope menor hasta que quepa. Con `ayuda`
+/// (una orden libre que el bloqueo paró), la línea [`AYUDA_BLOQUEO`] va tras la
+/// primera línea, fuera de las marcas de datos, y en `datos.aviso`.
+fn respuesta_de_orden_con(
+    peticion: &PeticionRemota,
+    captura: &Captura,
+    codigo: Option<i32>,
+    duracion: Duration,
+    ayuda: bool,
+) -> RespuestaHerramienta {
     acotar_respuesta(peticion.config.tope_salida_kib_efectivo(), |tope| {
-        armar_respuesta_de_orden(peticion, captura, codigo, duracion, tope)
+        armar_respuesta_de_orden(peticion, captura, codigo, duracion, tope, ayuda)
     })
 }
 
@@ -985,6 +1018,7 @@ fn armar_respuesta_de_orden(
     codigo: Option<i32>,
     duracion: Duration,
     tope: usize,
+    ayuda: bool,
 ) -> RespuestaHerramienta {
     let nombre = &peticion.host.nombre;
     let salida = salida_para_agente(nombre, Origen::Orden, &captura.stdout, tope);
@@ -1004,6 +1038,10 @@ fn armar_respuesta_de_orden(
         Some(codigo) => format!("la orden terminó con código {codigo} en {milisegundos} ms\n"),
         None => format!("MAGI cortó la lectura de la orden a los {milisegundos} ms\n"),
     };
+    if ayuda {
+        texto.push_str(AYUDA_BLOQUEO);
+        texto.push('\n');
+    }
     if descartados > 0 || captura.cortada {
         texto.push_str(
             "nota: el host produjo más salida de la que MAGI lee (4 MiB por flujo); el resto se \
@@ -1016,7 +1054,7 @@ fn armar_respuesta_de_orden(
         texto.push_str("\nsalida de error:\n");
         texto.push_str(&errores.texto);
     }
-    let datos = json!({
+    let mut datos = json!({
         "salida": salida.texto,
         "salida_error": errores.as_ref().map_or("", |errores| errores.texto.as_str()),
         "codigo": codigo,
@@ -1025,6 +1063,9 @@ fn armar_respuesta_de_orden(
         "tapados": tapados,
         "neutralizados": neutralizados,
     });
+    if ayuda {
+        datos["aviso"] = json!(AYUDA_BLOQUEO);
+    }
     RespuestaHerramienta {
         bytes_devueltos: texto.len(),
         texto,
@@ -1101,7 +1142,8 @@ fn comprobar_clave(clave: Option<&Secreto>) -> Result<(), ErrorPuerta> {
 }
 
 /// El error de un código de salida de las subórdenes con sudo, con mensajes
-/// constantes (nada del host, y nunca la contraseña).
+/// constantes (nada del host, y nunca la contraseña). El 80 lleva además la
+/// causa `ClaveRechazada`, que solo ve el servidor.
 pub(super) fn error_de_sudo(codigo: i32) -> ErrorPuerta {
     match codigo {
         SALIDA_NECESITA_SUDO => ErrorPuerta::nuevo(
@@ -1109,11 +1151,14 @@ pub(super) fn error_de_sudo(codigo: i32) -> ErrorPuerta {
             "sudo pide ahora una contraseña y MAGI no la tiene. No se ejecutó nada: la persona tiene \
              que aprobar la petición otra vez, dando la contraseña de sudo.",
         ),
+        // La causa le dice a la vía libre que olvide la contraseña guardada del
+        // host (`puerta_libre::clave_rechazada`); el agente no la ve.
         SALIDA_CLAVE_RECHAZADA => ErrorPuerta::nuevo(
             CodigoError::FalloRemoto,
             "sudo rechazó la contraseña que dio la persona. No se ejecutó nada y MAGI no reintenta: \
              avisa a la persona.",
-        ),
+        )
+        .con_causa(CausaError::ClaveRechazada),
         SALIDA_SIN_PERMISO => ErrorPuerta::nuevo(
             CodigoError::SinPermisoEnHost,
             "sudo no deja al usuario con el que MAGI entra en ese host hacer eso (no está en sudoers \
@@ -1356,6 +1401,7 @@ pub(super) async fn ejecutar_con_sudo(
             EntradaScript::Clave(clave),
             segundos,
             MARGEN_PLAZO_REMOTO + PLAZO_MARCA_LISTO,
+            None,
         )
         .await
     }
@@ -1366,12 +1412,14 @@ pub(super) async fn ejecutar_con_sudo(
 
 // ------------------------------------------------------ vía libre (Fase 18b)
 //
-// CONTRATO-S2-T3: las subórdenes de la vía libre de `agentes.sh`
-// (`preparar_libre`, `foto`, `foto_sudo` y `ejecutar_libre`, que escribe la
-// pista T1) y su lectura. Las cuatro van con `script_de` (el gancho de
-// `RUTA_SISTEMA`), sin diálogos (`tomar_conexion_para`, en
-// `puerta_herramientas`, con el solicitante de [`DestinoLibre`]) y con plazo.
-// Hoy son stubs que no tocan ningún host: la vía libre aún no las llama.
+// Las subórdenes de la vía libre de `agentes.sh` (`preparar_libre`, `foto`,
+// `foto_sudo` y `ejecutar_libre`; diseño del Sprint 2, §3) y su lectura. Las
+// cuatro van con `script_de` (el gancho de `RUTA_SISTEMA`), sin diálogos y con
+// plazo: lo que la vía libre hace por su cuenta (preparar y las fotos) con
+// `tomar_conexion_para` y el solicitante de [`DestinoLibre`]; las órdenes del
+// agente, con su petición (`tomar_conexion`). Lo que dicen es entrada no fiable:
+// lo que no sigue su gramática no vale, y un fallo nunca se lee como «no hay» ni
+// como «sin cambios».
 
 /// A qué host va lo que la vía libre hace por su cuenta (preparar, las fotos)
 /// y quién contesta al llavero: la ventana que prepara (`PrepararLibre`), la
@@ -1387,80 +1435,464 @@ pub struct DestinoLibre {
 }
 
 /// Plazo de `preparar_libre` por host, para todo (conexión y script).
-// LEGADO-S2: el permiso se quita cuando la vía libre lo use (T5 y T6).
-#[allow(dead_code)]
 pub(super) const PLAZO_PREPARAR_LIBRE: Duration = Duration::from_secs(10);
 
 /// Plazo de `foto` y `foto_sudo` (más la conexión).
-// LEGADO-S2: el permiso se quita cuando la vía libre lo use (T5 y T6).
-#[allow(dead_code)]
 pub(super) const PLAZO_FOTO: Duration = Duration::from_secs(15);
+
+const SUBORDEN_PREPARAR_LIBRE: &str = "preparar_libre";
+const SUBORDEN_FOTO: &str = "foto";
+const SUBORDEN_FOTO_SUDO: &str = "foto_sudo";
+const SUBORDEN_EJECUTAR_LIBRE: &str = "ejecutar_libre";
+
+/// `ejecutar_libre`: el bloqueo con el que se preparó el host ya no está (se
+/// desinstaló `setpriv`, `python3` ya no pone la bandera): no se ejecutó nada.
+/// Solo con [`MARCA_BLOQUEO_DEL_SCRIPT`] en la salida de error, ella sola: la
+/// orden puede salir con 90.
+pub(super) const SALIDA_BLOQUEO_PERDIDO: i32 = 90;
+/// Lo que `ejecutar_libre` escribe en su salida de error, seguido del código,
+/// cuando no corre la orden porque el bloqueo ya no está.
+const MARCA_BLOQUEO_DEL_SCRIPT: &str = "MAGI-BLOQUEO";
+
+/// El plazo más largo de una orden libre: los snippets llegan a 19 min (las
+/// órdenes de `ejecutar` se quedan en 600 s, lo valida la puerta).
+const MAX_PLAZO_LIBRE: u64 = 1200;
+
+/// Lo más largo que puede ser una orden libre: va como argumento en la línea de
+/// órdenes del host (Dropbear y `MAX_ARG_STRLEN` la limitan; desviación H3).
+pub const MAX_ORDEN_LIBRE: usize = 16 * 1024;
+
+/// Lo que ve el agente cuando el bloqueo con el que se preparó el host ya no
+/// está (informe §7.5).
+pub const MENSAJE_BLOQUEO_PERDIDO: &str = "El bloqueo de sudo ya no está disponible en este host: \
+     no se ejecutó nada; pide a la persona que prepare otra vez la vía libre.";
+
+/// La línea que se añade, fuera de las marcas de datos y en `datos.aviso`, a
+/// una orden libre que el bloqueo paró (informe §5.1).
+pub const AYUDA_BLOQUEO: &str = "Con vía libre, sudo dentro de una orden no funciona: usa \
+     `ejecutar` con `sudo` y la orden como lista de argumentos; la persona lo aprueba una vez \
+     para este host.";
+
+/// Lo que dicen `sudo`, `su`, `pkexec` y `doas` cuando la bandera *no new
+/// privileges* no les deja subir privilegios (en minúsculas; se buscan sin
+/// distinguir mayúsculas). Un agente que imite el texto solo consigue la línea
+/// de ayuda.
+const TEXTOS_DEL_BLOQUEO: [&str; 6] = [
+    "no new privileges",
+    "no_new_privs",
+    "effective uid is not 0",
+    "uid efectivo",
+    "must be setuid root",
+    "not installed setuid",
+];
+
+/// Lo más que se lee de la salida de `preparar_libre` (ocho líneas cortas).
+const MAX_SALIDA_PREPARAR: usize = 4096;
+
+const MENSAJE_PLAZO_PREPARAR: &str =
+    "El host no respondió a tiempo al preparar la vía libre (10 s para todo).";
+const MENSAJE_PREPARACION_INVALIDA: &str = "El host no dio una preparación de la vía libre \
+     que MAGI pueda leer: no se da por buena.";
+const MENSAJE_PLAZO_FOTO: &str = "El host no terminó la foto de la vía libre a tiempo.";
+
+/// El argumento del bloqueo de `ejecutar_libre`.
+const fn argumento_de_bloqueo(bloqueo: Bloqueo) -> &'static str {
+    match bloqueo {
+        Bloqueo::Setpriv => "setpriv",
+        Bloqueo::Python3 => "python3",
+        Bloqueo::No => "no",
+    }
+}
+
+/// Corre una suborden de la vía libre que no ejecuta nada del agente en el host
+/// de `destino` y devuelve lo que dejó el canal. La conexión es la de
+/// [`tomar_conexion_para`] (sin diálogos, con el solicitante del destino). Con
+/// `limite_total`, la conexión y el canal caben en él (preparar: 10 s para
+/// todo); el canal tiene además `plazo` desde que hay conexión (las fotos: 15 s
+/// «más la conexión»). La conexión se suelta en todas las ramas.
+async fn capturar_libre(
+    estado: &Estado,
+    destino: &DestinoLibre,
+    (suborden, datos): (&str, &[String]),
+    entrada: EntradaScript<'_>,
+    limite_total: Option<Instant>,
+    plazo: Duration,
+    mensaje_plazo: &str,
+) -> Result<Captura, ErrorPuerta> {
+    let argumentos = argumentos_de_script(suborden, datos, entrada);
+    let script = script_de(estado).await;
+    let toma = tomar_conexion_para(
+        estado,
+        &destino.host,
+        &destino.hosts,
+        destino.solicitante,
+        UsoCanal::Subsistema,
+    );
+    let tomada = match limite_total {
+        Some(limite) => tokio::time::timeout_at(limite, toma)
+            .await
+            .map_err(|_| ErrorPuerta::nuevo(CodigoError::PlazoAgotado, mensaje_plazo))??,
+        None => toma.await?,
+    };
+    let mut limite = Instant::now() + plazo;
+    if let Some(total) = limite_total {
+        limite = limite.min(total);
+    }
+    let resultado = ejecutar_en_canal(
+        &tomada.handle,
+        OrdenCanal::Script(&argumentos, entrada, &script),
+        limite,
+    )
+    .await;
+    tomada.soltar().await;
+    resultado.map_err(|fallo| fallo.como_error(mensaje_plazo))
+}
+
+/// Lo que se exige a la salida de una suborden de la vía libre antes de leerla:
+/// que acabe con 0 y entera. Un canal cerrado sin código es una caída (nunca
+/// «terminada»); un 70 sin salida, el script que no llegó entero; lo que pasó
+/// del tope de lectura, no vale. Los mensajes son constantes (a lo sumo, el
+/// código del script).
+fn exigir_salida_completa(captura: &Captura, que: &str) -> Result<(), ErrorPuerta> {
+    if captura.cortada || captura.descartados() > 0 {
+        return Err(ErrorPuerta::nuevo(
+            CodigoError::FalloRemoto,
+            format!("{que}: el host dio más salida de la que MAGI lee; no se da por buena."),
+        ));
+    }
+    match captura.codigo_final() {
+        Some(0) => Ok(()),
+        None => Err(ErrorPuerta::nuevo(
+            CodigoError::HostInalcanzable,
+            MENSAJE_INALCANZABLE,
+        )),
+        Some(SALIDA_SIN_SCRIPT) if captura.stdout.is_empty() && captura.stderr.is_empty() => Err(
+            ErrorPuerta::nuevo(CodigoError::FalloRemoto, MENSAJE_SIN_SCRIPT),
+        ),
+        Some(codigo) => Err(ErrorPuerta::nuevo(
+            CodigoError::FalloRemoto,
+            format!("{que}: el script de MAGI salió con {codigo} en el host."),
+        )),
+    }
+}
 
 /// `agentes.sh preparar_libre` en el host (diseño del Sprint 2, §3.2): root, los
 /// grupos que equivalen a root, el bloqueo (`setpriv` o `python3`, resueltos con
 /// el `PATH` del sistema; `python3` con `-I -S`), `sudo -n`, la calculadora de
 /// SHA-256 y de dónde salen los procesos. No cambia nada. Con
 /// [`PLAZO_PREPARAR_LIBRE`] para todo; la salida es entrada no fiable (sin su
-/// `FIN`, no vale).
-///
-/// CONTRATO-S2-T3: hoy no toca el host.
-// LEGADO-S2: el permiso se quita cuando la vía libre lo use (T5 y T6).
-#[allow(dead_code)]
+/// `FIN`, no vale: [`leer_preparacion`]).
 pub(super) async fn preparar_libre(
     estado: &Estado,
     destino: &DestinoLibre,
 ) -> Result<Preparacion, ErrorPuerta> {
-    let _ = (estado, destino);
-    Err(aun_no_libre())
+    let limite = Instant::now() + PLAZO_PREPARAR_LIBRE;
+    let captura = capturar_libre(
+        estado,
+        destino,
+        (SUBORDEN_PREPARAR_LIBRE, &[]),
+        EntradaScript::Ninguna,
+        Some(limite),
+        PLAZO_PREPARAR_LIBRE,
+        MENSAJE_PLAZO_PREPARAR,
+    )
+    .await?;
+    exigir_salida_completa(&captura, "La preparación de la vía libre")?;
+    leer_preparacion(&captura.stdout).map_err(|motivo| {
+        // El motivo es un texto constante: nada de lo que dijo el host.
+        debug!("la preparación de la vía libre no es válida: {motivo}");
+        ErrorPuerta::nuevo(CodigoError::FalloRemoto, MENSAJE_PREPARACION_INVALIDA)
+    })
+}
+
+/// Lee la salida de `agentes.sh preparar_libre` (entrada no fiable, nunca
+/// pánico). La gramática, con un tabulador entre campos:
+///
+/// ```text
+/// MAGI-LIBRE\t1\t<época del host>
+/// root\tsi|no
+/// grupos\t<de GRUPOS_ROOT, separados por un espacio>|-
+/// bloqueo\tsetpriv|python3|no
+/// sudo\tsin_clave|con_clave|no_permitido|sin_sudo|plazo|root
+/// hash\tsha256sum|shasum|no
+/// procesos\tproc|ps|no
+/// FIN
+/// ```
+///
+/// La cabecera va la primera; las seis claves, una vez cada una y en cualquier
+/// orden; `FIN` la última y nada detrás. Un valor que no se conoce, un grupo
+/// que no es de [`GRUPOS_ROOT`] (o repetido), una clave de más o de menos, un
+/// retorno de carro o más de 4 KiB: no vale. El error es un texto constante.
+pub(super) fn leer_preparacion(salida: &[u8]) -> Result<Preparacion, &'static str> {
+    if salida.len() > MAX_SALIDA_PREPARAR {
+        return Err("más grande de lo que cabe");
+    }
+    let texto = std::str::from_utf8(salida).map_err(|_| "no es UTF-8")?;
+    if texto.contains('\r') {
+        return Err("lleva retornos de carro");
+    }
+    let cuerpo = texto.strip_suffix('\n').unwrap_or(texto);
+    let mut lineas = cuerpo.split('\n');
+    let epoca_host = match lineas
+        .next()
+        .map(|linea| linea.split('\t').collect::<Vec<_>>())
+    {
+        Some(campos) if campos.len() == 3 && campos[0] == "MAGI-LIBRE" && campos[1] == "1" => {
+            leer_epoca(campos[2]).ok_or("época no válida")?
+        }
+        _ => return Err("sin su cabecera"),
+    };
+    let mut root = None;
+    let mut grupos_root = None;
+    let mut bloqueo = None;
+    let mut sudo = None;
+    let mut calculadora = None;
+    let mut procesos = None;
+    let mut fin = false;
+    for linea in lineas {
+        if fin {
+            return Err("algo detrás de FIN");
+        }
+        if linea == "FIN" {
+            fin = true;
+            continue;
+        }
+        let (clave, valor) = linea.split_once('\t').ok_or("una línea sin tabulador")?;
+        if valor.contains('\t') {
+            return Err("un campo de más");
+        }
+        let repetida = match clave {
+            "root" => poner(
+                &mut root,
+                match valor {
+                    "si" => true,
+                    "no" => false,
+                    _ => return Err("root no válido"),
+                },
+            ),
+            "grupos" => poner(&mut grupos_root, leer_grupos_root(valor)?),
+            "bloqueo" => poner(
+                &mut bloqueo,
+                match valor {
+                    "setpriv" => Bloqueo::Setpriv,
+                    "python3" => Bloqueo::Python3,
+                    "no" => Bloqueo::No,
+                    _ => return Err("bloqueo no válido"),
+                },
+            ),
+            "sudo" => poner(
+                &mut sudo,
+                SudoPreparado::de_texto(valor).ok_or("sudo no válido")?,
+            ),
+            "hash" => poner(
+                &mut calculadora,
+                Calculadora::de_texto(valor).ok_or("hash no válido")?,
+            ),
+            "procesos" => poner(
+                &mut procesos,
+                FuenteProcesos::de_texto(valor).ok_or("procesos no válido")?,
+            ),
+            _ => return Err("una clave desconocida"),
+        };
+        if repetida {
+            return Err("una clave repetida");
+        }
+    }
+    if !fin {
+        return Err("sin FIN");
+    }
+    Ok(Preparacion {
+        epoca_host,
+        root: root.ok_or("falta root")?,
+        grupos_root: grupos_root.ok_or("faltan los grupos")?,
+        bloqueo: bloqueo.ok_or("falta el bloqueo")?,
+        sudo: sudo.ok_or("falta sudo")?,
+        calculadora: calculadora.ok_or("falta hash")?,
+        procesos: procesos.ok_or("faltan los procesos")?,
+    })
+}
+
+/// Pone el valor si aún no lo hay; `true` si ya lo había (repetido).
+fn poner<T>(hueco: &mut Option<T>, valor: T) -> bool {
+    if hueco.is_some() {
+        return true;
+    }
+    *hueco = Some(valor);
+    false
+}
+
+/// Una época (segundos, sin signo ni ceros a la izquierda) de 0 a
+/// [`foto::MAX_EPOCA`](crate::agentes::foto::MAX_EPOCA).
+fn leer_epoca(texto: &str) -> Option<i64> {
+    if texto.is_empty()
+        || texto.len() > 13
+        || !texto.bytes().all(|byte| byte.is_ascii_digit())
+        || (texto.len() > 1 && texto.starts_with('0'))
+    {
+        return None;
+    }
+    texto
+        .parse::<i64>()
+        .ok()
+        .filter(|epoca| (0..=MAX_EPOCA).contains(epoca))
+}
+
+/// Los grupos que equivalen a root de la línea `grupos`: `-` (ninguno) o los
+/// nombres de [`GRUPOS_ROOT`] separados por un espacio, sin repetir.
+fn leer_grupos_root(valor: &str) -> Result<Vec<String>, &'static str> {
+    if valor == "-" {
+        return Ok(Vec::new());
+    }
+    let mut grupos: Vec<String> = Vec::new();
+    for nombre in valor.split(' ') {
+        if !GRUPOS_ROOT.contains(&nombre) {
+            return Err("un grupo que no es de los que equivalen a root");
+        }
+        if grupos.iter().any(|visto| visto == nombre) {
+            return Err("un grupo repetido");
+        }
+        grupos.push(nombre.to_string());
+    }
+    Ok(grupos)
+}
+
+/// El error de una foto que no vale: nunca se lee como «sin cambios» ni como
+/// «borrado». Mensajes constantes (a lo sumo, el número de línea).
+fn error_de_foto(error: ErrorFoto) -> ErrorPuerta {
+    let mensaje = match error {
+        ErrorFoto::DemasiadoGrande => {
+            "La foto del host pasa de los topes de MAGI: no se da por buena.".to_string()
+        }
+        ErrorFoto::Incompleta => "La foto del host llegó incompleta (sin su final o con un \
+             recuento que no cuadra): no se da por buena."
+            .to_string(),
+        ErrorFoto::Invalida(linea) => format!(
+            "La foto del host no sigue el formato de MAGI (línea {linea}): no se da por buena."
+        ),
+    };
+    ErrorPuerta::nuevo(CodigoError::FalloRemoto, mensaje)
 }
 
 /// `agentes.sh foto <grupos> <inicio|->`: la foto de los `grupos` (sin E) y, con
 /// F, los procesos del usuario que empezaron desde `inicio_epoca` (época del
-/// host). La lee `foto::parsear_salida`. Con [`PLAZO_FOTO`].
-///
-/// CONTRATO-S2-T3: hoy no toca el host.
-// LEGADO-S2: el permiso se quita cuando la vía libre lo use (T5 y T6).
-#[allow(dead_code)]
+/// host; sin ella, `-`). La lee `foto::parsear_salida`. Con [`PLAZO_FOTO`] desde
+/// que hay conexión. Sin salida completa (código 0, entera y con su `FIN`) no hay
+/// foto: el error lo dice.
 pub(super) async fn tomar_foto(
     estado: &Estado,
     destino: &DestinoLibre,
     grupos: Grupos,
     inicio_epoca: Option<i64>,
 ) -> Result<(Foto, Option<Procesos>), ErrorPuerta> {
-    let _ = (estado, destino, grupos, inicio_epoca);
-    Err(aun_no_libre())
+    let Some(argumento) = grupos.como_argumento() else {
+        return Err(ErrorPuerta::nuevo(
+            CodigoError::PeticionInvalida,
+            "La foto pide grupos de A a D y los procesos; E va con sudo, aparte.",
+        ));
+    };
+    let inicio = match inicio_epoca {
+        None => "-".to_string(),
+        Some(epoca) if (0..=MAX_EPOCA).contains(&epoca) => epoca.to_string(),
+        Some(_) => {
+            return Err(ErrorPuerta::nuevo(
+                CodigoError::PeticionInvalida,
+                "El inicio de los procesos de la foto no es una época válida.",
+            ))
+        }
+    };
+    let captura = capturar_libre(
+        estado,
+        destino,
+        (SUBORDEN_FOTO, &[argumento, inicio]),
+        EntradaScript::Ninguna,
+        None,
+        PLAZO_FOTO,
+        MENSAJE_PLAZO_FOTO,
+    )
+    .await?;
+    exigir_salida_completa(&captura, "La foto de la vía libre")?;
+    parsear_salida(&captura.stdout, grupos).map_err(error_de_foto)
 }
 
 /// `agentes.sh foto_sudo`: el grupo E con sudo, orden a orden, con la
-/// contraseña tras `MAGI-LISTO` (si hace falta: `None` con NOPASSWD o root).
-/// Si sudo no deja, la foto lo dice en su grupo E (`no_disponible`), no es un
-/// error. Con [`PLAZO_FOTO`].
-///
-/// CONTRATO-S2-T3: hoy no toca el host.
-// LEGADO-S2: el permiso se quita cuando la vía libre lo use (T5 y T6).
-#[allow(dead_code)]
+/// contraseña tras `MAGI-LISTO` (si hace falta: `None` con NOPASSWD o root;
+/// nunca en la línea de órdenes ni junto al script, como `escribir`). Si sudo
+/// no deja (o rechaza la contraseña), la foto lo dice en su grupo E
+/// (`no_disponible`), no es un error; un script que sale con un código de sudo
+/// da el error de sudo (el 80, con su causa `ClaveRechazada`). Con
+/// [`PLAZO_FOTO`] desde que hay conexión.
 pub(super) async fn tomar_foto_sudo(
     estado: &Estado,
     destino: &DestinoLibre,
     clave: Option<&Secreto>,
 ) -> Result<Foto, ErrorPuerta> {
-    let _ = (estado, destino, clave);
-    Err(aun_no_libre())
+    comprobar_clave(clave)?;
+    let captura = capturar_libre(
+        estado,
+        destino,
+        (SUBORDEN_FOTO_SUDO, &[]),
+        EntradaScript::Clave(clave),
+        None,
+        PLAZO_FOTO,
+        MENSAJE_PLAZO_FOTO,
+    )
+    .await?;
+    if let Some(
+        codigo @ (SALIDA_NECESITA_SUDO
+        | SALIDA_SIN_PERMISO
+        | SALIDA_SIN_HERRAMIENTA
+        | SALIDA_CLAVE_RECHAZADA
+        | SALIDA_SUDO_FALLO),
+    ) = captura.codigo_final()
+    {
+        return Err(error_de_sudo(codigo));
+    }
+    exigir_salida_completa(&captura, "La foto con sudo de la vía libre")?;
+    let (foto, _) = parsear_salida(&captura.stdout, Grupos::SUDO).map_err(error_de_foto)?;
+    Ok(foto)
+}
+
+/// Segundos del plazo de una orden libre, redondeados hacia arriba y dentro
+/// del rango del script (1 a 1200: los snippets llegan a 19 min).
+fn plazo_libre_en_segundos(plazo: Duration) -> u64 {
+    let segundos = plazo.as_secs() + u64::from(plazo.subsec_nanos() > 0);
+    segundos.clamp(1, MAX_PLAZO_LIBRE)
+}
+
+/// Lo que `ejecutar_libre` no admite como orden: vacía, con NUL (cortaría el
+/// argumento) o de más de [`MAX_ORDEN_LIBRE`] bytes (no cabe en la línea de
+/// órdenes del host).
+fn comprobar_orden_libre(orden: &str) -> Result<(), ErrorPuerta> {
+    let motivo = if orden.is_empty() {
+        "La orden está vacía. No se ejecutó nada."
+    } else if orden.contains('\0') {
+        "La orden lleva un carácter NUL, que no puede ir en la línea de órdenes del host. No se \
+         ejecutó nada."
+    } else if orden.len() > MAX_ORDEN_LIBRE {
+        "Con vía libre, la orden no puede pasar de 16 KiB (va en la línea de órdenes del host). \
+         No se ejecutó nada."
+    } else {
+        return Ok(());
+    };
+    Err(ErrorPuerta::nuevo(CodigoError::PeticionInvalida, motivo))
 }
 
 /// Una orden libre por la vía libre (`agentes.sh ejecutar_libre <plazo>
 /// <bloqueo> <orden>`), con el bloqueo del host (`setpriv`, `python3` o, si se
-/// aceptó sin él, `no`). Como [`ejecutar_texto`] (mismo plazo, topes y
-/// respuesta), y además: la salida 90 con su marca (`MAGI-BLOQUEO 90`, sola en
-/// la salida de error) es `fallo_remoto` con la causa `BloqueoPerdido` y el
-/// texto del informe §7.5; si el bloqueo paró la orden (los textos de «no new
-/// privileges»), la línea de ayuda de §5.1 fuera de las marcas y
-/// `datos.aviso`. Los snippets con vía libre también van por aquí (plazo hasta
-/// 1200 s y orden de 16 KiB como mucho: si no, `peticion_invalida`).
+/// aceptó sin él, `no`). Como [`ejecutar_texto`] (mismo plazo en el host, topes y
+/// respuesta, todo por `salida_para_agente`), y además:
 ///
-/// CONTRATO-S2-T3: hoy no ejecuta nada.
-// LEGADO-S2: el permiso se quita cuando la vía libre lo use (T5 y T6).
-#[allow(dead_code)]
+/// - la salida 90 con su marca (`MAGI-BLOQUEO 90`, sola en la salida de error):
+///   no se ejecutó nada, `fallo_remoto` con el texto del informe §7.5
+///   ([`MENSAJE_BLOQUEO_PERDIDO`]) y la causa `BloqueoPerdido` (el host se
+///   prepara otra vez en su siguiente acción);
+/// - si el bloqueo paró la orden (código distinto de 0 y los textos de «no new
+///   privileges» de sudo, su, pkexec o doas), la línea de ayuda de §5.1
+///   ([`AYUDA_BLOQUEO`]) fuera de las marcas y en `datos.aviso`, solo con
+///   `setpriv` o `python3`.
+///
+/// Los snippets con vía libre también van por aquí: plazo hasta 1200 s y orden
+/// de 16 KiB como mucho (si no, `peticion_invalida`).
 pub(super) async fn ejecutar_libre_texto(
     estado: &Estado,
     peticion: &PeticionRemota,
@@ -1468,15 +1900,124 @@ pub(super) async fn ejecutar_libre_texto(
     plazo: Duration,
     bloqueo: Bloqueo,
 ) -> Resultado {
-    let _ = (estado, peticion, orden, plazo, bloqueo);
-    Err(aun_no_libre())
+    comprobar_orden_libre(orden)?;
+    let segundos = plazo_libre_en_segundos(plazo);
+    let argumentos = argumentos_de_script(
+        SUBORDEN_EJECUTAR_LIBRE,
+        &[
+            segundos.to_string(),
+            argumento_de_bloqueo(bloqueo).to_string(),
+            orden.to_string(),
+        ],
+        EntradaScript::Ninguna,
+    );
+    let script = script_de(estado).await;
+    let tomada = tomar_conexion(estado, peticion, UsoCanal::Subsistema).await?;
+    let resultado = correr_orden(
+        &tomada,
+        peticion,
+        (&argumentos, &script),
+        EntradaScript::Ninguna,
+        segundos,
+        MARGEN_PLAZO_REMOTO,
+        Some(bloqueo),
+    )
+    .await;
+    tomada.soltar().await;
+    resultado
 }
 
-/// El error de lo que aún no está hecho (los stubs del contrato del Sprint 2).
-// LEGADO-S2: el permiso se quita cuando la vía libre lo use (T5 y T6).
-#[allow(dead_code)]
-fn aun_no_libre() -> ErrorPuerta {
-    ErrorPuerta::nuevo(CodigoError::FalloRemoto, super::puerta_libre::AUN_NO)
+/// El error de una orden libre que `ejecutar_libre` no corrió porque el bloqueo
+/// ya no está: el script salió con 90 y escribió, ella sola, `MAGI-BLOQUEO 90`
+/// en su salida de error. Sin la marca (o sin bloqueo, donde el script nunca la
+/// escribe) es una orden que terminó con 90.
+fn bloqueo_perdido_del_script(
+    bloqueo: Bloqueo,
+    codigo: Option<i32>,
+    stderr: &[u8],
+) -> Option<ErrorPuerta> {
+    if bloqueo == Bloqueo::No || codigo != Some(SALIDA_BLOQUEO_PERDIDO) {
+        return None;
+    }
+    let marca = format!("{MARCA_BLOQUEO_DEL_SCRIPT} {SALIDA_BLOQUEO_PERDIDO}\n");
+    (stderr == marca.as_bytes()).then(|| {
+        ErrorPuerta::nuevo(CodigoError::FalloRemoto, MENSAJE_BLOQUEO_PERDIDO)
+            .con_causa(CausaError::BloqueoPerdido)
+    })
+}
+
+/// ¿Paró el bloqueo esta orden libre? Solo con `setpriv` o `python3`, con un
+/// código distinto de 0 y con alguno de [`TEXTOS_DEL_BLOQUEO`] en cualquiera de
+/// los dos flujos (sin distinguir mayúsculas).
+fn el_bloqueo_paro_la_orden(bloqueo: Bloqueo, codigo: Option<i32>, captura: &Captura) -> bool {
+    bloqueo != Bloqueo::No
+        && codigo != Some(0)
+        && (dice_que_el_bloqueo_lo_paro(&captura.stdout)
+            || dice_que_el_bloqueo_lo_paro(&captura.stderr))
+}
+
+fn dice_que_el_bloqueo_lo_paro(salida: &[u8]) -> bool {
+    TEXTOS_DEL_BLOQUEO.iter().any(|texto| {
+        let aguja = texto.as_bytes();
+        salida
+            .windows(aguja.len())
+            .any(|trozo| trozo.eq_ignore_ascii_case(aguja))
+    })
+}
+
+// ---- ganchos de pruebas de la vía libre
+
+/// Gancho de pruebas (`#[doc(hidden)]`): [`preparar_libre`] en el servidor de
+/// esas rutas, que tiene que estar registrado (con un gancho de
+/// `puerta::fijar_gancho_de_pruebas` puesto antes de alguna conexión a su
+/// puerta). `None` si no lo está. Hasta que la vía libre la llame (T5), es la
+/// única forma de probarla de punta a punta con el servidor SSH de prueba.
+#[doc(hidden)]
+pub async fn preparar_libre_para_pruebas(
+    rutas: &Rutas,
+    destino: &DestinoLibre,
+) -> Option<Result<Preparacion, ErrorPuerta>> {
+    let estado = super::puerta::estado_de_pruebas(rutas)?;
+    Some(preparar_libre(&estado, destino).await)
+}
+
+/// Gancho de pruebas (`#[doc(hidden)]`): [`tomar_foto`], como
+/// [`preparar_libre_para_pruebas`].
+#[doc(hidden)]
+pub async fn tomar_foto_para_pruebas(
+    rutas: &Rutas,
+    destino: &DestinoLibre,
+    grupos: Grupos,
+    inicio_epoca: Option<i64>,
+) -> Option<Result<(Foto, Option<Procesos>), ErrorPuerta>> {
+    let estado = super::puerta::estado_de_pruebas(rutas)?;
+    Some(tomar_foto(&estado, destino, grupos, inicio_epoca).await)
+}
+
+/// Gancho de pruebas (`#[doc(hidden)]`): [`tomar_foto_sudo`], como
+/// [`preparar_libre_para_pruebas`].
+#[doc(hidden)]
+pub async fn tomar_foto_sudo_para_pruebas(
+    rutas: &Rutas,
+    destino: &DestinoLibre,
+    clave: Option<&Secreto>,
+) -> Option<Result<Foto, ErrorPuerta>> {
+    let estado = super::puerta::estado_de_pruebas(rutas)?;
+    Some(tomar_foto_sudo(&estado, destino, clave).await)
+}
+
+/// Gancho de pruebas (`#[doc(hidden)]`): [`ejecutar_libre_texto`], como
+/// [`preparar_libre_para_pruebas`].
+#[doc(hidden)]
+pub async fn ejecutar_libre_para_pruebas(
+    rutas: &Rutas,
+    peticion: &PeticionRemota,
+    orden: &str,
+    plazo: Duration,
+    bloqueo: Bloqueo,
+) -> Option<Result<RespuestaHerramienta, ErrorPuerta>> {
+    let estado = super::puerta::estado_de_pruebas(rutas)?;
+    Some(ejecutar_libre_texto(&estado, peticion, orden, plazo, bloqueo).await)
 }
 
 // --------------------------------------------------------------------- logs
@@ -3682,5 +4223,414 @@ mod pruebas {
                 "ps aux".to_string()
             ]
         );
+    }
+
+    // ---- vía libre (Fase 18b)
+
+    /// Una salida de `preparar_libre` como la del contrato (§3.2), con estas
+    /// líneas de claves.
+    fn preparacion_con(claves: &[&str]) -> String {
+        let mut texto = String::from("MAGI-LIBRE\t1\t1765000000\n");
+        for linea in claves {
+            texto.push_str(linea);
+            texto.push('\n');
+        }
+        texto.push_str("FIN\n");
+        texto
+    }
+
+    const CLAVES_BUENAS: [&str; 6] = [
+        "root\tno",
+        "grupos\tdocker lxd",
+        "bloqueo\tsetpriv",
+        "sudo\tsin_clave",
+        "hash\tsha256sum",
+        "procesos\tproc",
+    ];
+
+    #[test]
+    fn la_preparacion_se_lee_entera_y_con_sus_valores() {
+        let preparacion = leer_preparacion(preparacion_con(&CLAVES_BUENAS).as_bytes()).unwrap();
+        assert_eq!(
+            preparacion,
+            Preparacion {
+                epoca_host: 1_765_000_000,
+                root: false,
+                grupos_root: vec!["docker".to_string(), "lxd".to_string()],
+                bloqueo: Bloqueo::Setpriv,
+                sudo: SudoPreparado::SinClave,
+                calculadora: Calculadora::Sha256sum,
+                procesos: FuenteProcesos::Proc,
+            }
+        );
+        // Las claves, en cualquier orden; sin salto tras FIN también vale.
+        let mut al_reves = CLAVES_BUENAS;
+        al_reves.reverse();
+        let texto = preparacion_con(&al_reves);
+        assert_eq!(
+            leer_preparacion(texto.trim_end().as_bytes()).unwrap(),
+            preparacion
+        );
+        // Los demás valores.
+        let otra = leer_preparacion(
+            preparacion_con(&[
+                "root\tsi",
+                "grupos\t-",
+                "bloqueo\tno",
+                "sudo\troot",
+                "hash\tno",
+                "procesos\tps",
+            ])
+            .as_bytes(),
+        )
+        .unwrap();
+        assert!(otra.root);
+        assert!(otra.grupos_root.is_empty());
+        assert_eq!(otra.bloqueo, Bloqueo::No);
+        assert_eq!(otra.sudo, SudoPreparado::Root);
+        assert_eq!(otra.calculadora, Calculadora::No);
+        assert_eq!(otra.procesos, FuenteProcesos::Ps);
+        let python = leer_preparacion(
+            preparacion_con(&[
+                "root\tno",
+                "grupos\tincus libvirt disk",
+                "bloqueo\tpython3",
+                "sudo\tplazo",
+                "hash\tshasum",
+                "procesos\tno",
+            ])
+            .as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(python.bloqueo, Bloqueo::Python3);
+        assert_eq!(python.grupos_root, ["incus", "libvirt", "disk"]);
+        assert_eq!(python.sudo, SudoPreparado::Plazo);
+        assert_eq!(python.calculadora, Calculadora::Shasum);
+        assert_eq!(python.procesos, FuenteProcesos::No);
+    }
+
+    /// Entrada no fiable: lo que no sigue la gramática no vale (y nunca entra en
+    /// pánico). Un fallo de lectura no se parece a «sin bloqueo» ni a «sin sudo».
+    #[test]
+    fn una_preparacion_que_no_sigue_la_gramatica_no_vale() {
+        let buena = preparacion_con(&CLAVES_BUENAS);
+        let con_linea = |vieja: &str, nueva: &str| {
+            assert!(buena.contains(vieja), "{vieja}");
+            buena.replacen(vieja, nueva, 1)
+        };
+        let malas: Vec<String> = vec![
+            String::new(),
+            "FIN\n".to_string(),
+            // Cabecera: ausente, no la primera, otra versión, época mala.
+            buena.replacen("MAGI-LIBRE\t1\t1765000000\n", "", 1),
+            format!("hola\n{buena}"),
+            con_linea("MAGI-LIBRE\t1\t", "MAGI-LIBRE\t2\t"),
+            con_linea("\t1765000000\n", "\t-5\n"),
+            con_linea("\t1765000000\n", "\t01765000000\n"),
+            con_linea("\t1765000000\n", "\t99999999999999\n"),
+            con_linea("\t1765000000\n", "\tayer\n"),
+            con_linea("\t1765000000\n", "\t\n"),
+            con_linea("\t1765000000\n", "\t1765000000\textra\n"),
+            // Valores desconocidos.
+            con_linea("root\tno", "root\tquizá"),
+            con_linea("bloqueo\tsetpriv", "bloqueo\tSETPRIV"),
+            con_linea("bloqueo\tsetpriv", "bloqueo\tsetpriv "),
+            con_linea("sudo\tsin_clave", "sudo\tsiempre"),
+            con_linea("hash\tsha256sum", "hash\tmd5sum"),
+            con_linea("procesos\tproc", "procesos\ttodos"),
+            // Grupos: uno que no es de los de root, repetido, vacío o con dos
+            // espacios.
+            con_linea("grupos\tdocker lxd", "grupos\tdocker wheel"),
+            con_linea("grupos\tdocker lxd", "grupos\tdocker docker"),
+            con_linea("grupos\tdocker lxd", "grupos\t"),
+            con_linea("grupos\tdocker lxd", "grupos\tdocker  lxd"),
+            con_linea("grupos\tdocker lxd", "grupos\t-\tdocker"),
+            // Claves: repetida, de más, de menos, sin tabulador.
+            con_linea("root\tno\n", "root\tno\nroot\tsi\n"),
+            con_linea("root\tno\n", "root\tno\notra\tcosa\n"),
+            con_linea("root\tno\n", ""),
+            con_linea("hash\tsha256sum\n", ""),
+            con_linea("root\tno\n", "root no\n"),
+            // FIN: sin él, con algo detrás o con algo pegado.
+            buena.replacen("FIN\n", "", 1),
+            format!("{buena}root\tsi\n"),
+            format!("{buena}\n"),
+            buena.replacen("FIN\n", "FIN\t3\n", 1),
+            // Retornos de carro, bytes que no son UTF-8, y de más de 4 KiB.
+            buena.replace('\n', "\r\n"),
+            con_linea("root\tno", "root\tn\u{f3}"),
+            format!("{buena}{}", "x".repeat(MAX_SALIDA_PREPARAR)),
+        ];
+        for mala in &malas {
+            assert!(
+                leer_preparacion(mala.as_bytes()).is_err(),
+                "debía no valer: {mala:?}"
+            );
+        }
+        assert!(leer_preparacion(&[0xff, 0xfe, b'\n']).is_err());
+        // Cualquier corte de una buena (la conexión que cae a medias) no vale.
+        for corte in 0..buena.len() - 1 {
+            assert!(
+                leer_preparacion(&buena.as_bytes()[..corte]).is_err(),
+                "un corte en {corte} no vale"
+            );
+        }
+    }
+
+    #[test]
+    fn el_argumento_del_bloqueo_es_el_de_su_serde() {
+        for bloqueo in [Bloqueo::Setpriv, Bloqueo::Python3, Bloqueo::No] {
+            assert_eq!(
+                serde_json::to_string(&bloqueo).unwrap(),
+                format!("\"{}\"", argumento_de_bloqueo(bloqueo))
+            );
+        }
+    }
+
+    #[test]
+    fn la_orden_libre_lleva_plazo_bloqueo_y_orden_y_las_fotos_su_arranque() {
+        let argumentos = argumentos_de_script(
+            SUBORDEN_EJECUTAR_LIBRE,
+            &[
+                "1200".to_string(),
+                argumento_de_bloqueo(Bloqueo::Python3).to_string(),
+                "nohup sleep 999 &".to_string(),
+            ],
+            EntradaScript::Ninguna,
+        );
+        assert_eq!(argumentos[2], ARRANQUE);
+        assert_eq!(
+            argumentos[4..],
+            ["ejecutar_libre", "1200", "python3", "nohup sleep 999 &"]
+        );
+        // `foto_sudo` lleva la contraseña tras la marca: el arranque que no se
+        // la lleva con el script, y nada en la línea de órdenes.
+        let clave = Secreto::nuevo("clave-de-la-foto");
+        let argumentos =
+            argumentos_de_script(SUBORDEN_FOTO_SUDO, &[], EntradaScript::Clave(Some(&clave)));
+        assert_eq!(argumentos[2], ARRANQUE_CON_ENTRADA);
+        assert_eq!(argumentos[4..], ["foto_sudo"]);
+        let linea = magi_nucleo::terminal::tmux::linea_de_exec(&argumentos);
+        assert!(!linea.contains("clave-de-la-foto"), "{linea}");
+        // `foto` y `preparar_libre`, con el arranque de siempre.
+        let argumentos = argumentos_de_script(
+            SUBORDEN_FOTO,
+            &[Grupos::CIERRE.como_argumento().unwrap(), "-".to_string()],
+            EntradaScript::Ninguna,
+        );
+        assert_eq!(argumentos[2], ARRANQUE);
+        assert_eq!(argumentos[4..], ["foto", "ABCDF", "-"]);
+    }
+
+    #[test]
+    fn el_plazo_de_una_orden_libre_llega_a_veinte_minutos() {
+        assert_eq!(plazo_libre_en_segundos(Duration::from_secs(60)), 60);
+        assert_eq!(plazo_libre_en_segundos(Duration::from_millis(1500)), 2);
+        assert_eq!(plazo_libre_en_segundos(Duration::ZERO), 1);
+        assert_eq!(plazo_libre_en_segundos(Duration::from_secs(1140)), 1140);
+        assert_eq!(plazo_libre_en_segundos(Duration::from_secs(99_999)), 1200);
+    }
+
+    #[test]
+    fn una_orden_libre_vacia_con_nul_o_de_mas_de_16_kib_no_va_al_host() {
+        assert!(comprobar_orden_libre("id -u").is_ok());
+        assert!(comprobar_orden_libre(&"x".repeat(MAX_ORDEN_LIBRE)).is_ok());
+        for mala in [
+            String::new(),
+            "id\0-u".to_string(),
+            "x".repeat(MAX_ORDEN_LIBRE + 1),
+        ] {
+            let error = comprobar_orden_libre(&mala).unwrap_err();
+            assert_eq!(error.codigo, CodigoError::PeticionInvalida);
+            assert!(
+                error.mensaje.contains("No se ejecutó nada"),
+                "{}",
+                error.mensaje
+            );
+            assert_eq!(error.causa, None);
+        }
+    }
+
+    /// Informe §7.5: el bloqueo que ya no está es `fallo_remoto` con su texto y
+    /// la causa para el servidor, solo con el código y la marca, sola.
+    #[test]
+    fn el_bloqueo_perdido_solo_lo_es_con_su_codigo_y_su_marca() {
+        for bloqueo in [Bloqueo::Setpriv, Bloqueo::Python3] {
+            let error = bloqueo_perdido_del_script(bloqueo, Some(90), b"MAGI-BLOQUEO 90\n")
+                .expect("bloqueo perdido");
+            assert_eq!(error.codigo, CodigoError::FalloRemoto);
+            assert_eq!(error.mensaje, MENSAJE_BLOQUEO_PERDIDO);
+            assert_eq!(error.causa, Some(CausaError::BloqueoPerdido));
+            assert!(error.mensaje.contains("no se ejecutó nada"));
+            assert!(error.mensaje.contains("prepare otra vez la vía libre"));
+        }
+        // Sin bloqueo el script nunca la escribe: es la orden.
+        assert!(bloqueo_perdido_del_script(Bloqueo::No, Some(90), b"MAGI-BLOQUEO 90\n").is_none());
+        for (codigo, salida) in [
+            (Some(90), &b""[..]),
+            (Some(90), &b"MAGI-BLOQUEO 90\nY algo de la orden\n"[..]),
+            (Some(90), &b"error: MAGI-BLOQUEO 90\n"[..]),
+            (Some(90), &b"MAGI-BLOQUEO 91\n"[..]),
+            (Some(1), &b"MAGI-BLOQUEO 90\n"[..]),
+            (Some(0), &b"MAGI-BLOQUEO 90\n"[..]),
+            (None, &b"MAGI-BLOQUEO 90\n"[..]),
+        ] {
+            assert!(
+                bloqueo_perdido_del_script(Bloqueo::Setpriv, codigo, salida).is_none(),
+                "{codigo:?} {salida:?}"
+            );
+        }
+    }
+
+    fn captura_de(stdout: &[u8], stderr: &[u8], codigo: i32) -> Captura {
+        let mut captura = Captura::default();
+        captura.anadir(stdout, false);
+        captura.anadir(stderr, true);
+        captura.codigo = Some(codigo);
+        captura
+    }
+
+    /// Informe §5.1 (AC: `sudo -n id -u` con NOPASSWD y vía libre): la orden
+    /// falla y el resultado trae, fuera de las marcas, cómo pedir sudo.
+    #[test]
+    fn la_orden_que_el_bloqueo_paro_trae_la_linea_de_ayuda_fuera_de_las_marcas() {
+        let sudo = b"sudo: The \"no new privileges\" flag is set, which prevents sudo from \
+running as root.\n";
+        let captura = captura_de(b"", sudo, 1);
+        for bloqueo in [Bloqueo::Setpriv, Bloqueo::Python3] {
+            assert!(el_bloqueo_paro_la_orden(bloqueo, Some(1), &captura));
+        }
+        let respuesta = respuesta_de_orden_con(
+            &peticion(),
+            &captura,
+            Some(1),
+            Duration::from_millis(5),
+            true,
+        );
+        let ayuda = respuesta
+            .texto
+            .find(AYUDA_BLOQUEO)
+            .expect("la línea de ayuda");
+        let primer_bloque = respuesta.texto.find("⟦datos de").expect("un bloque");
+        assert!(ayuda < primer_bloque, "{}", respuesta.texto);
+        assert_eq!(respuesta.texto.matches(AYUDA_BLOQUEO).count(), 1);
+        for bloque in crate::agentes::salida::bloques_de_datos(&respuesta.texto) {
+            assert!(!bloque.cuerpo.contains("usa `ejecutar` con `sudo`"));
+        }
+        assert_eq!(respuesta.datos["aviso"], AYUDA_BLOQUEO);
+        assert_eq!(respuesta.datos["codigo"], 1);
+        assert!(AYUDA_BLOQUEO.contains("usa `ejecutar` con `sudo`"));
+        assert!(AYUDA_BLOQUEO.contains("la persona lo aprueba una vez para este host"));
+        // Sin ayuda, ni la línea ni `aviso` (las de siempre no cambian).
+        let sin = respuesta_de_orden(&peticion(), &captura, Some(1), Duration::ZERO);
+        assert!(!sin.texto.contains(AYUDA_BLOQUEO));
+        assert!(sin.datos.get("aviso").is_none());
+    }
+
+    #[test]
+    fn la_ayuda_solo_va_con_bloqueo_con_fallo_y_con_los_textos_del_bloqueo() {
+        for texto in [
+            &b"The \"no new privileges\" flag is set"[..],
+            b"prctl: NO_NEW_PRIVS ya puesto",
+            b"sudo: effective uid is not 0, is /usr/bin/sudo on a file system with nosuid?",
+            b"sudo: el uid efectivo no es 0",
+            b"pkexec must be setuid root",
+            b"doas: not installed setuid",
+        ] {
+            let en_error = captura_de(b"", texto, 1);
+            let en_salida = captura_de(texto, b"", 1);
+            assert!(el_bloqueo_paro_la_orden(
+                Bloqueo::Setpriv,
+                Some(1),
+                &en_error
+            ));
+            assert!(el_bloqueo_paro_la_orden(
+                Bloqueo::Python3,
+                Some(126),
+                &en_salida
+            ));
+            assert!(el_bloqueo_paro_la_orden(Bloqueo::Setpriv, None, &en_error));
+            // Sin bloqueo, o con la orden bien acabada, no.
+            assert!(!el_bloqueo_paro_la_orden(Bloqueo::No, Some(1), &en_error));
+            assert!(!el_bloqueo_paro_la_orden(
+                Bloqueo::Setpriv,
+                Some(0),
+                &en_error
+            ));
+        }
+        let otra = captura_de(b"Permission denied\n", b"sudo: a password is required\n", 1);
+        assert!(!el_bloqueo_paro_la_orden(Bloqueo::Setpriv, Some(1), &otra));
+    }
+
+    #[test]
+    fn la_clave_rechazada_lleva_su_causa_y_los_demas_codigos_no() {
+        let error = error_de_sudo(SALIDA_CLAVE_RECHAZADA);
+        assert_eq!(error.causa, Some(CausaError::ClaveRechazada));
+        assert_eq!(error.codigo, CodigoError::FalloRemoto);
+        for codigo in [
+            SALIDA_NECESITA_SUDO,
+            SALIDA_SIN_PERMISO,
+            SALIDA_SIN_HERRAMIENTA,
+            SALIDA_SUDO_FALLO,
+            SALIDA_SUDO_NO_COMPARTE,
+            SALIDA_PLAZO,
+            SALIDA_SIN_SCRIPT,
+            SALIDA_BLOQUEO_PERDIDO,
+            1,
+        ] {
+            assert_eq!(error_de_sudo(codigo).causa, None, "{codigo}");
+        }
+    }
+
+    /// Lo que se le pide a la salida de preparar o de una foto antes de leerla:
+    /// 0 y entera. Un canal sin código es una caída, nunca «terminada».
+    #[test]
+    fn la_salida_de_la_via_libre_solo_vale_con_0_y_entera() {
+        assert!(exigir_salida_completa(&captura_de(b"x", b"", 0), "La foto").is_ok());
+        let sin_codigo = Captura::default();
+        assert_eq!(
+            exigir_salida_completa(&sin_codigo, "La foto")
+                .unwrap_err()
+                .codigo,
+            CodigoError::HostInalcanzable
+        );
+        let sin_script = captura_de(b"", b"", SALIDA_SIN_SCRIPT);
+        assert_eq!(
+            exigir_salida_completa(&sin_script, "La foto")
+                .unwrap_err()
+                .mensaje,
+            MENSAJE_SIN_SCRIPT
+        );
+        let otro =
+            exigir_salida_completa(&captura_de(b"", b"basura del host", 3), "La foto").unwrap_err();
+        assert_eq!(otro.codigo, CodigoError::FalloRemoto);
+        assert!(otro.mensaje.contains("salió con 3"), "{}", otro.mensaje);
+        assert!(!otro.mensaje.contains("basura"));
+        let mut grande = captura_de(b"x", b"", 0);
+        grande.descartados_stdout = 1;
+        assert!(exigir_salida_completa(&grande, "La foto").is_err());
+        let mut cortada = captura_de(b"x", b"", 0);
+        cortada.cortada = true;
+        assert!(exigir_salida_completa(&cortada, "La foto").is_err());
+    }
+
+    #[test]
+    fn una_foto_que_no_vale_es_fallo_remoto_sin_nada_del_host() {
+        for error in [
+            ErrorFoto::DemasiadoGrande,
+            ErrorFoto::Incompleta,
+            ErrorFoto::Invalida(7),
+        ] {
+            let error = error_de_foto(error);
+            assert_eq!(error.codigo, CodigoError::FalloRemoto);
+            assert!(
+                error.mensaje.contains("no se da por buena"),
+                "{}",
+                error.mensaje
+            );
+        }
+        assert!(error_de_foto(ErrorFoto::Invalida(7))
+            .mensaje
+            .contains("línea 7"));
     }
 }
