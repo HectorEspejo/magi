@@ -686,6 +686,90 @@ fn la_paleta_configura_un_agente_y_da_un_modo() {
     );
 }
 
+/// Ítem 88: la paleta ofrece el panel de agentes del host de la pestaña (si
+/// hay una de terminal; la paleta no se abre en la Sesión, donde `Ctrl+P` va al
+/// remoto) y terminar cada vía libre vigente, con sus destinos.
+#[test]
+fn la_paleta_ofrece_el_panel_de_agentes_y_terminar_la_via_libre() {
+    let mut prueba = Prueba::con_tamano(100, 30);
+    // Sin pestaña no hay panel que abrir, ni vías libres que terminar.
+    prueba.tecla_con(KeyCode::Char('p'), KeyModifiers::CONTROL);
+    let etiquetas = etiquetas_de_la_paleta(&prueba);
+    assert!(
+        !etiquetas
+            .iter()
+            .any(|etiqueta| etiqueta.contains("panel de agentes")
+                || etiqueta.contains("terminar la vía libre")),
+        "{etiquetas:?}"
+    );
+    prueba.tecla(KeyCode::Esc);
+    // Con una pestaña de terminal y una vía libre (y un modo que no es libre).
+    prueba.servidor(bienvenida(Vec::new(), vec![sesion(1, "web-01")]));
+    prueba.tecla(KeyCode::F(3));
+    prueba.tecla(KeyCode::Enter);
+    assert_eq!(prueba.app.vista, Vista::Sesion);
+    prueba.tecla_con(KeyCode::Char(']'), KeyModifiers::CONTROL);
+    prueba.tecla(KeyCode::Char('q'));
+    assert_ne!(prueba.app.vista, Vista::Sesion);
+    let libre = prueba.dar(
+        ModoAgente::Libre,
+        &[
+            DestinoModo::Host(prueba.sembrado.web01),
+            DestinoModo::Host(prueba.sembrado.db01),
+        ],
+        60,
+    );
+    prueba.dar(
+        ModoAgente::Mirar,
+        &[DestinoModo::Grupo(prueba.sembrado.produccion)],
+        60,
+    );
+    prueba.tecla_con(KeyCode::Char('p'), KeyModifiers::CONTROL);
+    let etiquetas = etiquetas_de_la_paleta(&prueba);
+    assert!(
+        etiquetas.contains(&"panel de agentes del host (^] k)".to_string()),
+        "{etiquetas:?}"
+    );
+    let terminar: Vec<&String> = etiquetas
+        .iter()
+        .filter(|etiqueta| etiqueta.starts_with("terminar la vía libre"))
+        .collect();
+    assert_eq!(
+        terminar,
+        vec!["terminar la vía libre · web-01, db-01"],
+        "solo las vías libres vigentes"
+    );
+    let acciones: Vec<&magi::app::AccionPaleta> = prueba
+        .app
+        .paleta
+        .as_ref()
+        .expect("paleta")
+        .entradas
+        .iter()
+        .map(|entrada| &entrada.accion)
+        .collect();
+    assert!(acciones
+        .iter()
+        .any(|accion| matches!(accion, magi::app::AccionPaleta::PanelAgentes)));
+    assert!(acciones.iter().any(|accion| matches!(
+        accion,
+        magi::app::AccionPaleta::TerminarViaLibre(id) if *id == libre
+    )));
+}
+
+/// Las etiquetas de todas las entradas de la paleta abierta.
+fn etiquetas_de_la_paleta(prueba: &Prueba) -> Vec<String> {
+    prueba
+        .app
+        .paleta
+        .as_ref()
+        .expect("paleta abierta")
+        .entradas
+        .iter()
+        .map(|entrada| entrada.etiqueta.clone())
+        .collect()
+}
+
 #[test]
 fn prefijo_a_abre_la_vista_desde_una_sesion_y_q_vuelve_a_ella() {
     let mut prueba = Prueba::nueva();
@@ -862,15 +946,28 @@ fn en_la_sesion_la_barra_dice_el_agente_y_el_host_de_la_primera() {
     prueba.tecla(KeyCode::F(3));
     prueba.tecla(KeyCode::Enter);
     assert_eq!(prueba.app.vista, Vista::Sesion);
+    // La primera es del host de la pestaña: su clase y `prefijo k`, que abre
+    // su panel (Fase 18b, ítems 72 y 87); nunca la orden.
     let barra = prueba.barra();
     assert!(
-        barra.contains("⚠ 2 peticiones de agentes · claude en web-01 · F11"),
+        barra.contains("⚠ 2 peticiones · claude pide una orden en web-01 · ^] k"),
         "{barra}"
     );
     assert!(
         !barra.contains("rm -rf") && !barra.contains("reboot"),
         "{barra}"
     );
+    // La de un host que no se ve en ningún panel: `prefijo a` (en la Sesión,
+    // F11 va al remoto).
+    let mut otra = peticion(2, "opencode", "db-01", "ejecutar", "reboot");
+    otra.host_id = prueba.sembrado.db01;
+    prueba.servidor(MensajeServidor::PeticionesAgente { lista: vec![otra] });
+    let barra = prueba.barra();
+    assert!(
+        barra.contains("⚠ 1 petición de agentes · opencode en db-01 · ^] a"),
+        "{barra}"
+    );
+    assert!(!barra.contains("reboot"), "{barra}");
 }
 
 #[test]
@@ -3950,10 +4047,22 @@ fn a_cinco_minutos_del_final_la_barra_avisa_con_la_tecla_que_vale_ahi() {
         "{barra}"
     );
     assert!(barra.ends_with("LIBRE 4m"), "{barra}");
-    // En la Sesión, F11 es del remoto: la tecla es `prefijo a`.
+    // En la Sesión, F11 es del remoto (ítem 87): para el host de la pestaña,
+    // `prefijo k` (su panel de agentes, que no tiene `r`)…
     en_sesion(&mut prueba);
     prueba.servidor(MensajeServidor::LibreAgentes {
         lista: vec![libre_que_acaba(7, web, "web-01", 4)],
+    });
+    let barra = prueba.barra();
+    assert!(
+        barra.contains("⚠ la vía libre de web-01 acaba en 4 min · ^] k"),
+        "{barra}"
+    );
+    assert!(!barra.contains("renueva"), "{barra}");
+    // … y para los demás, `prefijo a` (la vista Agentes) y su `r`.
+    let db = prueba.sembrado.db01;
+    prueba.servidor(MensajeServidor::LibreAgentes {
+        lista: vec![libre_que_acaba(8, db, "db-01", 4)],
     });
     assert!(
         prueba
@@ -4174,10 +4283,12 @@ fn en_la_sesion_el_resumen_no_se_abre_solo_y_la_barra_lo_dice() {
         prueba.app.dialogo.is_none(),
         "nada se abre sobre el terminal"
     );
+    // web-01 es el host de la pestaña: `prefijo k` abre su panel, que lo
+    // enseña (ítem 87).
     let barra = prueba.barra();
     assert!(
         barra.contains(
-            "vía libre acabada en web-01, db-01, app-01 · ⚠ 2 cambios, 1 proceso sigue · ^] a"
+            "vía libre acabada en web-01, db-01, app-01 · ⚠ 2 cambios, 1 proceso sigue · ^] k"
         ),
         "{barra}"
     );
@@ -4251,9 +4362,10 @@ fn un_resumen_abierto_vuelve_a_la_espera_cuando_la_ventana_pasa_a_la_sesion() {
     // Sin el mensaje de la sesión abierta, la barra lo dice.
     prueba.app.mensaje = None;
     prueba.servidor(MensajeServidor::PeticionesAgente { lista: Vec::new() });
+    // Los dos llevan web-01, el host de la pestaña: `prefijo k` (ítem 87).
     let barra = prueba.barra();
     assert!(
-        barra.contains("2 vías libres acabadas") && barra.contains("^] a"),
+        barra.contains("2 vías libres acabadas") && barra.contains("^] k"),
         "{barra}"
     );
     // Lo que se teclea va al shell.
@@ -4303,7 +4415,7 @@ fn un_resumen_apilado_tampoco_vuelve_encima_del_terminal() {
     assert_eq!(prueba.app.agentes.resumenes.pendientes.len(), 1);
     prueba.app.mensaje = None;
     prueba.servidor(MensajeServidor::PeticionesAgente { lista: Vec::new() });
-    assert!(prueba.barra().contains("^] a"), "{}", prueba.barra());
+    assert!(prueba.barra().contains("^] k"), "{}", prueba.barra());
 }
 
 #[test]

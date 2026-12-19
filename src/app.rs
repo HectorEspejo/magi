@@ -7781,10 +7781,44 @@ impl App {
             categoria: "agentes",
             accion: AccionPaleta::DarModoAgentes,
         });
-        // CONTRATO-S3-P3: «panel de agentes del host (^] k)» en la Sesión con
-        // una pestaña de terminal (`AccionPaleta::PanelAgentes`) y «terminar la
-        // vía libre · <destinos>» por cada modo libre vigente
-        // (`AccionPaleta::TerminarViaLibre`).
+        // El panel de agentes del host de la pestaña (`prefijo k`, Fase 18b,
+        // §6.2), si el panel enfocado de la Sesión tiene una pestaña de
+        // terminal (los escritorios no tienen agentes). La paleta no se abre
+        // en la Sesión (allí `Ctrl+P` va al remoto): se ofrece desde las demás
+        // vistas mientras haya esa pestaña.
+        if self
+            .pestana_enfocada()
+            .is_some_and(|pestana| pestana.escritorio_id.is_none())
+        {
+            entradas.push(EntradaPaleta {
+                etiqueta: format!(
+                    "panel de agentes del host ({} k)",
+                    crate::ui::disposicion::prefijo_corto(&self.config.prefijo_escape)
+                ),
+                categoria: "agentes",
+                accion: AccionPaleta::PanelAgentes,
+            });
+        }
+        // Terminar la vía libre (Fase 18b, §4.6): una por modo libre vigente,
+        // con sus destinos. Los modos se leen del almacén: fuera de la vista
+        // Agentes, `agentes.modos` puede no estar al día. Si no se pueden
+        // leer, la paleta sale sin ellas.
+        let libres = self
+            .almacen
+            .modos_vigentes_agentes()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|modo| modo.modo == crate::almacen::agentes::ModoAgente::Libre);
+        for modo in libres {
+            entradas.push(EntradaPaleta {
+                etiqueta: format!(
+                    "terminar la vía libre · {}",
+                    agentes::texto_de_destinos(&modo.destinos, &self.hosts, &self.grupos)
+                ),
+                categoria: "agentes",
+                accion: AccionPaleta::TerminarViaLibre(modo.id),
+            });
+        }
         entradas.push(EntradaPaleta {
             etiqueta: "ir a identidades".to_string(),
             categoria: "acción",
@@ -8034,7 +8068,15 @@ impl App {
                     }
                     Some(AccionPaleta::PanelAgentes) => {
                         self.paleta = None;
-                        self.abrir_panel_agentes();
+                        // La paleta nunca se abre en la Sesión (Ctrl+P va al
+                        // remoto): primero a la Sesión, y el panel, si se llegó
+                        // (una ficha con cambios pregunta antes de salir).
+                        if self.vista != Vista::Sesion {
+                            self.ir_a_vista(Vista::Sesion);
+                        }
+                        if self.vista == Vista::Sesion && self.dialogo.is_none() {
+                            self.abrir_panel_agentes();
+                        }
                     }
                     Some(AccionPaleta::TerminarViaLibre(modo_id)) => {
                         let modo_id = *modo_id;
@@ -10034,6 +10076,9 @@ impl App {
         };
         if self.deliberacion.is_some() {
             self.tecla_deliberacion(tecla);
+            // Si la deliberación salió del panel de agentes de la pestaña y
+            // acaba de cerrarse, el panel vuelve en el mismo paso.
+            self.desaparcar_panel_agentes();
             return;
         }
         if self.vista == Vista::Sesion {

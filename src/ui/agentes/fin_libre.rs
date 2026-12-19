@@ -14,7 +14,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
 use crate::agentes::foto::{Aspectos, ClaseCambio, Grupo};
-use crate::agentes::peticiones::{Comprobacion, MotivoFin, ResumenHostLibre};
+use crate::agentes::peticiones::{Comprobacion, MotivoFin, ResumenHostLibre, ResumenLibre};
 use crate::app::agentes::fin_libre::{self, Fila, FilaFin, VistaFin};
 use crate::app::agentes::texto_de_fecha;
 use crate::tema::Tema;
@@ -206,14 +206,14 @@ fn linea_de(
 }
 
 /// La cabecera de un host: su nombre (en rojo si algo cambió o sigue vivo) y,
-/// detrás, lo que hizo y lo que se comprobó. Si cabe en un renglón de
-/// `ancho_texto`, con el nombre en su columna; si no, seguido («web-01 · 14
-/// órdenes · …»), para que la hoja lo parta entre palabras y no deje el nombre
-/// solo en su renglón (parte antes por los espacios dobles).
-// CONTRATO-S3-P2: `linea_de_host` y `linea_de_detalle` pasan a `pub(crate)` para
-// pintar el FIN del host en el panel de agentes de la pestaña.
-fn linea_de_host(
-    vista: &VistaFin,
+/// detrás, lo que hizo y lo que se comprobó (`reintentando`: se está
+/// comprobando otra vez con `r`). Si cabe en un renglón de `ancho_texto`, con
+/// el nombre en su columna; si no, seguido («web-01 · 14 órdenes · …»), para
+/// que la hoja lo parta entre palabras y no deje el nombre solo en su renglón
+/// (parte antes por los espacios dobles). La usan también el panel de agentes
+/// de la pestaña (`ui::agentes_panel`).
+pub(crate) fn linea_de_host(
+    reintentando: bool,
     host: &ResumenHostLibre,
     elegida: bool,
     ancho_nombre: usize,
@@ -244,11 +244,7 @@ fn linea_de_host(
             normal,
         ));
     }
-    let (comprobado, color) = texto_de_comprobacion(
-        host,
-        vista.comprobando_otra_vez(host.host_id, Instant::now()),
-        tema,
-    );
+    let (comprobado, color) = texto_de_comprobacion(host, reintentando, tema);
     trozos.push((sanear_linea(&comprobado, ascii), Style::default().fg(color)));
     // Lo que sigue vivo se dice también arriba si no hubo cambios.
     let procesos = fin_libre::procesos_de(host);
@@ -274,8 +270,14 @@ fn linea_de_host(
     linea_de(elegida, 0, trozos, tema)
 }
 
-/// Una fila de detalle de un host (todo lo que no es su cabecera).
-fn linea_de_detalle(fila: &Fila, elegida: bool, sangria: usize, tema: &Tema) -> Line<'static> {
+/// Una fila de detalle de un host (todo lo que no es su cabecera). La usa
+/// también el panel de agentes de la pestaña.
+pub(crate) fn linea_de_detalle(
+    fila: &Fila,
+    elegida: bool,
+    sangria: usize,
+    tema: &Tema,
+) -> Line<'static> {
     let ascii = tema.ascii;
     let rojo = Style::default().fg(tema.paleta.critico);
     let normal = Style::default().fg(tema.paleta.texto);
@@ -364,6 +366,19 @@ fn linea_de_detalle(fila: &Fila, elegida: bool, sangria: usize, tema: &Tema) -> 
     linea_de(elegida, sangria, trozos, tema)
 }
 
+/// «caducó · de 13:20 a 14:20»: por qué acabó una vía libre y cuándo (la
+/// primera línea de la hoja y, en el panel de la pestaña, lo que acompaña al
+/// título de FIN).
+pub(crate) fn motivo_y_horas(resumen: &ResumenLibre, tema: &Tema) -> String {
+    format!(
+        "{} {} de {} a {}",
+        texto_del_motivo(resumen.motivo),
+        tema.glifos.punto_medio,
+        hora(resumen.desde_epoca),
+        hora(resumen.hasta_epoca)
+    )
+}
+
 /// La hoja de FIN DE LA VÍA LIBRE; `ancho_texto` es el de su cuerpo.
 pub(super) fn hoja_fin(vista: &VistaFin, estrecho: bool, ancho_texto: usize, tema: &Tema) -> Hoja {
     let ascii = tema.ascii;
@@ -378,13 +393,7 @@ pub(super) fn hoja_fin(vista: &VistaFin, estrecho: bool, ancho_texto: usize, tem
         )
     };
     let mut cuerpo = vec![Line::from(Span::styled(
-        format!(
-            "{} {} de {} a {}",
-            texto_del_motivo(resumen.motivo),
-            tema.glifos.punto_medio,
-            hora(resumen.desde_epoca),
-            hora(resumen.hasta_epoca)
-        ),
+        motivo_y_horas(resumen, tema),
         Style::default().fg(tema.paleta.inactivo),
     ))];
     if resumen.hosts.is_empty() {
@@ -414,7 +423,14 @@ pub(super) fn hoja_fin(vista: &VistaFin, estrecho: bool, ancho_texto: usize, tem
             continue;
         };
         cuerpo.push(match fila {
-            Fila::Host => linea_de_host(vista, datos, elegida, ancho_nombre, ancho_texto, tema),
+            Fila::Host => linea_de_host(
+                vista.comprobando_otra_vez(datos.host_id, Instant::now()),
+                datos,
+                elegida,
+                ancho_nombre,
+                ancho_texto,
+                tema,
+            ),
             otra => linea_de_detalle(otra, elegida, sangria, tema),
         });
     }

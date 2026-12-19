@@ -9,10 +9,16 @@
 //!   nunca tapa lo que se está usando ni le quita teclas, y mientras espera lo
 //!   dice la barra. De uno en uno: el siguiente, al cerrar este. En la Sesión
 //!   no se abre solo (T164): espera, la barra lo dice («vía libre acabada en
-//!   web-01 · ⚠ 2 cambios · ^] a») y sale en cuanto la ventana deja la Sesión;
-//!   si ya estaba abierto y la ventana pasa a la Sesión por cualquier camino
-//!   (una pestaña que llega sola, `F3`, la paleta), vuelve a la espera, el
-//!   primero. Como llega sin que nadie lo pida, durante [`GUARDA_AL_SALIR`]
+//!   web-01 · ⚠ 2 cambios · ^] k» para el host del panel de agentes de la
+//!   pestaña, que lo enseña, y «^] a» para los demás) y sale en cuanto la
+//!   ventana deja la Sesión; si ya estaba abierto y la ventana pasa a la Sesión
+//!   por cualquier camino (una pestaña que llega sola, `F3`, la paleta), vuelve
+//!   a la espera, el primero. Lo visto en el panel de agentes de la pestaña
+//!   cuenta como visto (`vistos_en_panel`, al cerrarlo): la barra deja de
+//!   decir esos hosts y un resumen con todos vistos se olvida (sigue en
+//!   REGISTRO) y ya no sale fuera de la Sesión; si llega otra vez lo de un host
+//!   visto (la respuesta de un `r`), vuelve a contar como no visto. Como llega
+//!   sin que nadie lo pida, durante [`GUARDA_AL_SALIR`]
 //!   desde que se ve no hace caso de `↵`, `r`, `Esc` ni `q`: lo que se
 //!   tecleaba para otra cosa (un `↵`, el `Esc` que cerraba un diálogo, la `q`
 //!   de un filtro) no abre Archivos ni lo cierra sin verlo. Las flechas
@@ -348,6 +354,11 @@ pub struct VistaFin {
     pub reintentando: HashMap<i64, Instant>,
     /// Hasta cuándo no se hace caso de `↵`, `r`, `Esc` ni `q` (salió solo).
     pub ignorar_hasta: Option<Instant>,
+    /// Los hosts que ya se vieron en el panel de agentes mientras esperaba
+    /// (`ResumenPendiente::vistos_en_panel`), guardados mientras se enseña
+    /// como diálogo: si vuelve a la espera (la ventana pasa a la Sesión, o se
+    /// va a Archivos desde él), los conserva.
+    vistos_en_panel: HashSet<i64>,
 }
 
 impl VistaFin {
@@ -361,6 +372,17 @@ impl VistaFin {
             cursor: 0,
             reintentando: HashMap::new(),
             ignorar_hasta: None,
+            vistos_en_panel: HashSet::new(),
+        }
+    }
+
+    /// Vuelve a la espera, con lo que ya se vio de él en el panel.
+    fn a_la_espera(mut self, fuera_de: Option<Vista>) -> ResumenPendiente {
+        let vistos_en_panel = std::mem::take(&mut self.vistos_en_panel);
+        ResumenPendiente {
+            vista: self,
+            fuera_de,
+            vistos_en_panel,
         }
     }
 
@@ -415,6 +437,8 @@ impl VistaFin {
         let anclado = self.host_actual().map(|host| host.host_id);
         for host in otro.hosts {
             self.reintentando.remove(&host.host_id);
+            // Lo que llega de un host es nuevo: no está visto en el panel.
+            self.vistos_en_panel.remove(&host.host_id);
             match self
                 .resumen
                 .hosts
@@ -542,6 +566,25 @@ pub struct ResumenPendiente {
     pub vistos_en_panel: HashSet<i64>,
 }
 
+impl ResumenPendiente {
+    /// Los hosts del resumen que no se han visto en el panel de agentes.
+    pub fn hosts_sin_ver(&self) -> impl Iterator<Item = &ResumenHostLibre> {
+        self.vista
+            .resumen
+            .hosts
+            .iter()
+            .filter(|host| !self.vistos_en_panel.contains(&host.host_id))
+    }
+
+    /// ¿Se vieron ya en el panel todos sus hosts? Entonces no se dice ni sale:
+    /// se olvida (sigue en REGISTRO, como al cerrarlo). Uno sin hosts no
+    /// cuenta como visto.
+    #[must_use]
+    pub fn visto_entero_en_panel(&self) -> bool {
+        !self.vistos_en_panel.is_empty() && self.hosts_sin_ver().next().is_none()
+    }
+}
+
 /// Lo que la ventana guarda de los resúmenes: los que esperan a salir y los ya
 /// vistos.
 #[derive(Debug, Default)]
@@ -552,11 +595,41 @@ pub struct ResumenesLibres {
 
 impl ResumenesLibres {
     /// Al cerrar el panel de agentes de la pestaña: los resúmenes que esperan
-    /// apuntan que su parte de ese host ya se vio allí.
-    pub fn marcar_vistos_en_panel(&mut self, _host_id: i64) {
-        // CONTRATO-S3-P3: apuntar el host en `vistos_en_panel` de cada
-        // pendiente que lo lleva; la barra de la Sesión deja de decirlo y un
-        // pendiente con todos sus hosts vistos no vuelve a salir.
+    /// apuntan que su parte de ese host ya se vio allí (la barra de la Sesión
+    /// deja de decirla), y los que quedan con todos sus hosts vistos se olvidan
+    /// (siguen en REGISTRO): no vuelven a salir fuera de la Sesión.
+    pub fn marcar_vistos_en_panel(&mut self, host_id: i64) {
+        for pendiente in &mut self.pendientes {
+            if pendiente
+                .vista
+                .resumen
+                .hosts
+                .iter()
+                .any(|host| host.host_id == host_id)
+            {
+                pendiente.vistos_en_panel.insert(host_id);
+            }
+        }
+        self.olvidar_vistos_en_panel();
+    }
+
+    /// Olvida los que esperan con todos sus hosts vistos en el panel.
+    fn olvidar_vistos_en_panel(&mut self) {
+        self.pendientes
+            .retain(|pendiente| !pendiente.visto_entero_en_panel());
+    }
+
+    /// Lo que llega otra vez de unos hosts de un modo (la respuesta de un `r`,
+    /// o un resumen que llega tarde) es nuevo: deja de contar como visto en el
+    /// panel.
+    fn olvidar_lo_visto_de(&mut self, modo_id: i64, hosts: &HashSet<i64>) {
+        for pendiente in &mut self.pendientes {
+            if pendiente.vista.resumen.modo_id == modo_id {
+                pendiente
+                    .vistos_en_panel
+                    .retain(|host_id| !hosts.contains(host_id));
+            }
+        }
     }
 
     /// ¿Se vio ya este resumen (mismo modo y misma hora de armado)? Si no, lo
@@ -625,6 +698,9 @@ impl App {
         let hosts: HashSet<i64> = resumen.hosts.iter().map(|host| host.host_id).collect();
         self.agentes.retirar_reintentos(&hosts);
         let modo_id = resumen.modo_id;
+        // Lo nuevo de esos hosts no se ha visto en el panel (en uno abierto
+        // como diálogo, lo hace `VistaFin::unir`).
+        self.agentes.resumenes.olvidar_lo_visto_de(modo_id, &hosts);
         if let Some(vista) = self
             .vistas_fin_mut()
             .into_iter()
@@ -665,12 +741,15 @@ impl App {
     /// Saca el primer resumen que espera, si se puede: nunca en la Sesión
     /// (T164; allí lo dice la barra), ni en la vista de la que espera salir,
     /// ni encima de algo abierto. Los demás, al cerrar este. En la Sesión,
-    /// además, los que estaban abiertos vuelven a la espera.
+    /// además, los que estaban abiertos vuelven a la espera. Los que se vieron
+    /// enteros en el panel de agentes se olvidan: no salen.
     pub(crate) fn mostrar_resumenes_pendientes(&mut self) {
         if self.vista == Vista::Sesion {
             self.devolver_fin_a_la_espera();
+            self.agentes.resumenes.olvidar_vistos_en_panel();
             return;
         }
+        self.agentes.resumenes.olvidar_vistos_en_panel();
         if self.agentes.resumenes.pendientes.is_empty() || self.algo_abierto_encima() {
             return;
         }
@@ -688,6 +767,9 @@ impl App {
             return;
         };
         let mut vista = pendiente.vista;
+        // Se enseña entero; lo visto en el panel se guarda por si vuelve a la
+        // espera.
+        vista.vistos_en_panel = pendiente.vistos_en_panel;
         vista.visto_en(Instant::now());
         self.dialogo = Some(Dialogo::Agentes(Box::new(DialogoAgentes::Fin(vista))));
         self.desplazamiento_modal = 0;
@@ -697,7 +779,9 @@ impl App {
     /// La ventana pasó a la Sesión con un resumen abierto (arriba o debajo de
     /// otro diálogo): no se queda pintado sobre el terminal ni se lleva sus
     /// teclas (T164). Vuelve a la espera, el primero y en el orden en que se
-    /// veían, y la barra lo dice con la tecla que lleva fuera («^] a»).
+    /// veían, con lo que ya se vio de él en el panel, y la barra lo dice con
+    /// la tecla que lo enseña («^] k» para el host de la pestaña, «^] a» para
+    /// los demás).
     fn devolver_fin_a_la_espera(&mut self) {
         let es_fin = |dialogo: &Dialogo| matches!(dialogo, Dialogo::Agentes(agentes) if matches!(**agentes, DialogoAgentes::Fin(_)));
         let arriba = self.dialogo.as_ref().is_some_and(es_fin);
@@ -729,14 +813,9 @@ impl App {
         self.pila_dialogos = quedan;
         devueltos.extend(apilados.into_iter().rev());
         for vista in devueltos.into_iter().rev() {
-            self.agentes.resumenes.guardar(
-                ResumenPendiente {
-                    vista,
-                    fuera_de: None,
-                    vistos_en_panel: HashSet::new(),
-                },
-                true,
-            );
+            self.agentes
+                .resumenes
+                .guardar(vista.a_la_espera(None), true);
         }
         if arriba {
             // Vuelve lo que hubiera debajo (una pregunta de la propia sesión).
@@ -804,14 +883,9 @@ impl App {
                         .is_some_and(|archivos| archivos.host_id == host_id);
                 if abierto {
                     // Vuelve, donde estaba, al salir de Archivos.
-                    self.agentes.resumenes.guardar(
-                        ResumenPendiente {
-                            vista,
-                            fuera_de: Some(Vista::Archivos),
-                            vistos_en_panel: HashSet::new(),
-                        },
-                        true,
-                    );
+                    self.agentes
+                        .resumenes
+                        .guardar(vista.a_la_espera(Some(Vista::Archivos)), true);
                 } else {
                     // No se pudo abrir (la barra dice por qué): sigue a la vista.
                     self.reabrir_fin(vista);
@@ -1141,6 +1215,76 @@ mod pruebas {
         assert_eq!(vista.resumen.agentes, ["claude", "cli"]);
         assert_eq!(vista.host_actual().map(|host| host.host_id), Some(2));
         assert!(vista.en_rojo());
+    }
+
+    fn pendiente(modo_id: i64, hosts: &[(i64, &str)]) -> ResumenPendiente {
+        let hosts = hosts
+            .iter()
+            .map(|(host_id, nombre)| host(*host_id, nombre, Comprobacion::SinCambios))
+            .collect();
+        let mut resumen = resumen(hosts, modo_id);
+        resumen.modo_id = modo_id;
+        ResumenPendiente {
+            vista: VistaFin::nueva(resumen),
+            fuera_de: None,
+            vistos_en_panel: HashSet::new(),
+        }
+    }
+
+    fn sin_ver(pendiente: &ResumenPendiente) -> Vec<i64> {
+        pendiente.hosts_sin_ver().map(|host| host.host_id).collect()
+    }
+
+    /// Decisión 2 del orquestador (Sprint 3): lo visto en el panel de agentes
+    /// de la pestaña cuenta como visto; uno con todos sus hosts vistos se
+    /// olvida (sigue en REGISTRO) y no vuelve a salir.
+    #[test]
+    fn lo_visto_en_el_panel_se_apunta_y_un_resumen_visto_entero_se_olvida() {
+        let mut resumenes = ResumenesLibres::default();
+        resumenes.guardar(pendiente(7, &[(1, "web-01"), (2, "db-01")]), false);
+        resumenes.guardar(pendiente(8, &[(1, "web-01")]), false);
+        resumenes.guardar(pendiente(9, &[(3, "app-01")]), false);
+        assert!(!resumenes.pendientes[0].visto_entero_en_panel());
+        resumenes.marcar_vistos_en_panel(1);
+        // El 8 solo tenía web-01: se olvida. El 7 sigue, con db-01 sin ver; el
+        // 9 no lleva web-01 y no apunta nada.
+        let modos: Vec<i64> = resumenes
+            .pendientes
+            .iter()
+            .map(|pendiente| pendiente.vista.resumen.modo_id)
+            .collect();
+        assert_eq!(modos, vec![7, 9]);
+        assert_eq!(sin_ver(&resumenes.pendientes[0]), vec![2]);
+        assert!(resumenes.pendientes[1].vistos_en_panel.is_empty());
+        // Lo que vuelve a llegar de web-01 es nuevo: deja de estar visto.
+        resumenes.olvidar_lo_visto_de(7, &HashSet::from([1]));
+        assert_eq!(sin_ver(&resumenes.pendientes[0]), vec![1, 2]);
+        resumenes.marcar_vistos_en_panel(1);
+        resumenes.marcar_vistos_en_panel(2);
+        assert_eq!(resumenes.pendientes.len(), 1);
+        assert_eq!(resumenes.pendientes[0].vista.resumen.modo_id, 9);
+        // Uno sin hosts no cuenta como visto entero.
+        let vacio = pendiente(10, &[]);
+        assert!(!vacio.visto_entero_en_panel());
+    }
+
+    /// Lo visto en el panel viaja con el resumen mientras se enseña como
+    /// diálogo: si vuelve a la espera lo conserva, y lo que llega de nuevo de
+    /// un host (`unir`) deja de estar visto.
+    #[test]
+    fn lo_visto_en_el_panel_se_conserva_al_volver_a_la_espera() {
+        let mut espera = pendiente(7, &[(1, "web-01"), (2, "db-01")]);
+        espera.vistos_en_panel.insert(1);
+        let mut vista = espera.vista;
+        vista.vistos_en_panel = espera.vistos_en_panel;
+        let vuelta = vista.clone().a_la_espera(Some(Vista::Archivos));
+        assert_eq!(vuelta.fuera_de, Some(Vista::Archivos));
+        assert_eq!(sin_ver(&vuelta), vec![2]);
+        let mut otro = resumen(vec![host(1, "web-01", Comprobacion::ConCambios)], 99);
+        otro.modo_id = 7;
+        vista.unir(otro);
+        let vuelta = vista.a_la_espera(None);
+        assert_eq!(sin_ver(&vuelta), vec![1, 2]);
     }
 
     #[test]

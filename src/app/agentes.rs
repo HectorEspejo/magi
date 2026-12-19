@@ -404,6 +404,16 @@ pub struct EstadoAgentes {
     /// Los resúmenes de las vías libres que acaban (FIN DE LA VÍA LIBRE) que
     /// esperan a salir (en la Sesión, la barra los dice) y los ya vistos.
     pub resumenes: fin_libre::ResumenesLibres,
+    /// El panel de agentes de la pestaña mientras una deliberación MAGI que
+    /// salió de él está abierta (Fase 18b, §4.4): ni arriba (se pintaría encima
+    /// de la deliberación y se llevaría sus teclas) ni en la pila (volvería al
+    /// cerrarse un diálogo de encima, como el `v` de la deliberación). Vuelve
+    /// cuando la deliberación termina. Nunca tiene petición elegida.
+    pub panel_aparcado: Option<Box<crate::app::agentes_panel::PanelAgentes>>,
+    /// Los hosts con verificaciones previas activas de la última relectura
+    /// (`recargar_agentes`): con ellos, *libre* cuenta como *con aprobación*
+    /// en la cabecera del panel de la pestaña.
+    pub hosts_con_verificaciones: HashSet<i64>,
 }
 
 impl Default for EstadoAgentes {
@@ -436,6 +446,8 @@ impl Default for EstadoAgentes {
             siguiente_libre: RANGO_LIBRE,
             pedidos_libres: HashMap::new(),
             resumenes: fin_libre::ResumenesLibres::default(),
+            panel_aparcado: None,
+            hosts_con_verificaciones: HashSet::new(),
         }
     }
 }
@@ -1041,6 +1053,15 @@ pub fn texto_de_via_libre_quitada(destinos: &str, hosts: &[String]) -> String {
     )
 }
 
+/// Los minutos que le quedan a un modo que caduca en `caduca_en`, contados
+/// desde `ahora` y redondeados hacia arriba (nunca 0 si aún vale). `None` si
+/// alguna fecha no se entiende o ya caducó.
+#[must_use]
+pub fn minutos_que_quedan(caduca_en: &str, ahora: &str) -> Option<i64> {
+    let segundos = (instante(caduca_en)? - instante(ahora)?).num_seconds();
+    (segundos > 0).then(|| (segundos + 59) / 60)
+}
+
 /// «14:02» si es hoy y «07/12 14:02» si es otro día, en la hora de este equipo.
 #[must_use]
 pub fn texto_de_fecha(fecha: &str) -> Option<String> {
@@ -1052,6 +1073,59 @@ pub fn texto_de_fecha(fecha: &str) -> Option<String> {
     } else {
         local.format("%d/%m %H:%M").to_string()
     })
+}
+
+/// Lo que se quitó de los modos propios de un host al cambiarle el modo desde
+/// el panel de agentes de la pestaña (`m`) o con «quitar el suyo» (`x`).
+#[derive(Debug, Default)]
+pub(crate) struct QuitadosPropios {
+    /// Los modos quitados, como estaban antes de quitarlos.
+    pub modos: Vec<ModoDado>,
+    /// Los hosts a los que llegaba la vía libre quitada, si había alguna.
+    pub hosts_libres: Vec<String>,
+    /// Lo que no se pudo quitar, saneado.
+    pub errores: Vec<String>,
+}
+
+impl QuitadosPropios {
+    /// ¿Era alguno una vía libre? Se cierra, con su resumen.
+    #[must_use]
+    pub fn hubo_libre(&self) -> bool {
+        self.modos.iter().any(|modo| modo.modo == ModoAgente::Libre)
+    }
+
+    /// ««mirar», «libre»».
+    #[must_use]
+    pub fn nombres(&self) -> String {
+        self.modos
+            .iter()
+            .map(|modo| format!("«{}»", modo.modo.para_persona()))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    /// La cola del mensaje de la barra al dar el modo nuevo: « · quitado el que
+    /// tenía («libre»): la vía libre se cierra…», o nada si no había ninguno.
+    #[must_use]
+    pub fn cola(&self) -> String {
+        let mut cola = String::new();
+        if !self.modos.is_empty() {
+            cola.push_str(&format!(" · quitado el que tenía ({})", self.nombres()));
+            if self.hubo_libre() {
+                cola.push_str(
+                    ": la vía libre se cierra; lo que corre termina en su plazo y al acabar verás \
+                     el resumen",
+                );
+            }
+        }
+        if !self.errores.is_empty() {
+            cola.push_str(&format!(
+                " · NO se pudo quitar el que tenía: {}",
+                self.errores.join("; ")
+            ));
+        }
+        cola
+    }
 }
 
 // ------------------------------------------------------------------ la App
@@ -1124,6 +1198,16 @@ impl App {
             .map(|guardada| clave::estado(Some(guardada), &clave::ruta(&self.rutas)));
         self.agentes.clave = clave;
         self.agentes.modos = modos;
+        // Con verificaciones previas, *libre* cuenta como *con aprobación*: lo
+        // dice la cabecera del panel de la pestaña. Si no se pueden leer, se
+        // conserva lo de la última vez.
+        if let Ok(todas) = self.almacen.verificaciones_por_host() {
+            self.agentes.hosts_con_verificaciones = todas
+                .into_iter()
+                .filter(|(_, verificaciones)| verificaciones.alguna_activa())
+                .map(|(host_id, _)| host_id)
+                .collect();
+        }
         self.reanclar_todo_agentes();
         self.sucio = true;
     }
@@ -1251,18 +1335,26 @@ impl App {
         }
     }
 
-    /// Cada tick (200 ms), con la vista a la vista: repinta cada segundo (las
-    /// antigüedades y los modos que caducan cambian solos) y relee el almacén
-    /// cada 5 s, porque `magi agentes` y otras ventanas cambian la clave y los
-    /// modos por fuera. No relee con un diálogo abierto.
+    /// Cada tick (200 ms), con la vista a la vista o el panel de agentes de la
+    /// pestaña arriba: repinta cada segundo (las antigüedades y los modos que
+    /// caducan cambian solos) y relee el almacén cada 5 s, porque `magi
+    /// agentes` y otras ventanas cambian la clave y los modos por fuera (la
+    /// cabecera del panel los enseña). No relee con otro diálogo abierto.
+    ///
+    /// Además, el panel aparcado bajo una deliberación MAGI vuelve en cuanto la
+    /// deliberación termina (si nadie lo devolvió antes: una tecla o un pegado
+    /// en la Sesión, o la aprobación deliberada).
     pub(crate) fn tick_agentes(&mut self) {
-        if self.vista != Vista::Agentes {
+        self.aparcar_panel_si_delibera();
+        self.desaparcar_panel_agentes();
+        let panel_arriba = matches!(self.dialogo, Some(Dialogo::PanelAgentes(_)));
+        if self.vista != Vista::Agentes && !panel_arriba {
             return;
         }
         if self.contador_ticks % 5 == 0 {
             self.sucio = true;
         }
-        if self.contador_ticks % 25 == 0 && self.dialogo.is_none() {
+        if self.contador_ticks % 25 == 0 && (self.dialogo.is_none() || panel_arriba) {
             self.recargar_agentes();
         }
     }
@@ -1286,6 +1378,12 @@ impl App {
         }
         if let Some(inicio) = inicio(Lista::AgentesActividad) {
             self.agentes.cursor_actividad.inicio = inicio;
+        }
+        // Las filas del panel de agentes de la pestaña (si es lo de arriba).
+        if let (Some(inicio), Some(Dialogo::PanelAgentes(panel))) =
+            (inicio(Lista::PanelAgentes), self.dialogo.as_mut())
+        {
+            panel.cursor.inicio = inicio;
         }
     }
 
@@ -1514,6 +1612,7 @@ impl App {
             .map(peticion_de_fuera)
             .collect();
         self.agentes.reanclar_peticiones();
+        self.reanclar_panel_agentes();
         self.sucio = true;
     }
 
@@ -1538,6 +1637,7 @@ impl App {
         }
         self.agentes.actividad = actividad;
         self.agentes.reanclar_actividad();
+        self.reanclar_panel_agentes();
         self.sucio = true;
     }
 
@@ -1612,6 +1712,18 @@ impl App {
                 })
                 .collect::<String>()
         });
+        // Nada se abre solo encima de un terminal (T164): si la respuesta llega
+        // con la Sesión a la vista y sin el panel de agentes abierto (se pidió
+        // desde la vista y luego se volvió a la pestaña, o se cerró el panel),
+        // se dice en la barra y no se abre.
+        if self.vista == Vista::Sesion && self.panel_agentes().is_none() {
+            self.mensaje(
+                "llegó lo que vio el agente, pero no se abre encima del terminal: pídelo otra vez \
+                 (↵ en ÚLTIMO del panel, ^] k)",
+                false,
+            );
+            return;
+        }
         let vista = VistaSalida {
             cabecera: pedida.cabecera,
             objetivo: pedida.objetivo,
@@ -1929,7 +2041,7 @@ impl App {
     /// Avisa al servidor de que esta ventana escribió MODOS_AGENTES, para que
     /// relea los modos (y, desde el Sprint 2, abra, cierre o rearme las vías
     /// libres). Sin servidor no hay a quién avisar: al arrancar los lee.
-    fn modos_cambiados(&mut self) {
+    pub(crate) fn modos_cambiados(&mut self) {
         if self.servidor_de_agentes_vivo() {
             self.servidor.enviar(MensajeCliente::ModosCambiados);
         }
@@ -2014,19 +2126,28 @@ impl App {
                     &format!("{} · {nombres} · hasta {caduca}", modo.como_texto()),
                     ResultadoRegistro::Ok,
                 );
+                // Con el destino fijo del panel de la pestaña, dar el modo es
+                // cambiar el del host: primero se da y después se quitan los
+                // suyos (nunca hay un rato sin modo), con un solo aviso.
+                let quitados = self.quitar_propios_tras_dar(&formulario, modo_id);
                 self.modos_cambiados();
-                self.agentes.filtros[BloqueAgentes::Modos.indice()].clear();
-                self.recargar_agentes();
-                self.elegir_modo(modo_id);
+                if formulario.fijo.is_none() {
+                    self.agentes.filtros[BloqueAgentes::Modos.indice()].clear();
+                    self.recargar_agentes();
+                    self.elegir_modo(modo_id);
+                } else {
+                    self.recargar_agentes();
+                }
                 self.mensaje(
                     format!(
-                        "modo «{}» dado en {nombres}{}",
+                        "modo «{}» dado en {nombres}{}{}",
                         modo.para_persona(),
                         texto_de_fecha(&caduca)
                             .map(|fecha| format!(" hasta {fecha}"))
-                            .unwrap_or_default()
+                            .unwrap_or_default(),
+                        quitados.cola()
                     ),
-                    false,
+                    !quitados.errores.is_empty(),
                 );
             }
             Err(error) => {
@@ -2055,7 +2176,12 @@ impl App {
     /// cubren los destinos marcados (`PrepararLibre`, sin cambiar nada en
     /// ellos) y PREPARADO enseña lo que llegue. Sin servidor no se puede: es él
     /// quien mira los hosts y lo recuerda al abrirla.
-    fn preparar_libre_desde(&mut self, mut formulario: Box<FormularioModo>) {
+    fn preparar_libre_desde(&mut self, formulario: Box<FormularioModo>) {
+        // `m` en el panel con *libre* sobre la vía libre propia del host: se
+        // renueva, sin prepararla otra vez (decisión 3 del Sprint 3).
+        let Some(mut formulario) = self.renovar_libre_propio(formulario) else {
+            return;
+        };
         if formulario.marcados().is_empty() {
             formulario.error = Some("marca al menos un destino (espacio)".to_string());
             self.reabrir_dialogo_agentes(DialogoAgentes::Modo(formulario));
@@ -2085,7 +2211,10 @@ impl App {
     /// detrás, acepta los rojos marcados (`AceptarLibre`); los rojos sin marcar
     /// quedan suspendidos. Sin preparar, o con lo preparado viejo, prepara (no
     /// abre).
-    fn abrir_libre_desde(&mut self, mut formulario: Box<FormularioModo>) {
+    fn abrir_libre_desde(&mut self, formulario: Box<FormularioModo>) {
+        let Some(mut formulario) = self.renovar_libre_propio(formulario) else {
+            return;
+        };
         let ahora = Instant::now();
         let preparado = match &formulario.preparacion {
             Preparacion::Nada => {
@@ -2174,6 +2303,9 @@ impl App {
             ),
             ResultadoRegistro::Ok,
         );
+        // Con el destino fijo del panel, los modos propios del host se quitan
+        // después de dar el nuevo, con el mismo aviso al servidor.
+        let quitados = self.quitar_propios_tras_dar(&formulario, modo_id);
         // Primero que relea los modos (abre la vía con lo preparado) y,
         // detrás, en orden, los rojos que la persona aceptó.
         self.modos_cambiados();
@@ -2189,9 +2321,13 @@ impl App {
             });
             aceptados.push(host);
         }
-        self.agentes.filtros[BloqueAgentes::Modos.indice()].clear();
-        self.recargar_agentes();
-        self.elegir_modo(modo_id);
+        if formulario.fijo.is_none() {
+            self.agentes.filtros[BloqueAgentes::Modos.indice()].clear();
+            self.recargar_agentes();
+            self.elegir_modo(modo_id);
+        } else {
+            self.recargar_agentes();
+        }
         let hasta = texto_de_fecha(&caduca)
             .map(|fecha| format!(" hasta {fecha}"))
             .unwrap_or_default();
@@ -2201,9 +2337,149 @@ impl App {
             format!(" · aceptando en rojo: {}", aceptados.join(", "))
         };
         self.mensaje(
-            format!("vía libre abierta en {nombres}{hasta}{aceptando}"),
-            false,
+            format!(
+                "vía libre abierta en {nombres}{hasta}{aceptando}{}",
+                quitados.cola()
+            ),
+            !quitados.errores.is_empty(),
         );
+    }
+
+    // ------------------------------- el modo del host (panel de la pestaña)
+
+    /// Quita, por su id, los modos propios de un host que sigan vigentes (los
+    /// que fijó MODO PARA AGENTES al abrirse desde el panel de la pestaña:
+    /// cada fila se relee, T33), y anota cada uno. No avisa al servidor ni
+    /// relee: quien llama lo hace una vez al final.
+    pub(crate) fn quitar_propios(&mut self, propios: &[i64]) -> QuitadosPropios {
+        let ahora = crate::modelo::fecha_ahora();
+        let mut quitados = QuitadosPropios::default();
+        for id in propios {
+            let modo = match self.almacen.obtener_modo_agentes(*id) {
+                Ok(Some(modo)) if modo.vigente(&ahora) => modo,
+                Ok(_) => continue,
+                Err(error) => {
+                    quitados.errores.push(texto_de_fuera(&error.to_string()));
+                    continue;
+                }
+            };
+            // Los hosts de la vía libre, antes de que el servidor la cierre.
+            let hosts = (modo.modo == ModoAgente::Libre).then(|| self.hosts_de_la_via_libre(&modo));
+            match self.quitar_y_anotar(&modo) {
+                Ok(true) => {
+                    for host in hosts.into_iter().flatten() {
+                        if !quitados.hosts_libres.contains(&host) {
+                            quitados.hosts_libres.push(host);
+                        }
+                    }
+                    quitados.modos.push(modo);
+                }
+                Ok(false) => {}
+                Err(error) => quitados.errores.push(texto_de_fuera(&error.to_string())),
+            }
+        }
+        quitados
+    }
+
+    /// Tras dar el modo nuevo con el destino fijo del panel: quita los propios
+    /// del host (no el nuevo). Sin destino fijo no quita nada.
+    fn quitar_propios_tras_dar(
+        &mut self,
+        formulario: &FormularioModo,
+        nuevo: i64,
+    ) -> QuitadosPropios {
+        let Some(fijo) = &formulario.fijo else {
+            return QuitadosPropios::default();
+        };
+        let propios: Vec<i64> = fijo
+            .propios
+            .iter()
+            .copied()
+            .filter(|id| *id != nuevo)
+            .collect();
+        self.quitar_propios(&propios)
+    }
+
+    /// `m` en el panel de la pestaña con *libre* sobre un host que ya tiene su
+    /// propia vía libre vigente: se renueva con la duración elegida, sin
+    /// cerrarla ni rehacer la foto (conserva foto, recuentos y sudo, L45;
+    /// decisión 3 del orquestador en el Sprint 3), y se quitan los demás
+    /// propios. Devuelve el formulario si no hay nada que renovar (se da una
+    /// nueva, con su preparación): también si la propia caducó entre tanto,
+    /// que el almacén ya no deja renovar.
+    fn renovar_libre_propio(
+        &mut self,
+        mut formulario: Box<FormularioModo>,
+    ) -> Option<Box<FormularioModo>> {
+        if formulario.modo != ModoAgente::Libre {
+            return Some(formulario);
+        }
+        let Some(fijo) = formulario.fijo.clone() else {
+            return Some(formulario);
+        };
+        let ahora = crate::modelo::fecha_ahora();
+        let propia = fijo.propios.iter().find_map(|id| {
+            self.almacen
+                .obtener_modo_agentes(*id)
+                .ok()
+                .flatten()
+                .filter(|modo| modo.modo == ModoAgente::Libre && modo.vigente(&ahora))
+        });
+        let Some(propia) = propia else {
+            return Some(formulario);
+        };
+        match self
+            .almacen
+            .renovar_modo_agentes(propia.id, formulario.duracion_min())
+        {
+            Ok(true) => {
+                let caduca = self
+                    .almacen
+                    .obtener_modo_agentes(propia.id)
+                    .ok()
+                    .flatten()
+                    .map(|dado| dado.caduca_en)
+                    .unwrap_or_default();
+                let nombres = texto_de_destinos(&propia.destinos, &self.hosts, &self.grupos);
+                self.anotar(
+                    crate::registro::MODO_AGENTES_RENOVADO,
+                    None,
+                    None,
+                    &format!(
+                        "{} · {nombres} · hasta {caduca}",
+                        ModoAgente::Libre.como_texto()
+                    ),
+                    ResultadoRegistro::Ok,
+                );
+                let otros: Vec<i64> = fijo
+                    .propios
+                    .iter()
+                    .copied()
+                    .filter(|id| *id != propia.id)
+                    .collect();
+                let quitados = self.quitar_propios(&otros);
+                self.modos_cambiados();
+                self.recargar_agentes();
+                let hasta = texto_de_fecha(&caduca)
+                    .map(|fecha| format!(" hasta {fecha}"))
+                    .unwrap_or_default();
+                self.mensaje(
+                    format!(
+                        "vía libre de {nombres} renovada{hasta}: sigue abierta, con su foto, sus \
+                         recuentos y su sudo{}",
+                        quitados.cola()
+                    ),
+                    !quitados.errores.is_empty(),
+                );
+                None
+            }
+            Ok(false) => Some(formulario),
+            Err(error) => {
+                formulario.error = Some(error.to_string());
+                self.reabrir_dialogo_agentes(DialogoAgentes::Modo(formulario));
+                None
+            }
+        }
     }
 
     /// La vía libre elegida en MODOS, vigente, o por qué no hay ninguna (`a` y
@@ -2240,6 +2516,25 @@ impl App {
         let Some(modo) = self.via_libre_elegida("aceptar un host suspendido") else {
             return;
         };
+        self.abrir_aceptar_libre_de(modo.id, None);
+    }
+
+    /// ACEPTAR LA VÍA LIBRE de la vía libre `modo_id` con sus hosts suspendidos
+    /// (de `LibreAgentes`) o, con `host`, solo ese (`a` en el panel de agentes de
+    /// la pestaña, D-42). Se apila sobre lo que haya (el panel, en la Sesión).
+    pub(crate) fn abrir_aceptar_libre_de(&mut self, modo_id: i64, host: Option<i64>) {
+        let ahora = crate::modelo::fecha_ahora();
+        let Some(modo) = self
+            .agentes
+            .modos
+            .iter()
+            .find(|modo| modo.id == modo_id && modo.modo == ModoAgente::Libre)
+            .filter(|modo| modo.vigente(&ahora))
+            .cloned()
+        else {
+            self.mensaje("esa vía libre ya no está vigente", true);
+            return;
+        };
         if !self.servidor_de_agentes_vivo() {
             self.mensaje(
                 "sin conexión con el servidor: no se sabe qué hosts están suspendidos",
@@ -2252,6 +2547,7 @@ impl App {
             .libres_del_modo(modo.id)
             .into_iter()
             .filter(|libre| libre.estado == EstadoLibre::Suspendida)
+            .filter(|libre| host.is_none_or(|host_id| libre.host_id == host_id))
             .map(|libre| Suspendido {
                 host_id: libre.host_id,
                 host: libre.host.clone(),
@@ -2263,7 +2559,7 @@ impl App {
             return;
         }
         self.desplazamiento_modal = 0;
-        self.dialogo = Some(Dialogo::Agentes(Box::new(DialogoAgentes::Aceptar(
+        self.mostrar_dialogo_servidor(Dialogo::Agentes(Box::new(DialogoAgentes::Aceptar(
             VistaAceptar {
                 modo_id: modo.id,
                 destinos: texto_de_destinos(&modo.destinos, &self.hosts, &self.grupos),
@@ -2326,11 +2622,19 @@ impl App {
         let Some(modo) = self.via_libre_elegida("olvidar su sudo") else {
             return;
         };
+        self.olvidar_sudo_libre_de(modo.id, None);
+    }
+
+    /// Olvida el sudo «hasta que acabe la ventana» de la vía libre `modo_id` en
+    /// cada host que lo tiene o, con `host`, solo en ese (`s` en el panel de
+    /// agentes de la pestaña).
+    pub(crate) fn olvidar_sudo_libre_de(&mut self, modo_id: i64, host: Option<i64>) {
         let con_sudo: Vec<(i64, String)> = self
             .agentes
-            .libres_del_modo(modo.id)
+            .libres_del_modo(modo_id)
             .into_iter()
             .filter(|libre| libre.sudo == SudoLibre::Permitido)
+            .filter(|libre| host.is_none_or(|host_id| libre.host_id == host_id))
             .map(|libre| (libre.host_id, libre.host.clone()))
             .collect();
         if con_sudo.is_empty() {
@@ -2460,25 +2764,22 @@ impl App {
             self.mensaje("no hay ningún modo que quitar", true);
             return;
         };
-        match self.almacen.quitar_modo_agentes(modo.id) {
+        self.quitar_modo(&modo);
+    }
+
+    /// Quita un modo, sin confirmar (solo quita acceso), lo anota, avisa al
+    /// servidor y dice en la barra a qué afecta: si era una vía libre vigente,
+    /// a qué hosts y que lo que corre termina en su plazo (§4.6). Lo usan `x`
+    /// en MODOS y «terminar la vía libre» de la paleta.
+    pub(crate) fn quitar_modo(&mut self, modo: &ModoDado) {
+        let ahora = crate::modelo::fecha_ahora();
+        // Los hosts de la vía libre, antes de que el servidor la cierre y deje
+        // de difundirlos.
+        let afectados = (modo.modo == ModoAgente::Libre && modo.vigente(&ahora))
+            .then(|| self.hosts_de_la_via_libre(modo));
+        match self.quitar_y_anotar(modo) {
             Ok(true) => {
                 let nombres = texto_de_destinos(&modo.destinos, &self.hosts, &self.grupos);
-                self.anotar(
-                    crate::registro::MODO_AGENTES_QUITADO,
-                    None,
-                    None,
-                    &texto_de_modo_quitado(
-                        &modo,
-                        &self.hosts,
-                        &self.grupos,
-                        crate::almacen::agentes::QUITADO_POR_USUARIO,
-                    ),
-                    ResultadoRegistro::Ok,
-                );
-                // Los hosts de la vía libre, antes de que el servidor la cierre
-                // y deje de difundirlos.
-                let afectados = (modo.modo == ModoAgente::Libre && modo.vigente(&ahora))
-                    .then(|| self.hosts_de_la_via_libre(&modo));
                 self.modos_cambiados();
                 self.recargar_agentes();
                 let mensaje = match afectados {
@@ -2498,11 +2799,33 @@ impl App {
         }
     }
 
+    /// Quita un modo del almacén y, si se quitó, lo anota en REGISTRO
+    /// (`modo_agentes_quitado`, por la persona). No avisa al servidor ni relee:
+    /// quien quita varios lo hace una vez al final.
+    pub(crate) fn quitar_y_anotar(&mut self, modo: &ModoDado) -> anyhow::Result<bool> {
+        let quitado = self.almacen.quitar_modo_agentes(modo.id)?;
+        if quitado {
+            self.anotar(
+                crate::registro::MODO_AGENTES_QUITADO,
+                None,
+                None,
+                &texto_de_modo_quitado(
+                    modo,
+                    &self.hosts,
+                    &self.grupos,
+                    crate::almacen::agentes::QUITADO_POR_USUARIO,
+                ),
+                ResultadoRegistro::Ok,
+            );
+        }
+        Ok(quitado)
+    }
+
     /// Los hosts a los que llega una vía libre: los que dice el servidor
     /// (`LibreAgentes`) y, si no ha dicho nada de ella (no se ha abierto en
     /// ninguno todavía, o no hay servidor), los que cubren sus destinos en el
     /// inventario. Por nombre, sin repetir.
-    fn hosts_de_la_via_libre(&self, modo: &ModoDado) -> Vec<String> {
+    pub(crate) fn hosts_de_la_via_libre(&self, modo: &ModoDado) -> Vec<String> {
         let mut nombres: Vec<String> = Vec::new();
         for libre in self.agentes.libres_del_modo(modo.id) {
             if !nombres.contains(&libre.host) {
@@ -2810,6 +3133,13 @@ impl App {
         let Some(fila) = self.agentes.actividad_actual().cloned() else {
             return;
         };
+        self.pedir_salida_de(&fila);
+    }
+
+    /// Pide al servidor lo que vio el agente en una fila de la actividad (`↵`
+    /// en ACTIVIDAD y en ÚLTIMO del panel de agentes de la pestaña). LO QUE VIO
+    /// EL AGENTE se apila al llegar sobre lo que haya (el panel, en la Sesión).
+    pub(crate) fn pedir_salida_de(&mut self, fila: &InfoActividadAgente) {
         if !self.servidor_de_agentes_vivo() {
             self.mensaje(
                 "sin conexión con el servidor: lo que vio el agente solo está en su memoria",
@@ -2891,7 +3221,7 @@ impl App {
         }
     }
 
-    fn reabrir_dialogo_agentes(&mut self, dialogo: DialogoAgentes) {
+    pub(crate) fn reabrir_dialogo_agentes(&mut self, dialogo: DialogoAgentes) {
         self.dialogo = Some(Dialogo::Agentes(Box::new(dialogo)));
     }
 }

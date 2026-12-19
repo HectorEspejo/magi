@@ -40,6 +40,12 @@
 //!   nada escrito arma la guarda de teclas (`GuardaDeTeclas`, en la vista
 //!   Agentes): unos instantes sin atajos de escribir.
 //!
+//! - Desde la Fase 18b, la misma `DialogoAprobacion` es la petición elegida del
+//!   panel de agentes de la pestaña (`agentes_panel`), incrustada: los eventos
+//!   la encuentran también ahí (`Sitio::PanelArriba`, `Sitio::PanelPila`), y
+//!   cerrarla no cierra el panel (solo deja de haber elegida, que no se
+//!   sustituye sola por la siguiente).
+//!
 //! Los `peticion_id` de lo que manda esta ventana (detalle y resolución) salen
 //! de su propio rango (`RANGO_APROBACIONES`), por
 //! encima del de las peticiones de agente: así sus respuestas llegan a la
@@ -585,16 +591,71 @@ fn insertar_motivo(campo: &mut CampoTexto, texto: &str) {
 
 /// Qué hace el diálogo tras una tecla.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Siguiente {
+pub(crate) enum Siguiente {
     Seguir,
     Cerrar,
 }
 
-/// Dónde está un diálogo de aprobación: arriba o en la pila.
+/// Dónde está un diálogo de aprobación: arriba o en la pila, suelto o como la
+/// petición elegida del panel de agentes de la pestaña (Fase 18b, §6.2), que es
+/// la misma `DialogoAprobacion` incrustada. Cerrar la de un panel no cierra el
+/// panel: solo deja de haber petición elegida.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Sitio {
     Arriba,
     Pila(usize),
+    /// La elegida del panel de agentes que está arriba.
+    PanelArriba,
+    /// La elegida del panel de agentes que está en la pila, en esa posición.
+    PanelPila(usize),
+}
+
+impl Sitio {
+    /// ¿Es la elegida de un panel de agentes?
+    fn es_de_panel(self) -> bool {
+        matches!(self, Sitio::PanelArriba | Sitio::PanelPila(_))
+    }
+}
+
+/// La tecla con la que se baja hasta el final de lo que se aprueba: `↓` en el
+/// diálogo y `PgDn` en el panel de la pestaña (allí `↑` `↓` eligen petición).
+fn tecla_de_bajar(en_panel: bool) -> &'static str {
+    if en_panel {
+        "PgDn"
+    } else {
+        "↓"
+    }
+}
+
+/// ¿Escribe la persona en la petición elegida, o está obsoleta? Entonces sus
+/// teclas son de la elegida (letras incluidas) y no atajos del panel: el motivo
+/// del rechazo, la contraseña de sudo con el foco (en la revisión) o a la
+/// vista (en el paso de la contraseña de lo que delibera).
+#[must_use]
+pub(crate) fn escribe_o_obsoleta(dialogo: &DialogoAprobacion) -> bool {
+    dialogo.obsoleta.is_some()
+        || dialogo.fase == FaseAprobacion::Motivo
+        || (dialogo.fase == FaseAprobacion::PideSudo && dialogo.sudo.campo_visible())
+        || (dialogo.fase == FaseAprobacion::Revisando
+            && dialogo.sudo.campo_visible()
+            && dialogo.sudo.foco)
+}
+
+/// ¿Hay algo escrito en la elegida que se perdería al elegir otra? La
+/// contraseña de sudo (si se ve) o el motivo del rechazo que se está
+/// escribiendo. Lo de una obsoleta ya se puso a cero.
+#[must_use]
+pub(crate) fn tiene_texto_a_medias(dialogo: &DialogoAprobacion) -> Option<&'static str> {
+    if dialogo.obsoleta.is_some() {
+        return None;
+    }
+    if dialogo.fase == FaseAprobacion::Motivo && !dialogo.motivo.texto.is_empty() {
+        return Some("tienes el motivo a medias: ↵ rechaza y Esc vuelve a la petición");
+    }
+    if dialogo.sudo.campo_visible() && !dialogo.sudo.campo.esta_vacio() {
+        return Some("tienes la contraseña a medias: Esc cierra el panel y la descarta");
+    }
+    None
 }
 
 // ------------------------------------------------------------ App
@@ -633,6 +694,28 @@ impl App {
         self.sucio = true;
     }
 
+    /// La petición elegida del panel de agentes de la pestaña: pide su detalle
+    /// y devuelve la misma `DialogoAprobacion` de la vista, cargando, para
+    /// incrustarla en el panel (los eventos la encuentran en `Sitio::PanelArriba`
+    /// o `Sitio::PanelPila`). Lo que delibera abre la deliberación MAGI cuando
+    /// llega el detalle, encima del panel. Sin servidor no pide nada (lo dice
+    /// la barra) y no hay elegida.
+    pub(crate) fn pedir_detalle_en_panel(
+        &mut self,
+        peticion: u64,
+    ) -> Option<Box<DialogoAprobacion>> {
+        if self.avisar_si_no_hay_servidor() {
+            return None;
+        }
+        let espera = nueva_peticion();
+        self.servidor.enviar(MensajeCliente::PedirDetallePeticion {
+            peticion_id: espera,
+            peticion,
+        });
+        self.sucio = true;
+        Some(Box::new(DialogoAprobacion::cargando(peticion, espera)))
+    }
+
     /// Tras pintar: si lo que está arriba es el detalle de lo que delibera una
     /// petición de agente (abierto con `v`) y su orden, su diff o su comando
     /// llegaron a pintarse (la región registró su ventana), la deliberación de
@@ -645,6 +728,18 @@ impl App {
     /// exige, en la revisión y en el detalle, porque lo que se aprueba es la
     /// ruta y el fichero al que apunta, que va debajo.
     pub(crate) fn detalle_visto_tras_pintar(&mut self, disposicion: &Disposicion) {
+        // La elegida del panel de agentes de arriba: su región se pinta
+        // incrustada y se registra igual (`Lista::Modal`).
+        if let Some(Dialogo::PanelAgentes(panel)) = self.dialogo.as_mut() {
+            if let (Some(elegida), Some(ventana)) =
+                (panel.elegida.as_mut(), disposicion.lista(Lista::Modal))
+            {
+                if ventana.inicio + ventana.filas >= ventana.total {
+                    elegida.final_visto = true;
+                }
+            }
+            return;
+        }
         let Some(Dialogo::Aprobacion(dialogo)) = self.dialogo.as_mut() else {
             return;
         };
@@ -775,9 +870,47 @@ impl App {
                 otro => self.pila_dialogos.push(otro),
             }
         }
+        // La elegida de un panel de agentes (arriba o en la pila), con la misma
+        // regla; el panel no se cierra, y la que se quita sin nada escrito arma
+        // su guarda (como un cierre que no pidió la persona).
+        let ahora = Instant::now();
+        let mut panel_con_algo_escrito_arriba = false;
+        let paneles = self
+            .dialogo
+            .iter_mut()
+            .map(|dialogo| (true, dialogo))
+            .chain(
+                self.pila_dialogos
+                    .iter_mut()
+                    .map(|dialogo| (false, dialogo)),
+            );
+        for (arriba, dialogo) in paneles {
+            let Dialogo::PanelAgentes(panel) = dialogo else {
+                continue;
+            };
+            let Some(elegida) = panel.elegida.as_mut() else {
+                continue;
+            };
+            if se_queda(elegida) {
+                if elegida.obsoleta.is_none() {
+                    elegida.marcar_obsoleta(razon.clone());
+                }
+                conservadas += 1;
+                panel_con_algo_escrito_arriba |= arriba;
+            } else {
+                panel.elegida = None;
+                panel.cargar_al_elegir = false;
+                panel.guarda.armar(ahora);
+                cerradas += 1;
+            }
+        }
         // Sin restaurar, otro diálogo ocupará el sitio del de arriba: el que se
-        // queda pasa a la pila para volver cuando aquel se cierre.
-        if !restaurar && matches!(self.dialogo, Some(Dialogo::Aprobacion(_))) {
+        // queda pasa a la pila para volver cuando aquel se cierre (también el
+        // panel de agentes con su elegida obsoleta).
+        if !restaurar
+            && (matches!(self.dialogo, Some(Dialogo::Aprobacion(_)))
+                || panel_con_algo_escrito_arriba)
+        {
             if let Some(dialogo) = self.dialogo.take() {
                 self.pila_dialogos.push(dialogo);
             }
@@ -788,6 +921,18 @@ impl App {
         ) {
             self.deliberacion = None;
             cerradas += 1;
+            // El panel aparcado debajo vuelve (con su guarda: lo que se
+            // tecleaba para la deliberación no cae en sus atajos). Sin
+            // restaurar (el servidor cayó), no tenía nada escrito: se suelta.
+            if restaurar {
+                if self.desaparcar_panel_agentes() {
+                    if let Some(panel) = self.panel_agentes_mut() {
+                        panel.guarda.armar(ahora);
+                    }
+                }
+            } else {
+                self.agentes.panel_aparcado = None;
+            }
         }
         if cerradas > 0 {
             self.agentes.guarda.armar(Instant::now());
@@ -815,23 +960,97 @@ impl App {
 
     // ------------------------------------------------------------ sitios
 
+    /// Dónde está el diálogo de aprobación (suelto o la elegida de un panel de
+    /// agentes) que cumple `es`: primero arriba y después en la pila.
     fn sitio_aprobacion(&self, es: impl Fn(&DialogoAprobacion) -> bool) -> Option<Sitio> {
-        if matches!(&self.dialogo, Some(Dialogo::Aprobacion(dialogo)) if es(dialogo)) {
-            return Some(Sitio::Arriba);
+        match &self.dialogo {
+            Some(Dialogo::Aprobacion(dialogo)) if es(dialogo) => return Some(Sitio::Arriba),
+            Some(Dialogo::PanelAgentes(panel)) if panel.elegida.as_deref().is_some_and(&es) => {
+                return Some(Sitio::PanelArriba);
+            }
+            _ => {}
         }
         self.pila_dialogos
             .iter()
-            .position(|dialogo| matches!(dialogo, Dialogo::Aprobacion(abierto) if es(abierto)))
-            .map(Sitio::Pila)
+            .enumerate()
+            .find_map(|(indice, dialogo)| match dialogo {
+                Dialogo::Aprobacion(abierto) if es(abierto) => Some(Sitio::Pila(indice)),
+                Dialogo::PanelAgentes(panel) if panel.elegida.as_deref().is_some_and(&es) => {
+                    Some(Sitio::PanelPila(indice))
+                }
+                _ => None,
+            })
+    }
+
+    /// El panel de agentes de un sitio de panel, sin sacarlo.
+    fn panel_en(&self, sitio: Sitio) -> Option<&crate::app::agentes_panel::PanelAgentes> {
+        let dialogo = match sitio {
+            Sitio::PanelArriba => self.dialogo.as_ref(),
+            Sitio::PanelPila(indice) => self.pila_dialogos.get(indice),
+            Sitio::Arriba | Sitio::Pila(_) => None,
+        };
+        match dialogo {
+            Some(Dialogo::PanelAgentes(panel)) => Some(panel),
+            _ => None,
+        }
+    }
+
+    fn panel_en_mut(
+        &mut self,
+        sitio: Sitio,
+    ) -> Option<&mut crate::app::agentes_panel::PanelAgentes> {
+        let dialogo = match sitio {
+            Sitio::PanelArriba => self.dialogo.as_mut(),
+            Sitio::PanelPila(indice) => self.pila_dialogos.get_mut(indice),
+            Sitio::Arriba | Sitio::Pila(_) => None,
+        };
+        match dialogo {
+            Some(Dialogo::PanelAgentes(panel)) => Some(panel),
+            _ => None,
+        }
+    }
+
+    /// Arma la guarda de teclas tras un cierre que no pidió la persona: la del
+    /// panel de agentes si era su elegida (el panel sigue abierto y sus atajos
+    /// son `t`, `m`, `q`…); si no, la de la vista Agentes.
+    fn armar_guarda_tras_cierre(&mut self, sitio: Sitio) {
+        let ahora = Instant::now();
+        if sitio.es_de_panel() {
+            if let Some(panel) = self.panel_en_mut(sitio) {
+                panel.guarda.armar(ahora);
+            }
+        } else {
+            self.agentes.guarda.armar(ahora);
+        }
     }
 
     /// Saca el diálogo de su sitio para trabajar con él y lo devuelve al acabar
-    /// (o lo quita, si la función dice `Cerrar`).
+    /// (o lo quita, si la función dice `Cerrar`). La elegida de un panel se
+    /// saca del panel, que se queda donde está; con `Cerrar`, el panel sigue
+    /// abierto sin elegida y no carga otra sola.
     fn con_aprobacion(
         &mut self,
         sitio: Sitio,
         trabajar: impl FnOnce(&mut Self, &mut DialogoAprobacion) -> Siguiente,
     ) {
+        if sitio.es_de_panel() {
+            let Some(mut caja) = self
+                .panel_en_mut(sitio)
+                .and_then(|panel| panel.elegida.take())
+            else {
+                return;
+            };
+            let siguiente = trabajar(self, &mut caja);
+            // `trabajar` no mueve los diálogos: el panel sigue en su sitio.
+            if let Some(panel) = self.panel_en_mut(sitio) {
+                match siguiente {
+                    Siguiente::Seguir => panel.elegida = Some(caja),
+                    Siguiente::Cerrar => panel.cargar_al_elegir = false,
+                }
+            }
+            self.sucio = true;
+            return;
+        }
         let mut caja = match sitio {
             Sitio::Arriba => match self.dialogo.take() {
                 Some(Dialogo::Aprobacion(dialogo)) => dialogo,
@@ -852,6 +1071,8 @@ impl App {
                     }
                 }
             }
+            // Ya atendidos arriba.
+            Sitio::PanelArriba | Sitio::PanelPila(_) => return,
         };
         let siguiente = trabajar(self, &mut caja);
         match (siguiente, sitio) {
@@ -868,6 +1089,8 @@ impl App {
                 self.restaurar_dialogo_apilado();
             }
             (Siguiente::Cerrar, Sitio::Pila(_)) => {}
+            // Los de panel ya volvieron arriba.
+            (_, Sitio::PanelArriba | Sitio::PanelPila(_)) => {}
         }
         self.sucio = true;
     }
@@ -895,7 +1118,7 @@ impl App {
         };
         let Some(detalle) = detalle else {
             self.quitar_aprobacion(sitio);
-            self.agentes.guarda.armar(Instant::now());
+            self.armar_guarda_tras_cierre(sitio);
             self.mensaje(
                 "la petición ya no existe: la resolvió otra ventana, caducó o se cortó",
                 true,
@@ -908,12 +1131,15 @@ impl App {
         if detalle.peticion != esperada {
             // El servidor contestó con otra petición: no se fía de ella.
             self.quitar_aprobacion(sitio);
-            self.agentes.guarda.armar(Instant::now());
+            self.armar_guarda_tras_cierre(sitio);
             self.mensaje("el servidor contestó con otra petición: no se abre", true);
             return true;
         }
         if detalle.plan.is_some() {
             self.entregar_a_deliberacion(sitio, detalle.clone());
+            // La deliberación MAGI se abre encima del panel de la pestaña: el
+            // panel se aparca debajo hasta que termine.
+            self.aparcar_panel_si_delibera();
             return true;
         }
         let en_memoria = detalle.sudo == NecesidadSudo::ConClave
@@ -1064,6 +1290,7 @@ impl App {
                 // servidor no manda la contraseña si ya no es el vigente).
                 aviso_n: plan.detalle.aviso_arranque.as_ref().map(|aviso| aviso.n),
             });
+        let host_id = plan.detalle.host_id;
         let mut dialogo = DialogoAprobacion::resolviendo(*plan.detalle, espera);
         dialogo.sudo.necesidad = dialogo
             .detalle
@@ -1072,7 +1299,14 @@ impl App {
         dialogo.sudo.intentos = intentos;
         dialogo.sudo.enviada = escrita;
         dialogo.sudo.de_memoria = de_memoria;
-        self.mostrar_dialogo_servidor(Dialogo::Aprobacion(Box::new(dialogo)));
+        // Si se deliberaba desde el panel de agentes de la pestaña, el panel
+        // vuelve con la petición «aprobando…» como elegida; si no, el diálogo se
+        // apila sobre lo que haya.
+        let dialogo = Box::new(dialogo);
+        match self.desaparcar_panel_con(host_id, dialogo) {
+            None => {}
+            Some(dialogo) => self.mostrar_dialogo_servidor(Dialogo::Aprobacion(dialogo)),
+        }
         self.sucio = true;
     }
 
@@ -1160,7 +1394,7 @@ impl App {
             .as_ref()
             .is_some_and(|dialogo| dialogo.fase == FaseAprobacion::Cargando);
         if cargando {
-            self.agentes.guarda.armar(Instant::now());
+            self.armar_guarda_tras_cierre(sitio);
         }
         // Ni con un error se cierra aquí la fila de DELIBERACIONES de una
         // aprobación deliberada: la cierra el servidor (D505).
@@ -1239,9 +1473,15 @@ impl App {
 
     /// El diálogo de un sitio, sin sacarlo.
     fn dialogo_en(&self, sitio: Sitio) -> Option<&DialogoAprobacion> {
+        if sitio.es_de_panel() {
+            return self
+                .panel_en(sitio)
+                .and_then(|panel| panel.elegida.as_deref());
+        }
         let dialogo = match sitio {
             Sitio::Arriba => self.dialogo.as_ref(),
             Sitio::Pila(indice) => self.pila_dialogos.get(indice),
+            Sitio::PanelArriba | Sitio::PanelPila(_) => None,
         };
         match dialogo {
             Some(Dialogo::Aprobacion(dialogo)) => Some(dialogo),
@@ -1305,7 +1545,7 @@ impl App {
     /// usa la contraseña escrita o, si no hay, la de la memoria de Servicios:
     /// viaja dentro de la aprobación y el servidor la prueba antes de ejecutar
     /// nada.
-    fn aprobar_desde_dialogo(&mut self, dialogo: &mut DialogoAprobacion) {
+    fn aprobar_desde_dialogo(&mut self, dialogo: &mut DialogoAprobacion, en_panel: bool) {
         if dialogo.fase != FaseAprobacion::Revisando || dialogo.obsoleta.is_some() {
             return;
         }
@@ -1343,12 +1583,16 @@ impl App {
             self.mensaje(
                 if let Some(aviso) = &detalle.aviso_arranque {
                     format!(
-                        "baja hasta el final (↓): también apruebas {}",
+                        "baja hasta el final ({}): también apruebas {}",
+                        tecla_de_bajar(en_panel),
                         crate::ui::agentes_aprobacion::que_se_aprueba_con_el_aviso(aviso)
                     )
                 } else {
-                    "baja hasta el final de la ruta (↓): también apruebas el fichero al que apunta"
-                        .to_string()
+                    format!(
+                        "baja hasta el final de la ruta ({}): también apruebas el fichero al que \
+                         apunta",
+                        tecla_de_bajar(en_panel)
+                    )
                 },
                 true,
             );
@@ -1601,8 +1845,10 @@ impl App {
                     false,
                 );
             } else {
+                // Sin nada escrito se quita; en el panel de la pestaña, el panel
+                // sigue abierto sin elegida y no carga la siguiente sola.
                 self.quitar_aprobacion(sitio);
-                self.agentes.guarda.armar(Instant::now());
+                self.armar_guarda_tras_cierre(sitio);
                 self.mensaje(format!("la petición de {agente} en {host} {que}"), false);
             }
         }
@@ -1616,8 +1862,15 @@ impl App {
             let (agente, host) = (para_barra(&agente), para_barra(&host));
             self.deliberacion = None;
             // Quien escribía el motivo de un forzado no debe ver lo que sigue
-            // tecleando convertido en atajos de la vista.
-            self.agentes.guarda.armar(Instant::now());
+            // tecleando convertido en atajos de la vista, ni del panel de la
+            // pestaña que estaba debajo (y vuelve).
+            let ahora = Instant::now();
+            self.agentes.guarda.armar(ahora);
+            if self.desaparcar_panel_agentes() {
+                if let Some(panel) = self.panel_agentes_mut() {
+                    panel.guarda.armar(ahora);
+                }
+            }
             self.mensaje(
                 format!(
                     "la petición de {agente} en {host} ya no está pendiente: deliberación cerrada"
@@ -1638,15 +1891,20 @@ impl App {
         tecla: KeyEvent,
     ) {
         self.sucio = true;
-        if self.manejar_tecla_aprobacion(&mut dialogo, tecla) == Siguiente::Seguir {
+        if self.manejar_tecla_aprobacion(&mut dialogo, tecla, false) == Siguiente::Seguir {
             self.dialogo = Some(Dialogo::Aprobacion(dialogo));
         }
     }
 
-    fn manejar_tecla_aprobacion(
+    /// Una tecla de un diálogo de aprobación, suelto o incrustado en el panel
+    /// de agentes de la pestaña (`en_panel`: allí `↑` `↓` eligen petición y lo
+    /// que manda bajar hasta el final dice `PgDn`). `Cerrar` en el panel no lo
+    /// cierra: lo decide el panel.
+    pub(crate) fn manejar_tecla_aprobacion(
         &mut self,
         dialogo: &mut DialogoAprobacion,
         tecla: KeyEvent,
+        en_panel: bool,
     ) -> Siguiente {
         let control = tecla.modifiers.contains(KeyModifiers::CONTROL);
         // Obsoleto: ya no aprueba, rechaza, comprueba ni escribe. Se puede leer
@@ -1751,7 +2009,7 @@ impl App {
                 let en_campo = dialogo.sudo.campo_visible() && dialogo.sudo.foco;
                 // Solo `Ctrl+K` aprueba: `↵` no.
                 if control && matches!(tecla.code, KeyCode::Char('k') | KeyCode::Char('K')) {
-                    self.aprobar_desde_dialogo(dialogo);
+                    self.aprobar_desde_dialogo(dialogo, en_panel);
                     return Siguiente::Seguir;
                 }
                 if self.desplazar_aprobacion(dialogo, &tecla, en_campo) {
@@ -1796,7 +2054,7 @@ impl App {
     /// `↑` `↓` `PgUp` `PgDn` (y `Inicio` `Fin` si no escribe en un campo) mueven
     /// la orden, el diff o el comando dentro de lo que se vio en el último
     /// pintado. Devuelve si la tecla era de desplazamiento.
-    fn desplazar_aprobacion(
+    pub(crate) fn desplazar_aprobacion(
         &self,
         dialogo: &mut DialogoAprobacion,
         tecla: &KeyEvent,

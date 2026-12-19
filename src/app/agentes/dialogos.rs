@@ -602,7 +602,10 @@ impl FormularioModo {
 
     /// El diálogo con el destino fijo de un host (`m` en el panel de la
     /// pestaña): ese host marcado, sin buscador ni más destinos, y el foco en el
-    /// modo.
+    /// modo. `⇥` va de Modo a Duración (y a PREPARADO cuando lo hay); `x` quita
+    /// los modos propios del host (`QuitarPropio`). Lo que le llega por un
+    /// grupo, una etiqueta o un modo de varios destinos se dice
+    /// (`fijo.tambien`) y se cambia en la vista Agentes.
     #[must_use]
     pub fn para_host(
         inventario: &[Host],
@@ -612,10 +615,6 @@ impl FormularioModo {
         libre_por_defecto_min: u32,
         fijo: DestinoFijo,
     ) -> Self {
-        // CONTRATO-S3-P1: marcar solo `DestinoModo::Host(fijo.host_id)`,
-        // quitar de las opciones lo demás, foco en `Modo`, y que `manejar`
-        // devuelva `QuitarPropio` con `x` (si hay propios) y no deje tocar los
-        // destinos. P2 pinta el destino fijo y «también lo cubre…».
         let mut formulario = Self::nuevo(
             inventario,
             grupos,
@@ -623,6 +622,25 @@ impl FormularioModo {
             horas_por_defecto,
             libre_por_defecto_min,
         );
+        let destino = DestinoModo::Host(fijo.host_id);
+        // Solo ese host, marcado: sin «todos», grupos ni etiquetas.
+        formulario
+            .opciones
+            .retain(|opcion| opcion.destino == destino);
+        if formulario.opciones.is_empty() {
+            formulario.opciones.push(OpcionDestino {
+                destino,
+                nombre: fijo.host.clone(),
+                detalle: "host".to_string(),
+                aviso: false,
+                marcado: false,
+            });
+        }
+        for opcion in &mut formulario.opciones {
+            opcion.marcado = true;
+        }
+        formulario.cursor = 0;
+        formulario.foco = CampoModo::Modo;
         formulario.fijo = Some(fijo);
         formulario
     }
@@ -781,9 +799,14 @@ impl FormularioModo {
         }
     }
 
-    /// Los campos que recorre `Tab`, en su orden.
+    /// Los campos que recorre `Tab`, en su orden. Con el destino fijo, los
+    /// destinos no son un campo: no se tocan.
     fn campos(&self) -> Vec<CampoModo> {
-        let mut campos = vec![CampoModo::Modo, CampoModo::Destinos, CampoModo::Duracion];
+        let mut campos = if self.fijo.is_some() {
+            vec![CampoModo::Modo, CampoModo::Duracion]
+        } else {
+            vec![CampoModo::Modo, CampoModo::Destinos, CampoModo::Duracion]
+        };
         if self.con_preparado() {
             campos.push(CampoModo::Preparado);
         }
@@ -963,9 +986,10 @@ impl FormularioModo {
         }
     }
 
-    /// Pega texto en el buscador de destinos (el único campo de texto).
+    /// Pega texto en el buscador de destinos (el único campo de texto; con el
+    /// destino fijo no hay ninguno).
     pub fn pegar_texto(&mut self, texto: &str) -> bool {
-        if self.foco != CampoModo::Destinos {
+        if self.foco != CampoModo::Destinos || self.fijo.is_some() {
             return false;
         }
         let limpio = texto_para_campo(texto);
@@ -1022,6 +1046,26 @@ impl FormularioModo {
             return AccionModo::Nada;
         }
         self.error = None;
+        // Con el destino fijo del panel no hay campo de texto: `x` quita los
+        // modos propios del host («o quitar el suyo») y los destinos no se
+        // tocan.
+        if let Some(fijo) = &self.fijo {
+            if tecla.code == KeyCode::Char('x') {
+                if fijo.propios.is_empty() {
+                    self.error = Some(format!(
+                        "{} no tiene modo propio: lo que le llega por un grupo o una etiqueta se \
+                         cambia en la vista Agentes (^] a)",
+                        fijo.host
+                    ));
+                    return AccionModo::Nada;
+                }
+                return AccionModo::QuitarPropio;
+            }
+            if self.foco == CampoModo::Destinos {
+                self.foco = CampoModo::Modo;
+                return AccionModo::Nada;
+            }
+        }
         match self.foco {
             CampoModo::Preparado => match tecla.code {
                 KeyCode::Up => self.mover_preparado(-1),
@@ -1914,5 +1958,115 @@ mod pruebas {
         sola.manejar(&tecla(KeyCode::Right));
         assert!(sola.visto);
         assert!(DialogoAgentes::Aceptar(sola).es_informativo());
+    }
+
+    // ------------------------------------- el destino fijo del panel (§6.2)
+
+    fn fijo(propios: Vec<i64>) -> DestinoFijo {
+        DestinoFijo {
+            host_id: 1,
+            host: "web-01".to_string(),
+            propios,
+            tambien: vec!["grupo produccion".to_string()],
+        }
+    }
+
+    fn para_web(propios: Vec<i64>) -> FormularioModo {
+        let (hosts, grupos, etiquetas) = inventario();
+        FormularioModo::para_host(&hosts, &grupos, &etiquetas, 8, 60, fijo(propios))
+    }
+
+    /// Con el destino fijo, el único destino es el host, marcado, y no se
+    /// toca: ni el buscador (las letras no escriben y el pegado no entra) ni
+    /// `Tab` pasan por él; el foco empieza en el modo.
+    #[test]
+    fn con_el_destino_fijo_solo_esta_el_host_y_no_se_toca() {
+        let mut formulario = para_web(Vec::new());
+        assert_eq!(formulario.foco, CampoModo::Modo);
+        assert_eq!(formulario.marcados(), vec![DestinoModo::Host(1)]);
+        assert_eq!(
+            formulario.opciones.len(),
+            1,
+            "ni todos, ni grupos ni etiquetas"
+        );
+        for _ in 0..4 {
+            formulario.manejar(&tecla(KeyCode::Tab));
+            assert_ne!(formulario.foco, CampoModo::Destinos);
+        }
+        // Aunque el foco llegara a los destinos, no escribe ni desmarca: se va
+        // al modo.
+        formulario.foco = CampoModo::Destinos;
+        formulario.manejar(&tecla(KeyCode::Char(' ')));
+        assert_eq!(formulario.foco, CampoModo::Modo);
+        assert_eq!(formulario.modo, ModoAgente::Mirar);
+        for caracter in "web".chars() {
+            formulario.manejar(&tecla(KeyCode::Char(caracter)));
+        }
+        assert!(formulario.busqueda.texto.is_empty());
+        assert_eq!(formulario.marcados(), vec![DestinoModo::Host(1)]);
+        assert!(!formulario.pegar_texto("db-01"));
+        // Los modos de siempre, también la vía libre (sin «todos»).
+        formulario.foco = CampoModo::Modo;
+        formulario.manejar(&tecla(KeyCode::Left));
+        assert_eq!(formulario.modo, ModoAgente::Libre);
+        assert_eq!(formulario.marcados(), vec![DestinoModo::Host(1)]);
+        assert_eq!(formulario.duraciones_min(), vec![15, 60, 240]);
+    }
+
+    /// `x` quita el suyo («o quitar el suyo») solo si el host tiene modos
+    /// propios; si no, lo dice y no hace nada.
+    #[test]
+    fn x_quita_el_suyo_solo_si_lo_tiene() {
+        let mut sin = para_web(Vec::new());
+        assert_eq!(sin.manejar(&tecla(KeyCode::Char('x'))), AccionModo::Nada);
+        assert!(sin
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("no tiene modo propio"));
+        let mut con = para_web(vec![5]);
+        assert_eq!(
+            con.manejar(&tecla(KeyCode::Char('x'))),
+            AccionModo::QuitarPropio
+        );
+        // Sin destino fijo, `x` es una letra del buscador.
+        let mut libre = formulario();
+        libre.foco = CampoModo::Destinos;
+        assert_eq!(libre.manejar(&tecla(KeyCode::Char('x'))), AccionModo::Nada);
+        assert_eq!(libre.busqueda.texto, "x");
+    }
+
+    /// PREPARADO con el destino fijo es el de ese host: se pide solo él y se
+    /// abre en él.
+    #[test]
+    fn preparado_de_un_host() {
+        let mut formulario = para_web(Vec::new());
+        formulario.manejar(&tecla(KeyCode::Left));
+        assert_eq!(
+            formulario.manejar(&tecla(KeyCode::Enter)),
+            AccionModo::Preparar
+        );
+        let pedidos = formulario.empezar_preparacion(RANGO_PRUEBA, Instant::now());
+        assert_eq!(pedidos, vec![1]);
+        assert!(formulario.poner_preparado(
+            RANGO_PRUEBA,
+            &[preparado(
+                1,
+                ClasePreparado::Verde,
+                "sudo bloqueado (setpriv)"
+            )],
+            Instant::now(),
+        ));
+        let preparado = formulario.preparado().expect("preparado");
+        assert_eq!(preparado.filas.len(), 1);
+        assert_eq!(preparado.filas[0].host.host, "web-01");
+        assert_eq!(preparado.destinos_finales(), vec![DestinoModo::Host(1)]);
+        // `Tab` pasa por PREPARADO y no por los destinos.
+        formulario.foco = CampoModo::Duracion;
+        formulario.manejar(&tecla(KeyCode::Tab));
+        assert_eq!(formulario.foco, CampoModo::Preparado);
+        formulario.manejar(&tecla(KeyCode::Tab));
+        assert_eq!(formulario.foco, CampoModo::Modo);
+        assert_eq!(formulario.manejar(&ctrl_k()), AccionModo::Abrir);
     }
 }

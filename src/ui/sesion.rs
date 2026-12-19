@@ -16,7 +16,7 @@ use tui_term::widget::{Cursor, PseudoTerminal};
 use crate::app::{paneles::DisposicionPaneles, App, PestanaUI};
 use crate::protocolo::{EstadoSesionRemota, InfoReconexion, Soltada, TmuxPestana};
 use crate::tema::Tema;
-use crate::ui::disposicion::{self, Disposicion};
+use crate::ui::disposicion::{self, prefijo_corto, Disposicion};
 
 /// Largo máximo del nombre de una pestaña en la barra.
 const NOMBRE_MAX: usize = 14;
@@ -635,20 +635,6 @@ fn estilo_pestaña(activa: bool, pestaña: &PestanaUI, tema: &Tema) -> Style {
     }
 }
 
-fn prefijo_corto(prefijo: &str) -> String {
-    let texto = prefijo.trim();
-    if let Some((modificador, tecla)) = texto.split_once('+') {
-        let modificador = modificador.trim();
-        let tecla = tecla.trim();
-        if (modificador.eq_ignore_ascii_case("ctrl") || modificador.eq_ignore_ascii_case("control"))
-            && tecla.chars().count() == 1
-        {
-            return format!("^{tecla}");
-        }
-    }
-    texto.to_string()
-}
-
 struct Elemento {
     completo: String,
     compacto: String,
@@ -914,7 +900,8 @@ fn barra_prefijo(app: &App, ancho: u16) -> Line<'static> {
         ("/ buscar", 3),
         ("o enlaces", 3),
         ("E escribir en varios", 3),
-        // CONTRATO-S3-P3: ("k agentes", 2), el panel de agentes del host.
+        // El panel de agentes del host (Fase 18b, §6.2).
+        ("k agentes", 2),
         ("l lista", 4),
         ("c conectar", 5),
         ("x cerrar", 4),

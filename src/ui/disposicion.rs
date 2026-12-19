@@ -274,6 +274,14 @@ pub const ESTRECHO_DIALOGO_AGENTES: u16 = 60;
 pub const MINIMO_PANEL_AGENTES: Tamano = Tamano::new(40, 12);
 pub const ESTRECHO_PANEL_AGENTES: u16 = 60;
 
+/// ¿Va el panel de agentes de la pestaña en su modo estrecho (un bloque cada
+/// vez, la cabecera corta y las teclas sin texto) en una terminal de este
+/// ancho? Se decide por el ancho de la terminal, como los demás diálogos.
+#[must_use]
+pub fn panel_agentes_estrecho(ancho: u16) -> bool {
+    ancho < ESTRECHO_PANEL_AGENTES
+}
+
 /// Mínimo que declara el diálogo abierto, si es de los que lo declaran.
 pub fn minimo_dialogo(dialogo: &crate::app::Dialogo) -> Option<Minimo> {
     use crate::app::Dialogo;
@@ -638,6 +646,23 @@ pub fn texto_ascii(texto: &str) -> String {
     salida
 }
 
+/// El prefijo de la Sesión en corto, como lo dicen la barra y los diálogos:
+/// `Ctrl+]` es `^]`; cualquier otro, tal cual.
+#[must_use]
+pub fn prefijo_corto(prefijo: &str) -> String {
+    let texto = prefijo.trim();
+    if let Some((modificador, tecla)) = texto.split_once('+') {
+        let modificador = modificador.trim();
+        let tecla = tecla.trim();
+        if (modificador.eq_ignore_ascii_case("ctrl") || modificador.eq_ignore_ascii_case("control"))
+            && tecla.chars().count() == 1
+        {
+            return format!("^{tecla}");
+        }
+    }
+    texto.to_string()
+}
+
 /// El texto tal cual o, en modo ASCII, sin glifos Unicode (`texto_ascii`).
 pub fn adaptar(texto: &str, ascii: bool) -> String {
     if ascii {
@@ -884,6 +909,32 @@ mod pruebas {
         assert_eq!(ventana(45, 48, 10, 50), 40, "sin hueco al final");
         assert_eq!(ventana(10, 3, 10, 50), 3);
         assert_eq!(ventana(10, 0, 10, 5), 0);
+    }
+
+    #[test]
+    fn el_panel_de_agentes_declara_su_minimo_y_su_modo_estrecho() {
+        assert_eq!(MINIMO_PANEL_AGENTES, Tamano::new(40, 12));
+        assert!(panel_agentes_estrecho(40));
+        assert!(panel_agentes_estrecho(ESTRECHO_PANEL_AGENTES - 1));
+        assert!(!panel_agentes_estrecho(ESTRECHO_PANEL_AGENTES));
+        assert!(!panel_agentes_estrecho(200));
+        // El panel sube el mínimo de la Sesión (40×8) al suyo.
+        let panel = crate::app::Dialogo::PanelAgentes(Box::new(
+            crate::app::agentes_panel::PanelAgentes::nuevo(1, "web-01"),
+        ));
+        let minimo = con_dialogo(minimo_de(Vista::Sesion, false), Some(&panel));
+        assert_eq!(
+            (minimo.tamano, minimo.exige),
+            (MINIMO_PANEL_AGENTES, "panel de agentes")
+        );
+    }
+
+    #[test]
+    fn el_prefijo_corto_es_el_de_la_barra() {
+        assert_eq!(prefijo_corto("Ctrl+]"), "^]");
+        assert_eq!(prefijo_corto(" ctrl + a "), "^a");
+        assert_eq!(prefijo_corto("Alt+x"), "Alt+x");
+        assert_eq!(prefijo_corto("Ctrl+Shift+x"), "Ctrl+Shift+x");
     }
 
     #[test]

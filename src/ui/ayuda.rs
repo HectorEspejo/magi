@@ -198,7 +198,10 @@ fn atajos_de(app: &App) -> (&'static str, Vec<(&'static str, &'static str)>) {
                         "^] a",
                         "agentes de IA: peticiones, modos y actividad (F11 en otras vistas)",
                     ),
-                    // CONTRATO-S3-P3: «^] k», el panel de agentes del host.
+                    (
+                        "^] k",
+                        "panel de agentes del host: aprobar, modo, terminar la vía libre, olvidar sudo",
+                    ),
                     ("^] c", "nueva sesión (paleta de hosts)"),
                     ("^] x", "cerrar la pestaña (confirma)"),
                     ("^] r", "reconectar la pestaña caída (una soltada pregunta antes)"),
@@ -422,8 +425,9 @@ fn atajos_de(app: &App) -> (&'static str, Vec<(&'static str, &'static str)>) {
                     ("r", "renovar el modo elegido (cuenta desde ahora)"),
                     (
                         "x",
-                        "quitar el modo elegido (sin confirmar; no vuelve); una vía \
-                         libre dice a qué hosts afecta y se cierra con su resumen",
+                        "quitar el modo elegido (sin confirmar; no vuelve); sobre una \
+                         vía libre, la termina: dice a qué hosts afecta y se cierra \
+                         con su resumen",
                     ),
                     ("a", "aceptar un host suspendido de la vía libre (Ctrl+K)"),
                     ("s", "olvidar el sudo «hasta el fin» de la vía libre"),
@@ -433,7 +437,11 @@ fn atajos_de(app: &App) -> (&'static str, Vec<(&'static str, &'static str)>) {
                     ("/", "filtrar el bloque"),
                     ("ctrl+k", "aprobar, solo dentro del diálogo de la petición"),
                     ("q / esc", "quitar el filtro o volver"),
-                    ("F11", "esta vista (en una sesión: prefijo a; en Termux, Ctrl+P)"),
+                    (
+                        "F11",
+                        "esta vista (en una sesión: prefijo a; el panel del host de la \
+                         pestaña: prefijo k; en Termux, Ctrl+P)",
+                    ),
                 ],
             ),
             Vista::Flota => (

@@ -1197,6 +1197,16 @@ impl App {
     // ------------------------------------------------------------ teclas
 
     pub(crate) fn tecla_sesion(&mut self, tecla: KeyEvent) {
+        // El panel de agentes aparcado bajo una deliberación MAGI que acaba de
+        // terminar (con `Esc`) vuelve antes de que nada llegue al remoto: la
+        // tecla es suya (T164).
+        if self.desaparcar_panel_agentes() {
+            if let Some(Dialogo::PanelAgentes(panel)) = self.dialogo.take() {
+                self.tecla_panel_agentes(panel, tecla);
+                self.restaurar_dialogo_apilado();
+            }
+            return;
+        }
         if self.modo_prefijo {
             self.modo_prefijo = false;
             if crate::teclas::es_prefijo(&tecla, self.prefijo) {
@@ -1894,10 +1904,14 @@ impl App {
         if self.vista != Vista::Sesion {
             return;
         }
-        // CONTRATO-S3-P1: con un diálogo (el panel de agentes incluido), la
-        // paleta, la ayuda, una deliberación o un diálogo de Servicios
-        // abiertos, el ratón no llega al remoto ni cambia el foco (fallo de
-        // antes, ligado a T164).
+        // Con un diálogo (el panel de agentes incluido, también aparcado bajo
+        // una deliberación), la paleta, la ayuda, una deliberación o un
+        // diálogo de Servicios abiertos, el ratón no llega al remoto, no
+        // enfoca otro panel y la rueda no abre el historial: lo de encima es
+        // lo que se usa (fallo de antes, ligado a T164).
+        if self.algo_encima_del_terminal() {
+            return;
+        }
         if self.historial.is_some() {
             self.raton_historial(&evento);
             return;
@@ -2001,6 +2015,18 @@ impl App {
         }
     }
 
+    /// ¿Hay algo encima del terminal que se lleva el ratón? Un diálogo (el
+    /// panel de agentes incluido, también aparcado), la paleta, la ayuda, una
+    /// deliberación o un diálogo de Servicios.
+    fn algo_encima_del_terminal(&self) -> bool {
+        self.dialogo.is_some()
+            || self.paleta.is_some()
+            || self.ayuda
+            || self.deliberacion.is_some()
+            || self.servicios.dialogo.is_some()
+            || self.agentes.panel_aparcado.is_some()
+    }
+
     fn raton_historial(&mut self, evento: &crossterm::event::MouseEvent) {
         let Some(area) = self.disposicion.modo_area else {
             return;
@@ -2032,6 +2058,15 @@ impl App {
     // ------------------------------------------------------------ pegado
 
     pub(crate) fn despachar_pegado(&mut self, mut texto: String) {
+        // El panel de agentes aparcado bajo una deliberación MAGI sigue abierto:
+        // el pegado nunca llega al remoto (T164). Si la deliberación ya
+        // terminó, el panel vuelve y el pegado es suyo.
+        if self.agentes.panel_aparcado.is_some() {
+            if self.deliberacion.is_some() {
+                return;
+            }
+            self.desaparcar_panel_agentes();
+        }
         // Fuera de la vista Sesión en vivo, el pegado va al campo con foco
         // (diálogo, búsqueda, filtro) si lo hay; si no, se descarta (§4.3).
         if let Some(dialogo) = self.dialogo.as_mut() {

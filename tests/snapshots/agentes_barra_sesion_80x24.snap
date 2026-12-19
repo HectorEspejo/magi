@@ -24,4 +24,4 @@ source: tests/redimensionado/vistas_r.rs
 
 
  ● 1/1 · web-01 · N h N m · clave · 1 ventana · ^] ?
- ⚠ 2 peticiones de agentes · claude en web-01 · F11
+ ⚠ 2 peticiones · claude pide una orden en web-01 · ^] k
