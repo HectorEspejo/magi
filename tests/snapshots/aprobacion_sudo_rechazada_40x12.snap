@@ -10,6 +10,6 @@ source: tests/redimensionado/arnes.rs
 ││ contraseña rechazada (intento 1 de ││
 ││ 3)                                 ││
 ││ Ctrl+K aprobar   x rechazar        ││
-││ ↑↓ mover   ↵ comprobar   Esc luego ││
+││ ↑↓ mover   Tab salir   Esc luego   ││
 └└────────────────────────────────────┘┘
- ↵ ssh  r sondear  ⇥ detalle  ? más
+ ✕ claude en web-01: la contraseña de s…

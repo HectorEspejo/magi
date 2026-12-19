@@ -42,7 +42,8 @@
 //!   `plazo`).
 //! - `E`: una por entrada. Tipos: `f` fichero, `d` directorio, `l` enlace (su `H`
 //!   es el SHA-256 del texto de `readlink`), `o` otro, `c` salida de una orden
-//!   (`@crontab`, `@atq`, `@crontab_root`), `x` nombre raro (lleva tabulador, salto
+//!   (`@crontab`, `@atq`, `@crontab_root`) o un texto del script (`@home`), `x`
+//!   nombre raro (lleva tabulador, salto
 //!   de línea, retorno o `\`: se enseña con `?` y no se calcula su SHA-256) y `?`
 //!   no se pudo leer (que **no** es «no está»). Los directorios llevan tamaño y
 //!   fecha `-` (solo se compara su tipo).
@@ -71,11 +72,18 @@
 //!   como mucho; con `ok`, `-`.
 //!
 //! La lista fija (informe §7.7): A, `~/.ssh` (`d`) y sus entradas a un nivel; B,
-//! los ficheros de arranque del shell y un nivel de `~/bin` y `~/.local/bin`; C,
+//! los ficheros de arranque del shell y un nivel de `~/bin` y `~/.local/bin`, y
+//! `@home`; C,
 //! `@crontab`, `@atq` y `~/.config/systemd/user` a dos niveles; D, los del
 //! sistema (`/etc/cron.d` y `/etc/profile.d` a un nivel y `/etc/systemd/system` a
 //! dos); E, `/etc/sudoers`, `/etc/sudoers.d/`, `/root/.ssh/authorized_keys` y
-//! `@crontab_root`.
+//! `@crontab_root`. El hogar de A, B y C (el `~`) sale de passwd por el uid,
+//! no del HOME del entorno, que el arranque puede cambiar (un `export
+//! HOME=~/.señuelo` haría mirar una copia); `@home` (tipo `c`) es «igual»,
+//! «distinto» o «sin_passwd» según el HOME del entorno sea el de passwd, sea
+//! otro o no haya passwd (entonces el hogar es el HOME del entorno): si cambia
+//! entre dos fotos, la comparación lo da como un cambio en B (hallazgo 12 de la
+//! revisión del Sprint 2).
 //!
 //! # Lectura (T2: entrada no fiable, nunca pánico)
 //!
@@ -2781,6 +2789,43 @@ mod pruebas {
         // Una foto comparada consigo misma no cambia.
         assert_eq!(
             comparar(&antes, &antes, Grupos::ARRANQUE),
+            Comparacion::default()
+        );
+    }
+
+    /// Hallazgo 12: `@home` (tipo `c`, en B) que pasa de «igual» a
+    /// «distinto» (un `export HOME=…` en el arranque) es un cambio en B.
+    #[test]
+    fn un_home_que_deja_de_ser_el_de_passwd_es_un_cambio_en_b() {
+        // El tamaño y el SHA-256 del texto (aquí, dos SHA-256 cualesquiera).
+        let foto = |marca: &str| {
+            let sha = if marca == "igual" { SHA_A } else { SHA_B };
+            let salida = format!(
+                "MAGI-FOTO\t1\t1700000000\tsha256sum\nG\tB\tok\t-\n\
+                 E\tB\tc\t{}\t-\t@home\nH\t{sha}\t@home\nFIN\t1\n",
+                marca.len()
+            );
+            parsear_salida(salida.as_bytes(), Grupos::NINGUNO.con(Grupo::B))
+                .expect("foto")
+                .0
+        };
+        let comparacion = comparar(
+            &foto("igual"),
+            &foto("distinto"),
+            Grupos::NINGUNO.con(Grupo::B),
+        );
+        assert_eq!(comparacion.cambios.len(), 1, "{comparacion:?}");
+        let cambio = &comparacion.cambios[0];
+        assert_eq!(
+            (cambio.clase, cambio.grupo, cambio.ruta.as_str()),
+            (ClaseCambio::Cambiado, Grupo::B, "@home")
+        );
+        assert_eq!(
+            comparar(
+                &foto("igual"),
+                &foto("igual"),
+                Grupos::NINGUNO.con(Grupo::B)
+            ),
             Comparacion::default()
         );
     }

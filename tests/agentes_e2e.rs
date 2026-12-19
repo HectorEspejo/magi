@@ -90,7 +90,7 @@ use std::time::Duration;
 use serde_json::{json, Value};
 
 use magi::agentes::claves;
-use magi::agentes::peticiones::NecesidadSudo;
+use magi::agentes::peticiones::{NecesidadSudo, MENSAJE_SUDO_NO_VALE};
 use magi::agentes::protocolo::{ClientePuerta, EstadoPeticion};
 use magi::agentes::salida::bloques_de_datos;
 use magi::almacen::agentes::{DestinoModo, ModoAgente};
@@ -3552,17 +3552,26 @@ async fn d_con_sudo_una_contrasena_mala_no_toca_nada_y_tampoco_se_filtra() {
         .await;
     let peticion = llamada.espera("pendiente");
     banco.ver_pendiente(peticion).await;
+    // sudo la rechaza al aprobar, antes de subir nada: la petición sigue
+    // pendiente (para escribirla otra vez) y el agente sigue esperando.
+    let resolucion = banco.aprobar_con_sudo(peticion, &mala).await;
     assert_eq!(
-        banco.aprobar_con_sudo(peticion, &mala).await.estado,
-        EstadoPeticion::EnCurso
+        resolucion.estado,
+        EstadoPeticion::Pendiente,
+        "{resolucion:?}"
+    );
+    assert_eq!(
+        resolucion.mensaje.as_deref(),
+        Some(MENSAJE_SUDO_NO_VALE),
+        "{resolucion:?}"
+    );
+    // La persona la rechaza después.
+    assert_eq!(
+        banco.rechazar(peticion, None).await.estado,
+        EstadoPeticion::Rechazada
     );
     let resultado = mcp.esperar_fin(peticion).await;
-    resultado.mal("fallo_remoto");
-    assert!(
-        resultado.mensaje().contains("rechazó la contraseña"),
-        "{}",
-        resultado.todo()
-    );
+    resultado.mal("rechazada");
     // El original, intacto, y sin sobras; sin reintentos de la contraseña.
     assert_eq!(
         std::fs::read_to_string(banco.camino("f.conf")).unwrap(),
@@ -3571,13 +3580,14 @@ async fn d_con_sudo_una_contrasena_mala_no_toca_nada_y_tampoco_se_filtra() {
     assert_eq!(sobrantes(banco.remoto.path()), Vec::<String>::new());
     assert!(banco.llamadas_de("install").is_empty());
     assert!(banco.llamadas_de("mv").is_empty());
-    let fila = banco.acciones().remove(0);
-    assert!(
-        fila.contains("fallida") && !fila.contains("escritos"),
-        "{fila}"
-    );
+    for fila in banco.acciones() {
+        assert!(!fila.contains("escritos"), "{fila}");
+    }
     banco
-        .no_esta_en_ningun_sitio(&mala, &[llamada.todo(), resultado.todo()])
+        .no_esta_en_ningun_sitio(
+            &mala,
+            &[llamada.todo(), resultado.todo(), format!("{resolucion:?}")],
+        )
         .await;
     mcp.terminar().await;
 }

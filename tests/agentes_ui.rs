@@ -22,6 +22,10 @@
 //! resumen FIN DE LA VÍA LIBRE (se apila fuera de la Sesión y en ella espera;
 //! `↵` abre Archivos en la carpeta de una ruta y `r` vuelve a comprobar un host
 //! «sin comprobar»), `x` sobre una vía libre y las vías libres que cierra `X`.
+//! Desde las correcciones del Sprint 2: el resumen no sale encima de un campo
+//! en el que se escribe (`App::escribiendo_texto`), recién salido no se cierra
+//! con `Esc` ni `q`, vuelve a la espera si la ventana pasa a la Sesión, y las
+//! verificaciones previas cuentan en la huella de cobertura.
 
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
@@ -54,6 +58,7 @@ use magi::protocolo::{
 use magi::servidor::puerta_libre::{self, FuenteProcesos, SudoPreparado};
 use magi::tema::Tema;
 use magi::ui::Vista;
+use magi_nucleo::deliberacion::DatosVerificaciones;
 
 struct Entorno {
     _temporal: tempfile::TempDir,
@@ -1910,6 +1915,60 @@ fn cambiar_lo_que_cubre_un_modo_en_el_inventario_avisa_al_servidor() {
     assert_eq!(modos_cambiados(&prueba.drenar()), 0);
 }
 
+/// Regresión (hallazgo 30 de la revisión del Sprint 2 de la 18b): las
+/// verificaciones previas se guardan aparte de los hosts y la huella de
+/// cobertura no las contaba, así que un host que las ganaba (y con ellas deja
+/// de poder ir por la vía libre, §7.8) no avisaba al servidor con
+/// `ModosCambiados`: la vía seguía abierta hasta su relectura. Ahora sí, al
+/// guardarlas y al quitarlas.
+#[test]
+fn guardar_o_quitar_verificaciones_previas_avisa_al_servidor() {
+    let mut prueba = Prueba::nueva();
+    let web = prueba.sembrado.web01;
+    prueba.drenar();
+    prueba.app.recargar_inventario().unwrap();
+    assert_eq!(modos_cambiados(&prueba.drenar()), 0);
+    let guardar = |prueba: &mut Prueba, datos: &DatosVerificaciones| {
+        prueba
+            .app
+            .almacen
+            .guardar_verificaciones(web, datos)
+            .expect("verificaciones");
+        // Lo que hace la ficha al guardar: releer el inventario.
+        prueba.app.recargar_inventario().unwrap();
+    };
+    let activas = DatosVerificaciones {
+        salud: true,
+        ..DatosVerificaciones::default()
+    };
+    guardar(&mut prueba, &activas);
+    assert_eq!(
+        modos_cambiados(&prueba.drenar()),
+        1,
+        "ganar verificaciones no avisó"
+    );
+    // Releer sin cambios no avisa otra vez.
+    prueba.app.recargar_inventario().unwrap();
+    assert_eq!(modos_cambiados(&prueba.drenar()), 0);
+    // Cambiar cuáles (siguen activas) no cambia en qué hosts entra la vía.
+    guardar(
+        &mut prueba,
+        &DatosVerificaciones {
+            tests: true,
+            tests_comando: Some("true".to_string()),
+            ..activas.clone()
+        },
+    );
+    assert_eq!(modos_cambiados(&prueba.drenar()), 0);
+    // Desmarcadas todas es como quitarlas: vuelve a avisar.
+    guardar(&mut prueba, &DatosVerificaciones::default());
+    assert_eq!(
+        modos_cambiados(&prueba.drenar()),
+        1,
+        "quitar verificaciones no avisó"
+    );
+}
+
 // ---------------------------------------------------------------- X: cortar
 
 #[test]
@@ -3713,6 +3772,12 @@ fn elegir_fila(prueba: &mut Prueba, es: impl Fn(&magi::app::agentes::fin_libre::
     prueba.tecla(KeyCode::F(12));
 }
 
+/// Quita la guarda de recién salido del resumen de arriba (el reloj es un
+/// dato: sin dormir), para que `Esc` y `q` lo cierren.
+fn sin_guarda(prueba: &mut Prueba) {
+    fin_arriba(prueba).ignorar_hasta = None;
+}
+
 /// Una ventana en la vista Sesión con la pestaña de web-01.
 fn en_sesion(prueba: &mut Prueba) {
     prueba.servidor(bienvenida(Vec::new(), vec![sesion(1, "web-01")]));
@@ -3887,6 +3952,10 @@ fn fuera_de_la_sesion_el_resumen_se_apila_con_cada_host() {
     // Nada se manda al servidor ni se anota: el servidor ya lo anotó.
     assert!(prueba.drenar().is_empty());
     assert!(prueba.registro("agente_libre_cerrado").is_empty());
+    // Recién salido, `Esc` no lo cierra (era para otra cosa); después, sí.
+    prueba.tecla(KeyCode::Esc);
+    fin_arriba(&mut prueba);
+    sin_guarda(&mut prueba);
     prueba.tecla(KeyCode::Esc);
     assert!(prueba.app.dialogo.is_none());
 }
@@ -3921,6 +3990,92 @@ fn el_resumen_espera_a_que_se_cierre_un_dialogo_a_medias_sin_quitarle_teclas() {
     fin_arriba(&mut prueba);
 }
 
+/// Regresión (hallazgo 26 de la revisión del Sprint 2 de la 18b): FIN DE LA VÍA
+/// LIBRE salía encima de un filtro a medio escribir y se llevaba sus teclas
+/// (en Flota, con `/` y «w», la `e` se perdía, la `q` lo cerraba sin verlo y
+/// el filtro se quedaba en «w»). Ahora espera a que se deje de escribir (un
+/// solo predicado, `App::escribiendo_texto`) y, recién salido, ni `Esc` ni `q`
+/// lo cierran.
+#[test]
+fn el_resumen_no_sale_encima_de_un_filtro_a_medias_ni_se_cierra_sin_verlo() {
+    // (vista, tecla que lleva a ella)
+    let vistas: [(Vista, Option<KeyCode>); 3] = [
+        (Vista::Flota, None),
+        (Vista::Agentes, Some(KeyCode::F(11))),
+        (Vista::Registro, Some(KeyCode::F(7))),
+    ];
+    for (indice, (vista, tecla)) in vistas.into_iter().enumerate() {
+        let mut prueba = Prueba::con_tamano(100, 30);
+        if let Some(tecla) = tecla {
+            prueba.tecla(tecla);
+        }
+        assert_eq!(prueba.app.vista, vista);
+        prueba.tecla(KeyCode::Char('/'));
+        prueba.escribir("w");
+        assert!(prueba.app.escribiendo_texto(), "{vista:?}");
+        let resumen = resumen_de_ejemplo(&prueba, 10 + indice as i64);
+        prueba.servidor(MensajeServidor::ResumenLibre(resumen));
+        assert!(
+            prueba.app.dialogo.is_none(),
+            "{vista:?}: FIN salió encima del filtro a medias"
+        );
+        // Lo que se sigue tecleando es del filtro.
+        prueba.escribir("eq");
+        assert!(prueba.app.dialogo.is_none(), "{vista:?}");
+        assert!(prueba.app.escribiendo_texto(), "{vista:?}");
+        assert!(
+            prueba.texto().contains("weq"),
+            "{vista:?}: el filtro perdió letras\n{}",
+            prueba.texto()
+        );
+        assert_eq!(
+            prueba.app.agentes.resumenes.pendientes.len(),
+            1,
+            "{vista:?}"
+        );
+        // Al dejar el filtro (↵), sale; recién salido, ni `Esc` ni `q` lo
+        // cierran sin verlo.
+        prueba.tecla(KeyCode::Enter);
+        assert!(!prueba.app.escribiendo_texto(), "{vista:?}");
+        fin_arriba(&mut prueba);
+        prueba.tecla(KeyCode::Esc);
+        prueba.tecla(KeyCode::Char('q'));
+        assert_eq!(
+            fin_arriba(&mut prueba).resumen.modo_id,
+            7,
+            "{vista:?}: se cerró sin verlo"
+        );
+        assert!(
+            prueba.app.agentes.resumenes.pendientes.is_empty(),
+            "{vista:?}"
+        );
+        // Pasada la guarda, sí.
+        sin_guarda(&mut prueba);
+        prueba.tecla(KeyCode::Char('q'));
+        assert!(prueba.app.dialogo.is_none(), "{vista:?}");
+    }
+}
+
+/// La ficha de un host es toda campos: el resumen tampoco sale encima mientras
+/// se edita, y sale al dejarla.
+#[test]
+fn el_resumen_no_sale_encima_de_la_ficha_de_un_host() {
+    let mut prueba = Prueba::con_tamano(100, 30);
+    prueba.tecla(KeyCode::F(2));
+    prueba.app.seleccionar_host_id(prueba.sembrado.db01);
+    prueba.tecla(KeyCode::Char('e'));
+    assert_eq!(prueba.app.vista, Vista::Ficha, "{}", prueba.texto());
+    assert!(prueba.app.escribiendo_texto());
+    let resumen = resumen_de_ejemplo(&prueba, 1);
+    prueba.servidor(MensajeServidor::ResumenLibre(resumen));
+    assert!(prueba.app.dialogo.is_none(), "FIN salió encima de la ficha");
+    assert_eq!(prueba.app.agentes.resumenes.pendientes.len(), 1);
+    // Sin cambios, `Esc` deja la ficha y el resumen sale.
+    prueba.tecla(KeyCode::Esc);
+    assert_ne!(prueba.app.vista, Vista::Ficha);
+    fin_arriba(&mut prueba);
+}
+
 #[test]
 fn dos_resumenes_salen_de_uno_en_uno() {
     let mut prueba = Prueba::nueva();
@@ -3934,8 +4089,10 @@ fn dos_resumenes_salen_de_uno_en_uno() {
     prueba.servidor(MensajeServidor::ResumenLibre(segundo));
     assert_eq!(fin_arriba(&mut prueba).resumen.modo_id, 7);
     assert_eq!(prueba.app.agentes.resumenes.pendientes.len(), 1);
+    sin_guarda(&mut prueba);
     prueba.tecla(KeyCode::Esc);
     assert_eq!(fin_arriba(&mut prueba).resumen.modo_id, 8);
+    sin_guarda(&mut prueba);
     prueba.tecla(KeyCode::Esc);
     assert!(prueba.app.dialogo.is_none());
     assert!(prueba.app.agentes.resumenes.pendientes.is_empty());
@@ -3978,6 +4135,110 @@ fn en_la_sesion_el_resumen_no_se_abre_solo_y_la_barra_lo_dice() {
     assert_eq!(prueba.app.vista, Vista::Agentes);
     assert_eq!(fin_arriba(&mut prueba).resumen.hosts.len(), 3);
     assert!(prueba.app.agentes.resumenes.pendientes.is_empty());
+}
+
+/// Regresión (hallazgo 27 de la revisión del Sprint 2 de la 18b): con FIN DE
+/// LA VÍA LIBRE abierto en Flota, la pestaña pedida (`↵` en un host) llegaba
+/// sola, la ventana pasaba a la Sesión con FIN pintado encima del terminal y
+/// lo que se tecleaba para el shell iba a FIN (la `q` lo cerraba sin verlo).
+/// Ahora, al pasar a la Sesión por cualquier camino, FIN vuelve a la espera,
+/// el primero, y la barra lo dice con la tecla que lleva fuera (T164).
+#[test]
+fn un_resumen_abierto_vuelve_a_la_espera_cuando_la_ventana_pasa_a_la_sesion() {
+    let mut prueba = Prueba::con_tamano(120, 30);
+    prueba.servidor(bienvenida(Vec::new(), Vec::new()));
+    // La conexión con web-01 está en curso (↵ en Flota) cuando llega el
+    // resumen, y otro resumen ya esperaba.
+    prueba.app.aperturas_pendientes.insert(1);
+    let resumen = resumen_de_ejemplo(&prueba, 1);
+    prueba.servidor(MensajeServidor::ResumenLibre(resumen));
+    let otro = resumen_con(
+        8,
+        vec![host_del_resumen(1, "web-01", Comprobacion::SoloLectura)],
+        2,
+    );
+    prueba.servidor(MensajeServidor::ResumenLibre(otro));
+    assert_eq!(fin_arriba(&mut prueba).resumen.modo_id, 7);
+    assert_eq!(prueba.app.agentes.resumenes.pendientes.len(), 1);
+    // Llega la pestaña pedida: la ventana pasa sola a la Sesión.
+    prueba.servidor(MensajeServidor::Sesiones {
+        lista: vec![sesion(1, "web-01")],
+    });
+    assert_eq!(prueba.app.vista, Vista::Sesion);
+    assert!(
+        prueba.app.dialogo.is_none(),
+        "FIN sigue encima del terminal"
+    );
+    let pendientes: Vec<i64> = prueba
+        .app
+        .agentes
+        .resumenes
+        .pendientes
+        .iter()
+        .map(|pendiente| pendiente.vista.resumen.modo_id)
+        .collect();
+    assert_eq!(pendientes, vec![7, 8], "el que se veía, el primero");
+    assert!(
+        !prueba.texto().contains("FIN DE LA VÍA LIBRE"),
+        "{}",
+        prueba.texto()
+    );
+    // Sin el mensaje de la sesión abierta, la barra lo dice.
+    prueba.app.mensaje = None;
+    prueba.servidor(MensajeServidor::PeticionesAgente { lista: Vec::new() });
+    let barra = prueba.barra();
+    assert!(
+        barra.contains("2 vías libres acabadas") && barra.contains("^] a"),
+        "{barra}"
+    );
+    // Lo que se teclea va al shell.
+    prueba.drenar();
+    prueba.escribir("lq");
+    let enviados = prueba.drenar();
+    assert!(
+        !enviados.is_empty()
+            && enviados
+                .iter()
+                .all(|mensaje| matches!(mensaje, MensajeCliente::Teclas { .. })),
+        "{enviados:?}"
+    );
+    assert_eq!(prueba.app.agentes.resumenes.pendientes.len(), 2);
+    // `prefijo a` sale de la Sesión y el resumen vuelve, entero.
+    prueba.tecla_con(KeyCode::Char(']'), KeyModifiers::CONTROL);
+    prueba.tecla(KeyCode::Char('a'));
+    assert_eq!(prueba.app.vista, Vista::Agentes);
+    let vista = fin_arriba(&mut prueba);
+    assert_eq!(vista.resumen.modo_id, 7);
+    assert_eq!(vista.resumen.hosts.len(), 3);
+}
+
+/// Lo mismo con el resumen debajo de otro diálogo (una aprobación abierta
+/// encima): al pasar a la Sesión vuelve a la espera y no reaparece sobre el
+/// terminal al cerrar el de encima.
+#[test]
+fn un_resumen_apilado_tampoco_vuelve_encima_del_terminal() {
+    let mut prueba = Prueba::con_tamano(120, 30);
+    prueba.servidor(bienvenida(Vec::new(), Vec::new()));
+    prueba.app.aperturas_pendientes.insert(1);
+    let resumen = resumen_de_ejemplo(&prueba, 1);
+    prueba.servidor(MensajeServidor::ResumenLibre(resumen));
+    fin_arriba(&mut prueba);
+    // Una aprobación se apila encima (el resumen queda debajo).
+    prueba.app.revisar_peticion_agente(RANGO_AGENTES + 5);
+    prueba.paso();
+    assert!(matches!(prueba.app.dialogo, Some(Dialogo::Aprobacion(_))));
+    prueba.servidor(MensajeServidor::Sesiones {
+        lista: vec![sesion(1, "web-01")],
+    });
+    assert_eq!(prueba.app.vista, Vista::Sesion);
+    assert_eq!(prueba.app.agentes.resumenes.pendientes.len(), 1);
+    // Al cerrar la aprobación no sale nada encima del terminal.
+    prueba.tecla(KeyCode::Esc);
+    assert!(prueba.app.dialogo.is_none(), "{}", prueba.texto());
+    assert_eq!(prueba.app.agentes.resumenes.pendientes.len(), 1);
+    prueba.app.mensaje = None;
+    prueba.servidor(MensajeServidor::PeticionesAgente { lista: Vec::new() });
+    assert!(prueba.barra().contains("^] a"), "{}", prueba.barra());
 }
 
 #[test]
@@ -4170,6 +4431,7 @@ fn un_resumen_repetido_no_sale_dos_veces() {
     prueba.servidor(MensajeServidor::ResumenLibre(resumen.clone()));
     prueba.servidor(MensajeServidor::ResumenLibre(resumen.clone()));
     // Uno solo: al cerrarlo no queda otro debajo.
+    sin_guarda(&mut prueba);
     prueba.tecla(KeyCode::Esc);
     assert!(prueba.app.dialogo.is_none());
     prueba.servidor(MensajeServidor::ResumenLibre(resumen));

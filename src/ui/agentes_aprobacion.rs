@@ -903,14 +903,7 @@ fn pie_de_sudo(
             ));
         }
         NecesidadSudo::ConClave => {
-            if sudo.comprobando() {
-                lineas.push((0, en_acento("sudo  comprobando la contraseña…", tema)));
-            } else if sudo.comprobada() {
-                lineas.push((
-                    1,
-                    en_correcto(format!("sudo  {marca} contraseña comprobada"), tema),
-                ));
-            } else if sudo.en_memoria {
+            if sudo.en_memoria {
                 lineas.push((
                     1,
                     en_correcto(format!("sudo  {marca} contraseña en memoria"), tema),
@@ -992,9 +985,9 @@ fn plano<'a>(dialogo: &'a DialogoAprobacion, tema: &Tema, estrecho: bool, ahora:
     let mut region = region_de(dialogo, detalle, forma, tema);
     let mut pie: Vec<LineaConPrioridad> = Vec::new();
     // Obsoleto (la petición ya no está pendiente y el diálogo sigue abierto
-    // porque se escribía en él): se enseña lo que era, para leerlo, con la
-    // razón en rojo y solo las teclas de cerrar. Sea cual sea la fase en que
-    // estaba.
+    // porque se escribía en él, o su aviso del arranque cambió): se enseña lo
+    // que era, para leerlo, con la razón en rojo y solo las teclas de cerrar.
+    // Sea cual sea la fase en que estaba.
     if let Some(razon) = &dialogo.obsoleta {
         cabecera.retain(|(prioridad, _)| *prioridad <= 1);
         pie.push((0, en_critico(dato(razon, ascii), tema)));
@@ -1016,9 +1009,16 @@ fn plano<'a>(dialogo: &'a DialogoAprobacion, tema: &Tema, estrecho: bool, ahora:
             ("Esc ↵", "cerrar sin hacer nada")
         });
         pie.push((0, teclas(&pares, tema)));
+        // La petición sigue pendiente si lo que cambió es el arranque: el
+        // título no dice que ya no lo esté.
+        let que = if dialogo.arranque_cambiado {
+            "EL ARRANQUE CAMBIÓ"
+        } else {
+            "YA NO PENDIENTE"
+        };
         return Plano {
             titulo: format!(
-                "YA NO PENDIENTE {punto} {} {punto} {}",
+                "{que} {punto} {} {punto} {}",
                 dato(&detalle.agente, ascii),
                 dato(&detalle.herramienta, ascii)
             ),
@@ -1052,9 +1052,11 @@ fn plano<'a>(dialogo: &'a DialogoAprobacion, tema: &Tema, estrecho: bool, ahora:
             if detalle.sudo_libre && !(dialogo.sudo.campo_visible() && dialogo.sudo.foco) {
                 pares.push(("←→", "permiso"));
             }
+            // La contraseña la prueba el servidor al aprobar: `↵` no hace nada
+            // en el campo y `Tab` sale de él.
             if dialogo.sudo.campo_visible() {
                 pares.push(if dialogo.sudo.foco {
-                    ("↵", "comprobar")
+                    ("Tab", "salir")
                 } else {
                     ("Tab", "contraseña")
                 });
@@ -1121,17 +1123,14 @@ fn plano<'a>(dialogo: &'a DialogoAprobacion, tema: &Tema, estrecho: bool, ahora:
             ));
             pie.extend(pie_de_sudo(dialogo, detalle, estrecho, tema));
             pie.push(linea_de_edad(detalle, ahora, tema));
-            pie.push((
-                0,
-                teclas(
-                    if estrecho {
-                        &[("↵", "comprobar"), ("Esc", "luego")]
-                    } else {
-                        &[("↵", "comprobar y deliberar"), ("Esc", "más tarde")]
-                    },
-                    tema,
-                ),
-            ));
+            // Sin más intentos no hay campo: solo rechazar o dejarla.
+            let pares: &[(&str, &str)] = match (dialogo.sudo.bloqueado, estrecho) {
+                (false, true) => &[("↵", "deliberar"), ("Esc", "luego")],
+                (false, false) => &[("↵", "deliberar"), ("Esc", "más tarde")],
+                (true, true) => &[("x", "rechazar"), ("Esc", "luego")],
+                (true, false) => &[("x", "rechazar con motivo"), ("Esc", "más tarde")],
+            };
+            pie.push((0, teclas(pares, tema)));
         }
         FaseAprobacion::Aprobando | FaseAprobacion::Rechazando => {
             let texto = if dialogo.fase == FaseAprobacion::Aprobando {

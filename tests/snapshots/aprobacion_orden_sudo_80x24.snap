@@ -18,7 +18,7 @@ source: tests/redimensionado/arnes.rs
 ││  Contraseña de sudo  [ •••••••••••••••┃ ]  (no la verá el agente)          ││
 ││  Pedida hace 1 min · caduca en 9 min                                       ││
 ││  Ctrl+K aprobar   x rechazar con motivo   ↑↓ PgUp PgDn desplazar           ││
-││  ↵ comprobar   Esc más tarde                                               ││
+││  Tab salir   Esc más tarde                                                 ││
 ││                                                                            ││
 │└────────────────────────────────────────────────────────────────────────────┘│
 │                                                                              │

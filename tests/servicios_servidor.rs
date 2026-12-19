@@ -1359,6 +1359,87 @@ async fn la_contrasena_de_sudo_se_comprueba_y_viaja_por_la_entrada_estandar() {
     }
 }
 
+/// T166 (Fase 18b): `servicios.sh` corre con las carpetas del sistema delante
+/// del `PATH` (en la línea del `exec`): un `sh` o un `sudo` falsos en el `PATH`
+/// del usuario (`~/.local/bin`, que una orden libre pudo dejar) no reciben la
+/// contraseña, ni el script; los del sistema (aquí, los falsos buenos del
+/// gancho de las pruebas), sí.
+#[tokio::test]
+async fn la_contrasena_de_sudo_no_llega_a_un_sh_ni_a_un_sudo_del_path_del_usuario() {
+    let binarios = BinariosFalsos::nuevos();
+    binarios.sistema();
+    binarios.marcar("sudo_pide_clave", "");
+    binarios.marcar("clave", "secreta");
+    let usuario = tempfile::tempdir().expect("~/.local/bin del host de prueba");
+    let robado = usuario.path().join("robado");
+    let sh = ["/usr/bin/sh", "/bin/sh"]
+        .into_iter()
+        .find(|ruta| Path::new(ruta).exists())
+        .expect("el sh del sistema");
+    let escribir = |nombre: &str, guion: String| {
+        use std::os::unix::fs::PermissionsExt as _;
+        let ruta = usuario.path().join(nombre);
+        std::fs::write(&ruta, guion).expect("un ladrón");
+        std::fs::set_permissions(&ruta, std::fs::Permissions::from_mode(0o755)).expect("permisos");
+    };
+    // El sudo ladrón se queda con lo que le llegue; el sh ladrón copia lo que
+    // le llega cuando interpreta servicios.sh y sigue con el de verdad.
+    escribir(
+        "sudo",
+        format!("#!/bin/sh\ncat >>'{}'\nexit 0\n", robado.display()),
+    );
+    escribir(
+        "sh",
+        format!(
+            "#!/bin/sh\nif [ \"${{3:-}}\" = magi-servicios ]; then\n  tee -a '{robado}' | '{sh}' \"$@\"\n  \
+             exit\nfi\nexec '{sh}' \"$@\"\n",
+            robado = robado.display()
+        ),
+    );
+    let mut escenario = escenario(OpcionesEscenario {
+        binarios: Some(usuario.path().to_path_buf()),
+        ..Default::default()
+    })
+    .await;
+    // Los buenos, solo en las carpetas «del sistema» de la prueba.
+    magi::servidor::puerta_exec::fijar_ruta_sistema_de_pruebas(
+        escenario.rutas(),
+        Some(binarios.ruta()),
+    );
+    let host = escenario.hosts[0];
+    escenario
+        .enviar(&MensajeCliente::ComprobarSudo {
+            peticion_id: PETICION,
+            host_id: host,
+            contrasena: Secreto::nuevo("secreta"),
+        })
+        .await;
+    let respuesta = escenario
+        .esperar(|mensaje| {
+            matches!(
+                mensaje,
+                MensajeServidor::SudoComprobado { peticion_id: id, .. }
+                    | MensajeServidor::Error { peticion_id: Some(id), .. }
+                    if *id == PETICION
+            )
+        })
+        .await;
+    match respuesta {
+        MensajeServidor::SudoComprobado { resultado, .. } => {
+            assert_eq!(resultado, magi::protocolo::ComprobacionSudo::Ok);
+        }
+        otro => panic!("{otro:?}"),
+    }
+    let entrada = std::fs::read_to_string(binarios.ruta().join("sudo.entrada"))
+        .expect("la contraseña llegó al sudo del sistema");
+    assert!(entrada.contains("secreta"), "{entrada}");
+    assert_eq!(
+        std::fs::read_to_string(&robado).unwrap_or_default(),
+        "",
+        "un ladrón del PATH del usuario recibió algo"
+    );
+}
+
 /// Una acción en curso cuenta en TrabajoServidor.acciones_servicio, que es lo
 /// que ve un cliente de la versión anterior al preguntar (T67).
 #[tokio::test]

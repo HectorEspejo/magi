@@ -3,18 +3,22 @@
 #
 # MAGI lo manda por la ENTRADA ESTÁNDAR de un canal exec del pool, leído entero
 # antes de ejecutar nada, con el mismo arranque mínimo que terminal_tmux.sh en la
-# línea de órdenes («sh -c '<arranque>' magi-agentes <suborden> <argumentos…>»):
-# en la línea solo van ese arranque y los argumentos validados, nunca el script
-# (Dropbear limita su longitud, D357). Todo argumento se valida aquí y en Rust y
-# va siempre como argumento: nunca se interpola en una orden. En el host solo se
-# usa sh POSIX y, si existen, coreutils (timeout, stat, sha256sum…), awk,
-# systemctl, journalctl, docker, podman y sudo y, para la vía libre (Fase 18b),
-# setpriv o python3, shasum, readlink, crontab, atq, ps y getconf, siempre por
-# el nombre (el del PATH, nunca una ruta absoluta). Las subórdenes que llaman a
+# línea de órdenes («PATH=<RUTA_SISTEMA>:"$PATH" sh -c '<arranque>' magi-agentes
+# <suborden> <argumentos…>»; el PATH de delante, para que el «sh» salga de las
+# carpetas del sistema: ver RUTA_SISTEMA): en la línea solo van ese arranque y
+# los argumentos validados, nunca el script (Dropbear limita su longitud, D357)
+# ni un texto del agente (la orden de «ejecutar_libre» va por la entrada, tras
+# el script). Todo argumento se valida aquí y en Rust y va siempre como
+# argumento: nunca se interpola en una orden. En el host solo se usa sh POSIX y,
+# si existen, coreutils (timeout, stat, sha256sum…), awk, systemctl,
+# journalctl, docker, podman y sudo y, para la vía libre (Fase 18b), setpriv o
+# python3, shasum, readlink, crontab, atq, ps, getconf y getent, siempre por el
+# nombre (el del PATH, nunca una ruta absoluta). Las subórdenes que llaman a
 # sudo o miran el sistema («sudo_n», «sudo_validar», «ejecutar_sudo»,
-# «escribir», «preparar_libre», «foto» y «foto_sudo») cambian antes de nada su
-# PATH por el de las carpetas del sistema (RUTA_SISTEMA, más abajo; Fase 18b,
-# T166), y «setpriv» y «python3» se buscan siempre ahí.
+# «escribir», «preparar_libre», «foto», «foto_sudo» y «ejecutar_libre») cambian
+# antes de nada su PATH por el de las carpetas del sistema (RUTA_SISTEMA, más
+# abajo; Fase 18b, T166), y «setpriv», «python3» y el «timeout» de la vía libre
+# se buscan siempre ahí.
 #
 # Sin rangos de caracteres (de la «a» a la «z», del 0 al 9…): dependen del idioma
 # del host, y un canal exec no lo fija. Las listas van escritas carácter a
@@ -63,10 +67,14 @@
 #   sudo_validar
 #       Lee la contraseña de sudo (una línea; vacía o sin línea = sin
 #       contraseña: ver «La contraseña de sudo» más abajo) y la prueba UNA sola
-#       vez con «sudo -S -p '' -v». Sale con 0 si vale (o si ya se es root), 80 si
-#       sudo la rechaza (sin reintentar), 77 si hace falta una y no se dio, 69 si
-#       sudo no deja a ese usuario, 78 si no hay sudo, 81 si falla por otra causa
-#       y 124 si pasó su plazo (10 s). No ejecuta nada más.
+#       vez con «sudo -S -p '' -v». Sin contraseña, NUNCA «sudo -S» con la
+#       entrada vacía (PAM y faillock lo contarían como un intento fallido):
+#       «sudo -n true», que dice si sudo deja sin contraseña (como «sudo_n»;
+#       «sudo -n -v» depende de verifypw y falla con NOPASSWD si hay otra regla
+#       sin él). Sale con 0 si vale (o si ya se es root), 80 si sudo la rechaza
+#       (sin reintentar), 77 si hace falta una y no se dio, 69 si sudo no deja a
+#       ese usuario, 78 si no hay sudo, 81 si falla por otra causa y 124 si pasó
+#       su plazo (10 s). No ejecuta nada más.
 #   ejecutar_sudo <plazo_seg> <orden> [<argumento>…]
 #       Como «ejecutar», pero la orden es una lista de argumentos (nunca texto
 #       para un shell) y corre con sudo, orden a orden (nunca «sudo sh -c»), con
@@ -140,10 +148,16 @@
 #           bloqueo     setpriv|python3|no     (si «setpriv --no-new-privs» deja
 #                                               NoNewPrivs a 1; si no, si python3
 #                                               -I -S puede ponerla con prctl)
-#           sudo        sin_clave|con_clave|no_permitido|sin_sudo|plazo|root
-#                                              («sudo -n true», con 5 s; un fallo
-#                                               que no se entiende cuenta como
-#                                               con_clave: sudo -n no vale)
+#           sudo        sin_clave|con_clave|no_permitido|sin_sudo|plazo|root|
+#                       necesita_tty|desconocido
+#                                              («sudo -n true», con 5 s; con_clave
+#                                               solo si sudo dice que pide
+#                                               contraseña; necesita_tty si dice
+#                                               «must have a tty» (requiretty:
+#                                               puede no pedir contraseña con una
+#                                               terminal); desconocido, un fallo
+#                                               que no se entiende: ante la duda,
+#                                               nunca «pide contraseña»)
 #           hash        sha256sum|shasum|no
 #           procesos    proc|ps|no             (de dónde saldrían los de la foto)
 #           FIN
@@ -160,7 +174,11 @@
 #       última; sin «FIN», la foto no vale). Topes: 400 entradas (las demás,
 #       «R»), 4 MiB por fichero para el SHA-256 (con «sha256sum» o «shasum», por
 #       lotes de un directorio con 10 s; sin ninguno, solo tamaño y fecha) y 200
-#       procesos.
+#       procesos, mirados hasta 10 s después de empezar la foto (lo demás, en
+#       «PN»). El hogar sale de passwd por el uid (no del HOME del entorno, que
+#       el arranque puede cambiar), y la entrada «@home» del grupo B dice si el
+#       HOME del entorno es el de passwd («igual», «distinto» o «sin_passwd»: sin
+#       passwd, el hogar es el HOME del entorno).
 #       Un nombre con algo que no sea letra o cifra ASCII ni uno de «._+,@=:%~#-»
 #       es «raro» (x): se enseña con «?» en su lugar y no se le calcula el
 #       SHA-256 (así ninguna ruta lleva tabulador, salto, retorno ni «\» y dos
@@ -177,18 +195,22 @@
 #       no deja, escribe «G E no_disponible <motivo>» (pide_clave, rechazada,
 #       no_permitido, sin_sudo, plazo, fallo o sin_stat) y su «FIN», y sale con
 #       0. Tope de 100 entradas.
-#   ejecutar_libre <plazo_seg> <bloqueo> <orden>
+#   ejecutar_libre <plazo_seg> <bloqueo>
 #       Una orden libre de la vía libre: como «ejecutar» (plazo de 1 a 1200 s,
 #       orden de 16384 caracteres como mucho, vigilante si no hay «timeout»),
-#       pero con el shell de acceso del usuario ($SHELL si es una ruta absoluta
-#       ejecutable; si no, sh) y, con <bloqueo> «setpriv» o «python3», con la
-#       bandera «no new privileges» puesta POR FUERA de todo (de «timeout», del
-#       shell y de la orden): ni sudo, ni su, ni nada con setuid o capacidades
-#       gana privilegios. «setpriv» y «python3» se buscan en RUTA_SISTEMA (nunca
-#       en el PATH del usuario) y python3 va con -I -S. Antes de nada comprueba
-#       que el bloqueo pedido sigue funcionando: si no, escribe «MAGI-BLOQUEO
-#       90» (ella sola) en la salida de error y sale con 90 sin ejecutar nada.
-#       Con «no» (aceptado sin bloqueo al abrir la vía libre), como «ejecutar».
+#       pero con la orden por la ENTRADA ESTÁNDAR, detrás del script y hasta la
+#       línea «#MAGI-ORDEN-FIN» (leída entera antes de ejecutar nada; sin esa
+#       línea, sale con 70), con el shell de acceso del usuario ($SHELL si es
+#       una ruta absoluta ejecutable; si no, el sh del sistema) y, con <bloqueo>
+#       «setpriv» o «python3», con la bandera «no new privileges» puesta POR
+#       FUERA de todo (de «timeout», del shell y de la orden): ni sudo, ni su,
+#       ni nada con setuid o capacidades gana privilegios. «setpriv», «python3»
+#       y «timeout» se buscan en RUTA_SISTEMA (nunca en el PATH del usuario,
+#       que solo vuelve para la orden, dentro del bloqueo) y python3 va con -I
+#       -S. Antes de nada comprueba que el bloqueo pedido sigue funcionando: si
+#       no, escribe «MAGI-BLOQUEO 90» (ella sola) en la salida de error y sale
+#       con 90 sin ejecutar nada. Con «no» (aceptado sin bloqueo al abrir la vía
+#       libre), como «ejecutar».
 #
 # La contraseña de sudo (solo «sudo_validar», «ejecutar_sudo», «escribir» y
 # «foto_sudo»)
@@ -214,7 +236,9 @@
 #      lanzar los dos procesos; nada de subshell, «timeout» ni «sh -c» entre
 #      medias). El plazo lo pone un vigilante por pid (esperar_con_plazo), que
 #      no tiene la tubería. Un proceso del mismo usuario no puede abrir el
-#      descriptor de sudo (no «dumpable»).
+#      descriptor de sudo (no «dumpable»). Sin contraseña, nunca «sudo -S»
+#      (con la entrada vacía, PAM lo contaría como un intento fallido): «sudo
+#      -n», con la entrada en /dev/null, LC_ALL=C y el mismo plazo.
 #   4. CLAVE se borra («unset») en cuanto sudo la consumió: «ejecutar_sudo» tras
 #      la autenticación; «escribir», que la necesita en cada orden con sudo,
 #      al salir.
@@ -270,11 +294,25 @@ set -u
 # ~/.local/bin o en ~/bin (que una orden libre pudo dejar ahí) no recibe ni la
 # contraseña ni la orden, y lo mismo vale para lo que esas subórdenes llaman
 # por su nombre («timeout», «install», «sha256sum»…). La orden de un agente en
-# «ejecutar» sigue con el PATH de su usuario. Esta línea va UNA sola vez y
-# entera, sin nada más: las pruebas de MAGI (solo en las compilaciones de
-# depuración) la sustituyen para poner sus binarios falsos delante
-# (puerta_exec::con_ruta_sistema).
+# «ejecutar» sigue con el PATH de su usuario. MAGI pone lo mismo delante del
+# PATH en la línea del exec, para que el «sh» que interpreta esto tampoco salga
+# de ~/.local/bin: lo lee de esta línea (puerta_exec::ruta_sistema_del_script).
+# Esta línea va UNA sola vez y entera, sin nada más: las pruebas de MAGI (solo
+# en las compilaciones de depuración) la sustituyen para poner sus binarios
+# falsos delante (puerta_exec::con_ruta_sistema).
 RUTA_SISTEMA=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+# El PATH del usuario. MAGI lanza este script con «PATH=<RUTA_SISTEMA>:"$PATH"
+# sh -c <arranque> …» (Fase 18b, T166): el shell de acceso busca el intérprete
+# en las carpetas del sistema, no en ~/.local/bin (un «sh» falso ahí recibiría
+# el script y, tras él, la contraseña). En un host sin esas carpetas (Termux),
+# el «sh» sale de su propio PATH, que va detrás. Aquí se quita ese prefijo para
+# las subórdenes que siguen con el PATH del usuario («ejecutar»,
+# «ejecutar_linux», «logs» y «escribible», y la orden de «ejecutar_libre»).
+PATH_USUARIO=${PATH-}
+case $PATH_USUARIO in
+    "$RUTA_SISTEMA":*) PATH_USUARIO=${PATH_USUARIO#"$RUTA_SISTEMA":} ;;
+esac
 
 # La contraseña de sudo, lo PRIMERO de todo (ver «La contraseña de sudo» arriba):
 # la marca «MAGI-LISTO» y un solo «read». Antes de definir nada, de validar un
@@ -285,8 +323,16 @@ RUTA_SISTEMA=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 # sistema (arriba). Las que no reciben contraseña pero llaman a «sudo -n» o miran
 # el sistema para la vía libre («sudo_n», «preparar_libre» y «foto») fijan solo
 # el PATH: un «stat», un «sha256sum» o un «id» falsos en ~/.local/bin no
-# falsean lo que dicen. «ejecutar_libre» no: la orden del agente usa su PATH.
+# falsean lo que dicen. «ejecutar_libre» también: «timeout», «setpriv»,
+# «python3», «mktemp», «ps» y «sleep» salen del sistema, y el PATH del usuario
+# solo vuelve para la orden, dentro del bloqueo. Su orden llega por la entrada
+# estándar, detrás del script (nunca en la línea de órdenes, que interpreta el
+# shell de acceso: uno que no es POSIX, como fish, podría sacarla de sus
+# comillas), hasta la línea «#MAGI-ORDEN-FIN»; se lee entera antes de ejecutar
+# nada y, sin esa línea, sale con 70 sin ejecutar nada.
 CLAVE=
+ORDEN_LIBRE=
+ORDEN_LIBRE_ENTERA=no
 case "${1:-}" in
     sudo_validar|ejecutar_sudo|escribir|foto_sudo)
         PATH=$RUTA_SISTEMA
@@ -296,6 +342,26 @@ case "${1:-}" in
         ;;
     sudo_n|preparar_libre|foto)
         PATH=$RUTA_SISTEMA
+        export PATH
+        ;;
+    ejecutar_libre)
+        PATH=$RUTA_SISTEMA
+        export PATH
+        while IFS= read -r LINEA_ORDEN; do
+            if [ "$LINEA_ORDEN" = '#MAGI-ORDEN-FIN' ]; then
+                ORDEN_LIBRE_ENTERA=si
+                break
+            fi
+            ORDEN_LIBRE="$ORDEN_LIBRE$LINEA_ORDEN
+"
+        done
+        [ "$ORDEN_LIBRE_ENTERA" = si ] || exit 70
+        # El salto de línea que MAGI pone antes de la marca no es de la orden.
+        ORDEN_LIBRE=${ORDEN_LIBRE%?}
+        unset LINEA_ORDEN
+        ;;
+    *)
+        PATH=$PATH_USUARIO
         export PATH
         ;;
 esac
@@ -339,6 +405,11 @@ TOPE_FOTO=400
 TOPE_FOTO_E=100
 TOPE_PROCESOS=200
 TOPE_SHA=4194304
+# Los procesos (F) se miran hasta 10 s después de empezar la foto (MAGI le da
+# 15 s a toda ella): lo que quede, «y N más sin mirar». La hora se mira cada 64
+# entradas de /proc (un «date» por vez).
+PLAZO_PROCESOS_FOTO=10
+CADA_CUANTOS_HORA=64
 
 # Un salto de línea, un tabulador y un retorno en una variable (no se escriben
 # sueltos en ningún argumento).
@@ -523,7 +594,7 @@ con_plazo() {
 # leen en inglés).
 sudo_pide_clave() {
     case "$1" in
-        *"password is required"*|*"a terminal is required"*|*"no tty present"*|*"password is needed"*) return 0 ;;
+        *"password is required"*|*"a terminal is required"*|*"no tty present"*|*"password is needed"*|*"authentication is required"*) return 0 ;;
     esac
     return 1
 }
@@ -618,17 +689,24 @@ dar_clave() {
 }
 
 # sudo_con_clave <plazo> <argumentos de sudo…>: «sudo -S -p '' <argumentos>» con
-# la contraseña (si la hay) por su entrada estándar y LC_ALL=C. El código es el de
-# sudo (124 o 137 si venció el plazo). La tubería es «dar_clave | sudo» lanzada
-# en segundo plano, de modo que sudo es hijo directo de este shell y su ÚNICO
-# lector: la shell cierra sus extremos de la tubería nada más lanzar los dos
-# procesos, no hay «timeout», subshell ni «sh -c» entre medias, y el plazo lo pone
-# el vigilante por pid (esperar_con_plazo), que no la tiene. La salida y los
-# errores de sudo van adonde los mande quien llama.
+# la contraseña por su entrada estándar y LC_ALL=C. El código es el de sudo (124
+# o 137 si venció el plazo). La tubería es «dar_clave | sudo» lanzada en segundo
+# plano, de modo que sudo es hijo directo de este shell y su ÚNICO lector: la
+# shell cierra sus extremos de la tubería nada más lanzar los dos procesos, no
+# hay «timeout», subshell ni «sh -c» entre medias, y el plazo lo pone el
+# vigilante por pid (esperar_con_plazo), que no la tiene. Sin contraseña, «sudo
+# -n <argumentos>» con la entrada en /dev/null: nunca un intento de autenticar
+# con la entrada vacía (PAM y faillock lo contarían como fallido); si hiciera
+# falta contraseña, sudo lo dice sin pedirla. La salida y los errores de sudo
+# van adonde los mande quien llama.
 sudo_con_clave() {
     scc_plazo=$1
     shift
-    dar_clave | LC_ALL=C sudo -S -p '' "$@" &
+    if [ -n "${CLAVE:-}" ]; then
+        dar_clave | LC_ALL=C sudo -S -p '' "$@" &
+    else
+        LC_ALL=C sudo -n "$@" </dev/null &
+    fi
     esperar_con_plazo "$!" "$scc_plazo"
 }
 
@@ -639,14 +717,14 @@ sudo_con_clave() {
 FALLO_SUDO=otro
 clasificar_fallo_sudo() {
     case "$1" in
-        *"incorrect password attempt"*|*"Sorry, try again"*|*"no password was provided"*|*"password is required"*|*"a terminal is required"*|*"no tty present"*|*"password is needed"*)
+        *"incorrect password attempt"*|*"Sorry, try again"*|*"no password was provided"*|*"password is required"*|*"a terminal is required"*|*"no tty present"*|*"password is needed"*|*"authentication is required"*)
             if [ -n "${CLAVE:-}" ]; then
                 FALLO_SUDO=rechazada
             else
                 FALLO_SUDO=pide_clave
             fi
             ;;
-        *"not in the sudoers"*|*"not allowed to"*|*"may not run sudo"*|*"is not allowed"*)
+        *"not in the sudoers"*|*"not allowed to"*|*"may not run sudo"*|*"is not allowed"*|*"afraid I can"*)
             FALLO_SUDO=no_permitido
             ;;
         *)
@@ -671,26 +749,36 @@ salir_por_fallo_de_sudo() {
     exit "${3:-$SALIDA_SUDO_FALLO}"
 }
 
-# validar_sudo: prueba la contraseña UNA vez con «sudo -S -p '' -v» (si no hay
-# contraseña, vale que sudo no la pida). Sin reintentos: una contraseña mala no
-# se repite. Sale del script si no vale; devuelve si vale (o si ya se es root).
+# validar_sudo: prueba la contraseña UNA vez con «sudo -S -p '' -v». Sin
+# reintentos: una contraseña mala no se repite. Sin contraseña, vale que sudo no
+# la pida, y se mira con «sudo -n true» (sin «-S» y con la entrada en /dev/null:
+# nunca un intento de autenticar con la entrada vacía; y no con «-n -v», que
+# depende de verifypw: con una regla NOPASSWD y otra sin él, «-v» pide
+# contraseña aunque las órdenes no la necesiten). Sale del script si no vale;
+# devuelve si vale (o si ya se es root).
 validar_sudo() {
     if soy_root; then
         return 0
     fi
     hay_sudo || exit "$SALIDA_SIN_HERRAMIENTA"
-    avisos=$(sudo_con_clave "$PLAZO_COMPROBACION" -v 2>&1 >/dev/null)
+    if [ -n "${CLAVE:-}" ]; then
+        avisos=$(sudo_con_clave "$PLAZO_COMPROBACION" -v 2>&1 >/dev/null)
+    else
+        avisos=$(sudo_con_clave "$PLAZO_COMPROBACION" -- true 2>&1 >/dev/null)
+    fi
     codigo=$?
     [ "$codigo" -eq 0 ] && return 0
     salir_por_fallo_de_sudo "$codigo" "$avisos"
 }
 
-# sudo_orden <plazo> <orden…>: «sudo -S -p '' -- <orden…>» con la contraseña (si
-# la hay) por la entrada estándar de sudo (sudo_con_clave), LC_ALL=C y el plazo
-# por fuera de sudo. Orden a orden, nunca «sudo sh -c». Si ya se es root, sin
-# sudo. SOLO para las órdenes fijas de «escribir» (install, sha256sum, chmod, mv,
-# rm), que no leen su entrada estándar: la orden de un agente nunca pasa por aquí
-# (la tubería con la contraseña llegaría a su entrada si sudo no la lee).
+# sudo_orden <plazo> <orden…>: «sudo -S -p '' -- <orden…>» con la contraseña por
+# la entrada estándar de sudo (sudo_con_clave; sin contraseña, «sudo -n --
+# <orden…>» con la entrada en /dev/null), LC_ALL=C y el plazo por fuera de sudo.
+# Orden a orden, nunca «sudo sh -c». Si ya se es root, sin sudo. SOLO para las
+# órdenes fijas de «escribir» y «foto_sudo» (install, sha256sum, chmod, mv, rm,
+# ls, stat), que no leen su entrada estándar: la orden de un agente nunca pasa
+# por aquí (la tubería con la contraseña llegaría a su entrada si sudo no la
+# lee).
 sudo_orden() {
     plazo_sudo=$1
     shift
@@ -788,14 +876,16 @@ ejecutar_con_vigilante() {
             ( exec "$@" ) &
             ;;
         libre_setpriv)
-            # La vía libre: el bloqueo por fuera de todo (ver «ejecutar_libre»).
-            "$SETPRIV_LIBRE" --no-new-privs -- "$SHELL_LIBRE" -c "$1" &
+            # La vía libre: el bloqueo por fuera de todo (ver «ejecutar_libre»)
+            # y el PATH del usuario solo para la orden (el vigilante sigue con
+            # el del sistema).
+            PATH=$PATH_USUARIO "$SETPRIV_LIBRE" --no-new-privs -- "$SHELL_LIBRE" -c "$1" &
             ;;
         libre_python3)
-            "$PYTHON_LIBRE" -I -S -c "$PY_NNP" "$SHELL_LIBRE" -c "$1" &
+            PATH=$PATH_USUARIO "$PYTHON_LIBRE" -I -S -c "$PY_NNP" "$SHELL_LIBRE" -c "$1" &
             ;;
         libre_no)
-            "$SHELL_LIBRE" -c "$1" &
+            PATH=$PATH_USUARIO "$SHELL_LIBRE" -c "$1" &
             ;;
         *)
             sh -c "$1" &
@@ -1492,14 +1582,25 @@ hacer_preparar_libre() {
             0) pl_sudo=sin_clave ;;
             124|137) pl_sudo=plazo ;;
             *)
-                clasificar_fallo_sudo "$pl_avisos"
-                if [ "$FALLO_SUDO" = no_permitido ]; then
-                    pl_sudo=no_permitido
-                else
-                    # Pide contraseña, o un fallo que no se entiende: en los dos,
-                    # «sudo -n» no vale.
-                    pl_sudo=con_clave
-                fi
+                case "$pl_avisos" in
+                    *"must have a tty"*)
+                        # requiretty («sorry, you must have a tty to run sudo»):
+                        # sin terminal no dice si pediría contraseña, y con una
+                        # («script -qc») puede que no la pida. No es «a terminal
+                        # is required to read the password», que sí la pide.
+                        pl_sudo=necesita_tty
+                        ;;
+                    *)
+                        clasificar_fallo_sudo "$pl_avisos"
+                        case "$FALLO_SUDO" in
+                            no_permitido) pl_sudo=no_permitido ;;
+                            pide_clave) pl_sudo=con_clave ;;
+                            # Un fallo que no se entiende no es «pide
+                            # contraseña»: no se sabe (va hacia el rojo).
+                            *) pl_sudo=desconocido ;;
+                        esac
+                        ;;
+                esac
                 ;;
         esac
     fi
@@ -1516,10 +1617,11 @@ hacer_preparar_libre() {
     exit 0
 }
 
-# Lo que usa «ejecutar_libre»: setpriv o python3 (rutas absolutas de
+# Lo que usa «ejecutar_libre»: setpriv o python3 y timeout (rutas absolutas de
 # RUTA_SISTEMA) y el shell de acceso.
 SETPRIV_LIBRE=
 PYTHON_LIBRE=
+TIMEOUT_LIBRE=
 SHELL_LIBRE='sh'
 
 # sin_bloqueo: el bloqueo pedido no está o no funciona: la marca, ella sola, en
@@ -1529,20 +1631,25 @@ sin_bloqueo() {
     exit "$SALIDA_SIN_BLOQUEO"
 }
 
-# ejecutar_libre <plazo> <bloqueo> <orden>: una orden libre de la vía libre (ver
-# la cabecera). El bloqueo va POR FUERA de «timeout» y del shell: un «timeout»
-# falso en ~/.local/bin ya corre con la bandera puesta. Sin «timeout» que sirva,
-# el vigilante de «ejecutar» con el mismo bloqueo.
+# ejecutar_libre <plazo> <bloqueo>: una orden libre de la vía libre (ver la
+# cabecera), la de ORDEN_LIBRE (leída de la entrada estándar). Todo lo que el
+# script usa por su cuenta (la sonda de «timeout», «setpriv», «python3», «cat»,
+# «mktemp», «ps», «sleep») sale de RUTA_SISTEMA, que es el PATH desde la
+# cabecera: un «timeout» falso en ~/.local/bin no corre nunca fuera del
+# bloqueo. El bloqueo va POR FUERA de «timeout» (ruta absoluta del sistema) y del
+# shell, y el PATH del usuario solo vuelve para la orden, ya dentro del bloqueo.
+# Sin «timeout» que sirva, el vigilante de «ejecutar» con el mismo bloqueo.
 hacer_ejecutar_libre() {
-    numero_valido "$1" 1 1200 || rechazar 'ejecutar_libre <plazo de 1 a 1200 s> <setpriv|python3|no> <orden>'
+    numero_valido "$1" 1 1200 || rechazar 'ejecutar_libre <plazo de 1 a 1200 s> <setpriv|python3|no> (la orden, por la entrada estándar)'
     case "$2" in
         setpriv|python3|no) ;;
-        *) rechazar 'ejecutar_libre <plazo de 1 a 1200 s> <setpriv|python3|no> <orden>' ;;
+        *) rechazar 'ejecutar_libre <plazo de 1 a 1200 s> <setpriv|python3|no> (la orden, por la entrada estándar)' ;;
     esac
-    [ -n "$3" ] || rechazar 'ejecutar_libre <plazo de 1 a 1200 s> <setpriv|python3|no> <orden>'
-    [ "${#3}" -le 16384 ] || rechazar 'orden de hasta 16384 caracteres'
+    [ -n "$ORDEN_LIBRE" ] || rechazar 'ejecutar_libre: la orden está vacía'
+    [ "${#ORDEN_LIBRE}" -le 16384 ] || rechazar 'orden de hasta 16384 caracteres'
     # El shell de acceso del usuario (el que daría una sesión SSH), si es una
-    # ruta absoluta ejecutable; si no, sh.
+    # ruta absoluta ejecutable; si no, el sh del sistema.
+    SHELL_LIBRE=$(del_sistema sh) || SHELL_LIBRE='sh'
     case "${SHELL:-}" in
         /*)
             if [ -f "$SHELL" ] && [ -x "$SHELL" ]; then
@@ -1561,16 +1668,39 @@ hacer_ejecutar_libre() {
             bloqueo_python3_vale "$PYTHON_LIBRE" || sin_bloqueo
             ;;
     esac
+    case "$TIMEOUT" in
+        con_kill|simple) TIMEOUT_LIBRE=$(del_sistema timeout) || TIMEOUT=ninguno ;;
+    esac
+    # Lo que sigue lanza la orden: desde aquí, con el PATH del usuario (todo lo
+    # que se lanza va por su ruta absoluta del sistema).
     case "$TIMEOUT:$2" in
-        con_kill:setpriv) exec "$SETPRIV_LIBRE" --no-new-privs -- timeout -k 2 "$1" "$SHELL_LIBRE" -c "$3" ;;
-        simple:setpriv) exec "$SETPRIV_LIBRE" --no-new-privs -- timeout "$1" "$SHELL_LIBRE" -c "$3" ;;
-        con_kill:python3) exec "$PYTHON_LIBRE" -I -S -c "$PY_NNP" timeout -k 2 "$1" "$SHELL_LIBRE" -c "$3" ;;
-        simple:python3) exec "$PYTHON_LIBRE" -I -S -c "$PY_NNP" timeout "$1" "$SHELL_LIBRE" -c "$3" ;;
-        con_kill:no) exec timeout -k 2 "$1" "$SHELL_LIBRE" -c "$3" ;;
-        simple:no) exec timeout "$1" "$SHELL_LIBRE" -c "$3" ;;
+        con_kill:setpriv)
+            PATH=$PATH_USUARIO
+            exec "$SETPRIV_LIBRE" --no-new-privs -- "$TIMEOUT_LIBRE" -k 2 "$1" "$SHELL_LIBRE" -c "$ORDEN_LIBRE" </dev/null
+            ;;
+        simple:setpriv)
+            PATH=$PATH_USUARIO
+            exec "$SETPRIV_LIBRE" --no-new-privs -- "$TIMEOUT_LIBRE" "$1" "$SHELL_LIBRE" -c "$ORDEN_LIBRE" </dev/null
+            ;;
+        con_kill:python3)
+            PATH=$PATH_USUARIO
+            exec "$PYTHON_LIBRE" -I -S -c "$PY_NNP" "$TIMEOUT_LIBRE" -k 2 "$1" "$SHELL_LIBRE" -c "$ORDEN_LIBRE" </dev/null
+            ;;
+        simple:python3)
+            PATH=$PATH_USUARIO
+            exec "$PYTHON_LIBRE" -I -S -c "$PY_NNP" "$TIMEOUT_LIBRE" "$1" "$SHELL_LIBRE" -c "$ORDEN_LIBRE" </dev/null
+            ;;
+        con_kill:no)
+            PATH=$PATH_USUARIO
+            exec "$TIMEOUT_LIBRE" -k 2 "$1" "$SHELL_LIBRE" -c "$ORDEN_LIBRE" </dev/null
+            ;;
+        simple:no)
+            PATH=$PATH_USUARIO
+            exec "$TIMEOUT_LIBRE" "$1" "$SHELL_LIBRE" -c "$ORDEN_LIBRE" </dev/null
+            ;;
         *)
             MODO_ORDEN=libre_$2
-            ejecutar_con_vigilante "$1" "$3"
+            ejecutar_con_vigilante "$1" "$ORDEN_LIBRE"
             ;;
     esac
 }
@@ -1638,25 +1768,77 @@ preparar_foto() {
     esac
 }
 
-# hogar_de_la_foto: el HOME, sin barras al final, en HOME_FOTO, si es una ruta
-# absoluta (no «/»), sin tabuladores, saltos ni retornos y un directorio; si no,
-# HOME_FOTO queda vacío y los grupos A, B y C salen «no_disponible».
+# hogar_de_la_foto: el hogar que se mira, en HOME_FOTO. Sale de passwd por el
+# uid («getent passwd <uid>» y, si no está, /etc/passwd), nunca solo del entorno:
+# un «export HOME=~/.señuelo» en el arranque no cambia lo que se mira. Sin
+# passwd (macOS, que no lo tiene en /etc/passwd), el HOME del entorno. Y en
+# MARCA_HOGAR, cómo está el HOME del entorno respecto a passwd: «igual»,
+# «distinto» o «sin_passwd» (la entrada «@home» del grupo B: si cambia de una
+# foto a otra, la foto lo ve). Una ruta vale si es absoluta (no «/»), sin
+# tabuladores, saltos ni retornos y un directorio; si ninguna vale, HOME_FOTO
+# queda vacío y los grupos A, B y C salen «no_disponible».
+MARCA_HOGAR=sin_passwd
 hogar_de_la_foto() {
-    hf_ruta=${HOME:-}
+    hf_entorno=$(hogar_valido "${HOME:-}") || hf_entorno=
+    hf_passwd=$(hogar_valido "$(hogar_de_passwd)") || hf_passwd=
+    if [ -n "$hf_passwd" ]; then
+        HOME_FOTO=$hf_passwd
+        if [ "$hf_entorno" = "$hf_passwd" ]; then
+            MARCA_HOGAR=igual
+        else
+            MARCA_HOGAR=distinto
+        fi
+    else
+        HOME_FOTO=$hf_entorno
+        MARCA_HOGAR=sin_passwd
+    fi
+}
+
+# hogar_valido <ruta>: la ruta sin barras al final, si es un hogar que se puede
+# mirar (ver hogar_de_la_foto); falla si no.
+hogar_valido() {
+    hv_ruta=$1
     while :; do
-        case "$hf_ruta" in
+        case "$hv_ruta" in
             /) break ;;
-            */) hf_ruta=${hf_ruta%/} ;;
+            */) hv_ruta=${hv_ruta%/} ;;
             *) break ;;
         esac
     done
-    case "$hf_ruta" in
-        /|*"$TAB"*|*"$NL"*|*"$CR"*) return 0 ;;
+    case "$hv_ruta" in
+        /|*"$TAB"*|*"$NL"*|*"$CR"*) return 1 ;;
         /*) ;;
-        *) return 0 ;;
+        *) return 1 ;;
     esac
-    [ -d "$hf_ruta" ] || return 0
-    HOME_FOTO=$hf_ruta
+    [ -d "$hv_ruta" ] || return 1
+    printf '%s\n' "$hv_ruta"
+}
+
+# hogar_de_passwd: el sexto campo de la entrada de passwd del uid de la
+# conexión («id -u» del sistema), con «getent» (con su plazo) y, si no lo hay o
+# no la da, de /etc/passwd. Nada si no se encuentra.
+hogar_de_passwd() {
+    hp_uid=$(con_plazo "$PLAZO_COMPROBACION" id -u 2>/dev/null </dev/null) || return 0
+    case "$hp_uid" in
+        ''|*[!0123456789]*) return 0 ;;
+    esac
+    hp_linea=
+    if command -v getent >/dev/null 2>&1; then
+        hp_linea=$(con_plazo "$PLAZO_FOTO_ORDEN" getent passwd "$hp_uid" 2>/dev/null </dev/null) || hp_linea=
+    fi
+    if [ -z "$hp_linea" ] && [ -r /etc/passwd ]; then
+        hp_linea=$(awk -F: -v u="$hp_uid" '$3 == u { print; exit }' /etc/passwd 2>/dev/null) || hp_linea=
+    fi
+    [ -n "$hp_linea" ] || return 0
+    # usuario:x:uid:gid:gecos:hogar:shell (la primera línea).
+    hp_linea=${hp_linea%%"$NL"*}
+    # Los campos que no se usan, con su nombre (son de la línea, no del script).
+    # shellcheck disable=SC2034
+    IFS=: read -r hp_nombre hp_x hp_uid_leido hp_gid hp_gecos hp_hogar hp_resto <<FIN_PASSWD
+$hp_linea
+FIN_PASSWD
+    [ "$hp_uid_leido" = "$hp_uid" ] || return 0
+    printf '%s' "$hp_hogar"
 }
 
 # calcular_visible <ruta real>: cómo va en la foto, en VIS: lo del hogar como
@@ -2019,7 +2201,24 @@ grupo_a() {
     vaciar_cola
 }
 
+# entrada_de_texto <ruta visible> <texto>: una entrada de tipo «c» con el tamaño
+# y el SHA-256 de un texto fijo del script (nunca algo del host): «@home».
+entrada_de_texto() {
+    hay_cupo || return 0
+    escribir_e c "${#2}" - "$1"
+    case "$CALC" in
+        sha256sum) et_hex=$(printf '%s' "$2" | sha256sum 2>/dev/null) ;;
+        shasum) et_hex=$(printf '%s' "$2" | shasum -a 256 2>/dev/null) ;;
+        *) return 0 ;;
+    esac
+    et_hex=${et_hex%%" "*}
+    sha256_valido "$et_hex" || return 0
+    printf 'H\t%s\t%s\n' "$et_hex" "$1" || exit 143
+}
+
 grupo_b() {
+    # Si el HOME del entorno sigue siendo el de passwd (hogar_de_la_foto).
+    entrada_de_texto @home "$MARCA_HOGAR"
     lote_empezar "$HOME_FOTO"
     for gb_nombre in .bashrc .bash_profile .bash_login .profile .bash_logout .zshrc .zshenv .zprofile .zlogin; do
         entrada "$HOME_FOTO/$gb_nombre" 0
@@ -2121,6 +2320,17 @@ procesos_de_la_foto() {
     printf 'Q\tno_disponible\n' || exit 143
 }
 
+# a_tiempo <límite>: ¿es la hora del host anterior a <límite> (época)? Con
+# «date» y, si no, con el truco de awk de epoca_host; sin forma de saberlo, no.
+a_tiempo() {
+    at_ahora=$(date +%s 2>/dev/null) || at_ahora=
+    if ! epoca_valida "$at_ahora"; then
+        at_ahora=$(awk 'BEGIN { srand(); print srand() }' 2>/dev/null) || at_ahora=
+        epoca_valida "$at_ahora" || return 1
+    fi
+    [ "$at_ahora" -lt "$1" ]
+}
+
 # leer_stat_proc <pid>: de /proc/<pid>/stat, el padre (SP_PADRE), el inicio en
 # ticks desde el arranque (SP_INICIO) y el nombre corto (SP_NOMBRE). El nombre va
 # entre paréntesis y puede llevar «) »: lo de después del último «) » son los
@@ -2154,21 +2364,24 @@ partir_stat_proc() {
 }
 
 # uid_de_proc <pid>: el uid real del proceso (línea «Uid:» de su status), en
-# UP_UID. Se lee con «cat» (solo de los que pasan el filtro del inicio): un
-# proceso que acaba entre medias no deja una redirección fallida en un bucle.
+# UP_UID. Sin lanzar nada (con miles de procesos, un «cat» por cada uno no
+# cabe en el plazo de la foto): un bucle de «read» con el fichero de entrada,
+# hasta la línea «Uid:». Si el proceso acabó entre medias, la redirección del
+# bucle falla (un error de una orden compuesta, que no para el script en sh,
+# bash, dash ni BusyBox) y no hay uid.
 UP_UID=
 uid_de_proc() {
-    up_estado=$(cat "/proc/$1/status" 2>/dev/null) || return 1
+    [ -r "/proc/$1/status" ] || return 1
+    up_hallado=1
     while IFS=$TAB read -r up_clave up_ids; do
         if [ "$up_clave" = Uid: ]; then
             # El primero de «real efectivo guardado sistema de ficheros».
             UP_UID=${up_ids%%"$TAB"*}
-            return 0
+            up_hallado=0
+            break
         fi
-    done <<FIN_STATUS
-$up_estado
-FIN_STATUS
-    return 1
+    done 2>/dev/null <"/proc/$1/status"
+    return "$up_hallado"
 }
 
 # desciende_de_mi <pid>: ¿es <pid> un descendiente de este script (lo que lanza
@@ -2187,10 +2400,16 @@ desciende_de_mi() {
 }
 
 # procesos_proc <inicio> <uid>: de /proc, solo con órdenes internas del shell
-# (salvo «dd» y «tr» para los argumentos de los que se escriben). Fuera: este
-# script, sus descendientes y la cadena de sus antecesores (el shell de acceso,
-# «sshd: usuario@notty»…). Los argumentos, 4 KiB como mucho, con NUL, tabulador,
-# salto y retorno cambiados por espacios; sin argumentos, «[nombre]».
+# (salvo «dd» y «tr» para los argumentos de los que se escriben, y un «date»
+# cada CADA_CUANTOS_HORA entradas). Fuera: este script, sus descendientes y la
+# cadena de sus antecesores (el shell de acceso, «sshd: usuario@notty»…). Los
+# argumentos, 4 KiB como mucho, con NUL, tabulador, salto y retorno cambiados
+# por espacios; sin argumentos, «[nombre]». Con miles de procesos, acotado: pasado
+# el tope de 200, los que empezaron dentro se cuentan en «PN» sin leer su uid ni
+# subir por sus padres (puede contar alguno de otro usuario: es «y N más»), y
+# pasado PLAZO_PROCESOS_FOTO desde que empezó la foto, lo que queda por mirar
+# cuenta en «PN» sin leerlo: los grupos A–D, ya escritos, se comparan aunque F
+# no acabe (MAGI le da 15 s a toda la foto).
 procesos_proc() {
     pp_hz=$(getconf CLK_TCK 2>/dev/null) || pp_hz=
     case "$pp_hz" in
@@ -2211,6 +2430,9 @@ procesos_proc() {
     done
     pp_escritos=0
     pp_mas=0
+    pp_limite=$((EPOCA + PLAZO_PROCESOS_FOTO))
+    pp_vistos=0
+    pp_cortado=no
     for pp_dir in /proc/*; do
         pp_pid=${pp_dir#/proc/}
         case "$pp_pid" in
@@ -2219,17 +2441,29 @@ procesos_proc() {
         case "$pp_fuera" in
             *" $pp_pid "*) continue ;;
         esac
+        if [ "$pp_cortado" = si ]; then
+            # Pasado el plazo: sin mirar.
+            pp_mas=$((pp_mas + 1))
+            continue
+        fi
+        pp_vistos=$((pp_vistos + 1))
+        if [ $((pp_vistos % CADA_CUANTOS_HORA)) -eq 0 ] && ! a_tiempo "$pp_limite"; then
+            pp_cortado=si
+            pp_mas=$((pp_mas + 1))
+            continue
+        fi
         leer_stat_proc "$pp_pid" || continue
         [ "$SP_INICIO" -ge "$pp_desde" ] || continue
+        if [ "$pp_escritos" -ge "$TOPE_PROCESOS" ]; then
+            # Pasado el tope: «y N más», sin leer su uid ni subir por sus padres.
+            pp_mas=$((pp_mas + 1))
+            continue
+        fi
         pp_inicio=$((BTIME + SP_INICIO / pp_hz))
         pp_nombre=$SP_NOMBRE
         uid_de_proc "$pp_pid" || continue
         [ "$UP_UID" = "$2" ] || continue
         if desciende_de_mi "$pp_pid"; then
-            continue
-        fi
-        if [ "$pp_escritos" -ge "$TOPE_PROCESOS" ]; then
-            pp_mas=$((pp_mas + 1))
             continue
         fi
         pp_args=$(dd if="/proc/$pp_pid/cmdline" bs=1024 count=4 2>/dev/null | tr '\000\011\012\015' '    ')
@@ -2575,8 +2809,8 @@ case "$SUBORDEN:$#" in
         shift
         hacer_escribir "$@"
         ;;
-    ejecutar_libre:4)
-        hacer_ejecutar_libre "$2" "$3" "$4"
+    ejecutar_libre:3)
+        hacer_ejecutar_libre "$2" "$3"
         ;;
     preparar_libre:1)
         hacer_preparar_libre

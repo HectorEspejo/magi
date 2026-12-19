@@ -38,7 +38,7 @@ use tokio_stream::StreamExt as _;
 use tokio_util::codec::FramedRead;
 
 use magi::agentes::peticiones::{
-    DecisionAgente, DetallePeticionAgente, NecesidadSudo, ResolucionAgente,
+    DecisionAgente, DetallePeticionAgente, NecesidadSudo, ResolucionAgente, MENSAJE_SUDO_NO_VALE,
 };
 use magi::agentes::protocolo::{
     ClientePuerta, CodigoError, EstadoPeticion, MensajePuertaCliente, MensajePuertaServidor,
@@ -1734,12 +1734,13 @@ async fn con_sudo_y_contrasena_buena_se_instala_con_install_y_mv_orden_a_orden()
     assert_eq!(resumenes.len(), 2, "{llamadas:?}");
     assert_eq!(resumenes[0][2], instalacion[9]);
     assert_eq!(resumenes[1][2], ruta);
-    // La contraseña se probó una vez antes de tocar nada.
+    // La contraseña se probó al aprobar (antes de subir nada) y otra vez en el
+    // script, antes de tocar nada.
     let validaciones = llamadas
         .iter()
         .filter(|(_, argumentos)| argumentos.iter().any(|a| a == "-v"))
         .count();
-    assert_eq!(validaciones, 1);
+    assert_eq!(validaciones, 2, "{llamadas:?}");
 
     // Al calcular el SHA de lo instalado, nadie podía leerlo (escritura[2]): 0600.
     let modos = std::fs::read_to_string(banco.binarios.estado().join("modo_al_calcular"))
@@ -1786,13 +1787,12 @@ async fn con_sudo_y_contrasena_mala_no_toca_nada_ni_deja_temporales() {
     std::fs::write(banco.camino("f.conf"), "original\n").unwrap();
     let ruta = banco.ruta("f.conf");
     let peticion = banco.escribir_pendiente(&ruta, "nuevo\n", false).await;
+    // sudo la rechaza al aprobar, antes de subir nada: la petición sigue
+    // pendiente, para escribirla otra vez.
     let r = banco.aprobar_con_sudo(peticion, &mala).await;
-    assert_eq!(r.estado, EstadoPeticion::EnCurso);
-    let respuesta = banco.hasta_el_final(peticion).await;
-    let (codigo, mensaje) = mal(respuesta.clone());
-    assert_eq!(codigo, CodigoError::FalloRemoto, "{mensaje}");
-    assert!(mensaje.contains("rechazó la contraseña"), "{mensaje}");
-    assert!(mensaje.contains("no reintenta"), "{mensaje}");
+    assert_eq!(r.estado, EstadoPeticion::Pendiente, "{r:?}");
+    assert_eq!(r.codigo, Some(CodigoError::NecesitaSudo), "{r:?}");
+    assert_eq!(r.mensaje.as_deref(), Some(MENSAJE_SUDO_NO_VALE));
 
     // El original intacto y ninguna sobra.
     assert_eq!(
@@ -1810,17 +1810,28 @@ async fn con_sudo_y_contrasena_mala_no_toca_nada_ni_deja_temporales() {
     assert!(con_clave[0].1.iter().any(|a| a == "-v"));
     assert!(banco.llamadas_de("install").is_empty());
     assert!(banco.llamadas_de("mv").is_empty());
-    // El temporal propio (en /tmp) se borró: no se llegó a nombrar en sudo, pero
-    // `sudo_validar` ya falló; el script lo borra con su trampa de salida y MAGI,
-    // por SFTP. No queda ninguno de esta prueba.
-    let fila = banco.acciones().pop().unwrap();
-    assert!(fila.contains("fallida"), "{fila}");
-    assert!(!fila.contains("escritos"), "{fila}");
-    for texto in [format!("{respuesta:?}"), fila.clone()] {
-        assert!(!texto.contains(&mala), "{texto}");
-    }
-    comprobar_que_la_clave_no_esta_en_ningun_sitio(&banco, &mala, &[format!("{respuesta:?}")])
+    // Rechazada después, no se escribió nada y la contraseña no está en ningún
+    // sitio.
+    let r = banco
+        .resolver(peticion, DecisionAgente::Rechazar, None, None)
         .await;
+    assert_eq!(r.estado, EstadoPeticion::Rechazada);
+    let respuesta = banco.hasta_el_final(peticion).await;
+    assert_eq!(
+        std::fs::read_to_string(banco.camino("f.conf")).unwrap(),
+        "original\n"
+    );
+    assert!(banco.llamadas_de("install").is_empty());
+    for fila in banco.acciones() {
+        assert!(!fila.contains("escritos"), "{fila}");
+        assert!(!fila.contains(&mala), "{fila}");
+    }
+    comprobar_que_la_clave_no_esta_en_ningun_sitio(
+        &banco,
+        &mala,
+        &[format!("{respuesta:?}"), format!("{r:?}")],
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -2157,8 +2168,8 @@ async fn ejecutar_con_sudo_pasa_los_argumentos_tal_cual_con_la_contrasena_por_la
         .collect();
     assert_eq!(
         autenticaciones.len(),
-        2,
-        "una previa (sudo_validar) y la del propio guion: {llamadas:?}"
+        3,
+        "la de la aprobación, una previa (sudo_validar) y la del propio guion: {llamadas:?}"
     );
     // Nunca `sudo sh -c`, ni en esta llamada ni en las demás.
     for (_, argumentos) in &llamadas {
@@ -2308,11 +2319,12 @@ async fn ejecutar_con_sudo_y_contrasena_mala_no_ejecuta_nada_y_no_reintenta() {
     let orden = format!("touch {}", marca.display());
     let argv = ["sh", "-c", orden.as_str()];
     let peticion = banco.ejecutar_pendiente(&argv, true, 30).await;
+    // sudo la rechaza al aprobar: la petición sigue pendiente y no se ejecuta
+    // nada.
     let r = banco.aprobar_con_sudo(peticion, "esta-no-es").await;
-    assert_eq!(r.estado, EstadoPeticion::EnCurso);
-    let (codigo, mensaje) = mal(banco.hasta_el_final(peticion).await);
-    assert_eq!(codigo, CodigoError::FalloRemoto, "{mensaje}");
-    assert!(mensaje.contains("rechazó la contraseña"), "{mensaje}");
+    assert_eq!(r.estado, EstadoPeticion::Pendiente, "{r:?}");
+    assert_eq!(r.codigo, Some(CodigoError::NecesitaSudo), "{r:?}");
+    assert_eq!(r.mensaje.as_deref(), Some(MENSAJE_SUDO_NO_VALE));
     assert!(!marca.exists(), "la orden no se ejecutó");
     let llamadas = banco.llamadas_de_sudo();
     let con_clave = llamadas

@@ -39,7 +39,20 @@
 //! que solo crea [`preparar_sudo`] después de comparar el arranque del host
 //! (grupos A y B de la foto) con la base: si cambió, o no hay base, no sale.
 //! Se suelta con `s`, con `X`, al acabar la vía, si el host la rechaza, si
-//! cambia el arranque y al apagar (y con un reinicio se pierde).
+//! cambia el arranque, si se pierde el bloqueo y al apagar (y con un reinicio
+//! se pierde). Un cierre la lee justo antes de usarla: tras una `X` o una `s`
+//! ya no está.
+//!
+//! Cada host tiene un cerrojo de sudo: toda ejecución libre lo tiene de
+//! lectura mientras corre ([`turno_libre`]) y lo que usa la contraseña, de
+//! escritura, desde antes de la foto rápida hasta que acaba la orden (el
+//! [`PaseSudo`], la [`GuardaSudo`] y la foto E de después de un cierre): nada
+//! libre cambia el arranque entre la comparación y la contraseña. Fuera de la
+//! vía abierta (al aprobar con la vía suspendida tras correr algo libre,
+//! cerrándose o acabada «sin comprobar»), la contraseña tampoco sale sin
+//! comparar el arranque con la foto de antes de esa vía
+//! ([`comprobar_fuera_de_via`]), y Servicios la retiene
+//! ([`contrasena_retenida`]).
 //!
 //! # Cierre
 //!
@@ -74,7 +87,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as MutexSincrono, PoisonError};
 use std::time::{Duration, Instant};
 
-use tokio::sync::{watch, Notify, Semaphore};
+use tokio::sync::{watch, Notify, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock, Semaphore};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
@@ -90,7 +103,7 @@ use crate::agentes::peticiones::{
     InfoLibreHost, MotivoFin, NecesidadSudo, RecuentosLibre, ResumenHostLibre, ResumenLibre,
     SudoLibre, SudoRegistro,
 };
-use crate::agentes::protocolo::{ClientePuerta, CodigoError, EstadoPeticion};
+use crate::agentes::protocolo::{ClientePuerta, CodigoError};
 use crate::almacen::agentes::{DestinoModo, ModoAgente, ModoDado};
 use crate::config::Rutas;
 use crate::modelo::{Host, ResultadoRegistro};
@@ -166,13 +179,72 @@ const DIR_FICHEROS: &str = "agentes";
 const MAX_FICHERO: u64 = foto::MAX_SALIDA as u64;
 /// Los procesos cuentan desde la foto de antes menos esto (reloj del host).
 const MARGEN_PROCESOS: i64 = 2;
+/// Lo más que espera una aprobación (o una petición con el permiso «hasta que
+/// acabe la ventana») al cerrojo de sudo de un host, que tienen de lectura las
+/// ejecuciones libres que corren en él: si no lo consigue, la contraseña no sale
+/// y la petición sigue pendiente (o el agente lo vuelve a pedir).
+pub(super) const PLAZO_CERROJO_SUDO: Duration = Duration::from_secs(10);
+/// Lo más que espera una ejecución libre a que acabe lo que usa la contraseña
+/// de sudo en su host (el cerrojo de escritura).
+const PLAZO_CERROJO_LIBRE: Duration = Duration::from_secs(60);
+/// Lo más que espera el cierre al cerrojo de escritura antes de usar la
+/// contraseña en la foto E de después; si no, va sin ella (`sudo -n`).
+const PLAZO_CERROJO_CIERRE: Duration = Duration::from_secs(30);
 
 const MOTIVO_ACABANDO: &str = "la vía libre de este host está acabando";
 const MOTIVO_OTRA_VIA: &str = "este host va por otra vía libre";
 const MOTIVO_SIN_VIA: &str = "la vía libre aún no está abierta en MAGI";
 const AVISO_BLOQUEO_PERDIDO: &str =
     "el bloqueo de sudo ya no estaba: se prepara otra vez en su siguiente acción";
+/// Se dice junto al anterior cuando el host tenía el permiso de sudo «hasta que
+/// acabe la ventana»: se suelta con el bloqueo (hallazgo 21 de la revisión).
+const AVISO_SUDO_SOLTADO: &str =
+    "sin el bloqueo, el permiso de sudo vuelve a «pide permiso» (y la contraseña se olvida)";
 const SIN_INVENTARIO: &str = "el host ya no está en el inventario";
+const OTRA_CONEXION: &str = "la conexión del host cambió con la vía libre abierta: la foto de \
+                             después sería de otra cuenta";
+/// Por qué la contraseña de sudo no sale por un camino que no compara el
+/// arranque (Servicios, `F9`) hacia un host con vía libre o que acaba de
+/// tenerla ([`contrasena_retenida`]).
+const MOTIVO_RETENIDA: &str = "este host tiene (o acaba de tener) una vía libre: la contraseña de \
+                               sudo solo sale por la aprobación de agentes, que antes compara su \
+                               arranque";
+
+/// Lo que se dice cuando la contraseña no sale porque algo corre por la vía
+/// libre del host (el cerrojo de sudo no se consiguió a tiempo).
+fn mensaje_espera_libre(host: &str) -> String {
+    format!(
+        "Espera a que acabe lo que corre por la vía libre en {host}: MAGI no manda la contraseña \
+         de sudo mientras tanto, y no se ejecutó nada. Vuelve a intentarlo cuando termine."
+    )
+}
+
+/// Con qué se conecta MAGI a un host (dirección, puerto, usuario, identidad,
+/// salto y opciones extra): la preparación de la vía libre vale para esa
+/// conexión. Si cambia con la vía abierta, la parte de ese host se cierra y se
+/// vuelve a preparar (hallazgo 3 de la revisión).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HuellaConexion {
+    direccion: String,
+    puerto: u16,
+    usuario: Option<String>,
+    identidad: crate::modelo::IdentidadRef,
+    salto: Option<i64>,
+    opciones_extra: String,
+}
+
+impl HuellaConexion {
+    fn de(host: &Host) -> Self {
+        Self {
+            direccion: host.direccion.clone(),
+            puerto: host.puerto,
+            usuario: host.usuario.clone(),
+            identidad: host.identidad_ref.clone(),
+            salto: host.salto_host_id,
+            opciones_extra: host.opciones_extra.clone(),
+        }
+    }
+}
 
 // ------------------------------------------------------------------- estado
 
@@ -219,11 +291,19 @@ struct Preparado {
     /// La fila de PREPARADO (con `verificaciones` a `false`).
     fila: HostPreparado,
     instante: Instant,
+    /// El host (con su conexión) tal como estaba al prepararlo: con otra
+    /// conexión, lo preparado no vale.
+    conexion: Host,
 }
 
 impl Preparado {
     fn fresco(&self, ahora: Instant) -> bool {
         ahora.saturating_duration_since(self.instante) <= VALIDEZ_PREPARADO
+    }
+
+    /// ¿Vale para el host tal como está ahora (fresco y con la misma conexión)?
+    fn vale_para(&self, host: &Host, ahora: Instant) -> bool {
+        self.fresco(ahora) && HuellaConexion::de(&self.conexion) == HuellaConexion::de(host)
     }
 
     /// Lo que se contesta de un host al que no se pudo preparar.
@@ -233,6 +313,7 @@ impl Preparado {
             fila: clasificar_preparacion(host.id, &host.nombre, false, &preparacion),
             preparacion,
             instante: Instant::now(),
+            conexion: host.clone(),
         }
     }
 }
@@ -286,6 +367,9 @@ struct HostLibre {
     fase: Fase,
     /// Lo que dijo `preparar_libre` (con él se adoptó o se preparó después).
     preparacion: Option<Preparacion>,
+    /// El host tal como estaba al prepararlo (con `preparacion`): su conexión
+    /// es la de la vía libre en él, también para la foto de después.
+    conexion: Option<Host>,
     /// Un rojo que alguien aceptó con `Ctrl+K`.
     aceptada: bool,
     foto_antes: FotoAntes,
@@ -323,6 +407,7 @@ impl HostLibre {
             nombre,
             fase: Fase::SinPreparar,
             preparacion: None,
+            conexion: None,
             aceptada: false,
             foto_antes: FotoAntes::NoTomada,
             foto_e: None,
@@ -441,10 +526,12 @@ impl HostLibre {
         match (&preparado.preparacion, preparado.fila.clase) {
             (Ok(preparacion), ClasePreparado::Verde | ClasePreparado::Amarillo) => {
                 self.preparacion = Some(preparacion.clone());
+                self.conexion = Some(preparado.conexion.clone());
                 self.fase = Fase::Abierta;
             }
             (Ok(preparacion), ClasePreparado::Rojo) => {
                 self.preparacion = Some(preparacion.clone());
+                self.conexion = Some(preparado.conexion.clone());
                 self.anotar_aviso(&preparado.fila.texto);
                 if aceptada {
                     self.fase = Fase::Abierta;
@@ -634,6 +721,9 @@ struct Reintentable {
     agentes: Vec<String>,
     foto_antes: FotoAntes,
     foto_e: Option<Arc<Foto>>,
+    /// El arranque aceptado al acabar la vía: la contraseña no sale hacia el
+    /// host sin compararlo mientras quede esto (hallazgos 1 y 24).
+    base_arranque: Option<Arc<Foto>>,
     procesos_desde: Option<i64>,
     recuentos: RecuentosLibre,
     sudo_ventana: bool,
@@ -677,6 +767,15 @@ pub struct Libres {
     preparados: HashMap<i64, Preparado>,
     /// Las preparaciones en vuelo, compartidas por host.
     preparando: HashMap<i64, watch::Receiver<Option<Preparado>>>,
+    /// El cerrojo de sudo de cada host (hallazgo 16 de la revisión): toda
+    /// ejecución libre en el host lo tiene **de lectura** mientras corre, y lo
+    /// que manda la contraseña de sudo (la comparación del arranque, la foto E
+    /// y la orden que la usa) **de escritura**, desde antes de la foto rápida
+    /// hasta que esa orden acaba. Así nada libre cambia el arranque entre la
+    /// comparación y la contraseña. Por host, no por vía: sigue valiendo
+    /// mientras la vía se cierra. Orden de cerrojos: este, después el de fotos
+    /// del host y, por último, el estado (sin esperar nada con él tomado).
+    cerrojos_sudo: HashMap<i64, Arc<RwLock<()>>>,
     /// Vías cortadas con `X` cuya fila aún está vigente: no se reabren con la
     /// misma firma.
     cerradas: HashMap<i64, Firma>,
@@ -719,6 +818,7 @@ impl Default for Libres {
             siguiente_cierre: 1,
             preparados: HashMap::new(),
             preparando: HashMap::new(),
+            cerrojos_sudo: HashMap::new(),
             cerradas: HashMap::new(),
             resumenes: VecDeque::new(),
             reintentables: HashMap::new(),
@@ -905,25 +1005,6 @@ impl Libres {
     /// El host de una vía libre: el de su vía abierta o, si ya se está
     /// cerrando, el del último cierre que lo tiene (lo que corre termina y se
     /// anota durante el cierre).
-    fn buscar(&self, libre: RefLibre) -> Option<(&ViaLibre, &HostLibre)> {
-        if let Some(via) = self.vias.get(&libre.modo_id) {
-            if let Some(host) = via.hosts.get(&libre.host_id) {
-                return Some((via, host));
-            }
-        }
-        self.cierres
-            .values()
-            .rev()
-            .filter(|cierre| cierre.via.modo_id == libre.modo_id)
-            .find_map(|cierre| {
-                cierre
-                    .via
-                    .hosts
-                    .get(&libre.host_id)
-                    .map(|host| (&cierre.via, host))
-            })
-    }
-
     fn buscar_mut(&mut self, libre: RefLibre) -> Option<&mut HostLibre> {
         let abierta = self
             .vias
@@ -1042,7 +1123,7 @@ impl Libres {
         if let Some(preparado) = self
             .preparados
             .get(&host.id)
-            .filter(|preparado| preparado.fresco(instante))
+            .filter(|preparado| preparado.vale_para(host, instante))
         {
             let aceptada = self
                 .aceptaciones
@@ -1153,6 +1234,7 @@ impl Libres {
             for host_id in fuera {
                 self.cerrar_host(*modo_id, host_id, MotivoFin::Descubierto, leido.ahora_epoca);
             }
+            let mut otra_conexion = Vec::new();
             for (host_id, host) in &cubiertos {
                 if let Some(propio) = self
                     .vias
@@ -1163,6 +1245,13 @@ impl Libres {
                         propio.nombre.clone_from(&host.nombre);
                         self.difusion_sucia = true;
                     }
+                    // Se preparó para otra conexión (otro usuario, dirección,
+                    // puerto, identidad o salto): lo preparado no vale.
+                    if propio.conexion.as_ref().is_some_and(|conexion| {
+                        HuellaConexion::de(conexion) != HuellaConexion::de(host)
+                    }) {
+                        otra_conexion.push(*host_id);
+                    }
                     continue;
                 }
                 // Con otra vía (abierta o cerrándose): se queda donde está.
@@ -1170,6 +1259,13 @@ impl Libres {
                     continue;
                 }
                 self.adoptar(*modo_id, host, leido.instante);
+            }
+            // Su parte se cierra (con su foto de después, si hizo algo) y,
+            // cuando acabe, se vuelve a adoptar sin preparar, sin sudo y sin lo
+            // preparado para la conexión vieja.
+            for host_id in otra_conexion {
+                self.preparados.remove(&host_id);
+                self.cerrar_host(*modo_id, host_id, MotivoFin::Descubierto, leido.ahora_epoca);
             }
         }
         // 5. Lo que ya no hace falta recordar.
@@ -1304,6 +1400,7 @@ impl Libres {
             // Lo preparado en esta vida del servidor se queda.
             recuperado.fase = existente.fase.clone();
             recuperado.preparacion.clone_from(&existente.preparacion);
+            recuperado.conexion.clone_from(&existente.conexion);
             recuperado.aceptada = existente.aceptada;
             for aviso in existente.avisos.clone() {
                 recuperado.anotar_aviso(&aviso);
@@ -1317,11 +1414,21 @@ impl Libres {
 
     /// `X`: todas las vías abiertas se cierran cortadas (las contraseñas se
     /// sueltan ya) y los cierres en curso dejan de esperar a lo que corre y de
-    /// usar la contraseña. Devuelve las vías cortadas.
+    /// usar la contraseña. Devuelve las vías cortadas (por su modo): las
+    /// abiertas y las que se estaban cerrando.
     fn cortar_todo(&mut self, ahora_epoca: i64) -> u32 {
+        // Las vías (por su modo) que corta: las abiertas y las que se estaban
+        // cerrando y aún no habían terminado (hallazgo 25).
+        let mut cortadas: BTreeSet<i64> = self
+            .cierres
+            .values()
+            .filter(|cierre| !cierre.cortado && !cierre.terminando)
+            .map(|cierre| cierre.via.modo_id)
+            .collect();
         let modos: Vec<i64> = self.vias.keys().copied().collect();
         for modo_id in &modos {
             self.cerrar_via(*modo_id, MotivoFin::Cortado, true, ahora_epoca);
+            cortadas.insert(*modo_id);
         }
         for cierre in self.cierres.values_mut() {
             cierre.cortado = true;
@@ -1331,7 +1438,7 @@ impl Libres {
         }
         self.aceptaciones.clear();
         self.marcar();
-        u32::try_from(modos.len()).unwrap_or(u32::MAX)
+        u32::try_from(cortadas.len()).unwrap_or(u32::MAX)
     }
 
     /// Lo que hizo una petición por la vía libre (ver [`anotar`]).
@@ -1391,7 +1498,8 @@ impl Libres {
     }
 
     /// El bloqueo de sudo ya no está: el host vuelve a «sin preparar» con un
-    /// aviso (y lo preparado se olvida).
+    /// aviso (y lo preparado se olvida), y su permiso de sudo, a «pide
+    /// permiso» (con otro aviso si lo tenía).
     fn bloqueo_perdido(&mut self, host_id: i64) {
         self.preparados.remove(&host_id);
         let Some(modo_id) = self.asignacion.get(&host_id).copied() else {
@@ -1407,6 +1515,11 @@ impl Libres {
                 host.preparacion = None;
                 host.aceptada = false;
                 host.anotar_aviso(AVISO_BLOQUEO_PERDIDO);
+                // El permiso «hasta que acabe la ventana» se dio para un host
+                // con bloqueo: vuelve a «pide permiso» (hallazgo 21).
+                if host.soltar_clave() {
+                    host.anotar_aviso(AVISO_SUDO_SOLTADO);
+                }
             }
         }
         self.marcar();
@@ -1481,7 +1594,7 @@ impl Libres {
         let fresco = self
             .preparados
             .get(&host.id)
-            .filter(|preparado| preparado.fresco(instante))
+            .filter(|preparado| preparado.vale_para(host, instante))
             .cloned();
         let Some(propio) = self
             .vias
@@ -1591,8 +1704,20 @@ impl Libres {
         self.reintentables.insert(clave, reintentable);
     }
 
+    /// El cerrojo de sudo de un host (lo crea si no está).
+    fn cerrojo_sudo(&mut self, host_id: i64) -> Arc<RwLock<()>> {
+        Arc::clone(
+            self.cerrojos_sudo
+                .entry(host_id)
+                .or_insert_with(|| Arc::new(RwLock::new(()))),
+        )
+    }
+
     /// Lo que caduca solo.
     fn podar(&mut self, instante: Instant) {
+        // Un cerrojo que nadie tiene ni espera se olvida.
+        self.cerrojos_sudo
+            .retain(|_, cerrojo| Arc::strong_count(cerrojo) > 1);
         self.preparados
             .retain(|_, preparado| preparado.fresco(instante));
         self.reintentables
@@ -1645,15 +1770,60 @@ impl Libres {
         espera.max(REVISION_MINIMA)
     }
 
+    /// El host de una vía libre cuyo fichero de estado aún se escribe: el de su
+    /// vía abierta o el de un cierre que no está terminando.
+    fn para_volcar(&self, libre: RefLibre) -> Option<(&ViaLibre, &HostLibre)> {
+        if let Some(host) = self
+            .vias
+            .get(&libre.modo_id)
+            .and_then(|via| via.hosts.get(&libre.host_id).map(|host| (via, host)))
+        {
+            return Some(host);
+        }
+        self.cierres
+            .values()
+            .rev()
+            .filter(|cierre| !cierre.terminando && cierre.via.modo_id == libre.modo_id)
+            .find_map(|cierre| {
+                cierre
+                    .via
+                    .hosts
+                    .get(&libre.host_id)
+                    .map(|host| (&cierre.via, host))
+            })
+    }
+
+    fn para_volcar_mut(&mut self, libre: RefLibre) -> Option<&mut HostLibre> {
+        let abierta = self
+            .vias
+            .get(&libre.modo_id)
+            .is_some_and(|via| via.hosts.contains_key(&libre.host_id));
+        if abierta {
+            return self
+                .vias
+                .get_mut(&libre.modo_id)
+                .and_then(|via| via.hosts.get_mut(&libre.host_id));
+        }
+        self.cierres
+            .values_mut()
+            .rev()
+            .filter(|cierre| !cierre.terminando && cierre.via.modo_id == libre.modo_id)
+            .find_map(|cierre| cierre.via.hosts.get_mut(&libre.host_id))
+    }
+
     /// El fichero de estado de un host tal como está ahora, con su versión.
+    ///
+    /// Solo de una vía abierta o de un cierre que aún no termina: un cierre que
+    /// ya está terminando (o que ya terminó) borra su fichero, y nada lo vuelve a
+    /// escribir detrás (hallazgo 4).
     fn volcado(&mut self, libre: RefLibre, dir: &Path, instante: Instant) -> Option<Volcado> {
-        self.version_ficheros += 1;
-        let version = self.version_ficheros;
         let texto = {
-            let (via, host) = self.buscar(libre)?;
+            let (via, host) = self.para_volcar(libre)?;
             host.guardado(via).a_texto()
         };
-        let host = self.buscar_mut(libre)?;
+        self.version_ficheros += 1;
+        let version = self.version_ficheros;
+        let host = self.para_volcar_mut(libre)?;
         host.con_fichero = true;
         host.sucio = false;
         host.volcado = Some(instante);
@@ -1839,11 +2009,16 @@ pub enum Hecho {
 /// hace falta. **Solo lo crea [`preparar_sudo`]** (su constructor es privado):
 /// el trabajo de una petición libre recibe un `PaseSudo`, nunca una contraseña
 /// suelta, así que ninguna contraseña sale hacia un host con vía libre sin que
-/// antes se haya comparado su arranque (informe §7.6). Se suelta en cuanto la
-/// acción la manda.
+/// antes se haya comparado su arranque (informe §7.6). Con contraseña lleva el
+/// cerrojo de sudo del host **de escritura** (hallazgo 16): quien lo recibe lo
+/// conserva hasta que acaba la orden que la usa, y nada libre corre en el host
+/// mientras tanto.
 pub struct PaseSudo {
     clave: Option<Secreto>,
     ventana: bool,
+    /// La foto E con esta contraseña salió bien: sudo ya la aceptó.
+    validada: bool,
+    escritura: Option<OwnedRwLockWriteGuard<()>>,
 }
 
 impl PaseSudo {
@@ -1853,10 +2028,24 @@ impl PaseSudo {
         self.clave.as_ref()
     }
 
-    /// Viene del permiso «hasta que acabe la ventana».
+    /// Viene del permiso «hasta que acabe la ventana» (la contraseña que usa
+    /// es la guardada): si sudo la rechaza, se olvida.
     #[must_use]
     pub fn ventana(&self) -> bool {
         self.ventana
+    }
+
+    /// sudo ya aceptó esta contraseña al tomar la foto E (no hace falta
+    /// probarla antes de pasar a en curso).
+    #[must_use]
+    pub fn validada(&self) -> bool {
+        self.validada
+    }
+
+    /// Lleva el cerrojo de sudo del host de escritura (va con contraseña).
+    #[must_use]
+    pub fn con_cerrojo(&self) -> bool {
+        self.escritura.is_some()
     }
 
     /// Lo que dice REGISTRO del sudo de la acción: `si` o `si_ventana`.
@@ -1875,7 +2064,34 @@ impl std::fmt::Debug for PaseSudo {
         f.debug_struct("PaseSudo")
             .field("clave", &self.clave.as_ref().map(|_| "***"))
             .field("ventana", &self.ventana)
+            .field("validada", &self.validada)
+            .field("cerrojo", &self.escritura.is_some())
             .finish()
+    }
+}
+
+/// El cerrojo de sudo de un host **de escritura**, fuera de la vía libre
+/// abierta ([`comprobar_fuera_de_via`]): quien lo recibe lo conserva hasta que
+/// acaba la orden que usa la contraseña.
+pub struct GuardaSudo {
+    _escritura: OwnedRwLockWriteGuard<()>,
+}
+
+impl std::fmt::Debug for GuardaSudo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("GuardaSudo")
+    }
+}
+
+/// El cerrojo de sudo de un host **de lectura**: lo tiene una ejecución libre
+/// mientras corre ([`turno_libre`]).
+pub struct TurnoLibre {
+    _lectura: OwnedRwLockReadGuard<()>,
+}
+
+impl std::fmt::Debug for TurnoLibre {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TurnoLibre")
     }
 }
 
@@ -1912,6 +2128,9 @@ pub struct PeticionSudo {
     pub foto_vista: Option<Arc<Foto>>,
     /// La persona aprobó «hasta que acabe la ventana».
     pub hasta_fin: bool,
+    /// Lo más que se espera al cerrojo de sudo del host (lo tienen las
+    /// ejecuciones libres que corren en él) antes de dar `Ocupado`.
+    pub espera: Duration,
 }
 
 /// ¿Sigue el arranque (A y B) como la referencia? Sin referencia, o con algún
@@ -1974,6 +2193,12 @@ pub enum SudoPreparado {
     Plazo,
     /// Ya es root.
     Root,
+    /// Falló con algo que el script no entiende: **no se sabe** si pide
+    /// contraseña (hallazgo 9; ante la duda, hacia el rojo).
+    Desconocido,
+    /// NOPASSWD que necesita una terminal (`requiretty`): sin contraseña para
+    /// quien se la dé (`script`, `ssh -t`).
+    NecesitaTty,
 }
 
 impl SudoPreparado {
@@ -1986,6 +2211,8 @@ impl SudoPreparado {
             SudoPreparado::SinSudo => "sin_sudo",
             SudoPreparado::Plazo => "plazo",
             SudoPreparado::Root => "root",
+            SudoPreparado::Desconocido => "desconocido",
+            SudoPreparado::NecesitaTty => "necesita_tty",
         }
     }
 
@@ -1998,15 +2225,24 @@ impl SudoPreparado {
             "sin_sudo" => SudoPreparado::SinSudo,
             "plazo" => SudoPreparado::Plazo,
             "root" => SudoPreparado::Root,
+            "desconocido" => SudoPreparado::Desconocido,
+            "necesita_tty" => SudoPreparado::NecesitaTty,
             _ => return None,
         })
     }
 
-    /// ¿Puede que sudo no pida contraseña? Sí con `sin_clave` y con `plazo`
-    /// (no se sabe: ante la duda, lo peor).
+    /// ¿Puede que sudo no pida contraseña? Sí con `sin_clave` y con
+    /// `necesita_tty` (NOPASSWD), y con `plazo` y `desconocido` (no se sabe:
+    /// ante la duda, lo peor).
     #[must_use]
     pub const fn quiza_sin_clave(self) -> bool {
-        matches!(self, SudoPreparado::SinClave | SudoPreparado::Plazo)
+        matches!(
+            self,
+            SudoPreparado::SinClave
+                | SudoPreparado::Plazo
+                | SudoPreparado::Desconocido
+                | SudoPreparado::NecesitaTty
+        )
     }
 }
 
@@ -2083,7 +2319,9 @@ fn lista_y(nombres: &[String]) -> String {
 ///    su primera acción;
 /// 3. rojo si entra como root;
 /// 4. rojo si tiene un grupo que equivale a root;
-/// 5. rojo sin bloqueo y con sudo sin contraseña (o sin saber si la pide);
+/// 5. rojo sin bloqueo y con sudo sin contraseña (NOPASSWD, también el que
+///    necesita una terminal) o sin saber si la pide (no respondió a tiempo, o
+///    respondió algo que no se entiende: ante la duda, hacia el rojo);
 /// 6. **amarillo con bloqueo y sudo sin contraseña**, con su aviso: el bloqueo
 ///    frena sudo en las órdenes, no lo que una orden deje en el arranque del
 ///    shell (`~/.bashrc`, `~/.ssh/rc`), que corre antes que `setpriv`;
@@ -2120,7 +2358,7 @@ pub fn clasificar_preparacion(
             fila.bloqueo = Some(preparacion.bloqueo);
             fila.sudo_sin_clave = matches!(
                 preparacion.sudo,
-                SudoPreparado::SinClave | SudoPreparado::Root
+                SudoPreparado::SinClave | SudoPreparado::Root | SudoPreparado::NecesitaTty
             );
             fila.grupos_root.clone_from(&preparacion.grupos_root);
             fila.foto_posible = preparacion.calculadora != Calculadora::No;
@@ -2157,17 +2395,29 @@ pub fn clasificar_preparacion(
             format!("{nombre} {}: con vía libre puede ser root", lista_y(grupos)),
         )
     } else if !bloqueado && sudo.quiza_sin_clave() {
-        let texto = if sudo == SudoPreparado::Plazo {
-            "sudo no respondió a tiempo y no se puede bloquear: aquí la vía libre puede ser root"
-        } else {
-            "sudo sin contraseña y no se puede bloquear: aquí la vía libre es root"
+        let texto = match sudo {
+            SudoPreparado::Plazo => {
+                "sudo no respondió a tiempo y no se puede bloquear: aquí la vía libre puede ser root"
+            }
+            SudoPreparado::Desconocido => {
+                "sudo respondió algo que MAGI no entiende y no se puede bloquear: aquí la vía libre \
+                 puede ser root"
+            }
+            SudoPreparado::NecesitaTty => {
+                "sudo sin contraseña con una terminal (requiretty) y no se puede bloquear: aquí la \
+                 vía libre es root"
+            }
+            _ => "sudo sin contraseña y no se puede bloquear: aquí la vía libre es root",
         };
         (ClasePreparado::Rojo, texto.to_string())
     } else if bloqueado && sudo.quiza_sin_clave() {
-        let sudo_texto = if sudo == SudoPreparado::Plazo {
-            "sudo no respondió a tiempo (puede que no pida contraseña)"
-        } else {
-            "sudo sin contraseña"
+        let sudo_texto = match sudo {
+            SudoPreparado::Plazo => "sudo no respondió a tiempo (puede que no pida contraseña)",
+            SudoPreparado::Desconocido => {
+                "sudo respondió algo que MAGI no entiende (puede que no pida contraseña)"
+            }
+            SudoPreparado::NecesitaTty => "sudo sin contraseña con una terminal (requiretty)",
+            _ => "sudo sin contraseña",
         };
         (
             ClasePreparado::Amarillo,
@@ -2248,6 +2498,7 @@ async fn preparar_compartido(
                     preparacion: resultado,
                     fila,
                     instante: Instant::now(),
+                    conexion: destino.host.clone(),
                 };
                 let mut estado_bloqueado = estado_tarea.lock().await;
                 let libres = &mut estado_bloqueado.libres_agentes;
@@ -2439,14 +2690,16 @@ pub(super) async fn antes_de_actuar(
 }
 
 /// Prepara una acción con sudo por la vía libre (diseño §1.8), en este orden:
-/// la foto de antes si falta; si hace falta contraseña, la foto rápida del
-/// arranque (A y B) comparada con la base (o con `foto_vista`): si cambió, o no
-/// hay base, [`SinPase::Arranque`] (se suelta la contraseña guardada y el
-/// permiso vuelve a «pide permiso»); si no, esa foto pasa a ser la base; con
-/// `hasta_fin`, guarda el permiso (y la contraseña); la foto E si falta (con la
-/// contraseña, o sin ella con NOPASSWD; si falla, la acción corre igual; si
-/// sudo rechaza la contraseña, no se manda otra vez). Sin contraseña no compara
-/// nada.
+/// con contraseña, el cerrojo de sudo del host de escritura (con `espera`: si
+/// algo libre corre en el host más que eso, `Ocupado` y no sale nada); la foto
+/// de antes si falta; si hace falta contraseña, la foto rápida del arranque (A y
+/// B) comparada con la base (o con `foto_vista`): si cambió, o no hay base,
+/// [`SinPase::Arranque`] (se suelta la contraseña guardada y el permiso vuelve a
+/// «pide permiso»); si no, esa foto pasa a ser la base; la foto E si falta (con
+/// la contraseña, o sin ella con NOPASSWD; si falla, la acción corre igual; si
+/// sudo rechaza la contraseña, no se manda otra vez y, si era la guardada, se
+/// olvida); con `hasta_fin`, guarda el permiso (y la contraseña). Sin contraseña
+/// no compara nada. El pase conserva el cerrojo hasta que acabe la orden.
 pub(super) async fn preparar_sudo(
     estado: &Estado,
     libre: RefLibre,
@@ -2458,21 +2711,42 @@ pub(super) async fn preparar_sudo(
         clave_nueva,
         foto_vista,
         hasta_fin,
+        espera,
     } = peticion;
-    let cerrojo = {
+    let con_clave = necesidad == NecesidadSudo::ConClave;
+    let (cerrojo_sudo, cerrojo_foto) = {
         let mut estado_bloqueado = estado.lock().await;
-        let host = estado_bloqueado
-            .libres_agentes
-            .host_para_actuar(libre)
-            .map_err(SinPase::Error)?;
-        Arc::clone(&host.cerrojo_foto)
+        let libres = &mut estado_bloqueado.libres_agentes;
+        let cerrojo_foto = Arc::clone(
+            &libres
+                .host_para_actuar(libre)
+                .map_err(SinPase::Error)?
+                .cerrojo_foto,
+        );
+        (libres.cerrojo_sudo(libre.host_id), cerrojo_foto)
     };
-    let _turno = cerrojo.lock().await;
+    // Con contraseña, el cerrojo de sudo antes de nada (antes que el de fotos:
+    // las ejecuciones libres lo toman en ese orden). Lo que corre por la vía
+    // libre termina antes, y nada libre empieza hasta que acabe la orden.
+    let escritura = if con_clave {
+        let Ok(guarda) = tokio::time::timeout(espera, cerrojo_sudo.write_owned()).await else {
+            return Err(SinPase::Error(ErrorPuerta::nuevo(
+                CodigoError::Ocupado,
+                mensaje_espera_libre(&destino.host.nombre),
+            )));
+        };
+        Some(guarda)
+    } else {
+        None
+    };
+    let _turno = cerrojo_foto.lock().await;
     asegurar_foto_antes(estado, libre, destino)
         .await
         .map_err(SinPase::Error)?;
-    // Sin contraseña (NOPASSWD, root o un snippet) no hay nada que cazar.
-    let clave = if necesidad == NecesidadSudo::ConClave {
+    // Sin contraseña (NOPASSWD, root o un snippet) no hay nada que cazar. Con
+    // ella, la guardada se lee ya con el cerrojo: si otra orden la vio
+    // rechazar, ya no está (hallazgo 22).
+    let clave = if con_clave {
         let (base, guardada) = {
             let mut estado_bloqueado = estado.lock().await;
             let host = estado_bloqueado
@@ -2481,7 +2755,7 @@ pub(super) async fn preparar_sudo(
                 .map_err(SinPase::Error)?;
             (host.base_arranque.clone(), host.clave())
         };
-        let Some(clave) = clave_nueva.or(guardada) else {
+        let Some(clave) = clave_nueva.clone().or(guardada) else {
             return Err(SinPase::Error(ErrorPuerta::nuevo(
                 CodigoError::NecesitaSudo,
                 "sudo pide una contraseña y la persona no la dio: no se ejecutó nada. Vuelve a \
@@ -2529,24 +2803,20 @@ pub(super) async fn preparar_sudo(
     } else {
         None
     };
-    // El permiso «hasta que acabe la ventana».
-    let (ventana, pedir_e) = {
+    // La contraseña que se usa es la guardada (y, si sudo la rechaza, se
+    // olvida) solo sin una nueva (hallazgo 29).
+    let (ya_permitido, pedir_e) = {
         let mut estado_bloqueado = estado.lock().await;
         let libres = &mut estado_bloqueado.libres_agentes;
         let host = libres.host_para_actuar(libre).map_err(SinPase::Error)?;
         let ya_permitido = matches!(host.sudo, PermisoSudo::Permitido { .. });
-        if hasta_fin {
-            host.sudo = PermisoSudo::Permitido {
-                clave: clave.clone(),
-            };
-            host.sudo_ventana = true;
-        }
         let pedir_e = !host.foto_e_intentada;
         host.foto_e_intentada = true;
-        libres.marcar();
-        (ya_permitido || hasta_fin, pedir_e)
+        (ya_permitido, pedir_e)
     };
-    // La foto E de antes, una vez.
+    let usa_la_guardada = clave_nueva.is_none() && ya_permitido;
+    // La foto E de antes, una vez (con la contraseña: así sudo la prueba).
+    let mut validada = false;
     if pedir_e {
         let resultado = puerta_exec::tomar_foto_sudo(estado, destino, clave.as_ref()).await;
         let (volcado, rechazada) = {
@@ -2558,8 +2828,13 @@ pub(super) async fn preparar_sudo(
                 Ok(foto_e) => {
                     if clave.is_some() && e_rechazada(&foto_e) {
                         rechazada = Some(error_clave_rechazada());
+                    } else {
+                        validada = clave.is_some()
+                            && matches!(foto_e.grupos.get(&Grupo::E), Some(EstadoGrupo::Ok));
                     }
-                    if let Some(host) = libres.buscar_mut(libre) {
+                    // Solo en la vía que sigue abierta: un cierre que ya tomó su
+                    // foto de después (o terminó) no la quiere (hallazgo 4).
+                    if let Ok(host) = libres.host_para_actuar(libre) {
                         host.foto_e = Some(Arc::new(foto_e));
                     }
                 }
@@ -2568,10 +2843,15 @@ pub(super) async fn preparar_sudo(
                 }
                 Err(_) => {}
             }
-            if rechazada.is_some() {
+            if rechazada.is_some() && usa_la_guardada {
                 libres.olvidar_clave(libre.host_id);
             }
-            let volcado = libres.volcado(libre, &dir, Instant::now());
+            let volcado = if libres.host_para_actuar(libre).is_ok() {
+                libres.volcado(libre, &dir, Instant::now())
+            } else {
+                None
+            };
+            libres.marcar();
             (
                 volcado.map(|v| (v, Arc::clone(&libres.escritos))),
                 rechazada,
@@ -2585,7 +2865,166 @@ pub(super) async fn preparar_sudo(
             return Err(SinPase::Error(error));
         }
     }
-    Ok(PaseSudo { clave, ventana })
+    // El permiso «hasta que acabe la ventana», con la contraseña que ya pasó
+    // la comparación (y la foto E, si se tomó con ella).
+    if hasta_fin {
+        let mut estado_bloqueado = estado.lock().await;
+        let libres = &mut estado_bloqueado.libres_agentes;
+        let host = libres.host_para_actuar(libre).map_err(SinPase::Error)?;
+        host.sudo = PermisoSudo::Permitido {
+            clave: clave.clone(),
+        };
+        host.sudo_ventana = true;
+        libres.marcar();
+    }
+    Ok(PaseSudo {
+        clave,
+        ventana: hasta_fin || usa_la_guardada,
+        validada,
+        escritura,
+    })
+}
+
+/// El cerrojo de sudo del host **de lectura**, para una ejecución libre que
+/// empieza (orden, snippet, escritura o acción por la vía libre sin la
+/// contraseña de sudo): quien lo recibe lo conserva hasta que acaba (hallazgo
+/// 16). Espera a que acabe lo que usa la contraseña en el host, con
+/// [`PLAZO_CERROJO_LIBRE`]; si no, `Ocupado` y no se ejecuta nada.
+pub(super) async fn turno_libre(
+    estado: &Estado,
+    host_id: i64,
+    host: &str,
+) -> Result<TurnoLibre, ErrorPuerta> {
+    let cerrojo = estado.lock().await.libres_agentes.cerrojo_sudo(host_id);
+    match tokio::time::timeout(PLAZO_CERROJO_LIBRE, cerrojo.read_owned()).await {
+        Ok(lectura) => Ok(TurnoLibre { _lectura: lectura }),
+        Err(_) => Err(ErrorPuerta::nuevo(
+            CodigoError::Ocupado,
+            format!(
+                "MAGI está usando la contraseña de sudo de la persona en {host} y nada corre por \
+                 la vía libre mientras tanto: no se ejecutó nada. Vuelve a pedirlo cuando termine."
+            ),
+        )),
+    }
+}
+
+impl Libres {
+    /// Con qué comparar el arranque de un host antes de mandarle la contraseña
+    /// de sudo por un camino que no es el de su vía abierta: la base (o `None`
+    /// si no hay foto de antes) de cada vía libre del host con actividad
+    /// (abierta, suspendida o sin preparar), de cada cierre suyo con actividad y
+    /// de cada «sin comprobar» suyo que aún se guarda. `None`: nada que comparar
+    /// (ninguna vía libre hizo nada en él).
+    fn retencion(&self, host_id: i64) -> Option<Vec<Option<Arc<Foto>>>> {
+        let mut bases: Vec<Option<Arc<Foto>>> = self
+            .vias
+            .values()
+            .filter_map(|via| via.hosts.get(&host_id))
+            .chain(
+                self.cierres
+                    .values()
+                    .filter_map(|cierre| cierre.via.hosts.get(&host_id)),
+            )
+            .filter(|host| host.actividad())
+            .map(|host| host.base_arranque.clone())
+            .collect();
+        bases.extend(
+            self.reintentables
+                .iter()
+                .filter(|((_, host), _)| *host == host_id)
+                .map(|(_, guardado)| guardado.base_arranque.clone()),
+        );
+        (!bases.is_empty()).then_some(bases)
+    }
+}
+
+/// ¿Debe quedarse en la ventana una contraseña de sudo para este host cuando
+/// el camino que la usaría no compara su arranque (Servicios, `F9`)? `Some` con
+/// el motivo, para la persona, si alguna vía libre hizo algo en el host y aún
+/// está abierta, suspendida o cerrándose, o si lo que corrió por ella quedó
+/// «sin comprobar» (se guarda una hora para `r`); `None` si la contraseña puede
+/// ir como siempre (nada libre corrió ahí, o su cierre ya terminó con su
+/// resumen).
+pub fn contrasena_retenida(estado: &EstadoServidor, host_id: i64) -> Option<&'static str> {
+    estado
+        .libres_agentes
+        .retencion(host_id)
+        .map(|_| MOTIVO_RETENIDA)
+}
+
+/// Antes de mandar la contraseña de sudo a un host por un camino que no es el
+/// de su vía libre abierta (al aprobar con su vía suspendida tras correr algo
+/// libre, cerrándose o acabada «sin comprobar»; hallazgos 1, 13 y 24): si el
+/// host tiene algo que comparar ([`Libres::retencion`]), toma su cerrojo de
+/// sudo **de escritura** (con `espera`: lo que corre por la vía libre termina
+/// antes) y compara su arranque (A y B) con la foto de antes de cada una de
+/// esas vías, o con `foto_vista` si la persona aprobó con el aviso a la vista.
+///
+/// - `Ok(None)`: nada que comparar; la contraseña va como siempre.
+/// - `Ok(Some(guarda))`: el arranque sigue igual; quien la recibe conserva la
+///   guarda hasta que acaba la orden que usa la contraseña.
+/// - `Err(SinPase::Arranque)`: cambió, o no hay foto de antes con la que
+///   compararlo; la petición sigue pendiente con el aviso.
+/// - `Err(SinPase::Error)`: no se pudo comprobar (`Ocupado` si algo sigue
+///   corriendo por la vía libre en el host).
+///
+/// No toca la base de esas vías: lo que ve la persona en el aviso vale solo
+/// para esa petición.
+pub(super) async fn comprobar_fuera_de_via(
+    estado: &Estado,
+    destino: &DestinoLibre,
+    foto_vista: Option<Arc<Foto>>,
+    espera: Duration,
+) -> Result<Option<GuardaSudo>, SinPase> {
+    let host_id = destino.host.id;
+    let cerrojo = {
+        let mut estado_bloqueado = estado.lock().await;
+        let libres = &mut estado_bloqueado.libres_agentes;
+        if libres.retencion(host_id).is_none() {
+            return Ok(None);
+        }
+        libres.cerrojo_sudo(host_id)
+    };
+    let Ok(escritura) = tokio::time::timeout(espera, cerrojo.write_owned()).await else {
+        return Err(SinPase::Error(ErrorPuerta::nuevo(
+            CodigoError::Ocupado,
+            mensaje_espera_libre(&destino.host.nombre),
+        )));
+    };
+    // Con el cerrojo, otra vez: lo que había pudo acabar mientras tanto.
+    let bases = estado.lock().await.libres_agentes.retencion(host_id);
+    let guarda = GuardaSudo {
+        _escritura: escritura,
+    };
+    let Some(bases) = bases else {
+        return Ok(Some(guarda));
+    };
+    let rapida = match puerta_exec::tomar_foto(estado, destino, Grupos::ARRANQUE, None).await {
+        Ok((rapida, _)) => rapida,
+        Err(error) => {
+            return Err(SinPase::Error(ErrorPuerta::nuevo(
+                error.codigo,
+                format!(
+                    "MAGI no pudo comprobar el arranque del host antes de mandar la contraseña de \
+                     sudo, así que no se mandó ni se ejecutó nada. {}",
+                    error.mensaje
+                ),
+            )));
+        }
+    };
+    let igual = match &foto_vista {
+        Some(vista) => arranque_igual(Some(vista), &rapida),
+        None => bases
+            .iter()
+            .try_for_each(|base| arranque_igual(base.as_deref(), &rapida)),
+    };
+    match igual {
+        Ok(()) => Ok(Some(guarda)),
+        Err(aviso) => Err(SinPase::Arranque(ArranqueCambiado {
+            aviso,
+            foto_vista: Arc::new(rapida),
+        })),
+    }
 }
 
 /// Anota lo que hizo una petición por la vía libre (recuentos, rutas, acciones,
@@ -2613,19 +3052,10 @@ pub fn clave_rechazada(estado: &mut EstadoServidor, host_id: i64) {
 /// El bloqueo de sudo del host ya no está (salida 90, causa
 /// `CausaError::BloqueoPerdido`): el host vuelve a «sin preparar» con un aviso,
 /// y la siguiente acción lo prepara otra vez (si sale rojo, queda suspendido).
+/// El permiso de sudo «hasta que acabe la ventana» se suelta con la contraseña:
+/// se dio para un host con bloqueo.
 pub fn bloqueo_perdido(estado: &mut EstadoServidor, host_id: i64) {
     estado.libres_agentes.bloqueo_perdido(host_id);
-}
-
-/// ¿Debe quedarse en la ventana una contraseña de sudo para este host cuando
-/// el camino que la usaría no compara su arranque (Servicios, `F9`)? `Some` con
-/// el motivo, para la persona, si el host tiene una vía libre abierta,
-/// suspendida o cerrándose con foto de antes (o lo que corrió por ella aún no
-/// tiene resumen); `None` si la contraseña puede ir como siempre.
-// CONTRATO-S2-COR: la completa la pista S; la usa `servicios.rs` (pista R).
-pub fn contrasena_retenida(estado: &EstadoServidor, host_id: i64) -> Option<&'static str> {
-    let _ = (estado, host_id);
-    None
 }
 
 // ------------------------------------------------------- servidor y apagado
@@ -2635,7 +3065,7 @@ pub fn contrasena_retenida(estado: &EstadoServidor, host_id: i64) -> Option<&'st
 /// que no se reabra antes de que el cliente quite el modo) y deja los cierres
 /// a la revisión, sin esperarlos. **Lo que corre se corta al momento** (lo
 /// corta `puerta_peticiones::cortar`). Devuelve cuántas vías libres cortó
-/// (`AgentesCortados.libres`).
+/// (`AgentesCortados.libres`): las abiertas y las que se estaban cerrando.
 pub fn cortar(estado: &mut EstadoServidor) -> u32 {
     let ahora = crate::modelo::fecha_ahora_epoca();
     estado.libres_agentes.cortar_todo(ahora)
@@ -2909,18 +3339,20 @@ pub(super) fn modos_releidos(
 
 // ------------------------------------------------------------------ cierre
 
-/// Lo que hace falta para comprobar un host al cerrar su vía libre.
+/// Lo que hace falta para comprobar un host al cerrar su vía libre. Sin la
+/// contraseña: se lee del estado justo antes de usarla ([`clave_del_cierre`]),
+/// así una `X` o una `s` la sueltan también para un cierre que ya está
+/// tomando su foto o esperando el reintento (hallazgos 2, 20 y 25).
 struct DatosCierre {
     nombre: String,
     actividad: bool,
-    /// `None`: el host ya no está en el inventario.
-    destino: Option<DestinoLibre>,
+    /// `Err` con el motivo del «sin comprobar»: el host ya no está en el
+    /// inventario, o su conexión cambió con la vía abierta.
+    destino: Result<DestinoLibre, &'static str>,
     foto_antes: FotoAntes,
     foto_e: Option<Arc<Foto>>,
     base_arranque: Option<Arc<Foto>>,
     procesos_desde: Option<i64>,
-    /// La del permiso «hasta que acabe la ventana», salvo con `X`.
-    clave: Option<Secreto>,
 }
 
 /// Una conexión `magi mcp` viva, para que el llavero tenga a quién preguntar
@@ -2936,30 +3368,44 @@ fn solicitante_mcp(estado: &EstadoServidor) -> Option<u32> {
         .min()
 }
 
-/// ¿Corre algo por la vía libre en ese host (una petición libre en curso)?
-fn corre_libre(estado: &mut EstadoServidor, host: &str) -> bool {
-    estado
-        .peticiones_agentes
-        .lista_actividad()
-        .iter()
-        .any(|actividad| {
-            actividad.libre && actividad.estado == EstadoPeticion::EnCurso && actividad.host == host
-        })
+/// La contraseña del permiso «hasta que acabe la ventana» de un host que se
+/// está cerrando, leída **ahora** (con el estado bloqueado): ninguna tras una
+/// `X` (el cierre está cortado), una `s` o el apagado.
+fn clave_del_cierre(estado: &EstadoServidor, id: u64, host_id: i64) -> Option<Secreto> {
+    let libres = &estado.libres_agentes;
+    let cierre = libres.cierres.get(&id)?;
+    if cierre.cortado || libres.apagado || estado.apagando {
+        return None;
+    }
+    cierre.via.hosts.get(&host_id)?.clave()
 }
 
 fn datos_de_cierre(estado: &EstadoServidor, id: u64, host_id: i64) -> Option<DatosCierre> {
     let libres = &estado.libres_agentes;
     let cierre = libres.cierres.get(&id)?;
     let host = cierre.via.hosts.get(&host_id)?;
-    let destino = libres
+    // Con otra conexión (otro usuario, dirección, puerto, identidad o salto),
+    // la foto de después sería de otra cuenta: «sin comprobar», nunca una
+    // comparación que no vale (hallazgo 3).
+    let destino = match libres
         .inventario
         .get(&host_id)
         .filter(|host| host.tipo.es_ssh())
-        .map(|inventario| DestinoLibre {
+    {
+        None => Err(SIN_INVENTARIO),
+        Some(inventario)
+            if host.conexion.as_ref().is_some_and(|conexion| {
+                HuellaConexion::de(conexion) != HuellaConexion::de(inventario)
+            }) =>
+        {
+            Err(OTRA_CONEXION)
+        }
+        Some(inventario) => Ok(DestinoLibre {
             host: inventario.clone(),
             hosts: HashMap::clone(&libres.inventario),
             solicitante: solicitante_mcp(estado),
-        });
+        }),
+    };
     Some(DatosCierre {
         nombre: host.nombre.clone(),
         actividad: host.actividad(),
@@ -2968,14 +3414,17 @@ fn datos_de_cierre(estado: &EstadoServidor, id: u64, host_id: i64) -> Option<Dat
         foto_e: host.foto_e.clone(),
         base_arranque: host.base_arranque.clone(),
         procesos_desde: host.procesos_desde,
-        clave: if cierre.cortado { None } else { host.clave() },
     })
 }
 
 /// La foto de después y su comparación con la de antes. Sin foto de antes,
 /// solo los procesos. La E de después, si hubo E antes: con la contraseña solo
-/// si el arranque sigue como la base; si no, sin ella (`sudo -n`). Un fallo
-/// del host es un error (nunca «sin cambios»).
+/// en un cierre (`cierre`) que no se cortó, si el permiso sigue y el arranque
+/// sigue como la base; si no, sin ella (`sudo -n`). Con la contraseña, el
+/// cerrojo de sudo del host de escritura desde antes de la foto hasta la E (lo
+/// que siga corriendo por la vía libre no cambia el arranque entre la
+/// comparación y la contraseña; hallazgo 16); si no se consigue a tiempo, va sin
+/// ella. Un fallo del host es un error (nunca «sin cambios»).
 async fn comprobar(
     estado: &Estado,
     destino: &DestinoLibre,
@@ -2983,7 +3432,7 @@ async fn comprobar(
     foto_e: Option<&Arc<Foto>>,
     base_arranque: Option<&Arc<Foto>>,
     procesos_desde: Option<i64>,
-    clave: Option<&Secreto>,
+    cierre: Option<u64>,
 ) -> Result<(Option<Comparacion>, Option<Procesos>), String> {
     let FotoAntes::Tomada(antes) = foto_antes else {
         let (_, procesos) = puerta_exec::tomar_foto(
@@ -2996,6 +3445,22 @@ async fn comprobar(
         .map_err(|error| error.mensaje)?;
         return Ok((None, procesos));
     };
+    let host_id = destino.host.id;
+    let cerrojo = match (foto_e, cierre) {
+        (Some(_), Some(id)) => {
+            let mut estado_bloqueado = estado.lock().await;
+            clave_del_cierre(&estado_bloqueado, id, host_id)
+                .is_some()
+                .then(|| estado_bloqueado.libres_agentes.cerrojo_sudo(host_id))
+        }
+        _ => None,
+    };
+    let escritura = match cerrojo {
+        Some(cerrojo) => tokio::time::timeout(PLAZO_CERROJO_CIERRE, cerrojo.write_owned())
+            .await
+            .ok(),
+        None => None,
+    };
     let (mut despues, procesos) =
         puerta_exec::tomar_foto(estado, destino, Grupos::CIERRE, procesos_desde)
             .await
@@ -3007,12 +3472,20 @@ async fn comprobar(
         antes.unir_e(Foto::clone(e_antes));
         let arranque_sigue =
             base_arranque.is_some_and(|base| arranque_igual(Some(base), &despues).is_ok());
-        let clave = if arranque_sigue { clave } else { None };
+        // La contraseña se lee ahora, con el estado bloqueado: tras una `X` o
+        // una `s` ya no está (hallazgos 2, 20 y 25).
+        let clave = match cierre {
+            Some(id) if arranque_sigue && escritura.is_some() => {
+                clave_del_cierre(&*estado.lock().await, id, host_id)
+            }
+            _ => None,
+        };
         // Si no se puede, E queda sin comprobar (no está en la de después).
-        if let Ok(e_despues) = puerta_exec::tomar_foto_sudo(estado, destino, clave).await {
+        if let Ok(e_despues) = puerta_exec::tomar_foto_sudo(estado, destino, clave.as_ref()).await {
             despues.unir_e(e_despues);
         }
     }
+    drop(escritura);
     Ok((Some(foto::comparar(&antes, &despues, grupos)), procesos))
 }
 
@@ -3024,12 +3497,14 @@ type Comprobado = Result<(Option<Comparacion>, Option<Procesos>), String>;
 /// `None` si se cancela (el servidor se apaga).
 async fn comprobar_con_reintento(
     estado: &Estado,
+    id: u64,
     datos: &DatosCierre,
     semaforo: &Arc<Semaphore>,
     cancelar: &CancellationToken,
 ) -> Option<Comprobado> {
-    let Some(destino) = &datos.destino else {
-        return Some(Err(SIN_INVENTARIO.to_string()));
+    let destino = match &datos.destino {
+        Ok(destino) => destino,
+        Err(motivo) => return Some(Err((*motivo).to_string())),
     };
     let mut ultimo = String::new();
     for intento in 0..2 {
@@ -3051,7 +3526,7 @@ async fn comprobar_con_reintento(
                 datos.foto_e.as_ref(),
                 datos.base_arranque.as_ref(),
                 datos.procesos_desde,
-                datos.clave.as_ref(),
+                Some(id),
             ) => resultado,
             () = cancelar.cancelled() => return None,
         };
@@ -3104,22 +3579,19 @@ async fn cerrar_host_del_cierre(estado: Estado, id: u64, host_id: i64) {
     let limite = Instant::now() + MAX_ESPERA_CORRIENDO;
     loop {
         let sigue = {
-            let mut estado_bloqueado = estado.lock().await;
+            let estado_bloqueado = estado.lock().await;
             let Some(cierre) = estado_bloqueado.libres_agentes.cierres.get(&id) else {
                 return;
             };
             if cierre.cortado {
                 false
             } else {
-                let Some(nombre) = cierre
-                    .via
-                    .hosts
-                    .get(&host_id)
-                    .map(|host| host.nombre.clone())
-                else {
+                if !cierre.via.hosts.contains_key(&host_id) {
                     return;
-                };
-                corre_libre(&mut estado_bloqueado, &nombre)
+                }
+                // Por su vía (el host), no por el nombre: un host renombrado
+                // mientras corre se espera igual (hallazgo 6).
+                estado_bloqueado.peticiones_agentes.corre_libre_en(host_id)
             }
         };
         if !sigue || Instant::now() >= limite {
@@ -3138,7 +3610,7 @@ async fn cerrar_host_del_cierre(estado: Estado, id: u64, host_id: i64) {
         return;
     };
     let comprobado = if datos.actividad {
-        match comprobar_con_reintento(&estado, &datos, &semaforo, &cancelar).await {
+        match comprobar_con_reintento(&estado, id, &datos, &semaforo, &cancelar).await {
             Some(comprobado) => Some(comprobado),
             None => return,
         }
@@ -3159,7 +3631,7 @@ async fn cerrar_host_del_cierre(estado: Estado, id: u64, host_id: i64) {
     host.soltar_clave();
     let resumen = resumen_de_host(host, comprobado.as_ref());
     let reintentable =
-        matches!(comprobado, Some(Err(_)) if datos.destino.is_some()).then(|| Reintentable {
+        matches!(comprobado, Some(Err(_)) if datos.destino.is_ok()).then(|| Reintentable {
             nombre: datos.nombre.clone(),
             desde_epoca: desde,
             hasta_epoca: hasta,
@@ -3167,6 +3639,7 @@ async fn cerrar_host_del_cierre(estado: Estado, id: u64, host_id: i64) {
             agentes: host.agentes.iter().cloned().collect(),
             foto_antes: datos.foto_antes.clone(),
             foto_e: datos.foto_e.clone(),
+            base_arranque: datos.base_arranque.clone(),
             procesos_desde: datos.procesos_desde,
             recuentos: host.recuentos,
             sudo_ventana: host.sudo_ventana,
@@ -3245,20 +3718,100 @@ fn resumen_de_cierre(cierre: &Cierre, generado_epoca: i64) -> ResumenLibre {
     }
 }
 
+/// Lo más que ocupa codificado un `ResumenLibre`, con margen bajo la línea
+/// máxima del protocolo (lo que no cabe va en otro del mismo modo).
+const MAX_RESUMEN_BYTES: usize = crate::protocolo::LINEA_MAXIMA - 512 * 1024;
+
+/// Lo que ocupa algo codificado en JSON (lo que no se codifica, el máximo).
+fn bytes_codificados<T: serde::Serialize>(valor: &T) -> usize {
+    serde_json::to_vec(valor).map_or(usize::MAX, |bytes| bytes.len())
+}
+
+/// Un resumen de host que no cabe solo en `tope` (no pasa con los topes de
+/// `foto.rs`, que dan unas decenas de KB por host): se quedan las cuentas y se
+/// quitan las listas, que se suman a sus «y N más» donde los hay. REGISTRO ya
+/// lo tiene entero.
+fn recortar_host(mut host: ResumenHostLibre, tope: usize) -> ResumenHostLibre {
+    if bytes_codificados(&host) <= tope {
+        return host;
+    }
+    let cambios = u32::try_from(host.cambios.len()).unwrap_or(u32::MAX);
+    host.cambios_mas = host.cambios_mas.saturating_add(cambios);
+    host.cambios.clear();
+    let procesos = u32::try_from(host.procesos.len()).unwrap_or(u32::MAX);
+    host.procesos_mas = host.procesos_mas.saturating_add(procesos);
+    host.procesos.clear();
+    if bytes_codificados(&host) > tope {
+        host.rutas_escritas.clear();
+        host.acciones.clear();
+        host.snippets.clear();
+    }
+    host
+}
+
+/// Reparte un resumen que no cabe en `tope` bytes codificado en varios del
+/// mismo modo (hallazgo 5): los hosts en rojo primero, y cada parte con su
+/// propia hora de armado (la anterior más uno: la ventana descarta uno ya
+/// visto por modo y hora, y une los del mismo modo). Lo que cabe sale tal cual.
+fn partes_de_resumen(resumen: ResumenLibre, tope: usize) -> Vec<ResumenLibre> {
+    if bytes_codificados(&resumen) <= tope {
+        return vec![resumen];
+    }
+    let mut hosts = resumen.hosts;
+    hosts.sort_by_key(|host| !host.en_rojo);
+    let base = ResumenLibre {
+        hosts: Vec::new(),
+        ..resumen
+    };
+    // Lo fijo de cada parte, y una coma por host.
+    let fijo = bytes_codificados(&base);
+    let mut partes: Vec<Vec<ResumenHostLibre>> = Vec::new();
+    let mut actual = Vec::new();
+    let mut ocupado = fijo;
+    for host in hosts {
+        let host = recortar_host(host, tope.saturating_sub(fijo + 1));
+        let peso = bytes_codificados(&host).saturating_add(1);
+        if !actual.is_empty() && ocupado.saturating_add(peso) > tope {
+            partes.push(std::mem::take(&mut actual));
+            ocupado = fijo;
+        }
+        ocupado = ocupado.saturating_add(peso);
+        actual.push(host);
+    }
+    if !actual.is_empty() || partes.is_empty() {
+        partes.push(actual);
+    }
+    partes
+        .into_iter()
+        .zip(0_i64..)
+        .map(|(hosts, indice)| ResumenLibre {
+            hosts,
+            generado_epoca: base.generado_epoca.saturating_add(indice),
+            ..base.clone()
+        })
+        .collect()
+}
+
 /// Manda un resumen a las ventanas de la TUI o, si no hay ninguna, lo guarda
-/// hasta que llegue una (una orden de línea de órdenes no se lo lleva).
+/// hasta que llegue una (una orden de línea de órdenes no se lo lleva). Si no
+/// cabe en un mensaje, en varios del mismo modo ([`partes_de_resumen`]).
 fn entregar_resumen(estado: &mut EstadoServidor, resumen: ResumenLibre) {
+    let partes = partes_de_resumen(resumen, MAX_RESUMEN_BYTES);
     let interactivas: Vec<_> = estado
         .clientes
         .values()
         .filter(|cliente| cliente.interactiva)
         .collect();
     if interactivas.is_empty() {
-        estado.libres_agentes.guardar_resumen(resumen);
+        for parte in partes {
+            estado.libres_agentes.guardar_resumen(parte);
+        }
         return;
     }
     for cliente in interactivas {
-        difusion::enviar(cliente, MensajeServidor::ResumenLibre(resumen.clone()));
+        for parte in &partes {
+            difusion::enviar(cliente, MensajeServidor::ResumenLibre(parte.clone()));
+        }
     }
 }
 
@@ -4111,6 +4664,8 @@ mod pruebas {
         let pase = PaseSudo {
             clave: Some(Secreto::nuevo("muy-secreta")),
             ventana: true,
+            validada: false,
+            escritura: None,
         };
         let depurado = format!("{pase:?}");
         assert!(!depurado.contains("muy-secreta"), "{depurado}");
@@ -4177,6 +4732,7 @@ mod pruebas {
             fila: clasificar_preparacion(host.id, &host.nombre, false, &resultado),
             preparacion: resultado,
             instante: Instant::now(),
+            conexion: host.clone(),
         }
     }
 
@@ -4709,11 +5265,26 @@ mod pruebas {
                 Ok(preparacion(Bloqueo::Setpriv, SudoPreparado::ConClave)),
             ),
         );
+        // Con el permiso «hasta que acabe la ventana» (y su contraseña), perder
+        // el bloqueo lo suelta y lo dice (hallazgo 21).
+        libres
+            .vias
+            .get_mut(&7)
+            .unwrap()
+            .hosts
+            .get_mut(&1)
+            .unwrap()
+            .sudo = PermisoSudo::Permitido {
+            clave: Some(Secreto::nuevo("x")),
+        };
         libres.bloqueo_perdido(1);
         let host = &libres.vias[&7].hosts[&1];
         assert_eq!(host.fase, Fase::SinPreparar);
         assert!(host.preparacion.is_none());
-        assert_eq!(host.avisos, [AVISO_BLOQUEO_PERDIDO]);
+        assert!(matches!(host.sudo, PermisoSudo::PidePermiso));
+        assert!(host.clave().is_none());
+        assert_eq!(host.avisos, [AVISO_BLOQUEO_PERDIDO, AVISO_SUDO_SOLTADO]);
+        assert!(!libres.vista().sudo_permitido(1));
         assert!(
             !libres.preparados.contains_key(&1),
             "lo preparado ya no vale"
@@ -5427,5 +5998,352 @@ mod pruebas {
             libres.cierres.values().next().unwrap().motivo,
             MotivoFin::Arranque
         );
+    }
+
+    // ------------------------------------- correcciones de la revisión (S2)
+
+    #[test]
+    fn un_fallo_de_sudo_que_no_se_entiende_o_que_pide_terminal_va_hacia_el_rojo() {
+        for (sudo, texto) in [
+            (SudoPreparado::Desconocido, "desconocido"),
+            (SudoPreparado::NecesitaTty, "necesita_tty"),
+        ] {
+            assert_eq!(sudo.como_texto(), texto);
+            assert_eq!(SudoPreparado::de_texto(texto), Some(sudo));
+            assert!(sudo.quiza_sin_clave());
+            // Sin bloqueo: rojo (requiretty con NOPASSWD lo salta una terminal).
+            let (sin_bloqueo, fila) = clase(&Ok(preparacion(Bloqueo::No, sudo)));
+            assert_eq!(sin_bloqueo, ClasePreparado::Rojo, "{fila}");
+            // Con bloqueo: el amarillo de la decisión de Hector, con su aviso.
+            let (con_bloqueo, fila) = clase(&Ok(preparacion(Bloqueo::Setpriv, sudo)));
+            assert_eq!(con_bloqueo, ClasePreparado::Amarillo, "{fila}");
+            assert!(fila.contains("no lo que deje en el arranque"), "{fila}");
+        }
+        let (_, fila) = clase(&Ok(preparacion(Bloqueo::No, SudoPreparado::Desconocido)));
+        assert!(fila.contains("no entiende"), "{fila}");
+        let (_, fila) = clase(&Ok(preparacion(Bloqueo::No, SudoPreparado::NecesitaTty)));
+        assert!(fila.contains("requiretty"), "{fila}");
+        let necesita_tty = clasificar_preparacion(
+            1,
+            "web-01",
+            false,
+            &Ok(preparacion(Bloqueo::Setpriv, SudoPreparado::NecesitaTty)),
+        );
+        assert!(necesita_tty.sudo_sin_clave, "es NOPASSWD");
+        let desconocido = clasificar_preparacion(
+            1,
+            "web-01",
+            false,
+            &Ok(preparacion(Bloqueo::Setpriv, SudoPreparado::Desconocido)),
+        );
+        assert!(!desconocido.sudo_sin_clave, "no se sabe");
+    }
+
+    #[test]
+    fn otra_conexion_con_la_via_abierta_cierra_su_parte_y_no_aprovecha_lo_preparado() {
+        let mut libres = Libres::default();
+        let mut hosts = [host(1, "web-01")];
+        hosts[0].usuario = Some("usuario1".into());
+        let modo = modo_libre(7, vec![DestinoModo::Host(1)], "2026-12-19T11:00:00+00:00");
+        libres.preparados.insert(
+            1,
+            preparado(
+                &hosts[0],
+                Ok(preparacion(Bloqueo::Setpriv, SudoPreparado::ConClave)),
+            ),
+        );
+        conciliar(
+            &mut libres,
+            std::slice::from_ref(&modo),
+            &hosts,
+            &HashSet::new(),
+            AHORA,
+        );
+        assert_eq!(fase(&libres, 7, 1), Some(Fase::Abierta));
+        {
+            let host = libres.vias.get_mut(&7).unwrap().hosts.get_mut(&1).unwrap();
+            host.sudo = PermisoSudo::Permitido {
+                clave: Some(Secreto::nuevo("x")),
+            };
+        }
+        // Renombrar no cambia la conexión: sigue abierta.
+        hosts[0].nombre = "web-1".into();
+        conciliar(
+            &mut libres,
+            std::slice::from_ref(&modo),
+            &hosts,
+            &HashSet::new(),
+            AHORA,
+        );
+        assert_eq!(fase(&libres, 7, 1), Some(Fase::Abierta));
+        assert!(libres.cierres.is_empty());
+        // Otro usuario: su parte se cierra (como descubierto) y lo preparado
+        // para el usuario de antes se olvida.
+        hosts[0].usuario = Some("usuario9".into());
+        conciliar(
+            &mut libres,
+            std::slice::from_ref(&modo),
+            &hosts,
+            &HashSet::new(),
+            AHORA,
+        );
+        assert_eq!(fase(&libres, 7, 1), None);
+        let cierre = libres.cierres.values().next().expect("su cierre");
+        assert_eq!(cierre.motivo, MotivoFin::Descubierto);
+        assert!(!libres.preparados.contains_key(&1));
+        assert!(!libres.vista().sudo_permitido(1));
+        // Lo preparado para otra conexión tampoco vale al adoptarlo de nuevo.
+        libres.cierres.clear();
+        let viejo = {
+            let mut otro = hosts[0].clone();
+            otro.usuario = Some("usuario1".into());
+            otro
+        };
+        libres.preparados.insert(
+            1,
+            preparado(
+                &viejo,
+                Ok(preparacion(Bloqueo::Setpriv, SudoPreparado::ConClave)),
+            ),
+        );
+        conciliar(
+            &mut libres,
+            std::slice::from_ref(&modo),
+            &hosts,
+            &HashSet::new(),
+            AHORA,
+        );
+        assert_eq!(fase(&libres, 7, 1), Some(Fase::SinPreparar));
+        let adoptado = &libres.vias[&7].hosts[&1];
+        assert!(adoptado.preparacion.is_none());
+        assert!(matches!(adoptado.sudo, PermisoSudo::PidePermiso));
+    }
+
+    #[test]
+    fn un_cierre_que_ya_termina_no_vuelve_a_escribir_su_fichero() {
+        let mut libres = Libres::default();
+        let hosts = [host(1, "web-01")];
+        let modo = modo_libre(7, vec![DestinoModo::Host(1)], "2026-12-19T11:00:00+00:00");
+        conciliar(&mut libres, &[modo], &hosts, &HashSet::new(), AHORA);
+        let libre = RefLibre {
+            modo_id: 7,
+            host_id: 1,
+        };
+        let dir = Path::new("/nunca");
+        assert!(libres.volcado(libre, dir, Instant::now()).is_some());
+        conciliar(&mut libres, &[], &hosts, &HashSet::new(), AHORA);
+        assert!(
+            libres.volcado(libre, dir, Instant::now()).is_some(),
+            "mientras se cierra, sí"
+        );
+        for cierre in libres.cierres.values_mut() {
+            cierre.terminando = true;
+        }
+        assert!(libres.volcado(libre, dir, Instant::now()).is_none());
+        libres.cierres.clear();
+        assert!(libres.volcado(libre, dir, Instant::now()).is_none());
+    }
+
+    fn resumen_host_de_prueba(host_id: i64, en_rojo: bool, relleno: usize) -> ResumenHostLibre {
+        ResumenHostLibre {
+            host_id,
+            host: format!("web-{host_id:02}"),
+            recuentos: RecuentosLibre::default(),
+            sudo_ventana: false,
+            rutas_escritas: (0..20)
+                .map(|indice| format!("/srv/{indice}/{}", "x".repeat(relleno)))
+                .collect(),
+            acciones: Vec::new(),
+            snippets: Vec::new(),
+            comprobacion: Comprobacion::Nada,
+            cambios: Vec::new(),
+            cambios_mas: 0,
+            procesos: Vec::new(),
+            procesos_mas: 0,
+            procesos_disponibles: false,
+            sin_hash: false,
+            sin_mirar: 0,
+            grupos_sin_comprobar: Vec::new(),
+            en_rojo,
+        }
+    }
+
+    #[test]
+    fn un_resumen_que_no_cabe_va_en_varios_del_mismo_modo_con_los_rojos_primero() {
+        // Lo que cabe sale tal cual.
+        let mut pequeno = resumen(7);
+        pequeno.hosts = vec![resumen_host_de_prueba(1, false, 10)];
+        assert_eq!(partes_de_resumen(pequeno.clone(), 64 * 1024), [pequeno]);
+        // 40 hosts de unos 4 KB en partes de 32 KB.
+        let tope = 32 * 1024;
+        let mut grande = resumen(7);
+        grande.agentes = vec!["claude".into()];
+        grande.hosts = (1..=40)
+            .map(|host_id| resumen_host_de_prueba(host_id, host_id % 3 == 0, 200))
+            .collect();
+        let partes = partes_de_resumen(grande.clone(), tope);
+        assert!(partes.len() > 1, "{}", partes.len());
+        let mut vistos = Vec::new();
+        let mut horas = HashSet::new();
+        for parte in &partes {
+            assert!(bytes_codificados(parte) <= tope);
+            assert!(
+                crate::protocolo::codificar(&MensajeServidor::ResumenLibre(parte.clone()))
+                    .unwrap()
+                    .len()
+                    < crate::protocolo::LINEA_MAXIMA
+            );
+            assert_eq!(parte.modo_id, 7);
+            assert_eq!(parte.agentes, ["claude"]);
+            assert!(horas.insert(parte.generado_epoca), "cada parte, su hora");
+            vistos.extend(parte.hosts.iter().map(|host| (host.host_id, host.en_rojo)));
+        }
+        assert_eq!(vistos.len(), 40, "ningún host se pierde");
+        let primer_verde = vistos.iter().position(|(_, rojo)| !rojo).unwrap();
+        assert!(
+            vistos[..primer_verde].iter().all(|(_, rojo)| *rojo)
+                && vistos[primer_verde..].iter().all(|(_, rojo)| !rojo),
+            "los rojos primero: {vistos:?}"
+        );
+        // Un host que no cabe solo se recorta (con sus cuentas) en vez de
+        // romper la línea.
+        let mut enorme = resumen(8);
+        enorme.hosts = vec![resumen_host_de_prueba(1, true, 4000)];
+        let partes = partes_de_resumen(enorme, tope);
+        assert_eq!(partes.len(), 1);
+        assert!(bytes_codificados(&partes[0]) <= tope);
+        assert_eq!(partes[0].hosts[0].host_id, 1);
+    }
+
+    #[test]
+    fn la_x_tambien_cuenta_y_corta_los_cierres_en_curso() {
+        let mut libres = Libres::default();
+        let hosts = [host(1, "web-01"), host(2, "app-01")];
+        let uno = modo_libre(7, vec![DestinoModo::Host(1)], "2026-12-19T11:00:00+00:00");
+        let otro = modo_libre(8, vec![DestinoModo::Host(2)], "2026-12-19T11:00:00+00:00");
+        conciliar(
+            &mut libres,
+            &[uno.clone(), otro],
+            &hosts,
+            &HashSet::new(),
+            AHORA,
+        );
+        for (modo_id, host_id) in [(7, 1), (8, 2)] {
+            abierta(&mut libres, modo_id, host_id);
+            libres
+                .vias
+                .get_mut(&modo_id)
+                .unwrap()
+                .hosts
+                .get_mut(&host_id)
+                .unwrap()
+                .sudo = PermisoSudo::Permitido {
+                clave: Some(Secreto::nuevo("x")),
+            };
+        }
+        // La 8 se quita: se está cerrando (con la contraseña aún, para su E).
+        conciliar(&mut libres, &[uno], &hosts, &HashSet::new(), AHORA);
+        let cerrando = libres.cierres.values().next().unwrap();
+        assert!(!cerrando.cortado);
+        assert!(cerrando.via.hosts[&2].clave().is_some());
+        // La X corta la abierta y la que se cerraba, y las dos cuentan.
+        assert_eq!(libres.cortar_todo(epoca(AHORA)), 2);
+        for cierre in libres.cierres.values() {
+            assert!(cierre.cortado);
+            assert!(cierre.via.hosts.values().all(|host| host.clave().is_none()));
+        }
+        assert_eq!(libres.cortar_todo(epoca(AHORA)), 0, "ya cortadas");
+    }
+
+    #[test]
+    fn la_contrasena_se_retiene_donde_una_via_libre_hizo_algo() {
+        let mut libres = Libres::default();
+        let hosts = [host(1, "web-01"), host(2, "app-01")];
+        let modo = modo_libre(
+            7,
+            vec![DestinoModo::Host(1), DestinoModo::Host(2)],
+            "2026-12-19T11:00:00+00:00",
+        );
+        conciliar(&mut libres, &[modo], &hosts, &HashSet::new(), AHORA);
+        abierta(&mut libres, 7, 1);
+        abierta(&mut libres, 7, 2);
+        // Sin nada hecho, nada que comparar.
+        assert!(libres.retencion(1).is_none());
+        assert!(libres.retencion(2).is_none());
+        // Con la foto de antes tomada (algo iba a correr), se compara con ella.
+        let base = Arc::new(foto_ab(10));
+        {
+            let host = libres.vias.get_mut(&7).unwrap().hosts.get_mut(&1).unwrap();
+            host.foto_antes = FotoAntes::Tomada(Arc::clone(&base));
+            host.base_arranque = Some(Arc::clone(&base));
+        }
+        let bases = libres.retencion(1).expect("hizo algo");
+        assert_eq!(bases.len(), 1);
+        assert!(bases[0].as_ref().is_some_and(|foto| **foto == *base));
+        // Suspendida (un rojo tras perder el bloqueo), igual.
+        libres
+            .vias
+            .get_mut(&7)
+            .unwrap()
+            .hosts
+            .get_mut(&1)
+            .unwrap()
+            .fase = Fase::Suspendida {
+            motivo: "rojo".into(),
+        };
+        assert!(libres.retencion(1).is_some());
+        // Cerrándose, igual; y una foto de antes fallida no da con qué comparar.
+        {
+            let host = libres.vias.get_mut(&7).unwrap().hosts.get_mut(&2).unwrap();
+            host.foto_antes = FotoAntes::Fallida;
+        }
+        conciliar(&mut libres, &[], &hosts, &HashSet::new(), AHORA);
+        assert!(libres.vias.is_empty());
+        assert!(libres.retencion(1).is_some());
+        assert_eq!(libres.retencion(2), Some(vec![None]));
+        // Acabado el cierre, se retiene solo lo que quedó «sin comprobar».
+        libres.cierres.clear();
+        assert!(libres.retencion(1).is_none());
+        libres.guardar_reintentable(
+            (7, 1),
+            Reintentable {
+                nombre: "web-01".into(),
+                desde_epoca: 1,
+                hasta_epoca: 2,
+                motivo: MotivoFin::Quitado,
+                agentes: Vec::new(),
+                foto_antes: FotoAntes::Tomada(Arc::clone(&base)),
+                foto_e: None,
+                base_arranque: Some(Arc::clone(&base)),
+                procesos_desde: None,
+                recuentos: RecuentosLibre::default(),
+                sudo_ventana: false,
+                rutas_escritas: Vec::new(),
+                acciones: Vec::new(),
+                snippets: Vec::new(),
+                expira: Instant::now() + Duration::from_secs(60),
+                en_curso: false,
+            },
+        );
+        assert!(libres.retencion(1).is_some());
+        assert!(libres.retencion(2).is_none());
+    }
+
+    #[test]
+    fn el_cerrojo_de_sudo_es_uno_por_host_y_se_olvida_cuando_nadie_lo_tiene() {
+        let mut libres = Libres::default();
+        let uno = libres.cerrojo_sudo(1);
+        let otra_vez = libres.cerrojo_sudo(1);
+        assert!(Arc::ptr_eq(&uno, &otra_vez));
+        assert!(!Arc::ptr_eq(&uno, &libres.cerrojo_sudo(2)));
+        let lectura = Arc::clone(&uno).try_read_owned().expect("de lectura");
+        assert!(
+            Arc::clone(&uno).try_write_owned().is_err(),
+            "con una ejecución libre, nada de contraseña"
+        );
+        drop(lectura);
+        drop((uno, otra_vez));
+        libres.podar(Instant::now());
+        assert!(libres.cerrojos_sudo.is_empty());
     }
 }

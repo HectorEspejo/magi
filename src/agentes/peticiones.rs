@@ -189,6 +189,13 @@ pub struct ResolucionAgente {
     pub mensaje: Option<String>,
 }
 
+/// Lo que dice la resolución (con `estado: pendiente` y `codigo:
+/// necesita_sudo`) cuando sudo rechaza la contraseña que dio la persona al
+/// aprobar, antes de ejecutar nada: la petición sigue pendiente (ni falla para
+/// el agente ni cuenta como rechazada) y el diálogo la pide otra vez.
+pub const MENSAJE_SUDO_NO_VALE: &str =
+    "la contraseña de sudo no vale en ese host: escríbela otra vez";
+
 // ------------------------------------------------------- conectados (v12)
 
 /// Una conexión de la puerta, tal como la ven las ventanas en

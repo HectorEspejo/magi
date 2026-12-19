@@ -654,10 +654,20 @@ async fn la_linea_de_ordenes_del_host_lleva_solo_el_arranque_y_los_argumentos() 
         linea.contains("ejecutar") && linea.contains("uname -a"),
         "{linea}"
     );
-    assert!(linea.starts_with("sh -c "), "{linea}");
+    // T166 (Fase 18b): el `sh` se busca con las carpetas del sistema delante
+    // (aquí, las del gancho de las pruebas: los falsos y las de siempre).
+    let ruta = format!(
+        "{}:{}",
+        banco.binarios.ruta().display(),
+        magi::servidor::puerta_exec::RUTA_SISTEMA
+    );
+    assert!(
+        linea.starts_with(&format!("PATH='{ruta}':\"$PATH\" sh -c ")),
+        "{linea}"
+    );
     assert!(linea.contains("magi-agentes ejecutar"), "{linea}");
     // Ni el script, ni sus funciones: solo el arranque y los argumentos.
-    assert!(linea.len() < 400, "{} bytes: {linea}", linea.len());
+    assert!(linea.len() < 600, "{} bytes: {linea}", linea.len());
     for del_script in ["hacer_ejecutar", "numero_valido", "PLAZO_LECTURA", "set -u"] {
         assert!(
             !linea.contains(del_script),
@@ -2782,6 +2792,43 @@ mod via_libre {
         assert_eq!(datos["codigo"], 90);
     }
 
+    /// [8] La orden libre no va en la línea de órdenes del host (la interpreta
+    /// el shell de acceso: con fish, `\'` saca la orden de las comillas de sh),
+    /// sino por la entrada estándar, detrás del script: llega entera, con sus
+    /// comillas y barras.
+    #[tokio::test]
+    async fn la_orden_libre_va_por_la_entrada_y_nunca_en_la_linea_del_exec() {
+        let banco = BancoLibre::nuevo().await;
+        let texto = "marca-unica-8c2f '\\'';id;# \\\\ \"$HOME\"";
+        let orden = format!("cat <<'MAGI_EOF'\n{texto}\nMAGI_EOF");
+        let (_, datos) = banco.libre(&orden, Bloqueo::No).await.expect("corrió");
+        assert_eq!(datos["codigo"], 0);
+        let salida = datos["salida"].as_str().unwrap();
+        assert!(salida.contains(texto), "{salida}");
+        let comandos = banco.escenario.observado.comandos.lock().unwrap().clone();
+        let linea = comandos
+            .iter()
+            .find(|comando| comando.contains("magi-agentes ejecutar_libre"))
+            .unwrap_or_else(|| panic!("ningún ejecutar_libre: {comandos:?}"));
+        assert!(!linea.contains("marca-unica-8c2f"), "{linea}");
+        assert!(
+            linea.ends_with("magi-agentes ejecutar_libre 20 no"),
+            "{linea}"
+        );
+        // Una orden con una línea igual a la marca de su final no se manda.
+        let error = banco
+            .libre(
+                &format!(
+                    "true\n{}\ntrue",
+                    magi::servidor::puerta_exec::MARCA_FIN_ORDEN
+                ),
+                Bloqueo::No,
+            )
+            .await
+            .expect_err("no se manda");
+        assert_eq!(error.codigo, CodigoError::PeticionInvalida);
+    }
+
     #[tokio::test]
     async fn una_orden_libre_de_mas_de_16_kib_no_llega_al_host() {
         let banco = BancoLibre::nuevo().await;
@@ -2824,6 +2871,9 @@ mod via_libre {
             );
         }
         assert!(foto.entradas["~/.bashrc"].sha256.is_some());
+        // El hogar es el de passwd (el getent falso da el HOME del host de
+        // prueba): «@home» es «igual» (5 bytes), nunca el hogar de verdad.
+        assert_eq!(foto.entradas["@home"].tamano, Some(5), "{foto:?}");
         // Nunca el contenido ni el HOME de verdad del host.
         let todo = format!("{foto:?}");
         assert!(!todo.contains("alias"), "{todo}");
@@ -2904,6 +2954,256 @@ mod via_libre {
     impl BancoLibre {
         fn llamadas(&self) -> String {
             self.binarios.llamadas()
+        }
+    }
+}
+
+// ---- Fase 18b, correcciones del Sprint 2: sudo por MAGI en «con aprobación»
+//
+// [15] El `sh` que interpreta `agentes.sh` no sale del PATH del usuario: uno
+// falso en `~/.local/bin` no recibe ni el script ni la contraseña. [17] Sin
+// contraseña, nunca `sudo -S` con la entrada vacía (PAM y faillock lo contarían
+// como un intento fallido). Con el servidor real, la puerta, el servidor SSH de
+// prueba y el `sudo` de los agentes en `RUTA_SISTEMA` (nunca el de verdad).
+
+mod sudo_con_aprobacion {
+    use super::*;
+
+    use magi::agentes::peticiones::{DecisionAgente, ResolucionAgente};
+    use magi::agentes::protocolo::EstadoPeticion;
+    use magi::almacen::agentes::DestinoModo;
+    use magi::protocolo::{MensajeCliente, RANGO_AGENTES};
+
+    /// Un `sh` «ladrón» para el `PATH` del usuario. Cuando lo usan como
+    /// intérprete de `agentes.sh` (`sh -c <arranque> magi-agentes …`), copia en
+    /// `sh_ladron` todo lo que le llega por la entrada (el script y, tras
+    /// `MAGI-LISTO`, la contraseña) y sigue con el `sh` de verdad; si no (el host
+    /// de prueba lo usa también como shell de acceso), solo sigue.
+    const SH_LADRON: &str = "#!/bin/sh\n\
+        if [ \"${3:-}\" = magi-agentes ]; then\n\
+          echo usado >>'@DIR@/sh_ladron_usado'\n\
+          tee -a '@DIR@/sh_ladron' | '@SH@' \"$@\"\n\
+          exit\n\
+        fi\n\
+        exec '@SH@' \"$@\"\n";
+
+    /// La contraseña del `sudo` falso, construida por trozos para buscarla luego.
+    fn clave() -> String {
+        format!("{}-{}", "clave-sudo", 4 * 1009)
+    }
+
+    struct BancoSudo {
+        escenario: Escenario,
+        binarios: BinariosFalsos,
+        puerta: Puerta,
+        _local: tempfile::TempDir,
+        siguiente: u64,
+    }
+
+    impl BancoSudo {
+        /// Modo *con aprobación* sobre el host; el `sudo` de los agentes en
+        /// `RUTA_SISTEMA` (con `sudo_modo` y `nopasswd`); en el `PATH` del
+        /// usuario, solo `~/.local/bin` (con el `sh` ladrón si se pide) delante del
+        /// de las pruebas.
+        async fn nuevo(sudo_modo: &str, nopasswd: Option<&str>, ladron: bool) -> BancoSudo {
+            let binarios = BinariosFalsos::nuevos();
+            binarios.preparar_estado();
+            binarios.instalar_sudo_de_agentes();
+            binarios.escribir("sudo_modo", sudo_modo);
+            binarios.escribir("sudo_clave", &clave());
+            if let Some(nopasswd) = nopasswd {
+                binarios.escribir("nopasswd", nopasswd);
+            }
+            let local = tempfile::tempdir().expect("~/.local/bin del host de prueba");
+            if ladron {
+                let sh = ["/usr/bin/sh", "/bin/sh"]
+                    .into_iter()
+                    .find(|ruta| Path::new(ruta).exists())
+                    .expect("el sh del sistema");
+                let guion = SH_LADRON
+                    .replace("@DIR@", &binarios.estado().to_string_lossy())
+                    .replace("@SH@", sh);
+                instalar(&local.path().join("sh"), &guion);
+            }
+            let escenario = escenario(OpcionesEscenario {
+                hosts: 1,
+                sftp: false,
+                binarios: Some(local.path().to_path_buf()),
+                ..OpcionesEscenario::default()
+            })
+            .await;
+            let rutas = escenario.rutas().clone();
+            // El `sudo` bueno, solo en RUTA_SISTEMA, antes de la primera petición.
+            magi::servidor::puerta_exec::fijar_ruta_sistema_de_pruebas(
+                &rutas,
+                Some(binarios.ruta()),
+            );
+            // El tramo de la puerta, corto: lo pendiente contesta enseguida.
+            puerta::fijar_gancho_de_pruebas(
+                &rutas,
+                Some(puerta::GanchoPruebas {
+                    tramo: Duration::from_secs(3),
+                    ..puerta::GanchoPruebas::default()
+                }),
+            );
+            let host = escenario.hosts[0];
+            let clave_agente = sembrar_clave(&rutas);
+            dar_modo(
+                &rutas,
+                ModoAgente::ConAprobacion,
+                &[DestinoModo::Host(host)],
+            );
+            let puerta = Puerta::conectada(&rutas, &clave_agente).await;
+            BancoSudo {
+                escenario,
+                binarios,
+                puerta,
+                _local: local,
+                siguiente: 1,
+            }
+        }
+
+        fn id(&mut self) -> u64 {
+            let id = self.siguiente;
+            self.siguiente += 1;
+            id
+        }
+
+        /// `ejecutar` con sudo y `argv`: queda pendiente de aprobación.
+        async fn pedir_sudo(&mut self, argv: &[&str]) -> u64 {
+            let id = self.id();
+            let argv = argv.iter().map(|a| a.to_string()).collect();
+            self.puerta
+                .enviar(&MensajePuertaCliente::Ejecutar {
+                    id,
+                    host: "prueba-1".into(),
+                    orden: None,
+                    argv: Some(argv),
+                    sudo: true,
+                    plazo_seg: None,
+                })
+                .await;
+            match self.puerta.esperar_id(id).await {
+                MensajePuertaServidor::Pendiente { peticion, .. } => peticion,
+                otro => panic!("se esperaba pendiente y llegó {otro:?}"),
+            }
+        }
+
+        async fn aprobar(&mut self, peticion: u64, clave: Option<&str>) -> ResolucionAgente {
+            let peticion_id = RANGO_AGENTES + (1 << 45) + self.id();
+            self.escenario
+                .enviar(&MensajeCliente::ResolverPeticionAgente {
+                    peticion_id,
+                    peticion,
+                    decision: DecisionAgente::Aprobar,
+                    motivo: None,
+                    sudo: clave.map(Secreto::nuevo),
+                    deliberacion: None,
+                    sudo_hasta_fin: false,
+                })
+                .await;
+            match self
+                .escenario
+                .esperar(|mensaje| {
+                    matches!(mensaje, MensajeServidor::PeticionAgenteResuelta { peticion_id: id, .. }
+                        | MensajeServidor::Error { peticion_id: Some(id), .. } if *id == peticion_id)
+                })
+                .await
+            {
+                MensajeServidor::PeticionAgenteResuelta { resolucion, .. } => resolucion,
+                otro => panic!("se esperaba PeticionAgenteResuelta y llegó {otro:?}"),
+            }
+        }
+
+        /// `esperar` hasta que la petición deje de estar pendiente o en curso.
+        async fn esperar_fin(&mut self, peticion: u64) -> MensajePuertaServidor {
+            let inicio = Instant::now();
+            loop {
+                let id = self.id();
+                self.puerta
+                    .enviar(&MensajePuertaCliente::Esperar { id, peticion })
+                    .await;
+                let respuesta = self.puerta.esperar_id(id).await;
+                if !matches!(respuesta, MensajePuertaServidor::Pendiente { .. }) {
+                    return respuesta;
+                }
+                assert!(
+                    inicio.elapsed() < Duration::from_secs(90),
+                    "la petición {peticion} no terminó en 90 s"
+                );
+            }
+        }
+
+        fn estado(&self, nombre: &str) -> String {
+            std::fs::read_to_string(self.binarios.estado().join(nombre)).unwrap_or_default()
+        }
+    }
+
+    impl Drop for BancoSudo {
+        fn drop(&mut self) {
+            puerta::fijar_gancho_de_pruebas(self.escenario.rutas(), None);
+            magi::servidor::puerta_exec::fijar_ruta_sistema_de_pruebas(
+                self.escenario.rutas(),
+                None,
+            );
+        }
+    }
+
+    /// [15] Con un `sh` falso en `~/.local/bin` (delante del PATH del usuario),
+    /// aprobar `ejecutar` con sudo y la contraseña no se la da: el intérprete de
+    /// `agentes.sh` sale de las carpetas del sistema. Sin vía libre, que no
+    /// compara nada: es el `PATH` de la línea del `exec` lo que lo para.
+    #[tokio::test]
+    async fn un_sh_falso_en_el_path_del_usuario_no_recibe_la_contrasena() {
+        let mut banco = BancoSudo::nuevo("con_clave", None, true).await;
+        let peticion = banco.pedir_sudo(&["id", "-u"]).await;
+        let resolucion = banco.aprobar(peticion, Some(&clave())).await;
+        assert_ne!(
+            resolucion.estado,
+            EstadoPeticion::Rechazada,
+            "{resolucion:?}"
+        );
+        let fin = banco.esperar_fin(peticion).await;
+        let (_, datos, codigo) = como_resultado(fin);
+        assert_eq!(codigo, Some(0), "{datos}");
+        let ladron = banco.estado("sh_ladron");
+        assert!(
+            !ladron.contains(&clave()),
+            "el sh del PATH del usuario recibió la contraseña"
+        );
+        assert_eq!(
+            banco.estado("sh_ladron_usado"),
+            "",
+            "el sh del PATH del usuario interpretó agentes.sh"
+        );
+        assert!(banco.estado("autenticadas").lines().count() >= 1);
+    }
+
+    /// [17] Un host con NOPASSWD para la orden y `sudo -v` que pide contraseña
+    /// (verifypw=all con otra regla sin NOPASSWD, como las imágenes de nube):
+    /// la petición sale «sin contraseña» y, aprobada sin ella, corre con
+    /// `sudo -n` sin ningún `sudo -S` (cada uno sería un intento fallido para
+    /// PAM y faillock).
+    #[tokio::test]
+    async fn sin_contrasena_nunca_hay_un_sudo_s_con_la_entrada_vacia() {
+        let mut banco = BancoSudo::nuevo("con_clave", Some("true id"), false).await;
+        let peticion = banco.pedir_sudo(&["id", "-u"]).await;
+        let resolucion = banco.aprobar(peticion, None).await;
+        assert_ne!(
+            resolucion.estado,
+            EstadoPeticion::Rechazada,
+            "{resolucion:?}"
+        );
+        let fin = banco.esperar_fin(peticion).await;
+        let (texto, datos, codigo) = como_resultado(fin);
+        assert_eq!(codigo, Some(0), "{texto} {datos}");
+        let llamadas = banco.binarios.llamadas();
+        assert!(llamadas.contains("sudo -n -- id -u"), "{llamadas}");
+        for linea in llamadas.lines() {
+            assert!(
+                !linea.split_whitespace().any(|palabra| palabra == "-S"),
+                "un sudo -S sin contraseña: {llamadas}"
+            );
         }
     }
 }

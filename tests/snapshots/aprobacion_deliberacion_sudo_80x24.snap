@@ -16,7 +16,7 @@ source: tests/redimensionado/arnes.rs
 ││  de web-01.                                                                ││
 ││  Contraseña de sudo  [ •••••••••••••••┃ ]  (no la verá el agente)          ││
 ││  Pedida hace 1 min · caduca en 9 min                                       ││
-││  ↵ comprobar y deliberar   Esc más tarde                                   ││
+││  ↵ deliberar   Esc más tarde                                               ││
 ││                                                                            ││
 │└────────────────────────────────────────────────────────────────────────────┘│
 │                                                                              │

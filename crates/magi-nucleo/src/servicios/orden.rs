@@ -315,14 +315,38 @@ pub fn nombre_suborden(suborden: &Suborden) -> &'static str {
 /// <privilegio> <args…>`. Todos los argumentos van entrecomillados por
 /// seguridad, aunque ya estén validados.
 pub fn comando(suborden: &Suborden, privilegio: Privilegio) -> String {
-    let mut partes = vec![
+    comando_con_ruta(suborden, privilegio, None)
+}
+
+/// Como [`comando`] y, con `ruta_sistema` (las carpetas del sistema,
+/// separadas por `:`), con `PATH='<ruta_sistema>':"$PATH"` delante (Fase 18b,
+/// T166): el shell de acceso del usuario busca `sh` con ese `PATH`, así que el
+/// intérprete, y lo que el script llama por su nombre (`sudo`, `timeout`,
+/// `systemctl`…), salen antes de las carpetas del sistema que de
+/// `~/.local/bin`: un `sh`, un `sudo` o un `timeout` falsos ahí no reciben la
+/// contraseña, que va por la primera línea de la entrada. Lo que no está en
+/// esas carpetas (NixOS, Homebrew, Termux) sigue saliendo del `PATH` del
+/// usuario, que va detrás. Es una asignación delante de la orden, que
+/// entienden los shells POSIX y fish 3.1 o posterior. Lo usa el escritorio;
+/// el móvil aún no (sus pruebas no tienen con qué sustituir las carpetas del
+/// sistema por sus binarios falsos).
+pub fn comando_con_ruta(
+    suborden: &Suborden,
+    privilegio: Privilegio,
+    ruta_sistema: Option<&str>,
+) -> String {
+    let mut partes = Vec::new();
+    if let Some(ruta) = ruta_sistema {
+        partes.push(format!("PATH={}:\"$PATH\"", entrecomillar(ruta)));
+    }
+    partes.extend([
         "sh".to_string(),
         "-c".to_string(),
         entrecomillar(SCRIPT),
         PROGRAMA.to_string(),
         nombre_suborden(suborden).to_string(),
         privilegio.texto().to_string(),
-    ];
+    ]);
     partes.extend(
         argumentos(suborden)
             .into_iter()
@@ -488,6 +512,35 @@ pub fn tipo_objetivo_admite_accion(tipo: TipoObjetivo) -> bool {
 #[cfg(test)]
 mod pruebas {
     use super::*;
+
+    /// T166 (Fase 18b): con las carpetas del sistema, la línea empieza por la
+    /// asignación de `PATH` y sigue igual que sin ellas; sin ellas, no cambia.
+    #[test]
+    fn con_la_ruta_del_sistema_el_path_va_delante_y_lo_demas_igual() {
+        let suborden = Suborden::Sudo;
+        let sin = comando(&suborden, Privilegio::SudoConClave);
+        assert!(sin.starts_with("sh -c '"), "{}", &sin[..20]);
+        assert_eq!(
+            comando_con_ruta(&suborden, Privilegio::SudoConClave, None),
+            sin
+        );
+        let con = comando_con_ruta(
+            &suborden,
+            Privilegio::SudoConClave,
+            Some("/usr/local/sbin:/usr/bin:/bin"),
+        );
+        assert_eq!(
+            con,
+            format!("PATH='/usr/local/sbin:/usr/bin:/bin':\"$PATH\" {sin}")
+        );
+        // Una ruta con comillas no rompe la línea.
+        let rara = comando_con_ruta(&suborden, Privilegio::SudoConClave, Some("/a'b"));
+        assert!(
+            rara.starts_with("PATH='/a'\\''b':\"$PATH\" sh -c "),
+            "{}",
+            &rara[..30]
+        );
+    }
 
     /// D504: un objetivo que empieza por `-` sería una opción para `systemctl`
     /// o `journalctl`; el núcleo lo rechaza para la vista, el móvil y la puerta.

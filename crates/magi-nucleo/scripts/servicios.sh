@@ -1,6 +1,10 @@
 #!/bin/sh
 # servicios.sh — MAGI lo ejecuta con:
 #   sh -c "$SCRIPT" magi-servicios <suborden> <privilegio> <argumentos…>
+# y, desde el escritorio, con «PATH='<carpetas del sistema>':"$PATH"» delante
+# (Fase 18b, T166): el «sh» que lo interpreta y lo que llama por su nombre
+# («sudo» y «timeout», que reciben la contraseña) salen antes de las carpetas del
+# sistema que de ~/.local/bin.
 # La 1.ª línea de la entrada estándar es siempre la contraseña de sudo (vacía si
 # no hay). En «logs», el fin de la entrada estándar dice que MAGI ha cerrado el
 # canal.

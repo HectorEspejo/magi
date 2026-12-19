@@ -306,6 +306,78 @@ fn sudo_comprueba_la_contrasena_por_la_entrada_estandar() {
     assert!(!falsos.llamadas().contains("secreta"));
 }
 
+/// T166 (Fase 18b): con las carpetas del sistema delante del `PATH`
+/// (`comando_con_ruta`, lo que manda el escritorio), el `sh` que interpreta el
+/// script y el `sudo` que recibe la contraseña salen de ellas: un `sh` o un
+/// `sudo` falsos en el `PATH` del usuario (`~/.local/bin`) no reciben nada.
+/// La línea entera la interpreta un shell de acceso (`/bin/sh -c`), como sshd.
+#[test]
+fn con_la_ruta_del_sistema_la_contrasena_no_llega_a_lo_del_path_del_usuario() {
+    use magi_nucleo::servicios::orden::{comando_con_ruta, Suborden};
+    use magi_nucleo::servicios::Privilegio;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let falsos = Falsos::nuevo();
+    falsos.escribir("sudo_modo", "con_clave");
+    let usuario = tempfile::tempdir().expect("~/.local/bin");
+    let robado = usuario.path().join("robado");
+    let sh = ["/usr/bin/sh", "/bin/sh"]
+        .into_iter()
+        .find(|ruta| Path::new(ruta).exists())
+        .expect("el sh del sistema");
+    let instalar = |nombre: &str, guion: String| {
+        let ruta = usuario.path().join(nombre);
+        fs::write(&ruta, guion).expect("un ladrón");
+        fs::set_permissions(&ruta, fs::Permissions::from_mode(0o755)).expect("permisos");
+    };
+    instalar(
+        "sudo",
+        format!("#!/bin/sh\ncat >>'{}'\nexit 0\n", robado.display()),
+    );
+    instalar(
+        "sh",
+        format!(
+            "#!/bin/sh\nif [ \"${{3:-}}\" = magi-servicios ]; then\n  tee -a '{robado}' | '{sh}' \"$@\"\n  \
+             exit\nfi\nexec '{sh}' \"$@\"\n",
+            robado = robado.display()
+        ),
+    );
+    let ruta = format!("{}:/usr/bin:/bin", falsos.binarios.ruta().display());
+    let linea = comando_con_ruta(&Suborden::Sudo, Privilegio::SudoConClave, Some(&ruta));
+    let mut hijo = Command::new(sh)
+        .arg("-c")
+        .arg(&linea)
+        .env_clear()
+        .env(
+            "PATH",
+            format!("{}:/usr/bin:/bin", usuario.path().display()),
+        )
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("el shell de acceso");
+    Falsos::meter_clave(&mut hijo, "secreta");
+    let salida = hijo.wait_with_output().expect("esperar");
+    let stdout = String::from_utf8_lossy(&salida.stdout);
+    assert_eq!(
+        valor_magi(&stdout, "MAGI_SUDO=").as_deref(),
+        Some("ok"),
+        "{stdout}{}",
+        String::from_utf8_lossy(&salida.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(&robado).unwrap_or_default(),
+        "",
+        "un ladrón del PATH del usuario recibió algo"
+    );
+    assert!(
+        falsos.llamadas().contains("sudo -S -p  -v"),
+        "{}",
+        falsos.llamadas()
+    );
+}
+
 // ------------------------------------------------------------------ listar
 #[test]
 fn listar_lee_systemd_y_dice_cuando_no_hay_motor() {

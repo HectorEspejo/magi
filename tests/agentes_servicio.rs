@@ -26,6 +26,7 @@ use tokio_util::codec::FramedRead;
 
 use magi::agentes::peticiones::{
     DecisionAgente, DetallePeticionAgente, InfoPeticionAgente, NecesidadSudo, ResolucionAgente,
+    MENSAJE_SUDO_NO_VALE,
 };
 use magi::agentes::protocolo::{
     ClientePuerta, CodigoError, EstadoPeticion, MensajePuertaCliente, MensajePuertaServidor,
@@ -1247,24 +1248,29 @@ async fn con_sudo_con_contrasena_la_pide_al_aprobar_y_llega_solo_por_la_entrada_
     assert_eq!(vacia.estado, EstadoPeticion::Pendiente);
     assert!(!banco.llamadas().contains("systemctl reload"));
 
-    // Una contraseña que el host rechaza: la acción falla y no cambia nada.
+    // Una contraseña que el host rechaza: se prueba al aprobar, antes de
+    // ejecutar nada, y la petición sigue pendiente para escribirla otra vez.
     let resolucion = banco.aprobar_con_sudo(peticion, &mala).await;
-    assert_eq!(resolucion.estado, EstadoPeticion::EnCurso);
-    let (estado, datos, texto, codigo) = resultado_de(&banco.hasta_el_final(peticion).await);
-    assert_eq!(estado, EstadoPeticion::Hecha, "{texto}");
-    // La comprobación de configuración (`nginx -t`, con sudo) va primero y falla
-    // con la contraseña mala: no se ejecuta nada.
-    assert_eq!(datos["resultado"], "rechazada_configuracion", "{texto}");
-    assert!(texto.contains("Sorry, try again."), "{texto}");
-    assert_eq!(codigo, Some(1));
+    assert_eq!(
+        resolucion.estado,
+        EstadoPeticion::Pendiente,
+        "{resolucion:?}"
+    );
+    assert_eq!(resolucion.codigo, Some(CodigoError::NecesitaSudo));
+    assert_eq!(resolucion.mensaje.as_deref(), Some(MENSAJE_SUDO_NO_VALE));
     assert!(
         !banco.llamadas().contains("systemctl reload"),
         "con una contraseña mala no se ejecuta nada: {}",
         banco.llamadas()
     );
+    assert!(
+        !banco.llamadas().contains("nginx -t"),
+        "ni la comprobación de configuración: {}",
+        banco.llamadas()
+    );
 
-    // La buena.
-    let segunda = banco.accion_pendiente("nginx.service", "recargar").await;
+    // La buena, en la misma petición.
+    let segunda = peticion;
     let resolucion = banco.aprobar_con_sudo(segunda, &clave).await;
     assert_eq!(resolucion.estado, EstadoPeticion::EnCurso);
     let (estado, datos, texto, _) = resultado_de(&banco.hasta_el_final(segunda).await);

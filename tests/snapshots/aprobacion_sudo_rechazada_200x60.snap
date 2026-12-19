@@ -36,7 +36,7 @@ source: tests/redimensionado/arnes.rs
 │                                                 │  Contraseña de sudo  [ ┃ ]  (no la verá el agente)                                               │                                                 │
 │                                                 │  contraseña rechazada (intento 1 de 3)                                                           │                                                 │
 │                                                 │  Pedida hace 1 min · caduca en 9 min                                                             │                                                 │
-│                                                 │  Ctrl+K aprobar   x rechazar con motivo   ↑↓ PgUp PgDn desplazar   ↵ comprobar   Esc más tarde   │                                                 │
+│                                                 │  Ctrl+K aprobar   x rechazar con motivo   ↑↓ PgUp PgDn desplazar   Tab salir   Esc más tarde     │                                                 │
 │                                                 │                                                                                                  │                                                 │
 │                                                 └──────────────────────────────────────────────────────────────────────────────────────────────────┘                                                 │
 │                                                              │                                                                                                                                       │
@@ -60,4 +60,4 @@ source: tests/redimensionado/arnes.rs
 │                                                              │                                                                                                                                       │
 │                                                              │                                                                                                                                       │
 └──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
- ↵ ssh  ↓↑ mover  r sondear  R todos  a auto  e editar  / filtrar  ! snippets  u servicios  ^p paleta  q salir  ? ayuda
+ ✕ claude en web-01: la contraseña de sudo no vale en ese host: escríbela otra vez (necesita_sudo)

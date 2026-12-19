@@ -10,6 +10,6 @@ source: tests/redimensionado/arnes.rs
 ││                                    ││
 ││ Clave sudo [ •••••••••••••••┃ ]    ││
 ││ Ctrl+K aprobar   x rechazar        ││
-││ ↑↓ mover   ↵ comprobar   Esc luego ││
+││ ↑↓ mover   Tab salir   Esc luego   ││
 └└────────────────────────────────────┘┘
  ↵ ssh  r sondear  ⇥ detalle  ? más

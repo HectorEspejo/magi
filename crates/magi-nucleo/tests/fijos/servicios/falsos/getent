@@ -1,0 +1,14 @@
+#!/bin/sh
+# getent falso de las pruebas (Fase 18b, hallazgo 12): lo instala
+# BinariosFalsos::nuevos (con @DIR@, el directorio de estado). La foto de la vía
+# libre saca el hogar de «getent passwd <uid>» (por RUTA_SISTEMA, donde las
+# pruebas ponen sus falsos delante): este da el HOME del host de prueba, para
+# que la foto nunca mire el hogar de verdad de quien corre las pruebas. Con
+# $ESTADO/$MAGI_USUARIO/passwd_hogar o $ESTADO/passwd_hogar, ese otro hogar (un
+# HOME del entorno que no es el de passwd). Solo «passwd <uid>»; lo demás, 2
+# (no encontrado), como el de verdad.
+ESTADO='@DIR@'
+[ "${1:-}" = passwd ] && [ -n "${2:-}" ] || exit 2
+hogar=$(cat "$ESTADO/${MAGI_USUARIO:-sin-usuario}/passwd_hogar" 2>/dev/null ||
+    cat "$ESTADO/passwd_hogar" 2>/dev/null) || hogar=${HOME:-}
+printf 'usuario:x:%s:%s:Usuario:%s:/bin/sh\n' "$2" "$2" "$hogar"

@@ -49,6 +49,9 @@
 #[path = "agentes_libre/script.rs"]
 mod script;
 
+#[path = "agentes_libre/correcciones.rs"]
+mod correcciones;
+
 mod comun;
 
 #[path = "../crates/magi-nucleo/tests/fijos/servicios/binarios.rs"]
@@ -156,6 +159,26 @@ fn instalar(ruta: &Path, contenido: &str) {
     std::fs::write(ruta, contenido).expect("escribiendo un fichero del host");
     std::fs::set_permissions(ruta, std::fs::Permissions::from_mode(0o755))
         .expect("permisos del fichero del host");
+}
+
+/// El `getent` falso de los hosts de prueba, en el directorio de los dobles
+/// (que va delante de `RUTA_SISTEMA`): `getent passwd <uid>` da el `HOME` de
+/// prueba como el hogar de passwd, como en un host de verdad. La foto saca el
+/// hogar de passwd (no del entorno): sin él, miraría el de quien corre las
+/// pruebas.
+fn instalar_getent(dir: &Path, hogar: &Path) {
+    let hogar = hogar.to_str().expect("un HOME de prueba en UTF-8");
+    assert!(
+        !hogar.contains(['\'', ':', '\n']),
+        "un HOME de prueba sin comillas, dos puntos ni saltos: {hogar}"
+    );
+    instalar(
+        &dir.join("getent"),
+        &format!(
+            "#!/bin/sh\n[ \"${{1:-}}\" = passwd ] && [ -n \"${{2:-}}\" ] || exit 2\nprintf \
+             'usuario:x:%s:%s:Usuario:%s:/bin/sh\\n' \"$2\" \"$2\" '{hogar}'\n"
+        ),
+    );
 }
 
 type LectorProtocolo = FramedRead<tokio::net::unix::OwnedReadHalf, magi::protocolo::LinesCodec>;
@@ -392,6 +415,7 @@ impl Banco {
         binarios.escribir("sudo_clave", &clave_de_sudo());
         binarios.escribir("sudo_respeta_nnp", "");
         let hogar = tempfile::tempdir().expect("HOME del host de prueba");
+        instalar_getent(binarios.ruta(), hogar.path());
         let local_bin = hogar.path().join(".local").join("bin");
         if montaje.sudo_malo {
             binarios.instalar_sudo_malo(&local_bin);

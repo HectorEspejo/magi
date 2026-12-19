@@ -14,7 +14,11 @@
 //! de la 18b, el permiso de sudo de una vía libre: «solo esta orden» (por
 //! defecto) o «hasta que acabe la ventana» (`sudo_hasta_fin`), y el aviso del
 //! arranque cambiado, en rojo al final de lo que se aprueba y visto antes de
-//! `Ctrl+K`.
+//! `Ctrl+K`. Desde las correcciones del Sprint 2, la contraseña ya no se
+//! comprueba con `ComprobarSudo`: viaja en la aprobación, el servidor la prueba
+//! y, si sudo la rechaza (`Pendiente` con `necesita_sudo`), el diálogo vuelve
+//! a pedirla, tres veces por petición; y un aviso del arranque que cambia con
+//! el diálogo abierto lo deja obsoleto.
 
 use std::time::{Duration, Instant};
 
@@ -24,7 +28,7 @@ use ratatui::Terminal;
 use zeroize::Zeroizing;
 
 use magi::agentes::foto::{Aspectos, CambioFoto, ClaseCambio, Grupo};
-use magi::agentes::peticiones::AvisoArranque;
+use magi::agentes::peticiones::{AvisoArranque, MENSAJE_SUDO_NO_VALE};
 use magi::agentes::protocolo::{CodigoError, EstadoPeticion};
 use magi::almacen::agentes::{DestinoModo, ModoAgente};
 use magi::app::agentes_aprobacion::{DialogoAprobacion, FaseAprobacion, RANGO_APROBACIONES};
@@ -346,7 +350,7 @@ fn info(id: u64, host_id: i64, estado: EstadoPeticion) -> InfoPeticionAgente {
 
 /// La fila de la lista que corresponde a un detalle: la misma petición, con
 /// los mismos datos (el diálogo comprueba que la lista no trae otra petición
-/// con su número).
+/// con su número), su aviso del arranque incluido.
 fn info_de(detalle: &DetallePeticionAgente, estado: EstadoPeticion) -> InfoPeticionAgente {
     InfoPeticionAgente {
         id: detalle.peticion,
@@ -361,9 +365,9 @@ fn info_de(detalle: &DetallePeticionAgente, estado: EstadoPeticion) -> InfoPetic
         delibera: detalle.plan.is_some(),
         sudo: detalle.sudo,
         estado,
-        libre: false,
-        sudo_libre: false,
-        aviso_arranque: None,
+        libre: detalle.libre,
+        sudo_libre: detalle.sudo_libre,
+        aviso_arranque: detalle.aviso_arranque.clone(),
     }
 }
 
@@ -441,6 +445,20 @@ fn sudo_ok(peticion_id: u64) -> MensajeServidor {
     MensajeServidor::SudoComprobado {
         peticion_id,
         resultado: ComprobacionSudo::Ok,
+    }
+}
+
+/// La respuesta a una aprobación cuya contraseña de sudo rechazó el host antes
+/// de ejecutar nada: la petición sigue pendiente con `necesita_sudo`.
+fn sudo_no_vale(peticion_id: u64, peticion: u64) -> MensajeServidor {
+    MensajeServidor::PeticionAgenteResuelta {
+        peticion_id,
+        peticion,
+        resolucion: ResolucionAgente {
+            estado: EstadoPeticion::Pendiente,
+            codigo: Some(CodigoError::NecesitaSudo),
+            mensaje: Some(MENSAJE_SUDO_NO_VALE.to_string()),
+        },
     }
 }
 
@@ -969,8 +987,14 @@ fn esc_mientras_espera_la_respuesta_no_suelta_la_resolucion() {
 
 // ---------------------------------------------------------------- sudo
 
+/// Regresión (hallazgo 18 de la revisión del Sprint 2 de la 18b): el diálogo
+/// comprobaba la contraseña con `ComprobarSudo`, que el servidor rechaza fuera
+/// del rango de Servicios (y que pasaría por `servicios.sh`), así que con la
+/// contraseña escrita no se podía aprobar. Ahora viaja dentro de la
+/// aprobación, que el servidor prueba antes de ejecutar nada: nunca sale un
+/// `ComprobarSudo`, y la que acepta pasa a la memoria de Servicios.
 #[test]
-fn sudo_con_clave_buena_se_comprueba_y_solo_entonces_se_aprueba() {
+fn la_clave_escrita_viaja_en_la_aprobacion_sin_comprobarla_aparte() {
     let mut prueba = Prueba::nueva(80, 24);
     let host = prueba.host_id("web-01");
     let id = agente(21);
@@ -995,37 +1019,37 @@ fn sudo_con_clave_buena_se_comprueba_y_solo_entonces_se_aprueba() {
         "la contraseña no se pinta: {texto}"
     );
     assert!(texto.contains('•'), "{texto}");
-    // Ctrl+K con la contraseña sin comprobar la comprueba primero y no aprueba.
+    // Ctrl+K aprueba con ella dentro, una sola vez y sin comprobarla aparte.
     prueba.ctrl_k();
     let enviados = prueba.drenar();
     assert!(
-        resoluciones(&enviados).is_empty(),
-        "no aprueba antes de comprobar"
+        comprobaciones(&enviados).is_empty(),
+        "ningún ComprobarSudo: {enviados:?}"
     );
-    let comprobadas = comprobaciones(&enviados);
-    assert_eq!(comprobadas.len(), 1);
-    assert_eq!(comprobadas[0].1, host);
-    assert_eq!(comprobadas[0].2, clave);
-    assert!(prueba.texto().contains("comprobando"), "{}", prueba.texto());
-    // Otro Ctrl+K mientras comprueba no manda otra comprobación.
-    prueba.ctrl_k();
-    assert!(prueba.drenar().is_empty());
-    // Sale bien: se aprueba sola, con la contraseña dentro de la resolución.
-    prueba.servidor(sudo_ok(comprobadas[0].0));
-    let resueltas = resoluciones(&prueba.drenar());
+    let resueltas = resoluciones(&enviados);
     assert_eq!(resueltas.len(), 1);
     assert_eq!(resueltas[0].decision, DecisionAgente::Aprobar);
     assert_eq!(resueltas[0].sudo.as_deref(), Some(clave.as_str()));
     assert_eq!(prueba.fase(), Some(FaseAprobacion::Aprobando));
-    // Se guardó en la memoria de Servicios, como allí.
-    assert!(prueba.app.servicios.memoria_sudo.contains_key(&host));
-    // Y el diálogo ya no guarda copia: el depurado no la enseña.
-    let depurado = format!("{:?}", prueba.aprobacion().expect("diálogo"));
+    // Otro Ctrl+K mientras espera no manda nada.
+    prueba.ctrl_k();
+    assert!(prueba.drenar().is_empty());
+    // Mientras espera, el campo ya está vacío y el depurado no la enseña.
+    let dialogo = prueba.aprobacion().expect("diálogo");
+    assert!(dialogo.sudo.campo.esta_vacio());
+    let depurado = format!("{dialogo:?}");
     assert!(!depurado.contains(&clave), "{depurado}");
+    // Hasta que el servidor la acepte, no va a la memoria de Servicios.
+    assert!(!prueba.app.servicios.memoria_sudo.contains_key(&host));
+    prueba.servidor(aprobada(resueltas[0].peticion_id, id));
+    assert!(prueba.app.dialogo.is_none());
+    assert_eq!(prueba.app.servicios.sudo(host), Some(clave.as_str()));
 }
 
+/// `↵` en el campo de la contraseña no aprueba ni manda nada (tampoco una
+/// comprobación): lo dice la barra y `Ctrl+K` aprueba con ella.
 #[test]
-fn con_intro_se_comprueba_la_contrasena_y_luego_ctrl_k_aprueba() {
+fn intro_en_la_clave_no_manda_nada_y_ctrl_k_aprueba_con_ella() {
     let mut prueba = Prueba::nueva(80, 24);
     let host = prueba.host_id("web-01");
     let id = agente(22);
@@ -1033,57 +1057,76 @@ fn con_intro_se_comprueba_la_contrasena_y_luego_ctrl_k_aprueba() {
     prueba.abrir(id, orden(id, host, "sudo -- id", NecesidadSudo::ConClave));
     prueba.escribir(&clave);
     prueba.tecla(KeyCode::Enter);
-    let enviados = prueba.drenar();
-    assert!(
-        resoluciones(&enviados).is_empty(),
-        "↵ no aprueba: comprueba"
+    assert!(prueba.drenar().is_empty(), "↵ no aprueba ni comprueba");
+    assert!(prueba.mensaje().contains("Ctrl+K"), "{}", prueba.mensaje());
+    assert_eq!(
+        prueba.aprobacion().unwrap().sudo.campo.longitud(),
+        clave.chars().count(),
+        "la contraseña sigue escrita"
     );
-    let comprobadas = comprobaciones(&enviados);
-    assert_eq!(comprobadas.len(), 1);
-    prueba.servidor(sudo_ok(comprobadas[0].0));
-    assert!(
-        resoluciones(&prueba.drenar()).is_empty(),
-        "comprobada, pero sin aprobar"
-    );
-    assert!(prueba.texto().contains("comprobada"), "{}", prueba.texto());
     prueba.ctrl_k();
     let resueltas = resoluciones(&prueba.drenar());
     assert_eq!(resueltas.len(), 1);
     assert_eq!(resueltas[0].sudo.as_deref(), Some(clave.as_str()));
 }
 
+/// Regresión (hallazgo 18): si sudo rechaza la contraseña de la aprobación, el
+/// servidor deja la petición pendiente con `necesita_sudo` y el diálogo vuelve
+/// a la revisión con el error en el campo, para escribirla otra vez. A la
+/// tercera ya no deja mandar más (cuenta por petición: volver a abrirla no da
+/// más intentos), pero sí rechazar.
 #[test]
-fn una_clave_mala_deja_reintentar_hasta_tres_veces_y_luego_bloquea() {
+fn una_clave_mala_vuelve_a_pedirse_hasta_tres_veces_y_luego_bloquea() {
     let mut prueba = Prueba::nueva(80, 24);
     let host = prueba.host_id("web-01");
     let id = agente(23);
-    prueba.abrir(id, orden(id, host, "sudo -- id", NecesidadSudo::ConClave));
+    let detalle = orden(id, host, "sudo -- id", NecesidadSudo::ConClave);
+    prueba.abrir(id, detalle.clone());
     for intento in 1..=3u8 {
         prueba.escribir("incorrecta");
-        prueba.tecla(KeyCode::Enter);
-        let comprobadas = comprobaciones(&prueba.drenar());
-        assert_eq!(comprobadas.len(), 1, "intento {intento}");
-        prueba.servidor(MensajeServidor::SudoComprobado {
-            peticion_id: comprobadas[0].0,
-            resultado: ComprobacionSudo::Rechazada,
-        });
+        prueba.ctrl_k();
+        let resueltas = resoluciones(&prueba.drenar());
+        assert_eq!(resueltas.len(), 1, "intento {intento}");
+        assert_eq!(resueltas[0].sudo.as_deref(), Some("incorrecta"));
+        prueba.servidor(sudo_no_vale(resueltas[0].peticion_id, id));
+        // El diálogo sigue, en la revisión, con el error en el campo.
+        assert_eq!(
+            prueba.fase(),
+            Some(FaseAprobacion::Revisando),
+            "intento {intento}"
+        );
         let texto = prueba.texto();
         if intento < 3 {
             assert!(
                 texto.contains(&format!("intento {intento} de 3")),
                 "intento {intento}: {texto}"
             );
+            let dialogo = prueba.aprobacion().unwrap();
+            assert!(dialogo.sudo.foco, "intento {intento}");
+            assert!(dialogo.sudo.campo.esta_vacio(), "intento {intento}");
         } else {
             assert!(texto.contains("3 veces"), "{texto}");
         }
+        // La barra dice lo que contestó el servidor.
+        assert!(
+            prueba.mensaje().contains(MENSAJE_SUDO_NO_VALE),
+            "{}",
+            prueba.mensaje()
+        );
+        // Una contraseña que sudo rechazó nunca va a la memoria.
+        assert!(!prueba.app.servicios.memoria_sudo.contains_key(&host));
     }
-    // Bloqueado: ni Ctrl+K ni teclear comprueban o aprueban más.
+    // Sin más intentos: ni Ctrl+K ni teclear mandan nada.
     prueba.escribir("otra");
-    prueba.tecla(KeyCode::Enter);
     prueba.ctrl_k();
-    let enviados = prueba.drenar();
-    assert!(comprobaciones(&enviados).is_empty());
-    assert!(resoluciones(&enviados).is_empty());
+    assert!(resoluciones(&prueba.drenar()).is_empty());
+    // Cerrarlo y volver a abrirlo no da más intentos.
+    prueba.tecla(KeyCode::Esc);
+    prueba.abrir(id, detalle);
+    assert!(prueba.texto().contains("3 veces"), "{}", prueba.texto());
+    prueba.escribir("otra");
+    prueba.ctrl_k();
+    assert!(resoluciones(&prueba.drenar()).is_empty());
     // Pero se puede rechazar.
     prueba.tecla(KeyCode::Char('x'));
     prueba.tecla(KeyCode::Enter);
@@ -1092,27 +1135,41 @@ fn una_clave_mala_deja_reintentar_hasta_tres_veces_y_luego_bloquea() {
     assert_eq!(resueltas[0].decision, DecisionAgente::Rechazar);
 }
 
+/// La contraseña de la memoria de Servicios que sudo ya no acepta se olvida y
+/// el diálogo la pide (hallazgo 18); la nueva, aceptada, ocupa su sitio.
 #[test]
-fn si_el_usuario_no_puede_usar_sudo_no_se_aprueba_y_se_olvida_la_memoria() {
+fn si_sudo_rechaza_la_de_la_memoria_se_olvida_y_se_pide() {
     let mut prueba = Prueba::nueva(80, 24);
     let host = prueba.host_id("web-01");
     let id = agente(24);
-    prueba.abrir(id, orden(id, host, "sudo -- id", NecesidadSudo::ConClave));
-    prueba.escribir("lo-que-sea");
-    prueba.tecla(KeyCode::Enter);
-    let comprobadas = comprobaciones(&prueba.drenar());
-    prueba.servidor(MensajeServidor::SudoComprobado {
-        peticion_id: comprobadas[0].0,
-        resultado: ComprobacionSudo::SinSudo,
-    });
-    assert!(
-        prueba.texto().contains("no puede usar sudo"),
-        "{}",
-        prueba.texto()
+    let vieja = format!("{}{}", "vieja-", "de-ejemplo");
+    prueba.app.servicios.memoria_sudo.insert(
+        host,
+        MemoriaSudo {
+            contrasena: Zeroizing::new(vieja.clone()),
+            ultimo_uso: Instant::now(),
+        },
     );
+    prueba.abrir(id, orden(id, host, "sudo -- id", NecesidadSudo::ConClave));
+    assert!(prueba.texto().contains("en memoria"), "{}", prueba.texto());
     prueba.ctrl_k();
-    assert!(resoluciones(&prueba.drenar()).is_empty());
-    assert!(!prueba.app.servicios.memoria_sudo.contains_key(&host));
+    let resueltas = resoluciones(&prueba.drenar());
+    assert_eq!(resueltas[0].sudo.as_deref(), Some(vieja.as_str()));
+    prueba.servidor(sudo_no_vale(resueltas[0].peticion_id, id));
+    assert!(
+        !prueba.app.servicios.memoria_sudo.contains_key(&host),
+        "la que sudo rechazó sigue en la memoria"
+    );
+    let texto = prueba.texto();
+    assert!(texto.contains("Contraseña de sudo"), "{texto}");
+    assert!(texto.contains("intento 1 de 3"), "{texto}");
+    let clave = clave_de_prueba();
+    prueba.escribir(&clave);
+    prueba.ctrl_k();
+    let resueltas = resoluciones(&prueba.drenar());
+    assert_eq!(resueltas[0].sudo.as_deref(), Some(clave.as_str()));
+    prueba.servidor(aprobada(resueltas[0].peticion_id, id));
+    assert_eq!(prueba.app.servicios.sudo(host), Some(clave.as_str()));
 }
 
 #[test]
@@ -1171,21 +1228,33 @@ fn si_la_memoria_caduca_antes_de_aprobar_se_vuelve_a_pedir() {
     assert!(texto.contains("Contraseña de sudo"), "{texto}");
 }
 
+/// Con `sudo_memoria_min = 0` la contraseña escrita sirve para esta aprobación
+/// y no se recuerda para la siguiente.
 #[test]
-fn sin_memoria_configurada_la_clave_comprobada_sirve_para_esta_aprobacion() {
+fn sin_memoria_configurada_la_clave_escrita_sirve_solo_para_esta_aprobacion() {
     let mut prueba = Prueba::con_config(80, 24, |config| config.servicios.sudo_memoria_min = 0);
     let host = prueba.host_id("web-01");
     let id = agente(27);
     let clave = clave_de_prueba();
     prueba.abrir(id, orden(id, host, "sudo -- id", NecesidadSudo::ConClave));
     prueba.escribir(&clave);
-    prueba.tecla(KeyCode::Enter);
-    let comprobadas = comprobaciones(&prueba.drenar());
-    prueba.servidor(sudo_ok(comprobadas[0].0));
     prueba.ctrl_k();
     let resueltas = resoluciones(&prueba.drenar());
     assert_eq!(resueltas.len(), 1);
     assert_eq!(resueltas[0].sudo.as_deref(), Some(clave.as_str()));
+    prueba.servidor(aprobada(resueltas[0].peticion_id, id));
+    assert!(prueba.app.servicios_sudo_lectura(host).is_none());
+    // La siguiente la vuelve a pedir.
+    let otra = agente(127);
+    prueba.abrir(
+        otra,
+        orden(otra, host, "sudo -- id", NecesidadSudo::ConClave),
+    );
+    assert!(
+        prueba.texto().contains("Contraseña de sudo"),
+        "{}",
+        prueba.texto()
+    );
 }
 
 #[test]
@@ -1230,10 +1299,14 @@ fn pegar_va_a_la_clave_y_sus_saltos_de_linea_no_entran() {
     let clave = clave_de_prueba();
     prueba.abrir(id, orden(id, host, "sudo -- id", NecesidadSudo::ConClave));
     prueba.pegar(&format!("{clave}\n"));
-    prueba.tecla(KeyCode::Enter);
-    let comprobadas = comprobaciones(&prueba.drenar());
-    assert_eq!(comprobadas.len(), 1);
-    assert_eq!(comprobadas[0].2, clave, "sin el salto de línea del final");
+    prueba.ctrl_k();
+    let resueltas = resoluciones(&prueba.drenar());
+    assert_eq!(resueltas.len(), 1);
+    assert_eq!(
+        resueltas[0].sudo.as_deref(),
+        Some(clave.as_str()),
+        "sin el salto de línea del final"
+    );
 }
 
 #[test]
@@ -1250,18 +1323,17 @@ fn la_clave_solo_aparece_donde_debe() {
     pantallas.push_str(&prueba.texto());
     prueba.tecla(KeyCode::Enter);
     pantallas.push_str(&prueba.texto());
-    let enviados = prueba.drenar();
-    let comprobadas = comprobaciones(&enviados);
-    todo.extend(enviados);
-    prueba.servidor(sudo_ok(comprobadas[0].0));
-    pantallas.push_str(&prueba.texto());
-    // El depurado del diálogo (con la clave comprobada dentro) tampoco.
-    let depurado = format!("{:?}", prueba.aprobacion().expect("diálogo"));
-    assert!(!depurado.contains(&clave), "{depurado}");
     prueba.ctrl_k();
     pantallas.push_str(&prueba.texto());
+    // El depurado del diálogo (con la clave en la aprobación en vuelo)
+    // tampoco.
+    let depurado = format!("{:?}", prueba.aprobacion().expect("diálogo"));
+    assert!(!depurado.contains(&clave), "{depurado}");
     let enviados = prueba.drenar();
+    let espera = resoluciones(&enviados)[0].peticion_id;
     todo.extend(enviados);
+    prueba.servidor(aprobada(espera, id));
+    pantallas.push_str(&prueba.texto());
 
     assert!(!pantallas.contains(&clave), "la clave salió en pantalla");
     for mensaje in &todo {
@@ -1273,24 +1345,23 @@ fn la_clave_solo_aparece_donde_debe() {
         let json = serde_json::to_string(mensaje).expect("json");
         let permitido = matches!(
             mensaje,
-            MensajeCliente::ComprobarSudo { .. }
-                | MensajeCliente::ResolverPeticionAgente {
-                    decision: DecisionAgente::Aprobar,
-                    ..
-                }
+            MensajeCliente::ResolverPeticionAgente {
+                decision: DecisionAgente::Aprobar,
+                ..
+            }
         );
         assert_eq!(
             json.contains(&clave),
             permitido,
-            "la clave solo viaja en ComprobarSudo y en la aprobación: {depurado}"
+            "la clave solo viaja en la aprobación: {depurado}"
         );
     }
-    // Y la clave sí llegó donde debía: la comprobación y la aprobación.
+    // Y la clave sí llegó donde debía: la aprobación, una sola vez.
     let con_clave = todo
         .iter()
         .filter(|mensaje| serde_json::to_string(mensaje).unwrap().contains(&clave))
         .count();
-    assert_eq!(con_clave, 2);
+    assert_eq!(con_clave, 1);
 }
 
 // ----------------------------------------------- formas del diálogo
@@ -1681,11 +1752,10 @@ fn a_40_por_12_se_usa_y_se_aprueba_con_la_clave() {
     assert!(texto.contains("Ctrl+K"), "{texto}");
     assert!(texto.contains("Clave sudo"), "{texto}");
     prueba.escribir(&clave);
-    prueba.tecla(KeyCode::Enter);
-    let comprobadas = comprobaciones(&prueba.drenar());
-    prueba.servidor(sudo_ok(comprobadas[0].0));
     prueba.ctrl_k();
-    assert_eq!(resoluciones(&prueba.drenar()).len(), 1);
+    let resueltas = resoluciones(&prueba.drenar());
+    assert_eq!(resueltas.len(), 1);
+    assert_eq!(resueltas[0].sudo.as_deref(), Some(clave.as_str()));
 }
 
 // ---------------------------------------------------- la deliberación MAGI
@@ -2058,13 +2128,19 @@ fn la_deliberacion_con_clave_pide_la_clave_antes_y_la_lleva_dentro() {
     // Ctrl+K no aprueba nada desde este paso.
     prueba.ctrl_k();
     assert!(prueba.drenar().is_empty());
+    // ↵ sin contraseña no delibera.
+    prueba.tecla(KeyCode::Enter);
+    assert!(prueba.app.deliberacion.is_none());
+    assert!(
+        prueba.texto().contains("escribe la contraseña"),
+        "{}",
+        prueba.texto()
+    );
     prueba.escribir(&clave);
     prueba.tecla(KeyCode::Enter);
-    let comprobadas = comprobaciones(&prueba.drenar());
-    assert_eq!(comprobadas.len(), 1);
-    assert_eq!(comprobadas[0].2, clave);
-    prueba.servidor(sudo_ok(comprobadas[0].0));
-    // Comprobada: se abre la deliberación y el diálogo de la clave se va.
+    // ↵ abre la deliberación con la contraseña escrita, sin comprobarla
+    // aparte (la prueba el servidor al aprobar), y el diálogo se va.
+    assert!(comprobaciones(&prueba.drenar()).is_empty());
     assert!(prueba.app.dialogo.is_none());
     let abierta = prueba.app.deliberacion.as_ref().expect("deliberación");
     let depurado = format!("{:?}", abierta.plan);
@@ -2077,6 +2153,49 @@ fn la_deliberacion_con_clave_pide_la_clave_antes_y_la_lleva_dentro() {
     assert_eq!(resueltas.len(), 1);
     assert_eq!(resueltas[0].sudo.as_deref(), Some(clave.as_str()));
     assert!(resueltas[0].deliberacion.is_some());
+}
+
+/// Regresión (hallazgo 18), por la deliberación: si sudo rechaza la contraseña
+/// con la que se deliberó, el diálogo vuelve al paso de la contraseña con el
+/// error (nunca a la revisión, donde `Ctrl+K` aprobaría sin deliberar) y con la
+/// nueva se delibera otra vez; la aceptada pasa a la memoria de Servicios.
+#[test]
+fn si_sudo_rechaza_la_clave_de_lo_deliberado_vuelve_a_pedirla_antes_de_deliberar() {
+    let mut prueba = Prueba::nueva(120, 40);
+    let host = prueba.host_id("web-01");
+    let id = agente(51);
+    let mut detalle = servicio(id, host);
+    detalle.sudo = NecesidadSudo::ConClave;
+    prueba.abrir(id, con_plan(detalle, "reiniciar nginx.service → web-01"));
+    prueba.escribir("incorrecta");
+    prueba.tecla(KeyCode::Enter);
+    assert!(prueba.app.deliberacion.is_some());
+    prueba.ctrl_k();
+    let resuelta = resoluciones(&prueba.drenar()).remove(0);
+    assert_eq!(resuelta.sudo.as_deref(), Some("incorrecta"));
+    assert!(resuelta.deliberacion.is_some());
+    assert_eq!(prueba.fase(), Some(FaseAprobacion::Aprobando));
+    prueba.servidor(sudo_no_vale(resuelta.peticion_id, id));
+    assert_eq!(prueba.fase(), Some(FaseAprobacion::PideSudo));
+    assert!(prueba.app.deliberacion.is_none());
+    let texto = prueba.texto();
+    assert!(texto.contains("intento 1 de 3"), "{texto}");
+    assert!(!prueba.app.servicios.memoria_sudo.contains_key(&host));
+    // Ctrl+K sigue sin aprobar nada desde este paso.
+    prueba.ctrl_k();
+    assert!(resoluciones(&prueba.drenar()).is_empty());
+    // Con la buena, otra deliberación.
+    let clave = clave_de_prueba();
+    prueba.escribir(&clave);
+    prueba.tecla(KeyCode::Enter);
+    assert!(prueba.app.deliberacion.is_some());
+    prueba.ctrl_k();
+    let resuelta = resoluciones(&prueba.drenar()).remove(0);
+    assert_eq!(resuelta.sudo.as_deref(), Some(clave.as_str()));
+    assert!(resuelta.deliberacion.is_some());
+    prueba.servidor(aprobada(resuelta.peticion_id, id));
+    assert!(prueba.app.dialogo.is_none());
+    assert_eq!(prueba.app.servicios.sudo(host), Some(clave.as_str()));
 }
 
 #[test]
@@ -2145,33 +2264,32 @@ fn la_comprobacion_de_servicios_sigue_siendo_de_servicios() {
         peticion_id: 1 << 45,
         resultado: ComprobacionSudo::Ok,
     });
-    assert!(!prueba.aprobacion().unwrap().sudo.comprobada());
+    assert!(prueba.aprobacion().unwrap().sudo.campo_visible());
     assert!(!prueba.app.servicios.memoria_sudo.contains_key(&host));
 }
 
+/// Un `Error` del servidor a una aprobación con la contraseña escrita cierra
+/// el diálogo, lo dice y no la guarda en ninguna parte.
 #[test]
-fn un_error_con_la_comprobacion_de_sudo_en_vuelo_deja_reintentar() {
+fn un_error_a_la_aprobacion_con_clave_cierra_y_no_la_guarda() {
     let mut prueba = Prueba::nueva(80, 24);
     let host = prueba.host_id("web-01");
     let id = agente(63);
     prueba.abrir(id, orden(id, host, "sudo -- id", NecesidadSudo::ConClave));
-    prueba.escribir("algo");
-    prueba.tecla(KeyCode::Enter);
-    let comprobadas = comprobaciones(&prueba.drenar());
+    prueba.escribir(&clave_de_prueba());
+    prueba.ctrl_k();
+    let espera = resoluciones(&prueba.drenar())[0].peticion_id;
     prueba.servidor(MensajeServidor::Error {
         mensaje: "no se llega a web-01".to_string(),
-        peticion_id: Some(comprobadas[0].0),
+        peticion_id: Some(espera),
     });
-    assert_eq!(prueba.fase(), Some(FaseAprobacion::Revisando));
+    assert!(prueba.aprobacion().is_none());
     assert!(
-        prueba.texto().contains("no se llega a web-01"),
+        prueba.mensaje().contains("no se llega a web-01"),
         "{}",
-        prueba.texto()
+        prueba.mensaje()
     );
-    // Se puede volver a escribir y comprobar.
-    prueba.escribir("otra");
-    prueba.tecla(KeyCode::Enter);
-    assert_eq!(comprobaciones(&prueba.drenar()).len(), 1);
+    assert!(prueba.app.servicios.memoria_sudo.is_empty());
 }
 
 // ------------------------------------------------ lo que no se ve
@@ -2991,15 +3109,12 @@ fn actividad_fallida(id: u64, resumen: &str) -> MensajeServidor {
     }
 }
 
-/// Aprueba con una contraseña de sudo comprobada y devuelve el `peticion_id` de
-/// la resolución. La contraseña queda en la memoria de Servicios.
+/// Aprueba con una contraseña de sudo escrita, que el servidor acepta, y
+/// devuelve el `peticion_id` de la resolución. La contraseña queda en la
+/// memoria de Servicios.
 fn aprobar_con_sudo(prueba: &mut Prueba, id: u64, host: i64) -> u64 {
     prueba.abrir(id, orden(id, host, "sudo -- id", NecesidadSudo::ConClave));
     prueba.escribir(&clave_de_prueba());
-    prueba.tecla(KeyCode::Enter);
-    let comprobadas = comprobaciones(&prueba.drenar());
-    prueba.servidor(sudo_ok(comprobadas[0].0));
-    assert!(prueba.app.servicios.memoria_sudo.contains_key(&host));
     prueba.ctrl_k();
     let resueltas = resoluciones(&prueba.drenar());
     assert_eq!(resueltas.len(), 1);
@@ -3009,6 +3124,7 @@ fn aprobar_con_sudo(prueba: &mut Prueba, id: u64, host: i64) -> u64 {
     );
     let espera = resueltas[0].peticion_id;
     prueba.servidor(aprobada(espera, id));
+    assert!(prueba.app.servicios.memoria_sudo.contains_key(&host));
     espera
 }
 
@@ -3059,13 +3175,17 @@ fn si_la_resolucion_vuelve_denegada_por_el_host_tambien_se_olvida() {
     let mut prueba = Prueba::nueva(80, 24);
     let host = prueba.host_id("web-01");
     let id = agente(93);
+    prueba.app.servicios.memoria_sudo.insert(
+        host,
+        MemoriaSudo {
+            contrasena: Zeroizing::new(clave_de_prueba()),
+            ultimo_uso: Instant::now(),
+        },
+    );
     prueba.abrir(id, orden(id, host, "sudo -- id", NecesidadSudo::ConClave));
-    prueba.escribir(&clave_de_prueba());
-    prueba.tecla(KeyCode::Enter);
-    let comprobadas = comprobaciones(&prueba.drenar());
-    prueba.servidor(sudo_ok(comprobadas[0].0));
     prueba.ctrl_k();
     let resuelta = resoluciones(&prueba.drenar()).remove(0);
+    assert!(resuelta.sudo.is_some());
     prueba.servidor(MensajeServidor::PeticionAgenteResuelta {
         peticion_id: resuelta.peticion_id,
         peticion: id,
@@ -3075,6 +3195,10 @@ fn si_la_resolucion_vuelve_denegada_por_el_host_tambien_se_olvida() {
             mensaje: None,
         },
     });
+    assert!(
+        prueba.aprobacion().is_none(),
+        "una fallida cierra el diálogo"
+    );
     assert!(!prueba.app.servicios.memoria_sudo.contains_key(&host));
 }
 
@@ -3474,11 +3598,11 @@ fn el_dialogo_obsoleto_se_cierra_con_intro_y_con_esc_sin_mas_efecto() {
     }
 }
 
-/// La contraseña que ya se mandó a comprobar y vuelve cuando el diálogo es
-/// obsoleto (con `Ctrl+K` pulsado: «aprobar al comprobar») no aprueba nada, no
-/// se guarda en la memoria de Servicios ni abre la deliberación.
+/// La aprobación con la contraseña escrita ya salió cuando la petición
+/// desaparece de la lista: el diálogo espera la respuesta (no aprueba otra
+/// vez) y, si no llegó a correr, la contraseña no se guarda en la memoria.
 #[test]
-fn una_comprobacion_de_sudo_en_vuelo_no_aprueba_si_la_peticion_ya_no_esta() {
+fn una_aprobacion_con_clave_que_no_llega_a_correr_no_guarda_la_clave() {
     let mut prueba = Prueba::nueva(80, 24);
     let (hash, modo) = vista_agentes_con_modo(&mut prueba);
     let host = prueba.host_id("web-01");
@@ -3489,24 +3613,26 @@ fn una_comprobacion_de_sudo_en_vuelo_no_aprueba_si_la_peticion_ya_no_esta() {
     let clave = clave_de_prueba();
     prueba.escribir(&clave);
     prueba.ctrl_k();
-    let comprobadas = comprobaciones(&prueba.drenar());
-    assert_eq!(comprobadas.len(), 1, "se mandó a comprobar");
-    // La petición desaparece con la comprobación en vuelo.
+    let resueltas = resoluciones(&prueba.drenar());
+    assert_eq!(resueltas.len(), 1, "se aprobó una vez");
+    // La petición desaparece con la aprobación en vuelo: el diálogo espera.
     prueba.servidor(lista(vec![]));
-    assert!(prueba.aprobacion().is_some_and(|d| d.obsoleta.is_some()));
-    prueba.servidor(sudo_ok(comprobadas[0].0));
-    assert!(
-        resoluciones(&prueba.drenar()).is_empty(),
-        "aprobó una petición que ya no está"
-    );
+    assert_eq!(prueba.fase(), Some(FaseAprobacion::Aprobando));
+    prueba.servidor(MensajeServidor::PeticionAgenteResuelta {
+        peticion_id: resueltas[0].peticion_id,
+        peticion: id,
+        resolucion: ResolucionAgente {
+            estado: EstadoPeticion::Cancelada,
+            codigo: None,
+            mensaje: None,
+        },
+    });
+    assert!(prueba.aprobacion().is_none());
     assert!(
         prueba.app.servicios.memoria_sudo.is_empty(),
-        "la contraseña no se guarda para una petición que ya no vale"
+        "la contraseña no se guarda para una petición que no corrió"
     );
-    assert!(prueba.aprobacion().is_some_and(|d| d.obsoleta.is_some()));
-    prueba.tecla(KeyCode::Esc);
-    assert!(prueba.aprobacion().is_none());
-    nada_cambio(&mut prueba, &hash, modo, "comprobación en vuelo");
+    nada_cambio(&mut prueba, &hash, modo, "aprobación en vuelo");
 }
 
 /// Lo mismo con el motivo del rechazo: `x`, el motivo a medias y el agente la
@@ -3766,18 +3892,20 @@ fn con_la_contrasena_a_medias_las_flechas_son_del_campo_y_tab_las_devuelve() {
     prueba.tecla(KeyCode::Tab);
     prueba.tecla(KeyCode::Right);
     assert!(prueba.aprobacion().unwrap().hasta_fin);
-    // La contraseña se comprueba antes de aprobar, con el permiso elegido.
+    // La contraseña va dentro de la aprobación, con el permiso elegido.
     prueba.ctrl_k();
-    let comprobacion = comprobaciones(&prueba.drenar());
-    assert_eq!(comprobacion.len(), 1);
-    prueba.servidor(sudo_ok(comprobacion[0].0));
     let enviados = prueba.drenar();
+    assert!(comprobaciones(&enviados).is_empty());
     assert_eq!(hasta_fin_enviado(&enviados), vec![true]);
+    let resuelta = resoluciones(&enviados).remove(0);
     assert_eq!(
-        resoluciones(&enviados)[0].sudo.as_deref(),
+        resuelta.sudo.as_deref(),
         Some("a b"),
         "la contraseña va dentro de la resolución"
     );
+    // Con «hasta que acabe la ventana» la guarda el servidor: la ventana no.
+    prueba.servidor(aprobada(resuelta.peticion_id, id));
+    assert!(!prueba.app.servicios.memoria_sudo.contains_key(&host));
 }
 
 fn aviso_bashrc() -> AvisoArranque {
@@ -3909,4 +4037,116 @@ fn una_accion_sin_orden_con_el_arranque_cambiado_lleva_el_aviso_como_lo_que_se_a
     assert!(texto.contains("no tiene foto de antes"), "{texto}");
     prueba.ctrl_k();
     assert_eq!(resoluciones(&prueba.drenar()).len(), 1);
+}
+
+/// Regresión (hallazgos 19 y 31 de la revisión del Sprint 2 de la 18b): con
+/// dos ventanas, la aprobación de la otra hace que el servidor vea más cambios
+/// en el arranque y guarde otro aviso; esta seguía con el de antes y su
+/// `Ctrl+K` aprobaba contra un aviso que aquí nadie había visto. Ahora, si la
+/// lista trae otro aviso para la petición abierta, el diálogo queda obsoleto
+/// («el arranque cambió»), se escriba en él o no, y `Ctrl+K` no aprueba.
+#[test]
+fn si_la_lista_trae_otro_aviso_del_arranque_el_dialogo_queda_obsoleto_y_no_aprueba() {
+    for (n, necesidad) in [(88, NecesidadSudo::SinClave), (89, NecesidadSudo::ConClave)] {
+        let mut prueba = Prueba::nueva(100, 30);
+        let host = prueba.host_id("web-01");
+        let id = agente(n);
+        let detalle = sudo_libre(id, host, necesidad);
+        prueba.abrir(id, detalle.clone());
+        if necesidad == NecesidadSudo::ConClave {
+            prueba.escribir("a-medias");
+        }
+        // La lista con la misma petición y el mismo aviso no cambia nada.
+        prueba.servidor(lista(vec![info_de(&detalle, EstadoPeticion::Pendiente)]));
+        assert!(
+            prueba.aprobacion().unwrap().obsoleta.is_none(),
+            "{necesidad:?}"
+        );
+        // Otra ventana aprobó y el servidor vio cambiar ~/.bashrc.
+        let mut con_aviso = detalle.clone();
+        con_aviso.aviso_arranque = Some(aviso_bashrc());
+        prueba.servidor(lista(vec![info_de(&con_aviso, EstadoPeticion::Pendiente)]));
+        let dialogo = prueba.aprobacion().expect("el diálogo sigue abierto");
+        assert!(dialogo.obsoleta.is_some(), "{necesidad:?}");
+        assert!(dialogo.arranque_cambiado, "{necesidad:?}");
+        assert!(dialogo.sudo.campo.esta_vacio(), "{necesidad:?}");
+        let texto = prueba.texto();
+        assert!(texto.contains("EL ARRANQUE CAMBIÓ"), "{texto}");
+        assert!(!texto.contains("YA NO PENDIENTE"), "{texto}");
+        assert!(texto.contains("vuelve a"), "{texto}");
+        assert!(prueba.mensaje().contains("cambió"), "{}", prueba.mensaje());
+        // Ni Ctrl+K ni ninguna otra tecla aprueba: Ctrl+K lo cierra sin más.
+        prueba.escribir("clave");
+        prueba.ctrl_k();
+        assert!(prueba.aprobacion().is_none(), "{necesidad:?}");
+        assert!(resoluciones(&prueba.drenar()).is_empty(), "{necesidad:?}");
+        // Abierta otra vez, enseña el aviso nuevo y no está obsoleta.
+        prueba.abrir(id, con_aviso);
+        let dialogo = prueba.aprobacion().expect("abierta otra vez");
+        assert!(dialogo.obsoleta.is_none(), "{necesidad:?}");
+        assert!(
+            prueba.texto().contains("cambió ~/.bashrc"),
+            "{}",
+            prueba.texto()
+        );
+    }
+}
+
+/// Lo mismo si el aviso cambió mientras la aprobación esperaba respuesta y
+/// sudo rechazó la contraseña: al volver a la revisión, `Ctrl+K` mira la
+/// última lista y no aprueba contra el aviso de antes.
+#[test]
+fn si_el_aviso_cambia_mientras_aprueba_el_siguiente_ctrl_k_no_aprueba() {
+    let mut prueba = Prueba::nueva(100, 30);
+    let host = prueba.host_id("web-01");
+    let id = agente(90);
+    let detalle = sudo_libre(id, host, NecesidadSudo::ConClave);
+    prueba.abrir(id, detalle.clone());
+    prueba.escribir("incorrecta");
+    prueba.ctrl_k();
+    let espera = resoluciones(&prueba.drenar())[0].peticion_id;
+    // Mientras espera, la lista trae otro aviso: lo que ya salió no se toca.
+    let mut con_aviso = detalle;
+    con_aviso.aviso_arranque = Some(aviso_bashrc());
+    prueba.servidor(lista(vec![info_de(&con_aviso, EstadoPeticion::Pendiente)]));
+    assert_eq!(prueba.fase(), Some(FaseAprobacion::Aprobando));
+    // sudo no aceptó la contraseña: vuelve a la revisión para escribirla.
+    prueba.servidor(sudo_no_vale(espera, id));
+    assert_eq!(prueba.fase(), Some(FaseAprobacion::Revisando));
+    prueba.escribir(&clave_de_prueba());
+    prueba.ctrl_k();
+    assert!(resoluciones(&prueba.drenar()).is_empty());
+    let dialogo = prueba.aprobacion().expect("sigue abierto");
+    assert!(dialogo.arranque_cambiado);
+    assert!(dialogo.sudo.campo.esta_vacio());
+}
+
+/// Una respuesta pendiente que no es de la contraseña (el servidor vio cambiar
+/// el arranque al aprobar) cierra el diálogo y lo dice, como siempre: la
+/// petición se vuelve a abrir con el aviso.
+#[test]
+fn una_respuesta_pendiente_sin_necesita_sudo_cierra_y_dice_el_mensaje() {
+    let mut prueba = Prueba::nueva(100, 30);
+    let host = prueba.host_id("web-01");
+    let id = agente(91);
+    prueba.abrir(id, sudo_libre(id, host, NecesidadSudo::ConClave));
+    prueba.escribir(&clave_de_prueba());
+    prueba.ctrl_k();
+    let espera = resoluciones(&prueba.drenar())[0].peticion_id;
+    prueba.servidor(MensajeServidor::PeticionAgenteResuelta {
+        peticion_id: espera,
+        peticion: id,
+        resolucion: ResolucionAgente {
+            estado: EstadoPeticion::Pendiente,
+            codigo: None,
+            mensaje: Some("el arranque de web-01 cambió: vuelve a abrirla".to_string()),
+        },
+    });
+    assert!(prueba.aprobacion().is_none());
+    assert!(
+        prueba.mensaje().contains("el arranque de web-01 cambió"),
+        "{}",
+        prueba.mensaje()
+    );
+    assert!(prueba.app.servicios.memoria_sudo.is_empty());
 }

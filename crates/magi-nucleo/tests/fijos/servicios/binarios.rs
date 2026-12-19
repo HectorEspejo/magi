@@ -48,8 +48,11 @@
 //! (`MAGI_USUARIO`: `usuario1`, `usuario2`…), así que cada uno se porta distinto.
 //! Con `escenario`, el directorio de los falsos va también delante de
 //! `RUTA_SISTEMA` (`puerta_exec::fijar_ruta_sistema_de_pruebas`): ahí buscan
-//! `sudo`, `id`, `setpriv` y `python3` las subórdenes de la vía libre, y nunca
-//! llegan al `sudo` de verdad.
+//! `sudo`, `id`, `setpriv`, `python3` y `getent` las subórdenes de la vía
+//! libre, y nunca llegan al `sudo` de verdad. El `getent` falso
+//! (`falsos/getent`, entre los de [`BinariosFalsos::nuevos`]) da como hogar de
+//! passwd el HOME del host de prueba (o el de `passwd_hogar`): la foto nunca
+//! mira el hogar de verdad de quien corre las pruebas.
 
 #![allow(dead_code)]
 
@@ -69,13 +72,16 @@ impl BinariosFalsos {
     /// para los valores por defecto de las pruebas.
     pub fn nuevos() -> Self {
         let binarios = Self::vacios();
-        let guiones: [(&str, &str); 6] = [
+        let guiones: [(&str, &str); 7] = [
             ("systemctl", include_str!("falsos/systemctl")),
             ("journalctl", include_str!("falsos/journalctl")),
             ("docker", include_str!("falsos/motor")),
             ("podman", include_str!("falsos/motor")),
             ("sudo", include_str!("falsos/sudo")),
             ("nginx", include_str!("falsos/nginx")),
+            // La foto de la vía libre saca el hogar de passwd (Fase 18b): con
+            // este, el del host de prueba (su HOME), nunca el de verdad.
+            ("getent", include_str!("falsos/getent")),
         ];
         for (nombre, guion) in guiones {
             binarios.instalar_guion(nombre, guion);

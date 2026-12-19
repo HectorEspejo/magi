@@ -18,10 +18,10 @@ source: tests/redimensionado/arnes.rs
 ││  contraseña rechazada (intento 1 de 3)                                     ││
 ││  Pedida hace 1 min · caduca en 9 min                                       ││
 ││  Ctrl+K aprobar   x rechazar con motivo   ↑↓ PgUp PgDn desplazar           ││
-││  ↵ comprobar   Esc más tarde                                               ││
+││  Tab salir   Esc más tarde                                                 ││
 ││                                                                            ││
 │└────────────────────────────────────────────────────────────────────────────┘│
 │                                                                              │
 │                                                                              │
 └──────────────────────────────────────────────────────────────────────────────┘
- ↵ ssh  r sondear  ⇥ detalle  R todos  a auto  e editar  / filtrar  ? más
+ ✕ claude en web-01: la contraseña de sudo no vale en ese host: escríbela otra …

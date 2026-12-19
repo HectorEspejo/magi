@@ -17,10 +17,12 @@ use std::time::Instant;
 use crossterm::event::{KeyCode, KeyModifiers};
 
 use magi::agentes::foto::{Aspectos, CambioFoto, ClaseCambio, Grupo};
+use magi::agentes::peticiones::MENSAJE_SUDO_NO_VALE;
+use magi::agentes::protocolo::{CodigoError, EstadoPeticion};
 use magi::app::Dialogo;
 use magi::protocolo::{
-    AvisoArranque, ComprobacionSudo, DetallePeticionAgente, MensajeCliente, MensajeServidor,
-    NecesidadSudo, PlanDeliberacionAgente, RANGO_AGENTES,
+    AvisoArranque, DetallePeticionAgente, MensajeCliente, MensajeServidor, NecesidadSudo,
+    PlanDeliberacionAgente, ResolucionAgente, RANGO_AGENTES,
 };
 
 use crate::arnes::{self, AppPrueba};
@@ -275,45 +277,36 @@ fn instantaneas_de_la_orden_con_la_clave_de_sudo() {
     });
 }
 
+/// La contraseña que sudo rechazó al aprobar (el servidor deja la petición
+/// pendiente con `necesita_sudo`): el diálogo vuelve a pedirla con el error.
+/// Desde las correcciones del Sprint 2 de la 18b ya no hay «comprobada»: la
+/// ventana no la comprueba aparte.
 #[test]
 fn instantaneas_de_la_clave_rechazada() {
     por_tamano("sudo_rechazada", |cols, filas| {
         let mut prueba = con_detalle(cols, filas, orden(NecesidadSudo::ConClave));
         escribir(&mut prueba, &clave());
-        prueba.tecla(KeyCode::Enter);
-        let espera = prueba
+        ctrl_k(&mut prueba);
+        let (espera, peticion) = prueba
             .enviados()
             .into_iter()
             .find_map(|mensaje| match mensaje {
-                MensajeCliente::ComprobarSudo { peticion_id, .. } => Some(peticion_id),
+                MensajeCliente::ResolverPeticionAgente {
+                    peticion_id,
+                    peticion,
+                    ..
+                } => Some((peticion_id, peticion)),
                 _ => None,
             })
-            .expect("pidió comprobar la clave");
-        prueba.servidor(MensajeServidor::SudoComprobado {
+            .expect("aprobó con la clave");
+        prueba.servidor(MensajeServidor::PeticionAgenteResuelta {
             peticion_id: espera,
-            resultado: ComprobacionSudo::Rechazada,
-        });
-        prueba
-    });
-}
-
-#[test]
-fn instantaneas_de_la_clave_comprobada() {
-    por_tamano("sudo_comprobada", |cols, filas| {
-        let mut prueba = con_detalle(cols, filas, orden(NecesidadSudo::ConClave));
-        escribir(&mut prueba, &clave());
-        prueba.tecla(KeyCode::Enter);
-        let espera = prueba
-            .enviados()
-            .into_iter()
-            .find_map(|mensaje| match mensaje {
-                MensajeCliente::ComprobarSudo { peticion_id, .. } => Some(peticion_id),
-                _ => None,
-            })
-            .expect("pidió comprobar la clave");
-        prueba.servidor(MensajeServidor::SudoComprobado {
-            peticion_id: espera,
-            resultado: ComprobacionSudo::Ok,
+            peticion,
+            resolucion: ResolucionAgente {
+                estado: EstadoPeticion::Pendiente,
+                codigo: Some(CodigoError::NecesitaSudo),
+                mensaje: Some(MENSAJE_SUDO_NO_VALE.to_string()),
+            },
         });
         prueba
     });

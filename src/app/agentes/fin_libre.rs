@@ -4,13 +4,18 @@
 //!
 //! - **Cuándo sale.** Fuera de la Sesión, sobre la vista, en cuanto no hay
 //!   nada abierto encima (un diálogo, quizá a medio escribir, la paleta, la
-//!   ayuda o una deliberación): nunca tapa lo que se está usando ni le quita
-//!   teclas, y mientras espera lo dice la barra. De uno en uno: el siguiente,
-//!   al cerrar este. En la Sesión no se abre solo (T164): espera, la barra lo
-//!   dice («vía libre acabada en web-01 · ⚠ 2 cambios · ^] a») y sale en
-//!   cuanto la ventana deja la Sesión. Como llega sin que nadie lo pida,
-//!   durante [`GUARDA_AL_SALIR`] desde que se ve no hace caso de `↵` ni de `r`:
-//!   un `↵` tecleado para otra cosa no abre Archivos. `Esc` y las flechas
+//!   ayuda, una deliberación, una pregunta de Archivos) ni se escribe en un
+//!   campo de la vista (un filtro en línea, la ficha: `App::escribiendo_texto`):
+//!   nunca tapa lo que se está usando ni le quita teclas, y mientras espera lo
+//!   dice la barra. De uno en uno: el siguiente, al cerrar este. En la Sesión
+//!   no se abre solo (T164): espera, la barra lo dice («vía libre acabada en
+//!   web-01 · ⚠ 2 cambios · ^] a») y sale en cuanto la ventana deja la Sesión;
+//!   si ya estaba abierto y la ventana pasa a la Sesión por cualquier camino
+//!   (una pestaña que llega sola, `F3`, la paleta), vuelve a la espera, el
+//!   primero. Como llega sin que nadie lo pida, durante [`GUARDA_AL_SALIR`]
+//!   desde que se ve no hace caso de `↵`, `r`, `Esc` ni `q`: lo que se
+//!   tecleaba para otra cosa (un `↵`, el `Esc` que cerraba un diálogo, la `q`
+//!   de un filtro) no abre Archivos ni lo cierra sin verlo. Las flechas
 //!   siempre valen.
 //! - **Las filas.** Cada host es una cabecera (lo que hizo y lo que se
 //!   comprobó) seguida de sus rutas escritas, acciones, snippets, cambios de la
@@ -39,9 +44,10 @@ use crate::ui::Vista;
 use super::{texto_de_fuera, DialogoAgentes, PedidoLibre};
 use crate::app::{App, Dialogo};
 
-/// Cuánto no hace caso de `↵` ni de `r` el resumen desde que se ve (también al
-/// salir de debajo de otro diálogo): lo que un `↵` tecleado para otra cosa
-/// tarda en dejar de ser «justo antes» (como la fila de teclas de Termux).
+/// Cuánto no hace caso de `↵`, `r`, `Esc` ni `q` el resumen desde que se ve
+/// (también al salir de debajo de otro diálogo): lo que una tecla tecleada
+/// para otra cosa tarda en dejar de ser «justo antes» (como la fila de teclas
+/// de Termux).
 pub const GUARDA_AL_SALIR: Duration = Duration::from_millis(500);
 
 /// Lo que se espera la respuesta de un `r` (el servidor la da con su foto de
@@ -340,7 +346,7 @@ pub struct VistaFin {
     /// Hosts con una comprobación pedida con `r` y sin respuesta todavía, con
     /// cuándo se pidió (vale [`PLAZO_REINTENTO`]).
     pub reintentando: HashMap<i64, Instant>,
-    /// Hasta cuándo no se hace caso de `↵` ni de `r` (salió solo).
+    /// Hasta cuándo no se hace caso de `↵`, `r`, `Esc` ni `q` (salió solo).
     pub ignorar_hasta: Option<Instant>,
 }
 
@@ -358,8 +364,8 @@ impl VistaFin {
         }
     }
 
-    /// Se acaba de ver (o vuelve a verse): desde `ahora`, un rato sin `↵` ni
-    /// `r`.
+    /// Se acaba de ver (o vuelve a verse): desde `ahora`, un rato sin `↵`,
+    /// `r`, `Esc` ni `q`.
     pub fn visto_en(&mut self, ahora: Instant) {
         self.ignorar_hasta = Some(ahora + GUARDA_AL_SALIR);
     }
@@ -452,6 +458,10 @@ impl VistaFin {
         let ultima = self.filas.len().saturating_sub(1);
         let ignorando = self.ignorar_hasta.is_some_and(|hasta| ahora < hasta);
         match tecla.code {
+            // Recién salido, cerrar tampoco vale: el `Esc` o la `q` eran para
+            // lo que había debajo y el resumen se iría sin verlo.
+            KeyCode::Esc if ignorando => AccionFin::Nada,
+            KeyCode::Char('q') if !control && ignorando => AccionFin::Nada,
             KeyCode::Esc => AccionFin::Cerrar,
             KeyCode::Char('q') if !control => AccionFin::Cerrar,
             KeyCode::Up | KeyCode::Char('k') if !control => {
@@ -624,23 +634,32 @@ impl App {
     }
 
     /// ¿Hay algo abierto encima de la vista que un resumen taparía (y cuyas
-    /// teclas se llevaría)?
+    /// teclas se llevaría)? También un campo de la vista en el que se escribe
+    /// y la pregunta de Archivos que espera un sí o un no.
     fn algo_abierto_encima(&self) -> bool {
         self.dialogo.is_some()
             || self.paleta.is_some()
             || self.ayuda
             || self.deliberacion.is_some()
             || self.servicios.dialogo.is_some()
+            || self.escribiendo_texto()
+            || (self.vista == Vista::Archivos
+                && self
+                    .archivos
+                    .as_ref()
+                    .is_some_and(|estado| estado.aviso.is_some()))
     }
 
     /// Saca el primer resumen que espera, si se puede: nunca en la Sesión
     /// (T164; allí lo dice la barra), ni en la vista de la que espera salir,
-    /// ni encima de algo abierto. Los demás, al cerrar este.
+    /// ni encima de algo abierto. Los demás, al cerrar este. En la Sesión,
+    /// además, los que estaban abiertos vuelven a la espera.
     pub(crate) fn mostrar_resumenes_pendientes(&mut self) {
-        if self.agentes.resumenes.pendientes.is_empty()
-            || self.vista == Vista::Sesion
-            || self.algo_abierto_encima()
-        {
+        if self.vista == Vista::Sesion {
+            self.devolver_fin_a_la_espera();
+            return;
+        }
+        if self.agentes.resumenes.pendientes.is_empty() || self.algo_abierto_encima() {
             return;
         }
         let vista_actual = self.vista;
@@ -663,8 +682,58 @@ impl App {
         self.sucio = true;
     }
 
+    /// La ventana pasó a la Sesión con un resumen abierto (arriba o debajo de
+    /// otro diálogo): no se queda pintado sobre el terminal ni se lleva sus
+    /// teclas (T164). Vuelve a la espera, el primero y en el orden en que se
+    /// veían, y la barra lo dice con la tecla que lleva fuera («^] a»).
+    fn devolver_fin_a_la_espera(&mut self) {
+        let es_fin = |dialogo: &Dialogo| matches!(dialogo, Dialogo::Agentes(agentes) if matches!(**agentes, DialogoAgentes::Fin(_)));
+        let arriba = self.dialogo.as_ref().is_some_and(es_fin);
+        if !arriba && !self.pila_dialogos.iter().any(es_fin) {
+            return;
+        }
+        // El de arriba primero; después los apilados, del más cercano al más
+        // hondo.
+        let mut devueltos: Vec<VistaFin> = Vec::new();
+        let sacar = |dialogo: Dialogo| match dialogo {
+            Dialogo::Agentes(agentes) => match *agentes {
+                DialogoAgentes::Fin(vista) => Some(vista),
+                _ => None,
+            },
+            _ => None,
+        };
+        if arriba {
+            devueltos.extend(self.dialogo.take().and_then(sacar));
+        }
+        let mut quedan = Vec::with_capacity(self.pila_dialogos.len());
+        let mut apilados = Vec::new();
+        for dialogo in std::mem::take(&mut self.pila_dialogos) {
+            if es_fin(&dialogo) {
+                apilados.extend(sacar(dialogo));
+            } else {
+                quedan.push(dialogo);
+            }
+        }
+        self.pila_dialogos = quedan;
+        devueltos.extend(apilados.into_iter().rev());
+        for vista in devueltos.into_iter().rev() {
+            self.agentes.resumenes.guardar(
+                ResumenPendiente {
+                    vista,
+                    fuera_de: None,
+                },
+                true,
+            );
+        }
+        if arriba {
+            // Vuelve lo que hubiera debajo (una pregunta de la propia sesión).
+            self.restaurar_dialogo_apilado();
+        }
+        self.sucio = true;
+    }
+
     /// Un resumen que sale de debajo de otro diálogo vuelve a verse: un rato
-    /// sin `↵` ni `r`.
+    /// sin `↵`, `r`, `Esc` ni `q`.
     pub(crate) fn fin_libre_visto_de_nuevo(&mut self) {
         if let Some(Dialogo::Agentes(agentes)) = self.dialogo.as_mut() {
             if let DialogoAgentes::Fin(vista) = agentes.as_mut() {
@@ -984,8 +1053,11 @@ mod pruebas {
         );
     }
 
+    /// Recién salido no hace caso de `↵`, `r`, `Esc` ni `q` (regresión del
+    /// hallazgo 26 de la revisión del Sprint 2: un `Esc` o una `q` tecleados
+    /// para otra cosa lo cerraban sin verlo); las flechas sí valen.
     #[test]
-    fn recien_salido_no_hace_caso_de_intro_ni_de_r_pero_si_de_esc() {
+    fn recien_salido_no_hace_caso_de_intro_r_esc_ni_q_pero_si_de_las_flechas() {
         let mut web = host(
             1,
             "web-01",
@@ -995,11 +1067,15 @@ mod pruebas {
         let mut vista = VistaFin::nueva(resumen(vec![web], 1));
         let ahora = Instant::now();
         vista.visto_en(ahora);
-        assert_eq!(
-            vista.manejar(&tecla(KeyCode::Char('r')), ahora, 5),
-            AccionFin::Nada
-        );
+        for codigo in [KeyCode::Char('r'), KeyCode::Esc, KeyCode::Char('q')] {
+            assert_eq!(
+                vista.manejar(&tecla(codigo), ahora, 5),
+                AccionFin::Nada,
+                "{codigo:?}"
+            );
+        }
         vista.manejar(&tecla(KeyCode::Down), ahora, 5);
+        assert_eq!(vista.cursor, 1, "las flechas valen");
         assert_eq!(
             vista.manejar(&tecla(KeyCode::Enter), ahora, 5),
             AccionFin::Nada
@@ -1009,10 +1085,13 @@ mod pruebas {
             vista.manejar(&tecla(KeyCode::Enter), despues, 5),
             AccionFin::Abrir { .. }
         ));
-        assert_eq!(
-            vista.manejar(&tecla(KeyCode::Esc), ahora, 5),
-            AccionFin::Cerrar
-        );
+        for codigo in [KeyCode::Esc, KeyCode::Char('q')] {
+            assert_eq!(
+                vista.manejar(&tecla(codigo), despues, 5),
+                AccionFin::Cerrar,
+                "{codigo:?}"
+            );
+        }
     }
 
     #[test]

@@ -10,6 +10,6 @@ source: tests/redimensionado/arnes.rs
 ││ antes hace falta la contraseña de  ││
 ││ sudo de web-01.                    ││
 ││ Clave sudo [ •••••••••••••••┃ ]    ││
-││ ↵ comprobar   Esc luego            ││
+││ ↵ deliberar   Esc luego            ││
 └└────────────────────────────────────┘┘
  ↵ ssh  r sondear  ⇥ detalle  ? más

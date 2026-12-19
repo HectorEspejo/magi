@@ -23,7 +23,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use magi::servidor::puerta_exec::{script_agentes_con_ruta_sistema, ARRANQUE_CON_ENTRADA};
+use magi::servidor::puerta_exec::{
+    script_agentes_con_ruta_sistema, ARRANQUE_CON_ENTRADA, MARCA_FIN_ORDEN,
+};
 use magi_nucleo::terminal::tmux::ARRANQUE;
 use sha2::{Digest as _, Sha256};
 
@@ -76,6 +78,9 @@ const ORDENES: &[&str] = &[
     "env",
     "sed",
     "touch",
+    "install",
+    "chmod",
+    "mv",
 ];
 
 /// Lo que nunca va en `minimo`: lo que sube privilegios de verdad.
@@ -238,7 +243,12 @@ fn sha256(bytes: &[u8]) -> String {
 const SUDO_FALSO: &str = r#"#!/bin/sh
 # sudo falso de las pruebas de caja de la vía libre (agentes_libre/script.rs).
 # - sudo_modo: sin_clave (por defecto), con_clave (la buena, en sudo_clave),
-#   no_permitido, roto (un fallo que no se entiende) o cuelga.
+#   no_permitido, roto (un fallo que no se entiende), cuelga, requiretty
+#   («sorry, you must have a tty»), pide_terminal («a terminal is required to
+#   read the password») o sudo_rs («interactive authentication is required»).
+# - sudo_nopasswd (con con_clave): las órdenes, separadas por espacios, que van
+#   sin contraseña (una regla NOPASSWD); «-v» la pide siempre (verifypw=all con
+#   otra regla sin NOPASSWD).
 # - llamadas: una línea por llamada, con sus argumentos.
 # - raiz: si existe, las rutas de root (/etc/sudoers*, /root/…, /var/…,
 #   /usr/lib/cron/…) se buscan bajo ella, y se quita de lo que se escribe.
@@ -269,19 +279,40 @@ case $modo in
         echo "sudo: algo que no se entiende" >&2
         exit 1
         ;;
+    requiretty)
+        echo "sudo: sorry, you must have a tty to run sudo" >&2
+        exit 1
+        ;;
+    pide_terminal)
+        echo "sudo: a terminal is required to read the password; either use the -S option to read from standard input or configure an askpass helper" >&2
+        exit 1
+        ;;
+    sudo_rs)
+        echo "sudo: interactive authentication is required" >&2
+        exit 1
+        ;;
     cuelga)
         exec sleep 60
         ;;
     con_clave)
-        if [ "$sin_pedir" = si ] || [ "$leer" = no ]; then
-            echo "sudo: a password is required" >&2
-            exit 1
+        hace_falta=si
+        if [ "$validar" = no ] && [ "$#" -gt 0 ]; then
+            # shellcheck disable=SC2013
+            for permitida in $(cat "$ESTADO/sudo_nopasswd" 2>/dev/null); do
+                [ "$permitida" = "$1" ] && hace_falta=no
+            done
         fi
-        IFS= read -r intento || intento=
-        if [ "$intento" != "$clave" ]; then
-            echo "Sorry, try again." >&2
-            echo "sudo: 1 incorrect password attempt" >&2
-            exit 1
+        if [ "$hace_falta" = si ]; then
+            if [ "$sin_pedir" = si ] || [ "$leer" = no ]; then
+                echo "sudo: a password is required" >&2
+                exit 1
+            fi
+            IFS= read -r intento || intento=
+            if [ "$intento" != "$clave" ]; then
+                echo "Sorry, try again." >&2
+                echo "sudo: 1 incorrect password attempt" >&2
+                exit 1
+            fi
         fi
         ;;
 esac
@@ -328,6 +359,17 @@ case "${1:-}" in
     -Gn) if [ -f "$ESTADO/id_grupos" ]; then cat "$ESTADO/id_grupos"; exit 0; fi ;;
 esac
 exec '@ID@' "$@"
+"#;
+
+/// El `getent` falso (en `RUTA_SISTEMA`): `getent passwd <uid>` da una línea con
+/// el hogar de `passwd_hogar` o, si no está, el HOME del entorno (como un host
+/// cuyo HOME es el de passwd). Así la foto nunca mira el hogar de verdad de
+/// quien corre las pruebas.
+const GETENT_FALSO: &str = r#"#!/bin/sh
+ESTADO='@ESTADO@'
+[ "${1:-}" = passwd ] && [ -n "${2:-}" ] || exit 2
+hogar=$(cat "$ESTADO/passwd_hogar" 2>/dev/null) || hogar=$HOME
+printf 'usuario:x:%s:%s:Usuario:%s:/bin/sh\n' "$2" "$2" "$hogar"
 "#;
 
 /// Un `id` del usuario que dice que es root (no debe creérselo nadie: las
@@ -514,6 +556,7 @@ impl Banco {
         }
         banco.instalar(&banco.sistema, "crontab", CRONTAB_FALSO);
         banco.instalar(&banco.sistema, "atq", ATQ_FALSO);
+        banco.instalar(&banco.sistema, "getent", GETENT_FALSO);
         banco
     }
 
@@ -553,9 +596,31 @@ impl Banco {
         self.correr_con_ruta(shell, argumentos, &self.ruta_sistema())
     }
 
+    /// `ejecutar_libre <plazo> <bloqueo> <orden>` va como la manda MAGI: con
+    /// `ARRANQUE_CON_ENTRADA` y la orden por la entrada estándar, detrás del
+    /// script y hasta [`MARCA_FIN_ORDEN`] (sin la orden, sin nada detrás).
     fn correr_con_ruta(&self, shell: &Shell, argumentos: &[&str], ruta_sistema: &str) -> Salida {
         let script = script_agentes_con_ruta_sistema(ruta_sistema);
+        if argumentos.first() == Some(&"ejecutar_libre") {
+            let (cabeza, orden) = argumentos.split_at(argumentos.len().min(3));
+            let mut entrada = script;
+            if let Some(orden) = orden.first() {
+                entrada.push_str(orden);
+                entrada.push('\n');
+                entrada.push_str(MARCA_FIN_ORDEN);
+                entrada.push('\n');
+            }
+            return self.ejecutar(shell, ARRANQUE_CON_ENTRADA, cabeza, entrada, None);
+        }
         self.ejecutar(shell, ARRANQUE, argumentos, script, None)
+    }
+
+    /// `ejecutar_libre` con lo que se quiera tras el script (la orden sin su
+    /// marca, dos órdenes…), como lo dejaría un canal cortado o un cliente roto.
+    fn correr_libre_con_entrada(&self, shell: &Shell, argumentos: &[&str], resto: &str) -> Salida {
+        let mut entrada = script_agentes_con_ruta_sistema(&self.ruta_sistema());
+        entrada.push_str(resto);
+        self.ejecutar(shell, ARRANQUE_CON_ENTRADA, argumentos, entrada, None)
     }
 
     /// Con `ARRANQUE_CON_ENTRADA` y, solo tras `MAGI-LISTO`, la contraseña (una
@@ -1019,7 +1084,15 @@ fn preparar_libre_ve_root_los_grupos_y_cada_respuesta_de_sudo() {
                 ("sin_clave", "sin_clave"),
                 ("con_clave", "con_clave"),
                 ("no_permitido", "no_permitido"),
-                ("roto", "con_clave"),
+                // Lo que pide contraseña, también con los textos de sudo-rs y
+                // el de «-n» sin terminal.
+                ("pide_terminal", "con_clave"),
+                ("sudo_rs", "con_clave"),
+                // [9]: requiretty no dice si pediría contraseña con una
+                // terminal, y un fallo que no se entiende tampoco: ninguno de
+                // los dos es «pide contraseña».
+                ("requiretty", "necesita_tty"),
+                ("roto", "desconocido"),
             ] {
                 banco.marcar("sudo_modo", modo);
                 assert_eq!(
@@ -1262,6 +1335,13 @@ fn foto_mira_la_lista_fija_con_la_gramatica_del_contrato() {
             'B',
             ".config/fish/config.fish",
         );
+        // El HOME del entorno es el de passwd (el getent falso da el mismo).
+        let marca = entrada("@home");
+        assert_eq!(
+            (marca.grupo, marca.tipo, marca.tamano, marca.sha),
+            ('B', 'c', Some(5), Some(sha256(b"igual"))),
+            "{contexto}"
+        );
         // C: el crontab (su SHA-256, nunca su contenido), atq (vacío) y dos
         // niveles de ~/.config/systemd/user.
         let crontab = entrada("@crontab");
@@ -1334,8 +1414,10 @@ fn foto_con_mas_de_400_entradas_cuenta_las_demas_sin_mirar() {
         assert_eq!(salida.codigo, Some(0), "{}", salida.stderr);
         let foto = leer_foto(&salida.stdout, "BD");
         assert_eq!(foto.entradas.len(), 400, "{}", shell.nombre);
-        // ~/bin y 399 de sus ficheros; el resto de ~/bin y todo D, sin mirar.
-        assert_eq!(foto.sin_mirar[&'B'], 51, "{}", shell.nombre);
+        // @home, ~/bin y 398 de sus ficheros; el resto de ~/bin y todo D, sin
+        // mirar.
+        assert!(foto.entradas.contains_key("@home"), "{}", shell.nombre);
+        assert_eq!(foto.sin_mirar[&'B'], 52, "{}", shell.nombre);
         assert!(foto.sin_mirar[&'D'] > 0, "{}", shell.nombre);
         assert!(foto.entradas.values().all(|entrada| entrada.grupo == 'B'));
     }
@@ -1936,7 +2018,6 @@ fn ejecutar_libre_valida_sus_argumentos() {
             vec!["ejecutar_libre", "10", "otro", "true"],
             vec!["ejecutar_libre", "10", "no", ""],
             vec!["ejecutar_libre", "10", "no", &larga],
-            vec!["ejecutar_libre", "10", "no"],
         ] {
             let salida = banco.correr(&shell, &argumentos);
             assert_eq!(
@@ -1947,10 +2028,394 @@ fn ejecutar_libre_valida_sus_argumentos() {
                 &argumentos[..3.min(argumentos.len())]
             );
         }
+        // La orden ya no va en la línea de órdenes: un argumento de más no vale.
+        let salida = banco.correr_libre_con_entrada(
+            &shell,
+            &["ejecutar_libre", "10", "no", "true"],
+            &format!("true\n{MARCA_FIN_ORDEN}\n"),
+        );
+        assert_eq!(
+            salida.codigo,
+            Some(64),
+            "{}: argumento de más",
+            shell.nombre
+        );
+        // Sin la orden por la entrada (ni su marca): 70, como un script que no
+        // llegó entero.
+        let salida = banco.correr(&shell, &["ejecutar_libre", "10", "no"]);
+        assert_eq!(salida.codigo, Some(70), "{}", shell.nombre);
         // 1200 s es el máximo (los snippets llegan a 19 min).
         let salida = banco.correr(&shell, &["ejecutar_libre", "1200", "no", "echo ok"]);
         assert_eq!(salida.texto(), "ok\n", "{}", shell.nombre);
     }
+}
+
+/// [8] La orden libre llega por la entrada estándar, detrás del script, byte a
+/// byte (comillas, barras, `\'`, saltos y la última línea sin salto), y sin su
+/// marca no se ejecuta nada (70).
+#[test]
+fn ejecutar_libre_lee_la_orden_entera_por_la_entrada_y_sin_su_marca_no_ejecuta_nada() {
+    let banco = Banco::nuevo();
+    let texto = "comillas ' y \" y \\' y \\\\ y $HOME y `id` y ;# y '\\'';sudo -n id -u;#";
+    let orden = format!("cat <<'MAGI_EOF'\n{texto}\nMAGI_EOF\nprintf 'sin salto'");
+    let marca = banco.estado.join("ejecutada");
+    for shell in shells("ejecutar_libre_lee_la_orden_entera_por_la_entrada") {
+        let salida = banco.correr(&shell, &["ejecutar_libre", "20", "no", &orden]);
+        assert_eq!(
+            (salida.codigo, salida.texto()),
+            (Some(0), format!("{texto}\nsin salto")),
+            "{}: {}",
+            shell.nombre,
+            salida.stderr
+        );
+        // Una orden que acaba en salto de línea lo conserva.
+        let salida = banco.correr(&shell, &["ejecutar_libre", "20", "no", "printf 'a\\n'\n"]);
+        assert_eq!(salida.texto(), "a\n", "{}", shell.nombre);
+        // Sin la marca (un canal cortado a medias): 70 y nada ejecutado.
+        let tocar = format!("touch '{}'\n", marca.display());
+        let salida =
+            banco.correr_libre_con_entrada(&shell, &["ejecutar_libre", "20", "no"], &tocar);
+        assert_eq!(
+            salida.codigo,
+            Some(70),
+            "{}: {}",
+            shell.nombre,
+            salida.stderr
+        );
+        // Ni con la orden a medias, sin su último salto.
+        let salida = banco.correr_libre_con_entrada(
+            &shell,
+            &["ejecutar_libre", "20", "no"],
+            tocar.trim_end(),
+        );
+        assert_eq!(salida.codigo, Some(70), "{}", shell.nombre);
+        assert!(!marca.exists(), "{}: se ejecutó sin la marca", shell.nombre);
+    }
+}
+
+/// Un `timeout`, `mktemp`, `ps`, `sleep` y `cat` del usuario que apuntan si
+/// alguien los llama.
+const ORDEN_TRAMPA: &str =
+    "#!/bin/sh\nprintf '%s %s\\n' \"${0##*/}\" \"$*\" >>'@ESTADO@/trampa_ordenes'\nexit 1\n";
+
+/// [11] Con la vía libre, nada de lo que el script lanza por su cuenta sale del
+/// PATH del usuario (un `timeout` falso en ~/.local/bin correría sin la bandera
+/// *no new privileges*): solo la orden, ya dentro del bloqueo, tiene ese PATH.
+#[test]
+fn ejecutar_libre_no_lanza_nada_del_path_del_usuario_fuera_de_la_orden() {
+    let prueba = "ejecutar_libre_no_lanza_nada_del_path_del_usuario_fuera_de_la_orden";
+    if !hay_bloqueos(prueba) {
+        return;
+    }
+    for banco in [Banco::nuevo(), Banco::sin(&["timeout"])] {
+        for orden in ["timeout", "mktemp", "ps", "sleep", "cat"] {
+            banco.instalar(&banco.usuario, orden, ORDEN_TRAMPA);
+        }
+        for shell in shells(prueba) {
+            for bloqueo in ["setpriv", "python3", "no"] {
+                let salida = banco.correr(
+                    &shell,
+                    &["ejecutar_libre", "20", bloqueo, "printf '%s\\n' \"$PATH\""],
+                );
+                assert_eq!(
+                    (salida.codigo, salida.texto()),
+                    (Some(0), format!("{}\n", banco.path())),
+                    "{}: {bloqueo}: {}",
+                    shell.nombre,
+                    salida.stderr
+                );
+                assert_eq!(
+                    banco.leer_estado("trampa_ordenes"),
+                    "",
+                    "{}: {bloqueo}: el script lanzó algo del PATH del usuario",
+                    shell.nombre
+                );
+            }
+        }
+    }
+}
+
+/// [17] Sin contraseña, ni `sudo_validar` ni `escribir` llaman a `sudo -S` con
+/// la entrada vacía (PAM y faillock lo contarían como un intento fallido): van
+/// con `sudo -n`. Con una regla NOPASSWD para las órdenes y `-v` que pide
+/// contraseña (verifypw=all con otra regla), `escribir` funciona sin ella.
+#[test]
+fn sin_contrasena_las_subordenes_con_sudo_nunca_usan_sudo_s() {
+    if es_root() {
+        eprintln!("agentes_libre::sin_contrasena…: se omite, el proceso ya es root");
+        return;
+    }
+    for shell in shells("sin_contrasena_las_subordenes_con_sudo_nunca_usan_sudo_s") {
+        let banco = Banco::nuevo();
+        banco.marcar("sudo_modo", "con_clave");
+        // Sin contraseña y sin NOPASSWD: «pide contraseña» (77), sin «-S».
+        let salida = banco.correr_con_clave(&shell, &["sudo_validar"], None);
+        assert_eq!(
+            salida.codigo,
+            Some(77),
+            "{}: {}",
+            shell.nombre,
+            salida.stderr
+        );
+        // Con la buena, «-S -v» (lo de siempre).
+        let salida = banco.correr_con_clave(&shell, &["sudo_validar"], Some("secreta"));
+        assert_eq!(
+            salida.codigo,
+            Some(0),
+            "{}: {}",
+            shell.nombre,
+            salida.stderr
+        );
+        let llamadas = banco.leer_estado("llamadas");
+        let mut lineas = llamadas.lines();
+        assert_eq!(
+            lineas.next(),
+            Some("-n -- true"),
+            "{}: {llamadas}",
+            shell.nombre
+        );
+        assert_eq!(
+            lineas.next(),
+            Some("-S -p  -v"),
+            "{}: {llamadas}",
+            shell.nombre
+        );
+        assert_eq!(lineas.next(), None, "{}: {llamadas}", shell.nombre);
+        // escribir sin contraseña con NOPASSWD para sus órdenes.
+        std::fs::remove_file(banco.estado.join("llamadas")).unwrap();
+        banco.marcar("sudo_nopasswd", "true install sha256sum chmod mv rm");
+        let destino_dir = banco.estado.join("destino");
+        std::fs::create_dir_all(&destino_dir).unwrap();
+        let destino = destino_dir.join("fichero");
+        std::fs::write(&destino, b"viejo\n").unwrap();
+        let id = "abcd1234";
+        let temporal = destino_dir.join(format!(".magi-agente-{id}"));
+        std::fs::write(&temporal, b"nuevo\n").unwrap();
+        let uid = nix::unistd::Uid::current().to_string();
+        let gid = nix::unistd::Gid::current().to_string();
+        let salida = banco.correr_con_clave(
+            &shell,
+            &[
+                "escribir",
+                &temporal.to_string_lossy(),
+                &destino.to_string_lossy(),
+                "0640",
+                &uid,
+                &gid,
+                id,
+                &sha256(b"nuevo\n"),
+                &sha256(b"viejo\n"),
+            ],
+            None,
+        );
+        assert_eq!(
+            salida.codigo,
+            Some(0),
+            "{}: {}",
+            shell.nombre,
+            salida.stderr
+        );
+        assert_eq!(std::fs::read(&destino).unwrap(), b"nuevo\n");
+        let llamadas = banco.leer_estado("llamadas");
+        assert!(!llamadas.is_empty(), "{}", shell.nombre);
+        for linea in llamadas.lines() {
+            assert!(
+                linea.starts_with("-n -- "),
+                "{}: sin contraseña, siempre «sudo -n --»: {llamadas}",
+                shell.nombre
+            );
+        }
+        // Sin NOPASSWD, escribir sin contraseña sale con 77 sin tocar nada.
+        std::fs::remove_file(banco.estado.join("sudo_nopasswd")).unwrap();
+        std::fs::remove_file(banco.estado.join("llamadas")).unwrap();
+        std::fs::write(&temporal, b"otro\n").unwrap();
+        let salida = banco.correr_con_clave(
+            &shell,
+            &[
+                "escribir",
+                &temporal.to_string_lossy(),
+                &destino.to_string_lossy(),
+                "0640",
+                &uid,
+                &gid,
+                id,
+                &sha256(b"otro\n"),
+                &sha256(b"nuevo\n"),
+            ],
+            None,
+        );
+        assert_eq!(
+            salida.codigo,
+            Some(77),
+            "{}: {}",
+            shell.nombre,
+            salida.stderr
+        );
+        assert_eq!(std::fs::read(&destino).unwrap(), b"nuevo\n");
+        assert!(
+            !banco.leer_estado("llamadas").contains("-S"),
+            "{}: {}",
+            shell.nombre,
+            banco.leer_estado("llamadas")
+        );
+        assert_eq!(banco.leer_estado("trampa"), "");
+    }
+}
+
+/// [12] La foto mira el hogar de passwd (por el uid), no el HOME del entorno:
+/// con un `export HOME=~/.señuelo` en el arranque, lo que se mira sigue siendo
+/// el de verdad, y la entrada `@home` dice «distinto» (la foto de antes, con el
+/// HOME de siempre, decía «igual»: la comparación lo ve como un cambio en B).
+#[test]
+fn foto_mira_el_hogar_de_passwd_y_marca_un_home_cambiado() {
+    use magi::agentes::foto::{comparar, parsear_salida, Grupos};
+    let banco = Banco::nuevo();
+    poblar_hogar(&banco.hogar);
+    banco.marcar("passwd_hogar", &banco.hogar.to_string_lossy());
+    let senuelo = banco.estado.join("senuelo");
+    escribir(&senuelo.join(".bashrc"), b"alias l=ls\n");
+    escribir(&senuelo.join(".ssh/authorized_keys"), b"nada\n");
+    // Otro banco (sus dobles son los mismos) con el HOME del señuelo y el
+    // mismo hogar en passwd.
+    let con_senuelo = Banco::nuevo().con_entorno("HOME", &senuelo.to_string_lossy());
+    con_senuelo.marcar("passwd_hogar", &banco.hogar.to_string_lossy());
+    for shell in shells("foto_mira_el_hogar_de_passwd_y_marca_un_home_cambiado") {
+        let antes = banco.correr(&shell, &["foto", "AB", "-"]);
+        let despues = con_senuelo.correr(&shell, &["foto", "AB", "-"]);
+        assert_eq!(
+            despues.codigo,
+            Some(0),
+            "{}: {}",
+            shell.nombre,
+            despues.stderr
+        );
+        let leida = leer_foto(&despues.stdout, "AB");
+        // Lo del hogar de verdad, no lo del señuelo.
+        assert_eq!(
+            leida.entradas["~/.ssh/authorized_keys"].sha,
+            Some(sha256(b"ssh-ed25519 AAAA usuario@ejemplo.org\n")),
+            "{}",
+            shell.nombre
+        );
+        assert_eq!(
+            (
+                leida.entradas["@home"].tamano,
+                leida.entradas["@home"].sha.clone()
+            ),
+            (Some(8), Some(sha256(b"distinto"))),
+            "{}",
+            shell.nombre
+        );
+        let (foto_antes, _) = parsear_salida(&antes.stdout, Grupos::ARRANQUE).expect("antes");
+        let (foto_despues, _) = parsear_salida(&despues.stdout, Grupos::ARRANQUE).expect("después");
+        let comparacion = comparar(&foto_antes, &foto_despues, Grupos::ARRANQUE);
+        assert!(
+            comparacion
+                .cambios
+                .iter()
+                .any(|cambio| cambio.ruta == "@home"),
+            "{}: {comparacion:?}",
+            shell.nombre
+        );
+        assert_eq!(
+            comparacion.cambios.len(),
+            1,
+            "{}: {comparacion:?}",
+            shell.nombre
+        );
+    }
+}
+
+/// [10] Con muchos procesos nuevos del usuario, la foto acaba a tiempo: pasado
+/// el tope de 200, los demás se cuentan en `PN` sin leer su uid ni subir por sus
+/// padres; y si el plazo de los procesos vence (aquí, a 0 s), lo que queda por
+/// mirar cuenta en `PN` sin leerlo, y A–D (ya escritos) siguen valiendo.
+#[test]
+fn con_muchos_procesos_la_foto_acaba_a_tiempo_y_los_cuenta() {
+    let banco = Banco::nuevo();
+    poblar_hogar(&banco.hogar);
+    let inicio = ahora() - 1;
+    let mut vivos = Procesos(Vec::new());
+    for _ in 0..1000 {
+        vivos.0.push(
+            Command::new(del_sistema("sleep").expect("sleep"))
+                .arg("300")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("un sleep"),
+        );
+    }
+    let argumento = inicio.to_string();
+    for shell in shells("con_muchos_procesos_la_foto_acaba_a_tiempo_y_los_cuenta") {
+        let antes = Instant::now();
+        let salida = banco.correr(&shell, &["foto", "ABCDF", &argumento]);
+        let tardo = antes.elapsed();
+        assert_eq!(
+            salida.codigo,
+            Some(0),
+            "{}: {}",
+            shell.nombre,
+            salida.stderr
+        );
+        let foto = leer_foto(&salida.stdout, "ABCDF");
+        eprintln!(
+            "agentes_libre: foto ABCDF con 1000 procesos nuevos ({}): {tardo:?}, P={} PN={}",
+            shell.nombre,
+            foto.procesos.len(),
+            foto.procesos_mas
+        );
+        assert!(
+            tardo < Duration::from_secs(10),
+            "{}: {tardo:?}",
+            shell.nombre
+        );
+        assert_eq!(foto.procesos.len(), 200, "{}", shell.nombre);
+        assert!(
+            foto.procesos_mas >= 800,
+            "{}: {}",
+            shell.nombre,
+            foto.procesos_mas
+        );
+        assert_eq!(foto.grupos[&'A'], "ok");
+    }
+    // Con el plazo de los procesos ya vencido: A–D enteros y F cortado.
+    let script = script_agentes_con_ruta_sistema(&banco.ruta_sistema()).replacen(
+        "PLAZO_PROCESOS_FOTO=10\n",
+        "PLAZO_PROCESOS_FOTO=0\n",
+        1,
+    );
+    assert!(script.contains("PLAZO_PROCESOS_FOTO=0\n"));
+    for shell in shells("con_muchos_procesos_la_foto_acaba_a_tiempo_y_los_cuenta") {
+        let salida = banco.correr_texto(&shell, &["foto", "ABCDF", &argumento], script.clone());
+        assert_eq!(
+            salida.codigo,
+            Some(0),
+            "{}: {}",
+            shell.nombre,
+            salida.stderr
+        );
+        let foto = leer_foto(&salida.stdout, "ABCDF");
+        assert!(
+            foto.procesos.len() < 64,
+            "{}: {}",
+            shell.nombre,
+            foto.procesos.len()
+        );
+        assert!(
+            foto.procesos_mas >= 900,
+            "{}: {}",
+            shell.nombre,
+            foto.procesos_mas
+        );
+        assert!(foto.entradas.contains_key("~/.ssh/authorized_keys"));
+        assert!(foto.entradas.contains_key("@home"));
+        for grupo in ['A', 'B', 'C', 'D'] {
+            assert_eq!(foto.grupos[&grupo], "ok", "{}", shell.nombre);
+        }
+    }
+    drop(vivos);
 }
 
 /// Con el bloqueo, un programa con setuid (el `su` del sistema) no gana root:
@@ -2128,4 +2593,112 @@ fn la_salida_del_script_la_lee_y_la_compara_foto_rs() {
         assert_eq!(foto.entradas["/etc/sudoers"].tipo, Tipo::Fichero);
         assert!(foto.entradas["/etc/sudoers"].sha256.is_some());
     }
+}
+
+// ------------------------------------- integración: Servicios con vía libre
+
+/// [14] Con una vía libre abierta en el host, Servicios (`F9`) no manda la
+/// contraseña de sudo (ese camino no compara el arranque): `ComprobarSudo`
+/// contesta un fallo con el motivo sin tocar el host y las lecturas con
+/// `sudo_para_lectura` van sin ella. Ni el `sudo` bueno ni el «malo» de
+/// `~/.local/bin` (que una orden libre pudo dejar) la reciben.
+#[tokio::test]
+async fn con_via_libre_servicios_no_manda_la_contrasena_de_sudo() {
+    use magi::agentes::peticiones::{ClasePreparado, EstadoLibre};
+    use magi::almacen::agentes::DestinoModo;
+    use magi::protocolo::{MensajeCliente, MensajeServidor, Secreto, RANGO_SERVICIOS};
+
+    let Some(mut banco) = super::Banco::montar(
+        "con_via_libre_servicios_no_manda_la_contrasena_de_sudo",
+        super::Montaje {
+            hosts: 1,
+            sudo_malo: true,
+        },
+    )
+    .await
+    else {
+        return;
+    };
+    let host = banco.host(1);
+    assert_eq!(
+        banco.preparar(&[host]).await[0].clase,
+        ClasePreparado::Verde
+    );
+    banco.abrir(&[DestinoModo::Host(host)]).await;
+    banco
+        .libres_cuando("abierta", |lista| {
+            super::fila_de(lista, host).is_some_and(|f| f.estado == EstadoLibre::Abierta)
+        })
+        .await;
+    // Una orden libre (la que dejaría el `sudo` malo en ~/.local/bin): desde
+    // aquí, la vía libre ha hecho algo en el host.
+    let mut puerta = banco.puerta().await;
+    let respuesta = puerta.orden("prueba-1", "true").await;
+    super::hecha(&respuesta);
+    let autenticadas = banco.autenticaciones();
+    let clave = super::clave_de_sudo();
+
+    // `!` de la vista: un fallo con el motivo, sin tocar el host.
+    let peticion = RANGO_SERVICIOS + 77;
+    banco
+        .escenario
+        .enviar(&MensajeCliente::ComprobarSudo {
+            peticion_id: peticion,
+            host_id: host,
+            contrasena: Secreto::nuevo(&clave),
+        })
+        .await;
+    let respuesta = banco
+        .escenario
+        .esperar(|mensaje| {
+            matches!(mensaje, MensajeServidor::SudoComprobado { peticion_id: id, .. }
+                | MensajeServidor::Error { peticion_id: Some(id), .. } if *id == peticion)
+        })
+        .await;
+    assert!(
+        matches!(respuesta, MensajeServidor::Error { .. }),
+        "con vía libre no se comprueba la contraseña por Servicios: {respuesta:?}"
+    );
+
+    // El listado con la contraseña de la memoria de la vista: sale, sin ella.
+    let peticion = RANGO_SERVICIOS + 78;
+    banco
+        .escenario
+        .enviar(&MensajeCliente::ListarServicios {
+            peticion_id: peticion,
+            host_id: host,
+            sudo: Some(Secreto::nuevo(&clave)),
+        })
+        .await;
+    let respuesta = banco
+        .escenario
+        .esperar(|mensaje| {
+            matches!(mensaje, MensajeServidor::Servicios { peticion_id: id, .. }
+                | MensajeServidor::Error { peticion_id: Some(id), .. } if *id == peticion)
+        })
+        .await;
+    assert!(
+        matches!(respuesta, MensajeServidor::Servicios { .. }),
+        "{respuesta:?}"
+    );
+
+    assert_eq!(
+        banco.autenticaciones(),
+        autenticadas,
+        "la contraseña llegó al sudo del host"
+    );
+    assert_eq!(banco.binarios.llamadas_del_sudo_malo(), "");
+    let comandos = banco
+        .escenario
+        .observado
+        .comandos
+        .lock()
+        .expect("comandos")
+        .clone();
+    assert!(
+        !comandos
+            .iter()
+            .any(|comando| comando.contains("magi-servicios sudo")),
+        "ComprobarSudo llegó al host: {comandos:?}"
+    );
 }

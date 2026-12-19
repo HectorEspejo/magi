@@ -9896,6 +9896,43 @@ impl App {
 
     // -------------------------------------------------------------------- teclas
 
+    /// ¿Se está escribiendo en un campo de texto de la vista (no de un
+    /// diálogo)? Los filtros en línea de Flota, Hosts, Agentes, Snippets,
+    /// Servicios y sus logs, Registro, los paneles de Archivos y las sesiones
+    /// persistentes; la búsqueda del historial; y la ficha de un host, que es
+    /// toda campos. Es el único sitio que lo sabe: lo que llega sin que nadie
+    /// lo pida (FIN DE LA VÍA LIBRE) no sale encima mientras tanto, porque se
+    /// llevaría las teclas.
+    #[must_use]
+    pub fn escribiendo_texto(&self) -> bool {
+        let en_la_vista = match self.vista {
+            Vista::Flota | Vista::Hosts => self.filtro_activo,
+            Vista::Ficha => self.ficha.is_some(),
+            Vista::Agentes => self.agentes.filtrando,
+            Vista::Snippets => self.snippets.filtro_activo,
+            Vista::Servicios => {
+                self.servicios.filtro_activo
+                    || self
+                        .servicios
+                        .logs
+                        .as_ref()
+                        .is_some_and(|logs| logs.filtro_activo)
+            }
+            Vista::Registro => self.registro.texto_activo,
+            Vista::Archivos => self
+                .archivos
+                .as_ref()
+                .is_some_and(|estado| estado.local.filtro_activo || estado.remoto.filtro_activo),
+            Vista::Sesiones => self.persistentes.filtrando,
+            _ => false,
+        };
+        en_la_vista
+            || self
+                .historial
+                .as_ref()
+                .is_some_and(|historial| historial.editando)
+    }
+
     fn procesar_tecla(&mut self, tecla: KeyEvent) {
         if tecla.kind == KeyEventKind::Release {
             return;

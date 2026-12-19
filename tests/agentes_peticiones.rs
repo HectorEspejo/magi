@@ -2415,6 +2415,28 @@ async fn la_contrasena_de_sudo_llega_solo_en_la_resolucion_y_no_queda_en_ningun_
             ..GanchoPruebas::default()
         },
     );
+    // El plan no usa sudo (el gancho solo fuerza que pida la contraseña): una
+    // trampa delante de `RUTA_SISTEMA` comprueba que ningún `sudo` la recibe
+    // (y que nunca se llega al de verdad).
+    let trampa = tempfile::tempdir().expect("la carpeta de la trampa");
+    let llamadas_trampa = trampa.path().join("llamadas");
+    std::fs::write(
+        trampa.path().join("sudo"),
+        format!(
+            "#!/bin/sh\necho \"$*\" >> '{}'\nexit 1\n",
+            llamadas_trampa.display()
+        ),
+    )
+    .expect("la trampa");
+    std::fs::set_permissions(
+        trampa.path().join("sudo"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .expect("permisos de la trampa");
+    magi::servidor::puerta_exec::fijar_ruta_sistema_de_pruebas(
+        banco.escenario.rutas(),
+        Some(trampa.path()),
+    );
     let marcador = marcador_de_sudo();
     let peticion = banco.pendiente("echo con-sudo-$((9+1))").await;
     let lista = banco.lista_con(1).await;
@@ -2476,6 +2498,12 @@ async fn la_contrasena_de_sudo_llega_solo_en_la_resolucion_y_no_queda_en_ningun_
         hallados.is_empty(),
         "la contraseña de sudo no puede estar en disco: {hallados:?}"
     );
+    assert!(
+        !llamadas_trampa.exists(),
+        "ningún sudo recibió nada: {:?}",
+        std::fs::read_to_string(&llamadas_trampa)
+    );
+    magi::servidor::puerta_exec::fijar_ruta_sistema_de_pruebas(banco.escenario.rutas(), None);
 }
 
 #[tokio::test]

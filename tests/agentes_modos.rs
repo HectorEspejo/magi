@@ -1570,6 +1570,30 @@ async fn el_servidor_relee_los_modos_por_su_cuenta_cada_rato() {
 
 // --------------------------------------- la vía libre en la evaluación
 
+/// El `getent` falso del host de prueba, en el directorio de los dobles (que va
+/// delante de `RUTA_SISTEMA`): `getent passwd <uid>` da el `HOME` de prueba como
+/// el hogar de passwd. La foto de la vía libre saca el hogar de passwd: sin él,
+/// miraría el de quien corre las pruebas.
+fn instalar_getent(dir: &std::path::Path, hogar: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let hogar = hogar.to_str().expect("un HOME de prueba en UTF-8");
+    assert!(
+        !hogar.contains(['\'', ':', '\n']),
+        "un HOME de prueba sin comillas, dos puntos ni saltos: {hogar}"
+    );
+    let ruta = dir.join("getent");
+    std::fs::write(
+        &ruta,
+        format!(
+            "#!/bin/sh\n[ \"${{1:-}}\" = passwd ] && [ -n \"${{2:-}}\" ] || exit 2\nprintf \
+             'usuario:x:%s:%s:Usuario:%s:/bin/sh\\n' \"$2\" \"$2\" '{hogar}'\n"
+        ),
+    )
+    .expect("el getent falso");
+    std::fs::set_permissions(&ruta, std::fs::Permissions::from_mode(0o755))
+        .expect("permisos del getent falso");
+}
+
 /// Un host de prueba para la vía libre: el `sudo` falso pide contraseña (nunca
 /// el de verdad: el escenario pone sus binarios también delante de
 /// `RUTA_SISTEMA`), los dobles de la vía libre de `BinariosFalsos` (el `id`
@@ -1596,6 +1620,7 @@ async fn montar_libre() -> Option<(Escenario, binarios::BinariosFalsos, tempfile
     binarios.escribir("sudo_modo", "con_clave");
     binarios.instalar_dobles_de_la_via_libre();
     let hogar = tempfile::tempdir().expect("HOME del host de prueba");
+    instalar_getent(binarios.ruta(), hogar.path());
     let escenario = escenario(OpcionesEscenario {
         hosts: 1,
         sftp: true,
@@ -1709,6 +1734,67 @@ async fn con_via_libre_una_orden_corre_ya_con_el_bloqueo_y_sudo_pide_permiso() {
     assert!(
         llamadas.lines().all(|linea| linea.starts_with("sudo -n")),
         "{llamadas}"
+    );
+}
+
+/// Con vía libre (informe §7.3 y su checklist), leer un fichero sensible no pide
+/// aprobación (los sensibles los decide el modo) y lo que vuelve al agente llega
+/// tapado: ni el token ni el valor del par con nombre sensible salen enteros.
+#[tokio::test]
+async fn con_via_libre_un_sensible_se_lee_sin_aprobacion_y_llega_tapado() {
+    let Some((escenario, _binarios, hogar)) = montar_libre().await else {
+        return;
+    };
+    let rutas = escenario.rutas().clone();
+    let clave = sembrar_clave(&rutas);
+    // Secretos de mentira, armados por trozos (la prueba del repositorio
+    // público no debe ver uno entero en el fuente).
+    let token = format!("ghp_{}", "Abc123XyZ".repeat(4));
+    let valor = format!("{}-{}", "valor", "muy-secreto-4471");
+    let env = hogar.path().join(".env");
+    std::fs::write(
+        &env,
+        format!("# de la app\nGITHUB_TOKEN={token}\nDB_PASSWORD={valor}\nPUERTO=8080\n"),
+    )
+    .expect(".env");
+    dar_modo(
+        &rutas,
+        ModoAgente::Libre,
+        &[DestinoModo::Host(escenario.hosts[0])],
+    );
+    let mut puerta = Puerta::conectada(&rutas, &clave).await;
+    let respuesta = puerta
+        .pedir(leer_fichero(1, "prueba-1", &env.display().to_string()))
+        .await;
+    let MensajePuertaServidor::Fichero { texto, datos, .. } = &respuesta else {
+        panic!("se esperaba el fichero, sin aprobación, y llegó {respuesta:?}");
+    };
+    assert!(texto.contains("PUERTO=8080"), "{texto}");
+    assert!(texto.contains("⟦tapado"), "{texto}");
+    let json = datos.to_string();
+    for secreto in [&token, &valor] {
+        assert!(!texto.contains(secreto.as_str()), "{texto}");
+        assert!(!json.contains(secreto.as_str()), "{json}");
+    }
+    assert!(
+        datos["tapados"].as_u64().unwrap_or_default() >= 2,
+        "{datos}"
+    );
+    // Nada quedó pendiente de la persona.
+    assert!(
+        !escenario.vistos.iter().any(|mensaje| matches!(
+            mensaje,
+            MensajeServidor::PeticionesAgente { lista } if !lista.is_empty()
+        )),
+        "{:?}",
+        escenario.vistos
+    );
+    let acciones = filas(&escenario, "agente_accion");
+    assert!(
+        acciones
+            .iter()
+            .any(|fila| fila.contains("leer_fichero") && fila.contains("modo libre")),
+        "{acciones:?}"
     );
 }
 

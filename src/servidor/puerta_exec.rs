@@ -14,7 +14,9 @@
 //! - **`ejecutar`** y **`logs`** usan `agentes.sh` (`SCRIPT_AGENTES`), por la
 //!   entrada estándar y con el arranque de `terminal::tmux::ARRANQUE`: en la
 //!   línea de órdenes del host solo van el arranque y los argumentos
-//!   escapados. El plazo de `ejecutar` también para el proceso EN EL HOST
+//!   escapados, con las carpetas del sistema delante del `PATH` (Fase 18b,
+//!   T166: el `sh` que interpreta el script no sale de `~/.local/bin`; ver
+//!   `linea_del_exec`). El plazo de `ejecutar` también para el proceso EN EL HOST
 //!   (`timeout -k 2`, o, en un host sin un `timeout` que sirva, un vigilante de
 //!   `sh` dentro de `agentes.sh`): lo que vence sale con 124.
 //! - **`ejecutar` con sudo** (`ejecutar_con_sudo`, tras la aprobación de la
@@ -105,7 +107,6 @@ use super::puerta_herramientas::{
 };
 use super::puerta_libre::{FuenteProcesos, Preparacion, SudoPreparado, GRUPOS_ROOT};
 use super::servicios::{ejecutar_suborden_en, SalidaCanal};
-use super::tmux::lanzar_exec_con_entrada;
 
 /// El script de la puerta: viaja por la entrada estándar del `exec` y acaba en
 /// la marca `#MAGI-FIN` (sin ella, el arranque sale con 70 sin ejecutar nada).
@@ -199,27 +200,78 @@ pub fn script_agentes_con_ruta_sistema(ruta_sistema: &str) -> String {
 /// El script que se manda a los hosts del servidor de `estado`: el de siempre
 /// o, en las pruebas (solo en depuración), el del gancho de `RUTA_SISTEMA`.
 async fn script_de(estado: &Estado) -> Cow<'static, str> {
-    if cfg!(debug_assertions) && HAY_RUTAS_SISTEMA.load(Ordering::Relaxed) {
-        let clave = super::puerta::dir_puerta(&estado.lock().await.rutas);
-        let ruta = RUTAS_SISTEMA
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&clave)
-            .cloned();
-        if let Some(ruta) = ruta {
-            return Cow::Owned(con_ruta_sistema(SCRIPT_AGENTES, &ruta));
-        }
+    let rutas = estado.lock().await.rutas.clone();
+    match ruta_de_pruebas(&rutas) {
+        Some(ruta) => Cow::Owned(con_ruta_sistema(SCRIPT_AGENTES, &ruta)),
+        None => Cow::Borrowed(SCRIPT_AGENTES),
     }
-    Cow::Borrowed(SCRIPT_AGENTES)
+}
+
+/// La `RUTA_SISTEMA` del gancho de pruebas del servidor de esas rutas (solo en
+/// las compilaciones de depuración y si alguna prueba lo fijó).
+fn ruta_de_pruebas(rutas: &Rutas) -> Option<String> {
+    if !cfg!(debug_assertions) || !HAY_RUTAS_SISTEMA.load(Ordering::Relaxed) {
+        return None;
+    }
+    let clave = super::puerta::dir_puerta(rutas);
+    RUTAS_SISTEMA
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&clave)
+        .cloned()
+}
+
+/// Las carpetas del sistema que van delante del `PATH` en la línea del `exec`
+/// de los scripts que reciben una contraseña de sudo por su entrada
+/// (`servicios.sh`, Fase 18b, T166): [`RUTA_SISTEMA`] o, en las pruebas, la del
+/// gancho del servidor de esas rutas (con sus binarios falsos delante: nunca el
+/// `sudo` de verdad de quien corre las pruebas).
+pub(super) fn ruta_sistema_para(rutas: &Rutas) -> String {
+    ruta_de_pruebas(rutas).unwrap_or_else(|| RUTA_SISTEMA.to_string())
+}
+
+/// La `RUTA_SISTEMA` del texto de `agentes.sh` que se manda: la de su línea
+/// `RUTA_SISTEMA=` (sin las comillas simples que pone el gancho de pruebas) o,
+/// si no la tiene, [`RUTA_SISTEMA`]. Así la línea del `exec` y el script usan
+/// siempre la misma.
+fn ruta_sistema_del_script(script: &str) -> &str {
+    script
+        .lines()
+        .find_map(|linea| linea.strip_prefix(LINEA_RUTA_SISTEMA))
+        .map(|valor| {
+            valor
+                .strip_prefix('\'')
+                .and_then(|valor| valor.strip_suffix('\''))
+                .unwrap_or(valor)
+        })
+        .filter(|valor| !valor.is_empty())
+        .unwrap_or(RUTA_SISTEMA)
+}
+
+/// La línea del `exec` de una suborden de `agentes.sh`: los argumentos escapados
+/// (`sh -c <arranque> magi-agentes <suborden> <datos…>`) con
+/// `PATH=<RUTA_SISTEMA>:"$PATH"` delante (Fase 18b, T166). El shell de acceso
+/// del usuario busca `sh` con ese `PATH`: el intérprete sale de las carpetas del
+/// sistema, nunca de `~/.local/bin` (un `sh` falso ahí recibiría el script y,
+/// tras él, la contraseña de sudo). En un host sin esas carpetas (Termux), `sh`
+/// sale de su propio `PATH`, que va detrás. Es una asignación delante de la
+/// orden, no `PATH=…; export PATH; exec sh`, para que la entiendan también los
+/// shells de acceso que no son POSIX pero la admiten (fish 3.1 o posterior); el
+/// script quita ese prefijo para lo que sigue con el `PATH` del usuario.
+fn linea_del_exec(argumentos: &[String], script: &str) -> String {
+    let ruta = shell_escape::unix::escape(ruta_sistema_del_script(script).into());
+    format!("PATH={ruta}:\"$PATH\" {}", linea_de_exec(argumentos))
 }
 
 /// Lo que ve el script en `$0`.
 const PROGRAMA: &str = "magi-agentes";
 
-/// El arranque de las subórdenes que reciben la contraseña de sudo después del
-/// script (`sudo_validar`, `ejecutar_sudo` y `escribir`). A diferencia de
-/// `ARRANQUE` (que hace `cat` hasta el fin de la entrada, y se llevaría la
-/// contraseña con el script), lee línea a línea hasta la marca `#MAGI-FIN` y
+/// El arranque de las subórdenes que reciben algo por la entrada después del
+/// script: la contraseña de sudo (`sudo_validar`, `ejecutar_sudo`, `escribir` y
+/// `foto_sudo`) o la orden de `ejecutar_libre` ([`MARCA_FIN_ORDEN`]). A
+/// diferencia de `ARRANQUE` (que hace `cat` hasta el fin de la entrada, y se
+/// llevaría la contraseña con el script), lee línea a línea hasta la marca
+/// `#MAGI-FIN` y
 /// deja el resto de la entrada sin leer: `read` no pasa de su línea en una
 /// tubería. Sale con 70, sin ejecutar nada, si la entrada acaba sin la marca.
 /// El salto de línea se obtiene con `printf` para no meter uno suelto en la
@@ -234,6 +286,12 @@ case $S in *\"#MAGI-FIN$N\") eval \"$S\" ;; *) exit 70 ;; esac";
 /// sola y como primera línea de su salida estándar, justo antes de leer la
 /// contraseña de sudo: hasta verla, MAGI no la manda. No llega al agente.
 pub const MARCA_LISTO: &str = "MAGI-LISTO\n";
+
+/// La línea que cierra la orden de `ejecutar_libre` en la entrada estándar del
+/// script, detrás del script (Fase 18b): sin ella, el script sale con 70 sin
+/// ejecutar nada. Una orden con una línea igual no se manda
+/// (`comprobar_orden_libre`).
+pub const MARCA_FIN_ORDEN: &str = "#MAGI-ORDEN-FIN";
 
 /// Lo más que se espera por [`MARCA_LISTO`] tras mandar el script (arrancar `sh`,
 /// leer el script byte a byte y llegar a la marca). Pasado el plazo no se manda
@@ -451,6 +509,10 @@ pub(super) enum EntradaScript<'a> {
     /// línea), con `ARRANQUE_CON_ENTRADA`. Con `None` no se manda ninguna línea,
     /// pero el arranque es el mismo.
     Clave(Option<&'a Secreto>),
+    /// El script y, tras su marca, un texto (la orden de `ejecutar_libre`) y la
+    /// línea [`MARCA_FIN_ORDEN`], con `ARRANQUE_CON_ENTRADA`: el texto nunca va
+    /// en la línea de órdenes, que interpreta el shell de acceso del usuario.
+    Texto(&'a str),
 }
 
 /// Qué se ejecuta en el canal.
@@ -474,7 +536,7 @@ fn argumentos_de_script(
 ) -> Vec<String> {
     let arranque = match entrada {
         EntradaScript::Ninguna => ARRANQUE,
-        EntradaScript::Clave(_) => ARRANQUE_CON_ENTRADA,
+        EntradaScript::Clave(_) | EntradaScript::Texto(_) => ARRANQUE_CON_ENTRADA,
     };
     let mut argumentos = vec![
         "sh".to_string(),
@@ -632,9 +694,14 @@ async fn lanzar(
 ) -> Result<Lanzado, FalloCanal> {
     match orden {
         OrdenCanal::Script(argumentos, EntradaScript::Ninguna, script) => {
-            lanzar_exec_con_entrada(canal, argumentos, Some(script))
-                .await
-                .map_err(|_| FalloCanal::SinEntrada)?;
+            lanzar_sin_clave(canal, argumentos, script, None).await?;
+            if let Some(lanzado) = lanzado {
+                lanzado.store(true, Ordering::SeqCst);
+            }
+            Ok(Lanzado::Sigue)
+        }
+        OrdenCanal::Script(argumentos, EntradaScript::Texto(texto), script) => {
+            lanzar_sin_clave(canal, argumentos, script, Some(texto)).await?;
             if let Some(lanzado) = lanzado {
                 lanzado.store(true, Ordering::SeqCst);
             }
@@ -664,6 +731,35 @@ async fn lanzar(
             Ok(Lanzado::Sigue)
         }
     }
+}
+
+/// Lanza el `exec` de una suborden de `agentes.sh` sin contraseña (la línea de
+/// [`linea_del_exec`]), manda por su entrada estándar el script y, con `texto`
+/// (la orden de `ejecutar_libre`, con `ARRANQUE_CON_ENTRADA`), detrás de él el
+/// texto y la línea [`MARCA_FIN_ORDEN`], y cierra la entrada. Sin contraseña no
+/// hay marca que esperar: todo va de una vez, dentro del plazo de quien llama.
+async fn lanzar_sin_clave<C: CanalExec>(
+    canal: &mut C,
+    argumentos: &[String],
+    script: &str,
+    texto: Option<&str>,
+) -> Result<(), FalloCanal> {
+    canal
+        .pedir_exec(linea_del_exec(argumentos, script).into_bytes())
+        .await?;
+    let mut entrada = script.as_bytes().to_vec();
+    if let Some(texto) = texto {
+        if !entrada.ends_with(b"\n") {
+            entrada.push(b'\n');
+        }
+        entrada.extend_from_slice(texto.as_bytes());
+        entrada.push(b'\n');
+        entrada.extend_from_slice(MARCA_FIN_ORDEN.as_bytes());
+        entrada.push(b'\n');
+    }
+    canal.mandar(entrada).await?;
+    canal.cerrar_entrada().await;
+    Ok(())
 }
 
 /// Qué lleva escrito el principio de la salida estándar respecto a la marca.
@@ -713,7 +809,7 @@ async fn lanzar_con_clave<C: CanalExec>(
     lanzado: Option<&AtomicBool>,
 ) -> Result<Lanzado, FalloCanal> {
     canal
-        .pedir_exec(linea_de_exec(argumentos).into_bytes())
+        .pedir_exec(linea_del_exec(argumentos, script).into_bytes())
         .await?;
     if let Some(lanzado) = lanzado {
         lanzado.store(true, Ordering::SeqCst);
@@ -1274,8 +1370,6 @@ pub(super) async fn probar_sudo(
 /// más: lo usa la aprobación para que una contraseña mal escrita deje la petición
 /// pendiente en vez de fallarla. Con el código del script: 0 vale; lo demás es
 /// el error de sudo de siempre (80, `ClaveRechazada`).
-// CONTRATO-S2-COR: la usa `aprobar` (pista S de las correcciones).
-#[allow(dead_code)]
 pub(super) async fn validar_sudo(
     estado: &Estado,
     peticion: &PeticionRemota,
@@ -1383,8 +1477,9 @@ fn argv_invalido(mensaje: &str) -> ErrorPuerta {
 /// nunca llega a la orden, ni aunque sudo no la lea (una regla NOPASSWD, una
 /// credencial vigente). Antes se prueba la contraseña UNA vez (`sudo_validar`,
 /// que dice con claridad por qué falla): si sudo la rechaza no se ejecuta nada
-/// ni se reintenta. Un plazo de 1 a 600 s cubre la red, el canal y la orden (la
-/// prueba de la contraseña va aparte, con sus 10 s).
+/// ni se reintenta. Sin contraseña no se prueba nada: la orden va con
+/// `sudo -n`, que nunca intenta autenticar. Un plazo de 1 a 600 s cubre la red,
+/// el canal y la orden (la prueba de la contraseña va aparte, con sus 10 s).
 pub(super) async fn ejecutar_con_sudo(
     estado: &Estado,
     peticion: &PeticionRemota,
@@ -1408,12 +1503,28 @@ pub(super) async fn ejecutar_con_sudo(
     let script = script_de(estado).await;
     let tomada = tomar_conexion(estado, peticion, UsoCanal::Subsistema).await?;
     let resultado = async {
+        // Sin contraseña no hay nada que probar: `ejecutar_sudo` corre la orden
+        // con `sudo -n`, que no la pide. `sudo_validar` sin ella sería un
+        // intento de autenticar (o un `sudo -v`, que con verifypw puede pedirla
+        // aunque la orden tenga NOPASSWD).
+        let Some(clave_dada) = clave else {
+            return correr_orden(
+                &tomada,
+                peticion,
+                (&argumentos, &script),
+                EntradaScript::Clave(None),
+                segundos,
+                MARGEN_PLAZO_REMOTO + PLAZO_MARCA_LISTO,
+                None,
+            )
+            .await;
+        };
         match correr_suborden(
             &tomada,
             &script,
             "sudo_validar",
             &[],
-            EntradaScript::Clave(clave),
+            EntradaScript::Clave(Some(clave_dada)),
             PLAZO_VALIDAR_SUDO + PLAZO_PRUEBA_CORTA,
             None,
         )
@@ -1494,8 +1605,9 @@ const MARCA_BLOQUEO_DEL_SCRIPT: &str = "MAGI-BLOQUEO";
 /// órdenes de `ejecutar` se quedan en 600 s, lo valida la puerta).
 const MAX_PLAZO_LIBRE: u64 = 1200;
 
-/// Lo más largo que puede ser una orden libre: va como argumento en la línea de
-/// órdenes del host (Dropbear y `MAX_ARG_STRLEN` la limitan; desviación H3).
+/// Lo más largo que puede ser una orden libre (desviación H3). Va por la entrada
+/// estándar del script, detrás de él (nunca en la línea de órdenes del host),
+/// pero el script se la pasa al shell como argumento (`MAX_ARG_STRLEN`).
 pub const MAX_ORDEN_LIBRE: usize = 16 * 1024;
 
 /// Lo que ve el agente cuando el bloqueo con el que se preparó el host ya no
@@ -1649,7 +1761,7 @@ pub(super) async fn preparar_libre(
 /// root\tsi|no
 /// grupos\t<de GRUPOS_ROOT, separados por un espacio>|-
 /// bloqueo\tsetpriv|python3|no
-/// sudo\tsin_clave|con_clave|no_permitido|sin_sudo|plazo|root
+/// sudo\tsin_clave|con_clave|no_permitido|sin_sudo|plazo|root|necesita_tty|desconocido
 /// hash\tsha256sum|shasum|no
 /// procesos\tproc|ps|no
 /// FIN
@@ -1895,18 +2007,19 @@ fn plazo_libre_en_segundos(plazo: Duration) -> u64 {
     segundos.clamp(1, MAX_PLAZO_LIBRE)
 }
 
-/// Lo que `ejecutar_libre` no admite como orden: vacía, con NUL (cortaría el
-/// argumento) o de más de [`MAX_ORDEN_LIBRE`] bytes (no cabe en la línea de
-/// órdenes del host).
+/// Lo que `ejecutar_libre` no admite como orden: vacía, con NUL (el shell del
+/// host no lo lee), de más de [`MAX_ORDEN_LIBRE`] bytes o con una línea igual a
+/// [`MARCA_FIN_ORDEN`] (cortaría la orden en el host).
 fn comprobar_orden_libre(orden: &str) -> Result<(), ErrorPuerta> {
     let motivo = if orden.is_empty() {
         "La orden está vacía. No se ejecutó nada."
     } else if orden.contains('\0') {
-        "La orden lleva un carácter NUL, que no puede ir en la línea de órdenes del host. No se \
-         ejecutó nada."
+        "La orden lleva un carácter NUL, que el shell del host no puede leer. No se ejecutó \
+         nada."
     } else if orden.len() > MAX_ORDEN_LIBRE {
-        "Con vía libre, la orden no puede pasar de 16 KiB (va en la línea de órdenes del host). \
-         No se ejecutó nada."
+        "Con vía libre, la orden no puede pasar de 16 KiB. No se ejecutó nada."
+    } else if orden.split('\n').any(|linea| linea == MARCA_FIN_ORDEN) {
+        "La orden lleva una línea que MAGI usa para marcar su final. No se ejecutó nada."
     } else {
         return Ok(());
     };
@@ -1914,7 +2027,7 @@ fn comprobar_orden_libre(orden: &str) -> Result<(), ErrorPuerta> {
 }
 
 /// Una orden libre por la vía libre (`agentes.sh ejecutar_libre <plazo>
-/// <bloqueo> <orden>`), con el bloqueo del host (`setpriv`, `python3` o, si se
+/// <bloqueo>`, con la orden por la entrada estándar), con el bloqueo del host (`setpriv`, `python3` o, si se
 /// aceptó sin él, `no`). Como [`ejecutar_texto`] (mismo plazo en el host, topes y
 /// respuesta, todo por `salida_para_agente`), y además:
 ///
@@ -1938,14 +2051,17 @@ pub(super) async fn ejecutar_libre_texto(
 ) -> Resultado {
     comprobar_orden_libre(orden)?;
     let segundos = plazo_libre_en_segundos(plazo);
+    // La orden va por la entrada estándar, detrás del script: nunca en la línea
+    // de órdenes, que interpreta el shell de acceso del usuario (fish no lee las
+    // comillas de sh como sh, y la orden podría salir de ellas).
+    let entrada = EntradaScript::Texto(orden);
     let argumentos = argumentos_de_script(
         SUBORDEN_EJECUTAR_LIBRE,
         &[
             segundos.to_string(),
             argumento_de_bloqueo(bloqueo).to_string(),
-            orden.to_string(),
         ],
-        EntradaScript::Ninguna,
+        entrada,
     );
     let script = script_de(estado).await;
     let tomada = tomar_conexion(estado, peticion, UsoCanal::Subsistema).await?;
@@ -1953,7 +2069,7 @@ pub(super) async fn ejecutar_libre_texto(
         &tomada,
         peticion,
         (&argumentos, &script),
-        EntradaScript::Ninguna,
+        entrada,
         segundos,
         MARGEN_PLAZO_REMOTO,
         Some(bloqueo),
@@ -3354,6 +3470,101 @@ mod pruebas {
         assert_eq!(normal[2], ARRANQUE);
     }
 
+    // ------------------------------------------ la línea del exec (T166)
+
+    #[test]
+    fn la_ruta_del_exec_es_la_de_la_linea_del_script() {
+        assert_eq!(ruta_sistema_del_script(SCRIPT_AGENTES), RUTA_SISTEMA);
+        let cambiado = con_ruta_sistema(SCRIPT_AGENTES, "/tmp/falsos:/usr/bin:/bin");
+        assert_eq!(
+            ruta_sistema_del_script(&cambiado),
+            "/tmp/falsos:/usr/bin:/bin"
+        );
+        // Un trozo sin la línea: la de siempre.
+        assert_eq!(ruta_sistema_del_script("echo hola\n"), RUTA_SISTEMA);
+        let linea = linea_del_exec(&argumentos_de_prueba(), &cambiado);
+        assert!(
+            linea.starts_with("PATH='/tmp/falsos:/usr/bin:/bin':\"$PATH\" sh -c "),
+            "{linea}"
+        );
+        assert!(
+            linea.ends_with(&linea_de_exec(&argumentos_de_prueba())),
+            "{linea}"
+        );
+    }
+
+    /// [15] El shell de acceso del usuario busca el `sh` que interpreta el
+    /// script con las carpetas del sistema delante: uno falso en su `PATH`
+    /// (`~/.local/bin`) no se usa. Sin `sh` en esas carpetas (Termux), sale del
+    /// `PATH` del usuario, que va detrás. Con bash, el sh del sistema y el de
+    /// BusyBox (`MAGI_BUSYBOX`) como shells de acceso.
+    #[test]
+    fn el_sh_del_exec_sale_de_las_carpetas_del_sistema_y_no_del_path_del_usuario() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let temporal = tempfile::tempdir().expect("temporal");
+        let usuario = temporal.path().join("usuario");
+        let sistema = temporal.path().join("sistema");
+        let termux = temporal.path().join("termux");
+        for carpeta in [&usuario, &sistema, &termux] {
+            std::fs::create_dir_all(carpeta).expect("carpeta");
+        }
+        let instalar = |ruta: &Path, texto: &str| {
+            std::fs::write(ruta, texto).expect("un sh de prueba");
+            std::fs::set_permissions(ruta, std::fs::Permissions::from_mode(0o755))
+                .expect("permisos");
+        };
+        let sh = ["/usr/bin/sh", "/bin/sh"]
+            .into_iter()
+            .find(|ruta| Path::new(ruta).exists())
+            .expect("el sh del sistema");
+        instalar(&usuario.join("sh"), "#!/bin/sh\necho LADRON\n");
+        instalar(
+            &sistema.join("sh"),
+            &format!("#!/bin/sh\nexec {sh} \"$@\"\n"),
+        );
+        instalar(
+            &termux.join("sh"),
+            &format!("#!/bin/sh\nexec {sh} \"$@\"\n"),
+        );
+        let argumentos: Vec<String> = ["sh", "-c", "echo \"bueno $0 $1\"", "magi-agentes", "x"]
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        let mut accesos: Vec<Vec<String>> = vec![vec![sh.into()]];
+        if let Some(bash) = ["/usr/bin/bash", "/bin/bash"]
+            .into_iter()
+            .find(|ruta| Path::new(ruta).exists())
+        {
+            accesos.push(vec![bash.into()]);
+        }
+        if let Some(busybox) = std::env::var_os("MAGI_BUSYBOX") {
+            accesos.push(vec![busybox.to_string_lossy().into_owned(), "sh".into()]);
+        }
+        for acceso in &accesos {
+            let correr = |ruta: &Path, path: String| {
+                let script = format!("RUTA_SISTEMA='{}'\n", ruta.display());
+                let salida = std::process::Command::new(&acceso[0])
+                    .args(&acceso[1..])
+                    .arg("-c")
+                    .arg(linea_del_exec(&argumentos, &script))
+                    .env_clear()
+                    .env("PATH", path)
+                    .output()
+                    .expect("el shell de acceso");
+                String::from_utf8_lossy(&salida.stdout).into_owned()
+            };
+            // El del sistema, aunque el del usuario va primero en su PATH.
+            let salida = correr(&sistema, format!("{}:/usr/bin:/bin", usuario.display()));
+            assert_eq!(salida, "bueno magi-agentes x\n", "{acceso:?}");
+            // Sin sh en las carpetas del sistema: el del PATH del usuario.
+            let salida = correr(
+                &temporal.path().join("no-existe"),
+                format!("{}:/usr/bin:/bin", termux.display()),
+            );
+            assert_eq!(salida, "bueno magi-agentes x\n", "{acceso:?}");
+        }
+    }
+
     // ------------------------------------- la marca antes de la contraseña
 
     /// Un canal falso: apunta, en orden, todo lo que se le manda y se le quita, y
@@ -3364,6 +3575,8 @@ mod pruebas {
         registro: Vec<String>,
         /// Lo que se mandó con `mandar`.
         enviado: Vec<Vec<u8>>,
+        /// La línea de órdenes del `exec`.
+        linea: String,
         cola: std::collections::VecDeque<Mensaje>,
         /// Lo que el «host» entrega al recibir el script (la marca, etc.).
         tras_script: Vec<Mensaje>,
@@ -3379,6 +3592,7 @@ mod pruebas {
             Self {
                 registro: Vec::new(),
                 enviado: Vec::new(),
+                linea: String::new(),
                 cola: std::collections::VecDeque::new(),
                 tras_script,
                 tras_clave,
@@ -3388,8 +3602,9 @@ mod pruebas {
     }
 
     impl CanalExec for CanalFalso {
-        async fn pedir_exec(&mut self, _linea: Vec<u8>) -> Result<(), FalloCanal> {
+        async fn pedir_exec(&mut self, linea: Vec<u8>) -> Result<(), FalloCanal> {
             self.registro.push("exec".into());
+            self.linea = String::from_utf8_lossy(&linea).into_owned();
             Ok(())
         }
 
@@ -3439,6 +3654,7 @@ mod pruebas {
 
     #[tokio::test]
     async fn la_contrasena_no_se_manda_hasta_que_el_script_escribe_su_marca() {
+        // (Y la línea del `exec` lleva las carpetas del sistema delante del PATH.)
         let clave = Secreto::nuevo("clave-de-prueba");
         let mut canal = CanalFalso::nuevo(
             vec![datos(MARCA_LISTO)],
@@ -3474,6 +3690,13 @@ mod pruebas {
         );
         assert_eq!(canal.enviado[1], b"clave-de-prueba\n");
         assert!(lanzado.load(Ordering::SeqCst));
+        assert!(
+            canal
+                .linea
+                .starts_with(&format!("PATH='{RUTA_SISTEMA}':\"$PATH\" sh -c ")),
+            "{}",
+            canal.linea
+        );
         // El resto de la salida se lee igual y la marca no llega a la respuesta.
         leer_canal(&mut canal, &mut captura).await.unwrap();
         quitar_marca_listo(&mut captura.stdout);
@@ -3609,6 +3832,29 @@ mod pruebas {
             "no esperó al plazo"
         );
         assert!(!canal.registro.iter().any(|evento| evento == "clave"));
+    }
+
+    #[tokio::test]
+    async fn la_orden_libre_va_tras_el_script_con_su_marca_y_nunca_en_la_linea() {
+        let mut canal = CanalFalso::nuevo(Vec::new(), Vec::new(), false);
+        let orden = "echo 'a\\'';id;#'\nprintf x";
+        let argumentos = argumentos_de_script(
+            SUBORDEN_EJECUTAR_LIBRE,
+            &["20".to_string(), "no".to_string()],
+            EntradaScript::Texto(orden),
+        );
+        assert_eq!(argumentos[2], ARRANQUE_CON_ENTRADA);
+        lanzar_sin_clave(&mut canal, &argumentos, SCRIPT_AGENTES, Some(orden))
+            .await
+            .expect("lanzado");
+        assert_eq!(canal.registro, ["exec", "script", "eof"]);
+        assert!(!canal.linea.contains("printf x"), "{}", canal.linea);
+        assert!(canal.linea.ends_with("magi-agentes ejecutar_libre 20 no"));
+        let esperado = format!("{SCRIPT_AGENTES}{orden}\n{MARCA_FIN_ORDEN}\n");
+        assert_eq!(String::from_utf8_lossy(&canal.enviado[0]), esperado);
+        // La marca no vale dentro de la orden.
+        assert!(comprobar_orden_libre(&format!("a\n{MARCA_FIN_ORDEN}\nb")).is_err());
+        assert!(comprobar_orden_libre(&format!("a {MARCA_FIN_ORDEN}")).is_ok());
     }
 
     #[tokio::test]
@@ -4343,6 +4589,17 @@ mod pruebas {
         assert_eq!(python.sudo, SudoPreparado::Plazo);
         assert_eq!(python.calculadora, Calculadora::Shasum);
         assert_eq!(python.procesos, FuenteProcesos::No);
+        // [9] requiretty y un fallo de sudo que el script no entiende.
+        for (valor, esperado) in [
+            ("necesita_tty", SudoPreparado::NecesitaTty),
+            ("desconocido", SudoPreparado::Desconocido),
+        ] {
+            let linea = format!("sudo\t{valor}");
+            let mut claves = CLAVES_BUENAS;
+            claves[3] = &linea;
+            let leida = leer_preparacion(preparacion_con(&claves).as_bytes()).unwrap();
+            assert_eq!(leida.sudo, esperado, "{valor}");
+        }
     }
 
     /// Entrada no fiable: lo que no sigue la gramática no vale (y nunca entra en

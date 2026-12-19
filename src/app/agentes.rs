@@ -32,7 +32,7 @@
 pub mod dialogos;
 pub mod fin_libre;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -88,6 +88,9 @@ const TRAMO_LIBRE: u64 = 1 << 47;
 /// Lo que se espera a la vez de la vía libre fuera de un diálogo (aceptar un
 /// host, olvidar su sudo, volver a comprobar).
 const TOPE_PEDIDOS_LIBRES: usize = 64;
+/// Peticiones de las que se recuerdan las contraseñas de sudo que rechazó el
+/// host (por encima, se olvidan todas de golpe: son de peticiones viejas).
+const TOPE_INTENTOS_SUDO: usize = 64;
 /// Caracteres que admite el filtro.
 const TOPE_FILTRO: usize = 100;
 
@@ -384,6 +387,10 @@ pub struct EstadoAgentes {
     /// han terminado: petición y host. Si el host la rechaza después, la
     /// contraseña se olvida de la memoria de Servicios.
     con_sudo_en_vuelo: HashMap<u64, i64>,
+    /// Contraseñas de sudo que el host rechazó al aprobar, por petición (su id
+    /// y su fecha de creación: los ids vuelven a empezar con cada servidor).
+    /// Cuentan para `INTENTOS_SUDO` aunque el diálogo se cierre y se abra.
+    intentos_sudo: HashMap<(u64, i64), u8>,
     /// La huella de lo que decide qué hosts cubre un modo, de la última vez que
     /// se releyó el inventario (`None` antes de la primera lectura).
     huella_cobertura: Option<u64>,
@@ -423,6 +430,7 @@ impl Default for EstadoAgentes {
             salidas: HashMap::new(),
             cortes: HashMap::new(),
             con_sudo_en_vuelo: HashMap::new(),
+            intentos_sudo: HashMap::new(),
             huella_cobertura: None,
             libres: Vec::new(),
             siguiente_libre: RANGO_LIBRE,
@@ -433,10 +441,16 @@ impl Default for EstadoAgentes {
 }
 
 /// La huella de lo que decide qué hosts cubre un modo: los hosts (si son `ssh`,
-/// su grupo y sus etiquetas, `sin-agentes` incluida) y los grupos que existen.
-/// Si cambia, cambia a qué hosts llega algún modo aunque MODOS_AGENTES siga
-/// igual (un host borrado, otro grupo, `sin-agentes`...).
-fn huella_de_cobertura(hosts: &[Host], grupos: &[Grupo]) -> u64 {
+/// su grupo y sus etiquetas, `sin-agentes` incluida), los grupos que existen y
+/// qué hosts tienen verificaciones previas activas (`None` si no se pudieron
+/// leer). Si cambia, cambia a qué hosts llega algún modo aunque MODOS_AGENTES
+/// siga igual (un host borrado, otro grupo, `sin-agentes`...) o en cuáles puede
+/// entrar la vía libre (no en un host con verificaciones, §7.8).
+fn huella_de_cobertura(
+    hosts: &[Host],
+    grupos: &[Grupo],
+    con_verificaciones: Option<&HashSet<i64>>,
+) -> u64 {
     use std::hash::{Hash as _, Hasher as _};
     let mut cobertura: Vec<(i64, bool, Option<i64>, Vec<&str>)> = hosts
         .iter()
@@ -454,9 +468,15 @@ fn huella_de_cobertura(hosts: &[Host], grupos: &[Grupo]) -> u64 {
     cobertura.sort_unstable();
     let mut ids_de_grupos: Vec<i64> = grupos.iter().map(|grupo| grupo.id).collect();
     ids_de_grupos.sort_unstable();
+    let mut verificados: Option<Vec<i64>> =
+        con_verificaciones.map(|hosts| hosts.iter().copied().collect());
+    if let Some(verificados) = verificados.as_mut() {
+        verificados.sort_unstable();
+    }
     let mut huella = std::hash::DefaultHasher::new();
     cobertura.hash(&mut huella);
     ids_de_grupos.hash(&mut huella);
+    verificados.hash(&mut huella);
     huella.finish()
 }
 
@@ -714,6 +734,34 @@ impl EstadoAgentes {
             self.con_sudo_en_vuelo.clear();
         }
         self.con_sudo_en_vuelo.insert(peticion, host_id);
+    }
+
+    /// Lo aprobado con sudo ya no está en vuelo (sudo rechazó la contraseña y
+    /// la petición sigue pendiente).
+    pub(crate) fn olvidar_aprobacion_con_sudo(&mut self, peticion: u64) {
+        self.con_sudo_en_vuelo.remove(&peticion);
+    }
+
+    /// Cuántas contraseñas de sudo rechazó ya el host en esta petición.
+    #[must_use]
+    pub(crate) fn intentos_sudo(&self, peticion: u64, creada_epoca: i64) -> u8 {
+        self.intentos_sudo
+            .get(&(peticion, creada_epoca))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Suma una contraseña rechazada a la petición y devuelve cuántas van.
+    pub(crate) fn sumar_intento_sudo(&mut self, peticion: u64, creada_epoca: i64) -> u8 {
+        let clave = (peticion, creada_epoca);
+        if self.intentos_sudo.len() >= TOPE_INTENTOS_SUDO
+            && !self.intentos_sudo.contains_key(&clave)
+        {
+            self.intentos_sudo.clear();
+        }
+        let intentos = self.intentos_sudo.entry(clave).or_insert(0);
+        *intentos = intentos.saturating_add(1);
+        *intentos
     }
 
     /// Cuántas peticiones están sin terminar (pendientes de aprobar o en
@@ -1893,7 +1941,18 @@ impl App {
     /// servidor con `ModosCambiados`, como al dar o quitar uno, para que relea
     /// sin esperar a su relectura periódica. La primera lectura solo se apunta.
     pub(crate) fn cobertura_tras_recargar(&mut self) {
-        let huella = huella_de_cobertura(&self.hosts, &self.grupos);
+        // Las verificaciones previas se guardan aparte de los hosts (la ficha):
+        // un host que las gana deja de poder ir por la vía libre, y el
+        // servidor tiene que saberlo ya, no en su próxima relectura.
+        let con_verificaciones: Option<HashSet<i64>> =
+            self.almacen.verificaciones_por_host().ok().map(|todas| {
+                todas
+                    .into_iter()
+                    .filter(|(_, verificaciones)| verificaciones.alguna_activa())
+                    .map(|(host_id, _)| host_id)
+                    .collect()
+            });
+        let huella = huella_de_cobertura(&self.hosts, &self.grupos, con_verificaciones.as_ref());
         if self
             .agentes
             .huella_cobertura
