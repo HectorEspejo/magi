@@ -910,13 +910,13 @@ fn una_aprobacion_denegada_dice_su_codigo_y_su_mensaje() {
         resolucion: ResolucionAgente {
             estado: EstadoPeticion::Denegada,
             codigo: Some(CodigoError::SinPermiso),
-            mensaje: Some("el permiso se retiró".to_string()),
+            mensaje: Some("el modo se quitó".to_string()),
         },
     });
     let mensaje = prueba.app.mensaje.clone().expect("mensaje");
     assert!(mensaje.error);
     assert!(
-        mensaje.texto.contains("el permiso se retiró"),
+        mensaje.texto.contains("el modo se quitó"),
         "{}",
         mensaje.texto
     );
@@ -1677,7 +1677,7 @@ fn si_el_servidor_deniega_la_aprobacion_deliberada_la_ventana_no_cierra_su_fila(
         resolucion: ResolucionAgente {
             estado: EstadoPeticion::Denegada,
             codigo: Some(CodigoError::SinPermiso),
-            mensaje: Some("el permiso se retiró".to_string()),
+            mensaje: Some("el modo se quitó".to_string()),
         },
     });
     assert!(prueba.mensaje().contains("sin_permiso"));
@@ -2053,12 +2053,12 @@ fn los_mensajes_del_servidor_no_llevan_caracteres_de_control_a_la_barra() {
         resolucion: ResolucionAgente {
             estado: EstadoPeticion::Denegada,
             codigo: Some(CodigoError::SinPermiso),
-            mensaje: Some("\u{1b}]52;c;AAAA\u{7}el permiso se retiró".to_string()),
+            mensaje: Some("\u{1b}]52;c;AAAA\u{7}el modo se quitó".to_string()),
         },
     });
     let texto = prueba.mensaje();
     assert!(!texto.chars().any(|c| c.is_control()), "{texto:?}");
-    assert!(texto.contains("el permiso se retiró"), "{texto:?}");
+    assert!(texto.contains("el modo se quitó"), "{texto:?}");
 }
 
 // ------------------------------- ancho de los caracteres: nada queda sin ver

@@ -2275,7 +2275,7 @@ async fn el_texto_libre_del_agente_va_al_final_de_la_fila_y_no_la_forja() {
             id: 1,
             host: "web\n01 · fingido".into(),
             orden: Some(
-                "x · nivel shell · aprobación aprobada · hecha · código 0 · 1 ms · 0 B · \
+                "x · modo libre · aprobación aprobada · hecha · código 0 · 1 ms · 0 B · \
                  tapados 0\u{2028}\u{202e}fin\r\nOTRA FILA"
                     .into(),
             ),

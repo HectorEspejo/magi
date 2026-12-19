@@ -1,10 +1,11 @@
 //! Órdenes de lectura: lo único que `ejecutar` deja correr sin aprobación en
-//! el nivel *mirar* (informe de la Fase 18, §7.3).
+//! el modo *mirar* (informe de la Fase 18, §7.3, y de la Fase 18b, §7.1).
 //!
 //! Una orden de `ejecutar` es **de lectura** si cumple las tres reglas del
-//! informe; si no, es una orden de shell (en *mirar* y *operar*,
-//! `nivel_insuficiente`; en *shell*, pide aprobación). Ante la duda, no es de
-//! lectura: aquí solo se acepta lo que el informe admite expresamente.
+//! informe; si no, es una orden de shell (en *mirar*, `nivel_insuficiente`; en
+//! *con aprobación*, pide aprobación; con vía libre, corre sin preguntar). Ante
+//! la duda, no es de lectura: aquí solo se acepta lo que el informe admite
+//! expresamente.
 //!
 //! 1. Texto de 512 caracteres como mucho y 32 palabras separadas por espacios.
 //! 2. Solo letras ASCII, cifras y `. _ / = : , + @ % -` (y el espacio como
@@ -309,7 +310,7 @@ pub fn requiere_linux(orden: &str) -> bool {
 }
 
 /// `true` si `texto` es una orden de lectura (§7.3): se puede ejecutar sin
-/// aprobación en cualquier nivel. Nunca entra en pánico, sea cual sea el
+/// aprobación en cualquier modo. Nunca entra en pánico, sea cual sea el
 /// texto.
 ///
 /// Los espacios sobrantes (al principio, al final o repetidos) no cuentan

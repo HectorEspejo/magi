@@ -1,5 +1,5 @@
 //! Rutas de los agentes: normalización, ficheros sensibles y rutas protegidas
-//! (informe de la Fase 18, §7.4).
+//! (informe de la Fase 18, §7.4, y de la Fase 18b, §7.3).
 //!
 //! # Normalización
 //!
@@ -18,7 +18,11 @@
 //! un fichero que aún no existe, la real del directorio más el nombre) y se
 //! queda con lo más restrictivo.
 //!
-//! - **Sensibles** (no se leen ni se escriben sin un permiso con «sensibles»):
+//! - **Sensibles** (lo que se puede hacer con ellos lo decide el modo del host,
+//!   `modos::sensibles_permitidos`: en *mirar* no se leen ni se escriben; en
+//!   *con aprobación*, solo lo que aprueba la persona con `Ctrl+K`; con vía
+//!   libre, sin preguntar. CONTRATO-S2-LIBRE: hasta que llegue la vía libre, un
+//!   modo *libre* cuenta como *con aprobación*):
 //!   - los patrones de `[archivos] avisar` aplicados al nombre del fichero (por
 //!     defecto `.env*`, `*.pem`, `*.key` e `id_*`);
 //!   - `/etc/shadow` y `/etc/gshadow`, y todo nombre de `/etc` que empiece por
@@ -30,11 +34,12 @@
 //!     directorios de credenciales de la nube y de GnuPG, `~/.docker/config.json`,
 //!     `~/.config/gcloud/`, las claves privadas de `/etc/ssh`, `/etc/ssl/private/`,
 //!     `/etc/wireguard/`, `/etc/security/opasswd` y `/proc/<pid>/environ`.
-//! - **Protegidas** (ningún agente las escribe, ni con aprobación ni con
-//!   «sensibles»): cualquier ruta con un componente `.ssh`, todo componente
-//!   que empiece por `authorized_keys`, `/etc/sudoers` y todo lo que hay bajo
-//!   `/etc/sudoers.d/`, `/etc/passwd`, `/etc/group`, `/etc/shadow` y
-//!   `/etc/gshadow`. La ampliación de sensibles **no** añade protegidas.
+//! - **Protegidas** (ningún agente las escribe, en ningún modo: ni con
+//!   aprobación ni con vía libre): cualquier ruta con un componente `.ssh`,
+//!   todo componente que empiece por `authorized_keys`, `/etc/sudoers` y todo
+//!   lo que hay bajo `/etc/sudoers.d/`, `/etc/passwd`, `/etc/group`,
+//!   `/etc/shadow` y `/etc/gshadow`. La ampliación de sensibles **no** añade
+//!   protegidas.
 //!
 //! La lista es fija. Ojo con lo que dice el veredicto: una ruta puede ser
 //! protegida sin ser sensible (`/etc/passwd` se lee con normalidad, pero no se
@@ -115,8 +120,9 @@ pub const MAX_BYTES_PATRON: usize = 256;
 // listaba solo los patrones de `[archivos] avisar`, `/etc/shadow`,
 // `/etc/gshadow` y `.ssh/`. Una revisión adversarial demostró que un agente
 // podía leer entera una lista de credenciales que no estaba ahí. Se añaden
-// como sensibles (solo se leen con el permiso «sensibles»; NO se vuelven
-// protegidas) las siguientes. Todo en minúsculas: se compara con `plegar`.
+// como sensibles (lo que se puede hacer con ellas lo decide el modo, como con
+// las demás; NO se vuelven protegidas) las siguientes. Todo en minúsculas: se
+// compara con `plegar`.
 
 /// Nombres de fichero sensibles en cualquier directorio: credenciales de
 /// herramientas y historiales de intérpretes.
@@ -275,20 +281,22 @@ pub fn normalizar(ruta: &str) -> Result<String, String> {
 pub enum VeredictoRuta {
     /// Nada la restringe.
     Permitida,
-    /// No se lee ni se escribe sin un permiso con «sensibles».
+    /// En *mirar* no se lee ni se escribe; en *con aprobación*, solo con la
+    /// aprobación de la persona.
     Sensible,
-    /// Ningún agente la escribe, ni con aprobación ni con «sensibles».
+    /// Ningún agente la escribe, en ningún modo.
     Protegida,
 }
 
 /// Las dos propiedades por separado: una ruta puede ser protegida sin ser
-/// sensible (`/etc/passwd`: se lee, no se escribe) y al revés (`.env`: se
-/// escribe con permiso «sensibles»).
+/// sensible (`/etc/passwd`: se lee, no se escribe) y al revés (`.env`: en
+/// *con aprobación* se escribe con su diff, aprobado).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Clasificacion {
-    /// No se lee ni se escribe sin un permiso con «sensibles».
+    /// En *mirar* no se lee ni se escribe; en *con aprobación*, solo con la
+    /// aprobación de la persona.
     pub sensible: bool,
-    /// Ningún agente la escribe, ni con aprobación ni con «sensibles».
+    /// Ningún agente la escribe, en ningún modo.
     pub protegida: bool,
 }
 

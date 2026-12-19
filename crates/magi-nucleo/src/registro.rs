@@ -142,12 +142,14 @@ pub const PERMISO_AGENTE_DADO: &str = "permiso_agente_dado";
 pub const PERMISO_AGENTE_RENOVADO: &str = "permiso_agente_renovado";
 /// Se retiró un permiso con `x` (agente y permiso).
 pub const PERMISO_AGENTE_RETIRADO: &str = "permiso_agente_retirado";
-/// Corte de todos los agentes con `X` o `magi agentes cortar` (permisos
-/// retirados y peticiones pendientes y en curso cortadas).
+/// Corte de todos los agentes con `X` o `magi agentes cortar` (modos quitados,
+/// con las vías libres entre ellos, y peticiones pendientes y en curso
+/// cortadas; en la F18, permisos retirados).
 pub const AGENTES_CORTADOS: &str = "agentes_cortados";
-/// Lo anota el servidor al terminar una petición de un agente: agente,
-/// herramienta, host, objetivo tapado y recortado, nivel, aprobación,
-/// resultado, código de salida, duración, bytes y tapados; nunca la salida.
+/// Lo anota el servidor al terminar una petición de un agente: agente, prefijo
+/// de la clave, cliente, herramienta, modo (en la F18, nivel), aprobación,
+/// resultado, código de salida, duración, bytes, tapados, sudo, lo escrito
+/// (bytes y SHA-256), host y objetivo tapado y recortado; nunca la salida.
 pub const AGENTE_ACCION: &str = "agente_accion";
 /// Una conexión a la puerta con una clave que no vale (prefijo si lo tiene;
 /// como mucho una por minuto).

@@ -528,7 +528,7 @@ mod pruebas {
         let r = ResolucionAgente {
             estado: EstadoPeticion::Denegada,
             codigo: Some(CodigoError::SinPermiso),
-            mensaje: Some("el permiso se retiró".into()),
+            mensaje: Some("el modo se quitó".into()),
         };
         let texto = serde_json::to_string(&r).unwrap();
         assert!(texto.contains("\"sin_permiso\""), "{texto}");

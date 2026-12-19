@@ -1073,10 +1073,10 @@ pub struct Ficha {
     /// Valores con los que se abrió la ficha (reconectar y portapapeles
     /// remoto), para saber si cambiaron.
     pub terminal_original: (bool, bool),
-    // ------------------------------------------------ agentes (Fase 18)
-    /// Fichas de agente activas y sus permisos vigentes, leídos al abrir la
-    /// ficha (`construir_ficha`). Alimentan el bloque AGENTES, que se evalúa
-    /// contra el formulario tal como está (`vista_de_agentes`).
+    // ------------------------------------------- agentes (Fase 18 y 18b)
+    /// Los modos para agentes sin quitar, leídos al abrir la ficha
+    /// (`construir_ficha`). Alimentan el bloque AGENTES, que se evalúa contra
+    /// el formulario tal como está (`vista_de_agentes`).
     pub agentes: ficha_agentes::AgentesDeFicha,
 }
 
@@ -6543,7 +6543,7 @@ impl App {
         }
         ficha.etiqueta_equipo = self.etiqueta_equipo_para_ficha();
         ficha.sincronizacion_activa = self.config.sincronizacion.activa();
-        // Fichas de agente y permisos vigentes, para el bloque AGENTES.
+        // Los modos para agentes, para el bloque AGENTES.
         ficha.agentes = ficha_agentes::leer(&self.almacen);
         ficha
     }

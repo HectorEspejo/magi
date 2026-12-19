@@ -3653,7 +3653,7 @@ mod pruebas {
             resolucion: ResolucionAgente {
                 estado: EstadoPeticion::Denegada,
                 codigo: Some(CodigoError::SinPermiso),
-                mensaje: Some("el permiso se retiró".into()),
+                mensaje: Some("el modo se quitó".into()),
             },
         });
         ida_y_vuelta_servidor(MensajeServidor::SalidaAgente {

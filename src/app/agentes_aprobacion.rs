@@ -1615,7 +1615,7 @@ fn para_barra(texto: &str) -> String {
 
 /// El texto de la barra al llegar la respuesta a una resolución y si es un
 /// error (rojo). Con mensaje del servidor, es el mensaje («ya resuelta en otra
-/// ventana», «el permiso se retiró»…); sin él, el estado en castellano.
+/// ventana», «el modo se quitó»…); sin él, el estado en castellano.
 pub fn texto_de_resolucion(
     aprobaba: bool,
     agente: &str,
@@ -1803,13 +1803,10 @@ mod pruebas {
         let denegada = ResolucionAgente {
             estado: EstadoPeticion::Denegada,
             codigo: Some(CodigoError::SinPermiso),
-            mensaje: Some("el permiso se retiró".into()),
+            mensaje: Some("el modo se quitó".into()),
         };
         let (texto, error) = texto_de_resolucion(true, "claude", "web-01", 1 << 50, &denegada);
-        assert_eq!(
-            texto,
-            "claude en web-01: el permiso se retiró (sin_permiso)"
-        );
+        assert_eq!(texto, "claude en web-01: el modo se quitó (sin_permiso)");
         assert!(error);
 
         let aprobada = ResolucionAgente {

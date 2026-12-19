@@ -45,10 +45,6 @@
 //! Este módulo no escribe en REGISTRO: lo anotan el cliente y el servidor con
 //! `registro::anotar`, cuando el efecto ya se ha producido. La única excepción
 //! es la propia migración 13 (`agentes_migrados`), que no pasa por aquí.
-//!
-//! LEGADO-S1: lo de la Fase 18 (fichas, niveles y permisos) vive tal cual en
-//! `agentes_legado.rs` y se reexporta desde aquí para que el escritorio siga
-//! compilando hasta que lo retire la última pista del sprint.
 
 use std::collections::HashSet;
 use std::fmt;
@@ -61,10 +57,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::almacen::transaccion;
 use crate::escritorio::TipoHost;
-
-// LEGADO-S1: fichas, niveles y permisos de la Fase 18. Se retira al cerrar el
-// Sprint 1 de la Fase 18b.
-pub use super::agentes_legado::*;
 
 /// Quién quita un modo: el usuario (`x` en la vista, `t` o `m` en el panel).
 pub const QUITADO_POR_USUARIO: &str = "usuario";
@@ -248,7 +240,7 @@ pub struct CorteModos {
 // ----------------------------------------------------------------- validación
 
 /// ¿Es una huella válida? SHA-256 en hexadecimal: 64 caracteres en minúscula.
-pub(crate) fn es_huella_valida(huella: &str) -> bool {
+fn es_huella_valida(huella: &str) -> bool {
     huella.len() == LONGITUD_HUELLA_CLAVE
         && huella
             .bytes()
@@ -257,7 +249,7 @@ pub(crate) fn es_huella_valida(huella: &str) -> bool {
 
 /// ¿Es un prefijo válido? `magi_ag_` y cuatro caracteres del alfabeto de la
 /// clave (base64url): 12 en total. Nunca es la clave entera.
-pub(crate) fn es_prefijo_valido(prefijo: &str) -> bool {
+fn es_prefijo_valido(prefijo: &str) -> bool {
     prefijo.len() == LONGITUD_PREFIJO_CLAVE
         && prefijo.starts_with(PREFIJO_CLAVE)
         && prefijo
@@ -268,7 +260,7 @@ pub(crate) fn es_prefijo_valido(prefijo: &str) -> bool {
 
 /// Comprueba la huella y el prefijo antes de guardarlos. Los mensajes no repiten
 /// lo recibido: podría ser la clave entera.
-pub(crate) fn validar_clave(clave_hash: &str, clave_prefijo: &str) -> Result<()> {
+fn validar_clave(clave_hash: &str, clave_prefijo: &str) -> Result<()> {
     if !es_huella_valida(clave_hash) {
         bail!(
             "la huella de la clave de agentes es un SHA-256: {LONGITUD_HUELLA_CLAVE} caracteres \
@@ -309,17 +301,17 @@ pub fn validar_duracion(modo: ModoAgente, duracion_min: u32) -> Result<()> {
 }
 
 /// La fecha de un texto guardado, o `None` si no es una fecha ISO 8601.
-pub(crate) fn parsear_fecha(texto: &str) -> Option<DateTime<FixedOffset>> {
+fn parsear_fecha(texto: &str) -> Option<DateTime<FixedOffset>> {
     DateTime::parse_from_rfc3339(texto).ok()
 }
 
 /// El `ahora` que recibe una operación. Un reloj que no se entiende es un error
 /// de quien llama, nunca algo que escribir en la base.
-pub(crate) fn exigir_ahora(ahora: &str) -> Result<DateTime<FixedOffset>> {
+fn exigir_ahora(ahora: &str) -> Result<DateTime<FixedOffset>> {
     parsear_fecha(ahora).ok_or_else(|| anyhow!("la fecha de la operación no es válida"))
 }
 
-pub(crate) fn formatear_fecha(fecha: &DateTime<FixedOffset>) -> String {
+fn formatear_fecha(fecha: &DateTime<FixedOffset>) -> String {
     fecha.format(FORMATO_FECHA).to_string()
 }
 
@@ -389,12 +381,12 @@ fn normalizar_destinos(modo: ModoAgente, destinos: &[DestinoModo]) -> Result<Vec
 /// Una fila que no se puede interpretar: su id y por qué (sin datos de la fila:
 /// el motivo va al log).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Ilegible {
+struct Ilegible {
     id: i64,
     motivo: String,
 }
 
-pub(crate) fn fila_ilegible<T>(
+fn fila_ilegible<T>(
     id: i64,
     motivo: impl Into<String>,
 ) -> rusqlite::Result<std::result::Result<T, Ilegible>> {
@@ -409,7 +401,7 @@ pub(crate) fn fila_ilegible<T>(
 /// texto que no es UTF-8 o un entero fuera de rango. Solo lo que viene del
 /// propio SQLite (un fallo de entrada y salida, una base ocupada) se propaga: no
 /// es culpa de la fila. El motivo nunca lleva el valor.
-pub(crate) fn tolerar<T>(
+fn tolerar<T>(
     id: i64,
     leido: rusqlite::Result<std::result::Result<T, Ilegible>>,
 ) -> rusqlite::Result<std::result::Result<T, Ilegible>> {
@@ -460,7 +452,7 @@ static AVISADAS: Mutex<Vec<Avisada>> = Mutex::new(Vec::new());
 /// sin límite ni el log se inunda (600 filas rotas no son 600 líneas por cada
 /// lectura). Una base en memoria no tiene ruta con la que distinguirla de otra:
 /// avisa de cada fila en cada lectura, con el mismo tope y el mismo resumen.
-pub(crate) fn avisar_ilegibles(
+fn avisar_ilegibles(
     conexion: &Connection,
     tabla: &'static str,
     legibles: &[i64],
@@ -543,7 +535,7 @@ pub(crate) fn avisar_ilegibles(
 
 /// ¿Existe una fila con ese id en la tabla? Solo se llama con un nombre de
 /// tabla fijo del código (GRUPOS), nunca con texto de fuera.
-pub(crate) fn existe(conexion: &Connection, tabla: &str, id: i64) -> Result<bool> {
+fn existe(conexion: &Connection, tabla: &str, id: i64) -> Result<bool> {
     Ok(conexion
         .query_row(
             &format!("SELECT 1 FROM {tabla} WHERE id = ?1"),

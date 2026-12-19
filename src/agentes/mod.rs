@@ -20,8 +20,6 @@ pub mod mcp;
 pub mod modos;
 pub mod nombre;
 pub mod ordenes_lectura;
-// LEGADO-S1: la evaluación por fichas y niveles de la F18 (la sustituye `modos`).
-pub mod permisos;
 pub mod peticiones;
 pub mod protocolo;
 pub mod rutas;

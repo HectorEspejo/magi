@@ -1,5 +1,6 @@
-//! Apoyo de `agentes_e2e` (Fase 18, sprint 3): el banco que monta de verdad
-//! todas las piezas a la vez y los clientes que hablan con ellas.
+//! Apoyo de `agentes_e2e` (Fase 18, sprint 3; Fase 18b, modos y una clave): el
+//! banco que monta de verdad todas las piezas a la vez y los clientes que
+//! hablan con ellas.
 //!
 //! - El **servidor de sesiones** real y su puerta, en proceso (`comun::escenario`),
 //!   con el servidor SSH de prueba y el `sftp-server` de OpenSSH.
@@ -9,6 +10,13 @@
 //!   puerta (el directorio de ejecución del escenario es `<raiz>/runtime` y su
 //!   puerta, `<raiz>/magi-agentes`: con `XDG_RUNTIME_DIR=<raiz>` el binario
 //!   calcula la misma ruta).
+//! - La **carpeta de datos** de esos procesos es la del escenario: en su
+//!   `XDG_DATA_HOME`, `magi` es un enlace a ella. Así `magi mcp` lee la clave
+//!   de `agentes.clave` (Fase 18b) como en un equipo de verdad, y lo que hace
+//!   la persona por la línea de órdenes (`magi agentes config … --rehacer`)
+//!   cambia la misma `magi.db` que lee el servidor. Para `magi agentes`, que
+//!   habla con el socket de siempre, hay otro `XDG_RUNTIME_DIR` cuyo `magi` es
+//!   un enlace al directorio de ejecución del escenario.
 //! - Un **cliente MCP** de prueba asíncrono (JSON-RPC 2.0 por stdio) sobre un
 //!   `tokio::process::Child` con `kill_on_drop`: aunque una prueba falle, no
 //!   queda ningún proceso vivo.
@@ -21,6 +29,7 @@
 #![allow(dead_code)]
 
 use std::collections::BTreeSet;
+use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -34,16 +43,17 @@ use tokio::task::JoinHandle;
 
 use magi::agentes::claves;
 use magi::agentes::peticiones::{
-    DecisionAgente, DetallePeticionAgente, InfoActividadAgente, InfoPeticionAgente,
-    ResolucionAgente,
+    DecisionAgente, DetallePeticionAgente, InfoActividadAgente, InfoAgenteConectado,
+    InfoPeticionAgente, ResolucionAgente,
 };
-use magi::almacen::agentes::{DestinoPermiso, NivelAgente};
+use magi::almacen::agentes::{DestinoModo, ModoAgente};
 use magi::config::{Config, Rutas};
 use magi::modelo::DatosHost;
 use magi::protocolo::{DeliberacionLanzada, MensajeCliente, MensajeServidor, Secreto};
 use magi::servidor::puerta::{self, GanchoPruebas};
 
 use crate::binarios::BinariosFalsos;
+use crate::comun::agentes;
 use crate::comun::*;
 
 /// Plazo por defecto de una respuesta de `magi mcp`. Generoso (la máquina de
@@ -53,6 +63,14 @@ pub const ESPERA: Duration = Duration::from_secs(40);
 /// Un tramo largo: el de las llamadas que no deben quedarse en `pendiente`
 /// por culpa de la prisa (lecturas, esperas con aprobación en vuelo).
 pub const TRAMO_LARGO: Duration = Duration::from_secs(30);
+
+/// Cómo se presenta el cliente MCP de estas pruebas (`clientInfo.name`): como
+/// Claude Code.
+pub const NOMBRE_DEL_CLIENTE: &str = "Claude Code";
+
+/// El nombre del agente que ven la ventana y REGISTRO: el del cliente MCP,
+/// normalizado por el servidor (Fase 18b).
+pub const AGENTE: &str = "claude-code";
 
 // ======================================================== datos de ejemplo
 
@@ -232,8 +250,20 @@ pub struct ClienteMcp {
 
 impl ClienteMcp {
     /// Arranca `comando` (ya con su entorno) y hace el saludo de MCP
-    /// (`initialize` y `notifications/initialized`).
+    /// (`initialize` y `notifications/initialized`) como Claude Code: con
+    /// `clientInfo.name` «Claude Code», que sin `MAGI_AGENTE_NOMBRE` es el nombre
+    /// del agente (`claude-code`, Fase 18b). `clave` es la que no puede salir
+    /// nunca por stdout ni por stderr (vaya o no en el entorno).
     pub async fn arrancar(comando: Command, clave: Option<&str>) -> ClienteMcp {
+        Self::arrancar_como(comando, clave, NOMBRE_DEL_CLIENTE).await
+    }
+
+    /// Como [`Self::arrancar`], presentándose con otro `clientInfo.name`.
+    pub async fn arrancar_como(
+        comando: Command,
+        clave: Option<&str>,
+        nombre_cliente: &str,
+    ) -> ClienteMcp {
         let mut cliente = Self::sin_saludo(comando, clave);
         let inicio = cliente
             .peticion(
@@ -241,7 +271,7 @@ impl ClienteMcp {
                 json!({
                     "protocolVersion": "2024-11-05",
                     "capabilities": {},
-                    "clientInfo": {"name": "prueba-e2e", "version": "0"}
+                    "clientInfo": {"name": nombre_cliente, "version": "0"}
                 }),
             )
             .await;
@@ -304,6 +334,11 @@ impl ClienteMcp {
     /// Añade un texto que no debe salir nunca por stdout ni por stderr.
     pub fn prohibir(&mut self, texto: &str) {
         self.prohibidos.push(texto.to_string());
+    }
+
+    /// El pid del proceso `magi mcp` (el que la puerta ve por `peer_cred`).
+    pub fn pid(&self) -> Option<u32> {
+        self.hijo.id()
     }
 
     async fn enviar(&mut self, mensaje: &Value) {
@@ -586,8 +621,9 @@ pub fn lanzar_proceso(comando: Command, plazo: Duration) -> JoinHandle<SalidaPro
 /// Cómo se monta el banco.
 pub struct Opciones {
     pub hosts: usize,
-    pub nivel: NivelAgente,
-    pub sensibles: bool,
+    /// El modo que da el banco sobre el primer host (8 h): los sensibles los
+    /// decide el modo (Fase 18b).
+    pub modo: ModoAgente,
     /// Con qué usuario entra MAGI en el host (`None`: `usuario1`, que cae al
     /// dueño del directorio de inicio: quien corre las pruebas). Con otro
     /// usuario del `/etc/passwd`, lo que escribe quien corre las pruebas pide
@@ -614,8 +650,7 @@ impl Default for Opciones {
     fn default() -> Self {
         Self {
             hosts: 1,
-            nivel: NivelAgente::Shell,
-            sensibles: false,
+            modo: ModoAgente::ConAprobacion,
             usuario: None,
             sudo: "sin_clave",
             config: None,
@@ -628,25 +663,21 @@ impl Default for Opciones {
     }
 }
 
-/// Una ficha de agente sembrada en la base de datos.
-#[derive(Clone)]
-pub struct Agente {
-    pub id: i64,
-    pub clave: String,
-    pub hash: String,
-    pub prefijo: String,
-    pub permiso_id: i64,
-}
-
 /// Todo lo que necesita una prueba de extremo a extremo.
 pub struct Banco {
     pub escenario: Escenario,
     pub binarios: BinariosFalsos,
     /// Los ficheros del «host» de esta prueba (el host es esta misma máquina).
     pub remoto: tempfile::TempDir,
-    pub agente: Agente,
-    /// El hogar y las carpetas XDG de los procesos `magi` de la prueba (nada
-    /// que ver con las del servidor en proceso).
+    /// La clave de agentes del equipo (en CLAVE_AGENTES y en `agentes.clave`).
+    pub clave: String,
+    /// Su prefijo (`magi_ag_` y cuatro más), el que anota REGISTRO.
+    pub prefijo: String,
+    /// El modo que dio el banco sobre el primer host.
+    pub modo_id: i64,
+    /// El hogar y las carpetas XDG de los procesos `magi` de la prueba. Solo
+    /// comparten con el servidor en proceso la carpeta de datos (por un
+    /// enlace) y, en el de la persona, el directorio de ejecución.
     ajeno: tempfile::TempDir,
     pub log: BufferDeLog,
     ventana_id: u64,
@@ -762,12 +793,15 @@ impl Banco {
         if let Some(usuario) = &opciones.usuario {
             cambiar_usuario_del_host(&rutas, escenario.hosts[0], usuario);
         }
-        let agente = sembrar(
+        // La clave del equipo, como la deja `magi agentes config`: su fila y
+        // `agentes.clave` (600), que leen `magi mcp` y `magi agente` si no hay
+        // `MAGI_AGENTE_CLAVE`. Y el modo de la prueba sobre el primer host.
+        let clave = agentes::sembrar_clave_y_fichero(&rutas);
+        let prefijo = clave[..claves::LONGITUD_PREFIJO].to_string();
+        let modo_id = agentes::dar_modo(
             &rutas,
-            "claude",
-            opciones.nivel,
-            opciones.sensibles,
-            &escenario.hosts[..1],
+            opciones.modo,
+            &[DestinoModo::Host(escenario.hosts[0])],
         );
         puerta::fijar_gancho_de_pruebas(
             &rutas,
@@ -780,14 +814,24 @@ impl Banco {
             .prefix("e2e")
             .tempdir()
             .expect("entorno de los procesos");
-        for sub in ["h", "d", "c", "e"] {
+        for sub in ["h", "d", "c", "e", "r"] {
             std::fs::create_dir_all(ajeno.path().join(sub)).expect("carpeta del entorno");
         }
+        // `XDG_DATA_HOME/magi` es la carpeta de datos del escenario: la misma
+        // `magi.db` y el mismo `agentes.clave` (el fichero sigue siendo normal;
+        // el enlace es una carpeta de su ruta, que `lstat` no mira).
+        symlink(&rutas.datos, ajeno.path().join("d").join("magi")).expect("enlace a los datos");
+        // Y el `XDG_RUNTIME_DIR` de la persona (`magi agentes`), su directorio
+        // de ejecución: el socket de siempre del servidor de la prueba.
+        symlink(&rutas.runtime, ajeno.path().join("r").join("magi"))
+            .expect("enlace al directorio de ejecución");
         Some(Banco {
             escenario,
             binarios,
             remoto: tempfile::tempdir().expect("ficheros del host"),
-            agente,
+            clave,
+            prefijo,
+            modo_id,
             ajeno,
             log,
             ventana_id: 1 << 48,
@@ -866,7 +910,8 @@ impl Banco {
 
     /// `magi <argumentos>` con un entorno aislado y la puerta de esta prueba.
     /// Con `clave`, la pasa en `MAGI_AGENTE_CLAVE`; sin ella, la variable ni
-    /// existe.
+    /// existe y la clave sale de `agentes.clave` (la carpeta de datos es la del
+    /// escenario).
     pub fn comando(&self, argumentos: &[&str], clave: Option<&str>) -> Command {
         self.comando_en(argumentos, clave, &self.raiz())
     }
@@ -909,13 +954,57 @@ impl Banco {
         comando
     }
 
-    /// Un `magi mcp` con la clave del agente de la prueba, ya saludado.
-    pub async fn mcp(&self) -> ClienteMcp {
-        self.mcp_con(Some(&self.agente.clave.clone())).await
+    /// `magi <argumentos>` como lo ejecuta la persona en su terminal (`magi
+    /// agentes`, `magi agentes config`): la carpeta de datos del escenario y su
+    /// directorio de ejecución (el socket de siempre del servidor de la
+    /// prueba), sin `MAGI_AGENTE_CLAVE`. Ninguna de esas órdenes arranca un
+    /// servidor.
+    pub fn comando_de_la_persona(&self, argumentos: &[&str]) -> Command {
+        let mut comando = self.comando(argumentos, None);
+        comando.env("XDG_RUNTIME_DIR", self.ajeno.path().join("r"));
+        comando
     }
 
+    /// Un `magi mcp` como lo deja configurado MAGI en Linux: sin
+    /// `MAGI_AGENTE_CLAVE` (lee `agentes.clave`) ni `MAGI_AGENTE_NOMBRE` (el
+    /// nombre es el del cliente MCP), ya saludado.
+    pub async fn mcp(&self) -> ClienteMcp {
+        ClienteMcp::arrancar(self.comando(&["mcp"], None), Some(&self.clave)).await
+    }
+
+    /// Un `magi mcp` con esa clave en `MAGI_AGENTE_CLAVE` (que no se relee
+    /// nunca), o sin clave ninguna en el entorno.
     pub async fn mcp_con(&self, clave: Option<&str>) -> ClienteMcp {
         ClienteMcp::arrancar(self.comando(&["mcp"], clave), clave).await
+    }
+
+    /// Un `magi mcp` que lee la clave del fichero y declara su nombre en
+    /// `MAGI_AGENTE_NOMBRE` (que gana al del cliente MCP).
+    pub async fn mcp_llamado(&self, nombre: &str) -> ClienteMcp {
+        let mut comando = self.comando(&["mcp"], None);
+        comando.env("MAGI_AGENTE_NOMBRE", nombre);
+        ClienteMcp::arrancar(comando, Some(&self.clave)).await
+    }
+
+    // ------------------------------------------------------- agentes.clave
+
+    /// `agentes.clave` en la carpeta de datos del escenario (la misma que ven
+    /// los procesos de la prueba).
+    pub fn ruta_de_la_clave(&self) -> PathBuf {
+        magi::agentes::clave::ruta(self.rutas())
+    }
+
+    /// La clave que hay ahora en `agentes.clave`.
+    pub fn clave_del_fichero(&self) -> String {
+        std::fs::read_to_string(self.ruta_de_la_clave())
+            .expect("leyendo agentes.clave")
+            .trim()
+            .to_string()
+    }
+
+    /// Quita `agentes.clave` (la fila de CLAVE_AGENTES se queda).
+    pub fn quitar_fichero_de_clave(&self) {
+        std::fs::remove_file(self.ruta_de_la_clave()).expect("quitando agentes.clave");
     }
 
     // ------------------------------------------------------- la base de datos
@@ -924,15 +1013,42 @@ impl Banco {
         con_almacen(self.rutas(), trabajo)
     }
 
-    /// Otra ficha de agente con permiso de ese nivel sobre esos hosts.
-    pub fn otro_agente(
-        &self,
-        nombre: &str,
-        nivel: NivelAgente,
-        sensibles: bool,
-        hosts: &[i64],
-    ) -> Agente {
-        sembrar(self.rutas(), nombre, nivel, sensibles, hosts)
+    /// Da otro modo (8 h) sobre esos destinos, como `m` en la vista Agentes;
+    /// devuelve su id. Vale para todos los agentes: la clave es una.
+    pub fn dar_modo(&self, modo: ModoAgente, destinos: &[DestinoModo]) -> i64 {
+        agentes::dar_modo(self.rutas(), modo, destinos)
+    }
+
+    /// Quita un modo, como `x` en la vista Agentes.
+    pub fn quitar_modo(&self, id: i64) {
+        agentes::quitar_modo(self.rutas(), id);
+    }
+
+    /// Crea un grupo y mete en él esos hosts, como la vista Hosts.
+    pub fn grupo_con(&self, nombre: &str, hosts: &[i64]) -> i64 {
+        self.con_almacen(|almacen| {
+            let grupo = almacen.crear_grupo(nombre).expect("creando el grupo");
+            for host_id in hosts {
+                let host = almacen.obtener_host(*host_id).expect("host");
+                almacen
+                    .actualizar_host(
+                        *host_id,
+                        &DatosHost {
+                            nombre: host.nombre.clone(),
+                            grupo_id: Some(grupo),
+                            direccion: host.direccion.clone(),
+                            puerto: host.puerto,
+                            tipo: host.tipo,
+                            usuario: host.usuario.clone(),
+                            identidad_ref: host.identidad_ref.clone(),
+                            etiquetas: host.etiquetas.clone(),
+                            ..DatosHost::default()
+                        },
+                    )
+                    .expect("actualizando el host");
+            }
+            grupo
+        })
     }
 
     /// Pone una etiqueta a un host, como lo haría la vista Hosts.
@@ -1169,7 +1285,7 @@ impl Banco {
         }
     }
 
-    /// `CortarAgentes` desde la ventana, tal cual (sin retirar permisos).
+    /// `CortarAgentes` desde la ventana, tal cual (sin quitar los modos).
     pub async fn cortar_desde_la_ventana(&mut self) -> (u32, u32) {
         let peticion_id = self.siguiente_ventana();
         self.escenario
@@ -1191,24 +1307,42 @@ impl Banco {
         }
     }
 
-    /// La `X` de la vista Agentes: lo que hace `magi agentes cortar` (retirar
-    /// todos los permisos vigentes, `CortarAgentes` al servidor y la fila
-    /// `agentes_cortados` de REGISTRO). Es el código real de la orden, contra
-    /// el servidor de esta prueba. Devuelve su código de salida.
-    pub async fn pulsar_x(&mut self) -> i32 {
-        let rutas = self.rutas().clone();
-        magi::agentes::cli_gestion::ejecutar(
-            &rutas,
-            Some(magi::agentes::cli_gestion::OrdenAgentes::Cortar),
-            false,
+    /// La `X` de la vista Agentes: `magi agentes cortar`, el binario de verdad
+    /// en el terminal de la persona (quita todos los modos vigentes, manda
+    /// `CortarAgentes` al servidor de esta prueba y anota `agentes_cortados` en
+    /// REGISTRO). Devuelve lo que dejó el proceso.
+    pub async fn pulsar_x(&mut self) -> SalidaProceso {
+        ejecutar_proceso(
+            self.comando_de_la_persona(&["agentes", "cortar"]),
+            Duration::from_secs(30),
         )
         .await
-        .expect("magi agentes cortar")
     }
 
     /// La actividad que ha difundido el servidor a la ventana.
     pub fn actividad(&self) -> Vec<InfoActividadAgente> {
         ultima_actividad(&self.escenario)
+    }
+
+    /// La lista de agentes conectados que ve la ventana cuando cumple la
+    /// condición (`AgentesConectados`, Fase 18b).
+    pub async fn conectados_cuando(
+        &mut self,
+        descripcion: &str,
+        condicion: impl Fn(&[InfoAgenteConectado]) -> bool,
+    ) -> Vec<InfoAgenteConectado> {
+        let cumplida = self
+            .escenario
+            .hasta(Duration::from_secs(20), |e| {
+                condicion(&ultimos_conectados(e))
+            })
+            .await;
+        assert!(
+            cumplida,
+            "los conectados no llegaron a cumplir «{descripcion}»: {:?}",
+            ultimos_conectados(&self.escenario)
+        );
+        ultimos_conectados(&self.escenario)
     }
 
     // ------------------------------------------------------ comprobaciones
@@ -1373,32 +1507,6 @@ impl LlaveroFalso {
 
 // ----------------------------------------------------------------- la base
 
-pub fn sembrar(
-    rutas: &Rutas,
-    nombre: &str,
-    nivel: NivelAgente,
-    sensibles: bool,
-    hosts: &[i64],
-) -> Agente {
-    let destinos: Vec<DestinoPermiso> = hosts.iter().map(|id| DestinoPermiso::Host(*id)).collect();
-    con_almacen(rutas, |almacen| {
-        let generada = claves::generar().expect("clave");
-        let id = almacen
-            .crear_agente(nombre, "", &generada.hash, &generada.prefijo)
-            .expect("ficha");
-        let permiso_id = almacen
-            .dar_permiso_agente(id, nivel, sensibles, &destinos, 8)
-            .expect("permiso");
-        Agente {
-            id,
-            clave: generada.clave.to_string(),
-            hash: generada.hash.clone(),
-            prefijo: generada.prefijo.clone(),
-            permiso_id,
-        }
-    })
-}
-
 fn cambiar_usuario_del_host(rutas: &Rutas, host_id: i64, usuario: &str) {
     con_almacen(rutas, |almacen| {
         let host = almacen.obtener_host(host_id).expect("host");
@@ -1430,6 +1538,19 @@ pub fn ultima_lista(escenario: &Escenario) -> Vec<InfoPeticionAgente> {
         .rev()
         .find_map(|mensaje| match mensaje {
             MensajeServidor::PeticionesAgente { lista } => Some(lista.clone()),
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
+/// La última lista `AgentesConectados` que vio la ventana (vacía si ninguna).
+pub fn ultimos_conectados(escenario: &Escenario) -> Vec<InfoAgenteConectado> {
+    escenario
+        .vistos
+        .iter()
+        .rev()
+        .find_map(|mensaje| match mensaje {
+            MensajeServidor::AgentesConectados { lista } => Some(lista.clone()),
             _ => None,
         })
         .unwrap_or_default()

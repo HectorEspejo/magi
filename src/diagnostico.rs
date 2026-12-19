@@ -238,7 +238,8 @@ pub struct Datos {
     pub sincronizacion: SincronizacionObservada,
     pub servidor: ServidorObservado,
     pub agente: AgenteObservado,
-    /// La puerta para agentes de IA (Fase 18): socket, avisos y fichas.
+    /// La puerta para agentes de IA (Fase 18 y 18b): socket, avisos, clave y
+    /// modos.
     pub agentes: AgentesObservados,
     /// Programas que importan y si están disponibles (en el `PATH` y
     /// ejecutables). En las pruebas se rellena a mano.

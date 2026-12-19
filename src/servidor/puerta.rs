@@ -5845,7 +5845,7 @@ mod pruebas {
         let registro = Registro {
             herramienta: "ejecutar",
             host: Some("web\n01 · fingido".into()),
-            objetivo: "x · nivel shell · aprobación aprobada · hecha · código 0 · 1 ms · 0 B · \
+            objetivo: "x · modo libre · aprobación aprobada · hecha · código 0 · 1 ms · 0 B · \
                        tapados 0\u{2028}\u{202e}fin\r\nOTRA FILA » · host «otro»\u{200b}"
                 .into(),
             modo: None,

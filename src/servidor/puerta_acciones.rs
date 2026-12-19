@@ -34,8 +34,8 @@ use super::{puerta_escritura, puerta_orden, puerta_servicio, puerta_sftp};
 /// puerta que ya pasó la evaluación y cuyos argumentos están validados).
 #[derive(Debug, Clone)]
 pub(super) enum Solicitud {
-    /// `ejecutar` libre (en *shell*) o con sudo: texto, o lista de argumentos
-    /// si lleva sudo. El plazo ya viene acotado a 1-600 s.
+    /// `ejecutar` libre (en *con aprobación*) o con sudo: texto, o lista de
+    /// argumentos si lleva sudo. El plazo ya viene acotado a 1-600 s.
     Ejecutar {
         orden: Option<String>,
         argv: Option<Vec<String>>,
