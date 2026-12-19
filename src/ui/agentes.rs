@@ -18,6 +18,7 @@
 //! único degradador ASCII.
 
 mod dialogos;
+mod fin_libre;
 
 pub use dialogos::{dibujar_dialogo, minimo};
 

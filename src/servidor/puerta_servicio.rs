@@ -57,6 +57,13 @@
 //!   servidor por el registro de peticiones de agente (`TrabajoServidor.agentes`),
 //!   no por `estado.ejecuciones`, que es lo que enseña la vista Snippets a la
 //!   persona.
+//! - **Con vía libre** (Fase 18b, §7.5): un snippet cuyo comando lleva sudo
+//!   (`modos::snippet_lleva_sudo`, sobre el comando de la persona antes de poner
+//!   las variables) pide el permiso de sudo del host y corre como siempre, sin
+//!   bloqueo; los demás corren con el shell de acceso bajo el bloqueo de sudo
+//!   del host (`agentes.sh ejecutar_libre`, como una orden libre), y por eso su
+//!   comando ya resuelto no puede pasar de 16 KiB (desviación H3). Nada delibera
+//!   con vía libre, tampoco un snippet crítico.
 //!
 //! # Entrada no fiable
 //!
@@ -85,7 +92,10 @@ use magi_nucleo::servicios::acciones;
 use magi_nucleo::servicios::lectura::PrivilegioLeido;
 
 use crate::agentes::herramientas::{ErrorPuerta, PeticionRemota, RespuestaHerramienta};
-use crate::agentes::peticiones::{DetallePeticionAgente, NecesidadSudo, PlanDeliberacionAgente};
+use crate::agentes::modos;
+use crate::agentes::peticiones::{
+    Bloqueo, DetallePeticionAgente, NecesidadSudo, PlanDeliberacionAgente,
+};
 use crate::agentes::protocolo::CodigoError;
 use crate::agentes::salida::{salida_para_agente, tratar_texto_libre, Origen};
 use crate::modelo::{servicios_de, Grupo, Host};
@@ -101,7 +111,7 @@ use super::puerta::{invalida, leer_propia, nueva_peticion_id};
 use super::puerta_acciones::{
     PeticionPreparada, PlanPeticion, PlanServicio, PlanSnippet, Solicitud,
 };
-use super::puerta_exec::privilegio_del_host;
+use super::puerta_exec::{ejecutar_libre_texto, privilegio_del_host, MAX_ORDEN_LIBRE};
 use super::puerta_herramientas::{
     acotar_respuesta, clasificar_error_conexion, tomar_conexion, Estado, MENSAJE_FALLO_CONEXION,
     MENSAJE_INALCANZABLE,
@@ -141,6 +151,11 @@ const MENSAJE_SIN_EXEC: &str = "El host no admitió ejecutar la orden de MAGI po
      restringida o un servidor que no deja ejecutar órdenes?).";
 const MENSAJE_INTERRUMPIDA: &str =
     "La tarea de MAGI que ejecutaba la petición se interrumpió. Avisa a la persona.";
+/// Con vía libre, un snippet sin sudo va en la línea de órdenes del host
+/// (desviación H3).
+const MENSAJE_SNIPPET_LARGO_PARA_LIBRE: &str = "Con vía libre, el comando de este \
+     snippet (ya con sus variables) no puede pasar de 16 KiB: va en la línea de órdenes del host. \
+     No se ejecutó nada; pide a la persona que lo lance ella o que lo acorte.";
 
 /// Lo que lee un agente cuando el script sale con `ERROR sin_privilegio`: la vista
 /// dice «dale la contraseña de sudo con «!»», que es una instrucción para la
@@ -1117,6 +1132,9 @@ async fn preparar_snippet(
             comando,
             critico: snippet.critico,
             timeout_seg: snippet.timeout_seg,
+            // El comando de la persona, antes de poner las variables (D517).
+            lleva_sudo: modos::snippet_lleva_sudo(&snippet.comando),
+            bloqueo: None,
         }),
         herramienta: "lanzar_snippet",
         resumen: snippet.nombre,
@@ -1170,6 +1188,9 @@ async fn trabajo_snippet(
         return Err(invalida(MENSAJE_SNIPPET_INVALIDO));
     }
     let plazo = plazo_de_snippet(plan.timeout_seg);
+    if let Some(bloqueo) = plan.bloqueo {
+        return trabajo_snippet_libre(estado, peticion, plan, plazo, bloqueo, cancelar).await;
+    }
     // Si la cancelación está lista a la vez que la conexión, gana ella (`biased;`).
     let tomada = tokio::select! {
         biased;
@@ -1218,6 +1239,84 @@ async fn trabajo_snippet(
         FinExec::Cancelado => Err(cortada()),
         FinExec::Fallo(motivo) => Err(error_de_exec(&motivo)),
     }
+}
+
+/// Un snippet sin sudo por la vía libre (Fase 18b, §7.5 y la desviación H3): el
+/// comando ya resuelto corre con el shell de acceso del usuario bajo el bloqueo
+/// de sudo del host (`agentes.sh ejecutar_libre`, el mismo camino que una orden
+/// libre), con el plazo del snippet. Va en la línea de órdenes del host: un
+/// comando de más de 16 KiB da `peticion_invalida` sin ejecutar nada (lo
+/// comprueba antes el ciclo de vida, y aquí otra vez). La salida 90 con su marca
+/// (el bloqueo ya no está) sale con la causa `BloqueoPerdido`. La respuesta lleva
+/// la forma de la de un snippet.
+async fn trabajo_snippet_libre(
+    estado: &Estado,
+    peticion: &PeticionRemota,
+    plan: &PlanSnippet,
+    plazo: Duration,
+    bloqueo: Bloqueo,
+    cancelar: &CancellationToken,
+) -> Result<RespuestaHerramienta, ErrorPuerta> {
+    comprobar_snippet_libre(plan)?;
+    if cancelar.is_cancelled() {
+        return Err(cortada());
+    }
+    let inicio = Instant::now();
+    let resultado = tokio::select! {
+        biased;
+        () = cancelar.cancelled() => Err(cortada()),
+        resultado = ejecutar_libre_texto(estado, peticion, &plan.comando, plazo, bloqueo) => resultado,
+    };
+    debug!(
+        snippet_id = plan.snippet_id,
+        critico = plan.critico,
+        ms = u64::try_from(inicio.elapsed().as_millis()).unwrap_or(u64::MAX),
+        "snippet de la puerta terminado por la vía libre"
+    );
+    resultado.map(|respuesta| como_respuesta_de_snippet(respuesta, plan))
+}
+
+/// ¿Cabe el snippet por la vía libre? Con bloqueo, su comando ya resuelto va en
+/// la línea de órdenes del host: 16 KiB como mucho (desviación H3); si no,
+/// `peticion_invalida` sin ejecutar nada. Sin bloqueo no hay tope nuevo.
+pub(super) fn comprobar_snippet_libre(plan: &PlanSnippet) -> Result<(), ErrorPuerta> {
+    if plan.bloqueo.is_some() && plan.comando.len() > MAX_ORDEN_LIBRE {
+        return Err(invalida(MENSAJE_SNIPPET_LARGO_PARA_LIBRE));
+    }
+    Ok(())
+}
+
+/// La respuesta de una orden libre (`puerta_exec`) con la forma de la de un
+/// snippet: la primera línea nombra el snippet y `datos` lleva su nombre. El
+/// resto (los dos flujos entre las marcas, la línea de ayuda del bloqueo y los
+/// topes) es el de la orden. El nombre es texto de una persona: va como texto
+/// libre (una línea, tapado y acotado).
+fn como_respuesta_de_snippet(
+    mut respuesta: RespuestaHerramienta,
+    plan: &PlanSnippet,
+) -> RespuestaHerramienta {
+    let nombre = tratar_texto_libre(&plan.nombre);
+    let texto = std::mem::take(&mut respuesta.texto);
+    let (primera, resto) = match texto.split_once('\n') {
+        Some((primera, resto)) => (primera, Some(resto)),
+        None => (texto.as_str(), None),
+    };
+    let primera = if let Some(cola) = primera.strip_prefix("la orden terminó") {
+        format!("el snippet «{nombre}» terminó{cola}")
+    } else if let Some(cola) = primera.strip_prefix("MAGI cortó la lectura de la orden") {
+        format!("MAGI cortó la lectura del snippet «{nombre}»{cola}")
+    } else {
+        primera.to_string()
+    };
+    respuesta.texto = match resto {
+        Some(resto) => format!("{primera}\n{resto}"),
+        None => primera,
+    };
+    respuesta.bytes_devueltos = respuesta.texto.len();
+    if let serde_json::Value::Object(datos) = &mut respuesta.datos {
+        datos.insert("snippet".to_string(), json!(nombre));
+    }
+    respuesta
 }
 
 /// El error de un `exec` que falló, con mensajes constantes (el texto original
@@ -1979,6 +2078,74 @@ mod pruebas {
     }
 
     #[test]
+    fn la_respuesta_de_una_orden_libre_se_ve_como_la_de_un_snippet() {
+        let plan = PlanSnippet {
+            snippet_id: 7,
+            nombre: "limpiar\ncaché".to_string(),
+            comando: "rm -rf ~/.cache/x".to_string(),
+            critico: false,
+            timeout_seg: 30,
+            lleva_sudo: false,
+            bloqueo: Some(Bloqueo::Setpriv),
+        };
+        let orden = RespuestaHerramienta {
+            texto: "la orden terminó con código 1 en 20 ms\nCon vía libre…\nsalida:\nx".into(),
+            datos: json!({ "salida": "x", "codigo": 1, "aviso": "Con vía libre…" }),
+            bytes_devueltos: 0,
+            tapados: 0,
+            codigo_salida: Some(1),
+        };
+        let snippet = como_respuesta_de_snippet(orden, &plan);
+        let mut lineas = snippet.texto.lines();
+        assert_eq!(
+            lineas.next(),
+            Some("el snippet «limpiar caché» terminó con código 1 en 20 ms")
+        );
+        // La línea de ayuda del bloqueo y los flujos siguen como en la orden.
+        assert_eq!(lineas.next(), Some("Con vía libre…"));
+        assert_eq!(snippet.datos["snippet"], "limpiar caché");
+        assert_eq!(snippet.datos["aviso"], "Con vía libre…");
+        assert_eq!(snippet.codigo_salida, Some(1));
+        assert_eq!(snippet.bytes_devueltos, snippet.texto.len());
+        // Cortada por el tope de lectura.
+        let cortada = RespuestaHerramienta {
+            texto: "MAGI cortó la lectura de la orden a los 9 ms".into(),
+            datos: json!({}),
+            bytes_devueltos: 0,
+            tapados: 0,
+            codigo_salida: None,
+        };
+        assert_eq!(
+            como_respuesta_de_snippet(cortada, &plan).texto,
+            "MAGI cortó la lectura del snippet «limpiar caché» a los 9 ms"
+        );
+    }
+
+    #[test]
+    fn un_snippet_libre_de_mas_de_16_kib_no_vale_y_con_sudo_no_lleva_tope() {
+        let mut plan = PlanSnippet {
+            snippet_id: 7,
+            nombre: "largo".to_string(),
+            comando: format!("echo {}", "x".repeat(MAX_ORDEN_LIBRE)),
+            critico: false,
+            timeout_seg: 30,
+            lleva_sudo: false,
+            bloqueo: Some(Bloqueo::Setpriv),
+        };
+        let error = comprobar_snippet_libre(&plan).unwrap_err();
+        assert_eq!(error.codigo, CodigoError::PeticionInvalida);
+        assert_eq!(error.mensaje, MENSAJE_SNIPPET_LARGO_PARA_LIBRE);
+        // Justo en el tope, vale.
+        plan.comando = "x".repeat(MAX_ORDEN_LIBRE);
+        assert!(comprobar_snippet_libre(&plan).is_ok());
+        // Sin bloqueo (fuera de la vía libre, o con sudo) va por `exec`, con su
+        // tope de siempre.
+        plan.comando = "x".repeat(MAX_ORDEN_LIBRE + 1);
+        plan.bloqueo = None;
+        assert!(comprobar_snippet_libre(&plan).is_ok());
+    }
+
+    #[test]
     fn la_respuesta_de_un_snippet_marca_tapa_y_separa_los_flujos() {
         let peticion = peticion();
         let plan = PlanSnippet {
@@ -1987,6 +2154,8 @@ mod pruebas {
             comando: "uptime".to_string(),
             critico: false,
             timeout_seg: 30,
+            lleva_sudo: false,
+            bloqueo: None,
         };
         let secreto = format!("{}{}", "ghp_", "A1b2C3d4".repeat(5));
         let salida = format!("hecho\u{1b}[2J {secreto}\n");

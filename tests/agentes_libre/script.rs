@@ -418,7 +418,7 @@ printf '%s\n' \
 /// (por un FIFO que nadie escribe), mira en /proc con qué uid efectivo corre
 /// (0 si el setuid le dio root) y lo mata. No da ninguna contraseña: no puede
 /// subir nada aunque el bloqueo fallara.
-const SONDA_SU: &str = r#"#!/bin/sh
+pub(super) const SONDA_SU: &str = r#"#!/bin/sh
 f=$(mktemp -u) || exit 1
 mkfifo "$f" || exit 1
 "$1" -c true root <"$f" >/dev/null 2>&1 &
@@ -1706,8 +1706,13 @@ fn foto_sudo_dice_por_que_no_puede_mirar_el_grupo_e() {
                 shell.nombre
             );
             assert!(foto.entradas.is_empty());
-            // Solo se probó la contraseña, una vez.
-            assert_eq!(banco.leer_estado("llamadas").lines().count(), 1);
+            // Solo se probó la contraseña, una vez; sin contraseña, con «-n»:
+            // nunca un intento de autenticar sin ella.
+            let llamadas = banco.leer_estado("llamadas");
+            assert_eq!(llamadas.lines().count(), 1);
+            if clave.is_none() {
+                assert_eq!(llamadas, "-n -v\n", "{}: {modo}", shell.nombre);
+            }
         }
     }
     // Sin sudo en las carpetas del sistema (aunque el usuario tenga uno).

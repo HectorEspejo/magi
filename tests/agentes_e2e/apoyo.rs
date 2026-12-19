@@ -644,6 +644,12 @@ pub struct Opciones {
     pub huella_conocida: bool,
     /// ¿Comparten las pestañas la conexión del pool (`multiplexar`)?
     pub multiplexar: bool,
+    /// Los dobles de la vía libre (Fase 18b): el `id` falso, los envoltorios
+    /// de `setpriv` y `python3`, un `sudo` que falla como el de verdad bajo la
+    /// bandera *no new privileges*, un `HOME` propio para el host (la foto lo
+    /// mira) y `SHELL=/bin/sh` (las órdenes libres corren con el shell de
+    /// acceso).
+    pub via_libre: bool,
 }
 
 impl Default for Opciones {
@@ -659,6 +665,7 @@ impl Default for Opciones {
             identidad: None,
             huella_conocida: true,
             multiplexar: false,
+            via_libre: false,
         }
     }
 }
@@ -681,6 +688,8 @@ pub struct Banco {
     ajeno: tempfile::TempDir,
     pub log: BufferDeLog,
     ventana_id: u64,
+    /// El `HOME` del host de prueba, con `Opciones::via_libre`.
+    pub hogar: Option<tempfile::TempDir>,
 }
 
 fn con_almacen<R>(rutas: &Rutas, trabajo: impl FnOnce(&magi::almacen::Almacen) -> R) -> R {
@@ -699,6 +708,29 @@ fn instalar(ruta: &Path, contenido: &str) {
 
 pub fn es_root() -> bool {
     nix::unistd::Uid::effective().is_root()
+}
+
+/// ¿Se puede probar aquí el bloqueo de sudo de la vía libre (Fase 18b)? Hace
+/// falta `setpriv` en las carpetas del sistema y un proceso de pruebas sin la
+/// bandera *no new privileges* (un sandbox la pone). Sin `CI`, avisa y la
+/// prueba se omite; con `CI`, falla.
+pub fn hay_bloqueo_de_sudo(prueba: &str) -> bool {
+    let con_nnp = std::fs::read_to_string("/proc/self/status")
+        .map(|estado| {
+            estado
+                .lines()
+                .any(|linea| linea.split_whitespace().collect::<Vec<_>>() == ["NoNewPrivs:", "1"])
+        })
+        .unwrap_or(true);
+    let hay = !con_nnp && BinariosFalsos::del_sistema("setpriv").is_some();
+    if !hay {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "{prueba}: la vía libre necesita setpriv y un proceso sin no_new_privs"
+        );
+        eprintln!("[AVISO] {prueba}: sin setpriv o con no_new_privs, se omite");
+    }
+    hay
 }
 
 /// Un usuario del `/etc/passwd` de esta máquina que no es root ni quien corre
@@ -773,6 +805,17 @@ impl Banco {
         for (nombre, contenido) in &opciones.binarios {
             instalar(&binarios.ruta().join(nombre), contenido);
         }
+        let mut entorno_extra = Vec::new();
+        let hogar = if opciones.via_libre {
+            binarios.instalar_dobles_de_la_via_libre();
+            binarios.escribir("sudo_respeta_nnp", "");
+            let hogar = tempfile::tempdir().expect("HOME del host de prueba");
+            entorno_extra.push(("HOME".to_string(), hogar.path().display().to_string()));
+            entorno_extra.push(("SHELL".to_string(), "/bin/sh".to_string()));
+            Some(hogar)
+        } else {
+            None
+        };
         let config = opciones.config.unwrap_or_else(|| {
             let mut config = Config::default();
             config.servidor.gracia_apagado_seg = 1;
@@ -786,6 +829,7 @@ impl Banco {
             multiplexar: opciones.multiplexar,
             binarios: Some(binarios.ruta().to_path_buf()),
             config: Some(config),
+            entorno_extra,
             ..OpcionesEscenario::default()
         })
         .await;
@@ -835,6 +879,7 @@ impl Banco {
             ajeno,
             log,
             ventana_id: 1 << 48,
+            hogar,
         })
     }
 
@@ -1229,6 +1274,44 @@ impl Banco {
     pub async fn aprobar_con_sudo(&mut self, peticion: u64, clave: &str) -> ResolucionAgente {
         self.resolver(peticion, DecisionAgente::Aprobar, None, Some(clave), None)
             .await
+    }
+
+    /// Aprueba el permiso de sudo de una vía libre (Fase 18b) con la
+    /// contraseña: «solo esta orden» o, con `hasta_fin`, «hasta que acabe la
+    /// ventana».
+    pub async fn aprobar_sudo_libre(
+        &mut self,
+        peticion: u64,
+        clave: &str,
+        hasta_fin: bool,
+    ) -> ResolucionAgente {
+        let peticion_id = self.siguiente_ventana();
+        self.escenario
+            .enviar(&MensajeCliente::ResolverPeticionAgente {
+                peticion_id,
+                peticion,
+                decision: DecisionAgente::Aprobar,
+                motivo: None,
+                sudo: Some(Secreto::nuevo(clave)),
+                deliberacion: None,
+                sudo_hasta_fin: hasta_fin,
+            })
+            .await;
+        match self
+            .escenario
+            .esperar(|mensaje| {
+                matches!(
+                    mensaje,
+                    MensajeServidor::PeticionAgenteResuelta { peticion_id: id, .. }
+                        | MensajeServidor::Error { peticion_id: Some(id), .. }
+                        if *id == peticion_id
+                )
+            })
+            .await
+        {
+            MensajeServidor::PeticionAgenteResuelta { resolucion, .. } => resolucion,
+            otro => panic!("se esperaba PeticionAgenteResuelta y llegó {otro:?}"),
+        }
     }
 
     pub async fn rechazar(&mut self, peticion: u64, motivo: Option<&str>) -> ResolucionAgente {

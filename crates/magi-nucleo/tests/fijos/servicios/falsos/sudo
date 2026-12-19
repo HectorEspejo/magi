@@ -13,16 +13,27 @@
 #                 con_clave.
 # $ESTADO/sudo_clave: contraseña buena
 # $ESTADO/sudo_solo: si existe, órdenes permitidas (una por línea)
+# $ESTADO/sudo_respeta_nnp (vía libre, Fase 18b; opcional): si existe y el
+#   proceso corre con la bandera «no new privileges», falla como el sudo de
+#   verdad, con su mensaje, antes de mirar nada más. Sin el marcador no la mira
+#   (las pruebas de servicios pueden correr dentro de un sandbox con ella).
+# $ESTADO/$MAGI_USUARIO/sudo_modo (opcional): el modo de un host de prueba en
+#   concreto (cada host entra con su usuario); si no está, el general.
 ESTADO="@DIR@"
 echo "sudo $*" >> "$ESTADO/llamadas"
-modo=$(cat "$ESTADO/sudo_modo" 2>/dev/null || echo sin_clave)
+if [ -f "$ESTADO/sudo_respeta_nnp" ] &&
+    awk '$1 == "NoNewPrivs:" && $2 == "1" { encontrado = 1 } END { exit !encontrado }' /proc/self/status 2>/dev/null; then
+  echo 'sudo: The "no new privileges" flag is set, which prevents sudo from running as root.' >&2
+  echo 'sudo: If sudo is running in a container, you may need to adjust the container configuration to disable the flag.' >&2
+  exit 1
+fi
+modo=$(cat "$ESTADO/${MAGI_USUARIO:-}/sudo_modo" 2>/dev/null || cat "$ESTADO/sudo_modo" 2>/dev/null || echo sin_clave)
 clave=$(cat "$ESTADO/sudo_clave" 2>/dev/null || echo secreta)
 leer=no
-quieto=no
 validar=no
 while [ "$#" -gt 0 ]; do
   case $1 in
-    -n) quieto=si; shift ;;
+    -n) shift ;;
     -S) leer=si; shift ;;
     -p) shift; [ "$#" -gt 0 ] && shift ;;
     -v) validar=si; shift ;;

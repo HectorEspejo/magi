@@ -5,7 +5,14 @@
 # importa del sudo de verdad:
 #
 # - $ESTADO/sudo_modo: sin_clave (nunca pide contraseña), con_clave o
-#   sin_sudo; $ESTADO/sudo_clave, la contraseña buena.
+#   sin_sudo; $ESTADO/sudo_clave, la contraseña buena. Con
+#   $ESTADO/$MAGI_USUARIO/sudo_modo, el de un host de prueba en concreto (cada
+#   host entra con su usuario; vía libre, Fase 18b).
+# - $ESTADO/sudo_respeta_nnp (vía libre, Fase 18b; opcional): si existe y el
+#   proceso corre con la bandera «no new privileges», falla como el sudo de
+#   verdad, con su mensaje, antes de mirar nada más (ni su entrada).
+# - autenticadas: una línea por cada contraseña buena que recibió (con -S): lo
+#   que mira una prueba que quiere saber si la contraseña salió hacia el host.
 # - Con con_clave, solo lee la contraseña (la primera línea de su entrada, con
 #   -S) si hace falta autenticar: no hace falta si la orden está en
 #   $ESTADO/nopasswd (los nombres, separados por espacios: la regla NOPASSWD
@@ -39,7 +46,13 @@ ESTADO="@DIR@"
 printf 'sudo %s\n' "$*" >> "$ESTADO/llamadas"
 { printf 'LLAMADA LC_ALL=%s\n' "${LC_ALL:-}"; for a in "$@"; do printf 'ARG %s\n' "$a"; done; } >> "$ESTADO/sudo_args"
 env >> "$ESTADO/sudo_entorno"
-modo=$(cat "$ESTADO/sudo_modo" 2>/dev/null || echo sin_clave)
+if [ -f "$ESTADO/sudo_respeta_nnp" ] &&
+    awk '$1 == "NoNewPrivs:" && $2 == "1" { encontrado = 1 } END { exit !encontrado }' /proc/self/status 2>/dev/null; then
+  echo 'sudo: The "no new privileges" flag is set, which prevents sudo from running as root.' >&2
+  echo 'sudo: If sudo is running in a container, you may need to adjust the container configuration to disable the flag.' >&2
+  exit 1
+fi
+modo=$(cat "$ESTADO/${MAGI_USUARIO:-}/sudo_modo" 2>/dev/null || cat "$ESTADO/sudo_modo" 2>/dev/null || echo sin_clave)
 clave=$(cat "$ESTADO/sudo_clave" 2>/dev/null || echo secreta)
 leer=no
 validar=no
@@ -91,6 +104,7 @@ if [ "$hace_falta" = si ]; then
     echo "sudo: 1 incorrect password attempt" >&2
     exit 1
   fi
+  echo autenticada >> "$ESTADO/autenticadas"
   [ -f "$ESTADO/sudo_sin_cache" ] || : > "$ESTADO/cred_$PPID"
 fi
 if [ "$validar" = si ]; then

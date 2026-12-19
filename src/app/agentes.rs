@@ -30,6 +30,7 @@
 //! (`agentes_aprobacion`), con `Ctrl+K`.
 
 pub mod dialogos;
+pub mod fin_libre;
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -393,6 +394,9 @@ pub struct EstadoAgentes {
     siguiente_libre: u64,
     /// Lo pedido de la vía libre fuera de un diálogo, por `peticion_id`.
     pedidos_libres: HashMap<u64, PedidoLibre>,
+    /// Los resúmenes de las vías libres que acaban (FIN DE LA VÍA LIBRE) que
+    /// esperan a salir (en la Sesión, la barra los dice) y los ya vistos.
+    pub resumenes: fin_libre::ResumenesLibres,
 }
 
 impl Default for EstadoAgentes {
@@ -423,6 +427,7 @@ impl Default for EstadoAgentes {
             libres: Vec::new(),
             siguiente_libre: RANGO_LIBRE,
             pedidos_libres: HashMap::new(),
+            resumenes: fin_libre::ResumenesLibres::default(),
         }
     }
 }
@@ -685,6 +690,14 @@ impl EstadoAgentes {
         self.pedidos_libres.remove(&peticion_id)
     }
 
+    /// Llegó el resumen de esos hosts: lo que se pidió con `r` de ellos ya
+    /// tiene respuesta (`ResumenLibre` no lleva `peticion_id`).
+    pub(crate) fn retirar_reintentos(&mut self, hosts: &std::collections::HashSet<i64>) {
+        self.pedidos_libres.retain(|_, pedido| {
+            !matches!(pedido, PedidoLibre::Reintentar { host_id, .. } if hosts.contains(host_id))
+        });
+    }
+
     /// Los hosts de la vía libre del modo `modo_id`, en el orden del servidor.
     #[must_use]
     pub fn libres_del_modo(&self, modo_id: i64) -> Vec<&InfoLibreHost> {
@@ -919,6 +932,18 @@ fn texto_de_quitados(corte: &CorteModos) -> String {
     }
 }
 
+/// « · 1 vía libre cerrada» o « · 2 vías libres cerradas» (lo que cerró el
+/// servidor al cortar), o nada: la cola del detalle de `agentes_cortados`, como
+/// en `magi agentes cortar`.
+#[must_use]
+pub fn texto_de_libres_cerradas(libres: u32) -> String {
+    match libres {
+        0 => String::new(),
+        1 => " · 1 vía libre cerrada".to_string(),
+        libres => format!(" · {libres} vías libres cerradas"),
+    }
+}
+
 /// «1 pendiente» o «2 pendientes».
 fn texto_de_pendientes(pendientes: u32) -> String {
     if pendientes == 1 {
@@ -946,6 +971,25 @@ pub fn texto_del_corte_sin_modos(motivo: &str, pendientes: u32, en_curso: u32) -
     format!(
         "NO se quitaron los modos: {motivo} · cortado: {}, {en_curso} en curso",
         texto_de_pendientes(pendientes)
+    )
+}
+
+/// Lo que dice la barra al quitar una vía libre con `x` (informe §4.6): a qué
+/// hosts afecta y que lo que corre termina en su plazo; el resumen sale al
+/// acabar.
+#[must_use]
+pub fn texto_de_via_libre_quitada(destinos: &str, hosts: &[String]) -> String {
+    if hosts.is_empty() {
+        return format!("vía libre quitada en {destinos}: no llegaba a ningún host");
+    }
+    let lista = if hosts.len() > 6 {
+        format!("{} y {} más", hosts[..5].join(", "), hosts.len() - 5)
+    } else {
+        hosts.join(", ")
+    };
+    format!(
+        "vía libre quitada en {destinos}: se cierra en {lista}; lo que corre termina en su \
+         plazo y al acabar verás el resumen"
     )
 }
 
@@ -1107,6 +1151,7 @@ impl App {
         // servidor nuevo y `Ctrl+K` aprobaría una petición que no se vio.
         self.cerrar_aprobaciones_de_agentes("el servidor cayó", false);
         self.olvidar_preparaciones("el servidor cayó: lo preparado ya no vale; ↵ prepara otra vez");
+        self.olvidar_reintentos_de_fin();
         self.agentes.olvidar_lo_del_servidor();
         self.agentes.sin_servidor = true;
         self.sucio = true;
@@ -1265,15 +1310,16 @@ impl App {
                 );
                 true
             }
-            // `libres` son las vías libres que cerró el servidor (Sprint 2);
-            // lo que dice la barra cuenta los modos libres quitados aquí.
+            // `libres` son las vías libres que cerró el servidor: lo que dice
+            // la barra cuenta los modos libres quitados aquí, y REGISTRO
+            // anota además las que cerró.
             MensajeServidor::AgentesCortados {
                 peticion_id,
                 pendientes,
                 en_curso,
-                ..
+                libres,
             } => {
-                self.cortados_recibidos(*peticion_id, *pendientes, *en_curso);
+                self.cortados_recibidos(*peticion_id, *pendientes, *en_curso, *libres);
                 true
             }
             MensajeServidor::Error {
@@ -1327,6 +1373,7 @@ impl App {
                 self.olvidar_preparaciones(
                     "conexión nueva con el servidor: lo preparado ya no vale; ↵ prepara otra vez",
                 );
+                self.olvidar_reintentos_de_fin();
                 self.agentes.reanclar_conectados();
                 self.peticiones_recibidas(peticiones_agente);
                 false
@@ -1404,6 +1451,9 @@ impl App {
             return true;
         }
         if let Some(pedido) = self.agentes.respuesta_libre(peticion_id) {
+            if let PedidoLibre::Reintentar { host_id, .. } = &pedido {
+                self.reintento_sin_respuesta(*host_id);
+            }
             self.mensaje(format!("no se pudo {}: {mensaje}", pedido.que()), true);
         }
         true
@@ -1526,10 +1576,18 @@ impl App {
         self.sucio = true;
     }
 
-    fn cortados_recibidos(&mut self, peticion_id: u64, pendientes: u32, en_curso: u32) {
+    fn cortados_recibidos(
+        &mut self,
+        peticion_id: u64,
+        pendientes: u32,
+        en_curso: u32,
+        libres: u32,
+    ) {
         let Some(quitados) = self.agentes.cortes.remove(&peticion_id) else {
             return;
         };
+        // Las vías libres que cerró el servidor (cada una, con su resumen).
+        let cerradas = texto_de_libres_cerradas(libres);
         match quitados {
             Ok(corte) => {
                 self.anotar(
@@ -1537,7 +1595,7 @@ impl App {
                     None,
                     None,
                     &format!(
-                        "{} · {pendientes} pendientes y {en_curso} en curso cortadas",
+                        "{} · {pendientes} pendientes y {en_curso} en curso cortadas{cerradas}",
                         texto_de_quitados(&corte)
                     ),
                     ResultadoRegistro::Ok,
@@ -1553,7 +1611,7 @@ impl App {
                     None,
                     &format!(
                         "no se pudieron quitar los modos: {motivo} · {pendientes} pendientes y \
-                         {en_curso} en curso cortadas"
+                         {en_curso} en curso cortadas{cerradas}"
                     ),
                     ResultadoRegistro::Error,
                 );
@@ -2358,15 +2416,20 @@ impl App {
                     ),
                     ResultadoRegistro::Ok,
                 );
+                // Los hosts de la vía libre, antes de que el servidor la cierre
+                // y deje de difundirlos.
+                let afectados = (modo.modo == ModoAgente::Libre && modo.vigente(&ahora))
+                    .then(|| self.hosts_de_la_via_libre(&modo));
                 self.modos_cambiados();
                 self.recargar_agentes();
-                self.mensaje(
-                    format!(
+                let mensaje = match afectados {
+                    Some(hosts) => texto_de_via_libre_quitada(&nombres, &hosts),
+                    None => format!(
                         "modo «{}» quitado en {nombres}: no vale desde la siguiente petición",
                         modo.modo.para_persona()
                     ),
-                    false,
-                );
+                };
+                self.mensaje(mensaje, false);
             }
             Ok(false) => {
                 self.recargar_agentes();
@@ -2374,6 +2437,31 @@ impl App {
             }
             Err(error) => self.mensaje(error.to_string(), true),
         }
+    }
+
+    /// Los hosts a los que llega una vía libre: los que dice el servidor
+    /// (`LibreAgentes`) y, si no ha dicho nada de ella (no se ha abierto en
+    /// ninguno todavía, o no hay servidor), los que cubren sus destinos en el
+    /// inventario. Por nombre, sin repetir.
+    fn hosts_de_la_via_libre(&self, modo: &ModoDado) -> Vec<String> {
+        let mut nombres: Vec<String> = Vec::new();
+        for libre in self.agentes.libres_del_modo(modo.id) {
+            if !nombres.contains(&libre.host) {
+                nombres.push(libre.host.clone());
+            }
+        }
+        if nombres.is_empty() {
+            nombres = self
+                .hosts
+                .iter()
+                .filter(|host| {
+                    crate::agentes::modos::es_visible(host)
+                        && crate::agentes::modos::cubre(modo, host)
+                })
+                .map(|host| limpiar(&host.nombre))
+                .collect();
+        }
+        nombres
     }
 
     /// `r` y `x` actúan sobre el modo elegido: solo desde MODOS, donde se ve
@@ -2739,6 +2827,7 @@ impl App {
                 KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter => {}
                 _ => self.reabrir_dialogo_agentes(DialogoAgentes::Salida(vista)),
             },
+            DialogoAgentes::Fin(vista) => self.tecla_fin_libre(vista, tecla),
         }
     }
 

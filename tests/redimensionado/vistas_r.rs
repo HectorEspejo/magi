@@ -28,6 +28,7 @@ use magi::almacen::agentes::{DestinoModo, ModoAgente};
 use magi::app::agentes::dialogos::{
     DialogoAgentes, FormularioConfigurar, FormularioModo, Suspendido, VistaAceptar, VistaSalida,
 };
+use magi::app::agentes::fin_libre::VistaFin;
 use magi::app::{Dialogo, Evento};
 use magi::config::Rutas;
 use magi::modelo::{DatosHost, Origen};
@@ -67,16 +68,15 @@ fn generar_clave_de_ejemplo() -> Result<ClaveGenerada, String> {
 /// Lo sembrado, para las pruebas que lo necesiten.
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy)]
-struct Ids {
-    web01: i64,
-    produccion: i64,
+pub(crate) struct Ids {
+    pub(crate) web01: i64,
+    pub(crate) produccion: i64,
 }
 
 /// Los hosts y el grupo de ejemplo y, con `con_agentes`, la clave (su fila y
 /// su fichero) y cuatro modos: *con aprobación* en web-01, *mirar* en el
-/// grupo, la vía libre en la etiqueta `staging` (sin preparar todavía:
-/// CONTRATO-S2-T8, con su estado de `LibreAgentes` y la barra) y uno caducado
-/// en «todos».
+/// grupo, la vía libre en la etiqueta `staging` (lo que dice el servidor de
+/// ella, `LibreAgentes`, se inyecta aparte) y uno caducado en «todos».
 fn sembrar(rutas: &Rutas, con_agentes: bool) -> Ids {
     let almacen = magi::almacen::abrir(&rutas.base_datos()).expect("almacén de la semilla");
     let conexion = almacen.conexion();
@@ -136,11 +136,16 @@ fn sembrar(rutas: &Rutas, con_agentes: bool) -> Ids {
 }
 
 /// Una app a este tamaño con la clave y los modos sembrados (o sin ellos).
-fn app(cols: u16, filas: u16, con_agentes: bool) -> (AppPrueba, Ids) {
+pub(crate) fn app(cols: u16, filas: u16, con_agentes: bool) -> (AppPrueba, Ids) {
     app_con_tema(cols, filas, con_agentes, Tema::respaldo())
 }
 
-fn app_con_tema(cols: u16, filas: u16, con_agentes: bool, tema: Tema) -> (AppPrueba, Ids) {
+pub(crate) fn app_con_tema(
+    cols: u16,
+    filas: u16,
+    con_agentes: bool,
+    tema: Tema,
+) -> (AppPrueba, Ids) {
     let entorno = arnes::entorno_fijo();
     let ids = sembrar(&entorno.rutas, con_agentes);
     let mut prueba = AppPrueba::con_entorno_y_tema(entorno, cols, filas, tema);
@@ -334,7 +339,7 @@ fn con_datos(cols: u16, filas: u16) -> (AppPrueba, Ids) {
 }
 
 /// Compara con la instantánea `nombre`, normalizando lo que depende del reloj.
-fn instantanea(prueba: &AppPrueba, nombre: &str) {
+pub(crate) fn instantanea(prueba: &AppPrueba, nombre: &str) {
     let texto = prueba.texto();
     let mut ajustes = insta::Settings::clone_current();
     ajustes.set_snapshot_path("../snapshots");
@@ -347,8 +352,10 @@ fn instantanea(prueba: &AppPrueba, nombre: &str) {
     // Desde cuándo está conectado un agente (hoy: la hora y los minutos).
     ajustes.add_filter(r"desde (\d\d/\d\d )?\d\d:\d\d\b", "desde HH:MM");
     // Lo que le queda a la vía libre de ejemplo, que se dio por 4 h al
-    // sembrar: «4 h» o, si el minuto cambia en medio, «3 h 59 min».
+    // sembrar: «4 h» o, si el minuto cambia en medio, «3 h 59 min» (y en la
+    // barra, «LIBRE 240m» o «LIBRE 239m»).
     ajustes.add_filter(r"\b3 h \d\d min\b", "4 h");
+    ajustes.add_filter(r"\bLIBRE 239m\b", "LIBRE 240m");
     // El tiempo que lleva abierta la sesión, en la barra de estado de Sesión.
     ajustes.add_filter(r"\d+ h \d+ m\b", "N h N m");
     ajustes.bind(|| insta::assert_snapshot!(nombre, texto));
@@ -1087,11 +1094,17 @@ pub(crate) fn dialogos() -> Vec<(&'static str, FabricaDialogo)> {
             visto: false,
         })))
     };
+    let fin = || {
+        Dialogo::Agentes(Box::new(DialogoAgentes::Fin(VistaFin::nueva(
+            crate::vistas_t::resumen_de_ejemplo(),
+        ))))
+    };
     vec![
         ("MODO PARA AGENTES", Box::new(modo) as FabricaDialogo),
         ("ACEPTAR LA VÍA LIBRE", Box::new(aceptar)),
         ("CONFIGURAR UN AGENTE", Box::new(configurar)),
         ("LO QUE VIO EL AGENTE", Box::new(salida)),
+        ("FIN DE LA VÍA LIBRE", Box::new(fin)),
     ]
 }
 

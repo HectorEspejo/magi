@@ -6,8 +6,9 @@
 //! sesiones real en proceso y el servidor SSH de pruebas de `tests/comun` (sin
 //! red externa, en `127.0.0.1`), con una petición pendiente, otra en curso y un
 //! agente conectado. Con servidores falsos que escuchan en el socket de
-//! siempre: uno mudo, uno de otra versión, uno hostil y uno que se cierra a
-//! mitad del corte. Los datos son de ejemplo (`web-01`, `192.0.2.x`, el usuario
+//! siempre: uno mudo, uno de otra versión, uno hostil, uno que se cierra a
+//! mitad del corte y uno con vías libres (Fase 18b: `LibreAgentes` delante de
+//! los conectados y `AgentesCortados.libres`). Los datos son de ejemplo (`web-01`, `192.0.2.x`, el usuario
 //! `usuario`) y las claves se generan en cada prueba.
 
 mod comun;
@@ -1016,6 +1017,10 @@ enum Falso {
     Basura,
     /// Bienvenida normal y, al cortar, responde con un `Error` de la petición.
     ErrorAlCortar,
+    /// Bienvenida, `LibreAgentes` con dos hosts (uno con un nombre hostil y
+    /// uno suspendido) y `AgentesConectados` vacía, como el servidor con vías
+    /// libres; al cortar, cierra una vía libre (`libres: 1`).
+    ConLibres,
 }
 
 fn bienvenida_falsa(peticiones: Vec<Value>) -> String {
@@ -1166,6 +1171,52 @@ fn servidor_falso(entorno: &Aislado, modo: Falso) -> tokio::task::JoinHandle<()>
                             let respuesta = format!(
                                 "no es json\n{{\"tipo\":\"QueNoExiste\"}}\n{{\"tipo\":\"AgentesCortados\",\"peticion_id\":{},\"pendientes\":9,\"en_curso\":9}}\n{{\"tipo\":\"AgentesCortados\",\"peticion_id\":{id},\"pendientes\":2,\"en_curso\":1}}\n",
                                 id + 1
+                            );
+                            let _ = escritura.write_all(respuesta.as_bytes()).await;
+                        }
+                        let mut resto = String::new();
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(10),
+                            lector.read_line(&mut resto),
+                        )
+                        .await;
+                    }
+                    Falso::ConLibres => {
+                        let hasta = chrono::Utc::now().timestamp() + 42 * 60;
+                        let libre = |host_id: i64, host: &str, estado: &str, sudo: &str| {
+                            serde_json::json!({
+                                "modo_id": 7,
+                                "host_id": host_id,
+                                "host": host,
+                                "hasta_epoca": hasta,
+                                "estado": estado,
+                                "preparado": true,
+                                "sudo": sudo,
+                                "avisos": ["grupo docker: con vía libre puede ser root"],
+                                "agentes": ["claude"],
+                            })
+                        };
+                        let lineas = format!(
+                            "{}\n{}\n{}\n",
+                            bienvenida_falsa(Vec::new()),
+                            serde_json::json!({
+                                "tipo": "LibreAgentes",
+                                "lista": [
+                                    libre(1, "web-01", "abierta", "permitido"),
+                                    libre(2, "app\u{1b}[2J-01\u{202E}", "suspendida", "pide_permiso"),
+                                ],
+                            }),
+                            serde_json::json!({"tipo": "AgentesConectados", "lista": []}),
+                        );
+                        let _ = escritura.write_all(lineas.as_bytes()).await;
+                        let mut orden = String::new();
+                        if lector.read_line(&mut orden).await.unwrap_or(0) > 0 {
+                            let id = serde_json::from_str::<Value>(&orden)
+                                .ok()
+                                .and_then(|valor| valor["peticion_id"].as_u64())
+                                .unwrap_or(0);
+                            let respuesta = format!(
+                                "{{\"tipo\":\"AgentesCortados\",\"peticion_id\":{id},\"pendientes\":0,\"en_curso\":1,\"libres\":1}}\n"
                             );
                             let _ = escritura.write_all(respuesta.as_bytes()).await;
                         }
@@ -1467,6 +1518,117 @@ async fn un_servidor_hostil_no_consigue_pintar_controles_ni_pasarse_del_tope() {
         )]
     );
     sin_secretos("la salida", &[&entorno.logs()], &[&clave], &[]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn magi_agentes_enseña_las_vias_libres_con_su_sudo_en_texto_y_en_json() {
+    let entorno = Aislado::nuevo();
+    let clave = entorno.clave();
+    let _falso = servidor_falso(&entorno, Falso::ConLibres);
+
+    let salida = entorno.ejecutar_async(&["agentes", "--json"]).await;
+    assert_eq!(salida.status.code(), Some(0), "{salida:?}");
+    let bruto = texto(&salida.stdout);
+    let valor = json_de(&salida);
+    let libres = valor["libres"].as_array().expect("las vías libres");
+    assert_eq!(libres.len(), 2, "{valor}");
+    // Cinco campos, en su orden (contrato del JSON).
+    assert_eq!(libres[0].as_object().unwrap().len(), 5, "{valor}");
+    orden_de_claves(
+        &bruto,
+        "\"libres\"",
+        &["modo_id", "host", "hasta", "estado", "sudo"],
+    );
+    assert_eq!(libres[0]["modo_id"], 7);
+    assert_eq!(libres[0]["host"], "web-01");
+    assert_eq!(libres[0]["estado"], "abierta");
+    assert_eq!(libres[0]["sudo"], "permitido");
+    let falta = libres[0]["hasta"].as_i64().unwrap() - chrono::Utc::now().timestamp();
+    assert!((40 * 60..=42 * 60).contains(&falta), "{falta}");
+    assert_eq!(libres[1]["estado"], "suspendida");
+    assert_eq!(libres[1]["sudo"], "pide_permiso");
+    assert!(libres[1]["host"].as_str().unwrap().contains('\u{FFFD}'));
+    // Llegó la lista de los conectados (vacía) detrás: se sabe que no hay.
+    assert_eq!(valor["conectados"], serde_json::json!([]));
+
+    let salida = entorno.ejecutar_async(&["agentes"]).await;
+    assert_eq!(salida.status.code(), Some(0), "{salida:?}");
+    let tabla = texto(&salida.stdout);
+    for esperado in [
+        "Vías libres: 2",
+        "HOST",
+        "ACABA",
+        "SUDO",
+        "web-01",
+        "permitido hasta el final",
+        "suspendida",
+        "pide permiso",
+    ] {
+        assert!(tabla.contains(esperado), "falta «{esperado}»:\n{tabla}");
+    }
+    for malo in ['\u{1b}', '\u{202E}'] {
+        assert!(!tabla.contains(malo), "salió {malo:?}:\n{tabla}");
+    }
+    sin_secretos("la salida", &[&tabla, &bruto], &[&clave], &[]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cortar_con_vias_libres_las_cuenta_y_anota_las_que_cerro_el_servidor() {
+    let entorno = Aislado::nuevo();
+    let esc = escenario_de_corte(&entorno);
+    let _falso = servidor_falso(&entorno, Falso::ConLibres);
+
+    let salida = entorno.ejecutar_async(&["agentes", "cortar"]).await;
+    assert_eq!(salida.status.code(), Some(0), "{salida:?}");
+    // El del informe (§5.5): los modos quitados, con los libres entre
+    // paréntesis, y lo que cortó el servidor.
+    assert_eq!(
+        texto(&salida.stdout),
+        "Cortado: 3 modos (1 vía libre), 0 pendientes, 1 en curso\n"
+    );
+    for (id, quitado_en, quitado_por) in entorno.modos_en_la_base() {
+        if esc.vigentes.contains(&id) {
+            assert!(quitado_en.is_some(), "modo {id}");
+            assert_eq!(quitado_por.as_deref(), Some("corte"));
+        }
+    }
+    // REGISTRO anota además la vía libre que cerró el servidor (con su
+    // resumen, que es cosa del servidor).
+    assert_eq!(
+        entorno.registro("agentes_cortados"),
+        [(
+            "3 modos (1 vía libre) quitados · 0 pendientes y 1 en curso cortadas · 1 vía libre \
+             cerrada"
+                .to_string(),
+            "ok".to_string()
+        )]
+    );
+}
+
+/// Con la base ocupada, los modos no se pudieron contar: lo que cerró el
+/// servidor (también las vías libres) va detrás de lo que falló.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn con_la_base_ocupada_se_dicen_las_vias_libres_que_cerro_el_servidor() {
+    let entorno = Aislado::nuevo();
+    escenario_de_corte(&entorno);
+    let _falso = servidor_falso(&entorno, Falso::ConLibres);
+    let bloqueo = rusqlite::Connection::open(entorno.rutas.base_datos()).unwrap();
+    bloqueo.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let salida = entorno.ejecutar_async(&["agentes", "cortar"]).await;
+    bloqueo.execute_batch("ROLLBACK").unwrap();
+    drop(bloqueo);
+    assert_eq!(salida.status.code(), Some(1), "{salida:?}");
+    let estandar = texto(&salida.stdout);
+    assert!(
+        estandar.starts_with("NO se quitaron los modos: "),
+        "{estandar}"
+    );
+    assert!(
+        estandar
+            .trim_end()
+            .ends_with("· cortado en el servidor: 0 pendientes, 1 en curso, 1 vía libre"),
+        "{estandar}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

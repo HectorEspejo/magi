@@ -69,7 +69,12 @@
 //! (y un `agentes.clave` inseguro), el nombre declarado (`clientInfo` o
 //! `MAGI_AGENTE_NOMBRE`, en `AgentesConectados`, en REGISTRO y en `magi
 //! agentes`), un modo por grupo con otro por host y el AC de rehacer la clave.
-//! La vía libre (S2) y el panel de la pestaña (S3) no van aquí.
+//! De la vía libre (S2), aquí va lo que pide el criterio de la fase: con la
+//! clave del fichero y el nombre del cliente MCP, una orden libre que corre ya
+//! (con el bloqueo de sudo) y una con sudo aprobada «hasta que acabe la
+//! ventana» tras la que la siguiente corre sin preguntar (**l**); lo demás de
+//! la vía libre, de punta a punta, lo prueba `agentes_libre`. El panel de la
+//! pestaña (S3) no va aquí.
 
 mod comun;
 
@@ -4375,5 +4380,164 @@ async fn d_el_texto_se_escribe_byte_a_byte_con_sus_saltos_de_linea_y_su_sha() {
     assert_eq!(hecha.datos()["bytes"], contenido.len());
     assert_eq!(hecha.datos()["sha256"], sha256_hex(contenido.as_bytes()));
     assert_eq!(sobrantes(banco.remoto.path()), Vec::<String>::new());
+    mcp.terminar().await;
+}
+
+// ====================================================================
+// l) La vía libre (Fase 18b, Sprint 2)
+// ====================================================================
+
+/// Lo que dice una salida de `ejecutar` dentro de sus marcas de datos.
+fn dentro_de_las_marcas(llamada: &Llamada) -> String {
+    let salida = llamada.datos()["salida"].as_str().unwrap_or_default();
+    bloques_de_datos(salida)
+        .first()
+        .map_or_else(|| salida.to_string(), |bloque| bloque.cuerpo.to_string())
+}
+
+/// Con vía libre y `magi mcp` de verdad (clave del fichero, nombre del cliente
+/// MCP): una orden libre corre sin aprobación, con la bandera *no new
+/// privileges* (sudo dentro de ella no sube) y la actividad la marca «libre»;
+/// una orden con sudo pide el permiso del host, la ventana lo da «hasta que
+/// acabe la ventana» con la contraseña y la siguiente corre sin preguntar
+/// (REGISTRO: `si_ventana`). La contraseña no llega al agente, al log, a
+/// REGISTRO ni a disco.
+#[tokio::test]
+async fn l_con_via_libre_una_orden_libre_corre_ya_y_sudo_hasta_que_acabe_la_ventana_no_vuelve_a_preguntar(
+) {
+    let prueba = "l_con_via_libre_una_orden_libre_corre_ya_y_sudo_hasta_que_acabe_la_ventana_no_vuelve_a_preguntar";
+    if !hay_bloqueo_de_sudo(prueba) {
+        return;
+    }
+    let Some(mut banco) = Banco::montar(Opciones {
+        sudo: "con_clave",
+        tramo: Duration::from_millis(1500),
+        via_libre: true,
+        ..opciones(ModoAgente::Libre)
+    })
+    .await
+    else {
+        return;
+    };
+    banco
+        .escenario
+        .enviar(&magi::protocolo::MensajeCliente::ModosCambiados)
+        .await;
+    let clave_sudo = contrasena_de_sudo();
+    let mut mcp = banco.mcp().await;
+    let mut respuestas = Vec::new();
+
+    // `hosts` lo da en modo libre, con su hasta y el sudo que pide permiso.
+    let hosts = mcp.herramienta("hosts", json!({})).await;
+    hosts.bien();
+    let fila = &hosts.datos()["hosts"][0];
+    assert_eq!(fila["modo"], "libre", "{}", hosts.todo());
+    assert!(fila["libre_hasta"].is_string() || fila["libre_hasta"].is_number());
+
+    // Una orden libre: sin aprobación y con el bloqueo.
+    let orden = "awk '$1 == \"NoNewPrivs:\" { print $2 }' /proc/self/status";
+    let mut llamada = mcp
+        .herramienta("ejecutar", json!({"host": HOST, "orden": orden}))
+        .await;
+    if llamada.estado() == "en_curso" {
+        llamada = mcp.esperar_fin(llamada.peticion()).await;
+    }
+    llamada.bien();
+    assert_eq!(llamada.estado(), "hecha", "{}", llamada.todo());
+    assert_eq!(dentro_de_las_marcas(&llamada), "1\n");
+    respuestas.push(llamada.todo());
+    let libre = llamada.peticion();
+    let cumplida = banco
+        .escenario
+        .hasta(Duration::from_secs(20), |e| {
+            ultima_actividad(e)
+                .iter()
+                .any(|fila| fila.id == libre && fila.libre)
+        })
+        .await;
+    assert!(
+        cumplida,
+        "la actividad marca la orden libre: {:?}",
+        banco.actividad()
+    );
+    assert!(
+        banco
+            .acciones()
+            .first()
+            .is_some_and(|fila| fila.contains("modo libre") && fila.contains("aprobación libre")),
+        "{:?}",
+        banco.acciones()
+    );
+
+    // sudo dentro de una orden libre no sube y trae cómo pedirlo.
+    let mut llamada = mcp
+        .herramienta("ejecutar", json!({"host": HOST, "orden": "sudo -n id -u"}))
+        .await;
+    if llamada.estado() == "en_curso" {
+        llamada = mcp.esperar_fin(llamada.peticion()).await;
+    }
+    assert_ne!(llamada.codigo_salida(), Some(0), "{}", llamada.todo());
+    assert!(
+        llamada
+            .texto()
+            .contains(magi::servidor::puerta_exec::AYUDA_BLOQUEO),
+        "{}",
+        llamada.todo()
+    );
+    respuestas.push(llamada.todo());
+
+    // Con sudo por MAGI: pide el permiso de sudo del host.
+    let uid = nix::unistd::Uid::current().to_string();
+    let llamada = mcp
+        .herramienta(
+            "ejecutar",
+            json!({"host": HOST, "argv": ["id", "-u"], "sudo": true}),
+        )
+        .await;
+    let peticion = llamada.espera("pendiente");
+    respuestas.push(llamada.todo());
+    let info = banco.ver_pendiente(peticion).await;
+    assert!(info.libre && info.sudo_libre, "{info:?}");
+    assert_eq!(info.sudo, NecesidadSudo::ConClave);
+    // La ventana lo da «hasta que acabe la ventana».
+    assert_eq!(
+        banco
+            .aprobar_sudo_libre(peticion, &clave_sudo, true)
+            .await
+            .estado,
+        EstadoPeticion::EnCurso
+    );
+    let hecha = mcp.esperar_fin(peticion).await;
+    hecha.bien();
+    assert_eq!(dentro_de_las_marcas(&hecha).trim(), uid);
+    respuestas.push(hecha.todo());
+
+    // La siguiente con sudo corre sin preguntar.
+    let mut llamada = mcp
+        .herramienta(
+            "ejecutar",
+            json!({"host": HOST, "argv": ["id", "-u"], "sudo": true}),
+        )
+        .await;
+    if llamada.estado() == "en_curso" {
+        llamada = mcp.esperar_fin(llamada.peticion()).await;
+    }
+    llamada.bien();
+    assert_eq!(llamada.estado(), "hecha", "{}", llamada.todo());
+    assert_eq!(dentro_de_las_marcas(&llamada).trim(), uid);
+    respuestas.push(llamada.todo());
+    let acciones = banco.acciones();
+    assert!(
+        acciones
+            .first()
+            .is_some_and(|fila| fila.starts_with(&format!(
+                "agente {AGENTE} · clave {} · cliente mcp · ejecutar · modo libre",
+                banco.prefijo
+            )) && fila.contains("sudo si_ventana")),
+        "{acciones:#?}"
+    );
+    banco
+        .no_esta_en_ningun_sitio(&clave_sudo, &respuestas)
+        .await;
     mcp.terminar().await;
 }

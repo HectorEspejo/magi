@@ -62,6 +62,9 @@ mod vistas_r;
 // Fase 18: los diálogos de aprobación de las peticiones de agente.
 #[path = "redimensionado/vistas_s.rs"]
 mod vistas_s;
+// Fase 18b: la barra con la vía libre y FIN DE LA VÍA LIBRE.
+#[path = "redimensionado/vistas_t.rs"]
+mod vistas_t;
 
 #[path = "redimensionado/remoto.rs"]
 mod remoto;

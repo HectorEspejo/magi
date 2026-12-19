@@ -1245,8 +1245,10 @@ fn texto_de_modos(corte: &CorteModos) -> String {
 }
 
 /// La línea de lo que se cortó, para la salida estándar: «Cortado: 2 modos (1
-/// vía libre), 1 pendiente, 1 en curso». Sin servidor o sin respuesta, solo lo
-/// que se quitó (el motivo va a la salida de errores).
+/// vía libre), 1 pendiente, 1 en curso». «(1 vía libre)» cuenta los modos
+/// libres quitados (cuyas vías cierra el servidor, cada una con su resumen).
+/// Sin servidor o sin respuesta, solo lo que se quitó (el motivo va a la
+/// salida de errores).
 ///
 /// Si **no se pudieron quitar los modos**, la línea empieza por «NO se quitaron
 /// los modos: <motivo>», como dice la vista con `X`: quien solo mira la salida
@@ -1272,10 +1274,20 @@ pub fn texto_del_corte(quitados: &ModosQuitados, servidor: &ResultadoCorte) -> S
         Err(motivo) => {
             let primera = format!("NO se quitaron los modos: {}", limpio(motivo));
             match servidor {
+                // Las vías libres que cerró el servidor se dicen aquí: los
+                // modos no se pudieron contar.
                 Contestacion::Hecho(cortado) => format!(
-                    "{primera} · cortado en el servidor: {}, {} en curso",
+                    "{primera} · cortado en el servidor: {}, {} en curso{}",
                     plural(cortado.pendientes as usize, "pendiente", "pendientes"),
-                    cortado.en_curso
+                    cortado.en_curso,
+                    if cortado.libres == 0 {
+                        String::new()
+                    } else {
+                        format!(
+                            ", {}",
+                            plural(cortado.libres as usize, "vía libre", "vías libres")
+                        )
+                    }
                 ),
                 Contestacion::SinServidor | Contestacion::NoContesta(_) => primera,
             }
@@ -1306,7 +1318,8 @@ pub fn avisos_del_corte(quitados: &ModosQuitados, servidor: &ResultadoCorte) -> 
 
 /// La fila de REGISTRO `agentes_cortados` y su resultado: lo mismo que anota
 /// la vista con `X`, con el recuento de modos quitados (y vías libres), de
-/// pendientes y de en curso. Se anota con el efecto ya producido.
+/// pendientes, de en curso y de las vías libres que cerró el servidor. Se
+/// anota con el efecto ya producido.
 #[must_use]
 pub fn detalle_del_registro(
     quitados: &ModosQuitados,
@@ -1325,10 +1338,13 @@ pub fn detalle_del_registro(
         Err(motivo) => format!("no se pudieron quitar los modos: {}", limpio(motivo)),
     };
     let (parte_servidor, resultado) = match servidor {
+        // Con las vías libres que cerró el servidor, como `X` en la vista.
         Contestacion::Hecho(cortado) => (
             format!(
-                "{} pendientes y {} en curso cortadas",
-                cortado.pendientes, cortado.en_curso
+                "{} pendientes y {} en curso cortadas{}",
+                cortado.pendientes,
+                cortado.en_curso,
+                crate::app::agentes::texto_de_libres_cerradas(cortado.libres)
             ),
             ResultadoRegistro::Ok,
         ),
@@ -2470,6 +2486,23 @@ mod pruebas {
             texto_del_corte(&Err("ocupada".into()), &Contestacion::SinServidor),
             "NO se quitaron los modos: ocupada"
         );
+        // Lo que cerró el servidor se dice aunque los modos no se pudieran
+        // contar.
+        let con_libres = Contestacion::Hecho(CorteServidor {
+            pendientes: 0,
+            en_curso: 1,
+            libres: 2,
+        });
+        assert_eq!(
+            texto_del_corte(&Err("ocupada".into()), &con_libres),
+            "NO se quitaron los modos: ocupada · cortado en el servidor: 0 pendientes, 1 en \
+             curso, 2 vías libres"
+        );
+        // Con los modos quitados, «(1 vía libre)» son los modos libres.
+        assert_eq!(
+            texto_del_corte(&quitados(2, 1), &con_libres),
+            "Cortado: 2 modos (1 vía libre), 0 pendientes, 1 en curso"
+        );
         assert_eq!(
             texto_del_corte(
                 &Err("ocupada".into()),
@@ -2570,6 +2603,17 @@ mod pruebas {
         let (detalle, resultado) = detalle_del_registro(&Err("ocupada".into()), &corte(1, 0));
         assert!(detalle.starts_with("no se pudieron quitar los modos: ocupada"));
         assert_eq!(resultado, ResultadoRegistro::Error);
+        // Las vías libres que cerró el servidor, detrás.
+        let cerradas = Contestacion::Hecho(CorteServidor {
+            pendientes: 1,
+            en_curso: 0,
+            libres: 1,
+        });
+        assert_eq!(
+            detalle_del_registro(&quitados(2, 1), &cerradas).0,
+            "2 modos (1 vía libre) quitados · 1 pendientes y 0 en curso cortadas · 1 vía libre \
+             cerrada"
+        );
     }
 
     #[test]

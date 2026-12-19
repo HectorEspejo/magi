@@ -1,7 +1,8 @@
 //! Los diálogos de la vista Agentes (Fase 18b, informe §6.3, §6.4 y §6.6): dar
 //! un modo (MODO PARA AGENTES, con la vía libre preparada), aceptar un host
 //! suspendido de una vía libre (ACEPTAR LA VÍA LIBRE), configurar un agente
-//! (CONFIGURAR UN AGENTE) y lo que vio el agente.
+//! (CONFIGURAR UN AGENTE) y lo que vio el agente. El resumen de una vía libre
+//! que acaba (FIN DE LA VÍA LIBRE) vive en `fin_libre.rs`.
 //!
 //! Aquí vive solo el estado y lo que hace cada tecla; lo que cambia algo (el
 //! almacén, la clave, el portapapeles, el servidor) lo hace `App` en
@@ -56,6 +57,9 @@ pub enum DialogoAgentes {
     /// LO QUE VIO EL AGENTE: la salida tal como la recibió, tapada y en
     /// memoria.
     Salida(VistaSalida),
+    /// FIN DE LA VÍA LIBRE (§6.5): el resumen de una vía libre que acaba, con
+    /// su cursor (`fin_libre`).
+    Fin(super::fin_libre::VistaFin),
 }
 
 impl DialogoAgentes {
@@ -65,7 +69,9 @@ impl DialogoAgentes {
         match self {
             DialogoAgentes::Modo(formulario) => formulario.pegar_texto(texto),
             DialogoAgentes::Configurar(formulario) => formulario.pegar_texto(texto),
-            DialogoAgentes::Aceptar(_) | DialogoAgentes::Salida(_) => false,
+            DialogoAgentes::Aceptar(_) | DialogoAgentes::Salida(_) | DialogoAgentes::Fin(_) => {
+                false
+            }
         }
     }
 

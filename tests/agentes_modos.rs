@@ -1,10 +1,16 @@
 //! Pruebas de la evaluación por modos de la puerta para agentes (Fase 18b,
-//! Sprint 1) contra el servidor de sesiones real: una sola clave por equipo
+//! Sprints 1 y 2) contra el servidor de sesiones real: una sola clave por equipo
 //! (`CLAVE_AGENTES`), el nombre declarado y normalizado, los tres modos
-//! (*mirar*, *con aprobación* y *libre*, que en el Sprint 1 cuenta como *con
-//! aprobación*), los destinos por host, grupo, etiqueta y «todos», el modo
-//! mayor, `sin-agentes`, los sensibles y las rutas protegidas por modo, la
-//! caducidad y el quitar al instante, la clave rehecha y la puerta v2.
+//! (*mirar*, *con aprobación* y *libre*, que en un host con verificaciones
+//! previas cuenta como *con aprobación*), los destinos por host, grupo,
+//! etiqueta y «todos», el modo mayor, `sin-agentes`, los sensibles y las rutas
+//! protegidas por modo, la caducidad y el quitar al instante, la clave rehecha
+//! y la puerta v2. De la vía libre (Sprint 2), aquí va su enganche a la
+//! evaluación y al ciclo de vida: `hosts` con `libre_hasta` y `sudo`, una orden
+//! y un snippet que corren ya con el bloqueo de sudo y lo que va con sudo, que
+//! pide el permiso del host (con un `sudo` y un `id` falsos). Lo de punta a
+//! punta (preparar, las dos opciones de sudo, el arranque, la foto y el
+//! resumen) lo prueba `agentes_libre`.
 //!
 //! Sin red externa: el servidor SSH de prueba (`comun`) escucha en
 //! `127.0.0.1`. Lo que pide aprobación queda pendiente (con un tramo corto del
@@ -16,10 +22,12 @@
 //! llame como se llame cada uno), `AgentesConectados` (siempre detrás de la
 //! `Bienvenida`, al entrar y al salir, y la última llamada agrupada),
 //! `ModosCambiados` y la relectura periódica de los modos, el nombre declarado
-//! en CONECTADOS y en REGISTRO, y lo que el servidor contesta en el Sprint 1 a
-//! los mensajes de la vía libre.
+//! en CONECTADOS y en REGISTRO, y la `X` con un modo libre dado.
 
 mod comun;
+
+#[path = "../crates/magi-nucleo/tests/fijos/servicios/binarios.rs"]
+mod binarios;
 
 use std::time::{Duration, Instant};
 
@@ -35,9 +43,10 @@ use magi::agentes::protocolo::{
 };
 use magi::almacen::agentes::{DestinoModo, ModoAgente};
 use magi::config::Rutas;
+use magi::deliberacion::DatosVerificaciones;
 use magi::escritorio::TipoHost;
 use magi::modelo::{DatosHost, Origen};
-use magi::protocolo::{MensajeCliente, MensajeServidor, Secreto, RANGO_LIBRE};
+use magi::protocolo::{MensajeCliente, MensajeServidor, Secreto};
 use magi::servidor::puerta::{self, GanchoPruebas};
 
 use comun::agentes::{dar_modo, hola, quitar_modo, sembrar_clave};
@@ -706,11 +715,12 @@ async fn quitar_o_caducar_el_modo_da_sin_permiso_en_la_peticion_siguiente() {
         .any(|fila| fila.contains("código sin_permiso")));
 }
 
+/// Con un modo libre, `hosts` lo dice con hasta cuándo dura la vía libre y su
+/// permiso de sudo («pide permiso» hasta que la persona lo dé). Sin tocar el
+/// host: un host sin preparar no está suspendido (se prepara en su primera
+/// acción que cambia algo).
 #[tokio::test]
-async fn un_modo_libre_cuenta_como_con_aprobacion_en_el_sprint_1() {
-    // LEGADO-S2: hasta que la vía libre se enganche a la evaluación (T6), un
-    // modo libre escrito a mano cuenta como *con aprobación*: nada corre sin
-    // Ctrl+K. T6 retira esta prueba (la vía libre la prueba `agentes_libre`).
+async fn un_modo_libre_se_ve_libre_en_hosts_con_su_hasta_y_su_sudo() {
     let escenario = montar(1).await;
     let rutas = escenario.rutas().clone();
     let clave = sembrar_clave(&rutas);
@@ -719,6 +729,46 @@ async fn un_modo_libre_cuenta_como_con_aprobacion_en_el_sprint_1() {
         ModoAgente::Libre,
         &[DestinoModo::Host(escenario.hosts[0])],
     );
+    let conexiones_antes = escenario.observado.conexiones();
+    let mut puerta = Puerta::conectada(&rutas, &clave).await;
+    let respuesta = puerta.pedir(MensajePuertaCliente::Hosts { id: 1 }).await;
+    let MensajePuertaServidor::ListaHosts { texto, datos, .. } = respuesta else {
+        panic!("se esperaba ListaHosts y llegó {respuesta:?}");
+    };
+    let host = &datos["hosts"][0];
+    assert_eq!(host["nombre"], "prueba-1");
+    assert_eq!(host["modo"], "libre");
+    assert!(host["libre_hasta"].is_string(), "{host}");
+    assert_eq!(host["sudo"], "pide_permiso");
+    assert!(texto.contains("modo libre · libre hasta "), "{texto}");
+    assert!(texto.contains(" · sudo pide_permiso"), "{texto}");
+    assert_eq!(
+        escenario.observado.conexiones(),
+        conexiones_antes,
+        "listar los hosts no toca ninguno"
+    );
+}
+
+/// La vía libre no entra en un host con verificaciones previas (D515): ahí un
+/// modo libre cuenta como *con aprobación* y nada corre sin `Ctrl+K`.
+#[tokio::test]
+async fn un_modo_libre_con_verificaciones_previas_cuenta_como_con_aprobacion() {
+    let escenario = montar(1).await;
+    let rutas = escenario.rutas().clone();
+    let clave = sembrar_clave(&rutas);
+    let host = escenario.hosts[0];
+    con_almacen(&rutas, |almacen| {
+        almacen
+            .guardar_verificaciones(
+                host,
+                &DatosVerificaciones {
+                    salud: true,
+                    ..DatosVerificaciones::default()
+                },
+            )
+            .expect("verificaciones");
+    });
+    dar_modo(&rutas, ModoAgente::Libre, &[DestinoModo::Host(host)]);
     let mut puerta = Puerta::conectada(&rutas, &clave).await;
     assert_eq!(
         puerta.hosts(1).await,
@@ -729,7 +779,10 @@ async fn un_modo_libre_cuenta_como_con_aprobacion_en_el_sprint_1() {
     let orden = format!("touch {}", marca.display());
     debe_quedar_pendiente(&puerta.pedir(ejecutar(2, "prueba-1", &orden)).await);
     tokio::time::sleep(Duration::from_millis(300)).await;
-    assert!(!marca.exists(), "una orden libre no corre sin aprobación");
+    assert!(
+        !marca.exists(),
+        "en un host con verificaciones, una orden libre no corre sin aprobación"
+    );
 }
 
 // -------------------------------------------------- sensibles y protegidas
@@ -1515,10 +1568,255 @@ async fn el_servidor_relee_los_modos_por_su_cuenta_cada_rato() {
     esperar_modos(&rutas, |_, ids| ids.is_empty()).await;
 }
 
-// ---------------------------------- cortar y la vía libre en el Sprint 1
+// --------------------------------------- la vía libre en la evaluación
 
+/// Un host de prueba para la vía libre: el `sudo` falso pide contraseña (nunca
+/// el de verdad: el escenario pone sus binarios también delante de
+/// `RUTA_SISTEMA`), los dobles de la vía libre de `BinariosFalsos` (el `id`
+/// falso da un grupo que no equivale a root: el `id` de quien corre las pruebas
+/// puede estar en `docker`, que sale en rojo) y su propio `HOME`. `None` (con un
+/// aviso) si el host no tiene `setpriv` o el proceso de pruebas ya corre con *no
+/// new privileges*: sin bloqueo el host no sale verde.
+async fn montar_libre() -> Option<(Escenario, binarios::BinariosFalsos, tempfile::TempDir)> {
+    let con_setpriv = ["/usr/bin/setpriv", "/bin/setpriv", "/usr/sbin/setpriv"]
+        .iter()
+        .any(|ruta| std::path::Path::new(ruta).exists());
+    let sin_nnp = std::fs::read_to_string("/proc/self/status")
+        .is_ok_and(|estado| estado.contains("NoNewPrivs:\t0"));
+    if !(con_setpriv && sin_nnp) {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "la vía libre necesita setpriv y un proceso sin no_new_privs"
+        );
+        eprintln!("aviso: sin setpriv o con no_new_privs: se omite la prueba de la vía libre");
+        return None;
+    }
+    let binarios = binarios::BinariosFalsos::nuevos();
+    binarios.preparar_estado();
+    binarios.escribir("sudo_modo", "con_clave");
+    binarios.instalar_dobles_de_la_via_libre();
+    let hogar = tempfile::tempdir().expect("HOME del host de prueba");
+    let escenario = escenario(OpcionesEscenario {
+        hosts: 1,
+        sftp: true,
+        binarios: Some(binarios.ruta().to_path_buf()),
+        entorno_extra: vec![
+            ("HOME".into(), hogar.path().display().to_string()),
+            ("SHELL".into(), "/bin/sh".into()),
+        ],
+        ..OpcionesEscenario::default()
+    })
+    .await;
+    puerta::fijar_gancho_de_pruebas(
+        escenario.rutas(),
+        Some(GanchoPruebas {
+            tramo: Duration::from_millis(3000),
+            ..GanchoPruebas::default()
+        }),
+    );
+    Some((escenario, binarios, hogar))
+}
+
+/// Con vía libre (Sprint 2, diseño §2): una orden libre corre sin aprobación,
+/// con el bloqueo de sudo (no puede subir privilegios), y REGISTRO lo anota con
+/// la aprobación `libre`; lo que va con sudo por MAGI pide el permiso de sudo
+/// del host y queda pendiente con `sudo_libre`. Lo de punta a punta (foto,
+/// resumen, las dos opciones de sudo, el arranque) lo prueba `agentes_libre`.
 #[tokio::test]
-async fn cortar_no_cuenta_vias_libres_y_la_via_libre_contesta_error_en_el_sprint_1() {
+async fn con_via_libre_una_orden_corre_ya_con_el_bloqueo_y_sudo_pide_permiso() {
+    let Some((mut escenario, binarios, hogar)) = montar_libre().await else {
+        return;
+    };
+    let rutas = escenario.rutas().clone();
+    let clave = sembrar_clave(&rutas);
+    dar_modo(
+        &rutas,
+        ModoAgente::Libre,
+        &[DestinoModo::Host(escenario.hosts[0])],
+    );
+    let mut puerta = Puerta::conectada(&rutas, &clave).await;
+
+    // Una orden libre: sin aprobación y con la bandera «no new privileges».
+    let marca = hogar.path().join("marca");
+    let orden = format!(
+        "touch {} && grep NoNewPrivs /proc/self/status",
+        marca.display()
+    );
+    let inicio = Instant::now();
+    let mut respuesta = puerta.pedir(ejecutar(1, "prueba-1", &orden)).await;
+    let mut id = 100;
+    while let MensajePuertaServidor::Pendiente {
+        peticion,
+        estado: EstadoPeticion::EnCurso,
+        ..
+    } = respuesta
+    {
+        assert!(
+            inicio.elapsed() < Duration::from_secs(60),
+            "no terminó en 60 s"
+        );
+        id += 1;
+        respuesta = puerta
+            .pedir(MensajePuertaCliente::Esperar { id, peticion })
+            .await;
+    }
+    let MensajePuertaServidor::Resultado { estado, datos, .. } = &respuesta else {
+        panic!("se esperaba el resultado y llegó {respuesta:?}");
+    };
+    assert_eq!(*estado, EstadoPeticion::Hecha, "{respuesta:?}");
+    assert_eq!(datos["modo"], "libre");
+    assert!(marca.exists(), "la orden libre corrió sin aprobación");
+    let salida = datos["salida"].as_str().unwrap_or_default();
+    assert!(salida.contains("NoNewPrivs:\t1"), "{salida}");
+    let acciones = filas(&escenario, "agente_accion");
+    assert!(
+        acciones.iter().any(|fila| fila.contains("ejecutar")
+            && fila.contains("modo libre")
+            && fila.contains("aprobación libre")
+            && fila.contains("sudo no")),
+        "{acciones:?}"
+    );
+
+    // Con sudo (aunque sea con argv), pide el permiso de sudo del host.
+    let respuesta = puerta
+        .pedir(MensajePuertaCliente::Ejecutar {
+            id: 2,
+            host: "prueba-1".into(),
+            orden: None,
+            argv: Some(vec!["true".into()]),
+            sudo: true,
+            plazo_seg: None,
+        })
+        .await;
+    debe_quedar_pendiente(&respuesta);
+    let lista = escenario
+        .esperar(|mensaje| {
+            matches!(mensaje, MensajeServidor::PeticionesAgente { lista } if !lista.is_empty())
+        })
+        .await;
+    let MensajeServidor::PeticionesAgente { lista } = lista else {
+        unreachable!();
+    };
+    assert!(
+        lista
+            .iter()
+            .all(|peticion| peticion.libre && peticion.sudo_libre),
+        "{lista:?}"
+    );
+    // El sudo falso solo vio `sudo -n` (al preparar y al probar sudo): nunca
+    // una contraseña ni una orden.
+    let llamadas = std::fs::read_to_string(binarios.estado().join("llamadas")).unwrap_or_default();
+    assert!(
+        llamadas.lines().all(|linea| linea.starts_with("sudo -n")),
+        "{llamadas}"
+    );
+}
+
+/// Con vía libre, un snippet corre sin aprobación ni deliberación (aunque sea
+/// crítico, D515) con el shell de acceso bajo el bloqueo de sudo y su respuesta
+/// tiene la forma de la de un snippet; uno cuyo comando lleva sudo pide el
+/// permiso de sudo del host (D517).
+#[tokio::test]
+async fn con_via_libre_un_snippet_critico_corre_con_el_bloqueo_y_uno_con_sudo_pide_permiso() {
+    let Some((mut escenario, _binarios, _hogar)) = montar_libre().await else {
+        return;
+    };
+    let rutas = escenario.rutas().clone();
+    let host = escenario.hosts[0];
+    let snippet = |nombre: &str, comando: &str| magi::snippets::DatosSnippet {
+        nombre: nombre.to_string(),
+        comando: comando.to_string(),
+        critico: true,
+        timeout_seg: 30,
+        destinos: vec![magi::snippets::Destino::Host {
+            id: host,
+            nombre: "prueba-1".into(),
+        }],
+        ..magi::snippets::DatosSnippet::default()
+    };
+    con_almacen(&rutas, |almacen| {
+        for datos in [
+            snippet("bandera", "grep NoNewPrivs /proc/self/status"),
+            snippet("reiniciar", "sudo systemctl restart nginx"),
+        ] {
+            magi::almacen::snippets::crear(almacen.conexion(), &datos).expect("snippet");
+        }
+    });
+    let clave = sembrar_clave(&rutas);
+    dar_modo(&rutas, ModoAgente::Libre, &[DestinoModo::Host(host)]);
+    let mut puerta = Puerta::conectada(&rutas, &clave).await;
+
+    let lanzar = |id: u64, nombre: &str| MensajePuertaCliente::LanzarSnippet {
+        id,
+        nombre: nombre.into(),
+        host: "prueba-1".into(),
+        variables: Default::default(),
+    };
+    let inicio = Instant::now();
+    let mut respuesta = puerta.pedir(lanzar(1, "bandera")).await;
+    let mut id = 100;
+    while let MensajePuertaServidor::Pendiente {
+        peticion,
+        estado: EstadoPeticion::EnCurso,
+        ..
+    } = respuesta
+    {
+        assert!(
+            inicio.elapsed() < Duration::from_secs(60),
+            "no terminó en 60 s"
+        );
+        id += 1;
+        respuesta = puerta
+            .pedir(MensajePuertaCliente::Esperar { id, peticion })
+            .await;
+    }
+    let MensajePuertaServidor::Resultado {
+        estado,
+        texto,
+        datos,
+        ..
+    } = &respuesta
+    else {
+        panic!("se esperaba el resultado y llegó {respuesta:?}");
+    };
+    assert_eq!(*estado, EstadoPeticion::Hecha, "{respuesta:?}");
+    assert!(
+        texto.starts_with("el snippet «bandera» terminó con código 0"),
+        "{texto}"
+    );
+    assert_eq!(datos["snippet"], "bandera");
+    let salida = datos["salida"].as_str().unwrap_or_default();
+    assert!(salida.contains("NoNewPrivs:\t1"), "{salida}");
+    assert!(filas(&escenario, "agente_accion")
+        .iter()
+        .any(|fila| fila.contains("lanzar_snippet") && fila.contains("aprobación libre")));
+
+    debe_quedar_pendiente(&puerta.pedir(lanzar(2, "reiniciar")).await);
+    let lista = escenario
+        .esperar(|mensaje| {
+            matches!(mensaje, MensajeServidor::PeticionesAgente { lista } if !lista.is_empty())
+        })
+        .await;
+    let MensajeServidor::PeticionesAgente { lista } = lista else {
+        unreachable!();
+    };
+    // Nada delibera con vía libre: pide el permiso de sudo, no la deliberación.
+    assert!(
+        lista
+            .iter()
+            .all(|peticion| peticion.libre && peticion.sudo_libre && !peticion.delibera),
+        "{lista:?}"
+    );
+}
+
+// ------------------------------------------------- cortar con un modo libre
+
+/// `X` (`CortarAgentes`) con un modo libre dado contesta `AgentesCortados` con
+/// las vías libres que cortó (sin preparar ni actividad, una como mucho) y la
+/// ventana sigue conectada. El cierre de las vías libres con su resumen lo
+/// prueba `agentes_libre`.
+#[tokio::test]
+async fn cortar_con_un_modo_libre_contesta_agentes_cortados_y_la_ventana_sigue() {
     let mut escenario = montar(1).await;
     let rutas = escenario.rutas().clone();
     let clave = sembrar_clave(&rutas);
@@ -1529,9 +1827,6 @@ async fn cortar_no_cuenta_vias_libres_y_la_via_libre_contesta_error_en_el_sprint
     );
     let _puerta = Puerta::conectada(&rutas, &clave).await;
 
-    // CONTRATO-S2-T6: `CortarAgentes` cuenta las vías libres cortadas, que aún
-    // no hay (sin preparar ni actividad); y los mensajes de la vía libre que
-    // siguen contestan `Error` hasta T5 (LEGADO-S2).
     let id_corte = magi::protocolo::RANGO_AGENTES + (1 << 46) + 1;
     escenario
         .enviar(&MensajeCliente::CortarAgentes {
@@ -1546,22 +1841,10 @@ async fn cortar_no_cuenta_vias_libres_y_la_via_libre_contesta_error_en_el_sprint
     let MensajeServidor::AgentesCortados { libres, .. } = cortados else {
         unreachable!();
     };
-    assert_eq!(libres, 0);
-
-    // Los mensajes de la vía libre contestan `Error` con su id, y la ventana
-    // sigue conectada.
-    let id_libre = RANGO_LIBRE + 1;
-    escenario
-        .enviar(&MensajeCliente::PrepararLibre {
-            peticion_id: id_libre,
-            hosts: vec![escenario.hosts[0]],
-        })
-        .await;
-    escenario
-        .esperar(|mensaje| {
-            matches!(mensaje, MensajeServidor::Error { peticion_id: Some(id), .. } if *id == id_libre)
-        })
-        .await;
+    assert!(
+        libres <= 1,
+        "{libres} vías libres cortadas con un solo modo"
+    );
     escenario.enviar(&MensajeCliente::Listar).await;
     escenario
         .esperar(|mensaje| matches!(mensaje, MensajeServidor::Sesiones { .. }))

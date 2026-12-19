@@ -10,10 +10,17 @@
 //!    una [`PeticionPreparada`]: el plan **fijado** (T33: la ejecución usa ESTO,
 //!    no relee nada de lo que la persona vio), el detalle para el diálogo de
 //!    aprobación y, si procede, lo que necesita la deliberación MAGI.
-//! 2. **`ejecutar`**, tras aprobar y volver a evaluar: hace el plan, con el
-//!    token de cancelación (`X`, el cierre de la conexión o el plazo) y, si hace
+//! 2. **`ejecutar`**, tras aprobar y volver a evaluar (con vía libre, al
+//!    momento, o tras el permiso de sudo del host): hace el plan, con el token
+//!    de cancelación (`X`, el cierre de la conexión o el plazo) y, si hace
 //!    falta, la contraseña de sudo, que llega en `Zeroizing` y nunca sale de
 //!    aquí hacia el agente, el log ni REGISTRO.
+//!
+//! Con vía libre (Fase 18b, §7.5), el ciclo de vida fija en el plan el bloqueo
+//! de sudo del host ([`PeticionPreparada::fijar_bloqueo`]): las órdenes en texto
+//! y los snippets sin sudo corren con `agentes.sh ejecutar_libre` y él; lo que
+//! va con sudo ([`PeticionPreparada::usa_sudo`]) corre sin bloqueo, tras el
+//! permiso de sudo del host.
 //!
 //! Este módulo solo reparte: cada herramienta vive en su módulo
 //! (`puerta_orden`, `puerta_escritura`, `puerta_servicio` y, desde la Fase 18b,
@@ -24,7 +31,9 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 use crate::agentes::herramientas::{ErrorPuerta, PeticionRemota, RespuestaHerramienta};
-use crate::agentes::peticiones::{DetallePeticionAgente, NecesidadSudo, PlanDeliberacionAgente};
+use crate::agentes::peticiones::{
+    Bloqueo, DetallePeticionAgente, NecesidadSudo, PlanDeliberacionAgente,
+};
 use crate::protocolo::{Accion, Objetivo, Secreto};
 
 use super::puerta_herramientas::Estado;
@@ -100,13 +109,18 @@ pub(super) struct PlanEscritura {
     pub marca: puerta_escritura::MarcaSustitucion,
 }
 
-/// Lo que hará una orden libre aprobada.
+/// Lo que hará una orden libre aprobada (o, con vía libre, sin aprobar).
 #[derive(Debug, Clone)]
 pub(super) struct PlanOrden {
     pub orden: Option<String>,
     pub argv: Option<Vec<String>>,
     pub sudo: bool,
     pub plazo: Duration,
+    /// Con vía libre (Fase 18b, §7.5), el bloqueo de sudo con el que se preparó
+    /// el host: la orden en texto corre con `agentes.sh ejecutar_libre` y él.
+    /// Se fija al tramitar la petición (T33), nunca con sudo; `None` fuera de la
+    /// vía libre.
+    pub bloqueo: Option<Bloqueo>,
 }
 
 /// Lo que hará una acción de servicio aprobada.
@@ -128,6 +142,14 @@ pub(super) struct PlanSnippet {
     /// El plazo del snippet (`SNIPPETS.timeout_seg`, de 5 a 3600 s), fijado con
     /// el comando: la ejecución tampoco relee SNIPPETS para saberlo.
     pub timeout_seg: u32,
+    /// Su comando (el de la persona, antes de poner las variables) lleva sudo
+    /// (`modos::snippet_lleva_sudo`, D517): con vía libre, pide el permiso de
+    /// sudo del host y corre sin bloqueo.
+    pub lleva_sudo: bool,
+    /// Con vía libre y sin sudo, el bloqueo de sudo del host: corre con el
+    /// shell de acceso bajo él (`agentes.sh ejecutar_libre`). Se fija al
+    /// tramitar la petición (T33); `None` fuera de la vía libre.
+    pub bloqueo: Option<Bloqueo>,
 }
 
 /// Lo que hará la lectura aprobada de un sensible (Fase 18b): se lee con los
@@ -174,6 +196,35 @@ pub(super) struct PeticionPreparada {
     /// (`Admision.requisito.aprobacion`, D510): en *con aprobación* también los
     /// snippets que no son críticos.
     pub deliberacion: Option<PlanDeliberacionAgente>,
+}
+
+impl PeticionPreparada {
+    /// ¿Va con sudo por MAGI (informe §7.6)? `ejecutar` con `sudo`, una escritura
+    /// que el usuario no puede sustituir, una acción de servicio que necesita
+    /// sudo y un snippet cuyo comando lo lleva. Con vía libre, todo eso pide el
+    /// permiso de sudo del host, aunque haya NOPASSWD. `sudo` solo dice si hace
+    /// falta contraseña (en un snippet, nunca).
+    #[must_use]
+    pub fn usa_sudo(&self) -> bool {
+        match &self.plan {
+            PlanPeticion::Orden(plan) => plan.sudo,
+            PlanPeticion::Escritura(plan) => plan.con_sudo,
+            PlanPeticion::Servicio(_) => self.sudo != NecesidadSudo::No,
+            PlanPeticion::Snippet(plan) => plan.lleva_sudo,
+            PlanPeticion::Lectura(_) => false,
+        }
+    }
+
+    /// Fija en el plan el bloqueo de sudo de la vía libre (T33): en una orden en
+    /// texto sin sudo y en un snippet sin sudo. Lo que va con sudo corre sin
+    /// bloqueo, tras el permiso del host.
+    pub fn fijar_bloqueo(&mut self, bloqueo: Bloqueo) {
+        match &mut self.plan {
+            PlanPeticion::Orden(plan) if !plan.sudo => plan.bloqueo = Some(bloqueo),
+            PlanPeticion::Snippet(plan) if !plan.lleva_sudo => plan.bloqueo = Some(bloqueo),
+            _ => {}
+        }
+    }
 }
 
 /// Prepara una petición que puede necesitar aprobación.

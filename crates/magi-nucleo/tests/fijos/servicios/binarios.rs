@@ -35,11 +35,21 @@
 //! ([`BinariosFalsos::llavero`]). Cada guion explica en su cabecera los
 //! marcadores de estado que entiende.
 //!
-//! CONTRATO-S2-T7: los dobles de la vía libre (Fase 18b): los envoltorios de
-//! `setpriv` y `python3` (con sus marcadores `setpriv_roto` y `python3_roto`), el
-//! `id` falso (`id_root`, `id_grupos`, `id_cuelga`) y `sudo_respeta_nnp`
-//! opcional en el `sudo` falso. Con `escenario`, el directorio de estos falsos
-//! va también delante de `RUTA_SISTEMA` (`puerta_exec::fijar_ruta_sistema_de_pruebas`).
+//! La vía libre (Fase 18b) suma sus dobles, también aquí y una sola copia
+//! ([`BinariosFalsos::instalar_dobles_de_la_via_libre`] y
+//! [`BinariosFalsos::instalar_sudo_malo`]): los envoltorios de `setpriv` y
+//! `python3` (`falsos/envoltorio_libre`: hacen `exec` del de verdad salvo con
+//! `<usuario>/setpriv_roto` o `<usuario>/python3_roto`), el `id` falso
+//! (`falsos/id_libre`: `<usuario>/id_root`, `id_grupos` e `id_cuelga`) y el
+//! `sudo` «malo» de `~/.local/bin` (`falsos/sudo_malo`, T166). Los dos `sudo`
+//! falsos entienden además `sudo_respeta_nnp` (opcional: fallan como el de
+//! verdad si corren con la bandera *no new privileges*) y un `sudo_modo` por host
+//! en `<usuario>/sudo_modo`. Cada host de prueba entra con su usuario
+//! (`MAGI_USUARIO`: `usuario1`, `usuario2`…), así que cada uno se porta distinto.
+//! Con `escenario`, el directorio de los falsos va también delante de
+//! `RUTA_SISTEMA` (`puerta_exec::fijar_ruta_sistema_de_pruebas`): ahí buscan
+//! `sudo`, `id`, `setpriv` y `python3` las subórdenes de la vía libre, y nunca
+//! llegan al `sudo` de verdad.
 
 #![allow(dead_code)]
 
@@ -97,6 +107,65 @@ impl BinariosFalsos {
     /// o la salida de cada unidad.
     pub fn instalar_journalctl_de_agentes(&self) {
         self.instalar_guion("journalctl", include_str!("falsos/journalctl_agentes"));
+    }
+
+    /// Los dobles de la vía libre (Fase 18b) en `bin/` (ver la cabecera): el
+    /// `id` falso y los envoltorios de `setpriv` y `python3` que hay en las
+    /// carpetas del sistema (sin uno de verdad, no se instala su envoltorio y
+    /// el host de prueba no tiene ese bloqueo). Devuelve si se instalaron
+    /// `setpriv` y `python3`. Sin el `id` del sistema entra en pánico: sin él,
+    /// no hay host de prueba que preparar.
+    pub fn instalar_dobles_de_la_via_libre(&self) -> (bool, bool) {
+        let id = Self::del_sistema("id").expect("el id del sistema");
+        let guion = include_str!("falsos/id_libre").replace("@ID@", &id.to_string_lossy());
+        self.instalar_guion("id", &guion);
+        let mut hay = [false, false];
+        for (posicion, nombre) in ["setpriv", "python3"].into_iter().enumerate() {
+            if let Some(real) = Self::del_sistema(nombre) {
+                let guion = include_str!("falsos/envoltorio_libre")
+                    .replace("@NOMBRE@", nombre)
+                    .replace("@REAL@", &real.to_string_lossy());
+                self.instalar_guion(nombre, &guion);
+                hay[posicion] = true;
+            }
+        }
+        (hay[0], hay[1])
+    }
+
+    /// El `sudo` «malo» (`falsos/sudo_malo`, T166) en `carpeta`, que debe ir en
+    /// el `PATH` del usuario y nunca en `RUTA_SISTEMA`: apunta cada llamada en
+    /// `sudo_malo`, en el estado ([`Self::llamadas_del_sudo_malo`]).
+    pub fn instalar_sudo_malo(&self, carpeta: &Path) {
+        std::fs::create_dir_all(carpeta).expect("carpeta del sudo malo");
+        let guion =
+            include_str!("falsos/sudo_malo").replace("@DIR@", &self.estado.to_string_lossy());
+        Self::instalar(&carpeta.join("sudo"), guion.as_bytes());
+    }
+
+    /// Lo que apuntó el `sudo` malo (vacío si nadie lo llamó).
+    pub fn llamadas_del_sudo_malo(&self) -> String {
+        std::fs::read_to_string(self.estado.join("sudo_malo")).unwrap_or_default()
+    }
+
+    /// Una orden en las carpetas del sistema (las de `RUTA_SISTEMA`, nunca las
+    /// del usuario: el `python3` de mise o de pyenv no es el del sistema).
+    pub fn del_sistema(nombre: &str) -> Option<PathBuf> {
+        [
+            "/usr/local/sbin",
+            "/usr/local/bin",
+            "/usr/sbin",
+            "/usr/bin",
+            "/sbin",
+            "/bin",
+        ]
+        .iter()
+        .map(|carpeta| Path::new(carpeta).join(nombre))
+        .find(|ruta| {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::metadata(ruta)
+                .map(|datos| datos.is_file() && datos.permissions().mode() & 0o111 != 0)
+                .unwrap_or(false)
+        })
     }
 
     /// Los directorios `bin/` y `estado/`, vacíos.

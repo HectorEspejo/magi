@@ -1,6 +1,7 @@
 //! Pintado de los diálogos de la vista Agentes (informe de la Fase 18b, §6.4 y
 //! §6.6): MODO PARA AGENTES (con PREPARADO, la vía libre preparada), ACEPTAR
-//! LA VÍA LIBRE, CONFIGURAR UN AGENTE y LO QUE VIO EL AGENTE.
+//! LA VÍA LIBRE, CONFIGURAR UN AGENTE y LO QUE VIO EL AGENTE. FIN DE LA VÍA
+//! LIBRE (§6.5) se pinta en `fin_libre.rs`.
 //!
 //! PREPARADO va al final del cuerpo de MODO PARA AGENTES: lo que se abre con
 //! `Ctrl+K` tiene que haberse pintado hasta su última fila (lo apunta
@@ -67,6 +68,7 @@ pub fn minimo(dialogo: &DialogoAgentes) -> Minimo {
             DialogoAgentes::Aceptar(_) => "aceptar la vía libre",
             DialogoAgentes::Configurar(_) => "configurar un agente",
             DialogoAgentes::Salida(_) => "lo que vio el agente",
+            DialogoAgentes::Fin(_) => "fin de la vía libre",
         },
     }
 }
@@ -95,6 +97,13 @@ pub fn dibujar_dialogo(
             hoja_configurar(formulario, estrecho, tema),
         ),
         DialogoAgentes::Salida(vista) => (ANCHO_SALIDA, hoja_salida(vista, estrecho, tema)),
+        DialogoAgentes::Fin(vista) => {
+            let (_, ancho_texto) = medidas(area, super::fin_libre::ANCHO_FIN);
+            (
+                super::fin_libre::ANCHO_FIN,
+                super::fin_libre::hoja_fin(vista, estrecho, ancho_texto, tema),
+            )
+        }
     };
     hoja.ancla(app.desplazamiento_modal)
         .pintar(marco, area, ancho, tema, disp);

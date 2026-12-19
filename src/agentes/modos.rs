@@ -87,9 +87,10 @@ pub struct ContextoPeticion {
 pub struct CondicionesHost {
     /// Tiene verificaciones previas (VERIFICACIONES_HOST).
     pub con_verificaciones: bool,
-    /// Su vía libre está suspendida (o cerrándose). CONTRATO-S2-T6: hoy la
-    /// puerta lo pone siempre a `true`, así que un modo libre cuenta como *con
-    /// aprobación*; T6 lo toma de `puerta_libre::VistaLibres::suspendido`.
+    /// Su vía libre está suspendida (un rojo sin aceptar), cerrándose o cortada
+    /// con `X`: la puerta lo toma de `puerta_libre::VistaLibres::suspendido`,
+    /// con el modo libre que lleva el host, copiada con el estado bloqueado
+    /// justo antes de evaluar.
     pub libre_suspendido: bool,
 }
 
@@ -319,7 +320,8 @@ pub fn hosts_visibles<'a>(
 /// | `escribir_fichero`, `accion_servicio`, `lanzar_snippet` | cambio; sudo si lo necesitan |
 ///
 /// Si una escritura o una acción necesita sudo se sabe al prepararla, en el
-/// host: al evaluarla, `con_sudo` solo lo lleva `ejecutar`.
+/// host: al evaluarla, `con_sudo` lo llevan `ejecutar` con `sudo` y el snippet
+/// cuyo comando lleva sudo ([`snippet_lleva_sudo`], D517).
 #[must_use]
 pub fn clasificar(herramienta: Herramienta, contexto: ContextoPeticion) -> Clase {
     use Herramienta::{
@@ -337,6 +339,28 @@ pub fn clasificar(herramienta: Herramienta, contexto: ContextoPeticion) -> Clase
         EscribirFichero | AccionServicio | LanzarSnippet if contexto.con_sudo => Clase::Sudo,
         EscribirFichero | AccionServicio | LanzarSnippet => Clase::Cambio,
     }
+}
+
+/// Las órdenes que suben privilegios y hacen que un snippet cuente como sudo.
+const ORDENES_DE_SUDO: [&str; 4] = ["sudo", "su", "doas", "pkexec"];
+
+/// ¿Lleva sudo el comando de un snippet (informe §7.5, D517)? Sí si alguna de
+/// sus palabras es `sudo`, `su`, `doas` o `pkexec`. Una palabra es un tramo de
+/// `[A-Za-z0-9_-]`, comprobado carácter a carácter, así que `/usr/bin/sudo`
+/// cuenta (su último tramo es `sudo`) y `pseudo`, `sudo-rs` o `sudoedit`, no.
+///
+/// Se mira el comando del snippet **antes de poner las variables** (lo escribió
+/// la persona): lo que dé el agente en una variable no lo cambia. Con vía
+/// libre, un snippet con sudo pide el permiso de sudo del host y corre sin
+/// bloqueo; los demás corren con él. Ante la duda lo seguro es que no cuente:
+/// sudo escondido (`s''udo`, `$(echo sudo)`) corre con el bloqueo y falla.
+#[must_use]
+pub fn snippet_lleva_sudo(comando: &str) -> bool {
+    comando
+        .split(|caracter: char| {
+            !(caracter.is_ascii_alphanumeric() || matches!(caracter, '_' | '-'))
+        })
+        .any(|palabra| ORDENES_DE_SUDO.contains(&palabra))
 }
 
 /// Lo que exige una clase en un modo (tablas de §7.1 y §7.2):
@@ -714,7 +738,7 @@ mod pruebas {
             abierta.libre_hasta.as_deref(),
             Some("2026-12-05T20:00:00+00:00")
         );
-        // Suspendida (siempre en el Sprint 1) o con verificaciones: con
+        // Suspendida (un rojo sin aceptar, cerrándose o cortada) o con verificaciones: con
         // aprobación y sin `libre_hasta`.
         for condiciones in [
             CondicionesHost {
@@ -956,6 +980,77 @@ mod pruebas {
                 "{h:?}"
             );
         }
+    }
+
+    #[test]
+    fn un_snippet_lleva_sudo_si_una_palabra_entera_sube_privilegios() {
+        for comando in [
+            "sudo systemctl restart nginx",
+            "apt update && sudo apt upgrade -y",
+            "/usr/bin/sudo -n true",
+            "echo hola | su -c 'id' usuario",
+            "doas rc-service nginx restart",
+            "pkexec visudo",
+            "x=1;sudo\tls",
+            "(sudo ls)",
+            // Antes de poner las variables: el nombre y el defecto son del
+            // comando de la persona.
+            "{{orden:sudo}} ls",
+        ] {
+            assert!(snippet_lleva_sudo(comando), "{comando}");
+        }
+        for comando in [
+            "pseudo ls",
+            "sudo-rs ls",
+            "sudoedit /etc/hosts",
+            "su_doku",
+            "SUDO ls",
+            "echo sudoku",
+            "s''udo ls",
+            "systemctl restart nginx",
+            "",
+            "cat /etc/super",
+        ] {
+            assert!(!snippet_lleva_sudo(comando), "{comando}");
+        }
+    }
+
+    #[test]
+    fn un_snippet_con_sudo_es_de_la_clase_sudo() {
+        let con_sudo = ContextoPeticion {
+            con_sudo: snippet_lleva_sudo("sudo reboot"),
+            ..ContextoPeticion::default()
+        };
+        assert_eq!(
+            clasificar(Herramienta::LanzarSnippet, con_sudo),
+            Clase::Sudo
+        );
+        let sin_sudo = ContextoPeticion {
+            con_sudo: snippet_lleva_sudo("uptime"),
+            ..ContextoPeticion::default()
+        };
+        assert_eq!(
+            clasificar(Herramienta::LanzarSnippet, sin_sudo),
+            Clase::Cambio
+        );
+        // En *con aprobación* da lo mismo (todo se aprueba); con vía libre, un
+        // snippet con sudo pide el permiso de sudo del host.
+        assert_eq!(
+            requisito(ModoAgente::Libre, Clase::Sudo, false),
+            Ok(Requisito {
+                aprobacion: true,
+                libre: true,
+                sudo_libre: true,
+            })
+        );
+        assert_eq!(
+            requisito(ModoAgente::Libre, Clase::Sudo, true),
+            Ok(Requisito {
+                aprobacion: false,
+                libre: true,
+                sudo_libre: false,
+            })
+        );
     }
 
     #[test]

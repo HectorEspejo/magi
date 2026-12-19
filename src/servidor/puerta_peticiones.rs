@@ -36,6 +36,33 @@
 //!           └─ X ────────────────────► cortada
 //! ```
 //!
+//! # La vía libre (Fase 18b, informe §4.5 y §7.4 a §7.6)
+//!
+//! Con el modo efectivo *libre* en el host, lo que cambia algo pasa por el mismo
+//! esqueleto ([`tramitar_con_aprobacion`]):
+//!
+//! - Antes de preparar, el host tiene que estar preparado y abierto
+//!   (`puerta_libre::asegurar_host`): uno sin preparar se prepara ahí (sin
+//!   respuesta, la petición falla: nunca corre una orden libre sin conocer su
+//!   bloqueo) y uno en rojo sin aceptar manda la petición por el camino *con
+//!   aprobación*.
+//! - Sin sudo, corre ya (aprobación `libre`): su trabajo empieza con
+//!   `puerta_libre::antes_de_actuar` (la foto de antes) y las órdenes en texto y
+//!   los snippets sin sudo llevan el bloqueo de sudo del host, fijado en el plan.
+//! - Lo que va con sudo por MAGI (`PeticionPreparada::usa_sudo`) pide el permiso
+//!   de sudo del host, aunque haya NOPASSWD: con «hasta que acabe la ventana»,
+//!   `puerta_libre::preparar_sudo` en línea y en curso (sudo `si_ventana`); si
+//!   no, pendiente con `sudo_libre`, y al aprobarla, `preparar_sudo` con la
+//!   contraseña de la resolución (y `sudo_hasta_fin`). Antes de mandar una
+//!   contraseña se compara el arranque del host: si cambió, sigue pendiente con
+//!   `aviso_arranque`. La contraseña solo sale de un `PaseSudo`.
+//! - Nada delibera con vía libre (un snippet crítico tampoco); un host con
+//!   verificaciones previas no tiene vía libre.
+//! - Al terminar, lo que llegó a lanzarse cuenta para el resumen de su vía
+//!   (`puerta_libre::anotar`), y mientras corre sale en la actividad marcada
+//!   `libre`. Al caducar o quitarse la vía, lo que ya corre termina dentro de su
+//!   plazo; la `X` lo corta todo al momento.
+//!
 //! - **Una sola resolución** (T62): resolver una petición toma su cerrojo; la
 //!   segunda ventana espera y, al entrar, ve que ya no está pendiente («ya
 //!   resuelta en otra ventana»). La primera gana.
@@ -86,11 +113,13 @@
 //!
 //! Por cada petición que termina (menos las denegadas por la evaluación, que ya
 //! anota `puerta.rs`): `agente_accion` con la aprobación (`no_hace_falta`,
-//! `aprobada`, `forzada`, `rechazada`, `caducada`, `cancelada` o `cortada`), el
-//! resultado, el código, la duración, los bytes, los tapados, si usa sudo y, de
-//! una escritura hecha, los bytes y el SHA-256 del contenido nuevo. Nunca la
-//! salida, nunca la contraseña de sudo y el motivo del rechazo, que lo escribe una
-//! persona, tampoco: solo el objetivo, tapado y recortado.
+//! `libre`, `aprobada`, `forzada`, `rechazada`, `caducada`, `cancelada` o
+//! `cortada`), el resultado, el código, la duración, los bytes, los tapados, si
+//! usa sudo (`no`, `si` o, con el permiso «hasta que acabe la ventana» de una
+//! vía libre, `si_ventana`) y, de una escritura hecha, los bytes y el SHA-256
+//! del contenido nuevo. Nunca la salida, nunca la contraseña de sudo y el motivo
+//! del rechazo, que lo escribe una persona, tampoco: solo el objetivo, tapado y
+//! recortado.
 //!
 //! Las que **no llegaron a ejecutarse** (`cancelada`, `caducada` o `cortada` sin
 //! haber pasado por la aprobación) llevan el mismo límite de ritmo por clave que
@@ -108,7 +137,7 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -118,11 +147,13 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use crate::agentes::avisos;
-use crate::agentes::herramientas::{ErrorPuerta, PeticionRemota, RespuestaHerramienta};
+use crate::agentes::foto::Foto;
+use crate::agentes::herramientas::{CausaError, ErrorPuerta, PeticionRemota, RespuestaHerramienta};
+use crate::agentes::modos;
 use crate::agentes::nombre::IdentidadAgente;
 use crate::agentes::peticiones::{
-    AvisoArranque, DetallePeticionAgente, InfoActividadAgente, InfoPeticionAgente, NecesidadSudo,
-    PlanDeliberacionAgente, ResolucionAgente, SudoRegistro,
+    AvisoArranque, Bloqueo, DetallePeticionAgente, InfoActividadAgente, InfoPeticionAgente,
+    NecesidadSudo, PlanDeliberacionAgente, ResolucionAgente, SudoRegistro,
 };
 use crate::agentes::protocolo::{
     ClientePuerta, CodigoError, EstadoPeticion, MensajePuertaCliente, MensajePuertaServidor,
@@ -142,7 +173,11 @@ use super::puerta::{
     MIRADO_REGISTRO_BYTES,
 };
 use super::puerta_acciones::{self, PeticionPreparada, PlanPeticion, Solicitud};
-use super::puerta_libre::RefLibre;
+use super::puerta_exec::DestinoLibre;
+use super::puerta_libre::{
+    self, Acceso, ArranqueCambiado, Hecho, PaseSudo, PeticionSudo, RefLibre, SinPase,
+};
+use super::puerta_servicio;
 use super::{difusion, EstadoServidor};
 
 type Estado = Arc<tokio::sync::Mutex<EstadoServidor>>;
@@ -446,16 +481,27 @@ struct Viva {
     herramienta: &'static str,
     /// El modo efectivo en el host al pedirla (Fase 18b, en lugar del nivel).
     modo: ModoAgente,
-    /// Va por la vía libre (su modo y su host). CONTRATO-S2-T6: hoy siempre
-    /// `None`; con ella, también la foto rápida que vio la persona
-    /// (`foto_rapida_vista: Option<Arc<Foto>>`), el `SudoRegistro` y el
-    /// `puerta_libre::Hecho` de la petición.
+    /// Va por la vía libre (su modo y su host): al terminar, si llegó a
+    /// lanzarse, cuenta para su resumen (`puerta_libre::anotar`). `None` fuera de
+    /// ella, también en una pendiente cuya vía acabó antes de aprobarla.
     libre: Option<RefLibre>,
-    /// Pide el permiso de sudo del host con vía libre. CONTRATO-S2-T6.
+    /// Pide el permiso de sudo del host con vía libre (§7.6): se aprueba con
+    /// «solo esta orden» o «hasta que acabe la ventana» (`sudo_hasta_fin`).
     sudo_libre: bool,
-    /// El arranque cambió desde la foto de antes (`puerta_libre::SinPase::
-    /// Arranque`). CONTRATO-S2-T6.
+    /// El arranque del host cambió desde la foto de antes (`puerta_libre::
+    /// SinPase::Arranque`): la contraseña no se mandó y la persona lo ve.
     aviso_arranque: Option<AvisoArranque>,
+    /// La foto rápida del arranque que enseña `aviso_arranque`: al aprobar con
+    /// el aviso a la vista, se compara contra ella (y, si no cambió nada más,
+    /// pasa a ser la base).
+    foto_vista: Option<Arc<Foto>>,
+    /// Lo que dice REGISTRO del sudo, si lo fijó la vía libre (`si` o
+    /// `si_ventana`, del pase de sudo, o `no`). `None`: `si` o `no` según la
+    /// necesidad de sudo del plan, como en la F18.
+    sudo_registro: Option<SudoRegistro>,
+    /// Se lanzó en el host (pasó `antes_de_actuar` con la vía libre, o empezó
+    /// su trabajo): lo que no llegó a lanzarse no cuenta para el resumen.
+    lanzada: Arc<AtomicBool>,
     /// La petición del agente, para volver a evaluarla al aprobar. El contenido
     /// de una escritura no se guarda aquí (ya está en el plan): se vacía.
     mensaje: MensajePuertaCliente,
@@ -1288,9 +1334,12 @@ pub(super) fn terminar(estado: &mut EstadoServidor, id: u64, desenlace: Desenlac
             None,
         ),
     };
-    // ¿Llegó a ejecutarse con la aprobación de la persona? Si no (cancelada,
-    // caducada o cortada sin que nadie la aprobara), su fila lleva límite.
+    // ¿Llegó a ejecutarse con la aprobación de la persona (o, con vía libre,
+    // en curso)? Si no (cancelada, caducada o cortada sin que nadie la aprobara),
+    // su fila lleva límite.
+    let por_la_via_libre = viva.libre.is_some() && en_curso;
     let sin_ejecutar = !viva.aprobada
+        && !por_la_via_libre
         && matches!(
             estado_final,
             EstadoPeticion::Cancelada | EstadoPeticion::Caducada | EstadoPeticion::Cortada
@@ -1317,13 +1366,13 @@ pub(super) fn terminar(estado: &mut EstadoServidor, id: u64, desenlace: Desenlac
         ms: duracion.as_millis(),
         bytes,
         tapados,
-        // `si` o `no` según use sudo. CONTRATO-S2-T6: `si_ventana` con el
-        // permiso «hasta que acabe la ventana» de una vía libre
-        // (`PaseSudo::registro`), y la aprobación `libre`.
-        sudo: viva
-            .preparada
-            .as_ref()
-            .map(|_| SudoRegistro::segun(viva.sudo() != NecesidadSudo::No)),
+        // `si` o `no` según use sudo; con vía libre, lo que dijo su pase de sudo
+        // (`si_ventana` con el permiso «hasta que acabe la ventana»).
+        sudo: viva.sudo_registro.or_else(|| {
+            viva.preparada
+                .as_ref()
+                .map(|_| SudoRegistro::segun(viva.sudo() != NecesidadSudo::No))
+        }),
         escritura,
     };
     let bd = estado.bd.clone();
@@ -1368,7 +1417,10 @@ pub(super) fn terminar(estado: &mut EstadoServidor, id: u64, desenlace: Desenlac
                     ms: duracion.as_millis(),
                     bytes: 0,
                     tapados: 0,
-                    sudo: Some(SudoRegistro::segun(plan.con_sudo)),
+                    sudo: Some(
+                        viva.sudo_registro
+                            .unwrap_or(SudoRegistro::segun(plan.con_sudo)),
+                    ),
                     escritura: Some((plan.contenido.len() as u64, plan.sha256_nuevo.clone())),
                 };
                 encolar_accion(&bd, &viva.identidad, Some(viva.host_id), true, &tras_corte);
@@ -1398,6 +1450,30 @@ pub(super) fn terminar(estado: &mut EstadoServidor, id: u64, desenlace: Desenlac
         resumen: resumen_de_actividad(estado_final, respuesta, codigo_error, duracion),
         libre: viva.libre.is_some(),
     };
+    // Lo que hizo por la vía libre cuenta para su resumen (recuentos, rutas,
+    // acciones, snippets y agentes), solo si llegó a lanzarse en el host: hecha,
+    // fallida o cortada en curso.
+    if let Some(libre) = viva.libre {
+        let llego = en_curso
+            && viva.lanzada.load(Ordering::SeqCst)
+            && matches!(
+                desenlace,
+                Desenlace::Hecha(_)
+                    | Desenlace::Fallida(_)
+                    | Desenlace::Cortada
+                    | Desenlace::Cancelada
+            );
+        if llego {
+            let sudo = viva.sudo_registro.unwrap_or(SudoRegistro::No);
+            puerta_libre::anotar(
+                estado,
+                libre,
+                hecho_de(viva.preparada.as_ref()),
+                sudo,
+                &viva.identidad.nombre,
+            );
+        }
+    }
     let deliberacion_id = viva.deliberacion.as_ref().map(|fijada| fijada.registro.id);
     // Lo de la línea de órdenes que el agente conoce mantiene vivo al servidor
     // hasta que alguien lo recoja (D502). Lo que aún no conoce lo recoge, si
@@ -1435,6 +1511,23 @@ pub(super) fn terminar(estado: &mut EstadoServidor, id: u64, desenlace: Desenlac
     true
 }
 
+/// Lo que hizo una petición, para el resumen de su vía libre: la orden (con o
+/// sin sudo), la ruta escrita, la unidad y la acción, el nombre del snippet o,
+/// sin plan (una orden de lectura), una lectura.
+fn hecho_de(preparada: Option<&PeticionPreparada>) -> Hecho {
+    match preparada.map(|preparada| &preparada.plan) {
+        Some(PlanPeticion::Orden(plan)) if plan.sudo => Hecho::Orden,
+        Some(PlanPeticion::Orden(_)) => Hecho::OrdenLibre,
+        // La ruta real (absoluta): la que abre Archivos desde el resumen.
+        Some(PlanPeticion::Escritura(plan)) => Hecho::Escritura(plan.real.clone()),
+        Some(PlanPeticion::Servicio(plan)) => {
+            Hecho::Accion(format!("{} {}", plan.objetivo.nombre, plan.accion.texto()))
+        }
+        Some(PlanPeticion::Snippet(plan)) => Hecho::Snippet(plan.nombre.clone()),
+        Some(PlanPeticion::Lectura(_)) | None => Hecho::Lectura,
+    }
+}
+
 /// Como [`terminar`], esperando el estado.
 async fn terminar_async(estado: &Estado, id: u64, desenlace: Desenlace) -> bool {
     let mut estado_bloqueado = estado.lock().await;
@@ -1454,7 +1547,8 @@ fn desenlace_de(resultado: Result<RespuestaHerramienta, ErrorPuerta>) -> Desenla
 /// Anota en la actividad una herramienta que terminó dentro de su llamada (todas
 /// las de lectura: `hosts`, `snippets`, `listar_directorio`…). Devuelve el id de
 /// la petición, que es el que lleva su `Resultado` y con el que la vista
-/// Agentes pide lo que vio el agente. Con el estado bloqueado.
+/// Agentes pide lo que vio el agente. Con el estado bloqueado. Con `libre`, se
+/// hizo con la vía libre del host (la vista la marca).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn registrar_simple(
     estado: &mut EstadoServidor,
@@ -1464,6 +1558,7 @@ pub(super) fn registrar_simple(
     objetivo: &str,
     resultado: &Result<RespuestaHerramienta, ErrorPuerta>,
     duracion: Duration,
+    libre: bool,
 ) -> u64 {
     let id = puerta::nueva_peticion_id();
     let (salida, estado_final, respuesta, codigo) = match resultado {
@@ -1497,9 +1592,7 @@ pub(super) fn registrar_simple(
         estado: estado_final,
         duracion_ms: Some(u64::try_from(duracion.as_millis()).unwrap_or(u64::MAX)),
         resumen: resumen_de_actividad(estado_final, respuesta, codigo, duracion),
-        // CONTRATO-S2-T6: las lecturas hechas con la vía libre (y
-        // `puerta_libre::anotar` con `Hecho::Lectura`).
-        libre: false,
+        libre,
     };
     estado
         .peticiones_agentes
@@ -1521,8 +1614,17 @@ struct NuevaViva {
     host: Host,
     herramienta: &'static str,
     modo: ModoAgente,
-    /// Pide el permiso de sudo del host con vía libre (`Requisito::sudo_libre`).
+    /// Va por la vía libre del host (su modo y su host).
+    libre: Option<RefLibre>,
+    /// Pide el permiso de sudo del host con vía libre.
     sudo_libre: bool,
+    /// El arranque cambió desde la foto de antes, con la foto que lo enseña.
+    arranque: Option<ArranqueCambiado>,
+    /// Lo que dice REGISTRO del sudo, si lo fija la vía libre.
+    sudo_registro: Option<SudoRegistro>,
+    /// La marca de «se lanzó en el host» ([`Viva::lanzada`]): quien la crea se
+    /// queda una copia para el trabajo.
+    lanzada: Arc<AtomicBool>,
     mensaje: MensajePuertaCliente,
     hash_clave: String,
     preparada: Option<PeticionPreparada>,
@@ -1581,9 +1683,12 @@ fn insertar_viva(
         host: nueva.host.nombre,
         herramienta: nueva.herramienta,
         modo: nueva.modo,
-        libre: None,
+        libre: nueva.libre,
         sudo_libre: nueva.sudo_libre,
-        aviso_arranque: None,
+        aviso_arranque: nueva.arranque.as_ref().map(|cambio| cambio.aviso.clone()),
+        foto_vista: nueva.arranque.map(|cambio| cambio.foto_vista),
+        sudo_registro: nueva.sudo_registro,
+        lanzada: nueva.lanzada,
         mensaje: nueva.mensaje,
         hash_clave: nueva.hash_clave,
         preparada: nueva.preparada,
@@ -2482,9 +2587,16 @@ pub(super) async fn retirar_avisos_al_apagar(estado: &Estado) {
     }
 }
 
-/// Una petición que pide aprobación (o es un snippet): la prepara en el host, la
-/// deja pendiente (o la ejecuta, si resulta que no pide aprobación) y espera el
-/// tramo.
+/// Una petición que pide aprobación, cambia algo o es un snippet: la prepara en
+/// el host y, con un solo esqueleto (diseño del Sprint 2, §2), la deja
+/// pendiente de la persona o, con vía libre, la ejecuta ya (o la deja pendiente
+/// del permiso de sudo del host); después espera el tramo.
+///
+/// Con vía libre, antes de preparar, el host tiene que estar preparado y abierto
+/// (`puerta_libre::asegurar_host`): un host sin preparar se prepara aquí (sin
+/// respuesta, la petición falla: **nunca corre una orden libre sin conocer su
+/// bloqueo**), y uno en rojo sin aceptar (suspendido) manda la petición por el
+/// camino *con aprobación*, como si su modo fuera ese.
 pub(super) async fn tramitar_con_aprobacion(entrada: Entrada<'_>) -> MensajePuertaServidor {
     let (estado, datos, puerta_id, token, id) = (
         entrada.estado,
@@ -2537,19 +2649,76 @@ pub(super) async fn tramitar_con_aprobacion(entrada: Entrada<'_>) -> MensajePuer
         (reserva, hueco, datos.vigilia.al_empezar())
     };
 
-    // 2. Lo que se hará, ya validado.
+    // 2. Con vía libre, el host preparado y abierto, o la petición por el camino
+    // con aprobación si está suspendido.
+    let mut peticion = entrada.peticion.clone();
+    let mut modo = entrada.admision.modo.unwrap_or(ModoAgente::Mirar);
+    let mut via = None;
+    if let Some(libre) = entrada.admision.libre.filter(|_| modo == ModoAgente::Libre) {
+        let destino = DestinoLibre {
+            host: host.clone(),
+            hosts: peticion.hosts.clone(),
+            solicitante: Some(puerta_id),
+        };
+        let acceso = tokio::select! {
+            () = token.cancelled() => return error_con_id(id, &conexion_cerrada_error()),
+            () = datos.vigilia.corte() => return error_con_id(id, &cortada_error()),
+            hecho = tokio::time::timeout(
+                restante_del_tramo(entrada.tramo, entrada.inicio),
+                puerta_libre::asegurar_host(estado, libre.modo_id, &destino),
+            ) => hecho,
+        };
+        match acceso {
+            Ok(Ok(Acceso::Abierta { bloqueo })) => {
+                via = Some(ViaAbierta {
+                    libre,
+                    bloqueo,
+                    destino,
+                });
+            }
+            // Un rojo sin aceptar (D516): como en un host con la vía libre
+            // suspendida, *con aprobación* (también para los sensibles, que solo
+            // toca lo aprobado, y para lo que delibera).
+            Ok(Ok(Acceso::Suspendida { .. })) => {
+                modo = ModoAgente::ConAprobacion;
+                peticion.modo = modo;
+                peticion.sensibles =
+                    modos::sensibles_permitidos(modo, entrada.admision.herramienta, true);
+            }
+            Ok(Err(error)) => return fallo_previo(&entrada, error).await,
+            Err(_) => {
+                return fallo_previo(
+                    &entrada,
+                    ErrorPuerta::nuevo(
+                        CodigoError::PlazoAgotado,
+                        "MAGI no terminó de preparar la vía libre en el host a tiempo. Vuelve a \
+                         intentarlo en un momento.",
+                    ),
+                )
+                .await;
+            }
+        }
+    }
+
+    // 3. Lo que se hará, ya validado.
     let solicitud = match solicitud_de(entrada.mensaje, entrada.admision) {
         Ok(solicitud) => solicitud,
         Err(error) => return fallo_previo(&entrada, error).await,
     };
 
-    // 3. Preparar: mirar el host y fijar el plan, en lo que quede del tramo.
+    // 4. Preparar: mirar el host y fijar el plan, en el tramo (con vía libre, en
+    // lo que quede de él tras preparar el host: ninguna llamada pasa de 50 s).
+    let plazo_preparar = if via.is_some() {
+        restante_del_tramo(entrada.tramo, entrada.inicio)
+    } else {
+        entrada.tramo
+    };
     let mut preparada = tokio::select! {
         () = token.cancelled() => return error_con_id(id, &conexion_cerrada_error()),
         () = datos.vigilia.corte() => return error_con_id(id, &cortada_error()),
         hecho = tokio::time::timeout(
-            entrada.tramo,
-            puerta_acciones::preparar(estado, &entrada.peticion, &solicitud),
+            plazo_preparar,
+            puerta_acciones::preparar(estado, &peticion, &solicitud),
         ) => match hecho {
             Ok(Ok(preparada)) => preparada,
             Ok(Err(error)) => return fallo_previo(&entrada, error).await,
@@ -2569,95 +2738,306 @@ pub(super) async fn tramitar_con_aprobacion(entrada: Entrada<'_>) -> MensajePuer
         preparada.sudo = forzado;
         preparada.detalle.sudo = forzado;
     }
-    let modo = entrada.admision.modo.unwrap_or(ModoAgente::Mirar);
-    let resumen = linea_visible(&preparada.resumen, MAX_RESUMEN_LISTA);
-    let objetivo_registro = prefijo_de(&preparada.resumen, MIRADO_REGISTRO_BYTES).to_string();
-    let id_peticion = puerta::nueva_peticion_id();
+    let comun = Comun {
+        entrada: &entrada,
+        id_peticion: puerta::nueva_peticion_id(),
+        host,
+        modo,
+        peticion,
+        gancho,
+        reserva,
+        cortes,
+    };
 
-    // 4. Sin aprobación: se ejecuta ya. Lo decide el modo, no la herramienta
-    // (D510): en *con aprobación* todo lo que llega aquí se aprueba, también los
-    // snippets que no son críticos y la lectura de un sensible. Solo la vía libre
-    // pasa por aquí (CONTRATO-S2-T6: `puerta_libre::asegurar_host`, su aprobación
-    // `libre`, `antes_de_actuar` con la foto de antes, `preparar_sudo` y su
-    // bloqueo de sudo; diseño del Sprint 2, §2).
-    if !entrada.admision.requisito.aprobacion {
-        let plan = preparada.plan.clone();
-        let nueva = NuevaViva {
-            id: id_peticion,
-            id_llamada: id,
-            clave: datos.clave,
-            identidad: datos.identidad.clone(),
-            puerta_id,
-            host,
-            herramienta: preparada.herramienta,
-            modo,
-            sudo_libre: entrada.admision.requisito.sudo_libre,
-            mensaje: aligerar(entrada.mensaje),
-            hash_clave: datos.hash_clave.clone(),
-            preparada: Some(preparada),
-            delibera: None,
-            resumen,
-            objetivo_registro,
-            estado: EstadoPeticion::EnCurso,
-            visible: false,
-            aprobacion: "no_hace_falta",
-            caduca_en: Duration::from_secs(60 * 60),
-        };
-        let insertada = insertar_viva(&mut *estado.lock().await, nueva, cortes);
-        drop(reserva);
-        let cancelar = match insertada {
-            Ok(cancelar) => cancelar,
-            Err(error) => return error_con_id(id, &error),
-        };
-        let remota = entrada.peticion.clone();
-        let estado_tarea = estado.clone();
-        let cancelar_tarea = cancelar.clone();
-        let lanzamiento = Lanzamiento {
-            clave: datos.clave,
-            hash_clave: datos.hash_clave.clone(),
-            llavero: false,
-        };
-        let trabajo: Trabajo = Box::pin(async move {
-            ejecutar_plan(
-                &estado_tarea,
-                &remota,
-                &plan,
-                None,
-                &cancelar_tarea,
-                gancho,
-                lanzamiento,
-            )
-            .await
-        });
-        lanzar(estado, id_peticion, trabajo, cancelar, Some(hueco));
-        return esperar(
-            estado,
-            Espera {
-                clave: datos.clave,
-                hash_clave: &datos.hash_clave,
-                token,
-                id_llamada: id,
-                peticion: id_peticion,
-                tramo: restante_del_tramo(entrada.tramo, entrada.inicio),
-                cubierta_al_entrar: false,
-            },
-        )
-        .await;
+    // 5. Con vía libre: ya, o pendiente del permiso de sudo del host. Nada
+    // delibera (D515).
+    if let Some(via) = via {
+        return tramitar_libre(comun, via, preparada, hueco).await;
     }
     drop(hueco);
 
-    // 5. Pendiente: con su plan de deliberación si hace falta.
-    let verificaciones = hay_verificaciones(estado, host.id).await;
+    // 6. Pendiente de la persona (*con aprobación*: lo decide el modo, no la
+    // herramienta, D510), con su plan de deliberación si hace falta.
+    let verificaciones = hay_verificaciones(estado, comun.host.id).await;
     let delibera = (preparada.deliberacion.is_some() || verificaciones).then(|| {
         plan_de_deliberacion(
             &datos.identidad.nombre,
-            id_peticion,
+            comun.id_peticion,
             preparada.herramienta,
             &preparada.resumen,
-            &host,
+            &comun.host,
             &preparada.plan,
         )
     });
+    dejar_pendiente(comun, preparada, delibera, None).await
+}
+
+/// Lo que comparten las dos salidas de [`tramitar_con_aprobacion`] (pendiente o,
+/// con vía libre, en curso).
+struct Comun<'a, 'b> {
+    entrada: &'a Entrada<'b>,
+    /// El número de la petición (el que lleva la acción de su deliberación).
+    id_peticion: u64,
+    host: Host,
+    /// El modo con el que va: el de la evaluación o, si la vía libre del host
+    /// resultó suspendida al prepararlo, *con aprobación*.
+    modo: ModoAgente,
+    peticion: PeticionRemota,
+    gancho: Option<GanchoPruebas>,
+    reserva: ReservaPendiente,
+    cortes: u64,
+}
+
+/// La vía libre abierta en el host de una petición: su modo y su host, el
+/// bloqueo con el que se preparó y a quién va lo que hace por su cuenta.
+struct ViaAbierta {
+    libre: RefLibre,
+    bloqueo: Bloqueo,
+    destino: DestinoLibre,
+}
+
+/// Con vía libre (diseño del Sprint 2, §2): fija el bloqueo de sudo del host en
+/// el plan (T33) y, si la petición no va con sudo, la ejecuta ya (aprobación
+/// `libre`). Con sudo, según el permiso de sudo del host: con «hasta que acabe la
+/// ventana», `preparar_sudo` en línea (compara el arranque antes de mandar la
+/// contraseña guardada) y en curso con sudo `si_ventana`, o pendiente con el
+/// aviso si el arranque cambió; con «pide permiso», pendiente con `sudo_libre`.
+async fn tramitar_libre(
+    comun: Comun<'_, '_>,
+    via: ViaAbierta,
+    mut preparada: PeticionPreparada,
+    hueco: Hueco,
+) -> MensajePuertaServidor {
+    let entrada = comun.entrada;
+    let (estado, datos, token, id) = (entrada.estado, entrada.datos, entrada.token, entrada.id);
+    preparada.fijar_bloqueo(via.bloqueo);
+    if let PlanPeticion::Snippet(plan) = &preparada.plan {
+        if let Err(error) = puerta_servicio::comprobar_snippet_libre(plan) {
+            return fallo_previo(entrada, error).await;
+        }
+    }
+    let usa_sudo = preparada.usa_sudo();
+    // El permiso de sudo del host, mirado ahora (la preparación tardó).
+    let permitido = usa_sudo
+        && estado
+            .lock()
+            .await
+            .libres_agentes
+            .vista()
+            .sudo_permitido(comun.host.id);
+    let pase = match ruta_libre(usa_sudo, permitido) {
+        RutaLibre::Ya => None,
+        RutaLibre::ConPermiso => {
+            let peticion_sudo = PeticionSudo {
+                necesidad: preparada.sudo,
+                clave_nueva: None,
+                foto_vista: None,
+                hasta_fin: false,
+            };
+            let dado = tokio::select! {
+                () = token.cancelled() => return error_con_id(id, &conexion_cerrada_error()),
+                () = datos.vigilia.corte() => return error_con_id(id, &cortada_error()),
+                hecho = tokio::time::timeout(
+                    restante_del_tramo(entrada.tramo, entrada.inicio),
+                    puerta_libre::preparar_sudo(estado, via.libre, &via.destino, peticion_sudo),
+                ) => hecho,
+            };
+            match dado {
+                Ok(Ok(pase)) => Some(pase),
+                // El arranque cambió desde la foto de antes: la contraseña no sale y la
+                // persona decide con los cambios a la vista (§7.6).
+                Ok(Err(SinPase::Arranque(cambio))) => {
+                    drop(hueco);
+                    return dejar_pendiente_libre(comun, via.libre, preparada, Some(cambio)).await;
+                }
+                // La contraseña guardada ya no vale (o no la hay: el permiso se dio
+                // sin ella y ahora sudo la pide): la da la persona.
+                Ok(Err(SinPase::Error(error))) if falta_la_clave(&error) => {
+                    drop(hueco);
+                    return dejar_pendiente_libre(comun, via.libre, preparada, None).await;
+                }
+                Ok(Err(SinPase::Error(error))) => return fallo_previo(entrada, error).await,
+                Err(_) => {
+                    return fallo_previo(
+                        entrada,
+                        ErrorPuerta::nuevo(
+                            CodigoError::PlazoAgotado,
+                            "MAGI no terminó de comprobar el host antes de usar sudo a tiempo. \
+                             Vuelve a intentarlo en un momento.",
+                        ),
+                    )
+                    .await;
+                }
+            }
+        }
+        RutaLibre::PidePermiso => {
+            drop(hueco);
+            return dejar_pendiente_libre(comun, via.libre, preparada, None).await;
+        }
+    };
+
+    // En curso ya, con la aprobación `libre`.
+    let Comun {
+        entrada,
+        id_peticion,
+        host,
+        modo,
+        peticion,
+        gancho,
+        reserva,
+        cortes,
+    } = comun;
+    let plan = preparada.plan.clone();
+    let lanzada = Arc::new(AtomicBool::new(false));
+    let nueva = NuevaViva {
+        id: id_peticion,
+        id_llamada: id,
+        clave: datos.clave,
+        identidad: datos.identidad.clone(),
+        puerta_id: entrada.puerta_id,
+        host,
+        herramienta: preparada.herramienta,
+        modo,
+        libre: Some(via.libre),
+        sudo_libre: false,
+        arranque: None,
+        sudo_registro: Some(pase.as_ref().map_or(SudoRegistro::No, PaseSudo::registro)),
+        lanzada: lanzada.clone(),
+        mensaje: aligerar(entrada.mensaje),
+        hash_clave: datos.hash_clave.clone(),
+        resumen: linea_visible(&preparada.resumen, MAX_RESUMEN_LISTA),
+        objetivo_registro: prefijo_de(&preparada.resumen, MIRADO_REGISTRO_BYTES).to_string(),
+        preparada: Some(preparada),
+        delibera: None,
+        estado: EstadoPeticion::EnCurso,
+        visible: false,
+        aprobacion: "libre",
+        caduca_en: Duration::from_secs(60 * 60),
+    };
+    let insertada = insertar_viva(&mut *estado.lock().await, nueva, cortes);
+    drop(reserva);
+    let cancelar = match insertada {
+        Ok(cancelar) => cancelar,
+        Err(error) => return error_con_id(id, &error),
+    };
+    let estado_tarea = estado.clone();
+    let cancelar_tarea = cancelar.clone();
+    let lanzamiento = Lanzamiento {
+        clave: datos.clave,
+        hash_clave: datos.hash_clave.clone(),
+        llavero: false,
+    };
+    let trabajo: Trabajo = Box::pin(async move {
+        trabajo_libre(
+            &estado_tarea,
+            TrabajoLibre {
+                remota: peticion,
+                plan,
+                pase,
+                libre: via.libre,
+                destino: via.destino,
+                lanzada,
+            },
+            &cancelar_tarea,
+            gancho,
+            lanzamiento,
+        )
+        .await
+    });
+    lanzar(estado, id_peticion, trabajo, cancelar, Some(hueco));
+    esperar(
+        estado,
+        Espera {
+            clave: datos.clave,
+            hash_clave: &datos.hash_clave,
+            token,
+            id_llamada: id,
+            peticion: id_peticion,
+            tramo: restante_del_tramo(entrada.tramo, entrada.inicio),
+            cubierta_al_entrar: false,
+        },
+    )
+    .await
+}
+
+/// ¿Falló el permiso de sudo guardado de la vía libre por la contraseña? sudo la
+/// rechazó (y ya se olvidó), o hace falta una y el permiso se dio sin ella
+/// (`necesita_sudo`): la petición queda pendiente para que la dé la persona, en
+/// vez de fallar cada vez que el agente la repite.
+fn falta_la_clave(error: &ErrorPuerta) -> bool {
+    error.causa == Some(CausaError::ClaveRechazada) || error.codigo == CodigoError::NecesitaSudo
+}
+
+/// Qué hace la vía libre con una petición ya preparada (diseño del Sprint 2, §2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RutaLibre {
+    /// Sin sudo: en curso ya, con la aprobación `libre` (y el bloqueo de sudo
+    /// del host en lo que corre una orden o un snippet).
+    Ya,
+    /// Con sudo y el permiso «hasta que acabe la ventana»: `preparar_sudo` en
+    /// línea y en curso, salvo que el arranque haya cambiado.
+    ConPermiso,
+    /// Con sudo y el permiso en «pide permiso»: pendiente con `sudo_libre`.
+    PidePermiso,
+}
+
+/// La ruta de una petición por la vía libre: lo que va con sudo por MAGI pide el
+/// permiso de sudo del host, aunque haya NOPASSWD (§7.6); lo demás corre ya.
+/// Nada delibera.
+const fn ruta_libre(usa_sudo: bool, sudo_permitido: bool) -> RutaLibre {
+    match (usa_sudo, sudo_permitido) {
+        (false, _) => RutaLibre::Ya,
+        (true, true) => RutaLibre::ConPermiso,
+        (true, false) => RutaLibre::PidePermiso,
+    }
+}
+
+/// Con vía libre, una petición con sudo sin el permiso del host (o con el
+/// arranque cambiado): pendiente con `sudo_libre`, visible y con el modo libre.
+/// Solo delibera si el host tiene ahora verificaciones previas (no entra en la
+/// vía libre, pero pudo ganarlas mientras se preparaba).
+async fn dejar_pendiente_libre(
+    comun: Comun<'_, '_>,
+    libre: RefLibre,
+    preparada: PeticionPreparada,
+    arranque: Option<ArranqueCambiado>,
+) -> MensajePuertaServidor {
+    let entrada = comun.entrada;
+    let verificaciones = hay_verificaciones(entrada.estado, comun.host.id).await;
+    let delibera = verificaciones.then(|| {
+        plan_de_deliberacion(
+            &entrada.datos.identidad.nombre,
+            comun.id_peticion,
+            preparada.herramienta,
+            &preparada.resumen,
+            &comun.host,
+            &preparada.plan,
+        )
+    });
+    dejar_pendiente(comun, preparada, delibera, Some((libre, arranque))).await
+}
+
+/// Deja la petición pendiente de la persona (visible, con su caducidad y su
+/// aviso del escritorio) y espera lo que quede del tramo. Con `libre`, pide el
+/// permiso de sudo de la vía libre del host (`sudo_libre`), quizá con el aviso
+/// del arranque.
+async fn dejar_pendiente(
+    comun: Comun<'_, '_>,
+    preparada: PeticionPreparada,
+    delibera: Option<PlanDeliberacionAgente>,
+    libre: Option<(RefLibre, Option<ArranqueCambiado>)>,
+) -> MensajePuertaServidor {
+    let Comun {
+        entrada,
+        id_peticion,
+        host,
+        modo,
+        gancho,
+        reserva,
+        cortes,
+        ..
+    } = comun;
+    let (estado, datos, token, id) = (entrada.estado, entrada.datos, entrada.token, entrada.id);
     let caduca_en = gancho
         .filter(|gancho| !gancho.caducidad.is_zero())
         .map_or_else(
@@ -2667,22 +3047,27 @@ pub(super) async fn tramitar_con_aprobacion(entrada: Entrada<'_>) -> MensajePuer
     let ventana_avisos = gancho
         .filter(|gancho| !gancho.ventana_avisos.is_zero())
         .map_or(avisos::VENTANA_RAFAGA, |gancho| gancho.ventana_avisos);
+    let (libre, arranque) = libre.map_or((None, None), |(libre, arranque)| (Some(libre), arranque));
     let nueva = NuevaViva {
         id: id_peticion,
         id_llamada: id,
         clave: datos.clave,
         identidad: datos.identidad.clone(),
-        puerta_id,
+        puerta_id: entrada.puerta_id,
         host,
         herramienta: preparada.herramienta,
         modo,
-        sudo_libre: entrada.admision.requisito.sudo_libre,
+        sudo_libre: libre.is_some(),
+        libre,
+        arranque,
+        sudo_registro: None,
+        lanzada: Arc::new(AtomicBool::new(false)),
         mensaje: aligerar(entrada.mensaje),
         hash_clave: datos.hash_clave.clone(),
+        resumen: linea_visible(&preparada.resumen, MAX_RESUMEN_LISTA),
+        objetivo_registro: prefijo_de(&preparada.resumen, MIRADO_REGISTRO_BYTES).to_string(),
         preparada: Some(preparada),
         delibera,
-        resumen,
-        objetivo_registro,
         estado: EstadoPeticion::Pendiente,
         visible: true,
         aprobacion: "pendiente",
@@ -2708,6 +3093,68 @@ pub(super) async fn tramitar_con_aprobacion(entrada: Entrada<'_>) -> MensajePuer
         },
     )
     .await
+}
+
+/// Lo que lleva el trabajo de una petición por la vía libre.
+struct TrabajoLibre {
+    remota: PeticionRemota,
+    plan: PlanPeticion,
+    /// El permiso de sudo (con la contraseña si hace falta), si va con sudo.
+    pase: Option<PaseSudo>,
+    libre: RefLibre,
+    destino: DestinoLibre,
+    /// La marca de «se lanzó en el host» de su petición viva.
+    lanzada: Arc<AtomicBool>,
+}
+
+/// El trabajo de una petición por la vía libre: antes de nada,
+/// `puerta_libre::antes_de_actuar` (la vía sigue viva y la foto de antes, una vez
+/// por host); después, el plan, con la contraseña del pase si la lleva (sale de
+/// él solo aquí y se suelta al terminar). Lo que dice el host del fallo se le
+/// cuenta a la vía libre: la contraseña que sudo rechaza se olvida si venía del
+/// permiso «hasta que acabe la ventana» (`clave_rechazada`), y el bloqueo que ya
+/// no está deja el host sin preparar (`bloqueo_perdido`).
+async fn trabajo_libre(
+    estado: &Estado,
+    trabajo: TrabajoLibre,
+    cancelar: &CancellationToken,
+    gancho: Option<GanchoPruebas>,
+    lanzamiento: Lanzamiento,
+) -> Result<RespuestaHerramienta, ErrorPuerta> {
+    let TrabajoLibre {
+        remota,
+        plan,
+        pase,
+        libre,
+        destino,
+        lanzada,
+    } = trabajo;
+    puerta_libre::antes_de_actuar(estado, libre, &destino).await?;
+    lanzada.store(true, Ordering::SeqCst);
+    let ventana = pase.as_ref().is_some_and(PaseSudo::ventana);
+    let clave = pase.as_ref().and_then(PaseSudo::clave).cloned();
+    drop(pase);
+    let resultado =
+        ejecutar_plan(estado, &remota, &plan, clave, cancelar, gancho, lanzamiento).await;
+    if let Err(error) = &resultado {
+        contar_fallo_a_la_via(estado, libre.host_id, error, ventana).await;
+    }
+    resultado
+}
+
+/// Lo que la vía libre tiene que saber de un fallo (por su causa, que nunca
+/// llega al agente): la contraseña guardada que sudo rechazó (solo si venía del
+/// permiso «hasta que acabe la ventana») o el bloqueo de sudo que ya no está.
+async fn contar_fallo_a_la_via(estado: &Estado, host_id: i64, error: &ErrorPuerta, ventana: bool) {
+    match error.causa {
+        Some(CausaError::ClaveRechazada) if ventana => {
+            puerta_libre::clave_rechazada(&mut *estado.lock().await, host_id);
+        }
+        Some(CausaError::BloqueoPerdido) => {
+            puerta_libre::bloqueo_perdido(&mut *estado.lock().await, host_id);
+        }
+        _ => {}
+    }
 }
 
 /// Lo que queda del tramo de una llamada que empezó en `inicio`: la preparación
@@ -2742,7 +3189,16 @@ pub(super) async fn ejecutar_lectura(
         host,
         herramienta: "ejecutar",
         modo: entrada.admision.modo.unwrap_or(ModoAgente::Mirar),
+        // Con vía libre, la lectura cuenta para su resumen («solo lectura»).
+        libre: entrada
+            .admision
+            .libre
+            .filter(|_| entrada.admision.modo == Some(ModoAgente::Libre)),
         sudo_libre: false,
+        arranque: None,
+        sudo_registro: None,
+        // Una orden de lectura corre en cuanto se lanza.
+        lanzada: Arc::new(AtomicBool::new(true)),
         mensaje: aligerar(entrada.mensaje),
         hash_clave: datos.hash_clave.clone(),
         preparada: None,
@@ -3051,13 +3507,12 @@ fn resolucion(
     }
 }
 
+/// Lo que se dice de una petición que ya resolvió otra ventana.
+const YA_RESUELTA_EN_OTRA_VENTANA: &str = "ya resuelta en otra ventana";
+
 /// La petición ya no está pendiente: la primera resolución ganó.
 fn ya_resuelta(estado: EstadoPeticion) -> ResolucionAgente {
-    resolucion(
-        estado,
-        None,
-        Some("ya resuelta en otra ventana".to_string()),
-    )
+    resolucion(estado, None, Some(YA_RESUELTA_EN_OTRA_VENTANA.to_string()))
 }
 
 /// La petición sigue pendiente: no se aprobó por esto.
@@ -3195,11 +3650,12 @@ pub(super) async fn resolver(
             )
         }
     };
-    // Si esta resolución la puso en curso (sin mensaje: «ya resuelta en otra
-    // ventana» lleva el suyo), su deliberación la cierra `terminar`; una que
-    // llegara de más (la petición no deliberaba) no vale ni se consume.
+    // Si esta resolución la puso en curso (no «ya resuelta en otra ventana»),
+    // su deliberación la cierra `terminar`; una que llegara de más (la petición
+    // no deliberaba) no vale ni se consume.
     let en_marcha = resolucion.as_ref().is_some_and(|resolucion| {
-        resolucion.estado == EstadoPeticion::EnCurso && resolucion.mensaje.is_none()
+        resolucion.estado == EstadoPeticion::EnCurso
+            && resolucion.mensaje.as_deref() != Some(YA_RESUELTA_EN_OTRA_VENTANA)
     });
     if let Some(lanzada) = lanzada.as_ref().filter(|_| !en_marcha) {
         cerrar_deliberacion_sin_usar(estado, peticion, lanzada).await;
@@ -3328,10 +3784,10 @@ async fn resolver_con_cerrojo(
         }
         // «Hasta que acabe la ventana» solo vale para el permiso de sudo de una
         // vía libre (§7.11): una resolución que lo trae para otra cosa está mal
-        // formada y no cambia nada, ni para aprobar ni para rechazar.
-        // CONTRATO-S2-T6: con `sudo_libre`, `puerta_libre::preparar_sudo` (con
-        // `hasta_fin`) guarda el permiso y compara el arranque antes de mandar
-        // la contraseña.
+        // formada y no cambia nada, ni para aprobar ni para rechazar. Con
+        // `sudo_libre`, al aprobar, `puerta_libre::preparar_sudo` compara el
+        // arranque antes de mandar la contraseña y, con `hasta_fin`, guarda el
+        // permiso.
         if sudo_hasta_fin && !viva.sudo_libre {
             return Some(resolucion(
                 EstadoPeticion::Pendiente,
@@ -3353,6 +3809,13 @@ async fn resolver_con_cerrojo(
             herramienta: viva.herramienta,
             resumen: viva.resumen.clone(),
             agente: viva.identidad.nombre.clone(),
+            puerta_id: viva.puerta_id,
+            sudo_libre: viva.sudo_libre,
+            foto_vista: viva.foto_vista.clone(),
+            delibera_sin_via: viva
+                .preparada
+                .as_ref()
+                .is_some_and(|preparada| preparada.deliberacion.is_some()),
         }
     };
 
@@ -3379,7 +3842,19 @@ async fn resolver_con_cerrojo(
             super::confirmar_escritura(estado).await;
             Some(resolucion(EstadoPeticion::Rechazada, None, None))
         }
-        DecisionAgente::Aprobar => aprobar(estado, peticion, instantanea, sudo, deliberacion).await,
+        DecisionAgente::Aprobar => {
+            aprobar(
+                estado,
+                peticion,
+                instantanea,
+                SudoDado {
+                    clave: sudo,
+                    hasta_fin: sudo_hasta_fin,
+                },
+                deliberacion,
+            )
+            .await
+        }
     }
 }
 
@@ -3395,7 +3870,40 @@ struct Instantanea {
     herramienta: &'static str,
     resumen: String,
     agente: String,
+    /// La conexión que la pidió: el solicitante de lo que la vía libre hace por
+    /// su cuenta (las fotos) antes de mandar la contraseña.
+    puerta_id: u32,
+    /// Pide el permiso de sudo de la vía libre del host.
+    sudo_libre: bool,
+    /// La foto rápida del arranque que enseña su aviso, si lo tiene.
+    foto_vista: Option<Arc<Foto>>,
+    /// Delibera fuera de la vía libre (snippet crítico, acción que deja algo
+    /// parado): lo hace si su vía libre acabó antes de aprobarla.
+    delibera_sin_via: bool,
 }
+
+/// Lo que trae una resolución para sudo: la contraseña (si hace falta) y, con
+/// vía libre, si el permiso vale «hasta que acabe la ventana».
+struct SudoDado {
+    clave: Option<Secreto>,
+    hasta_fin: bool,
+}
+
+/// Lo que se le dice a la persona cuando aprueba una petición de sudo de la vía
+/// libre y el arranque del host cambió (o no hay foto de antes con la que
+/// compararlo): la contraseña no se mandó (§7.6).
+const MENSAJE_ARRANQUE_CAMBIADO: &str = "El arranque del host cambió desde que abriste la vía \
+     libre (o no hay foto de antes con la que compararlo): no se mandó la contraseña ni se \
+     ejecutó nada. Revisa los cambios y vuelve a aprobar si quieres seguir.";
+
+/// Lo que se le dice cuando aprueba con «hasta que acabe la ventana» una
+/// petición cuya vía libre ya acabó: se aprueba solo esa.
+const MENSAJE_HASTA_FIN_SIN_VIA: &str = "La vía libre de ese host ya acabó: se aprobó solo esta \
+     orden («hasta que acabe la ventana» no se guarda).";
+
+/// Lo que espera, como mucho, el permiso de sudo de una vía libre al aprobar:
+/// la foto de antes, la rápida del arranque y la de sudo, cada una con su plazo.
+const PLAZO_PERMISO_SUDO: Duration = Duration::from_secs(90);
 
 /// El estado que tiene ahora una petición que otra cosa acaba de resolver.
 async fn ya_resuelta_ahora(estado: &Estado, peticion: u64) -> ResolucionAgente {
@@ -3416,13 +3924,24 @@ async fn ya_resuelta_ahora(estado: &Estado, peticion: u64) -> ResolucionAgente {
 
 /// Aprobar: recomprueba todo como una petición nueva, valida la deliberación,
 /// pide el sudo si hace falta y pasa a en curso (con el hueco de `simultaneas`).
+///
+/// Con el permiso de sudo de una vía libre (`sudo_libre`) y la vía aún abierta
+/// en el host, antes de pasar a en curso `puerta_libre::preparar_sudo` compara el
+/// arranque del host (contra la foto que vio la persona, si aprobó con el aviso)
+/// antes de mandar la contraseña y, con `hasta_fin`, guarda el permiso: si el
+/// arranque cambió, la petición sigue pendiente con el aviso nuevo. Si la vía ya
+/// acabó, se aprueba como en la F18 (solo esta orden) y se dice.
 async fn aprobar(
     estado: &Estado,
     peticion: u64,
     instantanea: Instantanea,
-    sudo: Option<Secreto>,
+    sudo: SudoDado,
     deliberacion: Option<DeliberacionLanzada>,
 ) -> Option<ResolucionAgente> {
+    let SudoDado {
+        clave: sudo,
+        hasta_fin,
+    } = sudo;
     let Some(plan) = instantanea.plan.clone() else {
         // Una orden de lectura no pasa por aprobación.
         return Some(sigue_pendiente("Esta petición no pide aprobación."));
@@ -3477,10 +3996,35 @@ async fn aprobar(
         );
     }
 
+    // La vía libre del host, si aún la tiene (para el permiso de sudo).
+    let libre_ahora = reevaluada
+        .admision
+        .libre
+        .filter(|_| reevaluada.admision.modo == Some(ModoAgente::Libre));
+
     // 2. La deliberación: si la petición la pide, tiene que llegar y valer. Un
-    // host que ha ganado verificaciones desde que se pidió la pasa a deliberar.
+    // host que ha ganado verificaciones desde que se pidió la pasa a deliberar,
+    // y también lo que delibera fuera de la vía libre (un snippet crítico, una
+    // acción que deja algo parado) si su vía libre acabó: se recomprueba con el
+    // modo que queda (§7.12).
     let mut delibera = instantanea.delibera.clone();
-    if delibera.is_none() && hay_verificaciones(estado, host.id).await {
+    let sin_via = instantanea.sudo_libre && libre_ahora.is_none();
+    let motivo_nuevo = if delibera.is_some() {
+        None
+    } else if hay_verificaciones(estado, host.id).await {
+        Some(
+            "El host tiene ahora verificaciones previas: la petición pasa por la deliberación \
+             MAGI. Vuelve a abrirla.",
+        )
+    } else if sin_via && instantanea.delibera_sin_via {
+        Some(
+            "La vía libre de ese host ya acabó y, sin ella, esta petición pasa por la \
+             deliberación MAGI. Vuelve a abrirla.",
+        )
+    } else {
+        None
+    };
+    if let Some(motivo) = motivo_nuevo {
         let nuevo = plan_de_deliberacion(
             &instantanea.agente,
             peticion,
@@ -3496,10 +4040,7 @@ async fn aprobar(
             }
             difundir_peticiones(&estado_bloqueado);
         }
-        return Some(sigue_pendiente(
-            "El host tiene ahora verificaciones previas: la petición pasa por la deliberación \
-             MAGI. Vuelve a abrirla.",
-        ));
+        return Some(sigue_pendiente(motivo));
     }
     let fijada = match delibera.take() {
         Some(plan_deliberacion) => {
@@ -3519,7 +4060,7 @@ async fn aprobar(
     };
 
     // 3. La contraseña de sudo, si hace falta: llega aquí, se usa y se suelta.
-    let sudo_para_ejecutar = match instantanea.sudo {
+    let mut sudo_para_ejecutar = match instantanea.sudo {
         NecesidadSudo::ConClave => match sudo {
             Some(secreto) if !secreto.como_str().is_empty() => Some(secreto),
             _ => {
@@ -3530,6 +4071,48 @@ async fn aprobar(
         },
         NecesidadSudo::No | NecesidadSudo::SinClave => None,
     };
+
+    // 3b. El permiso de sudo de la vía libre del host (§7.6), si aún la tiene.
+    let mut via = None;
+    let mut aviso = None;
+    if instantanea.sudo_libre {
+        match libre_ahora {
+            Some(libre) => {
+                let destino = DestinoLibre {
+                    host: host.clone(),
+                    hosts: reevaluada.hosts.clone(),
+                    solicitante: Some(instantanea.puerta_id),
+                };
+                let peticion_sudo = PeticionSudo {
+                    necesidad: instantanea.sudo,
+                    clave_nueva: sudo_para_ejecutar.take(),
+                    foto_vista: instantanea.foto_vista.clone(),
+                    hasta_fin,
+                };
+                let dado = tokio::time::timeout(
+                    PLAZO_PERMISO_SUDO,
+                    puerta_libre::preparar_sudo(estado, libre, &destino, peticion_sudo),
+                )
+                .await;
+                match dado {
+                    Ok(Ok(pase)) => via = Some((libre, destino, pase)),
+                    Ok(Err(SinPase::Arranque(cambio))) => {
+                        return Some(arranque_cambiado(estado, peticion, cambio).await);
+                    }
+                    Ok(Err(SinPase::Error(error))) => return Some(sigue_pendiente(error.mensaje)),
+                    Err(_) => {
+                        return Some(sigue_pendiente(
+                            "MAGI no terminó de comprobar el host antes de usar sudo a tiempo. \
+                             Vuelve a intentarlo en un momento.",
+                        ));
+                    }
+                }
+            }
+            // La vía libre acabó (o el host ya no la tiene): como en la F18.
+            None if hasta_fin => aviso = Some(MENSAJE_HASTA_FIN_SIN_VIA.to_string()),
+            None => {}
+        }
+    }
 
     // 4. En curso, bajo el mismo bloqueo que comprueba que sigue pendiente, que
     // la deliberación no la usó otra cosa y que cabe en `simultaneas`.
@@ -3578,6 +4161,7 @@ async fn aprobar(
         let gancho = gancho_de(&estado_bloqueado.rutas);
         let forzada = fijada.as_ref().is_some_and(|fijada| fijada.forzada);
         let cancelar = CancellationToken::new();
+        let lanzada = Arc::new(AtomicBool::new(via.is_none()));
         if let Some(viva) = estado_bloqueado.peticiones_agentes.vivas.get_mut(&peticion) {
             viva.estado = EstadoPeticion::EnCurso;
             viva.aprobada = true;
@@ -3585,6 +4169,11 @@ async fn aprobar(
             viva.deliberacion = fijada;
             viva.en_curso_desde = Some(Instant::now());
             viva.cancelar = cancelar.clone();
+            // Por la vía libre solo si aún la tiene: lo de una que ya acabó no
+            // cuenta para ningún resumen.
+            viva.libre = via.as_ref().map(|(libre, _, _)| *libre);
+            viva.sudo_registro = via.as_ref().map(|(_, _, pase)| pase.registro());
+            viva.lanzada = lanzada.clone();
             viva.cambios.send_replace(EstadoPeticion::EnCurso);
         }
         // El cambio de estado se difunde antes de su efecto lento (T40).
@@ -3596,25 +4185,69 @@ async fn aprobar(
             hash_clave: instantanea.hash_clave.clone(),
             llavero: cliente == ClientePuerta::Mcp,
         };
-        (remota, gancho, cancelar, lanzamiento)
+        (remota, gancho, cancelar, lanzamiento, lanzada)
     };
-    let (remota, gancho, cancelar, lanzamiento) = lanzado;
+    let (remota, gancho, cancelar, lanzamiento, lanzada) = lanzado;
     let estado_tarea = estado.clone();
     let cancelar_tarea = cancelar.clone();
-    let trabajo: Trabajo = Box::pin(async move {
-        ejecutar_plan(
-            &estado_tarea,
-            &remota,
-            &plan,
-            sudo_para_ejecutar,
-            &cancelar_tarea,
-            gancho,
-            lanzamiento,
-        )
-        .await
-    });
+    let trabajo: Trabajo = match via {
+        Some((libre, destino, pase)) => Box::pin(async move {
+            trabajo_libre(
+                &estado_tarea,
+                TrabajoLibre {
+                    remota,
+                    plan,
+                    pase: Some(pase),
+                    libre,
+                    destino,
+                    lanzada,
+                },
+                &cancelar_tarea,
+                gancho,
+                lanzamiento,
+            )
+            .await
+        }),
+        None => Box::pin(async move {
+            ejecutar_plan(
+                &estado_tarea,
+                &remota,
+                &plan,
+                sudo_para_ejecutar,
+                &cancelar_tarea,
+                gancho,
+                lanzamiento,
+            )
+            .await
+        }),
+    };
     lanzar(estado, peticion, trabajo, cancelar, None);
-    Some(resolucion(EstadoPeticion::EnCurso, None, None))
+    Some(resolucion(EstadoPeticion::EnCurso, None, aviso))
+}
+
+/// Al aprobar el permiso de sudo de una vía libre, el arranque del host cambió
+/// (o no hay foto de antes): la contraseña no salió. La petición sigue pendiente
+/// con el aviso nuevo y la foto que lo enseña (se difunde: la persona lo ve) y
+/// se le dice por qué.
+async fn arranque_cambiado(
+    estado: &Estado,
+    peticion: u64,
+    cambio: ArranqueCambiado,
+) -> ResolucionAgente {
+    let mut estado_bloqueado = estado.lock().await;
+    match estado_bloqueado.peticiones_agentes.vivas.get_mut(&peticion) {
+        Some(viva) if viva.estado == EstadoPeticion::Pendiente => {
+            viva.aviso_arranque = Some(cambio.aviso);
+            viva.foto_vista = Some(cambio.foto_vista);
+        }
+        Some(viva) => return ya_resuelta(viva.estado),
+        None => {
+            drop(estado_bloqueado);
+            return ya_resuelta_ahora(estado, peticion).await;
+        }
+    }
+    difundir_peticiones(&estado_bloqueado);
+    sigue_pendiente(MENSAJE_ARRANQUE_CAMBIADO)
 }
 
 /// La evaluación de nuevo no vale: la petición queda denegada con su código y no
@@ -4140,6 +4773,7 @@ mod pruebas {
                 aprobacion: true,
                 ..Requisito::default()
             },
+            libre: None,
             ruta: Some("/srv/app/.env".to_string()),
             tope_kib: 64,
             lineas: 0,
@@ -4188,6 +4822,197 @@ mod pruebas {
         }
         assert!(mensaje_de_denegacion(CodigoError::NivelInsuficiente).contains("modo"));
         assert!(mensaje_de_denegacion(CodigoError::SinPermiso).contains("modo"));
+    }
+
+    // ------------------------------------------------------- vía libre
+
+    fn remota_de_prueba() -> PeticionRemota {
+        let mut host = crate::modelo::host_de_prueba();
+        host.id = 1;
+        host.nombre = "web-01".to_string();
+        PeticionRemota {
+            puerta_id: 1,
+            identidad: IdentidadAgente {
+                nombre: "claude".to_string(),
+                prefijo_clave: "magi_ag_AbCd".to_string(),
+                cliente: ClientePuerta::Mcp,
+            },
+            host,
+            hosts: HashMap::new(),
+            config: crate::config::SeccionAgentes::default(),
+            modo: ModoAgente::Libre,
+            sensibles: true,
+            patrones_sensibles: Vec::new(),
+        }
+    }
+
+    fn preparada(plan: PlanPeticion, sudo: NecesidadSudo) -> PeticionPreparada {
+        PeticionPreparada {
+            plan,
+            herramienta: "ejecutar",
+            resumen: String::new(),
+            detalle: puerta_servicio::detalle_base(&remota_de_prueba(), "ejecutar"),
+            sudo,
+            deliberacion: None,
+        }
+    }
+
+    fn orden(sudo: bool) -> PlanPeticion {
+        PlanPeticion::Orden(puerta_acciones::PlanOrden {
+            orden: (!sudo).then(|| "touch /tmp/x".to_string()),
+            argv: sudo.then(|| vec!["true".to_string()]),
+            sudo,
+            plazo: Duration::from_secs(30),
+            bloqueo: None,
+        })
+    }
+
+    fn escritura(con_sudo: bool) -> PlanPeticion {
+        PlanPeticion::Escritura(puerta_acciones::PlanEscritura {
+            ruta: "~/x".to_string(),
+            real: "/home/usuario/x".to_string(),
+            contenido: "hola\n".to_string(),
+            crear: true,
+            existente: None,
+            con_sudo,
+            sha256_nuevo: "0".repeat(64),
+            marca: super::super::puerta_escritura::MarcaSustitucion::default(),
+        })
+    }
+
+    fn servicio() -> PlanPeticion {
+        PlanPeticion::Servicio(puerta_acciones::PlanServicio {
+            objetivo: Objetivo {
+                tipo: crate::protocolo::TipoObjetivo::Unidad,
+                nombre: "nginx.service".to_string(),
+            },
+            accion: Accion::Reiniciar,
+        })
+    }
+
+    fn snippet(comando: &str) -> PlanPeticion {
+        PlanPeticion::Snippet(puerta_acciones::PlanSnippet {
+            snippet_id: 3,
+            nombre: "limpiar".to_string(),
+            comando: comando.to_string(),
+            critico: true,
+            timeout_seg: 60,
+            lleva_sudo: modos::snippet_lleva_sudo(comando),
+            bloqueo: None,
+        })
+    }
+
+    fn lectura() -> PlanPeticion {
+        PlanPeticion::Lectura(puerta_acciones::PlanLectura {
+            ruta: "~/.env".to_string(),
+            real: "/home/usuario/.env".to_string(),
+            desde: 0,
+            tope_kib: 64,
+        })
+    }
+
+    #[test]
+    fn sin_la_contrasena_guardada_la_peticion_espera_a_la_persona() {
+        let rechazada =
+            ErrorPuerta::nuevo(CodigoError::FalloRemoto, "x").con_causa(CausaError::ClaveRechazada);
+        assert!(falta_la_clave(&rechazada));
+        assert!(falta_la_clave(&ErrorPuerta::nuevo(
+            CodigoError::NecesitaSudo,
+            "x"
+        )));
+        // Otro fallo (el host no responde, la vía acabó) va al agente.
+        assert!(!falta_la_clave(&ErrorPuerta::nuevo(
+            CodigoError::HostInalcanzable,
+            "x"
+        )));
+        assert!(!falta_la_clave(
+            &ErrorPuerta::nuevo(CodigoError::FalloRemoto, "x")
+                .con_causa(CausaError::BloqueoPerdido)
+        ));
+    }
+
+    #[test]
+    fn con_via_libre_corre_ya_lo_que_no_usa_sudo_y_lo_demas_pide_el_permiso() {
+        assert_eq!(ruta_libre(false, false), RutaLibre::Ya);
+        assert_eq!(ruta_libre(false, true), RutaLibre::Ya);
+        assert_eq!(ruta_libre(true, true), RutaLibre::ConPermiso);
+        assert_eq!(ruta_libre(true, false), RutaLibre::PidePermiso);
+    }
+
+    /// Informe §7.6: `ejecutar` con sudo, una escritura que lo necesita, una
+    /// acción que lo necesita (aunque sea con NOPASSWD) y un snippet cuyo
+    /// comando lo lleva.
+    #[test]
+    fn lo_que_va_con_sudo_por_magi_es_lo_del_informe() {
+        let casos = [
+            (orden(false), NecesidadSudo::No, false),
+            (orden(true), NecesidadSudo::ConClave, true),
+            (orden(true), NecesidadSudo::SinClave, true),
+            (escritura(false), NecesidadSudo::No, false),
+            (escritura(true), NecesidadSudo::SinClave, true),
+            (servicio(), NecesidadSudo::No, false),
+            (servicio(), NecesidadSudo::SinClave, true),
+            (servicio(), NecesidadSudo::ConClave, true),
+            (snippet("rm -rf ~/.cache/pseudo"), NecesidadSudo::No, false),
+            (
+                snippet("sudo systemctl restart nginx"),
+                NecesidadSudo::No,
+                true,
+            ),
+            (lectura(), NecesidadSudo::No, false),
+        ];
+        for (plan, sudo, usa) in casos {
+            let preparada = preparada(plan, sudo);
+            assert_eq!(preparada.usa_sudo(), usa, "{:?}", preparada.plan);
+        }
+    }
+
+    #[test]
+    fn el_bloqueo_se_fija_solo_en_lo_que_corre_sin_sudo() {
+        let bloqueo_de = |preparada: &PeticionPreparada| match &preparada.plan {
+            PlanPeticion::Orden(plan) => plan.bloqueo,
+            PlanPeticion::Snippet(plan) => plan.bloqueo,
+            _ => None,
+        };
+        for (plan, esperado) in [
+            (orden(false), Some(Bloqueo::Setpriv)),
+            (orden(true), None),
+            (snippet("uptime"), Some(Bloqueo::Setpriv)),
+            (snippet("sudo reboot"), None),
+            (escritura(false), None),
+            (servicio(), None),
+        ] {
+            let mut preparada = preparada(plan, NecesidadSudo::No);
+            preparada.fijar_bloqueo(Bloqueo::Setpriv);
+            assert_eq!(bloqueo_de(&preparada), esperado, "{:?}", preparada.plan);
+        }
+        // Sin bloqueo (aceptado al abrir), la orden también va por la vía libre.
+        let mut libre = preparada(orden(false), NecesidadSudo::No);
+        libre.fijar_bloqueo(Bloqueo::No);
+        assert_eq!(bloqueo_de(&libre), Some(Bloqueo::No));
+    }
+
+    #[test]
+    fn lo_hecho_por_la_via_libre_se_cuenta_por_su_plan() {
+        let hecho = |plan| hecho_de(Some(&preparada(plan, NecesidadSudo::No)));
+        assert_eq!(hecho(orden(false)), Hecho::OrdenLibre);
+        assert_eq!(hecho(orden(true)), Hecho::Orden);
+        // La ruta real: la que abre Archivos desde el resumen.
+        assert_eq!(
+            hecho(escritura(true)),
+            Hecho::Escritura("/home/usuario/x".to_string())
+        );
+        assert_eq!(
+            hecho(servicio()),
+            Hecho::Accion("nginx.service reiniciar".to_string())
+        );
+        assert_eq!(
+            hecho(snippet("uptime")),
+            Hecho::Snippet("limpiar".to_string())
+        );
+        assert_eq!(hecho(lectura()), Hecho::Lectura);
+        // Una orden de lectura (sin plan).
+        assert_eq!(hecho_de(None), Hecho::Lectura);
     }
 
     #[test]

@@ -17,7 +17,11 @@
 //! detrás los rojos marcados (`AceptarLibre`); MODOS la pinta con su sudo
 //! (`LibreAgentes`), `s` lo olvida y `a` acepta un host suspendido con su aviso
 //! a la vista. Lo de la vía libre se construye con
-//! `puerta_libre::clasificar_preparacion`, la misma que usa el servidor.
+//! `puerta_libre::clasificar_preparacion`, la misma que usa el servidor. Y la
+//! barra con la vía libre («LIBRE 42m», su línea y el aviso de que acaba), el
+//! resumen FIN DE LA VÍA LIBRE (se apila fuera de la Sesión y en ella espera;
+//! `↵` abre Archivos en la carpeta de una ruta y `r` vuelve a comprobar un host
+//! «sin comprobar»), `x` sobre una vía libre y las vías libres que cierra `X`.
 
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
@@ -30,14 +34,16 @@ use ratatui::Terminal;
 use zeroize::Zeroizing;
 
 use magi::agentes::claves::{self, ClaveGenerada};
-use magi::agentes::foto::Calculadora;
+use magi::agentes::foto::{Aspectos, Calculadora, CambioFoto, ClaseCambio, Grupo, ProcesoVivo};
 use magi::agentes::peticiones::{
-    Bloqueo, EstadoLibre, HostPreparado, InfoActividadAgente, InfoAgenteConectado, InfoLibreHost,
-    InfoPeticionAgente, NecesidadSudo, RecuentosLibre, SudoLibre,
+    Bloqueo, Comprobacion, EstadoLibre, HostPreparado, InfoActividadAgente, InfoAgenteConectado,
+    InfoLibreHost, InfoPeticionAgente, MotivoFin, NecesidadSudo, RecuentosLibre, ResumenHostLibre,
+    ResumenLibre, SudoLibre,
 };
 use magi::agentes::protocolo::{ClientePuerta, EstadoPeticion};
 use magi::almacen::agentes::{DestinoModo, ModoAgente, QUITADO_POR_CORTE};
 use magi::app::agentes::dialogos::{DialogoAgentes, Preparacion};
+use magi::app::agentes::fin_libre::{Fila, VistaFin};
 use magi::app::agentes::BloqueAgentes;
 use magi::app::{App, Dialogo, Evento};
 use magi::config::{Config, Rutas};
@@ -3583,4 +3589,739 @@ fn la_guarda_de_teclas_tambien_traga_el_pegado_hasta_que_vence() {
     prueba.evento(Evento::Pegado("web-01".to_string()));
     assert_eq!(prueba.app.agentes.filtro_del_bloque(), "web-01");
     assert!(prueba.app.agentes.guarda.hasta.is_none(), "desarmada");
+}
+
+// ------------------------------- la vía libre en la barra y FIN DE LA VÍA LIBRE
+
+/// Un host abierto de una vía libre al que le quedan `minutos` (medio minuto
+/// menos: lo que se ve redondea hacia arriba y no depende de lo que tarde la
+/// prueba).
+fn libre_que_acaba(modo_id: i64, host_id: i64, host: &str, minutos: i64) -> InfoLibreHost {
+    InfoLibreHost {
+        hasta_epoca: ahora_epoca() + minutos * 60 - 30,
+        ..libre(
+            modo_id,
+            host_id,
+            host,
+            EstadoLibre::Abierta,
+            SudoLibre::PidePermiso,
+        )
+    }
+}
+
+fn host_del_resumen(host_id: i64, host: &str, comprobacion: Comprobacion) -> ResumenHostLibre {
+    ResumenHostLibre {
+        host_id,
+        host: host.to_string(),
+        recuentos: RecuentosLibre::default(),
+        sudo_ventana: false,
+        rutas_escritas: Vec::new(),
+        acciones: Vec::new(),
+        snippets: Vec::new(),
+        comprobacion,
+        cambios: Vec::new(),
+        cambios_mas: 0,
+        procesos: Vec::new(),
+        procesos_mas: 0,
+        procesos_disponibles: true,
+        sin_hash: false,
+        sin_mirar: 0,
+        grupos_sin_comprobar: Vec::new(),
+        en_rojo: false,
+    }
+}
+
+fn resumen_con(modo_id: i64, hosts: Vec<ResumenHostLibre>, generado: i64) -> ResumenLibre {
+    let ahora = ahora_epoca();
+    ResumenLibre {
+        modo_id,
+        desde_epoca: ahora - 3_600,
+        hasta_epoca: ahora - 60,
+        motivo: MotivoFin::Caducado,
+        agentes: vec!["claude".to_string()],
+        hosts,
+        generado_epoca: generado,
+    }
+}
+
+/// El resumen de ejemplo del modo 7: web-01 escribió una ruta, cambió
+/// `~/.bashrc`, dejó `~/.local/bin/copia.sh` y un proceso vivo; db-01 quedó
+/// sin comprobar y app-01 solo leyó.
+fn resumen_de_ejemplo(prueba: &Prueba, generado: i64) -> ResumenLibre {
+    let mut web = host_del_resumen(prueba.sembrado.web01, "web-01", Comprobacion::ConCambios);
+    web.recuentos = RecuentosLibre {
+        ordenes_libres: 14,
+        escrituras: 2,
+        acciones: 1,
+        ..RecuentosLibre::default()
+    };
+    web.sudo_ventana = true;
+    web.rutas_escritas = vec!["/etc/nginx/conf.d/app.conf".to_string()];
+    web.cambios = vec![
+        CambioFoto {
+            clase: ClaseCambio::Cambiado,
+            grupo: Grupo::B,
+            ruta: "~/.bashrc".to_string(),
+            aspectos: Aspectos {
+                contenido: true,
+                ..Aspectos::default()
+            },
+        },
+        CambioFoto {
+            clase: ClaseCambio::Nuevo,
+            grupo: Grupo::B,
+            ruta: "~/.local/bin/copia.sh".to_string(),
+            aspectos: Aspectos::default(),
+        },
+    ];
+    web.procesos = vec![ProcesoVivo {
+        pid: 4121,
+        inicio_epoca: None,
+        argumentos: "python3 -m http.server 8000".to_string(),
+    }];
+    web.en_rojo = true;
+    let mut db = host_del_resumen(
+        prueba.sembrado.db01,
+        "db-01",
+        Comprobacion::SinComprobar {
+            motivo: "el host no responde".to_string(),
+        },
+    );
+    db.recuentos.ordenes_libres = 3;
+    let app = host_del_resumen(900, "app-01", Comprobacion::SoloLectura);
+    resumen_con(7, vec![web, db, app], generado)
+}
+
+/// El FIN DE LA VÍA LIBRE que está arriba.
+fn fin_arriba(prueba: &mut Prueba) -> &mut VistaFin {
+    match prueba.app.dialogo.as_mut() {
+        Some(Dialogo::Agentes(dialogo)) => match dialogo.as_mut() {
+            DialogoAgentes::Fin(vista) => vista,
+            _ => panic!("arriba no está FIN DE LA VÍA LIBRE"),
+        },
+        _ => panic!("no hay diálogo de agentes arriba"),
+    }
+}
+
+/// Lleva el cursor del resumen a la fila que cumple `es` y quita la guarda de
+/// recién salido (el reloj es un dato: sin dormir).
+fn elegir_fila(prueba: &mut Prueba, es: impl Fn(&magi::app::agentes::fin_libre::FilaFin) -> bool) {
+    let vista = fin_arriba(prueba);
+    vista.cursor = vista.filas.iter().position(es).expect("la fila buscada");
+    vista.ignorar_hasta = None;
+    // Una tecla que el resumen no usa: repinta con el cursor nuevo.
+    prueba.tecla(KeyCode::F(12));
+}
+
+/// Una ventana en la vista Sesión con la pestaña de web-01.
+fn en_sesion(prueba: &mut Prueba) {
+    prueba.servidor(bienvenida(Vec::new(), vec![sesion(1, "web-01")]));
+    prueba.tecla(KeyCode::F(3));
+    prueba.tecla(KeyCode::Enter);
+    assert_eq!(prueba.app.vista, Vista::Sesion);
+}
+
+#[test]
+fn con_via_libre_la_barra_dice_libre_y_lo_que_queda_en_todas_las_vistas() {
+    let mut prueba = Prueba::con_tamano(120, 30);
+    assert!(!prueba.barra().contains("LIBRE"), "{}", prueba.barra());
+    let (web, db) = (prueba.sembrado.web01, prueba.sembrado.db01);
+    prueba.servidor(MensajeServidor::LibreAgentes {
+        lista: vec![
+            libre_que_acaba(7, web, "web-01", 50),
+            libre_que_acaba(8, db, "db-01", 42),
+        ],
+    });
+    // A la derecha, lo que le queda a la que antes acaba; y, sin nada más
+    // urgente, dónde y quién.
+    let barra = prueba.barra();
+    assert!(barra.ends_with("LIBRE 42m"), "{barra}");
+    assert!(
+        barra.contains(" LIBRE · web-01, db-01 · claude · quedan 42 min "),
+        "{barra}"
+    );
+    // En la vista Agentes, MODOS ya lo dice en rojo: la barra deja sitio a
+    // sus atajos y se queda con el indicador.
+    prueba.abrir_vista();
+    let barra = prueba.barra();
+    assert!(barra.ends_with("LIBRE 42m"), "{barra}");
+    assert!(!barra.contains("LIBRE ·"), "{barra}");
+    // La `Bienvenida` de la sesión olvida la lista; la que llega detrás vale.
+    en_sesion(&mut prueba);
+    prueba.servidor(MensajeServidor::LibreAgentes {
+        lista: vec![
+            libre_que_acaba(7, web, "web-01", 50),
+            libre_que_acaba(8, db, "db-01", 42),
+        ],
+    });
+    let barra = prueba.barra();
+    assert!(barra.ends_with("LIBRE 42m"), "{barra}");
+    assert!(barra.contains("LIBRE · web-01, db-01"), "{barra}");
+    // Sin vías libres, la barra deja el rojo.
+    prueba.servidor(MensajeServidor::LibreAgentes { lista: Vec::new() });
+    assert!(!prueba.barra().contains("LIBRE"), "{}", prueba.barra());
+}
+
+#[test]
+fn las_peticiones_mandan_sobre_la_linea_libre_pero_el_indicador_se_queda() {
+    let mut prueba = Prueba::con_tamano(120, 30);
+    let web = prueba.sembrado.web01;
+    prueba.servidor(MensajeServidor::LibreAgentes {
+        lista: vec![libre_que_acaba(7, web, "web-01", 42)],
+    });
+    prueba.servidor(MensajeServidor::PeticionesAgente {
+        lista: vec![peticion(1, "claude", "web-01", "ejecutar", "df -h")],
+    });
+    let barra = prueba.barra();
+    assert!(barra.contains("⚠ 1 petición de agentes"), "{barra}");
+    assert!(!barra.contains("LIBRE ·"), "{barra}");
+    assert!(barra.ends_with("LIBRE 42m"), "{barra}");
+}
+
+#[test]
+fn una_suspendida_se_cuenta_y_una_que_se_cierra_dice_cerrando() {
+    let mut prueba = Prueba::con_tamano(120, 30);
+    let web = prueba.sembrado.web01;
+    let mut suspendida = libre_que_acaba(7, 900, "app-01", 30);
+    suspendida.estado = EstadoLibre::Suspendida;
+    prueba.servidor(MensajeServidor::LibreAgentes {
+        lista: vec![libre_que_acaba(7, web, "web-01", 30), suspendida],
+    });
+    assert!(
+        prueba
+            .barra()
+            .contains("LIBRE · web-01 · 1 suspendida · claude · quedan 30 min"),
+        "{}",
+        prueba.barra()
+    );
+    let mut cerrando = libre_que_acaba(7, web, "web-01", 0);
+    cerrando.estado = EstadoLibre::Cerrando;
+    prueba.servidor(MensajeServidor::LibreAgentes {
+        lista: vec![cerrando],
+    });
+    let barra = prueba.barra();
+    assert!(barra.ends_with("LIBRE cerrando"), "{barra}");
+    assert!(
+        barra.contains("LIBRE · cerrando en web-01: mirando lo que cambió"),
+        "{barra}"
+    );
+}
+
+#[test]
+fn a_cinco_minutos_del_final_la_barra_avisa_con_la_tecla_que_vale_ahi() {
+    let mut prueba = Prueba::con_tamano(120, 30);
+    let web = prueba.sembrado.web01;
+    prueba.servidor(MensajeServidor::LibreAgentes {
+        lista: vec![libre_que_acaba(7, web, "web-01", 4)],
+    });
+    let barra = prueba.barra();
+    assert!(
+        barra.contains("⚠ la vía libre de web-01 acaba en 4 min · F11 y r la renueva"),
+        "{barra}"
+    );
+    assert!(barra.ends_with("LIBRE 4m"), "{barra}");
+    // En la Sesión, F11 es del remoto: la tecla es `prefijo a`.
+    en_sesion(&mut prueba);
+    prueba.servidor(MensajeServidor::LibreAgentes {
+        lista: vec![libre_que_acaba(7, web, "web-01", 4)],
+    });
+    assert!(
+        prueba
+            .barra()
+            .contains("acaba en 4 min · ^] a y r la renueva"),
+        "{}",
+        prueba.barra()
+    );
+}
+
+#[test]
+fn el_aviso_de_fin_sigue_a_aviso_libre_min_y_al_servidor() {
+    let mut prueba = Prueba::con_tamano(120, 30);
+    let web = prueba.sembrado.web01;
+    // A 30 min no avisa, salvo que el servidor diga que ya pasó su aviso.
+    prueba.servidor(MensajeServidor::LibreAgentes {
+        lista: vec![libre_que_acaba(7, web, "web-01", 30)],
+    });
+    assert!(!prueba.barra().contains("acaba en"), "{}", prueba.barra());
+    let mut avisada = libre_que_acaba(7, web, "web-01", 30);
+    avisada.aviso_fin = true;
+    prueba.servidor(MensajeServidor::LibreAgentes {
+        lista: vec![avisada.clone()],
+    });
+    assert!(
+        prueba.barra().contains("acaba en 30 min"),
+        "{}",
+        prueba.barra()
+    );
+    // Con `aviso_libre_min = 0`, nunca.
+    prueba.app.config.agentes.aviso_libre_min = 0;
+    prueba.servidor(MensajeServidor::LibreAgentes {
+        lista: vec![avisada, libre_que_acaba(7, web, "web-01", 2)],
+    });
+    let barra = prueba.barra();
+    assert!(!barra.contains("acaba en"), "{barra}");
+    assert!(barra.contains("LIBRE · web-01"), "{barra}");
+}
+
+#[test]
+fn fuera_de_la_sesion_el_resumen_se_apila_con_cada_host() {
+    let mut prueba = Prueba::con_tamano(100, 40);
+    let resumen = resumen_de_ejemplo(&prueba, 1);
+    prueba.servidor(MensajeServidor::ResumenLibre(resumen));
+    let texto = prueba.texto();
+    for esperado in [
+        "FIN DE LA VÍA LIBRE · claude",
+        "caducó",
+        "web-01",
+        "14 órdenes · 2 escrituras · 1 acción · sudo hasta el fin · ⚠ 2 cambios",
+        "escribió  /etc/nginx/conf.d/app.conf",
+        "⚠ cambiado ~/.bashrc (contenido)",
+        "⚠ nuevo    ~/.local/bin/copia.sh",
+        "⚠ sigue    4121 python3 -m http.server 8000",
+        "3 órdenes · sin comprobar: el host no responde (r reintenta)",
+        "app-01",
+        "solo lectura",
+    ] {
+        assert!(texto.contains(esperado), "falta «{esperado}»:\n{texto}");
+    }
+    // Nada se manda al servidor ni se anota: el servidor ya lo anotó.
+    assert!(prueba.drenar().is_empty());
+    assert!(prueba.registro("agente_libre_cerrado").is_empty());
+    prueba.tecla(KeyCode::Esc);
+    assert!(prueba.app.dialogo.is_none());
+}
+
+#[test]
+fn el_resumen_espera_a_que_se_cierre_un_dialogo_a_medias_sin_quitarle_teclas() {
+    let mut prueba = Prueba::nueva();
+    prueba.abrir_vista();
+    abrir_modo(&mut prueba);
+    prueba.escribir("db");
+    let resumen = resumen_de_ejemplo(&prueba, 1);
+    prueba.servidor(MensajeServidor::ResumenLibre(resumen));
+    // El formulario sigue arriba y lo que se escribe sigue llegándole; la
+    // barra dice que hay un resumen esperando.
+    prueba.escribir("-0");
+    let texto = prueba.texto();
+    assert!(texto.contains("MODO PARA AGENTES"), "{texto}");
+    assert!(texto.contains("[ db-0"), "{texto}");
+    assert!(
+        prueba.barra().contains("vía libre acabada"),
+        "{}",
+        prueba.barra()
+    );
+    // Al cerrarlo, sale el resumen; recién salido, `↵` y `r` no hacen nada.
+    prueba.tecla(KeyCode::Esc);
+    fin_arriba(&mut prueba);
+    prueba.drenar();
+    prueba.tecla(KeyCode::Enter);
+    prueba.tecla(KeyCode::Char('r'));
+    assert!(prueba.drenar().is_empty());
+    assert_eq!(prueba.app.vista, Vista::Agentes);
+    fin_arriba(&mut prueba);
+}
+
+#[test]
+fn dos_resumenes_salen_de_uno_en_uno() {
+    let mut prueba = Prueba::nueva();
+    let primero = resumen_de_ejemplo(&prueba, 1);
+    let segundo = resumen_con(
+        8,
+        vec![host_del_resumen(1, "web-01", Comprobacion::SoloLectura)],
+        2,
+    );
+    prueba.servidor(MensajeServidor::ResumenLibre(primero));
+    prueba.servidor(MensajeServidor::ResumenLibre(segundo));
+    assert_eq!(fin_arriba(&mut prueba).resumen.modo_id, 7);
+    assert_eq!(prueba.app.agentes.resumenes.pendientes.len(), 1);
+    prueba.tecla(KeyCode::Esc);
+    assert_eq!(fin_arriba(&mut prueba).resumen.modo_id, 8);
+    prueba.tecla(KeyCode::Esc);
+    assert!(prueba.app.dialogo.is_none());
+    assert!(prueba.app.agentes.resumenes.pendientes.is_empty());
+}
+
+#[test]
+fn en_la_sesion_el_resumen_no_se_abre_solo_y_la_barra_lo_dice() {
+    let mut prueba = Prueba::con_tamano(120, 30);
+    en_sesion(&mut prueba);
+    prueba.drenar();
+    let resumen = resumen_de_ejemplo(&prueba, 1);
+    prueba.servidor(MensajeServidor::ResumenLibre(resumen));
+    assert!(
+        prueba.app.dialogo.is_none(),
+        "nada se abre sobre el terminal"
+    );
+    let barra = prueba.barra();
+    assert!(
+        barra.contains(
+            "vía libre acabada en web-01, db-01, app-01 · ⚠ 2 cambios, 1 proceso sigue · ^] a"
+        ),
+        "{barra}"
+    );
+    // Solo el host y la cuenta: ni rutas ni órdenes (T140).
+    assert!(
+        !barra.contains("bashrc") && !barra.contains("python3"),
+        "{barra}"
+    );
+    // Lo que se escribe sigue yendo al host.
+    prueba.tecla(KeyCode::Enter);
+    prueba.tecla(KeyCode::Char('r'));
+    assert!(prueba
+        .drenar()
+        .iter()
+        .all(|mensaje| matches!(mensaje, MensajeCliente::Teclas { .. })));
+    assert_eq!(prueba.app.agentes.resumenes.pendientes.len(), 1);
+    // `prefijo a` sale de la Sesión y el resumen sale con ella.
+    prueba.tecla_con(KeyCode::Char(']'), KeyModifiers::CONTROL);
+    prueba.tecla(KeyCode::Char('a'));
+    assert_eq!(prueba.app.vista, Vista::Agentes);
+    assert_eq!(fin_arriba(&mut prueba).resumen.hosts.len(), 3);
+    assert!(prueba.app.agentes.resumenes.pendientes.is_empty());
+}
+
+#[test]
+fn intro_sobre_una_ruta_abre_archivos_en_su_carpeta_y_el_resumen_vuelve_al_salir() {
+    let mut prueba = Prueba::con_tamano(100, 40);
+    let web = prueba.sembrado.web01;
+    prueba.abrir_vista();
+    let resumen = resumen_de_ejemplo(&prueba, 1);
+    prueba.servidor(MensajeServidor::ResumenLibre(resumen));
+    prueba.drenar();
+    elegir_fila(
+        &mut prueba,
+        |fila| matches!(&fila.fila, Fila::Cambio(cambio) if cambio.ruta == "~/.local/bin/copia.sh"),
+    );
+    let elegida = fin_arriba(&mut prueba).cursor;
+    assert!(
+        prueba.texto().contains("↵ abrir en Archivos"),
+        "{}",
+        prueba.texto()
+    );
+    prueba.tecla(KeyCode::Enter);
+    assert_eq!(prueba.app.vista, Vista::Archivos);
+    assert!(prueba.app.dialogo.is_none(), "{}", prueba.texto());
+    assert!(prueba.drenar().iter().any(
+        |mensaje| matches!(mensaje, MensajeCliente::AbrirSftp { host_id, .. } if *host_id == web)
+    ));
+    // Llega el canal: se lista la carpeta pedida, con `~` en el inicio del host.
+    prueba.servidor(MensajeServidor::SftpAbierto {
+        host_id: web,
+        dir_inicio: "/home/usuario".to_string(),
+        peticion_id: None,
+        usuario_conexion: None,
+        uid_conexion: None,
+    });
+    let listados: Vec<String> = prueba
+        .drenar()
+        .into_iter()
+        .filter_map(|mensaje| match mensaje {
+            MensajeCliente::ListarDir { host_id, ruta, .. } if host_id == web => Some(ruta),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(listados, ["/home/usuario/.local/bin"]);
+    // En Archivos el resumen espera; al volver, sale donde estaba.
+    assert!(prueba.app.dialogo.is_none());
+    prueba.tecla(KeyCode::Char('q'));
+    assert_eq!(prueba.app.vista, Vista::Agentes);
+    assert_eq!(fin_arriba(&mut prueba).cursor, elegida);
+    // Con el canal ya abierto, `↵` lista la carpeta enseguida.
+    elegir_fila(
+        &mut prueba,
+        |fila| matches!(&fila.fila, Fila::Escrita { ruta, .. } if ruta == "/etc/nginx/conf.d/app.conf"),
+    );
+    prueba.tecla(KeyCode::Enter);
+    let enviados = prueba.drenar();
+    assert!(
+        enviados.iter().any(|mensaje| matches!(
+            mensaje,
+            MensajeCliente::ListarDir { ruta, .. } if ruta == "/etc/nginx/conf.d"
+        )),
+        "{enviados:?}"
+    );
+    assert!(!enviados
+        .iter()
+        .any(|mensaje| matches!(mensaje, MensajeCliente::AbrirSftp { .. })));
+}
+
+#[test]
+fn intro_fuera_de_una_ruta_lo_explica_y_no_abre_nada() {
+    let mut prueba = Prueba::con_tamano(100, 40);
+    let resumen = resumen_de_ejemplo(&prueba, 1);
+    prueba.servidor(MensajeServidor::ResumenLibre(resumen));
+    elegir_fila(&mut prueba, |fila| fila.fila == Fila::Host);
+    prueba.tecla(KeyCode::Enter);
+    assert!(prueba.barra().contains("elige una"), "{}", prueba.barra());
+    fin_arriba(&mut prueba);
+    assert!(prueba.drenar().is_empty());
+}
+
+#[test]
+fn r_vuelve_a_comprobar_un_host_sin_comprobar_y_lo_que_vuelve_se_une() {
+    let mut prueba = Prueba::con_tamano(100, 40);
+    let db = prueba.sembrado.db01;
+    let resumen = resumen_de_ejemplo(&prueba, 1);
+    prueba.servidor(MensajeServidor::ResumenLibre(resumen));
+    prueba.drenar();
+    // En web-01 (comprobado) `r` no pide nada.
+    elegir_fila(&mut prueba, |fila| {
+        fila.fila == Fila::Host && fila.host == 0
+    });
+    prueba.tecla(KeyCode::Char('r'));
+    assert!(prueba.drenar().is_empty());
+    elegir_fila(&mut prueba, |fila| {
+        fila.fila == Fila::Host && fila.host == 1
+    });
+    assert!(
+        prueba.texto().contains("r reintentar"),
+        "{}",
+        prueba.texto()
+    );
+    prueba.tecla(KeyCode::Char('r'));
+    let pedidos: Vec<(u64, i64, i64)> = prueba
+        .drenar()
+        .into_iter()
+        .filter_map(|mensaje| match mensaje {
+            MensajeCliente::ReintentarComprobacion {
+                peticion_id,
+                modo_id,
+                host_id,
+            } => Some((peticion_id, modo_id, host_id)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(pedidos.len(), 1, "{pedidos:?}");
+    let (peticion_id, modo_id, host_id) = pedidos[0];
+    assert!(peticion_id >= RANGO_LIBRE, "{peticion_id}");
+    assert_eq!((modo_id, host_id), (7, db));
+    assert!(
+        prueba.texto().contains("3 órdenes · comprobando otra vez…"),
+        "{}",
+        prueba.texto()
+    );
+    // Otra `r` no pide otra comprobación.
+    prueba.tecla(KeyCode::Char('r'));
+    assert!(prueba.drenar().is_empty());
+    // Vuelve un resumen nuevo del mismo modo con db-01: se une, sin apilar otro.
+    let mut comprobado = host_del_resumen(db, "db-01", Comprobacion::SinCambios);
+    comprobado.recuentos.ordenes_libres = 3;
+    prueba.servidor(MensajeServidor::ResumenLibre(resumen_con(
+        7,
+        vec![comprobado],
+        2,
+    )));
+    let vista = fin_arriba(&mut prueba);
+    assert_eq!(vista.resumen.hosts.len(), 3);
+    assert_eq!(
+        vista.resumen.hosts[1].comprobacion,
+        Comprobacion::SinCambios
+    );
+    let texto = prueba.texto();
+    assert!(texto.contains("3 órdenes · sin cambios"), "{texto}");
+    assert!(!texto.contains("· comprobando otra vez"), "{texto}");
+    // No quedó otro resumen debajo.
+    prueba.tecla(KeyCode::Esc);
+    assert!(prueba.app.dialogo.is_none());
+}
+
+#[test]
+fn si_el_reintento_falla_se_dice_y_se_puede_pedir_otra_vez() {
+    let mut prueba = Prueba::con_tamano(100, 40);
+    let resumen = resumen_de_ejemplo(&prueba, 1);
+    prueba.servidor(MensajeServidor::ResumenLibre(resumen));
+    prueba.drenar();
+    elegir_fila(&mut prueba, |fila| {
+        fila.fila == Fila::Host && fila.host == 1
+    });
+    prueba.tecla(KeyCode::Char('r'));
+    let peticion_id = prueba
+        .drenar()
+        .into_iter()
+        .find_map(|mensaje| match mensaje {
+            MensajeCliente::ReintentarComprobacion { peticion_id, .. } => Some(peticion_id),
+            _ => None,
+        })
+        .expect("ReintentarComprobacion");
+    prueba.servidor(MensajeServidor::Error {
+        mensaje: "el host no responde\u{1b}[2J".to_string(),
+        peticion_id: Some(peticion_id),
+    });
+    let barra = prueba.barra();
+    assert!(
+        barra.contains("no se pudo volver a comprobar db-01: el host no responde"),
+        "{barra}"
+    );
+    assert!(!barra.contains('\u{1b}'), "{barra:?}");
+    assert!(fin_arriba(&mut prueba).se_puede_reintentar());
+    // Y con una conexión nueva con el servidor, lo pedido se olvida (no
+    // tendrá respuesta); el resumen se queda.
+    prueba.tecla(KeyCode::Char('r'));
+    assert!(!fin_arriba(&mut prueba).se_puede_reintentar());
+    prueba.servidor(bienvenida(Vec::new(), Vec::new()));
+    assert!(fin_arriba(&mut prueba).reintentando.is_empty());
+    assert!(fin_arriba(&mut prueba).se_puede_reintentar());
+}
+
+#[test]
+fn un_resumen_repetido_no_sale_dos_veces() {
+    let mut prueba = Prueba::nueva();
+    let resumen = resumen_de_ejemplo(&prueba, 5);
+    prueba.servidor(MensajeServidor::ResumenLibre(resumen.clone()));
+    prueba.servidor(MensajeServidor::ResumenLibre(resumen.clone()));
+    // Uno solo: al cerrarlo no queda otro debajo.
+    prueba.tecla(KeyCode::Esc);
+    assert!(prueba.app.dialogo.is_none());
+    prueba.servidor(MensajeServidor::ResumenLibre(resumen));
+    assert!(prueba.app.dialogo.is_none());
+    // Otro modo sí sale.
+    let otro = resumen_con(
+        8,
+        vec![host_del_resumen(1, "web-01", Comprobacion::Nada)],
+        5,
+    );
+    prueba.servidor(MensajeServidor::ResumenLibre(otro));
+    assert_eq!(fin_arriba(&mut prueba).resumen.modo_id, 8);
+}
+
+#[test]
+fn lo_que_trae_un_resumen_hostil_se_sanea_y_se_acota() {
+    let mut prueba = Prueba::con_tamano(100, 40);
+    let mut hosts: Vec<ResumenHostLibre> = (0..100)
+        .map(|n| host_del_resumen(1000 + n, &format!("h{n}"), Comprobacion::Nada))
+        .collect();
+    let mut malo = host_del_resumen(1, "web\u{1b}[2J-01\u{202E}", Comprobacion::ConCambios);
+    malo.cambios = vec![CambioFoto {
+        clase: ClaseCambio::Nuevo,
+        grupo: Grupo::A,
+        ruta: "~/.ssh/\u{1b}]52;c;AAAA\u{7}x".to_string(),
+        aspectos: Aspectos::default(),
+    }];
+    malo.procesos = vec![ProcesoVivo {
+        pid: 1,
+        inicio_epoca: Some(i64::MAX),
+        argumentos: "sh -c \u{9b}2J".to_string(),
+    }];
+    hosts.insert(0, malo);
+    let mut resumen = resumen_con(7, hosts, 1);
+    resumen.agentes = vec!["cla\u{7}ude".to_string()];
+    prueba.servidor(MensajeServidor::ResumenLibre(resumen));
+    let vista = fin_arriba(&mut prueba);
+    assert_eq!(vista.resumen.hosts.len(), 64);
+    let texto = prueba.texto();
+    assert!(texto.contains("FIN DE LA VÍA LIBRE"), "{texto}");
+    for prohibido in ['\u{1b}', '\u{7}', '\u{9b}', '\u{202E}'] {
+        assert!(!texto.contains(prohibido), "{prohibido:?} en:\n{texto}");
+    }
+}
+
+#[test]
+fn x_sobre_una_via_libre_dice_a_que_hosts_afecta() {
+    let mut prueba = Prueba::con_tamano(160, 30);
+    let libre_id = prueba.dar(
+        ModoAgente::Libre,
+        &[DestinoModo::Etiqueta("staging".to_string())],
+        60,
+    );
+    let mut suspendida = libre_que_acaba(libre_id, 900, "app-01", 50);
+    suspendida.estado = EstadoLibre::Suspendida;
+    let web = prueba.sembrado.web01;
+    prueba.servidor(MensajeServidor::LibreAgentes {
+        lista: vec![libre_que_acaba(libre_id, web, "web-01", 50), suspendida],
+    });
+    prueba.abrir_vista();
+    prueba.ir_al_bloque(BloqueAgentes::Modos);
+    prueba.drenar();
+    prueba.tecla(KeyCode::Char('x'));
+    assert!(
+        prueba.app.dialogo.is_none(),
+        "sin confirmar: solo quita acceso"
+    );
+    assert!(prueba.modo(libre_id).esta_quitado());
+    assert_eq!(modos_cambiados(&prueba.drenar()), 1);
+    let barra = prueba.barra();
+    assert!(
+        barra.contains("vía libre quitada en etiqueta staging: se cierra en web-01, app-01"),
+        "{barra}"
+    );
+    // Sin lo que dice el servidor, los hosts del inventario que cubre (web-02
+    // lleva `sin-agentes` y el escritorio no es `ssh`).
+    let otra = prueba.dar(
+        ModoAgente::Libre,
+        &[DestinoModo::Etiqueta("staging".to_string())],
+        15,
+    );
+    prueba.servidor(MensajeServidor::LibreAgentes { lista: Vec::new() });
+    prueba.app.recargar_agentes();
+    prueba.paso();
+    assert_eq!(prueba.app.agentes.cursor_modos.id, Some(otra));
+    prueba.tecla(KeyCode::Char('x'));
+    assert!(
+        prueba
+            .barra()
+            .contains("vía libre quitada en etiqueta staging: se cierra en web-01;"),
+        "{}",
+        prueba.barra()
+    );
+}
+
+#[test]
+fn x_mayuscula_anota_las_vias_libres_que_cerro_el_servidor() {
+    let mut prueba = Prueba::nueva();
+    prueba.dar(
+        ModoAgente::Libre,
+        &[DestinoModo::Host(prueba.sembrado.db01)],
+        15,
+    );
+    prueba.abrir_vista();
+    prueba.drenar();
+    prueba.tecla(KeyCode::Char('X'));
+    let cortar = corte_enviado(&prueba.drenar()).expect("CortarAgentes");
+    prueba.servidor(MensajeServidor::AgentesCortados {
+        peticion_id: cortar,
+        pendientes: 0,
+        en_curso: 0,
+        libres: 1,
+    });
+    assert!(
+        prueba
+            .barra()
+            .contains("Cortado: 1 modo (1 vía libre), 0 pendientes, 0 en curso"),
+        "{}",
+        prueba.barra()
+    );
+    let entradas = prueba.registro("agentes_cortados");
+    assert_eq!(entradas.len(), 1);
+    assert!(
+        entradas[0].detalle.ends_with(" · 1 vía libre cerrada"),
+        "{}",
+        entradas[0].detalle
+    );
+}
+
+#[test]
+fn la_ayuda_dice_como_preparar_aceptar_y_olvidar_el_sudo_de_la_via_libre() {
+    let mut prueba = Prueba::con_tamano(100, 50);
+    prueba.abrir_vista();
+    prueba.tecla(KeyCode::Char('?'));
+    // Las descripciones largas continúan en la línea siguiente: se leen
+    // seguidas, sin los bordes.
+    let texto = prueba
+        .texto()
+        .lines()
+        .map(|linea| linea.replace('│', " ").trim().to_string())
+        .collect::<Vec<_>>()
+        .join(" ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    for esperado in [
+        "preparar la vía libre",
+        "Ctrl+K la abre",
+        "aceptar un host suspendido",
+        "olvidar el sudo",
+        "a qué hosts afecta",
+    ] {
+        assert!(texto.contains(esperado), "falta «{esperado}»:\n{texto}");
+    }
 }

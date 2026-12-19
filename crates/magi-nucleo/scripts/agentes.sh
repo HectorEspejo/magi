@@ -170,7 +170,8 @@
 #       La foto del grupo E (/etc/sudoers, /etc/sudoers.d a un nivel,
 #       /root/.ssh/authorized_keys y el fichero del crontab de root, sea cual sea
 #       su carpeta), con sudo, ORDEN A ORDEN (nunca «sudo sh») y la contraseña
-#       como «sudo_validar» (la prueba UNA vez con «sudo -S -p '' -v»). Ni el
+#       como «sudo_validar» (la prueba UNA vez con «sudo -S -p '' -v»; sin
+#       contraseña, «sudo -n -v»: nunca un intento de autenticar sin ella). Ni el
 #       contenido del crontab de root ni el de ningún fichero pasa por un proceso
 #       del usuario: solo nombres, «stat» y SHA-256 calculados con sudo. Si sudo
 #       no deja, escribe «G E no_disponible <motivo>» (pide_clave, rechazada,
@@ -2376,8 +2377,21 @@ hacer_foto_sudo() {
     printf 'MAGI-FOTO\t1\t%s\t%s\n' "$EPOCA" "$CALC" || exit 143
     if ! soy_root; then
         hay_sudo || foto_e_no_disponible sin_sudo
-        fs_avisos=$(sudo_con_clave "$PLAZO_COMPROBACION" -v 2>&1 >/dev/null)
-        fs_codigo=$?
+        if [ -n "${CLAVE:-}" ]; then
+            fs_avisos=$(sudo_con_clave "$PLAZO_COMPROBACION" -v 2>&1 >/dev/null)
+            fs_codigo=$?
+        else
+            # Sin contraseña (NOPASSWD, o la foto de después tras una X), con
+            # «-n»: sudo no intenta autenticar. Con «-S» y la entrada vacía, el
+            # de verdad contaría un intento fallido (y PAM puede bloquear la
+            # cuenta tras unos pocos).
+            fs_avisos=$( (
+                LC_ALL=C
+                export LC_ALL
+                con_plazo "$PLAZO_COMPROBACION" sudo -n -v 2>&1 >/dev/null </dev/null
+            ))
+            fs_codigo=$?
+        fi
         if [ "$fs_codigo" -ne 0 ]; then
             case "$fs_codigo" in
                 124|137) foto_e_no_disponible plazo ;;

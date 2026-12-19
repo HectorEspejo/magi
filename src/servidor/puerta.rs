@@ -12,9 +12,12 @@
 //! normalizado, prefijo de la clave y cliente, para leer). La evaluación es la
 //! de `agentes::modos`: el modo efectivo del host y la clase de la petición
 //! deciden si se deniega, si se hace sin preguntar o si espera la aprobación
-//! (D510). CONTRATO-S2-T6: hasta que la vía libre (`puerta_libre`) se enganche
-//! aquí, un modo libre cuenta como *con aprobación* en todos los hosts
-//! (`libre_suspendido`).
+//! (D510). La vía libre (`puerta_libre`) entra en la evaluación por una copia de
+//! su estado ([`ConsultaLibres`], hecha con el estado bloqueado justo antes de
+//! evaluar, también al aprobar): un modo libre vale *libre* en un host sin
+//! verificaciones previas y con la vía libre no suspendida; si no, cuenta como
+//! *con aprobación*. Lo que cambia algo con vía libre pasa al ciclo de vida de
+//! las peticiones, que lo ejecuta ya o pide el permiso de sudo del host.
 //!
 //! # Qué hay aquí (el núcleo de la puerta)
 //!
@@ -70,8 +73,11 @@
 //!   `servicios` y `ejecutar` con una orden de lectura van a
 //!   `puerta_herramientas`. Lo que pide aprobación (y `lanzar_snippet`) pasa al
 //!   ciclo de vida de las peticiones (`puerta_peticiones`): queda pendiente,
-//!   avisa a las ventanas y se ejecuta al aprobarla la persona. `esperar` y
-//!   `cancelar` también son suyos. Toda herramienta que termina deja su fila en
+//!   avisa a las ventanas y se ejecuta al aprobarla la persona. Con vía libre,
+//!   lo que cambia algo va por el mismo ciclo y corre sin aprobación (salvo lo
+//!   que va con sudo sin el permiso del host); las lecturas cuentan para su
+//!   resumen y su actividad sale marcada `libre`. `esperar` y `cancelar`
+//!   también son suyos. Toda herramienta que termina deja su fila en
 //!   la actividad (lo que vio el agente, en memoria), con el tope de las
 //!   consultas de inventario que explica el apartado de decisiones.
 //! - **Límites.** Operaciones a la vez por clave (suma de todas sus
@@ -255,6 +261,7 @@ use crate::modelo::{Grupo, Host, ResultadoRegistro, Sondeo, UltimoEstado};
 use crate::protocolo::{codificar, decodificar, MensajeServidor, Secreto, LINEA_MAXIMA};
 use crate::snippets::Snippet;
 
+use super::puerta_libre::{self, Hecho, RefLibre, VistaLibres};
 use super::sesiones::DecisionDialogo;
 use super::{
     puerta_herramientas as herramientas, puerta_peticiones as peticiones, EstadoServidor, OrdenBd,
@@ -3128,6 +3135,60 @@ pub(super) struct Lectura {
     pub(super) grupos: Vec<Grupo>,
     pub(super) snippets: Vec<Snippet>,
     pub(super) sondeos: HashMap<i64, Sondeo>,
+    /// Lo que la evaluación sabe de las vías libres: una copia de
+    /// `puerta_libre::VistaLibres` hecha con el estado bloqueado justo después
+    /// de leer las tablas ([`leer`]).
+    pub(super) libres: Box<dyn ConsultaLibres>,
+}
+
+/// Lo que la evaluación pregunta a las vías libres (informe §7.1 y §7.4): si la
+/// de un host está suspendida, si tiene el permiso de sudo «hasta que acabe la
+/// ventana» y por cuál de los modos libres que lo cubren va. Lo responde la
+/// copia de `puerta_libre::VistaLibres`; las pruebas de la evaluación dan la
+/// suya.
+pub(super) trait ConsultaLibres: Send + Sync {
+    /// ¿Cuenta la vía libre del modo `modo_id` en el host como *con
+    /// aprobación* (un rojo sin aceptar, cerrándose o cortada con `X`)?
+    fn suspendido(&self, host_id: i64, modo_id: i64) -> bool;
+    /// ¿Tiene el host el permiso de sudo «hasta que acabe la ventana»?
+    fn sudo_permitido(&self, host_id: i64) -> bool;
+    /// Por cuál de los modos libres `libres` que lo cubren va la vía libre del
+    /// host (`None` si no hay ninguno).
+    fn modo_preferido(&self, host_id: i64, libres: &[i64]) -> Option<i64>;
+}
+
+impl ConsultaLibres for VistaLibres {
+    fn suspendido(&self, host_id: i64, modo_id: i64) -> bool {
+        VistaLibres::suspendido(self, host_id, modo_id)
+    }
+
+    fn sudo_permitido(&self, host_id: i64) -> bool {
+        VistaLibres::sudo_permitido(self, host_id)
+    }
+
+    fn modo_preferido(&self, host_id: i64, libres: &[i64]) -> Option<i64> {
+        VistaLibres::modo_preferido(self, host_id, libres)
+    }
+}
+
+/// Sin saber nada de las vías libres: todas suspendidas, sin sudo permitido. Es
+/// lo que lleva una lectura de las tablas hasta que [`leer`] le pone la copia de
+/// verdad; si algo evaluara con ella, un modo libre contaría como *con
+/// aprobación*, que es lo seguro.
+struct TodoSuspendido;
+
+impl ConsultaLibres for TodoSuspendido {
+    fn suspendido(&self, _host_id: i64, _modo_id: i64) -> bool {
+        true
+    }
+
+    fn sudo_permitido(&self, _host_id: i64) -> bool {
+        false
+    }
+
+    fn modo_preferido(&self, _host_id: i64, libres: &[i64]) -> Option<i64> {
+        libres.iter().min().copied()
+    }
 }
 
 /// Los hosts con alguna verificación previa activa, solo si algún modo de
@@ -3172,21 +3233,47 @@ fn leer_almacen(almacen: &Almacen, necesita: Necesita) -> Result<Lectura, anyhow
         grupos,
         snippets,
         sondeos,
+        libres: Box::new(TodoSuspendido),
     })
 }
 
+/// Los modos libres vigentes en `ahora` que cubren el host, por id.
+fn libres_que_cubren(lectura: &Lectura, host: &Host, ahora: &str) -> Vec<i64> {
+    modos::vigentes(&lectura.modos, ahora)
+        .into_iter()
+        .filter(|modo| modo.modo == ModoAgente::Libre && modos::cubre(modo, host))
+        .map(|modo| modo.id)
+        .collect()
+}
+
+/// La vía libre por la que va el host: el modo libre que la lleva entre los
+/// vigentes que lo cubren (`modo_preferido`: el que ya la lleva o, si ninguno, el
+/// de id menor). `None` si no lo cubre ninguno.
+fn libre_del_host(lectura: &Lectura, host: &Host, ahora: &str) -> Option<RefLibre> {
+    let libres = libres_que_cubren(lectura, host, ahora);
+    lectura
+        .libres
+        .modo_preferido(host.id, &libres)
+        .filter(|modo_id| libres.contains(modo_id))
+        .map(|modo_id| RefLibre {
+            modo_id,
+            host_id: host.id,
+        })
+}
+
 /// Lo que la evaluación sabe de un host además de los modos: si tiene
-/// verificaciones previas y si su vía libre está suspendida.
-///
-/// CONTRATO-S2-T6: con la vía libre, `libre_suspendido` sale de
-/// `puerta_libre::VistaLibres` (copiada con el estado bloqueado justo antes de
-/// evaluar, en la petición y al aprobarla), con el modo libre que la lleva
-/// (`modo_preferido`). Hasta entonces está suspendida en todos los hosts, así que
-/// un modo libre cuenta como *con aprobación*, que es lo seguro.
-fn condiciones_de(lectura: &Lectura) -> impl Fn(&Host) -> CondicionesHost + '_ {
+/// verificaciones previas y si la vía libre que lo lleva está suspendida (un
+/// rojo sin aceptar, cerrándose o cortada con `X`), con la copia de las vías
+/// libres de la lectura. Un libre vigente que no está suspendido ni cubre un
+/// host con verificaciones vale *libre* (`modos::modo_efectivo`).
+fn condiciones_de<'a>(
+    lectura: &'a Lectura,
+    ahora: &'a str,
+) -> impl Fn(&Host) -> CondicionesHost + 'a {
     move |host| CondicionesHost {
         con_verificaciones: lectura.con_verificaciones.contains(&host.id),
-        libre_suspendido: true,
+        libre_suspendido: libre_del_host(lectura, host, ahora)
+            .is_some_and(|libre| lectura.libres.suspendido(host.id, libre.modo_id)),
     }
 }
 
@@ -3216,9 +3303,12 @@ pub(super) async fn leer(
         })
         .await;
     match hecha {
-        Ok((desde, lectura)) => {
+        Ok((desde, mut lectura)) => {
             // La clave vigente, para saber a quién no preguntar el llavero (R-2).
             control.ver_clave(desde, lectura.clave.as_ref());
+            // Las vías libres, copiadas con el estado bloqueado justo antes de
+            // evaluar (en la petición y al aprobarla).
+            lectura.libres = Box::new(estado.lock().await.libres_agentes.vista());
             Ok(lectura)
         }
         Err(error) => {
@@ -3304,6 +3394,9 @@ pub(super) struct Admision {
     /// Si espera la aprobación de la persona, si va por la vía libre y si pide
     /// el permiso de sudo del host (D510: lo decide esto, no la herramienta).
     pub(super) requisito: modos::Requisito,
+    /// Con el modo efectivo *libre*, la vía libre por la que va (su modo y su
+    /// host). `None` en los demás modos.
+    pub(super) libre: Option<RefLibre>,
     /// La ruta ya normalizada, en las herramientas con ruta.
     pub(super) ruta: Option<String>,
     /// `leer_fichero`: tope en KiB, ya validado.
@@ -3323,6 +3416,7 @@ impl Admision {
             clase: Clase::Lectura,
             sensibles: false,
             requisito: modos::Requisito::default(),
+            libre: None,
             ruta: None,
             tope_kib: 0,
             lineas: 0,
@@ -3405,7 +3499,7 @@ pub(super) fn evaluar(
     let Some(herramienta) = herramienta_de(mensaje) else {
         return Err(Denegacion::nueva(invalida("Petición no válida.")));
     };
-    let condiciones = condiciones_de(lectura);
+    let condiciones = condiciones_de(lectura, ahora);
     match herramienta {
         // De una petición propia: lo decide el registro de peticiones (y, si
         // estaba pendiente, la evaluación de nuevo al aprobarla).
@@ -3439,10 +3533,29 @@ pub(super) fn evaluar(
         }
         _ => None,
     };
-    let con_sudo = matches!(mensaje, MensajePuertaCliente::Ejecutar { sudo: true, .. });
-    // CONTRATO-S2-T6: un snippet cuyo comando lleva sudo cuenta como sudo
-    // (D517; `modos::snippet_lleva_sudo`, sobre el comando sin variables); hasta
-    // la vía libre da lo mismo (en *con aprobación* todo snippet se aprueba).
+    // Un snippet solo existe para el agente si el host pedido es uno de sus
+    // destinos (resueltos como los que enseña `snippets`): uno de otros hosts da
+    // lo mismo que un nombre que no existe, así que no se delata, y nunca se
+    // lanza en un host que no es su destino.
+    let snippet = match mensaje {
+        MensajePuertaCliente::LanzarSnippet { nombre, .. } => lectura
+            .snippets
+            .iter()
+            .find(|s| s.nombre == *nombre)
+            .filter(|s| {
+                crate::snippets::resolver(&s.destinos, &lectura.hosts, &lectura.grupos)
+                    .iter()
+                    .any(|destino| destino.id == host.id)
+            }),
+        _ => None,
+    };
+    // Usa sudo `ejecutar` con `sudo` y el snippet cuyo comando lo lleva (D517:
+    // el de la persona, antes de poner las variables). En *con aprobación* da
+    // lo mismo (todo se aprueba); con vía libre, pide el permiso de sudo del
+    // host. Lo que necesita sudo al escribir o en una acción se sabe al
+    // prepararlo, en el host.
+    let con_sudo = matches!(mensaje, MensajePuertaCliente::Ejecutar { sudo: true, .. })
+        || snippet.is_some_and(|snippet| modos::snippet_lleva_sudo(&snippet.comando));
     let contexto = ContextoPeticion {
         orden_de_lectura: es_orden_de_lectura(mensaje),
         ruta_sensible: ruta.as_ref().is_some_and(|ruta| ruta.sensible),
@@ -3465,26 +3578,14 @@ pub(super) fn evaluar(
             modo,
         ))));
     }
-    // CONTRATO-S2-T6: el permiso de sudo del host con vía libre
-    // (`VistaLibres::sudo_permitido`).
-    let requisito = modos::requisito(modo, clase, false)
+    // Con vía libre, sudo sin el permiso del host espera la aprobación con
+    // `sudo_libre` (§7.6).
+    let requisito = modos::requisito(modo, clase, lectura.libres.sudo_permitido(host.id))
         .map_err(|codigo| en_host(Denegacion::nueva(error_de_modo(codigo, modo))))?;
-
-    // Un snippet solo existe para el agente si el host pedido es uno de sus
-    // destinos (resueltos como los que enseña `snippets`): uno de otros hosts da
-    // lo mismo que un nombre que no existe, así que no se delata, y nunca se
-    // lanza en un host que no es su destino.
-    let snippet = match mensaje {
-        MensajePuertaCliente::LanzarSnippet { nombre, .. } => lectura
-            .snippets
-            .iter()
-            .find(|s| s.nombre == *nombre)
-            .filter(|s| {
-                crate::snippets::resolver(&s.destinos, &lectura.hosts, &lectura.grupos)
-                    .iter()
-                    .any(|destino| destino.id == host.id)
-            }),
-        _ => None,
+    let libre = if modo == ModoAgente::Libre {
+        libre_del_host(lectura, host, ahora)
+    } else {
+        None
     };
 
     let mut admision = Admision {
@@ -3494,6 +3595,7 @@ pub(super) fn evaluar(
         clase,
         sensibles: modos::sensibles_permitidos(modo, herramienta, requisito.aprobacion),
         requisito,
+        libre,
         ruta: None,
         tope_kib: 0,
         lineas: 0,
@@ -3680,17 +3782,17 @@ fn estado_de_host(host: &Host) -> &'static str {
 /// de esa vía libre (`sudo`: `pide_permiso` o `permitido`). **Ni dirección, ni
 /// usuario, ni puerto, ni identidad** (D478).
 ///
-/// `libre_hasta` y `sudo` solo tienen valor con la vía libre abierta en el host;
-/// si no, van a `null` en `datos` y no salen en la línea de texto. En el Sprint
-/// 1 no hay vía libre: un modo libre cuenta como *con aprobación*, así que se ve
-/// `modo con_aprobacion`, sin `libre_hasta` y sin `sudo` (no se le promete al
-/// agente lo que la puerta no le dejará hacer).
+/// `libre_hasta` y `sudo` solo tienen valor con el modo efectivo *libre* en el
+/// host; si no, van a `null` en `datos` y no salen en la línea de texto. Un modo
+/// libre en un host con verificaciones previas o con la vía libre suspendida se
+/// ve `modo con_aprobacion`, sin `libre_hasta` ni `sudo`: no se le promete al
+/// agente lo que la puerta no le dejará hacer.
 fn respuesta_hosts(lectura: &Lectura, ahora: &str, tope_kib: usize) -> RespuestaHerramienta {
     let visibles = modos::hosts_visibles(
         &lectura.modos,
         &lectura.hosts,
         ahora,
-        condiciones_de(lectura),
+        condiciones_de(lectura, ahora),
     )
     .unwrap_or_default();
     let mut lineas = Vec::with_capacity(visibles.len() + 1);
@@ -3701,10 +3803,15 @@ fn respuesta_hosts(lectura: &Lectura, ahora: &str, tope_kib: usize) -> Respuesta
             .get(&host.id)
             .map(|sondeo| sondeo.fecha.clone());
         let etiquetas: Vec<&str> = host.etiquetas.iter().map(String::as_str).collect();
-        // CONTRATO-S2-T6: el permiso de sudo de la vía libre del host lo
-        // guarda `puerta_libre` (en memoria, `VistaLibres::sudo_permitido`); sin
-        // vía libre no hay ninguno.
-        let sudo: Option<SudoLibre> = None;
+        // El permiso de sudo de la vía libre del host (lo guarda `puerta_libre`,
+        // en memoria); sin vía libre no hay ninguno.
+        let sudo = (cobertura.efectivo == ModoAgente::Libre).then(|| {
+            if lectura.libres.sudo_permitido(host.id) {
+                SudoLibre::Permitido
+            } else {
+                SudoLibre::PidePermiso
+            }
+        });
         let mut libre = String::new();
         if let Some(hasta) = &cobertura.libre_hasta {
             libre.push_str(&format!(" · libre hasta {hasta}"));
@@ -3778,7 +3885,7 @@ fn respuesta_snippets(lectura: &Lectura, ahora: &str, tope_kib: usize) -> Respue
         &lectura.modos,
         &lectura.hosts,
         ahora,
-        condiciones_de(lectura),
+        condiciones_de(lectura, ahora),
     )
     .unwrap_or_default();
     let modo_de: HashMap<i64, ModoAgente> = visibles
@@ -4197,7 +4304,7 @@ pub(super) fn cobertura_de(
     if vigentes.is_empty() {
         return Err(error_fijo(CodigoError::SinPermiso));
     }
-    let condiciones = condiciones_de(lectura);
+    let condiciones = condiciones_de(lectura, ahora);
     lectura
         .hosts
         .iter()
@@ -4704,9 +4811,22 @@ async fn terminar_con(
     };
     // La actividad (lo que vio el agente, en memoria) y el id de la petición,
     // el mismo que lleva el `Resultado` de `ejecutar` y que sirve a la vista
-    // Agentes para pedir su salida.
+    // Agentes para pedir su salida. Con vía libre, la marca, y una lectura hecha
+    // cuenta para su resumen («solo lectura»).
+    let libre = admision
+        .libre
+        .filter(|_| admision.modo == Some(ModoAgente::Libre));
     let peticion = if anotar {
         let mut estado_bloqueado = estado.lock().await;
+        if let Some(libre) = libre.filter(|_| ok) {
+            puerta_libre::anotar(
+                &mut estado_bloqueado,
+                libre,
+                Hecho::Lectura,
+                SudoRegistro::No,
+                &datos.identidad.nombre,
+            );
+        }
         peticiones::registrar_simple(
             &mut estado_bloqueado,
             &datos.identidad.nombre,
@@ -4715,6 +4835,7 @@ async fn terminar_con(
             &objetivo,
             &resultado,
             inicio.elapsed(),
+            libre.is_some(),
         )
     } else {
         0
@@ -5245,7 +5366,40 @@ mod pruebas {
         }
     }
 
+    /// Las vías libres de una prueba: sin nada, abiertas en todos los hosts, sin
+    /// el permiso de sudo y por el modo libre de id menor.
+    #[derive(Default)]
+    struct LibresDePrueba {
+        /// (host, modo) con la vía libre suspendida.
+        suspendidos: HashSet<(i64, i64)>,
+        sudo_permitido: HashSet<i64>,
+        /// El modo libre que ya lleva cada host.
+        asignacion: HashMap<i64, i64>,
+    }
+
+    impl ConsultaLibres for LibresDePrueba {
+        fn suspendido(&self, host_id: i64, modo_id: i64) -> bool {
+            self.suspendidos.contains(&(host_id, modo_id))
+        }
+
+        fn sudo_permitido(&self, host_id: i64) -> bool {
+            self.sudo_permitido.contains(&host_id)
+        }
+
+        fn modo_preferido(&self, host_id: i64, libres: &[i64]) -> Option<i64> {
+            self.asignacion
+                .get(&host_id)
+                .filter(|modo| libres.contains(modo))
+                .copied()
+                .or_else(|| libres.iter().min().copied())
+        }
+    }
+
     fn lectura(modos: Vec<ModoDado>, hosts: Vec<Host>) -> Lectura {
+        lectura_con(modos, hosts, LibresDePrueba::default())
+    }
+
+    fn lectura_con(modos: Vec<ModoDado>, hosts: Vec<Host>, libres: LibresDePrueba) -> Lectura {
         Lectura {
             clave: Some(clave_vigente(CLAVE)),
             modos,
@@ -5254,6 +5408,7 @@ mod pruebas {
             grupos: Vec::new(),
             snippets: Vec::new(),
             sondeos: HashMap::new(),
+            libres: Box::new(libres),
         }
     }
 
@@ -5617,33 +5772,210 @@ mod pruebas {
     }
 
     #[test]
-    fn un_modo_libre_cuenta_como_con_aprobacion_hasta_la_via_libre() {
-        // LEGADO-S2: hasta T6 la vía libre está suspendida en todos los hosts.
-        // T6 la cambia por la evaluación con una `VistaLibres` de prueba.
-        let mut l = con_modo_en_web(ModoAgente::Libre);
+    fn con_la_via_libre_abierta_lo_que_cambia_va_por_ella_sin_aprobacion() {
+        let l = con_modo_en_web(ModoAgente::Libre);
+        let via = Some(RefLibre {
+            modo_id: 1,
+            host_id: 1,
+        });
         for mensaje in [
             ejecutar("web-01", "systemctl restart nginx"),
             escribir("web-01", "/tmp/x"),
-            ejecutar_con_sudo("web-01", &["true"]),
+            accion("web-01"),
         ] {
             let admision = evaluar_con(&l, &mensaje).unwrap();
-            assert_eq!(admision.modo, Some(ModoAgente::ConAprobacion));
-            assert!(admision.requisito.aprobacion);
-            assert!(!admision.requisito.libre);
-            assert!(!admision.requisito.sudo_libre);
+            assert_eq!(admision.modo, Some(ModoAgente::Libre), "{mensaje:?}");
+            assert_eq!(admision.clase, Clase::Cambio);
+            assert_eq!(
+                admision.requisito,
+                modos::Requisito {
+                    aprobacion: false,
+                    libre: true,
+                    sudo_libre: false,
+                }
+            );
+            assert_eq!(admision.libre, via);
+            // Pasa al ciclo de vida: allí se prepara el host y se lanza.
+            assert!(admision.va_al_ciclo_de_peticiones());
         }
+        // Un sensible se lee sin preguntar (D511) y una lectura no pasa por el
+        // ciclo de vida, pero sabe su vía libre (cuenta para el resumen).
         let sensible = evaluar_con(&l, &leer_fichero("web-01", "/home/usuario/.env")).unwrap();
-        assert!(
-            sensible.requisito.aprobacion,
-            "un sensible sigue pidiendo aprobación"
+        assert!(!sensible.requisito.aprobacion && sensible.sensibles);
+        assert!(!sensible.va_al_ciclo_de_peticiones());
+        assert_eq!(sensible.libre, via);
+        // sudo sin el permiso del host espera la aprobación con `sudo_libre`.
+        let sudo = evaluar_con(&l, &ejecutar_con_sudo("web-01", &["true"])).unwrap();
+        assert_eq!(sudo.clase, Clase::Sudo);
+        assert_eq!(
+            sudo.requisito,
+            modos::Requisito {
+                aprobacion: true,
+                libre: true,
+                sudo_libre: true,
+            }
         );
-        // `hosts` lo enseña como con aprobación.
+        assert_eq!(sudo.libre, via);
+    }
+
+    #[test]
+    fn con_el_permiso_de_sudo_del_host_sudo_tampoco_pide_aprobacion() {
+        let l = lectura_con(
+            vec![modo_dado(1, ModoAgente::Libre, vec![DestinoModo::Host(1)])],
+            vec![host(1, "web-01", &[])],
+            LibresDePrueba {
+                sudo_permitido: HashSet::from([1]),
+                ..LibresDePrueba::default()
+            },
+        );
+        let sudo = evaluar_con(&l, &ejecutar_con_sudo("web-01", &["true"])).unwrap();
+        assert_eq!(
+            sudo.requisito,
+            modos::Requisito {
+                aprobacion: false,
+                libre: true,
+                sudo_libre: false,
+            }
+        );
+        // `hosts` lo dice.
         let respuesta = respuesta_hosts(&l, AHORA, 64);
-        assert_eq!(respuesta.datos["hosts"][0]["modo"], "con_aprobacion");
-        // Con verificaciones previas, igual (D515).
-        l.con_verificaciones.insert(1);
+        assert_eq!(respuesta.datos["hosts"][0]["sudo"], "permitido");
+        assert!(
+            respuesta.texto.contains(" · sudo permitido"),
+            "{}",
+            respuesta.texto
+        );
+    }
+
+    #[test]
+    fn un_libre_suspendido_o_con_verificaciones_cuenta_como_con_aprobacion() {
+        let suspendida = lectura_con(
+            vec![modo_dado(1, ModoAgente::Libre, vec![DestinoModo::Host(1)])],
+            vec![host(1, "web-01", &[])],
+            LibresDePrueba {
+                suspendidos: HashSet::from([(1, 1)]),
+                // El permiso de sudo no cuenta en un host suspendido.
+                sudo_permitido: HashSet::from([1]),
+                ..LibresDePrueba::default()
+            },
+        );
+        let mut con_verificaciones = con_modo_en_web(ModoAgente::Libre);
+        con_verificaciones.con_verificaciones.insert(1);
+        for l in [&suspendida, &con_verificaciones] {
+            for mensaje in [
+                ejecutar("web-01", "systemctl restart nginx"),
+                escribir("web-01", "/tmp/x"),
+                ejecutar_con_sudo("web-01", &["true"]),
+            ] {
+                let admision = evaluar_con(l, &mensaje).unwrap();
+                assert_eq!(admision.modo, Some(ModoAgente::ConAprobacion));
+                assert!(admision.requisito.aprobacion);
+                assert!(!admision.requisito.libre);
+                assert!(!admision.requisito.sudo_libre);
+                assert_eq!(admision.libre, None);
+            }
+            let sensible = evaluar_con(l, &leer_fichero("web-01", "/home/usuario/.env")).unwrap();
+            assert!(
+                sensible.requisito.aprobacion,
+                "un sensible sigue pidiendo aprobación"
+            );
+            // `hosts` lo enseña como con aprobación.
+            let respuesta = respuesta_hosts(l, AHORA, 64);
+            assert_eq!(respuesta.datos["hosts"][0]["modo"], "con_aprobacion");
+        }
+    }
+
+    #[test]
+    fn con_varios_libres_la_via_va_por_el_que_ya_lleva_el_host() {
+        let modos_libres = vec![
+            modo_dado(4, ModoAgente::Libre, vec![DestinoModo::Host(1)]),
+            modo_dado(
+                9,
+                ModoAgente::Libre,
+                vec![DestinoModo::Etiqueta("web".into())],
+            ),
+        ];
+        let hosts = vec![host(1, "web-01", &["web"])];
+        // Sin asignación, el de id menor.
+        let l = lectura(modos_libres.clone(), hosts.clone());
         let admision = evaluar_con(&l, &escribir("web-01", "/tmp/x")).unwrap();
+        assert_eq!(admision.libre.map(|libre| libre.modo_id), Some(4));
+        // El que ya lleva la vía libre del host manda, y su suspensión también.
+        let asignada = lectura_con(
+            modos_libres.clone(),
+            hosts.clone(),
+            LibresDePrueba {
+                asignacion: HashMap::from([(1, 9)]),
+                ..LibresDePrueba::default()
+            },
+        );
+        let admision = evaluar_con(&asignada, &escribir("web-01", "/tmp/x")).unwrap();
+        assert_eq!(admision.libre.map(|libre| libre.modo_id), Some(9));
+        let suspendida_la_otra = lectura_con(
+            modos_libres,
+            hosts,
+            LibresDePrueba {
+                asignacion: HashMap::from([(1, 9)]),
+                suspendidos: HashSet::from([(1, 4)]),
+                ..LibresDePrueba::default()
+            },
+        );
+        let admision = evaluar_con(&suspendida_la_otra, &escribir("web-01", "/tmp/x")).unwrap();
+        assert_eq!(admision.modo, Some(ModoAgente::Libre));
+    }
+
+    #[test]
+    fn un_snippet_con_sudo_pide_el_permiso_de_sudo_del_host_con_via_libre() {
+        let destinos = vec![crate::snippets::Destino::Host {
+            id: 1,
+            nombre: "web-01".into(),
+        }];
+        let mut l = con_modo_en_web(ModoAgente::Libre);
+        l.snippets = vec![
+            snippet(
+                "reiniciar",
+                "sudo systemctl restart nginx",
+                true,
+                destinos.clone(),
+            ),
+            Snippet {
+                id: 2,
+                ..snippet("limpiar", "rm -rf ~/.cache/pseudo", true, destinos)
+            },
+        ];
+        let con_sudo = evaluar_con(&l, &lanzar("reiniciar", "web-01")).unwrap();
+        assert_eq!(con_sudo.clase, Clase::Sudo);
+        assert!(con_sudo.requisito.sudo_libre && con_sudo.requisito.aprobacion);
+        // Sin sudo, por la vía libre sin preguntar (aunque sea crítico: nada
+        // delibera con vía libre).
+        let sin_sudo = evaluar_con(&l, &lanzar("limpiar", "web-01")).unwrap();
+        assert_eq!(sin_sudo.clase, Clase::Cambio);
+        assert!(!sin_sudo.requisito.aprobacion && sin_sudo.requisito.libre);
+        // En *con aprobación* da lo mismo: todo snippet se aprueba.
+        let mut l = con_modo_en_web(ModoAgente::ConAprobacion);
+        l.snippets = vec![snippet(
+            "reiniciar",
+            "sudo systemctl restart nginx",
+            false,
+            vec![crate::snippets::Destino::Host {
+                id: 1,
+                nombre: "web-01".into(),
+            }],
+        )];
+        let aprobacion = evaluar_con(&l, &lanzar("reiniciar", "web-01")).unwrap();
+        assert!(aprobacion.requisito.aprobacion && !aprobacion.requisito.sudo_libre);
+        assert_eq!(aprobacion.libre, None);
+    }
+
+    #[test]
+    fn sin_la_copia_de_las_vias_libres_un_libre_cuenta_como_con_aprobacion() {
+        // Lo que lleva una lectura hasta que `leer` le pone la copia de verdad:
+        // lo seguro.
+        let mut l = con_modo_en_web(ModoAgente::Libre);
+        l.libres = Box::new(TodoSuspendido);
+        let admision = evaluar_con(&l, &ejecutar("web-01", "touch /tmp/x")).unwrap();
         assert_eq!(admision.modo, Some(ModoAgente::ConAprobacion));
+        assert!(admision.requisito.aprobacion);
     }
 
     #[test]
@@ -6023,20 +6355,39 @@ mod pruebas {
         assert!(!respuesta.texto.contains(" · sudo "), "{}", respuesta.texto);
     }
 
-    /// Sin la vía libre enganchada, un modo libre se ve como *con aprobación*,
-    /// sin `libre_hasta` ni `sudo` (no se le promete al agente lo que la puerta
-    /// no le dejará hacer). LEGADO-S2: T6 la rehace con la vía libre abierta y
-    /// con una suspendida.
+    /// Con la vía libre abierta, `hosts` dice hasta cuándo dura y su permiso de
+    /// sudo; suspendida, se ve como *con aprobación*, sin `libre_hasta` ni `sudo`
+    /// (no se le promete al agente lo que la puerta no le dejará hacer).
     #[test]
-    fn un_modo_libre_se_lista_como_con_aprobacion_sin_libre_hasta_ni_sudo() {
+    fn hosts_dice_hasta_cuando_dura_la_via_libre_y_su_sudo() {
         let l = con_modo_en_web(ModoAgente::Libre);
         let respuesta = respuesta_hosts(&l, AHORA, 64);
         let web = &respuesta.datos["hosts"][0];
         assert_eq!(web["nombre"], "web-01");
+        assert_eq!(web["modo"], "libre");
+        assert_eq!(web["libre_hasta"], "2026-12-05T20:00:00+00:00");
+        assert_eq!(web["sudo"], "pide_permiso");
+        assert!(
+            respuesta
+                .texto
+                .contains("modo libre · libre hasta 2026-12-05T20:00:00+00:00 · sudo pide_permiso"),
+            "{}",
+            respuesta.texto
+        );
+
+        let suspendida = lectura_con(
+            vec![modo_dado(1, ModoAgente::Libre, vec![DestinoModo::Host(1)])],
+            vec![host(1, "web-01", &[])],
+            LibresDePrueba {
+                suspendidos: HashSet::from([(1, 1)]),
+                ..LibresDePrueba::default()
+            },
+        );
+        let respuesta = respuesta_hosts(&suspendida, AHORA, 64);
+        let web = &respuesta.datos["hosts"][0];
         assert_eq!(web["modo"], "con_aprobacion");
         assert!(web["libre_hasta"].is_null(), "{web}");
         assert!(web["sudo"].is_null(), "{web}");
-        assert!(respuesta.texto.contains("modo con_aprobacion"));
         assert!(
             !respuesta.texto.contains("libre hasta"),
             "{}",

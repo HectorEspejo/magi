@@ -3623,6 +3623,9 @@ pub struct App {
     pub ver_revocadas: bool,
     /// Vista Archivos: dos paneles, cola y peticiones en vuelo.
     pub archivos: Option<crate::archivos::EstadoArchivos>,
+    /// La carpeta remota en la que abrir Archivos cuando llegue su canal SFTP
+    /// (`abrir_archivos_en`, desde el resumen de una vía libre), con su host.
+    archivos_carpeta_pendiente: Option<(i64, String)>,
     /// Selección en la vista Transferencias (cola ampliada).
     pub seleccion_cola: usize,
     /// Desplazamiento de la vista Transferencias.
@@ -3901,6 +3904,7 @@ impl App {
             seleccion_identidad: 0,
             ver_revocadas: false,
             archivos: None,
+            archivos_carpeta_pendiente: None,
             seleccion_cola: 0,
             desplazamiento_cola: 0,
             peticion_pager: None,
@@ -4679,6 +4683,9 @@ impl App {
         // Si el evento cambió de vista (una sesión que aparece, un aviso que
         // lleva a otra vista), se para lo que quedara de Servicios.
         self.vigilar_salida_de_servicios();
+        // Y, si dejó la Sesión (o Archivos), salen los resúmenes de las vías
+        // libres que esperaban.
+        self.mostrar_resumenes_pendientes();
     }
 
     fn tick(&mut self) {
@@ -4694,6 +4701,12 @@ impl App {
             // «hace N s» de la cabecera cambia solo.
             self.sucio = true;
         }
+        // Con vía libre, lo que le queda en la barra («LIBRE 42m») y su aviso
+        // de fin cambian solos.
+        if !self.agentes.libres.is_empty() && self.contador_ticks % 25 == 0 {
+            self.sucio = true;
+        }
+        self.mostrar_resumenes_pendientes();
         if let Some(estado) = &mut self.archivos {
             estado.muestrear(Instant::now());
         }
@@ -5898,10 +5911,11 @@ impl App {
             | protocolo::MensajeServidor::LibreAceptada { .. }
             | protocolo::MensajeServidor::LibreAgentes { .. }
             | protocolo::MensajeServidor::SudoLibreOlvidado { .. } => {}
-            // CONTRATO-S2-T8: `ResumenLibre` (FIN DE LA VÍA LIBRE fuera de la
-            // Sesión; en ella, la barra y `prefijo k`) y la barra con
-            // `agentes.libres` («LIBRE 42m»). Hasta entonces se descarta.
-            protocolo::MensajeServidor::ResumenLibre(_) => {}
+            // El resumen de una vía libre que acaba: FIN DE LA VÍA LIBRE fuera
+            // de la Sesión; en ella, espera y la barra lo dice (T164).
+            protocolo::MensajeServidor::ResumenLibre(resumen) => {
+                self.resumen_libre_recibido(&resumen);
+            }
         }
     }
 
@@ -6126,6 +6140,8 @@ impl App {
             if let Some(Dialogo::TeclasTermux(dialogo)) = self.dialogo.as_mut() {
                 dialogo.visto_en(Instant::now());
             }
+            // El resumen de una vía libre, igual con `↵` y `r` (Fase 18b).
+            self.fin_libre_visto_de_nuevo();
         }
     }
 
@@ -12982,6 +12998,8 @@ impl App {
     /// Abre la vista Archivos con un host (o con el de la vista actual). Si ya
     /// estaba abierta con otro host, se conserva el panel local.
     pub fn abrir_archivos(&mut self, host_id: Option<i64>) {
+        // Una carpeta que esperaba su canal de antes ya no vale.
+        self.archivos_carpeta_pendiente = None;
         let Some(host_id) = host_id.or_else(|| self.host_para_archivos()) else {
             self.mensaje("selecciona un host para abrir sus archivos", true);
             return;
@@ -13065,6 +13083,45 @@ impl App {
         }
         self.vista = Vista::Archivos;
         self.salir_de_sesion_si_hace_falta();
+    }
+
+    /// Abre Archivos (`F4`) del host en `carpeta`, con el foco en el panel
+    /// remoto (`↵` sobre una ruta del resumen de una vía libre). `~` es el
+    /// directorio de inicio del host. Si su canal SFTP aún no está abierto, la
+    /// carpeta queda pendiente y la consume `sftp_abierto` en lugar de la ruta
+    /// guardada; si no se puede listar, se queda en el directorio de inicio con
+    /// el aviso de siempre.
+    pub(crate) fn abrir_archivos_en(&mut self, host_id: i64, carpeta: String) {
+        self.abrir_archivos(Some(host_id));
+        if self.vista != Vista::Archivos {
+            return;
+        }
+        let Some(estado) = self
+            .archivos
+            .as_mut()
+            .filter(|estado| estado.host_id == host_id)
+        else {
+            return;
+        };
+        estado.activo = crate::archivos::Lado::Remoto;
+        if estado.solo_local {
+            let motivo = estado
+                .motivo_solo_local
+                .clone()
+                .unwrap_or_else(|| "sin SFTP".to_string());
+            self.mensaje(format!("no se puede abrir {carpeta}: {motivo}"), true);
+            return;
+        }
+        let abriendo = estado
+            .peticiones
+            .values()
+            .any(|peticion| matches!(peticion, crate::archivos::Peticion::AbrirSftp));
+        if abriendo || estado.dir_inicio.is_empty() {
+            self.archivos_carpeta_pendiente = Some((host_id, carpeta));
+        } else {
+            let ruta = agentes::fin_libre::ruta_en_el_host(&carpeta, &estado.dir_inicio);
+            self.pedir_listado_remoto(ruta, crate::archivos::panel::MotivoListado::Operacion);
+        }
     }
 
     /// Pide el listado de un directorio remoto.
@@ -14328,9 +14385,14 @@ impl App {
         estado.dir_inicio = dir_inicio.clone();
         estado.usuario_conexion = usuario_conexion;
         estado.uid_conexion = uid_conexion;
-        // La ruta guardada manda; si ya no existe, el error del listado cae al
+        // La carpeta pedida desde el resumen de una vía libre manda; si no, la
+        // ruta guardada. Si ya no existe, el error del listado cae al
         // directorio de inicio.
-        let ruta = guardada.unwrap_or(dir_inicio);
+        let pedida = self
+            .archivos_carpeta_pendiente
+            .take_if(|(pendiente, _)| *pendiente == host_id)
+            .map(|(_, carpeta)| agentes::fin_libre::ruta_en_el_host(&carpeta, &dir_inicio));
+        let ruta = pedida.or(guardada).unwrap_or(dir_inicio);
         estado.remoto.cambiar_ruta(ruta.clone());
         self.pedir_listado_remoto(ruta, crate::archivos::panel::MotivoListado::Inicial);
     }
