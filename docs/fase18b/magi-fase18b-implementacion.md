@@ -168,7 +168,7 @@ Contrato `c8561b3`, ola 1 `1834f1e` (lógica, pintado, barras, ayuda y paleta), 
 
 Se corrigieron todos menos tres bajos (ptrace, «y N más» y uno que no hacía falta), cada uno con su regresión. Las decisiones que cambian el informe de la fase van en D-88 a D-98.
 
-Suite completa tras las correcciones (`TZ=UTC cargo test --workspace --locked --no-fail-fast`, con `MAGI_BUSYBOX`): 134 suites, 6345 pruebas en verde y 8 ignoradas.
+Suite completa tras las correcciones (`TZ=UTC cargo test --workspace --locked --no-fail-fast`, con `MAGI_BUSYBOX`): 134 suites, 6345 pruebas en verde y 8 ignoradas. La CI de `ba68d21` destapó dos cosas más, corregidas en `dadc40f`: el bash 3.2 de macOS no quitaba una función `[` heredada (D-90) y en los runners de Linux `/usr/local/bin` es del usuario (D-93). Con `dadc40f`, los ocho checks obligatorios de la PR #25 están en verde. Fallan Web (la caché de `target/web/libro`, de la 9c) y la prueba de humo de Android (el guion de `android.yml`), los dos de antes y fuera de los obligatorios.
 
 ## 2. Desviaciones respecto a la especificación
 

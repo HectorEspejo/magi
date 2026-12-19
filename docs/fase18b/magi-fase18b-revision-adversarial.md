@@ -146,4 +146,4 @@ Gravedad: la del verificador (o la del revisor, en los bajos). «Confirmado» qu
 
 - `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo deny check`, `shellcheck` y `shellcheck -s dash` de `agentes.sh`, y `bash -n` y `busybox sh -n`: limpios.
 - Correcciones en `f9472c1` (contrato `3ced30d`). Suite completa después (`TZ=UTC cargo test --workspace --locked --no-fail-fast`, con `MAGI_BUSYBOX`): 134 suites, 6345 pruebas en verde y 8 ignoradas. Después se volvieron a pasar las suites que tocan dos textos cambiados al final: `servidor::` de la biblioteca, `agentes_libre`, `agentes_exec`, `servicios_servidor`, `repositorio_publico` y el manual de `magi-web`.
-- `dash` y el bash 3.2 de macOS los prueba la CI de la PR #25; fish y zsh, el guion de validación.
+- `dash` y el bash 3.2 de macOS los prueba la CI de la PR #25. Con `dadc40f` (la limpieza de funciones también en el bash 3.2 y la ruta del sistema de las pruebas sin `/usr/local`), los ocho checks obligatorios están en verde. fish y zsh quedan para el guion de validación.
