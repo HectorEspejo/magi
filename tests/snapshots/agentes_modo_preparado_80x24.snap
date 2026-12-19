@@ -6,22 +6,22 @@ source: tests/redimensionado/vistas_r.rs
 │  │  Modo      ( ) mirar   ( ) con aprobación   (•) libre                  │  │
 │ M│  Destinos  [ buscar host, grupo o etiqueta ]  1 marcado                │M │
 │▸●│            [ ] app-01            host                                  │  │
+│ ●│            [ ] app-02            host                                  │  │
 │ ●│            [ ] db-01             host                                  │  │
-│ ●│            [ ] db-02             host                                  │  │
-│ ○│            [ ] web-01            host                                  │  │
-│ A│            [ ] web-02            host · sin-agentes                    │──│
-│  │            1/8 (↑↓)                                                    │  │
-│  │            sin-agentes: el agente no verá ese host.                    │  │
+│ ○│            [ ] db-02             host                                  │  │
+│ A│            [ ] web-01            host                                  │──│
+│  │            1/9 (↑↓)                                                    │  │
 │  │  Duración  ( ) 15 min  (•) 1 h  ( ) 4 h                                │  │
 │  │  Nada pide permiso salvo sudo, una vez por host. El agente puede       │  │
 │  │  hacer todo lo que puede tu usuario en estos hosts, y lo que cambie    │  │
 │  │  puede durar. Al acabar verás qué hizo y si cambió algo.               │  │
-│  │  PREPARADO · 5 hosts · 3 marcados                                      │  │
+│  │  PREPARADO · 6 hosts · 3 marcados                                      │  │
 │  │  Un host en rojo sin marcar queda suspendido («con aprobación») hasta  │  │
 │  │  que lo aceptes (a en MODOS).                                          │  │
 │  │  ▸ [ ] ⚠ app-01  grupo docker: con vía libre puede ser root            │  │
+│  │    [x] ⚠ app-02                                                        │  │
 │  │                                                                        │  │
 │  │  Ctrl+K abrir la vía libre   espacio marcar   ⇥ campo                  │  │
 │  │  ↵ preparar otra vez   esc cancelar                                    │  │
-└──└─────────────────────────────────────────────────────────────────── 1/7 ┘──┘
+└──└─────────────────────────────────────────────────────────────────── 1/9 ┘──┘
  ↵ revisar  m modo  c configurar  X cortar  / filtrar  q volver  ? más

@@ -1,0 +1,27 @@
+---
+source: tests/redimensionado/arnes.rs
+---
+┌ MAGI · FLOTA ────────────────────────────────────────── 0 hosts · 0 nominal ─┐
+│┌ APROBAR · claude · ejecutar ───────────────────────────────────────────────┐│
+││                                                                            ││
+││  Host    web-01                      Modo    libre                         ││
+││  sudo    sí · pide contraseña        Plazo   120 s                         ││
+││  ⚠ El arranque de web-01 cambió y siguen vivos procesos de la vía libre:   ││
+││  míralo al final antes de aprobar.                                         ││
+││  ────────────────────────────────────────────────────────────────────────  ││
+││  Orden:                                                                    ││
+││    PROCESOS VIVOS DESDE LA VÍA LIBRE                                       ││
+││    pid 4242 · desde 14/11 22:15 · sleep 600                                ││
+││    pid 4250 · desde 14/11 22:15 · python3 -m http.server 8000              ││
+││  ────────────────────────────────────────────────────────────────────────  ││
+││  Permiso  (•) solo esta orden   ( ) hasta que acabe la ventana             ││
+││  Con vía libre, sudo pide permiso una vez por host: «hasta que acabe la    ││
+││  ventana» deja correr sin preguntar las siguientes con sudo en web-01 (s   ││
+││  en MODOS lo olvida).                                                      ││
+││  Contraseña de sudo  [  ]  (no la verá el agente)                          ││
+││  Pedida hace 1 min · caduca en 9 min                                       ││
+││  Ctrl+K aprobar   x rechazar con motivo   ↑↓ PgUp PgDn desplazar           ││
+││  ←→ permiso   Tab contraseña   Esc más tarde                               ││
+││                                                                            ││
+└└─────────────────────────────────────────────────────────────────── ↑↓ 9/12 ┘┘
+ ↵ ssh  r sondear  ⇥ detalle  R todos  a auto  e editar  / filtrar  ? más

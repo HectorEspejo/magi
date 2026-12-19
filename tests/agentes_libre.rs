@@ -55,6 +55,9 @@ mod correcciones;
 #[path = "agentes_libre/lecturas.rs"]
 mod lecturas;
 
+#[path = "agentes_libre/decisiones.rs"]
+mod decisiones;
+
 mod comun;
 
 #[path = "../crates/magi-nucleo/tests/fijos/servicios/binarios.rs"]
@@ -88,6 +91,7 @@ use magi::protocolo::{
 };
 use magi::servidor::puerta::{self, GanchoPruebas};
 use magi::servidor::puerta_exec::{AYUDA_BLOQUEO, MENSAJE_BLOQUEO_PERDIDO};
+use magi::servidor::puerta_libre::VARIABLE_PROCESOS_DE_PRUEBAS;
 
 use binarios::BinariosFalsos;
 use comun::agentes::{dar_modo, dar_modo_por, hola, quitar_modo, sembrar_clave};
@@ -156,6 +160,16 @@ fn hay_bloqueo(prueba: &str, con_python3: bool) -> bool {
         }
     }
     hay
+}
+
+/// La marca de los procesos del host de prueba de un banco: el nombre de su
+/// `HOME`, que es único (ver `puerta_libre::fijar_procesos_de_pruebas`).
+fn marca_del_host(hogar: &Path) -> String {
+    hogar
+        .file_name()
+        .and_then(|nombre| nombre.to_str())
+        .expect("un HOME de prueba con nombre")
+        .to_string()
 }
 
 fn instalar(ruta: &Path, contenido: &str) {
@@ -250,6 +264,7 @@ impl Puerta {
         let id = match &mensaje {
             MensajePuertaCliente::Ejecutar { id, .. }
             | MensajePuertaCliente::AccionServicio { id, .. }
+            | MensajePuertaCliente::LanzarSnippet { id, .. }
             | MensajePuertaCliente::Esperar { id, .. } => *id,
             otro => panic!("petición sin id en estas pruebas: {otro:?}"),
         };
@@ -419,6 +434,10 @@ impl Banco {
         binarios.escribir("sudo_respeta_nnp", "");
         let hogar = tempfile::tempdir().expect("HOME del host de prueba");
         instalar_getent(binarios.ruta(), hogar.path());
+        // Lo que lanza el host de prueba lleva esta marca en su entorno: los
+        // procesos de la vía libre son solo los suyos, no los de otras pruebas
+        // del mismo usuario (el host es esta máquina).
+        let marca = marca_del_host(hogar.path());
         let local_bin = hogar.path().join(".local").join("bin");
         if montaje.sudo_malo {
             binarios.instalar_sudo_malo(&local_bin);
@@ -435,11 +454,13 @@ impl Banco {
             entorno_extra: vec![
                 ("HOME".into(), hogar.path().display().to_string()),
                 ("SHELL".into(), "/bin/sh".into()),
+                (VARIABLE_PROCESOS_DE_PRUEBAS.into(), marca.clone()),
             ],
             ..OpcionesEscenario::default()
         })
         .await;
         let rutas = escenario.rutas().clone();
+        magi::servidor::puerta_libre::fijar_procesos_de_pruebas(&rutas, Some(&marca));
         if montaje.sudo_malo {
             // El bueno, solo en RUTA_SISTEMA, antes de la primera petición.
             magi::servidor::puerta_exec::fijar_ruta_sistema_de_pruebas(
@@ -609,12 +630,25 @@ impl Banco {
     }
 
     /// Aprueba una petición, con la contraseña de sudo si se da y, con vía
-    /// libre, «hasta que acabe la ventana» si `hasta_fin`.
+    /// libre, «hasta que acabe la ventana» si `hasta_fin`, sin ningún aviso del
+    /// arranque a la vista.
     async fn aprobar(
         &mut self,
         peticion: u64,
         clave: Option<&str>,
         hasta_fin: bool,
+    ) -> ResolucionAgente {
+        self.aprobar_viendo(peticion, clave, hasta_fin, None).await
+    }
+
+    /// Como [`Banco::aprobar`], con el aviso del arranque número `aviso_n` a la
+    /// vista (el que devuelve la ventana en `ResolverPeticionAgente`).
+    async fn aprobar_viendo(
+        &mut self,
+        peticion: u64,
+        clave: Option<&str>,
+        hasta_fin: bool,
+        aviso_n: Option<u32>,
     ) -> ResolucionAgente {
         let peticion_id = RANGO_AGENTES + (1 << 45) + self.siguiente();
         self.escenario
@@ -626,7 +660,7 @@ impl Banco {
                 sudo: clave.map(Secreto::nuevo),
                 deliberacion: None,
                 sudo_hasta_fin: hasta_fin,
-                aviso_n: None,
+                aviso_n,
             })
             .await;
         match self
@@ -950,10 +984,11 @@ impl Drop for ServidorOtraVez {
 // ============================================================ preparar
 
 /// Preparar no cambia nada en el host y da cada clase con su texto (informe
-/// §7.4 y la decisión de Hector: bloqueo con NOPASSWD = amarillo): verde con
-/// `setpriv` y con `python3`, amarillo con NOPASSWD y sin bloqueo, rojo como
-/// root, con el grupo `docker` (AC de app-01) y sin bloqueo con NOPASSWD, sin
-/// respuesta (a los 10 s) y con verificaciones previas (sin tocar la red).
+/// §7.4 y la decisión de Hector del 19 dic: bloqueo con NOPASSWD = rojo):
+/// verde con `setpriv` y con `python3`, rojo con bloqueo y NOPASSWD, amarillo
+/// sin bloqueo con sudo que pide contraseña, rojo como root, con el grupo
+/// `docker` (AC de app-01) y sin bloqueo con NOPASSWD, sin respuesta (a los 10
+/// s) y con verificaciones previas (sin tocar la red).
 #[tokio::test]
 async fn preparar_da_cada_clase_con_su_texto_y_no_cambia_nada_en_el_host() {
     let prueba = "preparar_da_cada_clase_con_su_texto_y_no_cambia_nada_en_el_host";
@@ -973,7 +1008,7 @@ async fn preparar_da_cada_clase_con_su_texto_y_no_cambia_nada_en_el_host() {
     };
     // 1: verde con setpriv; 2: verde con python3.
     banco.marcar(2, "setpriv_roto", "");
-    // 3: amarillo, bloqueo con NOPASSWD; 4: amarillo sin bloqueo.
+    // 3: rojo, bloqueo con NOPASSWD; 4: amarillo sin bloqueo.
     banco.marcar(3, "sudo_modo", "sin_clave");
     banco.marcar(4, "setpriv_roto", "");
     banco.marcar(4, "python3_roto", "");
@@ -1001,7 +1036,7 @@ async fn preparar_da_cada_clase_con_su_texto_y_no_cambia_nada_en_el_host() {
         [
             ClasePreparado::Verde,
             ClasePreparado::Verde,
-            ClasePreparado::Amarillo,
+            ClasePreparado::Rojo,
             ClasePreparado::Amarillo,
             ClasePreparado::Rojo,
             ClasePreparado::Rojo,
@@ -1018,10 +1053,10 @@ async fn preparar_da_cada_clase_con_su_texto_y_no_cambia_nada_en_el_host() {
     assert_eq!(filas[1].bloqueo, Some(Bloqueo::Python3));
     assert_eq!(
         textos[2],
-        "sudo bloqueado (setpriv) · sudo sin contraseña: el bloqueo frena sudo en las órdenes, \
-         no lo que deje en el arranque"
+        "sudo bloqueado (setpriv), pero con sudo sin contraseña, la vía libre puede ser root"
     );
     assert!(filas[2].sudo_sin_clave);
+    assert_eq!(filas[2].bloqueo, Some(Bloqueo::Setpriv));
     assert_eq!(
         textos[3],
         "sin bloqueo de sudo, pero sudo pide contraseña y el agente no la tiene"
@@ -1355,13 +1390,17 @@ async fn sonda_de_su(banco: &Banco, puerta: &mut Puerta, prueba: &str) {
     }
 }
 
-/// AC de web-01 con NOPASSWD: `sudo -n id -u` como orden libre falla, no sale
-/// el uid de root y el resultado trae la línea de cómo pedir sudo; y `apt
-/// install -y fail2ban` con `sudo` por MAGI queda pendiente con el permiso de
-/// sudo del host (aunque haya NOPASSWD), sin tocar nada.
+/// AC de web-01 con NOPASSWD y `setpriv` (decisión de Hector del 19 dic): al
+/// preparar sale en rojo, con su texto y sin marcar; abierto el modo, queda
+/// suspendido (una orden libre espera la aprobación de la persona) hasta que
+/// alguien lo acepta (`a` y `Ctrl+K`). Aceptado, las órdenes libres siguen con
+/// el bloqueo: `sudo -n id -u` falla, no sale el uid de root y el resultado trae
+/// la línea de cómo pedir sudo; y `apt install -y fail2ban` con `sudo` por MAGI
+/// queda pendiente con el permiso de sudo del host (aunque haya NOPASSWD), sin
+/// tocar nada.
 #[tokio::test]
-async fn con_nopasswd_sudo_en_una_orden_libre_no_sube_y_sudo_por_magi_pide_permiso() {
-    let prueba = "con_nopasswd_sudo_en_una_orden_libre_no_sube_y_sudo_por_magi_pide_permiso";
+async fn con_nopasswd_y_bloqueo_sale_rojo_suspendido_y_aceptado_sigue_con_el_bloqueo() {
+    let prueba = "con_nopasswd_y_bloqueo_sale_rojo_suspendido_y_aceptado_sigue_con_el_bloqueo";
     let Some(mut banco) = Banco::montar(
         prueba,
         Montaje {
@@ -1376,16 +1415,50 @@ async fn con_nopasswd_sudo_en_una_orden_libre_no_sube_y_sudo_por_magi_pide_permi
     banco.binarios.escribir("sudo_modo", "sin_clave");
     let host = banco.host(1);
     let filas = banco.preparar(&[host]).await;
-    assert_eq!(filas[0].clase, ClasePreparado::Amarillo, "{filas:?}");
+    assert_eq!(filas[0].clase, ClasePreparado::Rojo, "{filas:?}");
+    assert_eq!(
+        filas[0].texto,
+        "sudo bloqueado (setpriv), pero con sudo sin contraseña, la vía libre puede ser root"
+    );
     assert!(filas[0].sudo_sin_clave);
+    assert_eq!(filas[0].bloqueo, Some(Bloqueo::Setpriv));
     banco.abrir(&[DestinoModo::Host(host)]).await;
+    let libres = banco
+        .libres_cuando("suspendida", |lista| {
+            fila_de(lista, host).is_some_and(|f| f.estado == EstadoLibre::Suspendida)
+        })
+        .await;
+    let suspendida = fila_de(&libres, host).expect("prueba-1");
+    assert_eq!(
+        suspendida.avisos.first().map(String::as_str),
+        Some("sudo bloqueado (setpriv), pero con sudo sin contraseña, la vía libre puede ser root"),
+        "{suspendida:?}"
+    );
+    let mut puerta = banco.puerta().await;
+
+    // Suspendida: una orden libre espera la aprobación (con aprobación) y no
+    // corre.
+    let marca = banco.hogar.path().join("no-corre");
+    let peticion = pendiente(
+        &puerta
+            .orden("prueba-1", &format!("touch '{}'", marca.display()))
+            .await,
+    );
+    let fila = banco
+        .peticion_cuando(peticion, |fila| fila.estado == EstadoPeticion::Pendiente)
+        .await;
+    assert!(!fila.libre, "{fila:?}");
+    assert_eq!(fila.modo, "con_aprobacion");
+    assert!(!marca.exists());
+
+    // Aceptada con `a` y `Ctrl+K`: abierta, y lo libre sigue con el bloqueo.
+    assert!(banco.aceptar(host).await, "LibreAceptada");
     banco
-        .libres_cuando("abierta", |lista| {
+        .libres_cuando("abierta tras aceptarla", |lista| {
             fila_de(lista, host).is_some_and(|f| f.estado == EstadoLibre::Abierta && f.preparado)
         })
         .await;
-    let mut puerta = banco.puerta().await;
-
+    assert_eq!(hecha(&puerta.orden("prueba-1", ORDEN_NNP).await), "1\n");
     let respuesta = puerta.orden("prueba-1", "sudo -n id -u").await;
     let MensajePuertaServidor::Resultado {
         texto,
@@ -1404,6 +1477,7 @@ async fn con_nopasswd_sudo_en_una_orden_libre_no_sube_y_sudo_por_magi_pide_permi
     );
     assert!(texto.contains(AYUDA_BLOQUEO), "{texto}");
     assert_eq!(datos["aviso"], AYUDA_BLOQUEO);
+    assert_eq!(datos["modo"], "libre");
 
     // Con sudo por MAGI: pendiente, con el permiso de sudo del host.
     let peticion = pendiente(
@@ -1596,8 +1670,12 @@ async fn con_el_arranque_cambiado_la_contrasena_no_sale_y_la_peticion_vuelve_a_p
         .await;
 
     // Aprobada con el aviso a la vista, corre.
+    assert_eq!(aviso.n, 1, "{aviso:?}");
     assert_eq!(
-        banco.aprobar(peticion, Some(&clave), false).await.estado,
+        banco
+            .aprobar_viendo(peticion, Some(&clave), false, Some(aviso.n))
+            .await
+            .estado,
         EstadoPeticion::EnCurso
     );
     hecha(&puerta.esperar_fin(peticion).await);

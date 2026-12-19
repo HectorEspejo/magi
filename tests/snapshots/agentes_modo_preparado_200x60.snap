@@ -14,31 +14,32 @@ source: tests/redimensionado/vistas_r.rs
 │                                                                                                                                                                                                      │
 │                                                                                                                                                                                                      │
 │                                                                                                                                                                                                      │
-│                                                                                                                                                                                                      │
 │                                                              ┌ MODO PARA AGENTES ─────────────────────────────────────────────────────┐                                                              │
 │                                                              │                                                                        │                                                              │
 │                                                              │  Modo      ( ) mirar   ( ) con aprobación   (•) libre                  │                                                              │
 │                                                              │  Destinos  [ buscar host, grupo o etiqueta ]  1 marcado                │                                                              │
 │                                                              │            [ ] app-01            host                                  │                                                              │
+│                                                              │            [ ] app-02            host                                  │                                                              │
 │                                                              │            [ ] db-01             host                                  │                                                              │
 │                                                              │            [ ] db-02             host                                  │                                                              │
 │                                                              │            [ ] web-01            host                                  │                                                              │
-│                                                              │            [ ] web-02            host · sin-agentes                    │                                                              │
-│                                                              │            1/8 (↑↓)                                                    │                                                              │
-│                                                              │            sin-agentes: el agente no verá ese host.                    │                                                              │
+│                                                              │            1/9 (↑↓)                                                    │                                                              │
 │                                                              │  Duración  ( ) 15 min  (•) 1 h  ( ) 4 h                                │                                                              │
 │                                                              │                                                                        │                                                              │
 │                                                              │  Nada pide permiso salvo sudo, una vez por host. El agente puede       │                                                              │
 │                                                              │  hacer todo lo que puede tu usuario en estos hosts, y lo que cambie    │                                                              │
 │                                                              │  puede durar. Al acabar verás qué hizo y si cambió algo.               │                                                              │
 │                                                              │                                                                        │                                                              │
-│                                                              │  PREPARADO · 5 hosts · 3 marcados                                      │                                                              │
+│                                                              │  PREPARADO · 6 hosts · 3 marcados                                      │                                                              │
 │                                                              │  Un host en rojo sin marcar queda suspendido («con aprobación») hasta  │                                                              │
 │                                                              │  que lo aceptes (a en MODOS).                                          │                                                              │
 │                                                              │  ▸ [ ] ⚠ app-01  grupo docker: con vía libre puede ser root            │                                                              │
-│                                                              │    [x] ⚠ db-01                                                         │                                                              │
-│                                                              │    sudo bloqueado (python3) · sudo sin contraseña: el bloqueo frena    │                                                              │
-│                                                              │    sudo en las órdenes, no lo que deje en el arranque                  │                                                              │
+│                                                              │    [x] ⚠ app-02                                                        │                                                              │
+│                                                              │    sin bloqueo de sudo, pero sudo pide contraseña y el agente no la    │                                                              │
+│                                                              │    tiene                                                               │                                                              │
+│                                                              │    [ ] ⚠ db-01                                                         │                                                              │
+│                                                              │    sudo bloqueado (python3), pero con sudo sin contraseña, la vía      │                                                              │
+│                                                              │    libre puede ser root                                                │                                                              │
 │                                                              │        ✕ db-02   verificaciones previas: queda con aprobación          │                                                              │
 │                                                              │    [x] ✓ web-01  sudo bloqueado (setpriv) · sudo pide contraseña       │                                                              │
 │                                                              │    [x] · web-05  no responde: se prepara en su primera acción          │                                                              │
@@ -47,7 +48,6 @@ source: tests/redimensionado/vistas_r.rs
 │                                                              │  ↵ preparar otra vez   esc cancelar                                    │                                                              │
 │                                                              │                                                                        │                                                              │
 │                                                              └────────────────────────────────────────────────────────────────────────┘                                                              │
-│                                                                                                                                                                                                      │
 │                                                                                                                                                                                                      │
 │                                                                                                                                                                                                      │
 │                                                                                                                                                                                                      │

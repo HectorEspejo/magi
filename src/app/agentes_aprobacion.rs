@@ -12,7 +12,10 @@
 //!   desde que llega el detalle y no relee el estado al confirmar (T33). Las
 //!   respuestas de algo que ya no está en vuelo se descartan. Si la lista del
 //!   servidor trae para la petición abierta otro aviso del arranque que el que
-//!   enseña, el diálogo queda obsoleto: se vuelve a abrir para verlo.
+//!   enseña (otros cambios, otros procesos vivos u otro número), el diálogo
+//!   queda obsoleto: se vuelve a abrir para verlo. Al aprobar, la resolución
+//!   lleva el número del aviso que el diálogo tenía pintado (`aviso_n`), y el
+//!   servidor no manda la contraseña si ya no es el vigente.
 //! - Se apila sobre lo que esté abierto, nunca lo pisa (T48): su sitio puede ser
 //!   el de arriba o uno de la pila, y los eventos lo buscan en los dos.
 //! - La contraseña de sudo vive en `Zeroizing` con tope y sin realojar (no deja
@@ -1057,7 +1060,9 @@ impl App {
                 // Con vía libre nada delibera: lo deliberado es siempre «solo
                 // esta orden».
                 sudo_hasta_fin: false,
-                aviso_n: None,
+                // El aviso del arranque que la persona vio entero con `v` (el
+                // servidor no manda la contraseña si ya no es el vigente).
+                aviso_n: plan.detalle.aviso_arranque.as_ref().map(|aviso| aviso.n),
             });
         let mut dialogo = DialogoAprobacion::resolviendo(*plan.detalle, espera);
         dialogo.sudo.necesidad = dialogo
@@ -1336,10 +1341,14 @@ impl App {
         // arranque de una vía libre, que va al final de lo que se aprueba.
         if crate::ui::agentes_aprobacion::hay_que_verla_entera(detalle) && !dialogo.final_visto {
             self.mensaje(
-                if detalle.aviso_arranque.is_some() {
-                    "baja hasta el final (↓): también apruebas con el arranque cambiado"
+                if let Some(aviso) = &detalle.aviso_arranque {
+                    format!(
+                        "baja hasta el final (↓): también apruebas {}",
+                        crate::ui::agentes_aprobacion::que_se_aprueba_con_el_aviso(aviso)
+                    )
                 } else {
                     "baja hasta el final de la ruta (↓): también apruebas el fichero al que apunta"
+                        .to_string()
                 },
                 true,
             );
@@ -1417,6 +1426,14 @@ impl App {
                 .detalle
                 .as_deref()
                 .is_some_and(|detalle| detalle.sudo_libre);
+        // El número del aviso del arranque que el diálogo tenía pintado (el que
+        // la persona vio entero): el servidor no manda la contraseña si ya no
+        // es el vigente (hallazgo 31 de la revisión del Sprint 2 de la 18b).
+        let aviso_n = dialogo
+            .detalle
+            .as_deref()
+            .and_then(|detalle| detalle.aviso_arranque.as_ref())
+            .map(|aviso| aviso.n);
         self.servidor
             .enviar(MensajeCliente::ResolverPeticionAgente {
                 peticion_id: espera,
@@ -1428,7 +1445,7 @@ impl App {
                     .map(|(contrasena, _)| Secreto::nuevo(contrasena.as_str())),
                 deliberacion: None,
                 sudo_hasta_fin,
-                aviso_n: None,
+                aviso_n,
             });
         dialogo.fase = FaseAprobacion::Aprobando;
         dialogo.espera = Some(espera);

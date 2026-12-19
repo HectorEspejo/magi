@@ -242,13 +242,26 @@
 #   4. CLAVE se borra («unset») en cuanto sudo la consumió: «ejecutar_sudo» tras
 #      la autenticación; «escribir», que la necesita en cada orden con sudo,
 #      al salir.
-# Riesgo que queda (no se puede cerrar del todo en sh): el instante entre que MAGI
-# manda la línea y el «read» del script (microsegundos, con el script ya parado en
-# el «read»), y el que pasa entre el «fork» del lector de cada «sudo -S» y su
-# «exec». Un proceso del mismo usuario que entrara en la lectura de esa tubería
-# justo antes que el script (entre el último byte del script y el «read») podría
-# llevarse la línea; no puede hacerlo ni mientras se lee el script ni mientras
-# sudo arranca o espera (PAM).
+# Lo que esto no cierra (revisión del Sprint 2 de la 18b, hallazgo 16): no es
+# cuestión de microsegundos. Un proceso del mismo usuario que ya esté vivo puede
+# parar con SIGSTOP la shell de este «exec», escribir él la marca en
+# /proc/<pid>/fd/1 y leer la contraseña de /proc/<pid>/fd/0, cuando quiera; y lo
+# que corre a la vez puede cambiar el arranque entre la comparación y el «exec».
+# Desde sh no se puede impedir. Lo que hace MAGI, en el servidor, con vía libre
+# en el host (y fuera de ella, mientras quede algo que comparar de una vía libre
+# que hizo algo):
+#   - un cerrojo por host: lo que usa la contraseña lo tiene en exclusiva desde
+#     antes de comparar el arranque hasta que acaba la orden, y nada libre (ni
+#     las órdenes de lectura, que con vía libre van con el bloqueo) corre en el
+#     host mientras tanto;
+#   - antes de mandar la contraseña, la foto rápida lleva también los procesos
+#     del usuario que empezaron durante la vía libre y siguen vivos (salvo los
+#     de la propia foto): los que la persona no ha visto cuentan como un cambio
+#     del arranque y la contraseña no sale; la petición vuelve a pendiente con
+#     la lista a la vista (decisión de Hector del 19 dic 2026). En el cierre,
+#     con alguno vivo, la foto E de después va sin contraseña («sudo -n»).
+# Lo que queda es lo que dice el informe (R228): algo dejado en el arranque del
+# shell corre antes que este script y la foto solo mira su lista fija.
 #
 # Plazos: toda comprobación (10 s), lectura de logs (30 s) y orden con sudo de
 # «escribir» (30 s) va acotada: bajo «timeout» si el host tiene uno que sirva y,

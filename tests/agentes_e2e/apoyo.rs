@@ -699,6 +699,16 @@ fn con_almacen<R>(rutas: &Rutas, trabajo: impl FnOnce(&magi::almacen::Almacen) -
     resultado
 }
 
+/// La marca de los procesos del host de prueba con vía libre: el nombre de su
+/// `HOME`, que es único (ver `puerta_libre::fijar_procesos_de_pruebas`).
+fn marca_del_host(hogar: &Path) -> String {
+    hogar
+        .file_name()
+        .and_then(|nombre| nombre.to_str())
+        .expect("un HOME de prueba con nombre")
+        .to_string()
+}
+
 fn instalar(ruta: &Path, contenido: &str) {
     use std::os::unix::fs::PermissionsExt as _;
     std::fs::write(ruta, contenido).expect("escribiendo un binario falso");
@@ -812,6 +822,13 @@ impl Banco {
             let hogar = tempfile::tempdir().expect("HOME del host de prueba");
             entorno_extra.push(("HOME".to_string(), hogar.path().display().to_string()));
             entorno_extra.push(("SHELL".to_string(), "/bin/sh".to_string()));
+            // Lo que lanza el host lleva su marca: los procesos de la vía libre
+            // (antes de una contraseña de sudo, decisión de Hector del 19 dic)
+            // son solo los suyos, no los de otras pruebas del mismo usuario.
+            entorno_extra.push((
+                magi::servidor::puerta_libre::VARIABLE_PROCESOS_DE_PRUEBAS.to_string(),
+                marca_del_host(hogar.path()),
+            ));
             Some(hogar)
         } else {
             None
@@ -834,6 +851,12 @@ impl Banco {
         })
         .await;
         let rutas = escenario.rutas().clone();
+        if let Some(hogar) = &hogar {
+            magi::servidor::puerta_libre::fijar_procesos_de_pruebas(
+                &rutas,
+                Some(&marca_del_host(hogar.path())),
+            );
+        }
         if let Some(usuario) = &opciones.usuario {
             cambiar_usuario_del_host(&rutas, escenario.hosts[0], usuario);
         }

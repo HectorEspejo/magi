@@ -27,7 +27,7 @@ use ratatui::backend::TestBackend;
 use ratatui::Terminal;
 use zeroize::Zeroizing;
 
-use magi::agentes::foto::{Aspectos, CambioFoto, ClaseCambio, Grupo};
+use magi::agentes::foto::{Aspectos, CambioFoto, ClaseCambio, Grupo, ProcesoVivo};
 use magi::agentes::peticiones::{AvisoArranque, MENSAJE_SUDO_NO_VALE};
 use magi::agentes::protocolo::{CodigoError, EstadoPeticion};
 use magi::almacen::agentes::{DestinoModo, ModoAgente};
@@ -387,6 +387,8 @@ struct Resolucion {
     motivo: Option<String>,
     sudo: Option<String>,
     deliberacion: Option<DeliberacionLanzada>,
+    /// El número del aviso del arranque que la ventana tenía a la vista.
+    aviso_n: Option<u32>,
 }
 
 fn resoluciones(mensajes: &[MensajeCliente]) -> Vec<Resolucion> {
@@ -400,6 +402,7 @@ fn resoluciones(mensajes: &[MensajeCliente]) -> Vec<Resolucion> {
                 motivo,
                 sudo,
                 deliberacion,
+                aviso_n,
                 ..
             } => Some(Resolucion {
                 peticion_id: *peticion_id,
@@ -408,6 +411,7 @@ fn resoluciones(mensajes: &[MensajeCliente]) -> Vec<Resolucion> {
                 motivo: motivo.clone(),
                 sudo: sudo.as_ref().map(|sudo| sudo.como_str().to_string()),
                 deliberacion: deliberacion.clone(),
+                aviso_n: *aviso_n,
             }),
             _ => None,
         })
@@ -4150,4 +4154,239 @@ fn una_respuesta_pendiente_sin_necesita_sudo_cierra_y_dice_el_mensaje() {
         prueba.mensaje()
     );
     assert!(prueba.app.servicios.memoria_sudo.is_empty());
+}
+
+// ------------------------ procesos vivos y número del aviso (S2, 2.ª oleada)
+
+/// Un proceso que sigue vivo desde la vía libre, como lo manda el servidor (los
+/// argumentos ya tapados).
+fn proceso_vivo(pid: u32, argumentos: &str) -> ProcesoVivo {
+    ProcesoVivo {
+        pid,
+        // 2023-11-14 22:15 UTC: nunca es hoy.
+        inicio_epoca: Some(1_700_000_100),
+        argumentos: argumentos.to_string(),
+    }
+}
+
+/// El aviso de un host donde siguen vivos procesos de la vía libre, sin cambios
+/// en el arranque (decisión de Hector del 19 dic 2026: cuentan como uno).
+fn aviso_con_procesos(n: u32) -> AvisoArranque {
+    AvisoArranque {
+        procesos: vec![
+            proceso_vivo(4242, "sleep 600"),
+            proceso_vivo(4250, "python3 -m http.server 8000"),
+        ],
+        procesos_mas: 1,
+        n,
+        ..AvisoArranque::default()
+    }
+}
+
+/// Hallazgo 31 de la revisión del Sprint 2 de la 18b (la mitad del cliente): al
+/// aprobar, `ResolverPeticionAgente` lleva el número del aviso del arranque que
+/// la persona tenía pintado, para que el servidor no mande la contraseña si ya
+/// no es el vigente; sin aviso, nada.
+#[test]
+fn al_aprobar_viaja_el_numero_del_aviso_que_se_tenia_a_la_vista() {
+    let mut prueba = Prueba::nueva(100, 40);
+    let host = prueba.host_id("web-01");
+    // Sin contraseña.
+    let id = agente(92);
+    let mut detalle = sudo_libre(id, host, NecesidadSudo::SinClave);
+    detalle.aviso_arranque = Some(AvisoArranque {
+        n: 3,
+        ..aviso_bashrc()
+    });
+    prueba.abrir(id, detalle);
+    prueba.ctrl_k();
+    let resueltas = resoluciones(&prueba.drenar());
+    assert_eq!(resueltas.len(), 1, "{}", prueba.texto());
+    assert_eq!(resueltas[0].aviso_n, Some(3));
+
+    // Con contraseña, también: el número va con ella.
+    let id = agente(93);
+    let mut detalle = sudo_libre(id, host, NecesidadSudo::ConClave);
+    detalle.aviso_arranque = Some(aviso_con_procesos(2));
+    prueba.abrir(id, detalle);
+    prueba.escribir(&clave_de_prueba());
+    prueba.ctrl_k();
+    let resueltas = resoluciones(&prueba.drenar());
+    assert_eq!(resueltas.len(), 1, "{}", prueba.texto());
+    assert_eq!(resueltas[0].aviso_n, Some(2));
+    assert_eq!(
+        resueltas[0].sudo.as_deref(),
+        Some(clave_de_prueba().as_str())
+    );
+
+    // Sin aviso, ningún número.
+    let id = agente(94);
+    prueba.abrir(id, sudo_libre(id, host, NecesidadSudo::SinClave));
+    prueba.ctrl_k();
+    let resueltas = resoluciones(&prueba.drenar());
+    assert_eq!(resueltas.len(), 1);
+    assert_eq!(resueltas[0].aviso_n, None);
+}
+
+/// Lo mismo desde la deliberación MAGI: lo que se aprueba es el detalle que se
+/// vio entero con `v`, con su aviso.
+#[test]
+fn al_aprobar_desde_la_deliberacion_viaja_el_numero_del_aviso_visto() {
+    let mut prueba = Prueba::nueva(120, 40);
+    let host = prueba.host_id("web-01");
+    let id = agente(95);
+    let mut detalle = deliberada("orden", id, host);
+    detalle.aviso_arranque = Some(aviso_con_procesos(5));
+    prueba.abrir(id, detalle);
+    assert!(prueba.app.deliberacion.is_some());
+    prueba.tecla(KeyCode::Char('v'));
+    assert_eq!(prueba.fase(), Some(FaseAprobacion::Lectura));
+    prueba.tecla(KeyCode::End);
+    prueba.tecla(KeyCode::Esc);
+    assert!(prueba.app.deliberacion.as_ref().unwrap().detalle_visto);
+    prueba.ctrl_k();
+    let resueltas = resoluciones(&prueba.drenar());
+    assert_eq!(resueltas.len(), 1, "{}", prueba.texto());
+    assert!(resueltas[0].deliberacion.is_some());
+    assert_eq!(resueltas[0].aviso_n, Some(5));
+}
+
+/// Cómo cambia el aviso que trae la lista.
+type CambioDeAviso = fn(AvisoArranque) -> AvisoArranque;
+
+/// Hallazgo 31 (cliente) y decisión 2: si la lista trae para la petición
+/// abierta un aviso con otro número, o con otros procesos vivos, el diálogo
+/// queda obsoleto («el arranque cambió») y `Ctrl+K` no manda nada. (Pasa
+/// también sin esta oleada: el diálogo compara el aviso entero, y el número y
+/// los procesos son parte de él.)
+#[test]
+fn un_aviso_con_otro_numero_u_otros_procesos_deja_el_dialogo_obsoleto() {
+    let cambios: [(&str, CambioDeAviso); 3] = [
+        ("otro número", |aviso| AvisoArranque { n: 2, ..aviso }),
+        ("otro proceso", |mut aviso| {
+            aviso.procesos.push(proceso_vivo(4300, "nc -l 4444"));
+            aviso
+        }),
+        ("procesos sin mirar", |aviso| AvisoArranque {
+            procesos_sin_comprobar: true,
+            ..aviso
+        }),
+    ];
+    for (indice, (que, cambiar)) in cambios.into_iter().enumerate() {
+        let mut prueba = Prueba::nueva(100, 40);
+        let host = prueba.host_id("web-01");
+        let id = agente(96 + indice as u64);
+        let mut detalle = sudo_libre(id, host, NecesidadSudo::SinClave);
+        detalle.aviso_arranque = Some(aviso_con_procesos(1));
+        prueba.abrir(id, detalle.clone());
+        // La misma lista, con el mismo aviso, no cambia nada.
+        prueba.servidor(lista(vec![info_de(&detalle, EstadoPeticion::Pendiente)]));
+        assert!(prueba.aprobacion().unwrap().obsoleta.is_none(), "{que}");
+        let mut otro = detalle.clone();
+        otro.aviso_arranque = otro.aviso_arranque.map(cambiar);
+        prueba.servidor(lista(vec![info_de(&otro, EstadoPeticion::Pendiente)]));
+        let dialogo = prueba.aprobacion().expect("el diálogo sigue abierto");
+        assert!(dialogo.obsoleta.is_some(), "{que}");
+        assert!(dialogo.arranque_cambiado, "{que}");
+        prueba.ctrl_k();
+        assert!(resoluciones(&prueba.drenar()).is_empty(), "{que}");
+    }
+}
+
+/// Decisión 2: los procesos vivos van en rojo al final de lo que se aprueba,
+/// con su encabezado, su pid, su hora, sus argumentos y por qué importan, y la
+/// cabecera lo dice.
+#[test]
+fn los_procesos_vivos_van_en_rojo_al_final_de_lo_que_se_aprueba() {
+    let mut prueba = Prueba::nueva(100, 40);
+    let host = prueba.host_id("web-01");
+    let id = agente(99);
+    let mut detalle = sudo_libre(id, host, NecesidadSudo::SinClave);
+    detalle.aviso_arranque = Some(aviso_con_procesos(1));
+    prueba.abrir(id, detalle);
+    let texto = prueba.texto();
+    assert!(
+        texto.contains("PROCESOS VIVOS DESDE LA VÍA LIBRE"),
+        "{texto}"
+    );
+    assert!(
+        texto.contains("pid 4242 · desde 14/11 22:15 · sleep 600"),
+        "{texto}"
+    );
+    assert!(texto.contains("python3 -m http.server 8000"), "{texto}");
+    assert!(texto.contains("y 1 proceso más"), "{texto}");
+    assert!(
+        texto.contains("Un proceso que sigue vivo puede leer la contraseña de sudo"),
+        "{texto}"
+    );
+    // Sin cambios en el arranque, no dice que cambiara.
+    assert!(!texto.contains("no es el de la foto de antes"), "{texto}");
+    assert!(
+        texto.contains("En web-01 siguen vivos procesos de la vía libre"),
+        "{texto}"
+    );
+    assert!(en_rojo(&prueba, "PROCESOS VIVOS"), "{texto}");
+    assert!(en_rojo(&prueba, "pid 4242"), "{texto}");
+}
+
+/// Las líneas de los procesos cuentan para «pintado entero»: con el arranque
+/// cambiado y veinte procesos, el aviso ya no cabe a 100×40 (sin ellos, sí) y
+/// `Ctrl+K` no aprueba hasta bajar al final.
+#[test]
+fn ctrl_k_no_aprueba_sin_haber_visto_los_procesos_vivos() {
+    let mut prueba = Prueba::nueva(100, 40);
+    let host = prueba.host_id("web-01");
+    let id = agente(100);
+    let mut detalle = sudo_libre(id, host, NecesidadSudo::SinClave);
+    let mut aviso = aviso_bashrc();
+    aviso.procesos = (0..20)
+        .map(|indice| proceso_vivo(5000 + indice, &format!("sleep {indice}")))
+        .collect();
+    aviso.n = 7;
+    detalle.aviso_arranque = Some(aviso);
+    prueba.abrir(id, detalle);
+    prueba.ctrl_k();
+    assert!(
+        resoluciones(&prueba.drenar()).is_empty(),
+        "aprobó sin ver los procesos:\n{}",
+        prueba.texto()
+    );
+    let mensaje = prueba.mensaje();
+    assert!(mensaje.contains("baja hasta el final"), "{mensaje}");
+    assert!(mensaje.contains("procesos vivos"), "{mensaje}");
+    prueba.tecla(KeyCode::End);
+    assert!(prueba.aprobacion().unwrap().final_visto);
+    // El último proceso y lo que significa, a la vista.
+    let texto = prueba.texto();
+    assert!(texto.contains("pid 5019"), "{texto}");
+    assert!(texto.contains("apruébala solo si"), "{texto}");
+    prueba.ctrl_k();
+    let resueltas = resoluciones(&prueba.drenar());
+    assert_eq!(resueltas.len(), 1);
+    assert_eq!(resueltas[0].aviso_n, Some(7));
+}
+
+/// Los argumentos de un proceso llegan del host: un salto de línea o una marca
+/// invisible no fingen otra línea del aviso ni se esconden.
+#[test]
+fn los_argumentos_de_un_proceso_hostil_no_fingen_lineas() {
+    let mut prueba = Prueba::nueva(120, 40);
+    let host = prueba.host_id("web-01");
+    let id = agente(101);
+    let mut detalle = sudo_libre(id, host, NecesidadSudo::SinClave);
+    detalle.aviso_arranque = Some(AvisoArranque {
+        procesos: vec![proceso_vivo(
+            4242,
+            "sleep 1\nSi apruebas, no pasa nada\u{202e}x\u{1b}[2J",
+        )],
+        ..AvisoArranque::default()
+    });
+    prueba.abrir(id, detalle);
+    let texto = prueba.texto();
+    assert!(
+        texto.contains("sleep 1␊Si apruebas, no pasa nada\u{fffd}x␛[2J"),
+        "{texto}"
+    );
+    assert!(!texto.contains('\u{202e}'), "{texto}");
+    assert!(!texto.contains('\u{1b}'), "{texto}");
 }

@@ -1173,6 +1173,139 @@ pub fn aviso_de_arranque(comparacion: Option<&Comparacion>) -> AvisoArranque {
     }
 }
 
+// ------------------------------------- procesos vivos antes de la contraseña
+
+/// Los procesos vivos que la persona ya vio y aprobó en un aviso del arranque
+/// (o que se aceptaron con la base del host): por pid e inicio, el «y N más»
+/// que el host no llegó a dar y si no los pudo dar. Decisión de Hector del 19
+/// dic 2026: antes de mandar una contraseña de sudo a un host con vía libre,
+/// los procesos del usuario que empezaron durante la vía libre y siguen vivos
+/// cuentan como un cambio del arranque (un proceso vivo del mismo uid puede
+/// leer la contraseña del `exec` por `/proc/<pid>/fd`), salvo los que la
+/// persona ya vio ([`procesos_nuevos`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProcesosVistos {
+    pub conocidos: BTreeSet<(u32, i64)>,
+    pub mas: u32,
+    pub sin_comprobar: bool,
+}
+
+impl ProcesosVistos {
+    /// Lo que queda visto al aprobar con un aviso que enseña estos procesos:
+    /// todos los de la lista (también los que no cupieron en los 20 del aviso,
+    /// que salen como «y N más»), el «y N más» del host y, si no los pudo dar,
+    /// eso (sin lista).
+    #[must_use]
+    pub fn de(procesos: Option<&Procesos>) -> ProcesosVistos {
+        match procesos {
+            Some(procesos) if procesos.disponible => ProcesosVistos {
+                conocidos: procesos
+                    .lista
+                    .iter()
+                    .map(|proceso| (proceso.pid, proceso.inicio_epoca))
+                    .collect(),
+                mas: procesos.mas,
+                sin_comprobar: false,
+            },
+            _ => ProcesosVistos {
+                sin_comprobar: true,
+                ..ProcesosVistos::default()
+            },
+        }
+    }
+
+    /// Junta lo visto en dos sitios (dos vías libres del mismo host): un
+    /// proceso visto en cualquiera está visto.
+    pub fn unir(&mut self, otros: &ProcesosVistos) {
+        self.conocidos.extend(otros.conocidos.iter().copied());
+        self.mas = self.mas.max(otros.mas);
+        self.sin_comprobar |= otros.sin_comprobar;
+    }
+}
+
+/// Los procesos de una foto rápida que la persona no ha visto aún
+/// ([`procesos_nuevos`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProcesosNuevos {
+    /// Sin tapar (son entrada no fiable): se tapan al ponerlos en el aviso
+    /// ([`con_procesos`]).
+    pub lista: Vec<Proceso>,
+    /// El «y N más» del host, si pasa del que ya se vio.
+    pub mas: u32,
+    /// El host no pudo dar sus procesos y la persona no lo había visto así.
+    pub sin_comprobar: bool,
+}
+
+impl ProcesosNuevos {
+    /// ¿Cuenta como un cambio del arranque?
+    #[must_use]
+    pub fn hay(&self) -> bool {
+        !self.lista.is_empty() || self.mas > 0 || self.sin_comprobar
+    }
+}
+
+/// Lo que cuenta como cambio en los procesos de la foto rápida (`actuales`, el
+/// grupo F desde el inicio de la vía libre) frente a lo ya visto: cualquier
+/// proceso que no esté entre los vistos (por pid e inicio); un «y N más» mayor
+/// que el visto; y que el host no los dé (o no se pidieran: `None`) si lo visto
+/// no lo decía ya. Lo que ya estaba en el aviso que vio la persona no vuelve a
+/// contar: si no, aprobar con el aviso a la vista daría un aviso nuevo cada vez.
+#[must_use]
+pub fn procesos_nuevos(vistos: &ProcesosVistos, actuales: Option<&Procesos>) -> ProcesosNuevos {
+    let Some(actuales) = actuales.filter(|procesos| procesos.disponible) else {
+        return ProcesosNuevos {
+            sin_comprobar: !vistos.sin_comprobar,
+            ..ProcesosNuevos::default()
+        };
+    };
+    ProcesosNuevos {
+        lista: actuales
+            .lista
+            .iter()
+            .filter(|proceso| {
+                !vistos
+                    .conocidos
+                    .contains(&(proceso.pid, proceso.inicio_epoca))
+            })
+            .cloned()
+            .collect(),
+        mas: if actuales.mas > vistos.mas {
+            actuales.mas
+        } else {
+            0
+        },
+        sin_comprobar: false,
+    }
+}
+
+/// El aviso del arranque con los procesos nuevos: 20 como mucho, con los
+/// argumentos tapados antes de recortarlos (como en el resumen, T165), y los
+/// que no caben más el «y N más» del host en `procesos_mas`.
+#[must_use]
+pub fn con_procesos(mut aviso: AvisoArranque, nuevos: &ProcesosNuevos) -> AvisoArranque {
+    aviso.procesos = nuevos
+        .lista
+        .iter()
+        .take(MAX_PROCESOS_RESUMEN)
+        .map(proceso_vivo)
+        .collect();
+    aviso.procesos_mas =
+        cuantos_mas(nuevos.lista.len(), aviso.procesos.len()).saturating_add(nuevos.mas);
+    aviso.procesos_sin_comprobar = nuevos.sin_comprobar;
+    aviso
+}
+
+/// ¿Puede haber un proceso vivo de la vía libre según esta foto (alguno en la
+/// lista, un «y N más» o el host sin darlos)? En el cierre, con alguno, la foto
+/// E de después va sin la contraseña guardada (`sudo -n`): ya no hay nadie que
+/// apruebe viéndolos.
+#[must_use]
+pub fn quiza_procesos_vivos(procesos: Option<&Procesos>) -> bool {
+    procesos.is_none_or(|procesos| {
+        !procesos.disponible || !procesos.lista.is_empty() || procesos.mas > 0
+    })
+}
+
 // ------------------------------------------------------ fichero de estado
 
 /// La foto de antes, tal como queda en el fichero de estado.
@@ -2190,6 +2323,128 @@ mod pruebas {
         let aviso = aviso_de_arranque(Some(&comparacion));
         assert_eq!((aviso.cambios.len(), aviso.mas), (20, 3));
         assert!(aviso.no_comprobado && !aviso.sin_foto_de_antes);
+    }
+
+    fn vivo(pid: u32, inicio: i64, args: &str) -> Proceso {
+        Proceso {
+            pid,
+            inicio_epoca: inicio,
+            args: args.to_string(),
+        }
+    }
+
+    fn vivos(lista: Vec<Proceso>, mas: u32) -> Procesos {
+        Procesos {
+            disponible: true,
+            lista,
+            mas,
+        }
+    }
+
+    /// Decisión de Hector (19 dic): un proceso vivo que la persona no ha visto
+    /// es un cambio; los que vio (por pid **e** inicio) no, aunque sigan.
+    #[test]
+    fn un_proceso_vivo_que_no_se_vio_es_un_cambio_y_uno_visto_no() {
+        let nada = ProcesosVistos::default();
+        assert!(!procesos_nuevos(&nada, Some(&vivos(Vec::new(), 0))).hay());
+        let actuales = vivos(vec![vivo(4242, 1_700_000_100, "sleep 600")], 0);
+        let nuevos = procesos_nuevos(&nada, Some(&actuales));
+        assert!(nuevos.hay());
+        assert_eq!(nuevos.lista, actuales.lista);
+        // Visto en el aviso: ya no cuenta.
+        let vistos = ProcesosVistos::de(Some(&actuales));
+        assert!(!procesos_nuevos(&vistos, Some(&actuales)).hay());
+        // El mismo pid con otro inicio es otro proceso (el pid se reutilizó).
+        let otro = vivos(vec![vivo(4242, 1_700_000_200, "sleep 600")], 0);
+        assert_eq!(procesos_nuevos(&vistos, Some(&otro)).lista.len(), 1);
+        // Uno más después del aviso: cuenta solo el nuevo.
+        let dos = vivos(
+            vec![
+                vivo(4242, 1_700_000_100, "sleep 600"),
+                vivo(4300, 1_700_000_150, "nc -l 9"),
+            ],
+            0,
+        );
+        let nuevos = procesos_nuevos(&vistos, Some(&dos));
+        assert_eq!(nuevos.lista.len(), 1);
+        assert_eq!(nuevos.lista[0].pid, 4300);
+        // El que se vio y acabó no importa.
+        assert!(!procesos_nuevos(&vistos, Some(&vivos(Vec::new(), 0))).hay());
+    }
+
+    /// El «y N más» y un host que no da sus procesos cuentan, salvo que el
+    /// aviso que vio la persona ya lo dijera (si no, cada aprobación daría otro
+    /// aviso).
+    #[test]
+    fn los_que_no_se_miraron_y_los_que_no_se_pueden_dar_cuentan_si_no_se_vieron() {
+        let nada = ProcesosVistos::default();
+        let con_mas = vivos(Vec::new(), 7);
+        let nuevos = procesos_nuevos(&nada, Some(&con_mas));
+        assert!(nuevos.hay() && nuevos.mas == 7);
+        let vistos = ProcesosVistos::de(Some(&con_mas));
+        assert!(!procesos_nuevos(&vistos, Some(&con_mas)).hay());
+        assert!(!procesos_nuevos(&vistos, Some(&vivos(Vec::new(), 3))).hay());
+        assert_eq!(procesos_nuevos(&vistos, Some(&vivos(Vec::new(), 9))).mas, 9);
+        // Sin procesos (no disponibles, o no pedidos).
+        let sin = Procesos {
+            disponible: false,
+            ..Procesos::default()
+        };
+        for actuales in [Some(&sin), None] {
+            let nuevos = procesos_nuevos(&nada, actuales);
+            assert!(nuevos.hay() && nuevos.sin_comprobar && nuevos.lista.is_empty());
+        }
+        let vistos = ProcesosVistos::de(Some(&sin));
+        assert!(vistos.sin_comprobar && vistos.conocidos.is_empty());
+        assert!(!procesos_nuevos(&vistos, None).hay());
+        // Visto «sin comprobar», una lista después: lo de la lista es nuevo.
+        let uno = vivos(vec![vivo(9, 1, "x")], 0);
+        assert_eq!(procesos_nuevos(&vistos, Some(&uno)).lista.len(), 1);
+        // Unir: visto en cualquiera, visto.
+        let mut juntos = ProcesosVistos::de(Some(&uno));
+        juntos.unir(&ProcesosVistos::de(Some(&con_mas)));
+        assert!(!procesos_nuevos(&juntos, Some(&vivos(vec![vivo(9, 1, "x")], 7))).hay());
+    }
+
+    /// En el aviso, 20 como mucho, con los argumentos tapados antes de
+    /// recortarlos y el resto (más el «y N más» del host) en `procesos_mas`.
+    #[test]
+    fn el_aviso_lleva_veinte_procesos_tapados_y_cuenta_el_resto() {
+        let mut lista: Vec<Proceso> = (0..23)
+            .map(|n| vivo(1000 + n, 1_700_000_100, "sleep 600"))
+            .collect();
+        lista[0].args = format!(
+            "curl -H 'Authorization: Bearer {}' {}",
+            "a".repeat(40),
+            "x".repeat(400)
+        );
+        let nuevos = procesos_nuevos(&ProcesosVistos::default(), Some(&vivos(lista, 5)));
+        let aviso = con_procesos(aviso_de_arranque(None), &nuevos);
+        assert!(aviso.sin_foto_de_antes, "lo de antes se queda");
+        assert_eq!(aviso.procesos.len(), 20);
+        assert_eq!(aviso.procesos_mas, 3 + 5);
+        assert!(!aviso.procesos_sin_comprobar);
+        let primero = &aviso.procesos[0];
+        assert_eq!(primero.pid, 1000);
+        assert_eq!(primero.inicio_epoca, Some(1_700_000_100));
+        assert!(!primero.argumentos.contains(&"a".repeat(40)), "{primero:?}");
+        assert!(primero.argumentos.chars().count() <= MAX_ARGUMENTOS_RESUMEN);
+        let sin = con_procesos(
+            AvisoArranque::default(),
+            &procesos_nuevos(&ProcesosVistos::default(), None),
+        );
+        assert!(sin.procesos_sin_comprobar && sin.procesos.is_empty());
+    }
+
+    /// En el cierre, con cualquier proceso vivo de la vía (o sin poder
+    /// saberlo), la foto E de después no usa la contraseña.
+    #[test]
+    fn en_el_cierre_cualquier_proceso_vivo_quita_la_contrasena() {
+        assert!(!quiza_procesos_vivos(Some(&vivos(Vec::new(), 0))));
+        assert!(quiza_procesos_vivos(Some(&vivos(vec![vivo(1, 1, "x")], 0))));
+        assert!(quiza_procesos_vivos(Some(&vivos(Vec::new(), 1))));
+        assert!(quiza_procesos_vivos(Some(&Procesos::default())));
+        assert!(quiza_procesos_vivos(None));
     }
 
     // ------------------------------------------------------------- lectura

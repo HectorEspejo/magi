@@ -8,7 +8,11 @@
 //! «solo esta orden» (por defecto) o «hasta que acabe la ventana», y si el
 //! arranque del host cambió desde la foto de antes (`aviso_arranque`), lo que
 //! cambió va en rojo al final de lo que se aprueba: `Ctrl+K` no aprueba sin
-//! haberlo pintado.
+//! haberlo pintado. Desde la decisión de Hector del 19 dic 2026, el aviso
+//! enseña también los procesos que siguen vivos desde la vía libre (pid, hora
+//! del host y argumentos ya tapados, saneados otra vez aquí), que cuentan como
+//! un cambio del arranque; al aprobar, la ventana devuelve el número del aviso
+//! que tenía pintado (`aviso_n`).
 //!
 //! Se deriva todo del área en cada pintado (T45):
 //!
@@ -46,7 +50,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use ratatui::Frame;
 
-use crate::agentes::foto::ClaseCambio;
+use crate::agentes::foto::{ClaseCambio, ProcesoVivo};
 use crate::agentes::peticiones::{AvisoArranque, DetallePeticionAgente, NecesidadSudo};
 use crate::app::agentes::es_marca_peligrosa;
 use crate::app::agentes_aprobacion::{
@@ -463,63 +467,168 @@ pub fn hay_que_verla_entera(detalle: &DetallePeticionAgente) -> bool {
         || detalle.aviso_arranque.is_some()
 }
 
+/// Procesos vivos que el aviso enseña como mucho (el servidor manda 20; lo que
+/// pase de ahí, de un servidor que no lo respete, se suma a «y N más»).
+const TOPE_PROCESOS_AVISO: usize = 20;
+
+/// ¿Cambió algo del arranque (A y B) desde la foto de antes?
+fn arranque_cambiado(aviso: &AvisoArranque) -> bool {
+    !aviso.cambios.is_empty() || aviso.mas > 0
+}
+
+/// ¿Dice el aviso algo de los procesos que siguen vivos desde la vía libre
+/// (decisión de Hector del 19 dic 2026: cuentan como un cambio del arranque)?
+fn con_procesos(aviso: &AvisoArranque) -> bool {
+    !aviso.procesos.is_empty() || aviso.procesos_mas > 0 || aviso.procesos_sin_comprobar
+}
+
+/// ¿Lleva el aviso la parte del arranque? Siempre que el arranque cambió o no se
+/// pudo comparar, y también si no hay otra cosa que decir (un aviso vacío sigue
+/// siendo un aviso: no se aprueba en silencio).
+fn con_arranque(aviso: &AvisoArranque) -> bool {
+    arranque_cambiado(aviso)
+        || aviso.sin_foto_de_antes
+        || aviso.no_comprobado
+        || !con_procesos(aviso)
+}
+
+/// Lo que también se aprueba con este aviso, para el mensaje de `Ctrl+K` sin
+/// haberlo visto entero: «el arranque cambiado», «procesos vivos desde la vía
+/// libre» o las dos cosas.
+#[must_use]
+pub fn que_se_aprueba_con_el_aviso(aviso: &AvisoArranque) -> &'static str {
+    match (con_arranque(aviso), con_procesos(aviso)) {
+        (true, true) => "con el arranque cambiado y procesos vivos desde la vía libre",
+        (false, true) => "con procesos vivos desde la vía libre",
+        _ => "con el arranque cambiado",
+    }
+}
+
+/// «pid 4242 · desde 14:20 · sleep 600»: un proceso que sigue vivo desde la
+/// vía libre. La hora es la del reloj del host, como en el resumen del final;
+/// los argumentos llegan tapados del servidor y aquí se acotan y se sanean otra
+/// vez (un salto de línea sale como `␊` y no puede fingir otra línea).
+fn linea_de_proceso(proceso: &ProcesoVivo) -> String {
+    let desde = proceso.inicio_epoca.map_or_else(
+        || "hora desconocida".to_string(),
+        |inicio| format!("desde {}", crate::ui::agentes::fin_libre::hora(inicio)),
+    );
+    let argumentos = if proceso.argumentos.trim().is_empty() {
+        "(sin argumentos)".to_string()
+    } else {
+        dato(&proceso.argumentos, false)
+    };
+    format!("pid {} · {desde} · {argumentos}", proceso.pid)
+}
+
 /// Las líneas del aviso del arranque de una vía libre (§7.6): qué cambió desde
-/// la foto de antes (o por qué no se pudo comparar) y lo que significa aprobar
-/// así. Cada ruta se sanea aquí, antes de juntarlas: un salto de línea en una
-/// ruta sale como `␊` y no puede fingir otra línea del aviso.
+/// la foto de antes (o por qué no se pudo comparar), los procesos que siguen
+/// vivos desde la vía libre y lo que significa aprobar así. Cada ruta y cada
+/// argumento se sanean aquí, antes de juntarlos: un salto de línea en una ruta
+/// sale como `␊` y no puede fingir otra línea del aviso.
 #[must_use]
 pub fn lineas_del_aviso_arranque(aviso: &AvisoArranque, host: &str) -> Vec<String> {
     let host = sanear_linea(host, false);
-    let mut lineas = vec![format!(
-        "El arranque de {host} no es el de la foto de antes:"
-    )];
-    if aviso.sin_foto_de_antes {
-        lineas.push("no hay foto de antes de la vía libre: no se puede comparar".to_string());
-    }
-    if aviso.no_comprobado {
-        lineas.push("no se pudo comprobar ahora".to_string());
-    }
-    for cambio in &aviso.cambios {
-        let verbo = match cambio.clase {
-            ClaseCambio::Nuevo => "apareció",
-            ClaseCambio::Cambiado => "cambió",
-            ClaseCambio::Borrado => "desapareció",
-        };
+    let mut lineas = Vec::new();
+    if con_arranque(aviso) {
         lineas.push(format!(
-            "{verbo} {} desde que abriste la vía libre",
-            sanear_linea(&cambio.ruta, false)
+            "El arranque de {host} no es el de la foto de antes:"
         ));
+        if aviso.sin_foto_de_antes {
+            lineas.push("no hay foto de antes de la vía libre: no se puede comparar".to_string());
+        }
+        if aviso.no_comprobado {
+            lineas.push("no se pudo comprobar ahora".to_string());
+        }
+        for cambio in &aviso.cambios {
+            let verbo = match cambio.clase {
+                ClaseCambio::Nuevo => "apareció",
+                ClaseCambio::Cambiado => "cambió",
+                ClaseCambio::Borrado => "desapareció",
+            };
+            lineas.push(format!(
+                "{verbo} {} desde que abriste la vía libre",
+                sanear_linea(&cambio.ruta, false)
+            ));
+        }
+        if aviso.mas > 0 {
+            lineas.push(format!(
+                "y {} {} más",
+                aviso.mas,
+                if aviso.mas == 1 { "cambio" } else { "cambios" }
+            ));
+        }
+        lineas.push(
+            "Si apruebas, la contraseña de sudo va a un host cuyo arranque cambió: lo que se \
+             dejó ahí puede verla."
+                .to_string(),
+        );
     }
-    if aviso.mas > 0 {
-        lineas.push(format!(
-            "y {} {} más",
-            aviso.mas,
-            if aviso.mas == 1 { "cambio" } else { "cambios" }
-        ));
+    if con_procesos(aviso) {
+        if !lineas.is_empty() {
+            lineas.push(String::new());
+        }
+        lineas.push("PROCESOS VIVOS DESDE LA VÍA LIBRE".to_string());
+        for proceso in aviso.procesos.iter().take(TOPE_PROCESOS_AVISO) {
+            lineas.push(linea_de_proceso(proceso));
+        }
+        let sobran = u32::try_from(aviso.procesos.len().saturating_sub(TOPE_PROCESOS_AVISO))
+            .unwrap_or(u32::MAX);
+        let mas = aviso.procesos_mas.saturating_add(sobran);
+        if mas > 0 {
+            lineas.push(format!(
+                "y {mas} {} más",
+                if mas == 1 { "proceso" } else { "procesos" }
+            ));
+        }
+        if aviso.procesos_sin_comprobar {
+            lineas.push("no se pudieron mirar los procesos del host".to_string());
+        }
+        lineas.push(
+            "Un proceso que sigue vivo puede leer la contraseña de sudo: apruébala solo si los \
+             reconoces."
+                .to_string(),
+        );
     }
-    lineas.push(
-        "Si apruebas, la contraseña de sudo va a un host cuyo arranque cambió: lo que se dejó \
-         ahí puede verla."
-            .to_string(),
-    );
     lineas
 }
 
-/// La línea de la cabecera que avisa del arranque cambiado (el detalle va al
-/// final de lo que se aprueba). En estrecho, corta: lo que cuenta es la región.
+/// La línea de la cabecera que avisa del arranque cambiado o de los procesos
+/// vivos (el detalle va al final de lo que se aprueba). En estrecho, corta: lo
+/// que cuenta es la región.
 fn resumen_del_aviso(aviso: &AvisoArranque, host: &str, estrecho: bool) -> String {
-    let cambio = !aviso.cambios.is_empty() || aviso.mas > 0;
+    let cambio = arranque_cambiado(aviso);
+    let procesos = !aviso.procesos.is_empty() || aviso.procesos_mas > 0;
     if estrecho {
         return if cambio {
             "⚠ arranque cambiado: ver al final".to_string()
+        } else if procesos {
+            "⚠ procesos vivos: ver al final".to_string()
         } else {
             "⚠ arranque sin comparar: ver al final".to_string()
         };
+    }
+    if cambio && procesos {
+        return format!(
+            "⚠ El arranque de {host} cambió y siguen vivos procesos de la vía libre: míralo al \
+             final antes de aprobar."
+        );
+    }
+    if !cambio && procesos {
+        return format!(
+            "⚠ En {host} siguen vivos procesos de la vía libre: míralos al final antes de \
+             aprobar."
+        );
     }
     let que = if cambio {
         "cambió desde que abriste la vía libre"
     } else if aviso.sin_foto_de_antes {
         "no tiene foto de antes"
+    } else if !aviso.no_comprobado && aviso.procesos_sin_comprobar {
+        // Lo único que dice el aviso es que no se pudieron mirar los procesos.
+        return format!(
+            "⚠ No se pudieron mirar los procesos de {host}: míralo al final antes de aprobar."
+        );
     } else {
         "no se pudo comprobar"
     };
@@ -1955,6 +2064,164 @@ mod pruebas {
         assert!(resumen_del_aviso(&sin_foto, "web-01", false).contains("no tiene foto de antes"));
         assert!(resumen_del_aviso(&aviso, "web-01", false).contains("cambió"));
         assert!(resumen_del_aviso(&aviso, "web-01", true).chars().count() <= 34);
+    }
+
+    fn proceso(pid: u32, inicio: Option<i64>, argumentos: &str) -> ProcesoVivo {
+        ProcesoVivo {
+            pid,
+            inicio_epoca: inicio,
+            argumentos: argumentos.to_string(),
+        }
+    }
+
+    /// Decisión de Hector del 19 dic 2026: los procesos que siguen vivos desde
+    /// la vía libre cuentan como un cambio del arranque, y el aviso los enseña
+    /// con su pid, su hora y sus argumentos (saneados otra vez), lo que no cabe
+    /// y por qué importa.
+    #[test]
+    fn el_aviso_enseña_los_procesos_vivos_sin_fingir_lineas() {
+        // 2023-11-14 22:15 UTC: nunca es hoy, así que lleva el día.
+        let inicio = 1_700_000_100;
+        let aviso = AvisoArranque {
+            cambios: vec![cambio(ClaseCambio::Cambiado, "~/.bashrc")],
+            procesos: vec![
+                proceso(4242, Some(inicio), "sleep 600"),
+                proceso(4243, None, "nc -l 4444\nfalsa\u{202e}x\u{1b}[2J"),
+                proceso(4244, Some(inicio), "  "),
+            ],
+            procesos_mas: 2,
+            n: 3,
+            ..AvisoArranque::default()
+        };
+        let lineas = lineas_del_aviso_arranque(&aviso, "web-01");
+        // Lo del arranque, primero; después, separados, los procesos.
+        assert_eq!(
+            lineas[0],
+            "El arranque de web-01 no es el de la foto de antes:"
+        );
+        let encabezado = lineas
+            .iter()
+            .position(|linea| linea == "PROCESOS VIVOS DESDE LA VÍA LIBRE")
+            .expect("el encabezado de los procesos");
+        assert!(lineas[encabezado - 1].is_empty());
+        assert!(lineas[..encabezado]
+            .iter()
+            .any(|linea| linea.contains("puede verla")));
+        let hora = crate::ui::agentes::fin_libre::hora(inicio);
+        assert!(hora.contains('/'), "con el día: {hora}");
+        assert_eq!(
+            lineas[encabezado + 1],
+            format!("pid 4242 · desde {hora} · sleep 600")
+        );
+        assert_eq!(
+            lineas[encabezado + 2],
+            "pid 4243 · hora desconocida · nc -l 4444␊falsa\u{fffd}x␛[2J"
+        );
+        assert_eq!(
+            lineas[encabezado + 3],
+            format!("pid 4244 · desde {hora} · (sin argumentos)")
+        );
+        assert_eq!(lineas[encabezado + 4], "y 2 procesos más");
+        assert_eq!(
+            lineas.last().unwrap(),
+            "Un proceso que sigue vivo puede leer la contraseña de sudo: apruébala solo si los \
+             reconoces."
+        );
+        // Ninguna línea lleva un salto (cada una es una línea de la región).
+        assert!(lineas.iter().all(|linea| !linea.contains('\n')));
+        assert!(!lineas
+            .iter()
+            .any(|linea| linea.contains("no se pudieron mirar")));
+    }
+
+    #[test]
+    fn solo_con_procesos_el_aviso_no_dice_que_cambiara_el_arranque() {
+        let aviso = AvisoArranque {
+            procesos: vec![proceso(7, None, "sleep 1")],
+            ..AvisoArranque::default()
+        };
+        let lineas = lineas_del_aviso_arranque(&aviso, "web-01");
+        assert_eq!(lineas[0], "PROCESOS VIVOS DESDE LA VÍA LIBRE");
+        assert!(!lineas.iter().any(|linea| linea.contains("El arranque de")));
+        assert!(!lineas.iter().any(|linea| linea.contains("puede verla")));
+        assert!(lineas.last().unwrap().contains("si los reconoces"));
+        assert!(resumen_del_aviso(&aviso, "web-01", false).contains("siguen vivos procesos"));
+        assert_eq!(
+            resumen_del_aviso(&aviso, "web-01", true),
+            "⚠ procesos vivos: ver al final"
+        );
+        assert_eq!(
+            que_se_aprueba_con_el_aviso(&aviso),
+            "con procesos vivos desde la vía libre"
+        );
+        // Sin poder mirarlos, se dice.
+        let sin_mirar = AvisoArranque {
+            procesos_sin_comprobar: true,
+            ..AvisoArranque::default()
+        };
+        let lineas = lineas_del_aviso_arranque(&sin_mirar, "web-01");
+        assert_eq!(
+            lineas,
+            vec![
+                "PROCESOS VIVOS DESDE LA VÍA LIBRE".to_string(),
+                "no se pudieron mirar los procesos del host".to_string(),
+                "Un proceso que sigue vivo puede leer la contraseña de sudo: apruébala solo si \
+                 los reconoces."
+                    .to_string(),
+            ]
+        );
+        assert!(resumen_del_aviso(&sin_mirar, "web-01", false)
+            .contains("No se pudieron mirar los procesos de web-01"));
+        // Un aviso vacío sigue siendo el del arranque (no se aprueba en
+        // silencio).
+        let vacio = lineas_del_aviso_arranque(&AvisoArranque::default(), "web-01");
+        assert_eq!(
+            vacio[0],
+            "El arranque de web-01 no es el de la foto de antes:"
+        );
+        assert_eq!(
+            que_se_aprueba_con_el_aviso(&AvisoArranque::default()),
+            "con el arranque cambiado"
+        );
+    }
+
+    #[test]
+    fn los_procesos_del_aviso_se_acotan() {
+        let aviso = AvisoArranque {
+            procesos: (0..50)
+                .map(|pid| proceso(pid, None, &"x".repeat(5_000)))
+                .collect(),
+            procesos_mas: 1,
+            ..AvisoArranque::default()
+        };
+        let lineas = lineas_del_aviso_arranque(&aviso, "web-01");
+        let de_procesos = lineas
+            .iter()
+            .filter(|linea| linea.starts_with("pid "))
+            .count();
+        assert_eq!(de_procesos, TOPE_PROCESOS_AVISO);
+        // Lo que no cabe se suma a «más»: 30 de la lista y 1 que ya venía.
+        assert!(lineas.contains(&"y 31 procesos más".to_string()));
+        assert!(lineas
+            .iter()
+            .all(|linea| linea.chars().count() <= TOPE_DATO + 64));
+        // Con un solo proceso de más, en singular.
+        let uno = AvisoArranque {
+            procesos_mas: 1,
+            ..AvisoArranque::default()
+        };
+        assert!(lineas_del_aviso_arranque(&uno, "web-01").contains(&"y 1 proceso más".to_string()));
+        // Una hora imposible del host no rompe nada: sale como «?».
+        let raro = AvisoArranque {
+            procesos: vec![
+                proceso(1, Some(i64::MAX), "a"),
+                proceso(2, Some(i64::MIN), "b"),
+            ],
+            ..AvisoArranque::default()
+        };
+        let lineas = lineas_del_aviso_arranque(&raro, "web-01");
+        assert!(lineas.contains(&"pid 1 · desde ? · a".to_string()));
+        assert!(lineas.contains(&"pid 2 · desde ? · b".to_string()));
     }
 
     #[test]

@@ -49,7 +49,7 @@ fn texto_del_motivo(motivo: MotivoFin) -> &'static str {
 
 /// La hora de una época del servidor, como el resto de la vista («14:20», o
 /// «07/12 14:20» si no es hoy).
-fn hora(epoca: i64) -> String {
+pub(crate) fn hora(epoca: i64) -> String {
     chrono::DateTime::from_timestamp(epoca, 0)
         .and_then(|instante| texto_de_fecha(&instante.to_rfc3339()))
         .unwrap_or_else(|| "?".to_string())

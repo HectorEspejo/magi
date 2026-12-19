@@ -37,22 +37,33 @@
 //! acabe la ventana»), con la contraseña en `Zeroizing` en la memoria del
 //! servidor. La contraseña solo sale de este módulo dentro de un [`PaseSudo`],
 //! que solo crea [`preparar_sudo`] después de comparar el arranque del host
-//! (grupos A y B de la foto) con la base: si cambió, o no hay base, no sale.
+//! (grupos A y B de la foto, y los procesos vivos) con la base: si cambió, o
+//! no hay base, no sale.
 //! Se suelta con `s`, con `X`, al acabar la vía, si el host la rechaza, si
 //! cambia el arranque, si se pierde el bloqueo y al apagar (y con un reinicio
 //! se pierde). Un cierre la lee justo antes de usarla: tras una `X` o una `s`
 //! ya no está.
 //!
 //! Cada host tiene un cerrojo de sudo: toda ejecución libre lo tiene de
-//! lectura mientras corre ([`turno_libre`]) y lo que usa la contraseña, de
-//! escritura, desde antes de la foto rápida hasta que acaba la orden (el
-//! [`PaseSudo`], la [`GuardaSudo`] y la foto E de después de un cierre): nada
-//! libre cambia el arranque entre la comparación y la contraseña. Fuera de la
-//! vía abierta (al aprobar con la vía suspendida tras correr algo libre,
-//! cerrándose o acabada «sin comprobar»), la contraseña tampoco sale sin
-//! comparar el arranque con la foto de antes de esa vía
-//! ([`comprobar_fuera_de_via`]), y Servicios la retiene
-//! ([`contrasena_retenida`]).
+//! lectura mientras corre ([`turno_libre`]), y también las órdenes de lectura
+//! de un host con vía libre, que corren con su bloqueo
+//! ([`lectura_con_bloqueo`]); lo que usa la contraseña, de escritura, desde
+//! antes de la foto rápida hasta que acaba la orden (el [`PaseSudo`], la
+//! [`GuardaSudo`] y la foto E de después de un cierre): nada libre cambia el
+//! arranque entre la comparación y la contraseña. Fuera de la vía abierta (al
+//! aprobar con la vía suspendida tras correr algo libre, cerrándose o acabada
+//! «sin comprobar»), la contraseña tampoco sale sin comparar el arranque con la
+//! foto de antes de esa vía ([`comprobar_fuera_de_via`]), y Servicios la
+//! retiene ([`contrasena_retenida`]).
+//!
+//! Lo que corre ya no es lo único: un proceso que una orden libre dejó vivo
+//! (`nohup`, `setsid`) es del mismo uid y puede leer la contraseña de un `exec`
+//! por `/proc/<pid>/fd`. Por eso la foto rápida de antes de la contraseña lleva
+//! también los procesos (F) desde el inicio de la vía libre, y los que la
+//! persona no ha visto cuentan como un cambio del arranque: la petición vuelve a
+//! pendiente con la lista en el aviso (decisión de Hector del 19 dic 2026). En
+//! el cierre, con algún proceso vivo de la vía, la foto E de después va sin la
+//! contraseña (`sudo -n`).
 //!
 //! # Cierre
 //!
@@ -94,7 +105,7 @@ use tracing::warn;
 
 use crate::agentes::foto::{
     self, Calculadora, Comparacion, DatosResumen, EstadoGrupo, EstadoGuardado, Foto, FotoGuardada,
-    Grupo, Grupos, Procesos, ResultadoCierre,
+    Grupo, Grupos, Procesos, ProcesosVistos, ResultadoCierre,
 };
 use crate::agentes::herramientas::{CausaError, ErrorPuerta};
 use crate::agentes::modos;
@@ -379,7 +390,14 @@ struct HostLibre {
     /// A y B aceptados: al principio, los de la foto de antes; después, la
     /// última foto rápida que salió igual (o la que vio la persona).
     base_arranque: Option<Arc<Foto>>,
-    /// Desde cuándo cuentan los procesos (época del host).
+    /// Los procesos vivos de la vía libre que ya vio y aprobó la persona (con
+    /// la base): antes de mandar la contraseña, los demás son un cambio
+    /// (decisión de Hector del 19 dic 2026). Se mueven con `base_arranque`.
+    procesos_aceptados: ProcesosVistos,
+    /// Desde cuándo cuentan los procesos (época del host): la de la foto de
+    /// antes (la de la primera acción) menos [`MARGEN_PROCESOS`]. No se mueve
+    /// cuando la base pasa a ser otra foto: los procesos de la foto rápida
+    /// antes de la contraseña y los del cierre cuentan desde aquí.
     procesos_desde: Option<i64>,
     /// Ordena las fotos de un host (dos primeras acciones a la vez no toman
     /// dos fotos de antes).
@@ -413,6 +431,7 @@ impl HostLibre {
             foto_e: None,
             foto_e_intentada: false,
             base_arranque: None,
+            procesos_aceptados: ProcesosVistos::default(),
             procesos_desde: None,
             cerrojo_foto: Arc::new(tokio::sync::Mutex::new(())),
             sudo: PermisoSudo::PidePermiso,
@@ -724,6 +743,8 @@ struct Reintentable {
     /// El arranque aceptado al acabar la vía: la contraseña no sale hacia el
     /// host sin compararlo mientras quede esto (hallazgos 1 y 24).
     base_arranque: Option<Arc<Foto>>,
+    /// Los procesos que la persona ya había visto y aprobado con esa base.
+    procesos_aceptados: ProcesosVistos,
     procesos_desde: Option<i64>,
     recuentos: RecuentosLibre,
     sudo_ventana: bool,
@@ -2095,15 +2116,27 @@ impl std::fmt::Debug for TurnoLibre {
     }
 }
 
+/// Lo que enseña un aviso del arranque y, por tanto, lo que vio la persona si
+/// aprueba con él a la vista: la foto rápida (A y B) y los procesos vivos de la
+/// vía libre que había entonces. Viaja con la petición y, al aprobar, se compara
+/// contra ella en vez de contra la base; si no cambió nada más, pasa a ser la
+/// base (por la vía abierta).
+#[derive(Debug, Clone)]
+pub struct ArranqueVisto {
+    pub foto: Arc<Foto>,
+    pub procesos: ProcesosVistos,
+}
+
 /// El arranque del host cambió desde la base (la foto de antes, o la que vio la
-/// persona al aprobar con el aviso): la contraseña no se manda, la petición
-/// vuelve a pendiente con `aviso` y el permiso del host, a «pide permiso».
-/// `foto_vista` es la foto rápida que se acaba de tomar: si la persona aprueba
-/// con el aviso a la vista y no cambió nada más, esa foto pasa a ser la base.
+/// persona al aprobar con el aviso), o hay procesos vivos de la vía libre que
+/// la persona no ha visto (decisión de Hector del 19 dic 2026): la contraseña
+/// no se manda, la petición vuelve a pendiente con `aviso` y el permiso del
+/// host, a «pide permiso». `visto` es lo que enseña ese aviso (la foto rápida
+/// que se acaba de tomar y sus procesos).
 #[derive(Debug, Clone)]
 pub struct ArranqueCambiado {
     pub aviso: AvisoArranque,
-    pub foto_vista: Arc<Foto>,
+    pub visto: ArranqueVisto,
 }
 
 /// Por qué [`preparar_sudo`] no da un [`PaseSudo`].
@@ -2123,14 +2156,44 @@ pub struct PeticionSudo {
     pub necesidad: NecesidadSudo,
     /// La contraseña que dio la persona al aprobar, si la dio.
     pub clave_nueva: Option<Secreto>,
-    /// La foto rápida que vio la persona en el aviso del arranque, si aprobó
-    /// con él a la vista: se compara contra ella en vez de contra la base.
-    pub foto_vista: Option<Arc<Foto>>,
+    /// Lo que vio la persona en el aviso del arranque (la foto rápida y los
+    /// procesos), si aprobó con él a la vista: se compara contra ello en vez
+    /// de contra la base.
+    pub visto: Option<ArranqueVisto>,
     /// La persona aprobó «hasta que acabe la ventana».
     pub hasta_fin: bool,
     /// Lo más que se espera al cerrojo de sudo del host (lo tienen las
     /// ejecuciones libres que corren en él) antes de dar `Ocupado`.
     pub espera: Duration,
+}
+
+/// Antes de mandar una contraseña de sudo: ¿sigue el arranque (A y B) como la
+/// referencia y no hay procesos vivos de la vía libre que la persona no haya
+/// visto (decisión de Hector del 19 dic 2026)? Si no, el aviso lleva los
+/// cambios de A y B, como hasta ahora, y los procesos nuevos.
+fn arranque_sin_cambios(
+    referencia: Option<&Foto>,
+    vistos: &ProcesosVistos,
+    rapida: &Foto,
+    procesos: Option<&Procesos>,
+) -> Result<(), AvisoArranque> {
+    let nuevos = foto::procesos_nuevos(vistos, procesos);
+    match arranque_igual(referencia, rapida) {
+        Ok(()) if !nuevos.hay() => Ok(()),
+        Ok(()) => Err(foto::con_procesos(AvisoArranque::default(), &nuevos)),
+        Err(aviso) => Err(foto::con_procesos(aviso, &nuevos)),
+    }
+}
+
+/// Lo que se pide a la foto rápida antes de una contraseña: A y B y, si se
+/// sabe desde cuándo cuentan, los procesos (F). Sin inicio, sin F: los procesos
+/// quedan «sin comprobar» (un cambio hasta que la persona lo vea).
+fn grupos_antes_de_la_clave(procesos_desde: Option<i64>) -> Grupos {
+    if procesos_desde.is_some() {
+        Grupos::ARRANQUE.con_procesos()
+    } else {
+        Grupos::ARRANQUE
+    }
 }
 
 /// ¿Sigue el arranque (A y B) como la referencia? Sin referencia, o con algún
@@ -2311,7 +2374,7 @@ fn lista_y(nombres: &[String]) -> String {
 }
 
 /// La clase de un host al preparar la vía libre y lo que dice su fila (informe
-/// §7.4, con la decisión de Hector del 18 dic de 2026). En este orden:
+/// §7.4, con la decisión de Hector del 19 dic de 2026). En este orden:
 ///
 /// 1. ✕ con verificaciones previas: queda *con aprobación*, sin casilla (aunque
 ///    no responda: no hace falta prepararlo);
@@ -2322,9 +2385,12 @@ fn lista_y(nombres: &[String]) -> String {
 /// 5. rojo sin bloqueo y con sudo sin contraseña (NOPASSWD, también el que
 ///    necesita una terminal) o sin saber si la pide (no respondió a tiempo, o
 ///    respondió algo que no se entiende: ante la duda, hacia el rojo);
-/// 6. **amarillo con bloqueo y sudo sin contraseña**, con su aviso: el bloqueo
-///    frena sudo en las órdenes, no lo que una orden deje en el arranque del
-///    shell (`~/.bashrc`, `~/.ssh/rc`), que corre antes que `setpriv`;
+/// 6. **rojo también con bloqueo y sudo que puede ir sin contraseña** (lo
+///    mismo que en 5): sin marcar y suspendido hasta que alguien lo acepte con
+///    el aviso a la vista. Con NOPASSWD, una orden libre llega a root pese al
+///    bloqueo (`systemd-run --user … sudo -n`, un `tmux` o un `screen` ya
+///    arrancados: sus procesos no heredan *no new privileges*). Sustituye al
+///    amarillo marcado de la decisión del 18 dic;
 /// 7. amarillo sin bloqueo (sudo pide contraseña, no deja o no hay);
 /// 8. ✓ el resto: con bloqueo y sin sudo sin contraseña.
 ///
@@ -2411,22 +2477,26 @@ pub fn clasificar_preparacion(
         };
         (ClasePreparado::Rojo, texto.to_string())
     } else if bloqueado && sudo.quiza_sin_clave() {
-        let sudo_texto = match sudo {
-            SudoPreparado::Plazo => "sudo no respondió a tiempo (puede que no pida contraseña)",
-            SudoPreparado::Desconocido => {
-                "sudo respondió algo que MAGI no entiende (puede que no pida contraseña)"
-            }
-            SudoPreparado::NecesitaTty => "sudo sin contraseña con una terminal (requiretty)",
-            _ => "sudo sin contraseña",
-        };
-        (
-            ClasePreparado::Amarillo,
-            format!(
-                "sudo bloqueado ({}) · {sudo_texto}: el bloqueo frena sudo en las órdenes, no lo \
-                 que deje en el arranque",
-                texto_bloqueo(bloqueo)
+        let bloqueo = texto_bloqueo(bloqueo);
+        let texto = match sudo {
+            SudoPreparado::NecesitaTty => format!(
+                "sudo bloqueado ({bloqueo}) · sudo sin contraseña con una terminal (requiretty): \
+                 con sudo sin contraseña, la vía libre puede ser root"
             ),
-        )
+            SudoPreparado::Plazo => format!(
+                "sudo bloqueado ({bloqueo}) · sudo no respondió a tiempo (puede que no pida \
+                 contraseña): con sudo sin contraseña, la vía libre puede ser root"
+            ),
+            SudoPreparado::Desconocido => format!(
+                "sudo bloqueado ({bloqueo}) · sudo respondió algo que MAGI no entiende (puede que \
+                 no pida contraseña): con sudo sin contraseña, la vía libre puede ser root"
+            ),
+            _ => format!(
+                "sudo bloqueado ({bloqueo}), pero con sudo sin contraseña, la vía libre puede ser \
+                 root"
+            ),
+        };
+        (ClasePreparado::Rojo, texto)
     } else if !bloqueado {
         let texto = match sudo {
             SudoPreparado::NoPermitido => "sin bloqueo de sudo, pero sudo no deja a este usuario",
@@ -2693,9 +2763,11 @@ pub(super) async fn antes_de_actuar(
 /// con contraseña, el cerrojo de sudo del host de escritura (con `espera`: si
 /// algo libre corre en el host más que eso, `Ocupado` y no sale nada); la foto
 /// de antes si falta; si hace falta contraseña, la foto rápida del arranque (A y
-/// B) comparada con la base (o con `foto_vista`): si cambió, o no hay base,
-/// [`SinPase::Arranque`] (se suelta la contraseña guardada y el permiso vuelve a
-/// «pide permiso»); si no, esa foto pasa a ser la base; la foto E si falta (con
+/// B, y los procesos vivos que empezaron durante la vía libre) comparada con la
+/// base y los procesos ya aceptados (o con lo que vio la persona, `visto`): si
+/// cambió, hay procesos que no se vieron, o no hay base, [`SinPase::Arranque`]
+/// (se suelta la contraseña guardada y el permiso vuelve a «pide permiso»); si
+/// no, esa foto y sus procesos pasan a ser la base; la foto E si falta (con
 /// la contraseña, o sin ella con NOPASSWD; si falla, la acción corre igual; si
 /// sudo rechaza la contraseña, no se manda otra vez y, si era la guardada, se
 /// olvida); con `hasta_fin`, guarda el permiso (y la contraseña). Sin contraseña
@@ -2709,13 +2781,14 @@ pub(super) async fn preparar_sudo(
     let PeticionSudo {
         necesidad,
         clave_nueva,
-        foto_vista,
+        visto,
         hasta_fin,
         espera,
     } = peticion;
     let con_clave = necesidad == NecesidadSudo::ConClave;
-    let (cerrojo_sudo, cerrojo_foto) = {
+    let (cerrojo_sudo, cerrojo_foto, marca) = {
         let mut estado_bloqueado = estado.lock().await;
+        let marca = marca_de_procesos_de_pruebas(&estado_bloqueado.rutas);
         let libres = &mut estado_bloqueado.libres_agentes;
         let cerrojo_foto = Arc::clone(
             &libres
@@ -2723,7 +2796,7 @@ pub(super) async fn preparar_sudo(
                 .map_err(SinPase::Error)?
                 .cerrojo_foto,
         );
-        (libres.cerrojo_sudo(libre.host_id), cerrojo_foto)
+        (libres.cerrojo_sudo(libre.host_id), cerrojo_foto, marca)
     };
     // Con contraseña, el cerrojo de sudo antes de nada (antes que el de fotos:
     // las ejecuciones libres lo toman en ese orden). Lo que corre por la vía
@@ -2747,13 +2820,18 @@ pub(super) async fn preparar_sudo(
     // ella, la guardada se lee ya con el cerrojo: si otra orden la vio
     // rechazar, ya no está (hallazgo 22).
     let clave = if con_clave {
-        let (base, guardada) = {
+        let (base, aceptados, desde, guardada) = {
             let mut estado_bloqueado = estado.lock().await;
             let host = estado_bloqueado
                 .libres_agentes
                 .host_para_actuar(libre)
                 .map_err(SinPase::Error)?;
-            (host.base_arranque.clone(), host.clave())
+            (
+                host.base_arranque.clone(),
+                host.procesos_aceptados.clone(),
+                host.procesos_desde,
+                host.clave(),
+            )
         };
         let Some(clave) = clave_nueva.clone().or(guardada) else {
             return Err(SinPase::Error(ErrorPuerta::nuevo(
@@ -2762,8 +2840,15 @@ pub(super) async fn preparar_sudo(
                  pedirlo para que la persona lo apruebe con la contraseña.",
             )));
         };
-        let rapida = match puerta_exec::tomar_foto(estado, destino, Grupos::ARRANQUE, None).await {
-            Ok((rapida, _)) => rapida,
+        // La foto rápida: A y B y los procesos vivos que empezaron durante la
+        // vía libre (desde su primera acción; decisión de Hector del 19 dic).
+        let tomada =
+            puerta_exec::tomar_foto(estado, destino, grupos_antes_de_la_clave(desde), desde).await;
+        let (rapida, procesos) = match tomada {
+            Ok((rapida, procesos)) => (
+                rapida,
+                filtrar_procesos_de_pruebas(marca.as_deref(), desde, procesos),
+            ),
             Err(error) => {
                 // Sin comprobar el arranque, la contraseña no sale.
                 let mut estado_bloqueado = estado.lock().await;
@@ -2778,14 +2863,19 @@ pub(super) async fn preparar_sudo(
                 )));
             }
         };
-        let referencia = foto_vista.or(base);
-        let igual = arranque_igual(referencia.as_deref(), &rapida);
+        let (referencia, vistos) = match &visto {
+            Some(visto) => (Some(Arc::clone(&visto.foto)), visto.procesos.clone()),
+            None => (base, aceptados),
+        };
+        let igual =
+            arranque_sin_cambios(referencia.as_deref(), &vistos, &rapida, procesos.as_ref());
         let mut estado_bloqueado = estado.lock().await;
         let libres = &mut estado_bloqueado.libres_agentes;
         match igual {
             Ok(()) => {
                 if let Ok(host) = libres.host_para_actuar(libre) {
                     host.base_arranque = Some(Arc::new(rapida));
+                    host.procesos_aceptados = ProcesosVistos::de(procesos.as_ref());
                 }
             }
             Err(aviso) => {
@@ -2795,7 +2885,10 @@ pub(super) async fn preparar_sudo(
                 libres.marcar();
                 return Err(SinPase::Arranque(ArranqueCambiado {
                     aviso,
-                    foto_vista: Arc::new(rapida),
+                    visto: ArranqueVisto {
+                        foto: Arc::new(rapida),
+                        procesos: ProcesosVistos::de(procesos.as_ref()),
+                    },
                 }));
             }
         }
@@ -2909,30 +3002,66 @@ pub(super) async fn turno_libre(
 }
 
 /// Para una orden de lectura en un host con vía libre (decisión de Hector del
-/// 19 dic 2026): el bloqueo con el que debe correr y el turno de lectura del
-/// cerrojo de sudo del host, que quien lo recibe conserva hasta que acaba su
-/// `exec`. `None`: el host no tiene vía libre con bloqueo y la lectura va como
-/// siempre. `Err`: el cerrojo no llegó a tiempo (`ocupado`).
-// CONTRATO-S2-DEC: lo completa la pista V; lo usa `puerta_herramientas` (pista L).
-#[allow(dead_code)]
+/// 19 dic 2026: `docker info` ejecuta los plugins de `~/.docker/cli-plugins`,
+/// que una orden libre puede dejar ahí): el bloqueo con el que debe correr y el
+/// turno de lectura del cerrojo de sudo del host, que quien lo recibe conserva
+/// hasta que acaba su `exec` (nada lee mientras se usa la contraseña, y la
+/// contraseña espera a que acabe lo que lee). «Con vía libre» es cualquier vía
+/// que tenga el host preparado con un bloqueo, abierta, suspendida o
+/// cerrándose ([`Libres::bloqueo_de_lectura`]).
+///
+/// - `Ok(None)`: el host no tiene vía libre con bloqueo (sin vía, sin preparar
+///   o preparada sin él) y la lectura va como siempre.
+/// - `Ok(Some((bloqueo, turno)))`: la lectura corre con ese bloqueo.
+/// - `Err`: el cerrojo no llegó a tiempo (`ocupado`, como [`turno_libre`]).
 pub(super) async fn lectura_con_bloqueo(
     estado: &Estado,
     host_id: i64,
     host: &str,
 ) -> Result<Option<(Bloqueo, TurnoLibre)>, ErrorPuerta> {
-    let _ = (estado, host_id, host);
-    Ok(None)
+    if estado
+        .lock()
+        .await
+        .libres_agentes
+        .bloqueo_de_lectura(host_id)
+        .is_none()
+    {
+        return Ok(None);
+    }
+    let turno = turno_libre(estado, host_id, host).await?;
+    // Con el turno, otra vez: la vía pudo acabar (o perder el bloqueo)
+    // mientras se esperaba.
+    let bloqueo = estado
+        .lock()
+        .await
+        .libres_agentes
+        .bloqueo_de_lectura(host_id);
+    Ok(bloqueo.map(|bloqueo| (bloqueo, turno)))
+}
+
+/// Lo que se compara antes de mandar la contraseña de sudo a un host por un
+/// camino que no es su vía libre abierta, por cada vía libre del host que hizo
+/// algo ([`Libres::retencion`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Retenida {
+    /// La base del arranque (`None`: sin foto de antes).
+    base: Option<Arc<Foto>>,
+    /// Desde cuándo cuentan sus procesos (época del host).
+    procesos_desde: Option<i64>,
+    /// Los procesos que ya vio y aprobó la persona con esa base.
+    aceptados: ProcesosVistos,
 }
 
 impl Libres {
     /// Con qué comparar el arranque de un host antes de mandarle la contraseña
     /// de sudo por un camino que no es el de su vía abierta: la base (o `None`
-    /// si no hay foto de antes) de cada vía libre del host con actividad
-    /// (abierta, suspendida o sin preparar), de cada cierre suyo con actividad y
-    /// de cada «sin comprobar» suyo que aún se guarda. `None`: nada que comparar
-    /// (ninguna vía libre hizo nada en él).
-    fn retencion(&self, host_id: i64) -> Option<Vec<Option<Arc<Foto>>>> {
-        let mut bases: Vec<Option<Arc<Foto>>> = self
+    /// si no hay foto de antes), el inicio de los procesos y los procesos ya
+    /// vistos de cada vía libre del host con actividad (abierta, suspendida o
+    /// sin preparar), de cada cierre suyo con actividad y de cada «sin
+    /// comprobar» suyo que aún se guarda. `None`: nada que comparar (ninguna vía
+    /// libre hizo nada en él).
+    fn retencion(&self, host_id: i64) -> Option<Vec<Retenida>> {
+        let mut retenidas: Vec<Retenida> = self
             .vias
             .values()
             .filter_map(|via| via.hosts.get(&host_id))
@@ -2942,15 +3071,41 @@ impl Libres {
                     .filter_map(|cierre| cierre.via.hosts.get(&host_id)),
             )
             .filter(|host| host.actividad())
-            .map(|host| host.base_arranque.clone())
+            .map(|host| Retenida {
+                base: host.base_arranque.clone(),
+                procesos_desde: host.procesos_desde,
+                aceptados: host.procesos_aceptados.clone(),
+            })
             .collect();
-        bases.extend(
+        retenidas.extend(
             self.reintentables
                 .iter()
                 .filter(|((_, host), _)| *host == host_id)
-                .map(|(_, guardado)| guardado.base_arranque.clone()),
+                .map(|(_, guardado)| Retenida {
+                    base: guardado.base_arranque.clone(),
+                    procesos_desde: guardado.procesos_desde,
+                    aceptados: guardado.procesos_aceptados.clone(),
+                }),
         );
-        (!bases.is_empty()).then_some(bases)
+        (!retenidas.is_empty()).then_some(retenidas)
+    }
+
+    /// El bloqueo con el que corren las órdenes de lectura en el host
+    /// ([`lectura_con_bloqueo`]): el de su preparación, si tiene uno, en
+    /// cualquier vía libre (abierta o suspendida) o cierre en curso que lo
+    /// lleve. `None` sin vía libre, sin preparar o preparado sin bloqueo.
+    fn bloqueo_de_lectura(&self, host_id: i64) -> Option<Bloqueo> {
+        self.vias
+            .values()
+            .filter_map(|via| via.hosts.get(&host_id))
+            .chain(
+                self.cierres
+                    .values()
+                    .filter_map(|cierre| cierre.via.hosts.get(&host_id)),
+            )
+            .filter_map(|host| host.preparacion.as_ref())
+            .map(|preparacion| preparacion.bloqueo)
+            .find(|bloqueo| *bloqueo != Bloqueo::No)
     }
 }
 
@@ -2974,13 +3129,16 @@ pub fn contrasena_retenida(estado: &EstadoServidor, host_id: i64) -> Option<&'st
 /// host tiene algo que comparar ([`Libres::retencion`]), toma su cerrojo de
 /// sudo **de escritura** (con `espera`: lo que corre por la vía libre termina
 /// antes) y compara su arranque (A y B) con la foto de antes de cada una de
-/// esas vías, o con `foto_vista` si la persona aprobó con el aviso a la vista.
+/// esas vías, o con lo que vio la persona (`visto`) si aprobó con el aviso a la
+/// vista; y cuenta como cambio cualquier proceso vivo que empezó durante esas
+/// vías y la persona no ha visto (decisión de Hector del 19 dic 2026).
 ///
 /// - `Ok(None)`: nada que comparar; la contraseña va como siempre.
-/// - `Ok(Some(guarda))`: el arranque sigue igual; quien la recibe conserva la
-///   guarda hasta que acaba la orden que usa la contraseña.
-/// - `Err(SinPase::Arranque)`: cambió, o no hay foto de antes con la que
-///   compararlo; la petición sigue pendiente con el aviso.
+/// - `Ok(Some(guarda))`: el arranque sigue igual y no hay procesos nuevos;
+///   quien la recibe conserva la guarda hasta que acaba la orden que usa la
+///   contraseña.
+/// - `Err(SinPase::Arranque)`: cambió, hay procesos nuevos, o no hay foto de
+///   antes con la que compararlo; la petición sigue pendiente con el aviso.
 /// - `Err(SinPase::Error)`: no se pudo comprobar (`Ocupado` si algo sigue
 ///   corriendo por la vía libre en el host).
 ///
@@ -2989,7 +3147,7 @@ pub fn contrasena_retenida(estado: &EstadoServidor, host_id: i64) -> Option<&'st
 pub(super) async fn comprobar_fuera_de_via(
     estado: &Estado,
     destino: &DestinoLibre,
-    foto_vista: Option<Arc<Foto>>,
+    visto: Option<ArranqueVisto>,
     espera: Duration,
 ) -> Result<Option<GuardaSudo>, SinPase> {
     let host_id = destino.host.id;
@@ -3008,15 +3166,39 @@ pub(super) async fn comprobar_fuera_de_via(
         )));
     };
     // Con el cerrojo, otra vez: lo que había pudo acabar mientras tanto.
-    let bases = estado.lock().await.libres_agentes.retencion(host_id);
+    let (retenidas, marca) = {
+        let estado_bloqueado = estado.lock().await;
+        (
+            estado_bloqueado.libres_agentes.retencion(host_id),
+            marca_de_procesos_de_pruebas(&estado_bloqueado.rutas),
+        )
+    };
     let guarda = GuardaSudo {
         _escritura: escritura,
     };
-    let Some(bases) = bases else {
+    let Some(retenidas) = retenidas else {
         return Ok(Some(guarda));
     };
-    let rapida = match puerta_exec::tomar_foto(estado, destino, Grupos::ARRANQUE, None).await {
-        Ok((rapida, _)) => rapida,
+    // Los procesos cuentan desde la vía que empezó antes; si de alguna no se
+    // sabe, no se piden (quedan «sin comprobar»: un cambio hasta que se vea).
+    let desde = if retenidas
+        .iter()
+        .all(|retenida| retenida.procesos_desde.is_some())
+    {
+        retenidas
+            .iter()
+            .filter_map(|retenida| retenida.procesos_desde)
+            .min()
+    } else {
+        None
+    };
+    let tomada =
+        puerta_exec::tomar_foto(estado, destino, grupos_antes_de_la_clave(desde), desde).await;
+    let (rapida, procesos) = match tomada {
+        Ok((rapida, procesos)) => (
+            rapida,
+            filtrar_procesos_de_pruebas(marca.as_deref(), desde, procesos),
+        ),
         Err(error) => {
             return Err(SinPase::Error(ErrorPuerta::nuevo(
                 error.codigo,
@@ -3028,19 +3210,170 @@ pub(super) async fn comprobar_fuera_de_via(
             )));
         }
     };
-    let igual = match &foto_vista {
-        Some(vista) => arranque_igual(Some(vista), &rapida),
-        None => bases
-            .iter()
-            .try_for_each(|base| arranque_igual(base.as_deref(), &rapida)),
+    let igual = match &visto {
+        Some(visto) => arranque_sin_cambios(
+            Some(&visto.foto),
+            &visto.procesos,
+            &rapida,
+            procesos.as_ref(),
+        ),
+        None => {
+            let mut aceptados = ProcesosVistos::default();
+            for retenida in &retenidas {
+                aceptados.unir(&retenida.aceptados);
+            }
+            retenidas.iter().try_for_each(|retenida| {
+                arranque_sin_cambios(
+                    retenida.base.as_deref(),
+                    &aceptados,
+                    &rapida,
+                    procesos.as_ref(),
+                )
+            })
+        }
     };
     match igual {
         Ok(()) => Ok(Some(guarda)),
         Err(aviso) => Err(SinPase::Arranque(ArranqueCambiado {
             aviso,
-            foto_vista: Arc::new(rapida),
+            visto: ArranqueVisto {
+                foto: Arc::new(rapida),
+                procesos: ProcesosVistos::de(procesos.as_ref()),
+            },
         })),
     }
+}
+
+// ------------------------------------------------- procesos en las pruebas
+
+/// La variable del entorno que marca los procesos del «host» de una prueba
+/// ([`fijar_procesos_de_pruebas`]).
+#[doc(hidden)]
+pub const VARIABLE_PROCESOS_DE_PRUEBAS: &str = "MAGI_PRUEBAS_HOST";
+
+static HAY_PROCESOS_DE_PRUEBAS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static PROCESOS_DE_PRUEBAS: std::sync::LazyLock<MutexSincrono<HashMap<PathBuf, String>>> =
+    std::sync::LazyLock::new(|| MutexSincrono::new(HashMap::new()));
+
+/// Gancho de pruebas (`#[doc(hidden)]`): en las pruebas el «host» es la máquina
+/// que las corre, y sus procesos se mezclan con los de todo lo demás del mismo
+/// usuario (otras pruebas en paralelo, el escritorio). Con el gancho, los
+/// procesos de la vía libre (los de antes de la contraseña y los del cierre)
+/// son solo los que llevan `MAGI_PRUEBAS_HOST=<valor>` en su entorno: los que
+/// lanza el servidor SSH de prueba de ese banco, que se lo pone a todo. Los «y N
+/// más» del host no se pueden atribuir: con el gancho, lo que el host no llegó
+/// a mirar (con la máquina cargada, el tope o el plazo de F) se completa con los
+/// procesos marcados de esta máquina que empezaron desde el inicio, y el «y N
+/// más» no cuenta. Por servidor (por su carpeta de estado), como los demás
+/// ganchos; sin él (siempre, fuera de las pruebas), no se filtra nada. Como el
+/// de `RUTA_SISTEMA`, solo actúa en las compilaciones de depuración: en las de
+/// release la vía libre mira siempre todos los procesos.
+#[doc(hidden)]
+pub fn fijar_procesos_de_pruebas(rutas: &Rutas, valor: Option<&str>) {
+    if !cfg!(debug_assertions) {
+        return;
+    }
+    let mut ganchos = PROCESOS_DE_PRUEBAS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    match valor {
+        Some(valor) => {
+            ganchos.insert(rutas.estado.clone(), valor.to_string());
+            HAY_PROCESOS_DE_PRUEBAS.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        None => {
+            ganchos.remove(&rutas.estado);
+        }
+    }
+}
+
+/// La marca del gancho de [`fijar_procesos_de_pruebas`] para ese servidor
+/// (`VARIABLE=valor`), si la hay (fuera de las pruebas, nunca).
+fn marca_de_procesos_de_pruebas(rutas: &Rutas) -> Option<String> {
+    if !HAY_PROCESOS_DE_PRUEBAS.load(std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
+    PROCESOS_DE_PRUEBAS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&rutas.estado)
+        .map(|valor| format!("{VARIABLE_PROCESOS_DE_PRUEBAS}={valor}"))
+}
+
+/// Con la marca del gancho de pruebas, deja solo los procesos que la llevan en
+/// su entorno (`/proc/<pid>/environ` de la máquina de las pruebas); si el host
+/// dejó algunos sin mirar («y N más»), los completa con los marcados de esta
+/// máquina que empezaron en `desde` o después, y olvida el «y N más». Sin
+/// marca, los procesos tal cual.
+fn filtrar_procesos_de_pruebas(
+    marca: Option<&str>,
+    desde: Option<i64>,
+    procesos: Option<Procesos>,
+) -> Option<Procesos> {
+    let Some(marca) = marca else {
+        return procesos;
+    };
+    procesos.map(|mut procesos| {
+        procesos
+            .lista
+            .retain(|proceso| lleva_la_marca(proceso.pid, marca));
+        if let Some(desde) = desde.filter(|_| procesos.mas > 0) {
+            for proceso in procesos_marcados_desde(marca, desde) {
+                if !procesos.lista.iter().any(|visto| visto.pid == proceso.pid) {
+                    procesos.lista.push(proceso);
+                }
+            }
+        }
+        procesos.mas = 0;
+        procesos
+    })
+}
+
+/// ¿Lleva el proceso local `marca` (`VARIABLE=valor`) en su entorno?
+fn lleva_la_marca(pid: u32, marca: &str) -> bool {
+    fs::read(format!("/proc/{pid}/environ")).is_ok_and(|entorno| {
+        entorno
+            .split(|byte| *byte == 0)
+            .any(|variable| variable == marca.as_bytes())
+    })
+}
+
+/// Los procesos de esta máquina con `marca` en su entorno que empezaron en
+/// `desde` (época) o después, como los da la foto (`/proc/<pid>/stat`, con
+/// 100 ticks por segundo, los de Linux), 200 como mucho. Solo para el gancho
+/// de pruebas.
+fn procesos_marcados_desde(marca: &str, desde: i64) -> Vec<foto::Proceso> {
+    let arranque = fs::read_to_string("/proc/stat").ok().and_then(|texto| {
+        texto
+            .lines()
+            .find_map(|linea| linea.strip_prefix("btime ")?.trim().parse::<i64>().ok())
+    });
+    let (Some(arranque), Ok(entradas)) = (arranque, fs::read_dir("/proc")) else {
+        return Vec::new();
+    };
+    entradas
+        .flatten()
+        .filter_map(|entrada| entrada.file_name().to_str()?.parse::<u32>().ok())
+        .filter(|pid| lleva_la_marca(*pid, marca))
+        .filter_map(|pid| {
+            let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+            let (_, resto) = stat.rsplit_once(") ")?;
+            let ticks: i64 = resto.split_whitespace().nth(19)?.parse().ok()?;
+            let inicio_epoca = arranque + ticks / 100;
+            let orden = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+            let args = String::from_utf8_lossy(&orden)
+                .replace('\0', " ")
+                .trim_end()
+                .to_string();
+            (inicio_epoca >= desde).then_some(foto::Proceso {
+                pid,
+                inicio_epoca,
+                args,
+            })
+        })
+        .take(foto::MAX_PROCESOS)
+        .collect()
 }
 
 /// Anota lo que hizo una petición por la vía libre (recuentos, rutas, acciones,
@@ -3368,6 +3701,7 @@ struct DatosCierre {
     foto_antes: FotoAntes,
     foto_e: Option<Arc<Foto>>,
     base_arranque: Option<Arc<Foto>>,
+    procesos_aceptados: ProcesosVistos,
     procesos_desde: Option<i64>,
 }
 
@@ -3429,18 +3763,21 @@ fn datos_de_cierre(estado: &EstadoServidor, id: u64, host_id: i64) -> Option<Dat
         foto_antes: host.foto_antes.clone(),
         foto_e: host.foto_e.clone(),
         base_arranque: host.base_arranque.clone(),
+        procesos_aceptados: host.procesos_aceptados.clone(),
         procesos_desde: host.procesos_desde,
     })
 }
 
 /// La foto de después y su comparación con la de antes. Sin foto de antes,
 /// solo los procesos. La E de después, si hubo E antes: con la contraseña solo
-/// en un cierre (`cierre`) que no se cortó, si el permiso sigue y el arranque
-/// sigue como la base; si no, sin ella (`sudo -n`). Con la contraseña, el
-/// cerrojo de sudo del host de escritura desde antes de la foto hasta la E (lo
-/// que siga corriendo por la vía libre no cambia el arranque entre la
-/// comparación y la contraseña; hallazgo 16); si no se consigue a tiempo, va sin
-/// ella. Un fallo del host es un error (nunca «sin cambios»).
+/// en un cierre (`cierre`) que no se cortó, si el permiso sigue, el arranque
+/// sigue como la base y la foto de después no lista ningún proceso vivo de la
+/// vía libre (ni «y N más», ni sin poder darlos: decisión de Hector del 19 dic
+/// 2026; el resumen ya los enseña); si no, sin ella (`sudo -n`). Con la
+/// contraseña, el cerrojo de sudo del host de escritura desde antes de la foto
+/// hasta la E (lo que siga corriendo por la vía libre no cambia el arranque
+/// entre la comparación y la contraseña; hallazgo 16); si no se consigue a
+/// tiempo, va sin ella. Un fallo del host es un error (nunca «sin cambios»).
 async fn comprobar(
     estado: &Estado,
     destino: &DestinoLibre,
@@ -3450,6 +3787,7 @@ async fn comprobar(
     procesos_desde: Option<i64>,
     cierre: Option<u64>,
 ) -> Result<(Option<Comparacion>, Option<Procesos>), String> {
+    let marca = marca_de_procesos_de_pruebas(&estado.lock().await.rutas);
     let FotoAntes::Tomada(antes) = foto_antes else {
         let (_, procesos) = puerta_exec::tomar_foto(
             estado,
@@ -3459,7 +3797,10 @@ async fn comprobar(
         )
         .await
         .map_err(|error| error.mensaje)?;
-        return Ok((None, procesos));
+        return Ok((
+            None,
+            filtrar_procesos_de_pruebas(marca.as_deref(), procesos_desde, procesos),
+        ));
     };
     let host_id = destino.host.id;
     let cerrojo = match (foto_e, cierre) {
@@ -3481,17 +3822,21 @@ async fn comprobar(
         puerta_exec::tomar_foto(estado, destino, Grupos::CIERRE, procesos_desde)
             .await
             .map_err(|error| error.mensaje)?;
+    let procesos = filtrar_procesos_de_pruebas(marca.as_deref(), procesos_desde, procesos);
     let mut antes = Foto::clone(antes);
     let mut grupos = Grupos::ANTES;
     if let Some(e_antes) = foto_e {
         grupos = grupos.con(Grupo::E);
         antes.unir_e(Foto::clone(e_antes));
-        let arranque_sigue =
-            base_arranque.is_some_and(|base| arranque_igual(Some(base), &despues).is_ok());
+        // Con un proceso vivo de la vía libre (que podría leer la contraseña
+        // por `/proc`), la E va sin ella: ya no hay quien apruebe viéndolo.
+        let sin_cambios = base_arranque
+            .is_some_and(|base| arranque_igual(Some(base), &despues).is_ok())
+            && !foto::quiza_procesos_vivos(procesos.as_ref());
         // La contraseña se lee ahora, con el estado bloqueado: tras una `X` o
         // una `s` ya no está (hallazgos 2, 20 y 25).
         let clave = match cierre {
-            Some(id) if arranque_sigue && escritura.is_some() => {
+            Some(id) if sin_cambios && escritura.is_some() => {
                 clave_del_cierre(&*estado.lock().await, id, host_id)
             }
             _ => None,
@@ -3656,6 +4001,7 @@ async fn cerrar_host_del_cierre(estado: Estado, id: u64, host_id: i64) {
             foto_antes: datos.foto_antes.clone(),
             foto_e: datos.foto_e.clone(),
             base_arranque: datos.base_arranque.clone(),
+            procesos_aceptados: datos.procesos_aceptados.clone(),
             procesos_desde: datos.procesos_desde,
             recuentos: host.recuentos,
             sudo_ventana: host.sudo_ventana,
@@ -4589,26 +4935,84 @@ mod pruebas {
         );
     }
 
-    /// Decisión de Hector (18 dic): con bloqueo pero con sudo sin contraseña, el
-    /// host sale amarillo y marcado, con el aviso del arranque.
+    /// Decisión de Hector (19 dic, sustituye a la del 18): con bloqueo pero con
+    /// sudo que puede ir sin contraseña, el host sale en rojo (sin marcar y
+    /// suspendido hasta aceptarlo), con estos textos exactos (la interfaz los
+    /// usa tal cual en sus pruebas).
     #[test]
-    fn con_bloqueo_y_nopasswd_sale_amarillo_con_su_aviso() {
+    fn con_bloqueo_y_sudo_que_puede_ir_sin_contrasena_sale_rojo_con_su_texto() {
         for bloqueo in [Bloqueo::Setpriv, Bloqueo::Python3] {
-            let (clase_host, texto) = clase(&Ok(preparacion(bloqueo, SudoPreparado::SinClave)));
-            assert_eq!(clase_host, ClasePreparado::Amarillo);
-            assert!(
-                texto.ends_with(
-                    "sudo sin contraseña: el bloqueo frena sudo en las órdenes, no lo que deje \
-                     en el arranque"
+            let nombre = texto_bloqueo(bloqueo);
+            for (sudo, texto) in [
+                (
+                    SudoPreparado::SinClave,
+                    format!(
+                        "sudo bloqueado ({nombre}), pero con sudo sin contraseña, la vía libre \
+                         puede ser root"
+                    ),
                 ),
-                "{texto}"
-            );
-            assert!(texto.starts_with(&format!("sudo bloqueado ({})", texto_bloqueo(bloqueo))));
+                (
+                    SudoPreparado::NecesitaTty,
+                    format!(
+                        "sudo bloqueado ({nombre}) · sudo sin contraseña con una terminal \
+                         (requiretty): con sudo sin contraseña, la vía libre puede ser root"
+                    ),
+                ),
+                (
+                    SudoPreparado::Plazo,
+                    format!(
+                        "sudo bloqueado ({nombre}) · sudo no respondió a tiempo (puede que no \
+                         pida contraseña): con sudo sin contraseña, la vía libre puede ser root"
+                    ),
+                ),
+                (
+                    SudoPreparado::Desconocido,
+                    format!(
+                        "sudo bloqueado ({nombre}) · sudo respondió algo que MAGI no entiende \
+                         (puede que no pida contraseña): con sudo sin contraseña, la vía libre \
+                         puede ser root"
+                    ),
+                ),
+            ] {
+                assert_eq!(
+                    clase(&Ok(preparacion(bloqueo, sudo))),
+                    (ClasePreparado::Rojo, texto),
+                    "{sudo:?}"
+                );
+            }
         }
-        // Sin saber si sudo pide contraseña, lo mismo (lo peor).
         assert_eq!(
-            clase(&Ok(preparacion(Bloqueo::Setpriv, SudoPreparado::Plazo))).0,
-            ClasePreparado::Amarillo
+            clase(&Ok(preparacion(Bloqueo::Setpriv, SudoPreparado::SinClave))).1,
+            "sudo bloqueado (setpriv), pero con sudo sin contraseña, la vía libre puede ser root"
+        );
+        // Un rojo así preparado tarde queda suspendido con su texto de motivo.
+        let mut libre = HostLibre::nuevo(7, "web-01".into());
+        let preparado = Preparado {
+            preparacion: Ok(preparacion(Bloqueo::Setpriv, SudoPreparado::SinClave)),
+            fila: clasificar_preparacion(
+                7,
+                "web-01",
+                false,
+                &Ok(preparacion(Bloqueo::Setpriv, SudoPreparado::SinClave)),
+            ),
+            instante: Instant::now(),
+            conexion: host(7, "web-01"),
+        };
+        libre.aplicar_preparado(&preparado, false);
+        assert_eq!(
+            libre.fase,
+            Fase::Suspendida {
+                motivo: "sudo bloqueado (setpriv), pero con sudo sin contraseña, la vía libre \
+                         puede ser root"
+                    .into()
+            }
+        );
+        // Aceptado, abierto y con su bloqueo.
+        libre.aplicar_preparado(&preparado, true);
+        assert_eq!(libre.fase, Fase::Abierta);
+        assert_eq!(
+            libre.preparacion.as_ref().map(|p| p.bloqueo),
+            Some(Bloqueo::Setpriv)
         );
     }
 
@@ -5457,6 +5861,63 @@ mod pruebas {
         );
     }
 
+    /// Decisión de Hector (19 dic): antes de la contraseña, un proceso vivo de
+    /// la vía que no se ha visto es un cambio aunque el arranque siga igual; el
+    /// aviso lleva los cambios de A y B y los procesos; lo visto ya no cuenta.
+    #[test]
+    fn un_proceso_vivo_sin_ver_es_un_cambio_del_arranque_aunque_a_y_b_sigan() {
+        let base = foto_ab(10);
+        let nada = ProcesosVistos::default();
+        let vivo = |pid: u32| foto::Proceso {
+            pid,
+            inicio_epoca: 1_700_000_200,
+            args: "sleep 600".into(),
+        };
+        let procesos = |lista: Vec<foto::Proceso>| Procesos {
+            disponible: true,
+            lista,
+            mas: 0,
+        };
+        // Sin procesos y A y B iguales: pasa.
+        assert_eq!(
+            arranque_sin_cambios(Some(&base), &nada, &foto_ab(10), Some(&procesos(vec![]))),
+            Ok(())
+        );
+        // A y B iguales con un proceso nuevo: aviso solo con el proceso.
+        let con_uno = procesos(vec![vivo(4242)]);
+        let aviso =
+            arranque_sin_cambios(Some(&base), &nada, &foto_ab(10), Some(&con_uno)).unwrap_err();
+        assert!(aviso.cambios.is_empty() && !aviso.sin_foto_de_antes);
+        assert_eq!(aviso.procesos.len(), 1);
+        assert_eq!(aviso.procesos[0].pid, 4242);
+        // Visto: ya no cuenta.
+        let visto = ProcesosVistos::de(Some(&con_uno));
+        assert_eq!(
+            arranque_sin_cambios(Some(&base), &visto, &foto_ab(10), Some(&con_uno)),
+            Ok(())
+        );
+        // A y B cambiados y un proceso: las dos cosas en el aviso.
+        let aviso = arranque_sin_cambios(
+            Some(&base),
+            &nada,
+            &foto_ab(11),
+            Some(&procesos(vec![vivo(7)])),
+        )
+        .unwrap_err();
+        assert_eq!(aviso.cambios.len(), 1);
+        assert_eq!(aviso.procesos.len(), 1);
+        // Sin los procesos (no se pidieron), un cambio hasta que se vea.
+        let aviso = arranque_sin_cambios(Some(&base), &nada, &foto_ab(10), None).unwrap_err();
+        assert!(aviso.procesos_sin_comprobar);
+        assert_eq!(grupos_antes_de_la_clave(None), Grupos::ARRANQUE);
+        assert_eq!(
+            grupos_antes_de_la_clave(Some(1))
+                .como_argumento()
+                .as_deref(),
+            Some("ABF")
+        );
+    }
+
     #[test]
     fn la_e_rechazada_se_reconoce_por_su_motivo() {
         let mut foto = foto_ab(1);
@@ -6030,10 +6491,10 @@ mod pruebas {
             // Sin bloqueo: rojo (requiretty con NOPASSWD lo salta una terminal).
             let (sin_bloqueo, fila) = clase(&Ok(preparacion(Bloqueo::No, sudo)));
             assert_eq!(sin_bloqueo, ClasePreparado::Rojo, "{fila}");
-            // Con bloqueo: el amarillo de la decisión de Hector, con su aviso.
+            // Con bloqueo, también rojo (decisión de Hector del 19 dic).
             let (con_bloqueo, fila) = clase(&Ok(preparacion(Bloqueo::Setpriv, sudo)));
-            assert_eq!(con_bloqueo, ClasePreparado::Amarillo, "{fila}");
-            assert!(fila.contains("no lo que deje en el arranque"), "{fila}");
+            assert_eq!(con_bloqueo, ClasePreparado::Rojo, "{fila}");
+            assert!(fila.ends_with("la vía libre puede ser root"), "{fila}");
         }
         let (_, fila) = clase(&Ok(preparacion(Bloqueo::No, SudoPreparado::Desconocido)));
         assert!(fila.contains("no entiende"), "{fila}");
@@ -6295,7 +6756,7 @@ mod pruebas {
         }
         let bases = libres.retencion(1).expect("hizo algo");
         assert_eq!(bases.len(), 1);
-        assert!(bases[0].as_ref().is_some_and(|foto| **foto == *base));
+        assert!(bases[0].base.as_ref().is_some_and(|foto| **foto == *base));
         // Suspendida (un rojo tras perder el bloqueo), igual.
         libres
             .vias
@@ -6316,7 +6777,14 @@ mod pruebas {
         conciliar(&mut libres, &[], &hosts, &HashSet::new(), AHORA);
         assert!(libres.vias.is_empty());
         assert!(libres.retencion(1).is_some());
-        assert_eq!(libres.retencion(2), Some(vec![None]));
+        assert_eq!(
+            libres.retencion(2),
+            Some(vec![Retenida {
+                base: None,
+                procesos_desde: None,
+                aceptados: ProcesosVistos::default(),
+            }])
+        );
         // Acabado el cierre, se retiene solo lo que quedó «sin comprobar».
         libres.cierres.clear();
         assert!(libres.retencion(1).is_none());
@@ -6331,6 +6799,7 @@ mod pruebas {
                 foto_antes: FotoAntes::Tomada(Arc::clone(&base)),
                 foto_e: None,
                 base_arranque: Some(Arc::clone(&base)),
+                procesos_aceptados: ProcesosVistos::default(),
                 procesos_desde: None,
                 recuentos: RecuentosLibre::default(),
                 sudo_ventana: false,
@@ -6343,6 +6812,59 @@ mod pruebas {
         );
         assert!(libres.retencion(1).is_some());
         assert!(libres.retencion(2).is_none());
+    }
+
+    /// Decisión de Hector (19 dic): las órdenes de lectura de un host con vía
+    /// libre corren con su bloqueo, abierta, suspendida o cerrándose; sin vía,
+    /// sin preparar o preparada sin bloqueo, como siempre.
+    #[test]
+    fn las_lecturas_llevan_el_bloqueo_del_host_mientras_tenga_via_libre() {
+        let mut libres = Libres::default();
+        let hosts = [host(1, "web-01"), host(2, "app-01"), host(3, "db-01")];
+        let modo = modo_libre(
+            7,
+            vec![
+                DestinoModo::Host(1),
+                DestinoModo::Host(2),
+                DestinoModo::Host(3),
+            ],
+            "2026-12-19T11:00:00+00:00",
+        );
+        conciliar(&mut libres, &[modo], &hosts, &HashSet::new(), AHORA);
+        // Sin preparar: sin bloqueo conocido, como siempre.
+        assert_eq!(libres.bloqueo_de_lectura(1), None);
+        assert_eq!(libres.bloqueo_de_lectura(9), None, "sin vía libre");
+        let preparar = |libres: &mut Libres, id: i64, bloqueo: Bloqueo, sudo: SudoPreparado| {
+            let host = libres.vias.get_mut(&7).unwrap().hosts.get_mut(&id).unwrap();
+            let resultado = Ok(preparacion(bloqueo, sudo));
+            host.aplicar_preparado(
+                &Preparado {
+                    fila: clasificar_preparacion(id, "x", false, &resultado),
+                    preparacion: resultado,
+                    instante: Instant::now(),
+                    conexion: hosts[0].clone(),
+                },
+                false,
+            );
+        };
+        preparar(&mut libres, 1, Bloqueo::Setpriv, SudoPreparado::ConClave);
+        preparar(&mut libres, 2, Bloqueo::Python3, SudoPreparado::SinClave);
+        preparar(&mut libres, 3, Bloqueo::No, SudoPreparado::ConClave);
+        assert_eq!(libres.bloqueo_de_lectura(1), Some(Bloqueo::Setpriv));
+        // Suspendida (el rojo con NOPASSWD), con su bloqueo.
+        assert!(matches!(
+            libres.vias[&7].hosts[&2].fase,
+            Fase::Suspendida { .. }
+        ));
+        assert_eq!(libres.bloqueo_de_lectura(2), Some(Bloqueo::Python3));
+        // Preparada sin bloqueo: como siempre.
+        assert_eq!(libres.bloqueo_de_lectura(3), None);
+        // Cerrándose, igual; acabado el cierre, como siempre.
+        conciliar(&mut libres, &[], &hosts, &HashSet::new(), AHORA);
+        assert!(libres.vias.is_empty());
+        assert_eq!(libres.bloqueo_de_lectura(1), Some(Bloqueo::Setpriv));
+        libres.cierres.clear();
+        assert_eq!(libres.bloqueo_de_lectura(1), None);
     }
 
     #[test]

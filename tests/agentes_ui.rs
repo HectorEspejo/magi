@@ -40,9 +40,9 @@ use zeroize::Zeroizing;
 use magi::agentes::claves::{self, ClaveGenerada};
 use magi::agentes::foto::{Aspectos, Calculadora, CambioFoto, ClaseCambio, Grupo, ProcesoVivo};
 use magi::agentes::peticiones::{
-    Bloqueo, Comprobacion, EstadoLibre, HostPreparado, InfoActividadAgente, InfoAgenteConectado,
-    InfoLibreHost, InfoPeticionAgente, MotivoFin, NecesidadSudo, RecuentosLibre, ResumenHostLibre,
-    ResumenLibre, SudoLibre,
+    Bloqueo, ClasePreparado, Comprobacion, EstadoLibre, HostPreparado, InfoActividadAgente,
+    InfoAgenteConectado, InfoLibreHost, InfoPeticionAgente, MotivoFin, NecesidadSudo,
+    RecuentosLibre, ResumenHostLibre, ResumenLibre, SudoLibre,
 };
 use magi::agentes::protocolo::{ClientePuerta, EstadoPeticion};
 use magi::almacen::agentes::{DestinoModo, ModoAgente, QUITADO_POR_CORTE};
@@ -3041,6 +3041,71 @@ fn un_host_propio_desmarcado_sale_de_los_destinos_y_un_rojo_sin_marcar_se_queda(
     assert_eq!(dados.len(), 1);
     // web-01 se queda (suspendido); db-01 sale.
     assert_eq!(dados[0].destinos, vec![DestinoModo::Host(web01)]);
+}
+
+/// Decisión de Hector del 19 dic 2026 («rojo sin marcar»): un host con
+/// bloqueo y con sudo que puede ir sin contraseña (NOPASSWD, requiretty, sin
+/// respuesta a tiempo o una respuesta que MAGI no entiende) sale en rojo y sin
+/// marcar, con el aviso de que la vía libre puede ser root, y `Ctrl+K` no lo
+/// acepta: queda suspendido. Antes salía en amarillo y marcado.
+#[test]
+fn un_host_con_bloqueo_y_sudo_que_puede_ir_sin_contrasena_sale_rojo_y_sin_marcar() {
+    for (bloqueo, sudo) in [
+        (Bloqueo::Setpriv, SudoPreparado::SinClave),
+        (Bloqueo::Python3, SudoPreparado::NecesitaTty),
+        (Bloqueo::Setpriv, SudoPreparado::Plazo),
+        (Bloqueo::Python3, SudoPreparado::Desconocido),
+    ] {
+        let contexto = format!("{bloqueo:?} y {sudo:?}");
+        let mut prueba = Prueba::con_tamano(120, 40);
+        prueba.abrir_vista();
+        let (peticion_id, hosts) = preparar_libre(&mut prueba, &["grupo"]);
+        let (db01, web01) = (prueba.sembrado.db01, prueba.sembrado.web01);
+        assert_eq!(hosts, vec![db01, web01], "{contexto}");
+        let fila = puerta_libre::clasificar_preparacion(
+            db01,
+            "db-01",
+            false,
+            &Ok(preparacion(bloqueo, sudo)),
+        );
+        assert_eq!(fila.clase, ClasePreparado::Rojo, "{contexto}");
+        prueba.servidor(MensajeServidor::LibrePreparado {
+            peticion_id,
+            hosts: vec![fila, verde(web01, "web-01")],
+        });
+        let texto = prueba.texto();
+        let junto: String = texto
+            .split_whitespace()
+            .filter(|palabra| !palabra.chars().all(|c| c == '│'))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(texto.contains("[ ] ⚠ db-01"), "{contexto}:\n{texto}");
+        assert!(texto.contains("[x] ✓ web-01"), "{contexto}:\n{texto}");
+        assert!(
+            junto.contains("la vía libre puede ser root"),
+            "{contexto}:\n{texto}"
+        );
+        assert!(
+            !junto.contains("no lo que deje en el arranque"),
+            "{contexto}:\n{texto}"
+        );
+        assert!(
+            texto.contains("Un host en rojo sin marcar queda suspendido"),
+            "{contexto}:\n{texto}"
+        );
+        // Sin marcarlo, `Ctrl+K` abre la vía libre y el rojo queda
+        // suspendido, sin aceptar.
+        prueba.drenar();
+        ctrl_k(&mut prueba);
+        let enviados = prueba.drenar();
+        assert!(
+            enviados
+                .iter()
+                .any(|mensaje| matches!(mensaje, MensajeCliente::ModosCambiados)),
+            "{contexto}: {enviados:?}"
+        );
+        assert!(aceptados(&enviados).is_empty(), "{contexto}: {enviados:?}");
+    }
 }
 
 #[test]

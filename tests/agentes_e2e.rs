@@ -4421,7 +4421,10 @@ async fn l_con_via_libre_una_orden_libre_corre_ya_y_sudo_hasta_que_acabe_la_vent
     }
     let Some(mut banco) = Banco::montar(Opciones {
         sudo: "con_clave",
-        tramo: Duration::from_millis(1500),
+        // Con el permiso «hasta que acabe la ventana», la comparación previa a la
+        // contraseña (A, B y los procesos vivos de la vía: decisión de Hector
+        // del 19 dic) corre dentro del tramo de la llamada.
+        tramo: Duration::from_secs(6),
         via_libre: true,
         ..opciones(ModoAgente::Libre)
     })

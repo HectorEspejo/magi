@@ -52,7 +52,10 @@
 //!   fotos (`foto` y, con la contraseña tras `MAGI-LISTO`, `foto_sudo`), con el
 //!   solicitante que toque y sin diálogos (`tomar_conexion_para`), y las órdenes
 //!   libres del agente (`ejecutar_libre`, con la bandera *no new privileges*:
-//!   el 90 con su marca es el bloqueo que ya no está). Ver su sección.
+//!   el 90 con su marca es el bloqueo que ya no está). Ver su sección. Con vía
+//!   libre en el host, las órdenes de lectura también corren con
+//!   `ejecutar_libre` y el bloqueo (`ejecutar_lectura_con_bloqueo`, decisión de
+//!   Hector del 19 dic 2026).
 //!
 //! Lo que llega del host es entrada no fiable: cada flujo se guarda con un tope
 //! de 4 MiB (el resto se lee y se descarta, contado, para que el proceso remoto
@@ -935,19 +938,81 @@ pub(super) async fn ejecutar_lectura(
     orden: &str,
     plazo: Duration,
 ) -> Resultado {
-    if !es_orden_de_lectura(orden) {
-        // La puerta ya lo comprobó: si llega aquí, no se ejecuta.
-        return Err(ErrorPuerta::nuevo(
-            CodigoError::NivelInsuficiente,
-            "Esa orden no es de las de lectura que MAGI deja ejecutar sin aprobación.",
-        ));
-    }
+    exigir_orden_de_lectura(orden)?;
     let suborden = suborden_de_lectura(orden);
     let respuesta = ejecutar_con_suborden(estado, peticion, suborden, orden, plazo).await?;
     match error_si_no_es_linux(suborden, respuesta.codigo_salida) {
         Some(error) => Err(error),
         None => Ok(respuesta),
     }
+}
+
+/// `ejecutar` con una orden de lectura en un host con vía libre (decisión de
+/// Hector del 19 dic 2026): la orden corre como una libre, con `agentes.sh
+/// ejecutar_libre` y el `bloqueo` del host (`setpriv` o `python3`, con la
+/// bandera *no new privileges*), porque una lectura también puede ejecutar lo
+/// que una orden libre dejó en el host (`docker info` corre los plugins de
+/// `~/.docker/cli-plugins`). Quien la llama conserva el turno de lectura del
+/// cerrojo de sudo del host hasta que vuelve (`puerta_libre::lectura_con_bloqueo`).
+///
+/// Lo demás, como [`ejecutar_lectura`]: vuelve a comprobar que sea de lectura
+/// (si no, `nivel_insuficiente` sin tocar el host), el plazo de las lecturas
+/// (hasta 600 s, no los 1200 de las libres) y la misma respuesta. La orden va
+/// por la entrada estándar, detrás del script, como la de una libre
+/// ([`correr_con_bloqueo`], el mismo código). La salida 90 con su marca (el
+/// bloqueo que ya no está) da el error de una libre, con su causa
+/// (`BloqueoPerdido`), sin ejecutar nada. La línea [`AYUDA_BLOQUEO`] solo sale
+/// si la lectura termina mal y su salida trae los textos del bloqueo: una orden
+/// de lectura no llama a sudo, así que no estorba.
+///
+/// Las que solo valen en Linux (`requiere_linux`: `ps`) no necesitan
+/// `ejecutar_linux`: con bloqueo el host es Linux, porque `setpriv
+/// --no-new-privs` y el `prctl` de `python3` solo existen ahí, y
+/// `ejecutar_libre` comprueba que el bloqueo sigue funcionando (mirando
+/// `/proc/self/status`) justo antes de lanzar la orden, en el mismo script: en
+/// otro sistema sale con 90 sin ejecutar nada.
+///
+/// Con `Bloqueo::No` (la vía libre aceptada sin bloqueo) no hay nada con qué
+/// correrla: va como siempre ([`ejecutar_lectura`]).
+pub(super) async fn ejecutar_lectura_con_bloqueo(
+    estado: &Estado,
+    peticion: &PeticionRemota,
+    orden: &str,
+    plazo: Duration,
+    bloqueo: Bloqueo,
+) -> Resultado {
+    match como_corre_la_lectura(orden, plazo, bloqueo)? {
+        Some((segundos, bloqueo)) => {
+            correr_con_bloqueo(estado, peticion, orden, segundos, bloqueo).await
+        }
+        None => ejecutar_lectura(estado, peticion, orden, plazo).await,
+    }
+}
+
+/// La orden tiene que ser de lectura: si no, `nivel_insuficiente` (la puerta ya
+/// lo comprobó; si llega aquí, no se ejecuta).
+fn exigir_orden_de_lectura(orden: &str) -> Result<(), ErrorPuerta> {
+    if es_orden_de_lectura(orden) {
+        Ok(())
+    } else {
+        Err(ErrorPuerta::nuevo(
+            CodigoError::NivelInsuficiente,
+            "Esa orden no es de las de lectura que MAGI deja ejecutar sin aprobación.",
+        ))
+    }
+}
+
+/// Cómo corre una orden de lectura en un host con vía libre: con los segundos
+/// del plazo de las lecturas (1 a 600) y el bloqueo del host si es `setpriv` o
+/// `python3`; `None` con `Bloqueo::No` (va como siempre). Antes, que sea de
+/// lectura.
+fn como_corre_la_lectura(
+    orden: &str,
+    plazo: Duration,
+    bloqueo: Bloqueo,
+) -> Result<Option<(u64, Bloqueo)>, ErrorPuerta> {
+    exigir_orden_de_lectura(orden)?;
+    Ok((bloqueo != Bloqueo::No).then(|| (plazo_en_segundos(plazo), bloqueo)))
 }
 
 /// La suborden de `agentes.sh` con la que corre una orden de lectura: las que
@@ -2049,20 +2114,46 @@ pub(super) async fn ejecutar_libre_texto(
     plazo: Duration,
     bloqueo: Bloqueo,
 ) -> Resultado {
-    comprobar_orden_libre(orden)?;
-    let segundos = plazo_libre_en_segundos(plazo);
-    // La orden va por la entrada estándar, detrás del script: nunca en la línea
-    // de órdenes, que interpreta el shell de acceso del usuario (fish no lee las
-    // comillas de sh como sh, y la orden podría salir de ellas).
-    let entrada = EntradaScript::Texto(orden);
-    let argumentos = argumentos_de_script(
+    correr_con_bloqueo(
+        estado,
+        peticion,
+        orden,
+        plazo_libre_en_segundos(plazo),
+        bloqueo,
+    )
+    .await
+}
+
+/// Los argumentos de `agentes.sh ejecutar_libre <segundos> <bloqueo>`; la orden
+/// va por la entrada estándar (`EntradaScript::Texto`).
+fn argumentos_de_libre(segundos: u64, bloqueo: Bloqueo, entrada: EntradaScript<'_>) -> Vec<String> {
+    argumentos_de_script(
         SUBORDEN_EJECUTAR_LIBRE,
         &[
             segundos.to_string(),
             argumento_de_bloqueo(bloqueo).to_string(),
         ],
         entrada,
-    );
+    )
+}
+
+/// Lo común de [`ejecutar_libre_texto`] y [`ejecutar_lectura_con_bloqueo`]: la
+/// orden con `ejecutar_libre`, el bloqueo y `segundos` (el plazo, ya en el rango
+/// de quien llama), en una conexión de la petición que se suelta en todas las
+/// ramas.
+async fn correr_con_bloqueo(
+    estado: &Estado,
+    peticion: &PeticionRemota,
+    orden: &str,
+    segundos: u64,
+    bloqueo: Bloqueo,
+) -> Resultado {
+    comprobar_orden_libre(orden)?;
+    // La orden va por la entrada estándar, detrás del script: nunca en la línea
+    // de órdenes, que interpreta el shell de acceso del usuario (fish no lee las
+    // comillas de sh como sh, y la orden podría salir de ellas).
+    let entrada = EntradaScript::Texto(orden);
+    let argumentos = argumentos_de_libre(segundos, bloqueo, entrada);
     let script = script_de(estado).await;
     let tomada = tomar_conexion(estado, peticion, UsoCanal::Subsistema).await?;
     let resultado = correr_orden(
@@ -4741,6 +4832,98 @@ mod pruebas {
                 error.mensaje
             );
             assert_eq!(error.causa, None);
+        }
+    }
+
+    /// Decisión de Hector del 19 dic 2026: con vía libre, una orden de lectura
+    /// corre con el bloqueo del host (también `ps`, sin `ejecutar_linux`: con
+    /// bloqueo el host es Linux); sin bloqueo de verdad (`no`), como siempre; y
+    /// lo que no es de lectura no corre, con el error de siempre.
+    #[test]
+    fn una_lectura_con_via_libre_corre_con_el_bloqueo_del_host_y_sin_el_como_siempre() {
+        let plazo = Duration::from_secs(30);
+        for bloqueo in [Bloqueo::Setpriv, Bloqueo::Python3] {
+            for orden in ["uptime", "df -h", "docker info", "ps -eo pid,etime,cmd"] {
+                assert_eq!(
+                    como_corre_la_lectura(orden, plazo, bloqueo).expect("de lectura"),
+                    Some((30, bloqueo)),
+                    "{orden}"
+                );
+            }
+        }
+        // El plazo es el de las lecturas (hasta 600 s), no el de las libres.
+        assert_eq!(
+            como_corre_la_lectura("uptime", Duration::from_secs(900), Bloqueo::Setpriv)
+                .expect("de lectura"),
+            Some((600, Bloqueo::Setpriv))
+        );
+        assert_eq!(
+            como_corre_la_lectura("uptime", Duration::from_millis(1500), Bloqueo::Python3)
+                .expect("de lectura"),
+            Some((2, Bloqueo::Python3))
+        );
+        assert_eq!(
+            como_corre_la_lectura("ps -eo pid,etime,cmd", plazo, Bloqueo::No).expect("de lectura"),
+            None
+        );
+        for orden in [
+            "rm -rf /tmp/x",
+            "uptime; id",
+            "sudo id",
+            "",
+            "uptime\nid",
+            "#MAGI-ORDEN-FIN",
+        ] {
+            let error = como_corre_la_lectura(orden, plazo, Bloqueo::Setpriv).unwrap_err();
+            assert_eq!(error.codigo, CodigoError::NivelInsuficiente, "{orden:?}");
+            assert_eq!(error.causa, None);
+        }
+    }
+
+    /// Una orden de lectura cabe siempre en `ejecutar_libre`: lo que admite la
+    /// tabla (sin `#`, saltos ni NUL, 512 caracteres como mucho) nunca choca
+    /// con lo que [`comprobar_orden_libre`] rechaza.
+    #[test]
+    fn toda_orden_de_lectura_cabe_en_ejecutar_libre() {
+        for orden in [
+            "uptime",
+            "df -h",
+            "docker info",
+            "ps -eo pid,etime,cmd",
+            "journalctl -u nginx -n 50 --no-pager",
+            "systemctl status nginx.service",
+            &format!("ls {}", "a".repeat(500)),
+        ] {
+            assert!(es_orden_de_lectura(orden), "{orden}");
+            assert!(comprobar_orden_libre(orden).is_ok(), "{orden}");
+        }
+    }
+
+    /// La lectura con bloqueo va con `ejecutar_libre`, sus segundos y el
+    /// bloqueo; la orden, por la entrada estándar y nunca en la línea de
+    /// órdenes.
+    #[test]
+    fn la_lectura_con_bloqueo_lleva_la_orden_por_la_entrada_y_no_en_la_linea_de_ordenes() {
+        for (bloqueo, texto) in [(Bloqueo::Setpriv, "setpriv"), (Bloqueo::Python3, "python3")] {
+            let (segundos, bloqueo) =
+                como_corre_la_lectura("docker info", Duration::from_secs(900), bloqueo)
+                    .expect("de lectura")
+                    .expect("con bloqueo");
+            let argumentos =
+                argumentos_de_libre(segundos, bloqueo, EntradaScript::Texto("docker info"));
+            assert_eq!(
+                argumentos,
+                [
+                    "sh",
+                    "-c",
+                    ARRANQUE_CON_ENTRADA,
+                    PROGRAMA,
+                    SUBORDEN_EJECUTAR_LIBRE,
+                    "600",
+                    texto
+                ]
+            );
+            assert!(!argumentos.iter().any(|a| a.contains("docker")));
         }
     }
 

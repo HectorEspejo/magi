@@ -627,10 +627,11 @@ fn preparacion(
     }
 }
 
-/// Lo preparado de cada host del grupo produccion, uno de cada clase, como lo
-/// clasifica el servidor: app-01 en rojo (grupo docker), db-01 en amarillo
-/// (bloqueo con NOPASSWD, con su aviso entero), db-02 con verificaciones,
-/// web-01 en verde y web-05 sin respuesta.
+/// Lo preparado de cada host del grupo produccion, las cinco clases, como lo
+/// clasifica el servidor: app-01 en rojo (grupo docker), db-01 también en rojo
+/// (bloqueo con NOPASSWD: decisión de Hector del 19 dic 2026, con su aviso
+/// entero), app-02 en amarillo (sin bloqueo, pero sudo pide contraseña), db-02
+/// con verificaciones, web-01 en verde y web-05 sin respuesta.
 fn las_cinco_clases(app: &magi::app::App, pedidos: &[i64]) -> Vec<HostPreparado> {
     pedidos
         .iter()
@@ -648,6 +649,7 @@ fn las_cinco_clases(app: &magi::app::App, pedidos: &[i64]) -> Vec<HostPreparado>
                     &["docker"],
                 )),
                 "db-01" => Ok(preparacion(Bloqueo::Python3, SudoPreparado::SinClave, &[])),
+                "app-02" => Ok(preparacion(Bloqueo::No, SudoPreparado::ConClave, &[])),
                 "web-05" => Err("no respondió en 10 s".to_string()),
                 _ => Ok(preparacion(Bloqueo::Setpriv, SudoPreparado::ConClave, &[])),
             };
@@ -663,7 +665,7 @@ fn con_preparado(cols: u16, filas: u16) -> AppPrueba {
     let ids = sembrar(&entorno.rutas, true);
     {
         let almacen = magi::almacen::abrir(&entorno.rutas.base_datos()).unwrap();
-        for nombre in ["app-01", "db-02", "web-05"] {
+        for nombre in ["app-01", "app-02", "db-02", "web-05"] {
             magi::almacen::hosts::crear(
                 almacen.conexion(),
                 &DatosHost {
@@ -720,21 +722,31 @@ fn instantaneas_del_modo_con_lo_preparado_de_las_cinco_clases() {
     let texto = prueba.texto();
     for (host, esperado) in [
         ("app-01", "[ ] ⚠ app-01"),
-        ("db-01", "[x] ⚠ db-01"),
+        ("app-02", "[x] ⚠ app-02"),
+        ("db-01", "[ ] ⚠ db-01"),
         ("db-02", "    ✕ db-02"),
         ("web-01", "[x] ✓ web-01"),
         ("web-05", "[x] · web-05"),
     ] {
         assert!(texto.contains(esperado), "{host}:\n{texto}");
     }
-    // El aviso del amarillo de bloqueo con NOPASSWD, entero (aunque se parta).
+    // El rojo de bloqueo con NOPASSWD (decisión de Hector del 19 dic 2026), sin
+    // marcar y con su aviso entero (aunque se parta): con NOPASSWD, una orden
+    // libre puede llegar a root pese al bloqueo. Ya no es el amarillo que decía
+    // que el bloqueo frenaba sudo en las órdenes.
     let junto: String = texto
         .split_whitespace()
         .filter(|palabra| !palabra.chars().all(|c| c == '│'))
         .collect::<Vec<_>>()
         .join(" ");
+    assert!(junto.contains("sudo bloqueado (python3)"), "{texto}");
     assert!(
-        junto.contains("el bloqueo frena sudo en las órdenes, no lo que deje en el arranque"),
+        junto.contains("con sudo sin contraseña, la vía libre puede ser root"),
+        "{texto}"
+    );
+    assert!(!junto.contains("no lo que deje en el arranque"), "{texto}");
+    assert!(
+        junto.contains("sin bloqueo de sudo, pero sudo pide contraseña"),
         "{texto}"
     );
     assert!(

@@ -4,7 +4,8 @@
 //! la contraseña rechazada, el motivo del rechazo, «aprobando…», la
 //! deliberación MAGI de una petición de agente y su detalle con `v`. Desde el
 //! Sprint 2 de la 18b, el permiso de sudo de una vía libre con sus dos opciones
-//! y el aviso del arranque cambiado.
+//! y el aviso del arranque cambiado, también con los procesos que siguen vivos
+//! desde la vía libre.
 //!
 //! Todo con datos de ejemplo (`web-01`, `ejemplo.org`, `/etc/nginx/...`). Las
 //! horas son relativas (la petición se pidió hace 1 min y caduca en 9) y están
@@ -16,7 +17,7 @@ use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyModifiers};
 
-use magi::agentes::foto::{Aspectos, CambioFoto, ClaseCambio, Grupo};
+use magi::agentes::foto::{Aspectos, CambioFoto, ClaseCambio, Grupo, ProcesoVivo};
 use magi::agentes::peticiones::MENSAJE_SUDO_NO_VALE;
 use magi::agentes::protocolo::{CodigoError, EstadoPeticion};
 use magi::app::Dialogo;
@@ -201,6 +202,28 @@ fn sudo_libre_con_aviso() -> DetallePeticionAgente {
         }),
         ..sudo_libre()
     }
+}
+
+/// La misma, con procesos que siguen vivos desde la vía libre (decisión de
+/// Hector del 19 dic 2026: cuentan como un cambio del arranque). La hora de
+/// inicio es fija y nunca de hoy, para que la instantánea no cambie con el
+/// reloj.
+fn sudo_libre_con_procesos() -> DetallePeticionAgente {
+    let proceso = |pid, argumentos: &str| ProcesoVivo {
+        pid,
+        inicio_epoca: Some(1_700_000_100),
+        argumentos: argumentos.to_string(),
+    };
+    let mut detalle = sudo_libre_con_aviso();
+    if let Some(aviso) = detalle.aviso_arranque.as_mut() {
+        aviso.procesos = vec![
+            proceso(4242, "sleep 600"),
+            proceso(4250, "python3 -m http.server 8000"),
+        ];
+        aviso.procesos_mas = 1;
+        aviso.n = 2;
+    }
+    detalle
 }
 
 fn con_plan(mut detalle: DetallePeticionAgente, accion: &str) -> DetallePeticionAgente {
@@ -505,18 +528,49 @@ fn instantaneas_del_sudo_con_via_libre_y_el_arranque_cambiado() {
     });
 }
 
+/// El aviso con los procesos que siguen vivos desde la vía libre, al final
+/// de lo que se aprueba (en rojo, detrás de los cambios del arranque). Se baja
+/// hasta el final y se sube hasta su encabezado, para que la instantánea
+/// enseñe los procesos también donde no cabe todo.
 #[test]
-fn el_sudo_con_via_libre_tambien_se_ve_en_ascii() {
+fn instantaneas_del_aviso_con_procesos_vivos() {
     for (cols, filas) in TAMANOS {
-        let mut prueba =
-            con_detalle_y_tema(cols, filas, sudo_libre_con_aviso(), arnes::tema_ascii());
+        let mut prueba = con_detalle(cols, filas, sudo_libre_con_procesos());
         prueba.tecla(KeyCode::Tab);
         prueba.tecla(KeyCode::End);
         let texto = prueba.texto();
         assert!(
-            texto.chars().all(|c| c.is_ascii() || c.is_alphabetic()),
-            "sudo con vía libre en ASCII a {cols}×{filas}:\n{texto}"
+            texto.contains("si los"),
+            "el final del aviso a {cols}×{filas}:\n{texto}"
         );
+        for _ in 0..40 {
+            if prueba.texto().contains("PROCESOS VIVOS") {
+                break;
+            }
+            prueba.tecla(KeyCode::Up);
+        }
+        let texto = prueba.texto();
+        assert!(
+            texto.contains("PROCESOS VIVOS"),
+            "el encabezado a {cols}×{filas}:\n{texto}"
+        );
+        prueba.instantanea(&format!("aprobacion_arranque_procesos_{cols}x{filas}"));
+    }
+}
+
+#[test]
+fn el_sudo_con_via_libre_tambien_se_ve_en_ascii() {
+    for detalle in [sudo_libre_con_aviso, sudo_libre_con_procesos] {
+        for (cols, filas) in TAMANOS {
+            let mut prueba = con_detalle_y_tema(cols, filas, detalle(), arnes::tema_ascii());
+            prueba.tecla(KeyCode::Tab);
+            prueba.tecla(KeyCode::End);
+            let texto = prueba.texto();
+            assert!(
+                texto.chars().all(|c| c.is_ascii() || c.is_alphabetic()),
+                "sudo con vía libre en ASCII a {cols}×{filas}:\n{texto}"
+            );
+        }
     }
 }
 
@@ -542,6 +596,7 @@ pub(crate) fn dialogos() -> Vec<(&'static str, FabricaDialogo)> {
         ("DETALLE", Box::new(|| abierto(lectura_sensible()))),
         ("DETALLE", Box::new(|| abierto(lectura_por_enlace()))),
         ("DETALLE", Box::new(|| abierto(sudo_libre_con_aviso()))),
+        ("DETALLE", Box::new(|| abierto(sudo_libre_con_procesos()))),
     ]
 }
 

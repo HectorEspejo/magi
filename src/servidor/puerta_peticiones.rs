@@ -157,7 +157,6 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use crate::agentes::avisos;
-use crate::agentes::foto::Foto;
 use crate::agentes::herramientas::{CausaError, ErrorPuerta, PeticionRemota, RespuestaHerramienta};
 use crate::agentes::modos;
 use crate::agentes::nombre::IdentidadAgente;
@@ -185,7 +184,7 @@ use super::puerta::{
 use super::puerta_acciones::{self, PeticionPreparada, PlanPeticion, Solicitud};
 use super::puerta_exec::{self, DestinoLibre};
 use super::puerta_libre::{
-    self, Acceso, ArranqueCambiado, Hecho, PaseSudo, PeticionSudo, RefLibre, SinPase,
+    self, Acceso, ArranqueCambiado, ArranqueVisto, Hecho, PaseSudo, PeticionSudo, RefLibre, SinPase,
 };
 use super::puerta_servicio;
 use super::{difusion, EstadoServidor};
@@ -498,13 +497,17 @@ struct Viva {
     /// Pide el permiso de sudo del host con vía libre (§7.6): se aprueba con
     /// «solo esta orden» o «hasta que acabe la ventana» (`sudo_hasta_fin`).
     sudo_libre: bool,
-    /// El arranque del host cambió desde la foto de antes (`puerta_libre::
-    /// SinPase::Arranque`): la contraseña no se mandó y la persona lo ve.
+    /// El arranque del host cambió desde la foto de antes, o hay procesos
+    /// vivos de la vía libre sin ver (`puerta_libre::SinPase::Arranque`): la
+    /// contraseña no se mandó y la persona lo ve. Su `n` sube cada vez que el
+    /// servidor lo pone o lo cambia (1, 2…): al aprobar, la ventana devuelve el
+    /// que tenía a la vista (`ResolverPeticionAgente.aviso_n`) y, si no es el
+    /// vigente, no se manda nada (hallazgo 31).
     aviso_arranque: Option<AvisoArranque>,
-    /// La foto rápida del arranque que enseña `aviso_arranque`: al aprobar con
-    /// el aviso a la vista, se compara contra ella (y, si no cambió nada más,
-    /// pasa a ser la base).
-    foto_vista: Option<Arc<Foto>>,
+    /// Lo que enseña `aviso_arranque` (la foto rápida y los procesos): al
+    /// aprobar con el aviso a la vista, se compara contra ello (y, por la vía
+    /// abierta, si no cambió nada más, pasa a ser la base).
+    arranque_visto: Option<ArranqueVisto>,
     /// Lo que dice REGISTRO del sudo, si lo fijó la vía libre (`si` o
     /// `si_ventana`, del pase de sudo, o `no`). `None`: `si` o `no` según la
     /// necesidad de sudo del plan, como en la F18.
@@ -1708,8 +1711,12 @@ fn insertar_viva(
         modo: nueva.modo,
         libre: nueva.libre,
         sudo_libre: nueva.sudo_libre,
-        aviso_arranque: nueva.arranque.as_ref().map(|cambio| cambio.aviso.clone()),
-        foto_vista: nueva.arranque.map(|cambio| cambio.foto_vista),
+        // El primer aviso de la petición es el 1.
+        aviso_arranque: nueva.arranque.as_ref().map(|cambio| AvisoArranque {
+            n: 1,
+            ..cambio.aviso.clone()
+        }),
+        arranque_visto: nueva.arranque.map(|cambio| cambio.visto),
         sudo_registro: nueva.sudo_registro,
         lanzada: nueva.lanzada,
         mensaje: nueva.mensaje,
@@ -2875,7 +2882,7 @@ async fn tramitar_libre(
             let peticion_sudo = PeticionSudo {
                 necesidad: preparada.sudo,
                 clave_nueva: None,
-                foto_vista: None,
+                visto: None,
                 hasta_fin: false,
                 // Lo que corre por la vía libre en el host termina antes de que
                 // salga la contraseña; si tarda más, `ocupado` (el agente lo
@@ -3566,9 +3573,8 @@ pub(super) struct Resolucion {
     /// (v12). Solo en una petición con `sudo_libre`: en otra, la resolución da
     /// `peticion_invalida` y la petición sigue pendiente (§7.11).
     pub sudo_hasta_fin: bool,
-    /// El número del aviso del arranque que la persona tenía a la vista (v12).
-    // CONTRATO-S2-DEC: lo comprueba la pista V en `aprobar`.
-    #[allow(dead_code)]
+    /// El número del aviso del arranque que la persona tenía a la vista (v12):
+    /// si la petición tiene un aviso y no es este, no se aprueba (hallazgo 31).
     pub aviso_n: Option<u32>,
 }
 
@@ -3839,7 +3845,7 @@ async fn resolver_con_cerrojo(
         sudo,
         deliberacion,
         sudo_hasta_fin,
-        aviso_n: _,
+        aviso_n,
     } = resolucion_pedida;
 
     // Lo que hay ahora, ya con el cerrojo.
@@ -3894,7 +3900,8 @@ async fn resolver_con_cerrojo(
                 .as_ref()
                 .is_some_and(PeticionPreparada::usa_sudo),
             sudo_libre: viva.sudo_libre,
-            foto_vista: viva.foto_vista.clone(),
+            visto: viva.arranque_visto.clone(),
+            aviso_vigente: viva.aviso_arranque.as_ref().map(|aviso| aviso.n),
             delibera_sin_via: viva
                 .preparada
                 .as_ref()
@@ -3926,6 +3933,15 @@ async fn resolver_con_cerrojo(
             Some(resolucion(EstadoPeticion::Rechazada, None, None))
         }
         DecisionAgente::Aprobar => {
+            // Con un aviso del arranque, solo vale aprobar con el vigente a la
+            // vista: si cambió desde que la ventana lo abrió (otra ventana lo
+            // hizo cambiar, o cambió mientras se aprobaba), no se manda nada
+            // (hallazgo 31).
+            if let Some(vigente) = instantanea.aviso_vigente {
+                if aviso_n != Some(vigente) {
+                    return Some(sigue_pendiente(MENSAJE_AVISO_CAMBIADO));
+                }
+            }
             aprobar(
                 estado,
                 peticion,
@@ -3962,8 +3978,11 @@ struct Instantanea {
     usa_sudo: bool,
     /// Pide el permiso de sudo de la vía libre del host.
     sudo_libre: bool,
-    /// La foto rápida del arranque que enseña su aviso, si lo tiene.
-    foto_vista: Option<Arc<Foto>>,
+    /// Lo que enseña su aviso del arranque (la foto rápida y los procesos), si
+    /// lo tiene.
+    visto: Option<ArranqueVisto>,
+    /// El número del aviso del arranque vigente, si lo tiene.
+    aviso_vigente: Option<u32>,
     /// Delibera fuera de la vía libre (snippet crítico, acción que deja algo
     /// parado): lo hace si su vía libre acabó antes de aprobarla.
     delibera_sin_via: bool,
@@ -3977,11 +3996,19 @@ struct SudoDado {
 }
 
 /// Lo que se le dice a la persona cuando aprueba una petición de sudo de la vía
-/// libre y el arranque del host cambió (o no hay foto de antes con la que
-/// compararlo): la contraseña no se mandó (§7.6).
+/// libre y el arranque del host cambió, hay procesos vivos de la vía libre que
+/// no ha visto (decisión de Hector del 19 dic 2026) o no hay foto de antes con
+/// la que compararlo: la contraseña no se mandó (§7.6).
 const MENSAJE_ARRANQUE_CAMBIADO: &str = "El arranque del host cambió desde que abriste la vía \
-     libre (o no hay foto de antes con la que compararlo): no se mandó la contraseña ni se \
-     ejecutó nada. Revisa los cambios y vuelve a aprobar si quieres seguir.";
+     libre, siguen vivos procesos que empezaron en ella o no hay foto de antes con la que \
+     compararlo: no se mandó la contraseña ni se ejecutó nada. Revisa el aviso y vuelve a \
+     aprobar si quieres seguir.";
+
+/// Lo que se le dice a la persona cuando aprueba una petición con un aviso del
+/// arranque que no es el vigente (o sin decir cuál vio): no se mandó nada y
+/// sigue pendiente (hallazgo 31).
+const MENSAJE_AVISO_CAMBIADO: &str =
+    "El aviso del arranque cambió desde que lo abriste: míralo otra vez.";
 
 /// Lo que se le dice cuando aprueba con «hasta que acabe la ventana» una
 /// petición cuya vía libre ya acabó: se aprueba solo esa.
@@ -4231,7 +4258,7 @@ async fn aprobar(
         let peticion_sudo = PeticionSudo {
             necesidad: instantanea.sudo,
             clave_nueva: clave_dada.clone(),
-            foto_vista: instantanea.foto_vista.clone(),
+            visto: instantanea.visto.clone(),
             hasta_fin: hasta_fin && instantanea.sudo_libre,
             espera: puerta_libre::PLAZO_CERROJO_SUDO,
         };
@@ -4269,7 +4296,7 @@ async fn aprobar(
                 puerta_libre::comprobar_fuera_de_via(
                     estado,
                     &destino,
-                    instantanea.foto_vista.clone(),
+                    instantanea.visto.clone(),
                     puerta_libre::PLAZO_CERROJO_SUDO,
                 ),
             )
@@ -4458,8 +4485,15 @@ async fn arranque_cambiado(
     let mut estado_bloqueado = estado.lock().await;
     match estado_bloqueado.peticiones_agentes.vivas.get_mut(&peticion) {
         Some(viva) if viva.estado == EstadoPeticion::Pendiente => {
-            viva.aviso_arranque = Some(cambio.aviso);
-            viva.foto_vista = Some(cambio.foto_vista);
+            // Cada aviso nuevo de la petición lleva el número siguiente: la
+            // ventana tiene que aprobar con el último a la vista (hallazgo 31).
+            let n = viva
+                .aviso_arranque
+                .as_ref()
+                .map_or(0, |aviso| aviso.n)
+                .saturating_add(1);
+            viva.aviso_arranque = Some(AvisoArranque { n, ..cambio.aviso });
+            viva.arranque_visto = Some(cambio.visto);
             if let Some(libre) = libre {
                 viva.libre = Some(libre);
                 viva.sudo_libre = true;

@@ -1247,7 +1247,6 @@ pub enum MensajeCliente {
         sudo_hasta_fin: bool,
         /// v12: el número (`AvisoArranque.n`) del aviso del arranque que la
         /// persona tenía a la vista al aprobar; `None` si no había aviso.
-        // CONTRATO-S2-DEC: lo manda la pista U y lo comprueba la pista V.
         #[serde(default)]
         aviso_n: Option<u32>,
     },

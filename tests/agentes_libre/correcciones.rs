@@ -11,14 +11,16 @@ use super::*;
 
 use magi::agentes::peticiones::MENSAJE_SUDO_NO_VALE;
 
-/// Aprueba una petición y espera su resolución hasta `plazo` (la de
+/// Aprueba una petición (con el aviso del arranque número `aviso_n` a la
+/// vista, si lo hay) y espera su resolución hasta `plazo` (la de
 /// `Banco::aprobar` espera 10 s, y una aprobación que espera al cerrojo de sudo
 /// del host tarda eso).
-async fn aprobar_con_plazo(
+pub(super) async fn aprobar_con_plazo(
     banco: &mut Banco,
     peticion: u64,
     clave: Option<&str>,
     hasta_fin: bool,
+    aviso_n: Option<u32>,
     plazo: Duration,
 ) -> ResolucionAgente {
     let peticion_id = RANGO_AGENTES + (1 << 45) + banco.siguiente();
@@ -32,7 +34,7 @@ async fn aprobar_con_plazo(
             sudo: clave.map(Secreto::nuevo),
             deliberacion: None,
             sudo_hasta_fin: hasta_fin,
-            aviso_n: None,
+            aviso_n,
         })
         .await;
     let buscar = |escenario: &Escenario| {
@@ -169,7 +171,9 @@ async fn lo_pedido_antes_de_abrir_la_via_compara_el_arranque_al_aprobarlo() {
     );
 
     // Con el aviso a la vista, corre por la vía libre.
-    let resolucion = banco.aprobar(peticion, Some(&clave), false).await;
+    let resolucion = banco
+        .aprobar_viendo(peticion, Some(&clave), false, Some(aviso.n))
+        .await;
     assert_eq!(resolucion.estado, EstadoPeticion::EnCurso, "{resolucion:?}");
     hecha(&puerta.esperar_fin(peticion).await);
     assert!(banco.autenticaciones() > autenticadas_antes);
@@ -252,6 +256,7 @@ async fn con_la_via_cerrandose_la_contrasena_espera_a_lo_que_corre() {
         peticion,
         Some(&clave),
         false,
+        None,
         Duration::from_secs(40),
     )
     .await;
@@ -289,6 +294,7 @@ async fn con_la_via_cerrandose_la_contrasena_espera_a_lo_que_corre() {
         peticion,
         Some(&clave),
         false,
+        None,
         Duration::from_secs(40),
     )
     .await;
@@ -366,6 +372,7 @@ async fn sin_comprobar_al_cerrar_la_contrasena_se_compara_con_la_foto_de_antes()
         peticion,
         Some(&clave),
         false,
+        None,
         Duration::from_secs(40),
     )
     .await;
@@ -392,6 +399,7 @@ async fn sin_comprobar_al_cerrar_la_contrasena_se_compara_con_la_foto_de_antes()
         peticion,
         Some(&clave),
         false,
+        None,
         Duration::from_secs(40),
     )
     .await;
@@ -423,6 +431,7 @@ async fn sin_comprobar_al_cerrar_la_contrasena_se_compara_con_la_foto_de_antes()
         peticion,
         Some(&clave),
         false,
+        Some(aviso.n),
         Duration::from_secs(40),
     )
     .await;
@@ -817,4 +826,91 @@ async fn una_contrasena_guardada_que_ya_no_vale_se_manda_una_sola_vez() {
             fila_de(lista, host).is_some_and(|f| f.sudo == SudoLibre::PidePermiso)
         })
         .await;
+}
+
+/// Hallazgo 28: un snippet cuyo comando lleva sudo, aprobado *con aprobación*
+/// (sin vía libre), queda en REGISTRO como «sudo si» (antes, «sudo no»: sin
+/// vía libre, el sudo de REGISTRO salía de si el plan pedía contraseña, y un
+/// snippet nunca la pide) y con el modo con el que se aprobó. El `sudo` del
+/// snippet es el falso de las pruebas (con contraseña: con `-n` falla y el
+/// snippet acaba con error), nunca el de verdad.
+#[tokio::test]
+async fn un_snippet_con_sudo_aprobado_fuera_de_la_via_anota_sudo_si() {
+    let prueba = "un_snippet_con_sudo_aprobado_fuera_de_la_via_anota_sudo_si";
+    let Some(mut banco) = Banco::montar(
+        prueba,
+        Montaje {
+            hosts: 1,
+            ..Montaje::default()
+        },
+    )
+    .await
+    else {
+        return;
+    };
+    let host = banco.host(1);
+    let rutas = banco.rutas();
+    let almacen = magi::almacen::abrir(&rutas.base_datos()).expect("abriendo la base de datos");
+    magi::almacen::snippets::crear(
+        almacen.conexion(),
+        &magi::snippets::DatosSnippet {
+            nombre: "con-sudo".into(),
+            comando: "sudo -n true".into(),
+            timeout_seg: 30,
+            destinos: vec![magi::snippets::Destino::Host {
+                id: host,
+                nombre: "prueba-1".into(),
+            }],
+            ..magi::snippets::DatosSnippet::default()
+        },
+    )
+    .expect("snippet");
+    almacen.cerrar().expect("cerrando");
+    dar_modo(
+        &rutas,
+        ModoAgente::ConAprobacion,
+        &[DestinoModo::Host(host)],
+    );
+    banco
+        .escenario
+        .enviar(&MensajeCliente::ModosCambiados)
+        .await;
+    let mut puerta = banco.puerta().await;
+    let id = puerta.siguiente_id();
+    let peticion = pendiente(
+        &puerta
+            .pedir(MensajePuertaCliente::LanzarSnippet {
+                id,
+                nombre: "con-sudo".into(),
+                host: "prueba-1".into(),
+                variables: Default::default(),
+            })
+            .await,
+    );
+    let fila = banco
+        .peticion_cuando(peticion, |fila| fila.estado == EstadoPeticion::Pendiente)
+        .await;
+    assert!(!fila.libre && !fila.sudo_libre, "{fila:?}");
+    assert_eq!(
+        banco.aprobar(peticion, None, false).await.estado,
+        EstadoPeticion::EnCurso
+    );
+    let fin = puerta.esperar_fin(peticion).await;
+    assert!(
+        matches!(fin, MensajePuertaServidor::Resultado { .. }),
+        "{fin:?}"
+    );
+    assert!(
+        banco.binarios.llamadas().contains("sudo -n true"),
+        "el sudo del snippet fue el falso: {}",
+        banco.binarios.llamadas()
+    );
+    let accion = ultima_accion(&banco);
+    assert!(
+        accion.contains("lanzar_snippet")
+            && accion.contains("modo con_aprobacion")
+            && accion.contains("aprobación aprobada")
+            && accion.contains("sudo si"),
+        "{accion}"
+    );
 }

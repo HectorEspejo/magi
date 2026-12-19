@@ -5,7 +5,8 @@
 //!
 //! Este módulo reúne lo común y reexporta las herramientas, que viven en dos
 //! ficheros: `puerta_sftp` (listar y leer) y `puerta_exec` (estado, logs,
-//! servicios y órdenes de lectura).
+//! servicios y órdenes de lectura). Las órdenes de lectura pasan por
+//! [`ejecutar_lectura`], que con vía libre en el host las corre bajo el bloqueo.
 //!
 //! **Lo que ve el agente nunca lleva datos del inventario** (D478): los textos
 //! de error de la conexión incluyen la dirección real del host («huella
@@ -27,11 +28,41 @@ use crate::modelo::Host;
 use super::conexiones::{conexion_para_canal, ConexionTomada, PoliticaConexion, UsoCanal};
 use super::EstadoServidor;
 
-pub(super) use super::puerta_exec::{ejecutar_lectura, estado_host, logs, servicios};
+pub(super) use super::puerta_exec::{estado_host, logs, servicios};
 pub(super) use super::puerta_sftp::{leer_fichero, listar_directorio};
 
 pub(super) type Estado = Arc<Mutex<EstadoServidor>>;
 pub(super) type Resultado = Result<RespuestaHerramienta, ErrorPuerta>;
+
+/// `ejecutar` con una orden de lectura (`puerta_exec::ejecutar_lectura`). Con
+/// vía libre en el host (decisión de Hector del 19 dic 2026), la orden corre
+/// también bajo el bloqueo (`setpriv` o `python3`), como una libre
+/// (`puerta_exec::ejecutar_lectura_con_bloqueo`), y con el turno de lectura del
+/// cerrojo de sudo del host, que se conserva hasta que acaba el `exec`: así
+/// tampoco corre mientras MAGI usa la contraseña de sudo de la persona en el
+/// host. Si el cerrojo no llega a tiempo, `ocupado` sin ejecutar nada. Sin vía
+/// libre con bloqueo, como siempre. Ni REGISTRO, ni la actividad, ni el resto
+/// de la lectura cambian: sigue siendo una lectura.
+pub(super) async fn ejecutar_lectura(
+    estado: &Estado,
+    peticion: &PeticionRemota,
+    orden: &str,
+    plazo: Duration,
+) -> Resultado {
+    let host = &peticion.host;
+    match super::puerta_libre::lectura_con_bloqueo(estado, host.id, &host.nombre).await? {
+        Some((bloqueo, turno)) => {
+            let resultado = super::puerta_exec::ejecutar_lectura_con_bloqueo(
+                estado, peticion, orden, plazo, bloqueo,
+            )
+            .await;
+            // El turno, hasta que acaba el `exec` (y la conexión ya se soltó).
+            drop(turno);
+            resultado
+        }
+        None => super::puerta_exec::ejecutar_lectura(estado, peticion, orden, plazo).await,
+    }
+}
 
 /// Mensajes constantes para el agente: dicen qué puede hacer, sin direcciones,
 /// usuarios, puertos, rutas de claves ni identidades.

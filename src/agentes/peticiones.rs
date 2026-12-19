@@ -389,7 +389,7 @@ pub struct AvisoArranque {
     /// vivos (salvo los de la propia foto), que la persona no ha visto aún: 20
     /// como mucho, con los argumentos tapados y recortados (decisión de Hector
     /// del 19 dic 2026: un proceso vivo puede leer la contraseña por `/proc`).
-    // CONTRATO-S2-DEC: lo rellena la pista V y lo pinta la pista U.
+    /// Lo rellena `servidor::puerta_libre` (`foto::con_procesos`).
     #[serde(default)]
     pub procesos: Vec<ProcesoVivo>,
     /// Los procesos que no caben en la lista o que el host no llegó a mirar.
