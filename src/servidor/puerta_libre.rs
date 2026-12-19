@@ -2617,6 +2617,17 @@ pub fn bloqueo_perdido(estado: &mut EstadoServidor, host_id: i64) {
     estado.libres_agentes.bloqueo_perdido(host_id);
 }
 
+/// ¿Debe quedarse en la ventana una contraseña de sudo para este host cuando
+/// el camino que la usaría no compara su arranque (Servicios, `F9`)? `Some` con
+/// el motivo, para la persona, si el host tiene una vía libre abierta,
+/// suspendida o cerrándose con foto de antes (o lo que corrió por ella aún no
+/// tiene resumen); `None` si la contraseña puede ir como siempre.
+// CONTRATO-S2-COR: la completa la pista S; la usa `servicios.rs` (pista R).
+pub fn contrasena_retenida(estado: &EstadoServidor, host_id: i64) -> Option<&'static str> {
+    let _ = (estado, host_id);
+    None
+}
+
 // ------------------------------------------------------- servidor y apagado
 
 /// `X` o `magi agentes cortar` (`CortarAgentes`): suelta todas las contraseñas,

@@ -1269,6 +1269,42 @@ pub(super) async fn probar_sudo(
     }
 }
 
+/// Prueba la contraseña de sudo UNA vez (`agentes.sh sudo_validar`, con el
+/// `PATH` del sistema y la contraseña solo tras `MAGI-LISTO`) sin ejecutar nada
+/// más: lo usa la aprobación para que una contraseña mal escrita deje la petición
+/// pendiente en vez de fallarla. Con el código del script: 0 vale; lo demás es
+/// el error de sudo de siempre (80, `ClaveRechazada`).
+// CONTRATO-S2-COR: la usa `aprobar` (pista S de las correcciones).
+#[allow(dead_code)]
+pub(super) async fn validar_sudo(
+    estado: &Estado,
+    peticion: &PeticionRemota,
+    clave: &Secreto,
+) -> Result<(), ErrorPuerta> {
+    comprobar_clave(Some(clave))?;
+    let script = script_de(estado).await;
+    let tomada = tomar_conexion(estado, peticion, UsoCanal::Subsistema).await?;
+    let resultado = correr_suborden(
+        &tomada,
+        &script,
+        "sudo_validar",
+        &[],
+        EntradaScript::Clave(Some(clave)),
+        PLAZO_VALIDAR_SUDO + PLAZO_PRUEBA_CORTA,
+        None,
+    )
+    .await;
+    tomada.soltar().await;
+    match resultado? {
+        Some(0) => Ok(()),
+        Some(codigo) => Err(error_de_sudo(codigo)),
+        None => Err(ErrorPuerta::nuevo(
+            CodigoError::HostInalcanzable,
+            MENSAJE_INALCANZABLE,
+        )),
+    }
+}
+
 /// ¿Puede el usuario de la conexión crear y renombrar ficheros en el
 /// directorio? Lo dice el propio host (`test -w` y `-x`: cuenta los grupos, las
 /// ACL y los sistemas de ficheros de solo lectura). `Ok(None)` si no se pudo
