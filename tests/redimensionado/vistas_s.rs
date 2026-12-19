@@ -144,6 +144,21 @@ fn lectura_sensible() -> DetallePeticionAgente {
     }
 }
 
+/// La misma lectura, pero la ruta es un enlace (revisión del Sprint 1 de la
+/// 18b): el destino va en `ruta_real` y la cabecera dice el tamaño y desde qué
+/// byte se lee, como la arma el servidor.
+fn lectura_por_enlace() -> DetallePeticionAgente {
+    DetallePeticionAgente {
+        ruta_real: Some("/home/usuario/.aws/credentials".to_string()),
+        cabecera: Some(
+            "fichero sensible: lo leído sale hacia el proveedor del modelo · 2048 B · desde el \
+             byte 100"
+                .to_string(),
+        ),
+        ..lectura_sensible()
+    }
+}
+
 fn con_plan(mut detalle: DetallePeticionAgente, accion: &str) -> DetallePeticionAgente {
     detalle.plan = Some(PlanDeliberacionAgente {
         accion: accion.to_string(),
@@ -308,6 +323,13 @@ fn instantaneas_de_la_lectura_de_un_sensible() {
     });
 }
 
+#[test]
+fn instantaneas_de_la_lectura_por_un_enlace() {
+    por_tamano("lectura_enlace", |cols, filas| {
+        con_detalle(cols, filas, lectura_por_enlace())
+    });
+}
+
 // -------------------------------------------------- motivo y esperas
 
 #[test]
@@ -443,6 +465,7 @@ pub(crate) fn dialogos() -> Vec<(&'static str, FabricaDialogo)> {
         ("DETALLE", Box::new(|| abierto(servicio()))),
         ("DETALLE", Box::new(|| abierto(snippet()))),
         ("DETALLE", Box::new(|| abierto(lectura_sensible()))),
+        ("DETALLE", Box::new(|| abierto(lectura_por_enlace()))),
     ]
 }
 

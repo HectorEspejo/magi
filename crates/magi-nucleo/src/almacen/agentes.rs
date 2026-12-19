@@ -15,9 +15,9 @@
 //! - **Modos.** Un modo (*mirar*, *con aprobación* o *libre*) sobre unos
 //!   destinos hasta una fecha. «Caducado» no se escribe: se deriva de
 //!   `caduca_en` en cada lectura ([`ModoDado::vigente`]). Un modo quitado no
-//!   vuelve; se da otro. Uno caducado sí se puede renovar. En un host vale el
-//!   mayor de los vigentes que lo cubren (eso lo decide la puerta, no el
-//!   almacén).
+//!   vuelve; se da otro. Uno caducado sí se puede renovar, salvo una vía
+//!   libre: se abre otra (informe §7.12). En un host vale el mayor de los
+//!   vigentes que lo cubren (eso lo decide la puerta, no el almacén).
 //! - **Destinos.** Exactamente uno de cuatro: un host `ssh` (los escritorios
 //!   remotos no tienen agente), un grupo (con los hosts que entren después),
 //!   una etiqueta por su nombre, en minúsculas y recortada (sobrevive a quedarse
@@ -29,11 +29,12 @@
 //!
 //! **Lectura tolerante (T38).** Las escribe otro proceso, así que cada fila se
 //! valida al leerla y las ilegibles (un modo desconocido, un destino con dos
-//! campos rellenos o con ninguno, un `todos` que no es 0 ni 1, una fecha vacía,
-//! una huella que no es un SHA-256, una columna con otro tipo, un texto que no
-//! es UTF-8...) se saltan con un aviso en el log, una sola vez por fila mientras
-//! siga rota: una fila mala no deja sin listar a las demás ni provoca un
-//! pánico. Saltarla es siempre del lado seguro: una fila que no se entiende
+//! campos rellenos o con ninguno, un `todos` que no es 0 ni 1, una fecha vacía
+//! o que no es una fecha, una caducidad que pasa de la duración máxima de su
+//! modo, una huella que no es un SHA-256, una columna con otro tipo, un texto
+//! que no es UTF-8...) se saltan con un aviso en el log, una sola vez por fila
+//! mientras siga rota: una fila mala no deja sin listar a las demás ni provoca
+//! un pánico. Saltarla es siempre del lado seguro: una fila que no se entiende
 //! nunca concede nada, y una clave ilegible cuenta como «sin clave». Pasado un
 //! tope de filas recordadas, el aviso es uno por lectura, con el recuento.
 //!
@@ -229,15 +230,16 @@ impl ModoDado {
     }
 }
 
-/// Lo que quitó un corte ([`cortar_modos`]): los modos vigentes y, de ellos,
-/// cuántos eran vías libres.
+/// Lo que quitó un corte ([`cortar_modos`]): cuántos modos vigentes, cuántos de
+/// ellos eran vías libres y cuáles.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CorteModos {
     pub modos: usize,
     pub libres: usize,
-    /// Los modos quitados, tal como estaban (con sus destinos), para anotar un
-    /// `modo_agentes_quitado` con «corte» por cada uno.
-    // CONTRATO-S1-CORRECCIONES: lo rellena `cortar_modos` (pista C).
+    /// Los modos quitados, tal como estaban antes del corte (sin quitar) y con
+    /// sus destinos, en orden de id, para anotar un `modo_agentes_quitado` con
+    /// «corte» por cada uno. Solo los que se pueden leer: una fila que no se
+    /// entiende se quita y cuenta en `modos`, pero no se sabe qué era.
     pub quitados: Vec<ModoDado>,
 }
 
@@ -302,6 +304,31 @@ pub fn validar_duracion(modo: ModoAgente, duracion_min: u32) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Margen, en minutos, sobre la duración máxima de un modo al leerlo.
+const MARGEN_DURACION_MIN: i64 = 1;
+
+/// La duración máxima de un modo, en minutos: 4 h la vía libre y 168 h *mirar*
+/// y *con aprobación*.
+fn duracion_maxima_min(modo: ModoAgente) -> u32 {
+    match modo {
+        ModoAgente::Libre => DURACIONES_LIBRE_MIN.iter().copied().max().unwrap_or(0),
+        ModoAgente::Mirar | ModoAgente::ConAprobacion => MODO_MAX_HORAS * 60,
+    }
+}
+
+/// ¿Pasa `caduca` de lo que puede durar el modo contado `desde` que se dio o se
+/// renovó, con un minuto de margen? Un tope que no se puede calcular cuenta
+/// como que pasa: no autoriza nada.
+fn pasa_de_su_duracion(
+    modo: ModoAgente,
+    desde: DateTime<FixedOffset>,
+    caduca: DateTime<FixedOffset>,
+) -> bool {
+    TimeDelta::try_minutes(i64::from(duracion_maxima_min(modo)) + MARGEN_DURACION_MIN)
+        .and_then(|maximo| desde.checked_add_signed(maximo))
+        .is_none_or(|tope| caduca > tope)
 }
 
 /// La fecha de un texto guardado, o `None` si no es una fecha ISO 8601.
@@ -692,11 +719,25 @@ fn leer_fila_modo(fila: &Row<'_>, id: i64) -> rusqlite::Result<FilaModo> {
     if creado_en.trim().is_empty() || caduca_en.trim().is_empty() {
         return fila_ilegible(id, "tiene una fecha vacía");
     }
-    if parsear_fecha(&caduca_en).is_none() {
+    let Some(caduca) = parsear_fecha(&caduca_en) else {
         return fila_ilegible(id, "la fecha de caducidad no es válida");
-    }
+    };
     if fecha_vacia(renovado_en.as_ref()) || fecha_vacia(quitado_en.as_ref()) {
         return fila_ilegible(id, "tiene una fecha vacía");
+    }
+    let Some(creado) = parsear_fecha(&creado_en) else {
+        return fila_ilegible(id, "la fecha de creación no es válida");
+    };
+    let renovado = match renovado_en.as_deref().map(parsear_fecha) {
+        None => None,
+        Some(Some(renovado)) => Some(renovado),
+        Some(None) => return fila_ilegible(id, "la fecha de renovación no es válida"),
+    };
+    // Como al darlo o renovarlo: la caducidad cuenta desde la última de las dos
+    // y no pasa de lo que dura su modo. Una que pasa (una base tocada a mano)
+    // sería un modo sin fin: se salta.
+    if pasa_de_su_duracion(modo, renovado.unwrap_or(creado), caduca) {
+        return fila_ilegible(id, "la caducidad pasa de la duración máxima de su modo");
     }
     // Quitado y quién lo quitó van juntos, y solo lo quitan el usuario o un
     // corte. Una fila a medias se salta: nunca concede nada.
@@ -908,9 +949,11 @@ pub fn dar_modo(
 }
 
 /// Renueva un modo: `caduca_en` pasa a ser `ahora` más la duración (en minutos,
-/// la que admite su modo) y `renovado_en`, `ahora`. Uno caducado sí se puede
-/// renovar. `false` si está quitado, si no existe o si su fila no se puede leer:
-/// un quitado no vuelve (se da otro modo).
+/// la que admite su modo) y `renovado_en`, `ahora`. Uno de *mirar* o *con
+/// aprobación* caducado sí se puede renovar; una vía libre caducada no, se abre
+/// otra (informe §7.12). `false` si está quitado, si es una vía libre que ya no
+/// está vigente en `ahora`, si no existe o si su fila no se puede leer: un
+/// quitado no vuelve (se da otro modo).
 pub fn renovar_modo(
     conexion: &Connection,
     id: i64,
@@ -935,6 +978,11 @@ pub fn renovar_modo(
         return Ok(false);
     };
     if modo.esta_quitado() {
+        return Ok(false);
+    }
+    // Se mira aquí, con el `ahora` de la transacción, y no solo en la vista: así
+    // ningún camino reabre una vía libre sin prepararla ni pasar por `Ctrl+K`.
+    if modo.modo == ModoAgente::Libre && !modo.vigente(&ahora) {
         return Ok(false);
     }
     validar_duracion(modo.modo, duracion_min)?;
@@ -964,32 +1012,36 @@ pub fn quitar_modo(conexion: &Connection, id: i64, por: &str, ahora: &str) -> Re
 }
 
 /// Quita todos los modos vigentes en `ahora` (sin quitar y sin caducar) con
-/// `quitado_por = corte` y dice cuántos, y cuántos de ellos eran vías libres.
-/// Los caducados no se tocan: ya no autorizan nada. Lo que no se puede leer
-/// (una caducidad que no es texto o fecha) no cuenta como vigente; un modo con
-/// un valor que no se entiende sí se quita si su caducidad es válida (quitar
-/// siempre es del lado seguro), pero no cuenta como vía libre. Es la mitad de
-/// `X` y de `magi agentes cortar`; la otra la hace el servidor.
+/// `quitado_por = corte` y dice cuántos, cuántos de ellos eran vías libres y
+/// cuáles (como estaban antes, con sus destinos, leídos en la misma
+/// transacción). Los caducados no se tocan: ya no autorizan nada. Lo que no se
+/// puede leer (una caducidad que no es texto o fecha) no cuenta como vigente;
+/// un modo con un valor que no se entiende sí se quita si su caducidad es
+/// válida (quitar siempre es del lado seguro), pero no cuenta como vía libre ni
+/// va en `quitados`. Es la mitad de `X` y de `magi agentes cortar`; la otra la
+/// hace el servidor.
 pub fn cortar_modos(conexion: &Connection, ahora: &str) -> Result<CorteModos> {
     let ahora_fecha = exigir_ahora(ahora)?;
     let ahora = formatear_fecha(&ahora_fecha);
     let transaccion = transaccion(conexion)?;
-    let candidatos: Vec<(i64, Option<String>, Option<String>)> = {
-        let mut sentencia = transaccion.prepare(
-            "SELECT id, modo, caduca_en FROM MODOS_AGENTES WHERE quitado_en IS NULL ORDER BY id",
-        )?;
+    let candidatos: Vec<(i64, Option<String>, Option<String>, FilaModo)> = {
+        let mut sentencia = transaccion.prepare(&format!(
+            "{SELECCION_MODO} WHERE quitado_en IS NULL ORDER BY id"
+        ))?;
         let filas = sentencia.query_map([], |fila| {
-            // Lo que tiene otro tipo no se entiende: ni vigente ni libre.
+            // Lo que tiene otro tipo no se entiende: ni vigente ni libre. La
+            // fila entera, como en los listados, es lo que se devuelve.
             Ok((
                 fila.get::<_, i64>(0)?,
                 fila.get::<_, String>(1).ok(),
-                fila.get::<_, String>(2).ok(),
+                fila.get::<_, String>(3).ok(),
+                mapear_modo(fila)?,
             ))
         })?;
         filas.collect::<rusqlite::Result<Vec<_>>>()?
     };
     let mut corte = CorteModos::default();
-    for (id, modo, caduca_en) in candidatos {
+    for (id, modo, caduca_en, como_estaba) in candidatos {
         let vigente = caduca_en
             .as_deref()
             .and_then(parsear_fecha)
@@ -1007,8 +1059,12 @@ pub fn cortar_modos(conexion: &Connection, ahora: &str) -> Result<CorteModos> {
             if modo.as_deref().and_then(ModoAgente::desde_texto) == Some(ModoAgente::Libre) {
                 corte.libres += 1;
             }
+            if let Ok(como_estaba) = como_estaba {
+                corte.quitados.push(como_estaba);
+            }
         }
     }
+    cargar_destinos(&transaccion, &mut corte.quitados)?;
     transaccion.commit()?;
     Ok(corte)
 }
@@ -1158,6 +1214,28 @@ mod pruebas {
             for mala in [0, 15, 59, 61, 90, 10_020 + 61, 10_140, u32::MAX] {
                 assert!(validar_duracion(modo, mala).is_err(), "{modo:?} {mala}");
             }
+        }
+    }
+
+    #[test]
+    fn la_caducidad_leida_no_pasa_de_lo_que_dura_su_modo_con_un_minuto_de_margen() {
+        assert_eq!(duracion_maxima_min(ModoAgente::Libre), 240);
+        assert_eq!(duracion_maxima_min(ModoAgente::Mirar), 10_080);
+        assert_eq!(duracion_maxima_min(ModoAgente::ConAprobacion), 10_080);
+        let desde = exigir_ahora("2026-12-05T10:00:00+01:00").unwrap();
+        let en = |texto: &str| exigir_ahora(texto).unwrap();
+        let libre = |caduca: &str| pasa_de_su_duracion(ModoAgente::Libre, desde, en(caduca));
+        assert!(!libre("2026-12-05T14:01:00+01:00"));
+        assert!(!libre("2026-12-05T13:01:00Z"), "es el mismo instante");
+        assert!(libre("2026-12-05T14:01:01+01:00"));
+        assert!(libre("2027-12-05T10:00:00+01:00"));
+        // Una caducidad ya pasada no pasa de nada: es un modo caducado.
+        assert!(!libre("2020-01-01T00:00:00+00:00"));
+        for modo in [ModoAgente::Mirar, ModoAgente::ConAprobacion] {
+            let pasa = |caduca: &str| pasa_de_su_duracion(modo, desde, en(caduca));
+            assert!(!pasa("2026-12-12T10:01:00+01:00"), "{modo:?}");
+            assert!(pasa("2026-12-12T10:01:01+01:00"), "{modo:?}");
+            assert!(pasa("9999-12-31T23:59:59+00:00"), "{modo:?}");
         }
     }
 

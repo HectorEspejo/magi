@@ -38,12 +38,25 @@
 //!   al servidor.
 //! - **Conectados y modos** (Fase 18b). Las ventanas ven las conexiones de la
 //!   puerta (`AgentesConectados`, lista completa): detrás de su `Bienvenida`
-//!   (siempre, aunque no haya ninguna), al admitir y al cerrar una, y lo que
-//!   cambia sin avisar (la última llamada, las peticiones vivas) agrupado por
-//!   [`revisar`], como mucho 4 veces por segundo. El servidor guarda además una
-//!   instantánea de los modos ([`InstantaneaModos`]) que relee con cada
-//!   `ModosCambiados` y cada 30 s, para la vía libre del Sprint 2; la
-//!   evaluación no la usa.
+//!   (siempre, aunque no haya ninguna) y, cuando cambia algo (se admite o se
+//!   cierra una, la última llamada, las peticiones vivas), agrupado por
+//!   [`revisar`]: como mucho 4 veces por segundo, también con un agente que abre
+//!   y cierra conexiones en bucle. El servidor guarda además una instantánea de
+//!   los modos ([`InstantaneaModos`]) que relee con cada `ModosCambiados` y cada
+//!   30 s (y, si falla, pronto y con espera creciente), para la vía libre del
+//!   Sprint 2 y para cortar las lecturas directas en curso cuyo host deja de
+//!   estar cubierto ([`CoberturaLeida`]); la evaluación no la usa.
+//! - **Lo ya admitido** (R-1 de la revisión del Sprint 1). Quitar un modo, que
+//!   caduque o poner `sin-agentes` vale también para lo que se pidió antes:
+//!   antes de lanzar nada en el host, con la conexión ya tomada (también tras la
+//!   espera del llavero), se vuelven a leer las tablas ([`conectar_y_comprobar`]);
+//!   `esperar` no entrega la salida de una petición cuyo host ya no está
+//!   cubierto ([`cobertura_de`], `puerta_peticiones::esperar`), y las lecturas
+//!   directas en curso se cortan con cada relectura de los modos. Lo aprobado
+//!   por la persona que ya corre termina con su plazo (sin entregar su salida).
+//! - **Clave rehecha** (R-2). Una conexión cuya petición da `clave_no_valida` se
+//!   cierra tras contestar (el cliente abre otra con la clave releída), y una
+//!   conexión con una clave que ya no vale no es destino de `PideLlavero`.
 //! - **Evaluación** (informe §7.1), en cada petición y leyendo las tablas en el
 //!   momento (nada de cachés; la lectura va por la **conexión de lectura propia
 //!   de la puerta**, no por `estado.lectura`, dentro de `spawn_blocking` y con un
@@ -453,50 +466,240 @@ pub struct InstantaneaModos {
     pub leida: Option<Instant>,
     /// Cuándo empezó la última relectura (buena o fallida): la periódica cuenta
     /// sus 30 s desde aquí, así que una base de datos que no se deja leer no se
-    /// reintenta en cada vuelta de [`revisar`].
+    /// reintenta en cada vuelta de [`revisar`] (para eso está `reintento`).
     intentada: Option<Instant>,
-    /// Turnos de relectura pedidos y el de la última que se aplicó: dos
-    /// relecturas a la vez pueden acabar en cualquier orden, y una más vieja no
-    /// pisa lo que ya leyó una más nueva.
+    /// Turnos de relectura pedidos: dos relecturas a la vez pueden acabar en
+    /// cualquier orden, y solo se aplica la del último turno pedido (una más
+    /// vieja nunca deja una instantánea más antigua que el último
+    /// `ModosCambiados`).
     pedida: u64,
-    aplicada: u64,
+    /// Relecturas del último turno que fallaron seguidas: la siguiente se
+    /// reintenta pronto, con una espera que crece ([`espera_de_reintento`]).
+    fallos: u32,
+    /// Cuándo toca reintentar tras un fallo; `None`, la periódica de siempre.
+    reintento: Option<Instant>,
 }
 
-/// Relee los modos de agentes (`ModosCambiados` de una ventana, que acaba de
-/// escribir MODOS_AGENTES, o la relectura periódica de [`revisar`], por si
-/// cambian sin que el servidor se entere): por la lectura propia de la puerta
-/// (nunca por `estado.lectura`), sin el estado bloqueado mientras lee. Con lo
-/// leído sube la `generacion` de [`InstantaneaModos`] y avisa a la vía libre
-/// (`puerta_libre::modos_releidos`). Se llama siempre en una tarea aparte,
-/// nunca en el bucle de mensajes de una ventana. Si no se puede leer, se queda
-/// lo anterior y se dice en el log.
+impl InstantaneaModos {
+    /// Empieza un turno de relectura: lo cuenta y lo marca como intentado (la
+    /// periódica cuenta desde aquí y el reintento pendiente ya no hace falta).
+    fn empezar(&mut self, ahora: Instant) -> u64 {
+        self.pedida += 1;
+        self.intentada = Some(ahora);
+        self.reintento = None;
+        self.pedida
+    }
+
+    /// Aplica lo que leyó el turno `turno`, solo si es el último que se pidió:
+    /// si después se pidió otro, ese traerá lo más nuevo (o, si falla, se
+    /// reintentará pronto). `true` si se aplicó.
+    fn aplicar(&mut self, turno: u64, modos: Vec<ModoDado>, ahora: Instant) -> bool {
+        if turno != self.pedida {
+            return false;
+        }
+        self.generacion += 1;
+        self.modos = modos;
+        self.leida = Some(ahora);
+        self.fallos = 0;
+        self.reintento = None;
+        true
+    }
+
+    /// El turno `turno` no pudo leer: si es el último que se pidió, se reintenta
+    /// pronto (1 s, 2 s, 4 s… hasta la relectura periódica), en vez de esperar
+    /// los 30 s de la periódica. El fallo de un turno ya superado no cuenta: el
+    /// que lo superó está en camino.
+    fn fallar(&mut self, turno: u64, ahora: Instant) {
+        if turno != self.pedida {
+            return;
+        }
+        self.fallos = self.fallos.saturating_add(1);
+        self.reintento = Some(ahora + espera_de_reintento(self.fallos));
+    }
+
+    /// ¿Toca releer? El reintento tras un fallo, si lo hay; si no, la periódica.
+    fn toca(&self, ahora: Instant, intervalo: Duration) -> bool {
+        match self.reintento {
+            Some(cuando) => ahora >= cuando,
+            None => self
+                .intentada
+                .is_none_or(|intentada| ahora.saturating_duration_since(intentada) >= intervalo),
+        }
+    }
+}
+
+/// Lo que se espera antes de reintentar una relectura de los modos que falló
+/// `fallos` veces seguidas: 1 s, 2 s, 4 s… y nunca más que la relectura
+/// periódica.
+fn espera_de_reintento(fallos: u32) -> Duration {
+    let exponente = fallos.saturating_sub(1).min(5);
+    Duration::from_secs(1u64 << exponente).min(RELECTURA_MODOS)
+}
+
+/// Cómo cubrían los modos los hosts en una relectura (Fase 18b, R-1 de la
+/// revisión del Sprint 1): qué hosts estaban cubiertos y cuándo **empezó** la
+/// lectura. Lo vigilan las lecturas directas en curso ([`VigiliaCobertura`]):
+/// si una relectura empezada después que ellas dice que su host ya no está
+/// cubierto, se cortan.
+#[derive(Debug)]
+pub(super) struct CoberturaLeida {
+    /// Cuándo empezó la lectura (una lectura más vieja que la llamada no dice
+    /// nada de ella).
+    desde: Instant,
+    /// Había algún modo vigente.
+    hay_vigentes: bool,
+    /// Los hosts que cubría algún modo vigente (visibles: `ssh` y sin
+    /// `sin-agentes`).
+    cubiertos: HashSet<i64>,
+}
+
+impl CoberturaLeida {
+    /// El error que daría una petición nueva a ese host, si ya no está cubierto.
+    fn error_para(&self, host_id: i64) -> Option<ErrorPuerta> {
+        if !self.hay_vigentes {
+            Some(error_fijo(CodigoError::SinPermiso))
+        } else if self.cubiertos.contains(&host_id) {
+            None
+        } else {
+            Some(error_fijo(CodigoError::HostNoDisponible))
+        }
+    }
+}
+
+/// El aviso de cobertura de la puerta: la última [`CoberturaLeida`] (`None`
+/// hasta la primera relectura).
+#[derive(Debug)]
+struct AvisoCobertura(tokio::sync::watch::Sender<Option<Arc<CoberturaLeida>>>);
+
+impl Default for AvisoCobertura {
+    fn default() -> Self {
+        Self(tokio::sync::watch::channel(None).0)
+    }
+}
+
+/// Lo que una lectura directa de la puerta necesita para enterarse de que su
+/// host dejó de estar cubierto mientras corría (quitar el modo, que caduque o
+/// poner `sin-agentes`; R-1): como [`peticiones::VigiliaCortes`], se toma **al
+/// empezar la llamada**, antes de leer las tablas, y solo cuenta lo que se leyó
+/// después.
+#[derive(Clone)]
+pub(super) struct VigiliaCobertura {
+    inicio: Instant,
+    receptor: tokio::sync::watch::Receiver<Option<Arc<CoberturaLeida>>>,
+}
+
+impl VigiliaCobertura {
+    /// ¿Dice una relectura empezada después de la llamada que el host ya no está
+    /// cubierto? Con el error que daría una petición nueva.
+    fn perdida_en(
+        inicio: Instant,
+        leida: &Option<Arc<CoberturaLeida>>,
+        host_id: i64,
+    ) -> Option<ErrorPuerta> {
+        leida
+            .as_ref()
+            .filter(|leida| leida.desde > inicio)
+            .and_then(|leida| leida.error_para(host_id))
+    }
+
+    /// Lo mismo, con la última relectura que hay ahora.
+    pub(super) fn perdida_ya(&self, host_id: i64) -> Option<ErrorPuerta> {
+        Self::perdida_en(self.inicio, &self.receptor.borrow(), host_id)
+    }
+
+    /// Espera a que una relectura empezada después de la llamada diga que el
+    /// host ya no está cubierto, y da su error. No termina si no lo dice.
+    pub(super) async fn perdida(&self, host_id: i64) -> ErrorPuerta {
+        let mut receptor = self.receptor.clone();
+        let inicio = self.inicio;
+        let error = match receptor
+            .wait_for(|leida| Self::perdida_en(inicio, leida, host_id).is_some())
+            .await
+        {
+            Ok(leida) => Self::perdida_en(inicio, &leida, host_id),
+            Err(_) => None,
+        };
+        match error {
+            Some(error) => error,
+            None => std::future::pending().await,
+        }
+    }
+}
+
+/// Relee los modos de agentes por una `ModosCambiados` de una ventana, que
+/// acaba de escribir MODOS_AGENTES: ver [`releer_turno`]. Se llama siempre en
+/// una tarea aparte, nunca en el bucle de mensajes de una ventana.
 pub(super) async fn modos_cambiados(estado: &Estado) {
     let turno = {
         let mut estado_bloqueado = estado.lock().await;
         if estado_bloqueado.apagando {
             return;
         }
-        let modos = &mut estado_bloqueado.modos_agentes;
-        modos.pedida += 1;
-        modos.intentada = Some(Instant::now());
-        modos.pedida
+        estado_bloqueado.modos_agentes.empezar(Instant::now())
     };
-    let leidos = leer_propia(estado, |almacen| almacen.modos_vigentes_agentes()).await;
+    releer_turno(estado, turno).await;
+}
+
+/// La relectura del turno `turno` (`ModosCambiados` o la periódica de
+/// [`revisar`], por si los modos cambian sin que el servidor se entere): por la
+/// lectura propia de la puerta (nunca por `estado.lectura`), sin el estado
+/// bloqueado mientras lee. Lee los modos vigentes y los hosts.
+///
+/// Si es el último turno pedido, sube la `generacion` de [`InstantaneaModos`],
+/// avisa a la vía libre (`puerta_libre::modos_releidos`), publica qué hosts
+/// siguen cubiertos ([`CoberturaLeida`]) y corta las lecturas directas en curso
+/// cuyo host ya no lo está (R-1): las órdenes de lectura del registro de
+/// peticiones aquí mismo, y las demás, que lo vigilan, en cuanto ven la
+/// publicación. Lo aprobado por la persona que ya corre no se corta: termina
+/// con su plazo, y su salida no se entrega si el host sigue sin cubrir
+/// (`puerta_peticiones::esperar`). Si no se puede leer, se queda lo anterior,
+/// se dice en el log y se reintenta pronto.
+async fn releer_turno(estado: &Estado, turno: u64) {
+    let desde = Instant::now();
+    let leidos = leer_propia(estado, |almacen| {
+        Ok((almacen.modos_vigentes_agentes()?, almacen.listar_hosts()?))
+    })
+    .await;
     let mut estado_bloqueado = estado.lock().await;
     match leidos {
-        Ok(modos) => {
-            let instantanea = &mut estado_bloqueado.modos_agentes;
-            // Una relectura pedida después ya dejó lo suyo, que es más nuevo.
-            if turno <= instantanea.aplicada {
+        Ok((modos, hosts)) => {
+            let ahora = crate::modelo::fecha_ahora();
+            let visibles = modos::hosts_visibles(&modos, &hosts, &ahora, |_| CondicionesHost {
+                con_verificaciones: false,
+                libre_suspendido: true,
+            });
+            let cobertura = CoberturaLeida {
+                desde,
+                hay_vigentes: visibles.is_ok(),
+                cubiertos: visibles
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|(host, _)| host.id)
+                    .collect(),
+            };
+            if !estado_bloqueado
+                .modos_agentes
+                .aplicar(turno, modos, Instant::now())
+            {
                 return;
             }
-            instantanea.aplicada = turno;
-            instantanea.generacion += 1;
-            instantanea.modos = modos;
-            instantanea.leida = Some(Instant::now());
             super::puerta_libre::modos_releidos(&mut estado_bloqueado);
+            let cobertura = Arc::new(cobertura);
+            peticiones::cortar_lecturas_sin_cobertura(
+                &mut estado_bloqueado,
+                |host_id| cobertura.error_para(host_id),
+                desde,
+            );
+            estado_bloqueado
+                .puerta_control
+                .cobertura
+                .0
+                .send_replace(Some(cobertura));
         }
-        Err(error) => warn!("la puerta no pudo releer los modos de agentes: {error:#}"),
+        Err(error) => {
+            warn!("la puerta no pudo releer los modos de agentes: {error:#}");
+            estado_bloqueado.modos_agentes.fallar(turno, Instant::now());
+        }
     }
 }
 
@@ -509,12 +712,11 @@ fn intervalo_relectura(rutas: &Rutas) -> Duration {
         .unwrap_or(RELECTURA_MODOS)
 }
 
-/// ¿Toca la relectura periódica de los modos?
+/// ¿Toca releer los modos (la periódica o el reintento tras un fallo)?
 fn toca_releer(estado: &EstadoServidor) -> bool {
     estado
         .modos_agentes
-        .intentada
-        .is_none_or(|intentada| intentada.elapsed() >= intervalo_relectura(&estado.rutas))
+        .toca(Instant::now(), intervalo_relectura(&estado.rutas))
 }
 
 /// Las conexiones de la puerta tal como las ven las ventanas
@@ -540,22 +742,22 @@ pub(super) fn conectados(estado: &EstadoServidor) -> Vec<InfoAgenteConectado> {
     lista
 }
 
-/// Difunde `AgentesConectados` a todas las ventanas (lista completa, T27): al
-/// admitir y al cerrar una conexión, al momento. Con el estado bloqueado.
-pub(super) fn difundir_conectados(estado: &EstadoServidor) {
-    let lista = conectados(estado);
-    *estado.puerta_control.conectados_difundidos() = lista.clone();
-    super::difusion::difundir(
-        &estado.clientes,
-        MensajeServidor::AgentesConectados { lista },
-    );
+/// Las conexiones de la puerta cambiaron (se admitió o se cerró una): la lista
+/// la difunde [`revisar`] en cuanto pueda, con el ritmo de siempre (como mucho
+/// 4 difusiones por segundo, R-3): un agente que abre y cierra conexiones en
+/// bucle no inunda a las ventanas. La lista que va detrás de cada `Bienvenida`
+/// no depende de esto. Con el estado bloqueado.
+pub(super) fn marcar_conectados(estado: &EstadoServidor) {
+    estado.puerta_control.despertar_conectados.notify_one();
 }
 
-/// Lo mismo, solo si la lista cambió desde la última difusión: la última
-/// llamada de cada conexión y sus peticiones vivas cambian sin que nadie avise,
-/// así que [`revisar`] lo mira cada [`RITMO_CONECTADOS`] (como mucho 4
-/// difusiones por segundo, por muchas llamadas que haya). Con el estado
-/// bloqueado.
+/// Difunde `AgentesConectados` si la lista cambió desde la última difusión: la
+/// última llamada de cada conexión y sus peticiones vivas cambian sin que nadie
+/// avise, y las conexiones que entran y salen lo marcan
+/// ([`marcar_conectados`]); [`revisar`] lo mira cada [`RITMO_CONECTADOS`] o en
+/// cuanto lo despiertan, con [`RITMO_CONECTADOS`] entre dos difusiones (como
+/// mucho 4 por segundo, por muchas llamadas o conexiones que haya). Con el
+/// estado bloqueado.
 fn difundir_conectados_si_cambio(estado: &EstadoServidor) {
     let lista = conectados(estado);
     {
@@ -565,28 +767,47 @@ fn difundir_conectados_si_cambio(estado: &EstadoServidor) {
         }
         difundidos.clone_from(&lista);
     }
+    *estado.puerta_control.ultima_difusion_conectados() = Some(Instant::now());
     super::difusion::difundir(
         &estado.clientes,
         MensajeServidor::AgentesConectados { lista },
     );
 }
 
-/// La revisión de fondo de la puerta (Fase 18b), cada [`RITMO_CONECTADOS`]:
+/// La revisión de fondo de la puerta (Fase 18b), cada [`RITMO_CONECTADOS`] o en
+/// cuanto se admite o se cierra una conexión ([`marcar_conectados`]):
 ///
-/// - difunde `AgentesConectados` si cambió algo que no avisa (la última llamada,
-///   las peticiones vivas), agrupado: como mucho 4 veces por segundo, y solo con
-///   alguna ventana conectada (la que llega lo recibe detrás de su `Bienvenida`);
+/// - difunde `AgentesConectados` si cambió algo, agrupado: entre dos difusiones
+///   pasan al menos [`RITMO_CONECTADOS`] (como mucho 4 por segundo), y solo con
+///   alguna ventana conectada (la que llega lo recibe detrás de su `Bienvenida`).
+///   Si llevaba rato sin difundir, lo que despierta se difunde al momento;
 /// - relee los modos cada [`RELECTURA_MODOS`] (por si cambian sin que ninguna
-///   ventana mande `ModosCambiados`), en una tarea aparte para que una lectura
-///   lenta no retrase lo demás. La primera, al arrancar.
+///   ventana mande `ModosCambiados`) o, si la última relectura falló, en el
+///   reintento, en una tarea aparte para que una lectura lenta no retrase lo
+///   demás. La primera, al arrancar.
 ///
 /// Termina al apagarse el servidor.
 pub(super) async fn revisar(estado: Estado) {
-    let rutas = estado.lock().await.rutas.clone();
+    let (rutas, control) = {
+        let estado_bloqueado = estado.lock().await;
+        (
+            estado_bloqueado.rutas.clone(),
+            estado_bloqueado.puerta_control.clone(),
+        )
+    };
     let mut ritmo = tokio::time::interval(RITMO_CONECTADOS);
     ritmo.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
-        ritmo.tick().await;
+        tokio::select! {
+            _ = ritmo.tick() => {}
+            () = control.despertar_conectados.notified() => {}
+        }
+        // Entre dos difusiones, al menos el ritmo: lo que despierta antes espera
+        // lo que falte (lo que llegue mientras tanto va en la misma).
+        let falta = control.falta_para_difundir();
+        if !falta.is_zero() {
+            tokio::time::sleep(falta).await;
+        }
         // Solo hace algo con un gancho de pruebas puesto: así las pruebas ven
         // la instantánea de los modos sin abrir antes una conexión a la puerta.
         registrar_estado_de_pruebas(&rutas, &estado);
@@ -599,16 +820,14 @@ pub(super) async fn revisar(estado: Estado) {
             if !estado_bloqueado.clientes.is_empty() {
                 difundir_conectados_si_cambio(&estado_bloqueado);
             }
-            let toca = toca_releer(&estado_bloqueado);
-            if toca {
-                // Marcada ya: la vuelta siguiente no lanza otra mientras esta lee.
-                estado_bloqueado.modos_agentes.intentada = Some(Instant::now());
-            }
-            toca
+            // El turno se toma ya: la vuelta siguiente no lanza otra mientras
+            // esta lee.
+            toca_releer(&estado_bloqueado)
+                .then(|| estado_bloqueado.modos_agentes.empezar(Instant::now()))
         };
-        if releer {
+        if let Some(turno) = releer {
             let estado = estado.clone();
-            tokio::spawn(async move { modos_cambiados(&estado).await });
+            tokio::spawn(async move { releer_turno(&estado, turno).await });
         }
     }
 }
@@ -1179,6 +1398,37 @@ pub struct ControlPuerta {
     /// La última lista de `AgentesConectados` que se difundió: [`revisar`] solo
     /// vuelve a difundir si cambia.
     conectados: std::sync::Mutex<Vec<InfoAgenteConectado>>,
+    /// Cuándo se difundió esa lista: entre dos difusiones pasa al menos
+    /// [`RITMO_CONECTADOS`].
+    ultima_difusion: std::sync::Mutex<Option<Instant>>,
+    /// Despierta a [`revisar`] cuando entra o sale una conexión
+    /// ([`marcar_conectados`]).
+    despertar_conectados: tokio::sync::Notify,
+    /// Qué hosts cubrían los modos en la última relectura (R-1).
+    cobertura: AvisoCobertura,
+    /// La clave vigente tal como la vio la última lectura de la puerta (R-2):
+    /// una conexión con otra clave no es destino de `PideLlavero`.
+    clave_vista: std::sync::Mutex<ClaveVista>,
+}
+
+/// La clave de `CLAVE_AGENTES` según la lectura más reciente de la puerta (por
+/// cuándo empezó: una lectura más vieja que acaba después no la pisa).
+#[derive(Default)]
+struct ClaveVista {
+    /// Cuándo empezó la lectura que la vio; `None`, ninguna todavía.
+    desde: Option<Instant>,
+    /// El hash de la vigente; `None` si MAGI no tenía clave (o su fila no se
+    /// podía leer).
+    hash: Option<String>,
+}
+
+/// `Debug` a mano: ni la huella de la clave.
+impl std::fmt::Debug for ClaveVista {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClaveVista")
+            .field("desde", &self.desde)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Una conexión a un host que abre la puerta y que puede pedir la contraseña del
@@ -1266,6 +1516,48 @@ impl ControlPuerta {
         self.conectados
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn ultima_difusion_conectados(&self) -> std::sync::MutexGuard<'_, Option<Instant>> {
+        self.ultima_difusion
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Lo que falta para que pueda salir otra difusión de `AgentesConectados`
+    /// (cero si la última fue hace [`RITMO_CONECTADOS`] o más).
+    fn falta_para_difundir(&self) -> Duration {
+        self.ultima_difusion_conectados()
+            .map_or(Duration::ZERO, |ultima| {
+                RITMO_CONECTADOS.saturating_sub(ultima.elapsed())
+            })
+    }
+
+    fn clave_vista(&self) -> std::sync::MutexGuard<'_, ClaveVista> {
+        self.clave_vista
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Una lectura que empezó en `desde` vio esta clave vigente (o ninguna):
+    /// se guarda si es la más reciente.
+    fn ver_clave(&self, desde: Instant, vigente: Option<&ClaveAgentes>) {
+        let mut vista = self.clave_vista();
+        if vista.desde.is_none_or(|anterior| desde >= anterior) {
+            vista.desde = Some(desde);
+            vista.hash = vigente.map(|clave| clave.clave_hash.clone());
+        }
+    }
+
+    /// ¿Sigue siendo la vigente la clave de ese hash, según la última lectura?
+    /// Sin ninguna lectura todavía, sí (no se sabe otra cosa).
+    fn clave_sigue_valiendo(&self, hash: &str) -> bool {
+        let vista = self.clave_vista();
+        vista.desde.is_none()
+            || vista
+                .hash
+                .as_deref()
+                .is_some_and(|vigente| claves::iguales_tiempo_constante(vigente, hash))
     }
 
     /// Registra la solicitud de conexión `id_solicitud`: con `clave`, de una
@@ -2072,6 +2364,7 @@ pub(super) async fn tarea_conexion(stream: UnixStream, estado: Estado) {
                 }
                 let estado = estado.clone();
                 let cola = cola.clone();
+                let conexion = token.clone();
                 let token = token.child_token();
                 tokio::spawn(async move {
                     let _tarea = tarea;
@@ -2090,8 +2383,22 @@ pub(super) async fn tarea_conexion(stream: UnixStream, estado: Estado) {
                                 );
                             }
                         }
+                        let de_clave = matches!(
+                            respuesta,
+                            MensajePuertaServidor::Error {
+                                codigo: CodigoError::ClaveNoValida,
+                                ..
+                            }
+                        );
                         // Con la cola llena espera su sitio (contrapresión).
                         let _ = cola.enviar(respuesta).await;
+                        // R-2: la clave de esta conexión ya no vale (se rehízo):
+                        // contestado el error, se cierra como un cierre normal
+                        // (deja su hueco y sus cuentas, y no la ven las ventanas).
+                        // El cliente abre otra con la clave releída.
+                        if de_clave {
+                            conexion.cancel();
+                        }
                     }
                 });
             }
@@ -2116,8 +2423,8 @@ async fn limpiar_conexion(estado: &Estado, puerta_id: u32) {
     // sin haber pedido aprobación se cancela y lo aprobado termina con su plazo.
     // Con `magi agente`, todo sigue vivo para el siguiente proceso (D502).
     peticiones::conexion_cerrada(&mut estado_bloqueado, puerta_id, conexion.identidad.cliente);
-    // Las ventanas dejan de verla al momento.
-    difundir_conectados(&estado_bloqueado);
+    // Las ventanas dejan de verla en la siguiente difusión de `revisar`.
+    marcar_conectados(&estado_bloqueado);
 }
 
 /// El `Hola` de una conexión, ya leído: lo que necesita la admisión.
@@ -2195,10 +2502,15 @@ async fn admitir(
     let hash = claves::hash_de(clave);
     let (control, base) = datos_de_lectura(estado).await;
     let vigente = control
-        .leer_en_bloqueo(base, None, |almacen| almacen.clave_agentes())
+        .leer_en_bloqueo(base, None, |almacen| {
+            Ok((Instant::now(), almacen.clave_agentes()?))
+        })
         .await;
     let vigente = match vigente {
-        Ok(vigente) => vigente,
+        Ok((desde, vigente)) => {
+            control.ver_clave(desde, vigente.as_ref());
+            vigente
+        }
         Err(error) => {
             warn!("la puerta no pudo leer la clave de agentes: {error:#}");
             rechazar(
@@ -2278,9 +2590,9 @@ async fn admitir(
         version: VERSION_PUERTA,
         version_app: Some(env!("CARGO_PKG_VERSION").to_string()),
     });
-    // Con la conexión ya en `puertas`, las ventanas la ven al momento (y otra
-    // vez al cerrarla, en `limpiar_conexion`).
-    difundir_conectados(&estado_bloqueado);
+    // Con la conexión ya en `puertas`, las ventanas la ven en la siguiente
+    // difusión de `revisar` (y otra vez al cerrarla, en `limpiar_conexion`).
+    marcar_conectados(&estado_bloqueado);
     Some((puerta_id, identidad.nombre))
 }
 
@@ -2359,10 +2671,16 @@ pub(super) fn atiende_llavero(estado: &EstadoServidor, puerta_id: u32) -> bool {
 /// abandonó su anfitrión, o su respuesta va camino del cliente) no cuenta desde
 /// que `magi mcp` lo dijo con `aplazar` hasta su siguiente llamada
 /// ([`ConexionPuerta::sin_llamada_en`]).
-fn con_llamada_mcp(conexion: &ConexionPuerta) -> bool {
+///
+/// Y una conexión cuya clave ya no vale (R-2: se rehízo, según la última lectura
+/// de la puerta) o que ya se está cerrando no es destino de nada: su siguiente
+/// petición da `clave_no_valida` y la cierra.
+fn con_llamada_mcp(control: &ControlPuerta, conexion: &ConexionPuerta) -> bool {
     conexion.identidad.cliente == ClientePuerta::Mcp
         && conexion.tareas.load(Ordering::SeqCst) > 0
         && conexion.sin_llamada_en != Some(conexion.llamadas.load(Ordering::SeqCst))
+        && !conexion.cancelar.is_cancelled()
+        && control.clave_sigue_valiendo(&conexion.hash_clave)
 }
 
 /// Una conexión `magi mcp` con esa clave y una llamada en vuelo, si la hay.
@@ -2370,7 +2688,9 @@ fn conexion_mcp_con_llamada(estado: &EstadoServidor, clave: IdClave) -> Option<u
     estado
         .puertas
         .iter()
-        .filter(|(_, conexion)| conexion.clave == clave && con_llamada_mcp(conexion))
+        .filter(|(_, conexion)| {
+            conexion.clave == clave && con_llamada_mcp(&estado.puerta_control, conexion)
+        })
         .map(|(id, _)| *id)
         .min()
 }
@@ -2424,7 +2744,7 @@ pub(super) fn destino_de_dialogo(
         if conexion.identidad.cliente != ClientePuerta::Mcp {
             return DestinoDialogo::Descartar;
         }
-        if con_llamada_mcp(conexion) {
+        if con_llamada_mcp(&estado.puerta_control, conexion) {
             return DestinoDialogo::Puerta(solicitante);
         }
     }
@@ -2876,11 +3196,15 @@ pub(super) async fn leer(
     let (control, base) = datos_de_lectura(estado).await;
     let hecha = control
         .leer_en_bloqueo(base, Some(clave), move |almacen| {
-            leer_almacen(almacen, necesita)
+            Ok((Instant::now(), leer_almacen(almacen, necesita)?))
         })
         .await;
     match hecha {
-        Ok(lectura) => Ok(lectura),
+        Ok((desde, lectura)) => {
+            // La clave vigente, para saber a quién no preguntar el llavero (R-2).
+            control.ver_clave(desde, lectura.clave.as_ref());
+            Ok(lectura)
+        }
         Err(error) => {
             warn!("la puerta no pudo leer el almacén: {error:#}");
             Err(ErrorPuerta::nuevo(
@@ -3762,6 +4086,9 @@ pub(super) struct DatosConexion {
     /// Los cortes (`X`) que ocurran mientras corre la llamada, vigilados desde el
     /// instante en que empezó.
     pub(super) vigilia: peticiones::VigiliaCortes,
+    /// Las relecturas de los modos que digan, mientras corre la llamada, que su
+    /// host ya no está cubierto (R-1), vigiladas desde el mismo instante.
+    pub(super) cobertura: VigiliaCobertura,
 }
 
 pub(super) async fn datos_de_conexion(estado: &Estado, puerta_id: u32) -> Option<DatosConexion> {
@@ -3777,6 +4104,10 @@ pub(super) async fn datos_de_conexion(estado: &Estado, puerta_id: u32) -> Option
         control: estado_bloqueado.puerta_control.clone(),
         // En el mismo bloqueo que lee la conexión: antes de ninguna espera.
         vigilia: estado_bloqueado.peticiones_agentes.vigilar_cortes(),
+        cobertura: VigiliaCobertura {
+            inicio: Instant::now(),
+            receptor: estado_bloqueado.puerta_control.cobertura.0.subscribe(),
+        },
     })
 }
 
@@ -3828,6 +4159,68 @@ pub(super) async fn reevaluar(
         admision,
         patrones,
     })
+}
+
+/// ¿Sigue valiendo, según `lectura`, una petición ya admitida al host `host_id`
+/// (R-1 de la revisión del Sprint 1)? La clave de la sesión sigue siendo la
+/// vigente, hay algún modo vigente y alguno cubre el host (que sigue existiendo,
+/// es `ssh` y no lleva `sin-agentes`). Si no, el error que daría una petición
+/// nueva a ese host: `clave_no_valida`, `sin_permiso` o `host_no_disponible`.
+/// Por id y no por nombre: es el host que se evaluó al pedirla.
+pub(super) fn cobertura_de(
+    lectura: &Lectura,
+    hash_clave: &str,
+    host_id: i64,
+    ahora: &str,
+) -> Result<(), ErrorPuerta> {
+    modos::comprobar_clave(lectura.clave.as_ref(), hash_clave)
+        .map_err(|_| error_fijo(CodigoError::ClaveNoValida))?;
+    let vigentes = modos::vigentes(&lectura.modos, ahora);
+    if vigentes.is_empty() {
+        return Err(error_fijo(CodigoError::SinPermiso));
+    }
+    let condiciones = condiciones_de(lectura);
+    lectura
+        .hosts
+        .iter()
+        .find(|host| host.id == host_id)
+        .and_then(|host| modos::cobertura(&vigentes, host, condiciones(host)))
+        .map(|_| ())
+        .ok_or_else(|| error_fijo(CodigoError::HostNoDisponible))
+}
+
+/// [`cobertura_de`] leyendo las tablas en el momento (por la lectura propia de
+/// la puerta, con el turno de la clave). Si no se pueden leer, falla cerrado
+/// (`fallo_remoto`): ni se lanza nada ni se entrega nada.
+pub(super) async fn comprobar_cobertura(
+    estado: &Estado,
+    clave: IdClave,
+    hash_clave: &str,
+    host_id: i64,
+) -> Result<(), ErrorPuerta> {
+    let lectura = leer(estado, clave, Necesita::default()).await?;
+    cobertura_de(&lectura, hash_clave, host_id, &crate::modelo::fecha_ahora())
+}
+
+/// Lo último antes de lanzar el plan de una petición del registro (lo aprobado
+/// y, con el Sprint 2, la vía libre; R-1): con la conexión ya tomada (se toma y
+/// se suelta: el pool la guarda y el plan la encuentra hecha, así que entre la
+/// comprobación y lo que se lanza no hay ninguna espera de red), vuelve a leer
+/// las tablas y comprueba la cobertura ([`comprobar_cobertura`]). Quitar el
+/// modo, que caduque o poner `sin-agentes` mientras tanto deja la petición en
+/// ese código sin ejecutar nada. Las lecturas directas lo hacen en la primera
+/// conexión que toman (`puerta_herramientas::con_comprobacion_al_conectar`).
+pub(super) async fn conectar_y_comprobar(
+    estado: &Estado,
+    peticion: &PeticionRemota,
+    clave: IdClave,
+    hash_clave: &str,
+) -> Result<(), ErrorPuerta> {
+    let tomada =
+        herramientas::tomar_conexion(estado, peticion, super::conexiones::UsoCanal::Subsistema)
+            .await?;
+    tomada.soltar().await;
+    comprobar_cobertura(estado, clave, hash_clave, peticion.host.id).await
 }
 
 /// Tramita una petición de punta a punta y devuelve lo que se contesta
@@ -3956,8 +4349,55 @@ async fn tramitar(
             let MensajePuertaCliente::Esperar { peticion, .. } = &mensaje else {
                 return Some(error_con_id(id, &invalida("Petición no válida.")));
             };
+            // R-1: quitar el modo, que caduque o poner `sin-agentes` vale también
+            // para lo que ya se pidió. Si el host de la petición (viva, o hecha
+            // con lo que salió del host) ya no está cubierto, se contesta lo que
+            // contestaría una petición nueva a ese host y no se entrega su salida
+            // (lo aprobado que ya corre termina con su plazo; una lectura directa
+            // en curso se corta aquí). Un desenlace sin nada del host (la `X`,
+            // un rechazo…) se entrega tal cual.
+            let host_de_la_peticion = peticiones::host_de_peticion(
+                &estado.lock().await.peticiones_agentes,
+                *peticion,
+                datos.clave,
+            );
+            if let Some(host_id) = host_de_la_peticion {
+                if let Err(error) = cobertura_de(&lectura, &datos.hash_clave, host_id, &ahora) {
+                    peticiones::cortar_lectura_directa(
+                        &mut *estado.lock().await,
+                        *peticion,
+                        &error,
+                    );
+                    let mut denegacion = Denegacion::nueva(error);
+                    denegacion.host_id = Some(host_id);
+                    return Some(
+                        denegar(
+                            estado,
+                            id,
+                            &datos,
+                            &mensaje,
+                            host_pedido,
+                            inicio,
+                            denegacion,
+                        )
+                        .await,
+                    );
+                }
+            }
             return Some(
-                peticiones::esperar(estado, datos.clave, token, id, *peticion, tramo).await,
+                peticiones::esperar(
+                    estado,
+                    peticiones::Espera {
+                        clave: datos.clave,
+                        hash_clave: &datos.hash_clave,
+                        token,
+                        id_llamada: id,
+                        peticion: *peticion,
+                        tramo,
+                        cubierta_al_entrar: true,
+                    },
+                )
+                .await,
             );
         }
         Herramienta::Cancelar => {
@@ -4041,11 +4481,18 @@ async fn tramitar(
             let mensaje = mensaje.clone();
             let peticion = peticion.clone();
             let admision = admision.clone();
+            let (clave, hash_clave) = (datos.clave, datos.hash_clave.clone());
             Box::pin(async move {
                 if let Some(gancho) = gancho {
                     aplicar_gancho(&estado, &peticion, gancho).await?;
                 }
-                ejecutar_remota(&estado, &mensaje, &peticion, &admision).await
+                // R-1: con la conexión ya tomada, el host sigue cubierto.
+                herramientas::con_comprobacion_al_conectar(
+                    clave,
+                    &hash_clave,
+                    ejecutar_remota(&estado, &mensaje, &peticion, &admision),
+                )
+                .await
             })
         };
         return Some(
@@ -4076,8 +4523,15 @@ async fn tramitar(
         if let Some(gancho) = gancho {
             aplicar_gancho(estado, &peticion, gancho).await?;
         }
-        ejecutar_remota(estado, &mensaje, &peticion, &admision).await
+        // R-1: con la conexión ya tomada, el host sigue cubierto.
+        herramientas::con_comprobacion_al_conectar(
+            datos.clave,
+            &datos.hash_clave,
+            ejecutar_remota(estado, &mensaje, &peticion, &admision),
+        )
+        .await
     };
+    let host_id = peticion.host.id;
     let resultado = tokio::select! {
         () = token.cancelled() => Err(ErrorPuerta::nuevo(
             CodigoError::Cancelada,
@@ -4086,6 +4540,9 @@ async fn tramitar(
         // `X`: lo que va en vuelo sin estar en el registro de peticiones se corta
         // también, sin esperar a su final.
         () = datos.vigilia.corte() => Err(peticiones::cortada_error()),
+        // R-1: una relectura de los modos dice que el host ya no está cubierto
+        // (se quitó el modo, caducó o lleva `sin-agentes`): se corta igual.
+        error = datos.cobertura.perdida(host_id) => Err(error),
         hecho = tokio::time::timeout(tramo, trabajo) => hecho.unwrap_or_else(|_| {
             Err(ErrorPuerta::nuevo(
                 CodigoError::PlazoAgotado,
@@ -4097,10 +4554,13 @@ async fn tramitar(
         }),
     };
     drop(hueco);
-    // Y si el corte llegó justo cuando terminaba, o antes de que empezara a
-    // esperarse, lo que leyó tampoco llega al agente.
+    // Y si el corte (o la relectura que dice que el host ya no está cubierto)
+    // llegó justo cuando terminaba, o antes de que empezara a esperarse, lo que
+    // leyó tampoco llega al agente.
     let resultado = if datos.vigilia.hubo_corte() {
         Err(peticiones::cortada_error())
+    } else if let Some(error) = datos.cobertura.perdida_ya(host_id) {
+        Err(error)
     } else {
         resultado
     };
@@ -4265,8 +4725,32 @@ async fn terminar_con(
         .await;
     }
     match resultado {
-        Ok(respuesta) => mensaje_de_respuesta(id, peticion, admision.herramienta, respuesta),
+        Ok(mut respuesta) => {
+            // Todo resultado de un host lleva su modo en los datos (puerta v2).
+            if admision.host.is_some() {
+                if let Some(modo) = admision.modo {
+                    poner_modo(&mut respuesta.datos, modo);
+                }
+            }
+            mensaje_de_respuesta(id, peticion, admision.herramienta, respuesta)
+        }
         Err(error) => error_con_id(id, &error),
+    }
+}
+
+/// Pone en los datos estructurados de un resultado de un host el modo efectivo
+/// de ese host en la evaluación de la petición (puerta v2, §5.1: «el contenido
+/// estructurado de cada resultado lleva `modo`»), como texto (`mirar`,
+/// `con_aprobacion` o `libre`). Un solo sitio para las lecturas directas
+/// ([`terminar`]) y para lo que pasa por el registro de peticiones (lo que
+/// devuelven `esperar` y `cancelar`).
+pub(super) fn poner_modo(datos: &mut serde_json::Value, modo: ModoAgente) {
+    match datos {
+        serde_json::Value::Object(mapa) => {
+            mapa.insert("modo".to_string(), json!(modo.como_texto()));
+        }
+        serde_json::Value::Null => *datos = json!({ "modo": modo.como_texto() }),
+        _ => {}
     }
 }
 
@@ -6634,5 +7118,239 @@ mod pruebas {
         };
         assert_eq!(id, Some(9));
         assert_eq!(codigo, CodigoError::DemasiadoGrande);
+    }
+
+    // ------------------------------------ revisión del Sprint 1 de la 18b
+
+    /// R-1: lo ya admitido se vuelve a mirar con las tablas de ahora. Por id (es
+    /// el host que se evaluó) y con el mismo código que una petición nueva.
+    #[test]
+    fn la_cobertura_de_lo_ya_admitido_da_el_codigo_de_una_peticion_nueva() {
+        let hash = claves::hash_de(CLAVE);
+        let cubierta = con_modo_en_web(ModoAgente::Mirar);
+        assert!(cobertura_de(&cubierta, &hash, 1, AHORA).is_ok());
+        // Otro host del inventario que ningún modo cubre, o uno borrado.
+        for host_id in [2, 99] {
+            let error = cobertura_de(&cubierta, &hash, host_id, AHORA).expect_err("sin cubrir");
+            assert_eq!(error.codigo, CodigoError::HostNoDisponible);
+            assert_eq!(error, error_fijo(CodigoError::HostNoDisponible));
+        }
+        // Renombrado: sigue siendo el mismo host.
+        let mut renombrado = con_modo_en_web(ModoAgente::Mirar);
+        renombrado.hosts[0].nombre = "web-nuevo".into();
+        assert!(cobertura_de(&renombrado, &hash, 1, AHORA).is_ok());
+
+        // Se quitó el modo (o caducó): sin ningún modo vigente, sin_permiso.
+        let sin_modos = lectura(Vec::new(), vec![host(1, "web-01", &[])]);
+        let error = cobertura_de(&sin_modos, &hash, 1, AHORA).expect_err("sin modos");
+        assert_eq!(error.codigo, CodigoError::SinPermiso);
+        let mut caducado = con_modo_en_web(ModoAgente::Mirar);
+        caducado.modos[0].caduca_en = PASADO.into();
+        assert_eq!(
+            cobertura_de(&caducado, &hash, 1, AHORA)
+                .expect_err("caducado")
+                .codigo,
+            CodigoError::SinPermiso
+        );
+
+        // `sin-agentes` gana a todo, también a «todos».
+        let mut con_etiqueta = lectura(
+            vec![modo_dado(
+                1,
+                ModoAgente::ConAprobacion,
+                vec![DestinoModo::Todos],
+            )],
+            vec![host(1, "web-01", &["sin-agentes"])],
+        );
+        assert_eq!(
+            cobertura_de(&con_etiqueta, &hash, 1, AHORA)
+                .expect_err("sin-agentes")
+                .codigo,
+            CodigoError::HostNoDisponible
+        );
+        con_etiqueta.hosts[0].etiquetas.clear();
+        assert!(cobertura_de(&con_etiqueta, &hash, 1, AHORA).is_ok());
+
+        // La clave se rehízo (o ya no hay): antes que nada, clave_no_valida.
+        let mut rehecha = con_modo_en_web(ModoAgente::Mirar);
+        rehecha.clave = Some(clave_vigente("magi_ag_otra"));
+        assert_eq!(
+            cobertura_de(&rehecha, &hash, 1, AHORA)
+                .expect_err("rehecha")
+                .codigo,
+            CodigoError::ClaveNoValida
+        );
+        rehecha.clave = None;
+        assert_eq!(
+            cobertura_de(&rehecha, &hash, 1, AHORA)
+                .expect_err("sin clave")
+                .codigo,
+            CodigoError::ClaveNoValida
+        );
+    }
+
+    /// R-1: una lectura directa solo hace caso a las relecturas de los modos que
+    /// empezaron después que ella; una más vieja no dice nada de lo que su
+    /// evaluación no viera ya.
+    #[test]
+    fn la_vigilia_de_cobertura_solo_cuenta_las_relecturas_de_despues() {
+        let antes = Instant::now();
+        let inicio = antes + Duration::from_millis(10);
+        let despues = inicio + Duration::from_millis(10);
+        let leida = |desde: Instant, hay_vigentes: bool, cubiertos: &[i64]| {
+            Some(Arc::new(CoberturaLeida {
+                desde,
+                hay_vigentes,
+                cubiertos: cubiertos.iter().copied().collect(),
+            }))
+        };
+        assert!(VigiliaCobertura::perdida_en(inicio, &None, 1).is_none());
+        // Vieja: no cuenta, diga lo que diga.
+        assert!(VigiliaCobertura::perdida_en(inicio, &leida(antes, false, &[]), 1).is_none());
+        // De después: cubierto, nada; sin cubrir, host_no_disponible; sin modos,
+        // sin_permiso.
+        assert!(VigiliaCobertura::perdida_en(inicio, &leida(despues, true, &[1]), 1).is_none());
+        assert_eq!(
+            VigiliaCobertura::perdida_en(inicio, &leida(despues, true, &[2]), 1)
+                .expect("perdida")
+                .codigo,
+            CodigoError::HostNoDisponible
+        );
+        assert_eq!(
+            VigiliaCobertura::perdida_en(inicio, &leida(despues, false, &[]), 1)
+                .expect("perdida")
+                .codigo,
+            CodigoError::SinPermiso
+        );
+    }
+
+    #[tokio::test]
+    async fn la_vigilia_de_cobertura_despierta_con_la_relectura_que_quita_el_host() {
+        let aviso = AvisoCobertura::default();
+        let vigilia = VigiliaCobertura {
+            inicio: Instant::now(),
+            receptor: aviso.0.subscribe(),
+        };
+        let espera = tokio::spawn({
+            let vigilia = vigilia.clone();
+            async move { vigilia.perdida(1).await }
+        });
+        // Una relectura que lo sigue cubriendo no la despierta...
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        aviso.0.send_replace(Some(Arc::new(CoberturaLeida {
+            desde: Instant::now(),
+            hay_vigentes: true,
+            cubiertos: [1].into_iter().collect(),
+        })));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!espera.is_finished());
+        assert!(vigilia.perdida_ya(1).is_none());
+        // ...una que ya no lo cubre, sí.
+        aviso.0.send_replace(Some(Arc::new(CoberturaLeida {
+            desde: Instant::now(),
+            hay_vigentes: true,
+            cubiertos: HashSet::new(),
+        })));
+        let error = tokio::time::timeout(Duration::from_secs(5), espera)
+            .await
+            .expect("la vigilia no despertó")
+            .expect("tarea");
+        assert_eq!(error.codigo, CodigoError::HostNoDisponible);
+        assert!(vigilia.perdida_ya(1).is_some());
+    }
+
+    /// R-4: dos relecturas que acaban en cualquier orden. Solo se aplica la del
+    /// último turno pedido: una vieja que acaba después de que fallara una nueva
+    /// no deja los modos de antes del último `ModosCambiados`; y tras un fallo se
+    /// reintenta pronto, con espera creciente, en vez de esperar 30 s.
+    #[test]
+    fn una_relectura_vieja_no_pisa_a_una_nueva_y_un_fallo_se_reintenta_pronto() {
+        let intervalo = RELECTURA_MODOS;
+        let t0 = Instant::now();
+        let mut modos = InstantaneaModos::default();
+        assert!(modos.toca(t0, intervalo), "la primera, al arrancar");
+
+        // T1 (periódica) y T2 (`ModosCambiados`) a la vez; T2 falla y T1 acaba
+        // después con lo de antes del cambio: no se aplica.
+        let t1 = modos.empezar(t0);
+        let t2 = modos.empezar(t0);
+        modos.fallar(t2, t0);
+        let viejos = vec![modo_dado(7, ModoAgente::Mirar, vec![DestinoModo::Todos])];
+        assert!(!modos.aplicar(t1, viejos.clone(), t0));
+        assert_eq!(modos.generacion, 0);
+        assert!(modos.modos.is_empty());
+        // Se reintenta al segundo, no a los 30 s.
+        assert!(!modos.toca(t0 + Duration::from_millis(500), intervalo));
+        assert!(modos.toca(t0 + Duration::from_secs(1), intervalo));
+
+        // El reintento también falla: la espera crece (2 s, 4 s…).
+        let t3 = modos.empezar(t0 + Duration::from_secs(1));
+        assert!(!modos.toca(t0 + Duration::from_secs(1), intervalo));
+        modos.fallar(t3, t0 + Duration::from_secs(1));
+        assert!(!modos.toca(t0 + Duration::from_millis(2500), intervalo));
+        assert!(modos.toca(t0 + Duration::from_secs(3), intervalo));
+        // Un fallo de un turno ya superado no cuenta.
+        let t4 = modos.empezar(t0 + Duration::from_secs(3));
+        modos.fallar(t3, t0 + Duration::from_secs(3));
+        assert!(!modos.toca(t0 + Duration::from_secs(4), intervalo));
+
+        // El último se aplica y vuelve la periódica.
+        assert!(modos.aplicar(t4, viejos, t0 + Duration::from_secs(3)));
+        assert_eq!(modos.generacion, 1);
+        assert_eq!(modos.modos.len(), 1);
+        assert!(!modos.toca(t0 + Duration::from_secs(10), intervalo));
+        assert!(modos.toca(t0 + Duration::from_secs(3) + intervalo, intervalo));
+
+        // La espera de los reintentos crece y no pasa de la periódica.
+        assert_eq!(espera_de_reintento(1), Duration::from_secs(1));
+        assert_eq!(espera_de_reintento(2), Duration::from_secs(2));
+        assert_eq!(espera_de_reintento(3), Duration::from_secs(4));
+        assert_eq!(espera_de_reintento(40), RELECTURA_MODOS);
+    }
+
+    /// R-2: una conexión con una clave que ya no es la vigente (según la última
+    /// lectura de la puerta) no es destino de `PideLlavero`. Una lectura más vieja
+    /// que acaba después no pisa a la nueva.
+    #[test]
+    fn una_clave_que_ya_no_vale_no_es_destino_del_llavero() {
+        let control = ControlPuerta::default();
+        let vieja = claves::hash_de("magi_ag_vieja");
+        let nueva = clave_vigente("magi_ag_nueva");
+        // Sin ninguna lectura todavía, no se sabe otra cosa.
+        assert!(control.clave_sigue_valiendo(&vieja));
+        let t0 = Instant::now();
+        control.ver_clave(t0, Some(&clave_vigente("magi_ag_vieja")));
+        assert!(control.clave_sigue_valiendo(&vieja));
+        control.ver_clave(t0 + Duration::from_millis(20), Some(&nueva));
+        assert!(!control.clave_sigue_valiendo(&vieja));
+        assert!(control.clave_sigue_valiendo(&nueva.clave_hash));
+        // Una lectura que empezó antes y acaba ahora no vuelve atrás.
+        control.ver_clave(
+            t0 + Duration::from_millis(10),
+            Some(&clave_vigente("magi_ag_vieja")),
+        );
+        assert!(!control.clave_sigue_valiendo(&vieja));
+        // Sin clave en MAGI, ninguna vale.
+        control.ver_clave(t0 + Duration::from_millis(30), None);
+        assert!(!control.clave_sigue_valiendo(&nueva.clave_hash));
+    }
+
+    /// Puerta v2 (§5.1): todo resultado de un host lleva su modo en los datos.
+    #[test]
+    fn el_modo_va_en_los_datos_de_cada_resultado() {
+        let mut datos = json!({ "ruta": "/etc/hostname", "codigo": 0 });
+        poner_modo(&mut datos, ModoAgente::ConAprobacion);
+        assert_eq!(datos["modo"], "con_aprobacion");
+        assert_eq!(datos["ruta"], "/etc/hostname");
+        let mut vacios = Value::Null;
+        poner_modo(&mut vacios, ModoAgente::Mirar);
+        assert_eq!(vacios, json!({ "modo": "mirar" }));
+        // Y en el mensaje que arma la puerta para una lectura directa.
+        let admision = evaluar_con(
+            &con_modo_en_web(ModoAgente::Mirar),
+            &leer_fichero("web-01", "/etc/hostname"),
+        )
+        .expect("admitida");
+        assert_eq!(admision.modo, Some(ModoAgente::Mirar));
     }
 }

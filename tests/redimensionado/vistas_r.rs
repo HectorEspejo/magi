@@ -196,6 +196,12 @@ fn fila(
 }
 
 /// Una conexión de la puerta desde hace `segundos`, con su última llamada.
+///
+/// Nunca desde antes de la medianoche de hoy: de otro día, CONECTADOS dice
+/// también la fecha («desde 18/12 23:30»), que ocupa más y cambia el reparto
+/// de las columnas, y la normalización de la instantánea cambia el texto pero
+/// no los anchos. Así la instantánea sale igual a cualquier hora (también entre
+/// las 00:00 y la 01:00, cuando «hace una hora» era ayer).
 fn conectado(
     puerta_id: u32,
     nombre: &str,
@@ -205,12 +211,17 @@ fn conectado(
     vivas: u32,
 ) -> InfoAgenteConectado {
     let ahora = chrono::Utc::now().timestamp();
+    let medianoche = chrono::Local::now()
+        .date_naive()
+        .and_hms_opt(0, 0, 0)
+        .and_then(|inicio| inicio.and_local_timezone(chrono::Local).earliest())
+        .map_or(ahora, |inicio| inicio.timestamp());
     InfoAgenteConectado {
         puerta_id,
         nombre: nombre.to_string(),
         cliente,
         pid: Some(4000 + puerta_id),
-        desde_epoca: ahora - segundos,
+        desde_epoca: (ahora - segundos).max(medianoche),
         ultima_llamada_epoca: llamada.map(|hace| ahora - hace),
         peticiones_vivas: vivas,
     }
@@ -410,6 +421,52 @@ fn instantaneas_sin_el_fichero_de_la_clave() {
         prueba.tecla(KeyCode::F(11));
         assert_eq!(prueba.app.agentes.fichero, Some(EstadoFichero::Falta));
         instantanea(&prueba, &format!("agentes_sin_fichero_{cols}x{filas}"));
+    }
+}
+
+/// Con el foco en MODOS, la línea fija con el modo elegido entero (revisión del
+/// Sprint 1 de la 18b): dos modos en grupos que solo difieren al final, que la
+/// fila recorta igual, y elegido el segundo.
+#[test]
+fn instantaneas_de_modos_con_el_modo_elegido_entero() {
+    for (cols, filas) in [(40, 12), (80, 24)] {
+        let entorno = arnes::entorno_fijo();
+        sembrar(&entorno.rutas, true);
+        {
+            let almacen = magi::almacen::abrir(&entorno.rutas.base_datos()).unwrap();
+            let conexion = almacen.conexion();
+            for nombre in ["produccion-europa-occidental", "produccion-europa-oriental"] {
+                let grupo = magi::almacen::grupos::crear(conexion, nombre).unwrap();
+                magi::almacen::agentes::dar_modo(
+                    conexion,
+                    ModoAgente::Mirar,
+                    &[DestinoModo::Grupo(grupo)],
+                    8 * 60,
+                    FUTURO,
+                )
+                .unwrap();
+            }
+        }
+        let mut prueba = AppPrueba::con_entorno_y_tema(entorno, cols, filas, Tema::respaldo());
+        prueba.app.agentes.generador = generar_clave_de_ejemplo;
+        inyectar_listas(&mut prueba);
+        prueba.tecla(KeyCode::F(11));
+        prueba.tecla(KeyCode::Tab);
+        // La vía libre, *con aprobación* y los dos de *mirar* (por caducidad y
+        // luego por id): el cuarto es el del grupo «oriental».
+        for _ in 0..3 {
+            prueba.tecla(KeyCode::Down);
+        }
+        let texto = prueba.texto();
+        assert!(
+            texto.contains("produccion-europa-oriental"),
+            "{cols}x{filas}:\n{texto}"
+        );
+        assert!(
+            !texto.contains("produccion-europa-occidental"),
+            "{cols}x{filas}:\n{texto}"
+        );
+        instantanea(&prueba, &format!("agentes_modo_elegido_{cols}x{filas}"));
     }
 }
 

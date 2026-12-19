@@ -14,9 +14,10 @@
 //! - **`magi agentes cortar`**: lo mismo que `X` en la vista Agentes, sin
 //!   confirmación (D482): quita todos los modos vigentes, también los libres
 //!   (`quitado_por = corte`), manda `CortarAgentes` al servidor si lo hay (con
-//!   5 s de plazo) y, tras su respuesta, `ModosCambiados`; anota
-//!   `agentes_cortados` en REGISTRO cuando el efecto ya se produjo. Sin
-//!   servidor, o sin respuesta, los modos se quitan igual y lo dice.
+//!   5 s de plazo) y, tras su respuesta, `ModosCambiados`; anota en REGISTRO,
+//!   cuando el efecto ya se produjo, un `modo_agentes_quitado` por cada modo
+//!   quitado (con sus destinos y «corte») y `agentes_cortados`. Sin servidor,
+//!   o sin respuesta, los modos se quitan igual y lo dice.
 //! - **`magi agentes config claude|generica [--nombre N] [--rehacer] [--si]`**:
 //!   crea la clave si el equipo no tiene ninguna (`clave_agentes_creada`) y
 //!   escribe en la salida estándar el bloque de configuración del agente
@@ -1347,6 +1348,63 @@ pub fn detalle_del_registro(
     (format!("{modos} · {parte_servidor}"), resultado)
 }
 
+/// El detalle de la fila `modo_agentes_quitado` de cada modo que quitó un
+/// corte, en el orden del corte: «<modo> · <destinos> · corte», el mismo que
+/// anota `x` en la vista (con «usuario»), con los nombres del inventario de
+/// ahora.
+#[must_use]
+pub fn detalles_de_modos_cortados(
+    corte: &CorteModos,
+    hosts: &[Host],
+    grupos: &[Grupo],
+) -> Vec<String> {
+    corte
+        .quitados
+        .iter()
+        .map(|modo| {
+            crate::app::agentes::texto_de_modo_quitado(
+                modo,
+                hosts,
+                grupos,
+                crate::almacen::agentes::QUITADO_POR_CORTE,
+            )
+        })
+        .collect()
+}
+
+/// Anota un `modo_agentes_quitado` por cada modo que quitó el corte. Si el
+/// inventario no se puede leer, los destinos salen por su id; si una fila no
+/// se puede anotar, se dice una vez y se sigue con las demás: el corte ya está
+/// hecho.
+fn anotar_modos_cortados(almacen: &crate::almacen::Almacen, corte: &CorteModos) {
+    if corte.quitados.is_empty() {
+        return;
+    }
+    let hosts = almacen.listar_hosts().unwrap_or_default();
+    let grupos = almacen.listar_grupos().unwrap_or_default();
+    let mut fallidas = 0usize;
+    let mut primer_fallo = None;
+    for detalle in detalles_de_modos_cortados(corte, &hosts, &grupos) {
+        if let Err(error) = registro::anotar(
+            almacen.conexion(),
+            registro::MODO_AGENTES_QUITADO,
+            None,
+            None,
+            &detalle,
+            ResultadoRegistro::Ok,
+        ) {
+            fallidas += 1;
+            primer_fallo.get_or_insert_with(|| format!("{error:#}"));
+        }
+    }
+    if let Some(error) = primer_fallo {
+        eprintln!(
+            "no se pudieron anotar en el registro {fallidas} de los {} modos quitados: {error}",
+            corte.quitados.len()
+        );
+    }
+}
+
 // ----------------------------------------------------------------- las órdenes
 
 /// Lee de `magi.db` (y del fichero de la clave) lo que enseña `magi agentes`,
@@ -1448,6 +1506,11 @@ async fn cortar(rutas: &Rutas) -> i32 {
             Contestacion::Hecho(c) if c.pendientes > 0 || c.en_curso > 0 || c.libres > 0
         );
     if let (Ok(almacen), true) = (almacen, hubo_efecto) {
+        // Primero qué modos se quitaron (lo primero que se hizo), cada uno con
+        // sus destinos, como `x` en la vista y con el motivo «corte».
+        if let Ok(corte) = &quitados {
+            anotar_modos_cortados(&almacen, corte);
+        }
         let (detalle, resultado) = detalle_del_registro(&quitados, &servidor);
         if let Err(error) = registro::anotar(
             almacen.conexion(),
@@ -1541,6 +1604,43 @@ fn texto_de_clave_escrita(escrita: &ClaveEscrita, ruta: &std::path::Path) -> Str
     }
 }
 
+/// La clave cambió en `CLAVE_AGENTES` pero `agentes.clave` no se pudo colocar
+/// ni se pudo volver a la fila anterior: la anterior ya no vale. Se anota con
+/// el error (el efecto ya se produjo) y se dice qué pasa y cómo se arregla.
+fn avisar_clave_sin_colocar(
+    almacen: &crate::almacen::Almacen,
+    consola: &mut dyn Consola,
+    sin_colocar: &clave::ClaveSinColocar,
+) {
+    let (tipo, detalle) = sin_colocar.para_registro();
+    if let Err(error) = registro::anotar(
+        almacen.conexion(),
+        tipo,
+        None,
+        None,
+        &detalle,
+        ResultadoRegistro::Error,
+    ) {
+        consola.avisar(&format!(
+            "no se pudo anotar en el registro el cambio de la clave: {}",
+            limpio(&format!("{error:#}"))
+        ));
+    }
+    let efecto = match sin_colocar.escrita.cambio {
+        crate::almacen::agentes::CambioClave::Creada => "ningún agente puede usarla",
+        crate::almacen::agentes::CambioClave::Cambiada => {
+            "la clave anterior ya no vale para ningún agente"
+        }
+    };
+    consola.avisar(&format!(
+        "la clave de agentes cambió en MAGI ({}…), pero no se pudo colocar {}: {}. Ahora {efecto}: \
+         arréglalo con «magi agentes config claude --rehacer» (o con R en la vista Agentes)",
+        sin_colocar.escrita.prefijo,
+        clave::NOMBRE_FICHERO,
+        limpio(&sin_colocar.motivo)
+    ));
+}
+
 /// El corazón de `magi agentes config`, con todo lo de fuera inyectado para
 /// probarlo sin un terminal de verdad: la `consola` (la pregunta, por la
 /// salida de errores, y los avisos), la `salida` donde va el bloque (la
@@ -1556,7 +1656,9 @@ fn texto_de_clave_escrita(escrita: &ClaveEscrita, ruta: &std::path::Path) -> Str
 /// 2. Se abre la base (la crea si no existe) y se crea la clave si no hay
 ///    ninguna (`clave::asegurar`), o se rehace con `--rehacer`
 ///    (`clave::rehacer`): temporal 600, transacción y `rename`, bajo un
-///    cerrojo. Si falla, no queda nada a medias.
+///    cerrojo. Si falla, no queda nada a medias, salvo que la clave cambie y
+///    su fichero no se pueda colocar ni volver atrás (`ClaveSinColocar`): eso
+///    se anota con el error y se dice que la anterior ya no vale.
 /// 3. Con la clave ya escrita, se anota `clave_agentes_creada` o
 ///    `clave_agentes_cambiada` en REGISTRO (solo el prefijo). Si no se puede
 ///    anotar, se avisa y se sigue: la clave ya cambió.
@@ -1633,6 +1735,11 @@ pub fn config_con(
     let escrita = match escrita {
         Ok(escrita) => escrita,
         Err(error) => {
+            if let Some(sin_colocar) = error.downcast_ref::<clave::ClaveSinColocar>() {
+                avisar_clave_sin_colocar(&almacen, consola, sin_colocar);
+                let _ = almacen.cerrar();
+                return 1;
+            }
             consola.avisar(&format!(
                 "no se pudo {} la clave de agentes: {}. No se ha cambiado nada",
                 if argumentos.rehacer {
@@ -2377,6 +2484,52 @@ mod pruebas {
     }
 
     #[test]
+    fn cada_modo_cortado_se_anota_con_sus_destinos_y_el_motivo_corte() {
+        let caduca = "2026-12-07T08:00:00+00:00";
+        let corte = CorteModos {
+            modos: 3,
+            libres: 1,
+            quitados: vec![
+                modo(
+                    1,
+                    ModoAgente::ConAprobacion,
+                    caduca,
+                    vec![DestinoModo::Host(10)],
+                ),
+                modo(
+                    2,
+                    ModoAgente::Libre,
+                    caduca,
+                    vec![
+                        DestinoModo::Etiqueta("staging".into()),
+                        DestinoModo::Grupo(20),
+                    ],
+                ),
+                modo(3, ModoAgente::Mirar, caduca, vec![DestinoModo::Todos]),
+            ],
+        };
+        let hosts = [host(10, "web-01")];
+        let grupos = [grupo(20, "produccion")];
+        assert_eq!(
+            detalles_de_modos_cortados(&corte, &hosts, &grupos),
+            [
+                "con_aprobacion · web-01 · corte",
+                "libre · etiqueta staging, grupo produccion · corte",
+                "mirar · todos los hosts · corte",
+            ]
+        );
+        // Sin el inventario, por su id; y un nombre con escapes, limpio.
+        assert_eq!(
+            detalles_de_modos_cortados(&corte, &[], &[])[0],
+            "con_aprobacion · host #10 · corte"
+        );
+        let raro = [host(10, "web\u{1b}[2J-01")];
+        assert!(!detalles_de_modos_cortados(&corte, &raro, &grupos)[0].contains('\u{1b}'));
+        // Un corte sin modos no anota ninguno.
+        assert!(detalles_de_modos_cortados(&CorteModos::default(), &hosts, &grupos).is_empty());
+    }
+
+    #[test]
     fn el_registro_lleva_el_recuento_y_el_resultado() {
         let (detalle, resultado) = detalle_del_registro(&quitados(3, 1), &corte(2, 1));
         assert_eq!(
@@ -2890,6 +3043,119 @@ mod pruebas {
         assert!(salida.is_empty());
         assert_eq!(clave_de(&rutas), (None, None));
         assert!(consola.avisos.join("\n").contains("sin aleatoriedad"));
+    }
+
+    /// Pone una carpeta con algo dentro en lugar de `agentes.clave`: el
+    /// `rename` del temporal falla.
+    fn estorbar_el_fichero(rutas: &Rutas) {
+        let fichero = clave::ruta(rutas);
+        let _ = std::fs::remove_file(&fichero);
+        std::fs::create_dir_all(&fichero).unwrap();
+        std::fs::write(fichero.join("algo"), b"estorbo").unwrap();
+    }
+
+    /// Las filas de REGISTRO de la clave con su resultado.
+    fn registro_con_resultado(rutas: &Rutas) -> Vec<(String, String, String)> {
+        let almacen = crate::almacen::abrir(&rutas.base_datos()).unwrap();
+        let mut sentencia = almacen
+            .conexion()
+            .prepare(
+                "SELECT tipo, detalle, resultado FROM REGISTRO WHERE tipo LIKE 'clave_agentes%' \
+                 ORDER BY id",
+            )
+            .unwrap();
+        let filas = sentencia
+            .query_map([], |fila| Ok((fila.get(0)?, fila.get(1)?, fila.get(2)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        filas
+    }
+
+    /// `config claude` (con `--rehacer --si` si `rehacer`) sobre `rutas`.
+    fn config_sin_preguntar(rutas: &Rutas, rehacer: bool) -> (i32, String, Vec<u8>) {
+        let mut consola = ConsolaDePrueba::nueva(false, vec![]);
+        let mut salida = Vec::new();
+        let codigo = config_con(
+            rutas,
+            &orden(rehacer, rehacer, None),
+            &linux(),
+            &mut consola,
+            &mut salida,
+            claves::generar,
+            &sin_lector,
+        );
+        (codigo, consola.avisos.join("\n"), salida)
+    }
+
+    #[test]
+    fn si_no_se_puede_colocar_el_fichero_al_rehacer_no_se_cambia_nada_de_verdad() {
+        let (_temporal, rutas) = montar();
+        assert_eq!(config_sin_preguntar(&rutas, false).0, 0);
+        let fila = crate::almacen::abrir(&rutas.base_datos())
+            .unwrap()
+            .clave_agentes()
+            .unwrap()
+            .unwrap();
+        estorbar_el_fichero(&rutas);
+        let (codigo, avisos, salida) = config_sin_preguntar(&rutas, true);
+        assert_eq!(codigo, 1, "{avisos}");
+        assert!(salida.is_empty(), "sin bloque");
+        assert!(avisos.contains("No se ha cambiado nada"), "{avisos}");
+        assert!(avisos.contains("queda como estaba"), "{avisos}");
+        // Y es verdad: la fila es la de antes y no se anota ningún cambio.
+        let ahora = crate::almacen::abrir(&rutas.base_datos())
+            .unwrap()
+            .clave_agentes()
+            .unwrap()
+            .unwrap();
+        assert_eq!(ahora, fila);
+        let registro = registro_con_resultado(&rutas);
+        assert_eq!(registro.len(), 1, "solo la creación: {registro:?}");
+    }
+
+    #[test]
+    fn si_tampoco_se_puede_volver_atras_se_anota_con_error_y_se_dice_que_la_anterior_no_vale() {
+        let (_temporal, rutas) = montar();
+        assert_eq!(config_sin_preguntar(&rutas, false).0, 0);
+        let (hash_viejo, _) = clave_de(&rutas);
+        estorbar_el_fichero(&rutas);
+        // Deja la primera escritura (no borra) e impide la vuelta atrás.
+        crate::almacen::abrir(&rutas.base_datos())
+            .unwrap()
+            .conexion()
+            .execute_batch(
+                "CREATE TRIGGER impedir_vuelta BEFORE DELETE ON CLAVE_AGENTES \
+                   BEGIN SELECT RAISE(ABORT, 'fallo de prueba'); END;",
+            )
+            .unwrap();
+        let (codigo, avisos, salida) = config_sin_preguntar(&rutas, true);
+        assert_eq!(codigo, 1, "{avisos}");
+        assert!(salida.is_empty(), "sin bloque");
+        assert!(!avisos.contains("No se ha cambiado nada"), "{avisos}");
+        assert!(
+            avisos.contains("la clave anterior ya no vale para ningún agente"),
+            "{avisos}"
+        );
+        assert!(avisos.contains("--rehacer"), "{avisos}");
+        let (hash, _) = clave_de(&rutas);
+        assert_ne!(hash, hash_viejo, "la clave sí cambió en MAGI");
+        // REGISTRO lo dice, con el error y sin la clave.
+        let registro = registro_con_resultado(&rutas);
+        assert_eq!(registro.len(), 2, "{registro:?}");
+        let (tipo, detalle, resultado) = &registro[1];
+        assert_eq!(tipo, crate::registro::CLAVE_AGENTES_CAMBIADA);
+        assert_eq!(resultado, "error");
+        assert!(detalle.starts_with("prefijo magi_ag_"), "{detalle}");
+        assert!(
+            detalle.ends_with(" · no se pudo colocar agentes.clave"),
+            "{detalle}"
+        );
+        // Solo el prefijo y el motivo corto: ni rutas ni el error del sistema.
+        assert_eq!(
+            detalle.len(),
+            "prefijo ".len() + 12 + " · no se pudo colocar agentes.clave".len()
+        );
     }
 
     #[test]

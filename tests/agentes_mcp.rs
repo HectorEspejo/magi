@@ -1602,22 +1602,67 @@ fn tras_rehacer_la_clave_la_siguiente_llamada_relee_el_fichero_y_sigue() {
     assert_eq!(pedidas, 3);
     mcp.terminar();
 
-    // Una clave copiada antes (la de la variable) ya no vale: no se relee.
-    let mut copiada = ProcesoMcp::arrancar_como(
+    // La clave anterior en la variable (como la del `env` de los ajustes de
+    // Claude Code en macOS, que heredan los servidores MCP): la puerta la
+    // rechaza, `magi mcp` prueba `agentes.clave` una vez y sigue con la nueva,
+    // sin tocar la configuración del agente.
+    let mut de_la_variable = ProcesoMcp::arrancar_como(
         entorno.comando(&["mcp"], Some(&vieja)),
         Some(&vieja),
         "prueba",
     );
-    let llamada = copiada.herramienta("hosts", json!({}));
-    assert_eq!(llamada["isError"], true, "{llamada}");
-    assert_eq!(llamada["structuredContent"]["codigo"], "clave_no_valida");
-    copiada.terminar();
+    let llamada = de_la_variable.herramienta("hosts", json!({}));
+    assert_eq!(llamada["isError"], false, "{llamada}");
+    assert_eq!(llamada["structuredContent"]["estado"], "hecha");
+    de_la_variable.terminar();
     let claves: Vec<String> = saludos_de(&puerta).into_iter().map(|(c, _)| c).collect();
     assert_eq!(
-        claves.len(),
-        3,
-        "la copiada saludó una vez y no releyó: {claves:?}"
+        claves,
+        [vieja.clone(), nueva.clone(), vieja.clone(), nueva.clone()],
+        "la de la variable saludó una vez y pasó al fichero"
     );
+}
+
+/// Regresión (revisión del Sprint 1 de la 18b): con la clave en la variable y
+/// un `agentes.clave` que no ayuda (falta, no es seguro o trae la misma), la
+/// llamada da el `clave_no_valida` de siempre, nunca `sin_clave`, y no se
+/// repite.
+#[test]
+fn una_clave_de_la_variable_que_no_vale_y_sin_otra_en_el_fichero_da_clave_no_valida() {
+    let entorno = Entorno::nuevo();
+    let (copiada, vigente) = (clave_k(7), clave_k(8));
+    let puerta = PuertaFalsa::arrancar_con_clave_vigente(
+        &entorno,
+        Arc::new(Mutex::new(vigente.clone())),
+        responde_hosts(),
+    );
+    let llamar = || {
+        let mut mcp = ProcesoMcp::arrancar_como(
+            entorno.comando(&["mcp"], Some(&copiada)),
+            Some(&copiada),
+            "prueba",
+        );
+        let llamada = mcp.herramienta("hosts", json!({}));
+        mcp.terminar();
+        llamada
+    };
+    // Sin fichero.
+    let llamada = llamar();
+    assert_eq!(llamada["isError"], true, "{llamada}");
+    assert_eq!(llamada["structuredContent"]["codigo"], "clave_no_valida");
+    // Abierto a otros, aunque traiga la buena: no se usa.
+    entorno.escribir_clave(&vigente, 0o644);
+    let llamada = llamar();
+    assert_eq!(llamada["structuredContent"]["codigo"], "clave_no_valida");
+    // Con la misma que la variable.
+    std::fs::remove_file(entorno.ruta_clave()).unwrap();
+    entorno.escribir_clave(&copiada, 0o600);
+    let llamada = llamar();
+    assert_eq!(llamada["structuredContent"]["codigo"], "clave_no_valida");
+    // Ni la del fichero inseguro ni otra se presentaron: un saludo por
+    // llamada, con la de la variable.
+    let claves: Vec<String> = saludos_de(&puerta).into_iter().map(|(c, _)| c).collect();
+    assert_eq!(claves, [copiada.clone(), copiada.clone(), copiada.clone()]);
 }
 
 /// Si el fichero sigue con la misma clave, la llamada da `clave_no_valida`

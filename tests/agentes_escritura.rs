@@ -867,6 +867,8 @@ async fn un_fichero_nuevo_se_crea_con_su_diff_entero_y_deja_su_registro() {
     assert_eq!(datos["sha256"], sha256_hex(contenido.as_bytes()));
     assert_eq!(datos["con_sudo"], false);
     assert_eq!(datos["creado"], true);
+    // Puerta v2: el resultado de un host lleva su modo.
+    assert_eq!(datos["modo"], "con_aprobacion", "{datos}");
     assert!(texto.contains(&sha256_hex(contenido.as_bytes())), "{texto}");
     assert_eq!(sobrantes(banco.remoto.path()), Vec::<String>::new());
 

@@ -246,17 +246,27 @@ fn dibujar_cuatro_bloques(
     bloque_actividad(marco, actividad_area, app, disp, false);
 }
 
-/// Las filas que pide MODOS con `ancho` columnas: las de la lista o las de su
+/// Las filas que pide MODOS con `ancho` columnas: las de la lista (y, con el
+/// foco en el bloque, las de la línea con el modo elegido entero) o las de su
 /// texto de vacío, partido.
 fn filas_de_modos(app: &App, ancho: u16, ahora: &Ahora) -> usize {
     let visibles = app
         .agentes
-        .modos_visibles(&app.hosts, &app.grupos, &ahora.texto)
-        .len();
-    if visibles > 0 {
-        return visibles;
+        .modos_visibles(&app.hosts, &app.grupos, &ahora.texto);
+    if visibles.is_empty() {
+        return partir_vacio(texto_vacio_modos(app), ancho).len();
     }
-    partir_vacio(texto_vacio_modos(app), ancho).len()
+    let linea = if app.agentes.bloque == BloqueAgentes::Modos {
+        let ids: Vec<i64> = visibles.iter().map(|m| m.id).collect();
+        visibles
+            .get(app.agentes.cursor_modos.posicion(&ids))
+            .map_or(0, |modo| {
+                lineas_del_modo_elegido(app, modo, ancho, ahora).len()
+            })
+    } else {
+        0
+    };
+    visibles.len() + linea
 }
 
 /// Las filas que pide CONECTADOS con `ancho` columnas: el aviso de la clave, si
@@ -621,7 +631,32 @@ fn bloque_modos(
     }
     let ids: Vec<i64> = visibles.iter().map(|m| m.id).collect();
     let elegida = app.agentes.cursor_modos.posicion(&ids);
-    let ancho = zona_filas.width.saturating_sub(PREFIJO);
+    // Con el foco en MODOS, bajo la lista y siempre a la vista, el modo
+    // elegido entero: en la fila los destinos se recortan, y `r` y `x` actúan
+    // sobre él. La lista conserva al menos una fila.
+    let mut zona_lista = zona_filas;
+    if app.agentes.bloque == BloqueAgentes::Modos && zona_filas.height > 1 {
+        if let Some(modo) = visibles.get(elegida) {
+            let lineas = lineas_del_modo_elegido(app, modo, zona_filas.width, ahora);
+            let alto = u16::try_from(lineas.len())
+                .unwrap_or(u16::MAX)
+                .min(zona_filas.height - 1);
+            // Justo debajo de la última fila (o del hueco que deja la lista
+            // si no caben todas).
+            let filas_lista = u16::try_from(visibles.len())
+                .unwrap_or(u16::MAX)
+                .clamp(1, zona_filas.height - alto);
+            zona_lista.height = filas_lista;
+            let zona_linea = Rect::new(
+                zona_filas.x,
+                zona_filas.y + filas_lista,
+                zona_filas.width,
+                alto,
+            );
+            marco.render_widget(Paragraph::new(lineas), zona_linea);
+        }
+    }
+    let ancho = zona_lista.width.saturating_sub(PREFIJO);
     let filas: Vec<FilaTabla> = visibles
         .iter()
         .enumerate()
@@ -629,13 +664,58 @@ fn bloque_modos(
         .collect();
     pintar_filas(
         marco,
-        zona_filas,
+        zona_lista,
         lineas_de(filas, &PLANTILLA_MODOS, ancho, 1, tema),
         elegida,
         app.agentes.cursor_modos.inicio,
         Lista::AgentesModos,
         disp,
     );
+}
+
+/// El modo entero, como lo dice la línea bajo MODOS: «mirar · grupo
+/// produccion-eu, etiqueta web · hasta 21:10». La vía libre dice lo que le
+/// queda («quedan 42 min»), como en su fila.
+fn texto_del_modo_entero(app: &App, modo: &ModoDado, ahora: &Ahora) -> String {
+    let punto = app.tema.glifos.punto_medio;
+    let cuando = if !modo.vigente(&ahora.texto) {
+        "caducado".to_string()
+    } else if modo.modo == ModoAgente::Libre {
+        format!("quedan {}", texto_de_caducidad(modo, ahora))
+    } else {
+        format!("hasta {}", texto_de_caducidad(modo, ahora))
+    };
+    format!(
+        "{} {punto} {} {punto} {cuando}",
+        modo.modo.para_persona(),
+        texto_de_destinos(&modo.destinos, &app.hosts, &app.grupos)
+    )
+}
+
+/// La línea fija bajo MODOS con el modo elegido entero, partida en renglones
+/// por columnas (nada se recorta: las continuaciones van sangradas).
+fn lineas_del_modo_elegido(
+    app: &App,
+    modo: &ModoDado,
+    ancho: u16,
+    ahora: &Ahora,
+) -> Vec<Line<'static>> {
+    let tema = &app.tema;
+    let estilo = if !modo.vigente(&ahora.texto) {
+        tenue(tema)
+    } else if modo.modo == ModoAgente::Libre {
+        Style::default().fg(tema.paleta.critico)
+    } else {
+        Style::default().fg(tema.paleta.texto)
+    };
+    let linea = Line::from(vec![
+        Span::styled(format!("  {} ", tema.glifos.seleccion), tenue(tema)),
+        Span::styled(
+            adaptar(&texto_del_modo_entero(app, modo, ahora), tema),
+            estilo.add_modifier(Modifier::BOLD),
+        ),
+    ]);
+    crate::ui::dialogos::envolver(&linea, usize::from(ancho), 4)
 }
 
 /// Lo que dice MODOS sin filas.

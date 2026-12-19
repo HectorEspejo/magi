@@ -4809,6 +4809,9 @@ impl App {
         if let Some(id) = seleccionado {
             self.seleccionar_host_id(id);
         }
+        // Un host o un grupo borrado, otro grupo u otras etiquetas cambian a
+        // qué hosts llega un modo: el servidor relee.
+        self.cobertura_tras_recargar();
         Ok(())
     }
 

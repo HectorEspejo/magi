@@ -1359,6 +1359,163 @@ fn leer_un_sensible_enseña_la_ruta_y_que_lo_leido_sale_hacia_el_proveedor() {
     }
 }
 
+/// Lo que se ve dentro del recuadro, todo junto y sin blancos, bordes ni
+/// marcas de continuación: para buscar un texto que se parte en renglones.
+fn lo_que_se_ve(prueba: &mut Prueba) -> String {
+    repintar_limpio(prueba);
+    filas_de_la_pantalla(prueba)
+        .iter()
+        .map(|fila| {
+            let interior = fila.trim_matches(|c: char| c == '│' || c.is_whitespace());
+            sin_blancos(interior.trim_start_matches('↪'))
+        })
+        .collect()
+}
+
+/// La ruta pedida es un enlace a otro fichero (Fase 18b, revisión del Sprint
+/// 1): el servidor manda el destino en `ruta_real` y la cabecera, como la arma
+/// `puerta_sftp`, con el aviso, el tamaño y el byte de inicio.
+fn lectura_por_enlace(peticion: u64, host_id: i64, ruta: &str) -> DetallePeticionAgente {
+    DetallePeticionAgente {
+        ruta_real: Some("/home/usuario/.aws/credentials".to_string()),
+        cabecera: Some(
+            "fichero sensible: lo leído sale hacia el proveedor del modelo · 2048 B · desde el \
+             byte 100"
+                .to_string(),
+        ),
+        ..lectura_sensible(peticion, host_id, ruta)
+    }
+}
+
+/// Lo que dice la región de una lectura por un enlace, sin blancos.
+const DESTINO_DEL_ENLACE: &str = "(esunenlacea/home/usuario/.aws/credentials)";
+
+/// Regresión (revisión del Sprint 1, interfaz[1]): la aprobación de la lectura
+/// de `/srv/app/.env`, que en el host es un enlace a las credenciales de AWS,
+/// solo decía «Ruta que se leerá: /srv/app/.env» y `Ctrl+K` aprobaba leer las
+/// credenciales. Ahora el destino va en la región que se aprueba, a todos los
+/// tamaños, con el tamaño y el byte de inicio en la cabecera si caben.
+#[test]
+fn la_lectura_por_un_enlace_enseña_el_fichero_que_de_verdad_se_lee() {
+    for (cols, filas) in [(40, 12), (80, 24), (200, 60)] {
+        let mut prueba = Prueba::nueva(cols, filas);
+        let host = prueba.host_id("db-01");
+        let id = agente(42);
+        prueba.abrir(id, lectura_por_enlace(id, host, "/srv/app/.env"));
+        let visto = lo_que_se_ve(&mut prueba);
+        let contexto = format!("{cols}x{filas}:\n{}", prueba.texto());
+        assert!(visto.contains("/srv/app/.env"), "{contexto}");
+        assert!(visto.contains(DESTINO_DEL_ENLACE), "{contexto}");
+        // El destino sale una sola vez: la cabecera no lo repite.
+        assert_eq!(visto.matches("credentials").count(), 1, "{contexto}");
+        if cols >= 80 {
+            assert!(visto.contains("2,0KiB·desdeelbyte100"), "{contexto}");
+        }
+        // Se ve entero: `Ctrl+K` aprueba, una vez.
+        prueba.ctrl_k();
+        let resueltas = resoluciones(&prueba.drenar());
+        assert_eq!(resueltas.len(), 1, "{contexto}");
+        assert_eq!(resueltas[0].decision, DecisionAgente::Aprobar);
+    }
+    // Una ruta real igual a la pedida no es un enlace: nada que añadir.
+    let mut prueba = Prueba::nueva(80, 24);
+    let host = prueba.host_id("db-01");
+    let id = agente(43);
+    let mut detalle = lectura_sensible(id, host, "/srv/app/.env");
+    detalle.ruta_real = Some("/srv/app/.env".to_string());
+    prueba.abrir(id, detalle);
+    assert!(!prueba.texto().contains("enlace"), "{}", prueba.texto());
+}
+
+/// Una ruta del agente tan larga que el destino del enlace queda por debajo de
+/// lo que cabe (a cada tamaño).
+fn ruta_larguisima() -> String {
+    format!("/srv/app/{}.env", "carpeta/".repeat(800))
+}
+
+/// Regresión (revisión del Sprint 1, interfaz[1]): con una ruta larga, el
+/// destino del enlace quedaba fuera de la región y `Ctrl+K` aprobaba sin que
+/// se hubiera visto. Ahora la lectura de un sensible no se aprueba hasta que su
+/// región se ha pintado hasta el último renglón (y, vista, sigue valiendo).
+#[test]
+fn ctrl_k_no_aprueba_una_lectura_hasta_ver_el_fichero_al_que_apunta() {
+    for (cols, filas) in [(40, 12), (80, 24), (200, 60)] {
+        let mut prueba = Prueba::nueva(cols, filas);
+        let host = prueba.host_id("db-01");
+        let id = agente(44);
+        prueba.abrir(id, lectura_por_enlace(id, host, &ruta_larguisima()));
+        let contexto = format!("{cols}x{filas}");
+        assert!(
+            !lo_que_se_ve(&mut prueba).contains("esunenlace"),
+            "{contexto}: el destino ya se ve\n{}",
+            prueba.texto()
+        );
+        prueba.ctrl_k();
+        assert!(
+            resoluciones(&prueba.drenar()).is_empty(),
+            "{contexto}: aprobó sin ver a dónde apunta"
+        );
+        assert_eq!(prueba.fase(), Some(FaseAprobacion::Revisando));
+        assert!(
+            prueba.mensaje().contains("baja hasta el final"),
+            "{contexto}: {}",
+            prueba.mensaje()
+        );
+        // Al final de la región, el destino entero.
+        prueba.tecla(KeyCode::End);
+        assert!(
+            lo_que_se_ve(&mut prueba).contains(DESTINO_DEL_ENLACE),
+            "{contexto}\n{}",
+            prueba.texto()
+        );
+        // Visto una vez, vale aunque se vuelva arriba.
+        prueba.tecla(KeyCode::Home);
+        prueba.ctrl_k();
+        let resueltas = resoluciones(&prueba.drenar());
+        assert_eq!(resueltas.len(), 1, "{contexto}");
+        assert_eq!(resueltas[0].decision, DecisionAgente::Aprobar);
+    }
+}
+
+/// Lo mismo en la deliberación de una lectura: `v` no cuenta como visto hasta
+/// llegar al final de la ruta.
+#[test]
+fn en_la_deliberacion_de_una_lectura_el_detalle_cuenta_al_llegar_al_final() {
+    let mut prueba = Prueba::nueva(80, 24);
+    let host = prueba.host_id("db-01");
+    let id = agente(45);
+    prueba.abrir(
+        id,
+        con_plan(
+            lectura_por_enlace(id, host, &ruta_larguisima()),
+            "leer /srv/app/… → db-01",
+        ),
+    );
+    assert!(prueba.app.deliberacion.is_some());
+    prueba.ctrl_k();
+    assert!(resoluciones(&prueba.drenar()).is_empty());
+    assert!(
+        prueba.mensaje().contains("hasta el final"),
+        "{}",
+        prueba.mensaje()
+    );
+    // Abrir el detalle sin bajar no basta.
+    ver_lo_que_se_aprueba(&mut prueba);
+    assert!(!prueba.app.deliberacion.as_ref().unwrap().detalle_visto);
+    prueba.ctrl_k();
+    assert!(resoluciones(&prueba.drenar()).is_empty());
+    // Bajando hasta el destino, sí.
+    prueba.tecla(KeyCode::Char('v'));
+    prueba.tecla(KeyCode::End);
+    assert!(lo_que_se_ve(&mut prueba).contains(DESTINO_DEL_ENLACE));
+    assert!(prueba.app.deliberacion.as_ref().unwrap().detalle_visto);
+    prueba.tecla(KeyCode::Esc);
+    prueba.ctrl_k();
+    let resueltas = resoluciones(&prueba.drenar());
+    assert_eq!(resueltas.len(), 1);
+    assert!(resueltas[0].deliberacion.is_some());
+}
+
 #[test]
 fn la_escritura_enseña_la_cabecera_y_el_diff_coloreado_y_se_desplaza() {
     let mut prueba = Prueba::nueva(100, 30);

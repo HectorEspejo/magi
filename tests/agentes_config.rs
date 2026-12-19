@@ -389,6 +389,17 @@ fn esperar_hijo(mut hijo: Child, plazo: Duration) -> Output {
 
 // ------------------------------------------------- lo puro, con sus instantáneas
 
+/// `config_claude::bloque_claude_con` como texto: en las pruebas, que la clave
+/// de ejemplo quede en memoria no importa.
+fn bloque_claude(
+    nombre: &str,
+    clave: Option<&str>,
+    rutas: &Rutas,
+    entorno: &EntornoConfig,
+) -> String {
+    config_claude::bloque_claude_con(nombre, clave, rutas, entorno).to_string()
+}
+
 /// Una clave de ejemplo, por concatenación: no es una clave de nadie.
 fn clave_de_ejemplo() -> String {
     ["magi_ag_", "EjemploDeClaveDePruebas0123456789abcdefghij"].concat()
@@ -441,7 +452,7 @@ fn entorno_de_macos() -> EntornoConfig {
 
 #[test]
 fn instantanea_del_bloque_de_claude_en_linux() {
-    let bloque = config_claude::bloque_claude_con(
+    let bloque = bloque_claude(
         "claude",
         Some(&clave_de_ejemplo()),
         &rutas_de_linux(),
@@ -452,13 +463,77 @@ fn instantanea_del_bloque_de_claude_en_linux() {
 
 #[test]
 fn instantanea_del_bloque_de_claude_en_macos() {
-    let bloque = config_claude::bloque_claude_con(
+    let bloque = bloque_claude(
         "claude",
         Some(&clave_de_ejemplo()),
         &rutas_de_macos(),
         &entorno_de_macos(),
     );
     insta::assert_snapshot!("claude_macos", bloque);
+}
+
+/// Las de Linux con una carpeta de datos propia (`XDG_DATA_HOME` que no es la
+/// de por defecto), donde `magi mcp` busca `agentes.clave`.
+fn rutas_de_linux_con_datos_propios() -> Rutas {
+    Rutas {
+        datos: "/home/usuario/datos/magi".into(),
+        ..rutas_de_linux()
+    }
+}
+
+/// Regresión (revisión del Sprint 1 de la 18b): con un `XDG_DATA_HOME` propio,
+/// un anfitrión MCP que no pasa el entorno arrancaba `magi mcp` sin él y no
+/// encontraba `agentes.clave`. La orden y el bloque genérico la pasan, antes
+/// del directorio de ejecución.
+#[test]
+fn instantanea_del_bloque_de_claude_con_una_carpeta_de_datos_propia() {
+    let bloque = bloque_claude(
+        "claude",
+        None,
+        &rutas_de_linux_con_datos_propios(),
+        &entorno_de_linux(),
+    );
+    insta::assert_snapshot!("claude_linux_datos_propios", bloque);
+}
+
+#[test]
+fn instantanea_del_bloque_generico_con_una_carpeta_de_datos_propia() {
+    let bloque = config_claude::bloque_generico_con(
+        "agente",
+        &rutas_de_linux_con_datos_propios(),
+        &entorno_de_linux(),
+    );
+    insta::assert_snapshot!("generica_datos_propios", bloque);
+}
+
+#[test]
+fn la_carpeta_de_datos_solo_se_pasa_en_linux_y_si_no_es_la_de_por_defecto() {
+    let generico = |rutas: &Rutas, entorno: &EntornoConfig| -> Value {
+        let bloque = config_claude::bloque_generico_con("agente", rutas, entorno);
+        serde_json::from_str::<Value>(&bloque).unwrap()["mcpServers"]["magi"]["env"].clone()
+    };
+    let propia = rutas_de_linux_con_datos_propios();
+    assert_eq!(
+        generico(&propia, &entorno_de_linux())["XDG_DATA_HOME"],
+        "/home/usuario/datos"
+    );
+    // La de por defecto no hace falta pasarla.
+    assert!(generico(&rutas_de_linux(), &entorno_de_linux())
+        .get("XDG_DATA_HOME")
+        .is_none());
+    let orden = bloque_claude("claude", None, &rutas_de_linux(), &entorno_de_linux());
+    assert!(!orden.contains("XDG_DATA_HOME"), "{orden}");
+    // macOS no la lee.
+    let macos = bloque_claude(
+        "claude",
+        Some(&clave_de_ejemplo()),
+        &rutas_de_macos(),
+        &entorno_de_macos(),
+    );
+    assert!(!macos.contains("XDG_DATA_HOME"), "{macos}");
+    assert!(generico(&rutas_de_macos(), &entorno_de_macos())
+        .get("XDG_DATA_HOME")
+        .is_none());
 }
 
 /// Las palabras de la orden `claude mcp add …` de un bloque, como las parte el
@@ -505,6 +580,7 @@ fn en_las_instantaneas_entre_el_ultimo_env_y_magi_hay_otra_opcion_y_linux_no_lle
     for (fichero, variables) in [
         ("agentes_config__claude_linux.snap", 2),
         ("agentes_config__claude_macos.snap", 1),
+        ("agentes_config__claude_linux_datos_propios.snap", 3),
     ] {
         let texto = std::fs::read_to_string(carpeta.join(fichero)).expect(fichero);
         let palabras = palabras_de_la_orden(&texto);
@@ -563,9 +639,8 @@ fn en_las_instantaneas_entre_el_ultimo_env_y_magi_hay_otra_opcion_y_linux_no_lle
 
 #[test]
 fn solo_el_bloque_de_linux_recomienda_el_filtro_seccomp() {
-    let linux =
-        config_claude::bloque_claude_con("claude", None, &rutas_de_linux(), &entorno_de_linux());
-    let macos = config_claude::bloque_claude_con(
+    let linux = bloque_claude("claude", None, &rutas_de_linux(), &entorno_de_linux());
+    let macos = bloque_claude(
         "claude",
         Some(&clave_de_ejemplo()),
         &rutas_de_macos(),
@@ -597,7 +672,7 @@ fn instantanea_del_bloque_generico() {
 #[test]
 fn el_bloque_de_linux_no_abre_sockets_ni_lleva_la_clave_y_el_de_macos_solo_la_puerta() {
     // Aunque se le dé la clave, el de Linux no la usa.
-    let linux = config_claude::bloque_claude_con(
+    let linux = bloque_claude(
         "claude",
         Some(&clave_de_ejemplo()),
         &rutas_de_linux(),
@@ -613,7 +688,7 @@ fn el_bloque_de_linux_no_abre_sockets_ni_lleva_la_clave_y_el_de_macos_solo_la_pu
     }
     assert!(ajustes_de(&linux).get("env").is_none(), "{linux}");
 
-    let macos = config_claude::bloque_claude_con(
+    let macos = bloque_claude(
         "claude",
         Some(&clave_de_ejemplo()),
         &rutas_de_macos(),
@@ -651,7 +726,7 @@ fn los_ajustes_se_ven_con_cualquier_bus_agente_y_llavero() {
             carpetas_llavero: llavero.iter().map(PathBuf::from).collect(),
             sockets_usuario: Vec::new(),
         };
-        let bloque = config_claude::bloque_claude_con("claude", None, &rutas_de_linux(), &entorno);
+        let bloque = bloque_claude("claude", None, &rutas_de_linux(), &entorno);
         let ajustes = ajustes_de(&bloque);
         ajustes["sandbox"]["filesystem"]["denyRead"]
             .as_array()
@@ -707,8 +782,7 @@ fn los_ajustes_se_ven_con_cualquier_bus_agente_y_llavero() {
 
 #[test]
 fn el_orden_de_las_claves_de_los_ajustes_es_fijo() {
-    let bloque =
-        config_claude::bloque_claude_con("claude", None, &rutas_de_linux(), &entorno_de_linux());
+    let bloque = bloque_claude("claude", None, &rutas_de_linux(), &entorno_de_linux());
     let mut desde = 0;
     for clave in [
         "sandbox",
@@ -1009,7 +1083,12 @@ fn el_bloque_generico_es_json_puro_sin_la_clave_y_los_consejos_van_por_la_salida
         magi["env"]["XDG_RUNTIME_DIR"],
         entorno.raiz.join("runtime").display().to_string()
     );
-    assert_eq!(magi["env"].as_object().unwrap().len(), 2, "{stdout}");
+    // La carpeta de datos de las pruebas no es la de por defecto: va también.
+    assert_eq!(
+        magi["env"]["XDG_DATA_HOME"],
+        entorno.raiz.join("datos").display().to_string()
+    );
+    assert_eq!(magi["env"].as_object().unwrap().len(), 3, "{stdout}");
     sin_claves("el bloque genérico", &[&stdout]);
     // Pero la clave existe: `magi mcp` la leerá del fichero.
     entorno.clave_coherente();
@@ -1032,6 +1111,64 @@ fn el_bloque_generico_es_json_puro_sin_la_clave_y_los_consejos_van_por_la_salida
         valor["mcpServers"]["magi"]["env"]["MAGI_AGENTE_NOMBRE"],
         "mi-robot"
     );
+}
+
+/// Regresión (revisión del Sprint 1 de la 18b): con un `XDG_DATA_HOME` propio,
+/// `magi mcp` arrancado con solo el entorno que da el bloque (lo que hace un
+/// anfitrión MCP que no pasa el suyo) encuentra `agentes.clave`. Sin la
+/// variable del bloque, no la encontraba.
+#[test]
+fn con_una_carpeta_de_datos_propia_magi_mcp_encuentra_la_clave_con_el_entorno_del_bloque() {
+    let entorno = Aislado::nuevo();
+    let salida = entorno.ejecutar(&["agentes", "config", "generica"]);
+    assert_eq!(salida.status.code(), Some(0), "{salida:?}");
+    let valor: Value = serde_json::from_slice(&salida.stdout).unwrap();
+    let variables = valor["mcpServers"]["magi"]["env"]
+        .as_object()
+        .expect("el env del bloque")
+        .clone();
+    let mcp = |sin: Option<&str>| -> Output {
+        let mut comando = Command::new(env!("CARGO_BIN_EXE_magi"));
+        comando
+            .arg("mcp")
+            .env_clear()
+            .env("HOME", entorno.raiz.join("hogar"))
+            // Sin servidor que arrancar: sin peticiones, sale al cerrarse
+            // la entrada estándar.
+            .env("MAGI_AGENTE_SIN_ARRANQUE", "1")
+            .stdin(Stdio::null());
+        for (nombre, valor) in &variables {
+            if Some(nombre.as_str()) != sin {
+                comando.env(nombre, valor.as_str().unwrap());
+            }
+        }
+        comando.output().expect("ejecutando magi mcp")
+    };
+    let con = mcp(None);
+    assert_eq!(con.status.code(), Some(0), "{con:?}");
+    assert!(!texto(&con.stderr).contains("sin_clave"), "{con:?}");
+    assert!(con.stdout.is_empty(), "{con:?}");
+    // Lo que pasaba sin la variable en el bloque.
+    let sin = mcp(Some("XDG_DATA_HOME"));
+    assert_eq!(sin.status.code(), Some(1), "{sin:?}");
+    assert!(
+        texto(&sin.stderr).contains("no existe agentes.clave"),
+        "{sin:?}"
+    );
+
+    // La orden de Claude Code la lleva también, con su `--env` y antes de
+    // `--scope`.
+    let claude = entorno.ejecutar(&["agentes", "config", "claude"]);
+    assert_eq!(claude.status.code(), Some(0), "{claude:?}");
+    let palabras = palabras_de_la_orden(&texto(&claude.stdout));
+    let datos = format!("XDG_DATA_HOME={}", entorno.raiz.join("datos").display());
+    let sitio = palabras
+        .iter()
+        .position(|palabra| *palabra == datos)
+        .unwrap_or_else(|| panic!("sin {datos}: {palabras:?}"));
+    assert_eq!(palabras[sitio - 1], "--env", "{palabras:?}");
+    let scope = palabras.iter().position(|palabra| palabra == "--scope");
+    assert!(Some(sitio) < scope, "{palabras:?}");
 }
 
 /// Regresión (revisión del Sprint 0, D506): con `SSH_AUTH_SOCK` apuntando al

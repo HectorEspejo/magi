@@ -333,6 +333,10 @@ pub struct DialogoAprobacion {
     pub desplazamiento: usize,
     /// Líneas de la orden, el diff o el comando (se cuentan una vez).
     pub lineas: usize,
+    /// El último renglón de la región llegó a pintarse (lo apunta el pintado).
+    /// La lectura de un sensible no se aprueba sin él: lo que se aprueba es la
+    /// ruta y el fichero al que apunta, que va debajo.
+    pub final_visto: bool,
     pub sudo: SudoAprobacion,
     /// El motivo del rechazo que se escribe.
     pub motivo: CampoTexto,
@@ -368,6 +372,7 @@ impl DialogoAprobacion {
             detalle: None,
             desplazamiento: 0,
             lineas: 0,
+            final_visto: false,
             sudo: SudoAprobacion::default(),
             motivo: CampoTexto::default(),
             aviso: None,
@@ -411,6 +416,7 @@ impl DialogoAprobacion {
         self.detalle = Some(Box::new(detalle));
         self.fase = FaseAprobacion::Revisando;
         self.desplazamiento = 0;
+        self.final_visto = false;
         self.espera = None;
     }
 
@@ -568,14 +574,30 @@ impl App {
     /// esa petición pasa a poder aprobarse con `Ctrl+K`. Si el detalle no se
     /// pudo pintar (sin sitio, o una cabecera que lo tapa), no cuenta como
     /// visto: no se aprueba lo que no se ha visto.
+    ///
+    /// También apunta en el diálogo de arriba si su región llegó a pintarse
+    /// hasta el último renglón (`final_visto`): la lectura de un sensible lo
+    /// exige, en la revisión y en el detalle, porque lo que se aprueba es la
+    /// ruta y el fichero al que apunta, que va debajo.
     pub(crate) fn detalle_visto_tras_pintar(&mut self, disposicion: &Disposicion) {
-        let peticion = match &self.dialogo {
-            Some(Dialogo::Aprobacion(dialogo)) if dialogo.fase == FaseAprobacion::Lectura => {
-                dialogo.peticion
-            }
-            _ => return,
+        let Some(Dialogo::Aprobacion(dialogo)) = self.dialogo.as_mut() else {
+            return;
         };
-        if disposicion.lista(Lista::Modal).is_none() {
+        let Some(ventana) = disposicion.lista(Lista::Modal) else {
+            return;
+        };
+        if ventana.inicio + ventana.filas >= ventana.total {
+            dialogo.final_visto = true;
+        }
+        if dialogo.fase != FaseAprobacion::Lectura {
+            return;
+        }
+        let peticion = dialogo.peticion;
+        let exige_el_final = dialogo
+            .detalle
+            .as_deref()
+            .is_some_and(crate::ui::agentes_aprobacion::hay_que_verla_entera);
+        if exige_el_final && !dialogo.final_visto {
             return;
         }
         if let Some(abierta) = self.deliberacion.as_mut() {
@@ -1230,6 +1252,15 @@ impl App {
         if con_region && self.disposicion.lista(Lista::Modal).is_none() {
             self.mensaje(
                 "no se ve lo que se aprueba (la cabecera ocupa todo el diálogo): amplía la ventana",
+                true,
+            );
+            return;
+        }
+        // La lectura de un sensible, además, entera: una ruta larga no puede
+        // dejar sin ver el fichero al que apunta.
+        if crate::ui::agentes_aprobacion::hay_que_verla_entera(detalle) && !dialogo.final_visto {
+            self.mensaje(
+                "baja hasta el final de la ruta (↓): también apruebas el fichero al que apunta",
                 true,
             );
             return;

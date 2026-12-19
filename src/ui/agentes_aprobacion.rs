@@ -33,6 +33,8 @@
 //! las teclas calculan el máximo como `total - filas`
 //! (`App::desplazar_aprobacion`).
 
+use std::borrow::Cow;
+
 use ratatui::buffer::CellWidth;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
@@ -274,7 +276,9 @@ enum Clase {
 /// La orden, el diff o el comando, con lo que hace falta para pintarlo.
 struct Region<'a> {
     etiqueta: Option<Line<'static>>,
-    texto: &'a str,
+    /// Tal como llegó, salvo la ruta de una lectura, que se arma (con el
+    /// destino del enlace, si lo es).
+    texto: Cow<'a, str>,
     clase: Clase,
     /// Primer renglón que se pidió ver (se ajusta al máximo al pintar).
     inicio: usize,
@@ -420,6 +424,55 @@ enum Forma {
 /// La herramienta de la lectura de un sensible (la de la puerta).
 const HERRAMIENTA_LEER: &str = "leer_fichero";
 
+/// ¿Hay que ver la región de esta petición hasta su último renglón antes de
+/// aprobarla? Solo la lectura de un sensible: lo que se aprueba es la ruta y el
+/// fichero al que apunta, y una ruta larga del agente no puede dejar el
+/// destino del enlace por debajo de lo que se ve (en las demás formas basta
+/// con que la región llegue a pintarse, D497). Sin ruta no hay región: nada
+/// que exigir.
+#[must_use]
+pub fn hay_que_verla_entera(detalle: &DetallePeticionAgente) -> bool {
+    forma_de(detalle) == Forma::Lectura && detalle.ruta.is_some()
+}
+
+/// El fichero que de verdad se leerá, si es otro que la ruta pedida (un
+/// enlace).
+fn enlace_de(detalle: &DetallePeticionAgente) -> Option<&str> {
+    let real = detalle.ruta_real.as_deref()?;
+    (detalle.ruta.as_deref() != Some(real)).then_some(real)
+}
+
+/// La región de una lectura: la ruta pedida y, si es un enlace, «(es un enlace
+/// a …)» debajo. Cada parte se sanea aquí, antes de juntarlas: un salto de
+/// línea en la ruta sale como `␊` y no puede fingir otra línea del diálogo.
+fn texto_de_lectura(ruta: &str, enlace: Option<&str>) -> String {
+    let ruta = sanear_linea(ruta, false);
+    match enlace {
+        Some(destino) => format!("{ruta}\n(es un enlace a {})", sanear_linea(destino, false)),
+        None => ruta,
+    }
+}
+
+/// Lo que la cabecera de una lectura dice además del aviso, que el diálogo
+/// da con su propio texto: el tamaño del fichero y desde qué byte se lee. El
+/// destino de un enlace no se repite si ya va en la región (`ruta_real`).
+fn datos_de_lectura(cabecera: &str, con_enlace: bool) -> Option<String> {
+    let partes: Vec<String> = cabecera
+        .split(" · ")
+        .map(str::trim)
+        .filter(|parte| !parte.is_empty() && !parte.contains("proveedor del modelo"))
+        .filter(|parte| !(con_enlace && parte.starts_with("enlace a ")))
+        .map(|parte| {
+            // «512 B», en la unidad que toque.
+            parte
+                .strip_suffix(" B")
+                .and_then(|bytes| bytes.parse::<u64>().ok())
+                .map_or_else(|| parte.to_string(), tamano)
+        })
+        .collect();
+    (!partes.is_empty()).then(|| partes.join(" · "))
+}
+
 fn forma_de(detalle: &DetallePeticionAgente) -> Forma {
     if detalle.orden.is_some() {
         Forma::Orden
@@ -554,6 +607,16 @@ fn cabecera_de(
                     tema,
                 ),
             ));
+            // El tamaño y desde qué byte, si el servidor los dice (el fichero
+            // al que apunta un enlace va en la región, que es lo que se
+            // aprueba).
+            if let Some(datos) = detalle
+                .cabecera
+                .as_deref()
+                .and_then(|cabecera| datos_de_lectura(cabecera, enlace_de(detalle).is_some()))
+            {
+                lineas.push((1, Line::from(par("Fichero", &dato(&datos, ascii), tema))));
+            }
             lineas.push((
                 2,
                 tenue("Llega tapado, como todo lo que lee el agente.", tema),
@@ -594,14 +657,29 @@ fn region_de<'a>(
     tema: &Tema,
 ) -> Option<Region<'a>> {
     let (texto, clase, etiqueta) = match forma {
-        Forma::Orden => (detalle.orden.as_deref()?, Clase::Orden, "Orden:"),
+        Forma::Orden => (
+            Cow::Borrowed(detalle.orden.as_deref()?),
+            Clase::Orden,
+            "Orden:",
+        ),
         Forma::Escritura => (
-            detalle.diff.as_deref().unwrap_or(""),
+            Cow::Borrowed(detalle.diff.as_deref().unwrap_or("")),
             Clase::Diff,
             "Cambios:",
         ),
-        Forma::Lectura => (detalle.ruta.as_deref()?, Clase::Orden, "Ruta que se leerá:"),
-        Forma::Snippet => (detalle.comando.as_deref()?, Clase::Comando, "Comando:"),
+        Forma::Lectura => (
+            Cow::Owned(texto_de_lectura(
+                detalle.ruta.as_deref()?,
+                enlace_de(detalle),
+            )),
+            Clase::Orden,
+            "Ruta que se leerá:",
+        ),
+        Forma::Snippet => (
+            Cow::Borrowed(detalle.comando.as_deref()?),
+            Clase::Comando,
+            "Comando:",
+        ),
         Forma::Servicio | Forma::Otra => return None,
     };
     Some(Region {
@@ -1137,7 +1215,7 @@ fn pintar(marco: &mut Frame, area: Rect, tema: &Tema, plano: Plano<'_>, disp: &m
     // Alto deseado: lo fijo más lo que pida el texto (hasta el área).
     let region_deseada = region.as_ref().map_or(0, |r| {
         filas_previstas(
-            r.texto,
+            &r.texto,
             ancho_texto.saturating_sub(CANAL),
             usable_maximo,
             ascii,
@@ -1174,7 +1252,7 @@ fn pintar(marco: &mut Frame, area: Rect, tema: &Tema, plano: Plano<'_>, disp: &m
     if let Some(region) = &region {
         if filas_region > 0 {
             let hueco = ancho_texto.saturating_sub(CANAL).max(1);
-            let total = renglones_del_texto(region.texto, hueco, ascii);
+            let total = renglones_del_texto(&region.texto, hueco, ascii);
             let maximo = inicio_maximo(total, filas_region);
             let inicio = region.inicio.min(maximo);
             disp.registrar(
@@ -1189,7 +1267,7 @@ fn pintar(marco: &mut Frame, area: Rect, tema: &Tema, plano: Plano<'_>, disp: &m
                 renglones_region.push(tenue("  (sin cambios)", tema));
             } else {
                 renglones_region = renglones_visibles(
-                    region.texto,
+                    &region.texto,
                     region.clase,
                     inicio,
                     filas_region,
@@ -1569,6 +1647,45 @@ mod pruebas {
         // Un texto enorme no se recorre entero.
         let enorme = "linea\n".repeat(1_000_000);
         assert_eq!(filas_previstas(&enorme, 10, 20, false), 20);
+    }
+
+    #[test]
+    fn la_region_de_una_lectura_dice_a_donde_apunta_el_enlace_sin_fingir_lineas() {
+        assert_eq!(texto_de_lectura("/srv/app/.env", None), "/srv/app/.env");
+        assert_eq!(
+            texto_de_lectura("/srv/app/.env", Some("/home/usuario/.aws/credentials")),
+            "/srv/app/.env\n(es un enlace a /home/usuario/.aws/credentials)"
+        );
+        // Un salto de línea en la ruta (o en el destino) no abre otra línea:
+        // sale como su símbolo y el texto tiene las dos líneas de siempre.
+        let texto = texto_de_lectura(
+            "/srv/app/.env\n(es un enlace a /srv/app/.env.ejemplo)",
+            Some("/etc/shadow\nx"),
+        );
+        assert_eq!(texto.lines().count(), 2, "{texto}");
+        assert!(texto.contains('␊'), "{texto}");
+    }
+
+    #[test]
+    fn la_cabecera_de_una_lectura_da_el_tamano_y_el_tramo_sin_repetir_el_aviso() {
+        const AVISO: &str = "fichero sensible: lo leído sale hacia el proveedor del modelo";
+        assert_eq!(
+            datos_de_lectura(&format!("{AVISO} · 512 B"), false),
+            Some("512 B".into())
+        );
+        assert_eq!(
+            datos_de_lectura(&format!("{AVISO} · 2048 B · desde el byte 100"), true),
+            Some("2,0 KiB · desde el byte 100".into())
+        );
+        // Un servidor que aún dice el enlace en la cabecera: si va en la región
+        // no se repite; si no, se enseña.
+        let con_enlace = format!("{AVISO} · 2048 B · enlace a /home/usuario/.aws/credentials");
+        assert_eq!(datos_de_lectura(&con_enlace, true), Some("2,0 KiB".into()));
+        assert_eq!(
+            datos_de_lectura(&con_enlace, false),
+            Some("2,0 KiB · enlace a /home/usuario/.aws/credentials".into())
+        );
+        assert_eq!(datos_de_lectura(AVISO, false), None);
     }
 
     #[test]

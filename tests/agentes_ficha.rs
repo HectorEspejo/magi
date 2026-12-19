@@ -75,7 +75,7 @@ struct Sembrado {
 struct Prueba {
     app: App,
     terminal: Terminal<TestBackend>,
-    _enviados: tokio::sync::mpsc::UnboundedReceiver<MensajeCliente>,
+    enviados: tokio::sync::mpsc::UnboundedReceiver<MensajeCliente>,
     sembrado: Sembrado,
     _entorno: Entorno,
 }
@@ -135,7 +135,7 @@ impl Prueba {
         Self {
             app,
             terminal,
-            _enviados: enviados,
+            enviados,
             sembrado,
             _entorno: entorno,
         }
@@ -165,6 +165,15 @@ impl Prueba {
 
     fn guardar(&mut self) {
         self.tecla_con(KeyCode::Char('s'), KeyModifiers::CONTROL);
+    }
+
+    /// Cuántos `ModosCambiados` se mandaron al servidor desde la última vez.
+    fn modos_cambiados(&mut self) -> usize {
+        let mut cuantos = 0;
+        while let Ok(mensaje) = self.enviados.try_recv() {
+            cuantos += usize::from(matches!(mensaje, MensajeCliente::ModosCambiados));
+        }
+        cuantos
     }
 
     fn redimensionar(&mut self, cols: u16, filas: u16) {
@@ -491,6 +500,39 @@ fn guardar_sin_tocar_la_casilla_no_sube_la_version() {
         antes,
         "ni la casilla ni el bloque suben la versión"
     );
+}
+
+/// Regresión (revisión del Sprint 1, interfaz[6]): guardar la ficha con
+/// «Nunca para agentes», otras etiquetas u otro grupo cambia a qué hosts llega
+/// un modo, y el servidor no se enteraba hasta su relectura (30 s). Ahora la
+/// ventana le manda `ModosCambiados` al guardar; si lo guardado no cambia la
+/// cobertura, no.
+#[test]
+fn guardar_la_ficha_con_otra_cobertura_avisa_al_servidor() {
+    let mut prueba = Prueba::nueva();
+    prueba.modos_cambiados();
+    // La casilla.
+    prueba.editar("web-01");
+    prueba.ir_a(CampoFicha::SinAgentes);
+    prueba.tecla(KeyCode::Char(' '));
+    prueba.guardar();
+    assert_eq!(prueba.app.vista, Vista::Hosts, "{}", prueba.texto());
+    assert_eq!(prueba.modos_cambiados(), 1);
+    // Guardar sin cambiar nada de lo que cubre un modo.
+    prueba.editar("web-01");
+    prueba.ir_a(CampoFicha::SinAgentes);
+    prueba.tecla(KeyCode::Tab);
+    prueba.guardar();
+    assert_eq!(prueba.app.vista, Vista::Hosts, "{}", prueba.texto());
+    assert_eq!(prueba.modos_cambiados(), 0);
+    // Una etiqueta más, escrita a mano.
+    prueba.editar("db-01");
+    prueba.ir_a(CampoFicha::Etiquetas);
+    prueba.escribir("web");
+    prueba.guardar();
+    assert_eq!(prueba.app.vista, Vista::Hosts, "{}", prueba.texto());
+    assert_eq!(prueba.etiquetas_en_bd(prueba.sembrado.db01), ["web"]);
+    assert_eq!(prueba.modos_cambiados(), 1);
 }
 
 #[test]

@@ -998,6 +998,35 @@ fn sin_la_variable_la_clave_sale_de_agentes_clave() {
     assert_eq!(saludos_de(&puerta)[1].0, CLAVE);
 }
 
+/// Solo `magi mcp` prueba `agentes.clave` cuando la puerta rechaza la clave de
+/// la variable (por el `env` de los ajustes de Claude Code en macOS, que
+/// heredan los servidores MCP). `magi agente` no: con una clave copiada que ya
+/// no vale da `clave_no_valida` aunque el fichero traiga la buena.
+#[test]
+fn con_la_variable_rechazada_magi_agente_no_prueba_el_fichero() {
+    let entorno = Entorno::nuevo();
+    let vigente = format!("magi_ag_{}", "g".repeat(43));
+    entorno.escribir_clave(&vigente, 0o600);
+    let puerta = PuertaFalsa::arrancar_con_clave_vigente(
+        &entorno,
+        Arc::new(Mutex::new(vigente.clone())),
+        manejador_amable(),
+    );
+    let ejecucion = orden(&entorno, &["hosts"]);
+    assert_eq!(ejecucion.codigo, 77, "{}", ejecucion.errores);
+    assert!(
+        ejecucion.errores.contains("clave_no_valida"),
+        "{}",
+        ejecucion.errores
+    );
+    let claves: Vec<String> = saludos_de(&puerta)
+        .into_iter()
+        .map(|(clave, _)| clave)
+        .collect();
+    assert_eq!(claves, [CLAVE], "un solo saludo, con la de la variable");
+    assert!(puerta.peticiones().is_empty());
+}
+
 #[test]
 fn con_agentes_clave_que_no_es_seguro_sale_con_1_y_sin_clave_con_el_motivo() {
     let entorno = Entorno::nuevo();

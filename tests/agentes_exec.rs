@@ -459,6 +459,42 @@ async fn ejecutar_uname_id_y_df_dan_su_salida_real_con_codigo_0() {
     );
 }
 
+/// Puerta v2 (§5.1 de la 18b): el contenido estructurado de todo resultado de
+/// un host lleva el modo efectivo de ese host (`mirar` en este banco): las
+/// lecturas directas (`estado_host`, `servicios`, `logs`) y `ejecutar` con una
+/// orden de lectura, que va por el registro de peticiones (también lo que
+/// devuelve `esperar`).
+#[tokio::test]
+async fn los_resultados_de_un_host_llevan_su_modo_en_los_datos() {
+    let mut banco = Banco::nuevo().await;
+    banco.binarios.unidad("app.service", &[]);
+    banco.binarios.escribir(
+        "journal_salida/app.service",
+        "2026-12-05T10:00:00+0000 prueba app[1]: lista\n",
+    );
+    let (_, datos) = como_estado(banco.estado_host().await);
+    assert_eq!(datos["modo"], "mirar", "estado_host: {datos}");
+    let (_, datos) = como_servicios(banco.servicios().await);
+    assert_eq!(datos["modo"], "mirar", "servicios: {datos}");
+    let (_, datos) = como_lineas_de_log(banco.logs("app.service", Some(5), None).await);
+    assert_eq!(datos["modo"], "mirar", "logs: {datos}");
+    let respuesta = banco.ejecutar("uname -s").await;
+    let peticion = match &respuesta {
+        MensajePuertaServidor::Resultado { peticion, .. } => *peticion,
+        otro => panic!("{otro:?}"),
+    };
+    let (_, datos, _) = como_resultado(respuesta);
+    assert_eq!(datos["modo"], "mirar", "ejecutar: {datos}");
+    let otra = banco
+        .pedir(|id| MensajePuertaCliente::Esperar { id, peticion })
+        .await;
+    let (_, datos, _) = como_resultado(otra);
+    assert_eq!(datos["modo"], "mirar", "esperar: {datos}");
+    // Un error no lleva datos; tampoco el modo.
+    let (codigo, _) = como_error(banco.logs("no-existe.service", Some(5), None).await);
+    assert_eq!(codigo, CodigoError::NoExiste);
+}
+
 #[tokio::test]
 async fn un_codigo_distinto_de_cero_con_salida_de_error_no_es_un_error_de_la_herramienta() {
     let mut banco = Banco::nuevo().await;

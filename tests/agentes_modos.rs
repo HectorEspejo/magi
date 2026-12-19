@@ -431,11 +431,9 @@ async fn rehacer_la_clave_da_clave_no_valida_en_la_peticion_siguiente() {
         .await;
     assert_eq!(codigo, CodigoError::ClaveNoValida);
     assert!(mensaje.contains("La clave de agentes cambió"), "{mensaje}");
-    // Esperar y cancelar tampoco valen ya.
-    let (codigo, _) = abierta
-        .error_de(MensajePuertaCliente::Esperar { id: 3, peticion: 7 })
-        .await;
-    assert_eq!(codigo, CodigoError::ClaveNoValida);
+    // Contestado el error, la conexión se cierra (R-2 de la revisión del Sprint
+    // 1): ya no sirve para nada y no ocupa hueco.
+    abierta.debe_cerrarse().await;
     // Se anota como rechazo de clave (no es la vigente), con el prefijo de la
     // vieja y nunca la clave.
     let rechazos = filas(&escenario, "agente_clave_rechazada");
@@ -1136,7 +1134,7 @@ async fn las_ventanas_ven_a_los_conectados_al_entrar_y_al_salir() {
     };
     assert_eq!(nombres(&vistos), ["claude-code", "cli"]);
 
-    // Al salir, al momento.
+    // Al salir, en la siguiente difusión (agrupada, como mucho 4 por segundo).
     drop(cli);
     let lista = esperar_conectados(&mut escenario, |lista| lista.len() == 1).await;
     assert_eq!(nombres(&lista), ["claude-code"]);
@@ -1208,6 +1206,154 @@ async fn la_ultima_llamada_y_las_peticiones_vivas_se_difunden_agrupadas() {
     );
     let lista = esperar_conectados(&mut escenario, |lista| lista[0].peticiones_vivas == 1).await;
     assert_eq!(lista[0].nombre, "claude");
+}
+
+/// R-3 de la revisión del Sprint 1: un agente que abre y cierra conexiones en
+/// bucle no da una difusión de `AgentesConectados` por conexión (antes, dos por
+/// ciclo y miles por segundo, a cada ventana): las entradas y salidas se
+/// agrupan como lo demás, como mucho 4 por segundo.
+#[tokio::test]
+async fn abrir_y_cerrar_conexiones_en_bucle_no_inunda_a_las_ventanas() {
+    let mut escenario = montar(1).await;
+    let rutas = escenario.rutas().clone();
+    let primero = escenario.siguiente().await;
+    assert!(
+        matches!(&primero, MensajeServidor::AgentesConectados { .. }),
+        "{primero:?}"
+    );
+    let clave = sembrar_clave(&rutas);
+    dar_modo(
+        &rutas,
+        ModoAgente::Mirar,
+        &[DestinoModo::Host(escenario.hosts[0])],
+    );
+    let ya_vistos = escenario.vistos.len();
+    let inicio = Instant::now();
+    for _ in 0..100 {
+        let puerta = Puerta::conectada(&rutas, &clave).await;
+        drop(puerta);
+    }
+    escenario.escuchar(Duration::from_millis(600)).await;
+    let segundos = inicio.elapsed().as_secs_f64();
+    let maximo = (segundos * 4.0).ceil() as usize + 1;
+    let difusiones = escenario.vistos[ya_vistos..]
+        .iter()
+        .filter(|mensaje| matches!(mensaje, MensajeServidor::AgentesConectados { .. }))
+        .count();
+    assert!(
+        difusiones <= maximo,
+        "{difusiones} difusiones en {segundos:.1} s (como mucho {maximo})"
+    );
+    // Y lo que queda al final es lo de verdad: ninguna conexión (una ventana que
+    // llega lo ve detrás de su Bienvenida).
+    let mut otra = escenario.otra_ventana().await;
+    let primero: MensajeServidor =
+        tokio::time::timeout(Duration::from_secs(10), siguiente_framed(&mut otra.lector))
+            .await
+            .expect("la ventana nueva no recibió nada tras su Bienvenida");
+    let MensajeServidor::AgentesConectados { lista } = primero else {
+        panic!("se esperaba AgentesConectados detrás de la Bienvenida: {primero:?}");
+    };
+    assert!(lista.is_empty(), "{lista:?}");
+}
+
+/// Rehace la clave del equipo (como `R` en la vista Agentes) y devuelve la nueva.
+fn rehacer_clave(rutas: &Rutas) -> String {
+    let nueva = claves::generar().expect("clave");
+    con_almacen(rutas, |almacen| {
+        almacen
+            .fijar_clave_agentes(&nueva.hash, &nueva.prefijo)
+            .expect("rehaciendo la clave")
+    });
+    nueva.clave.to_string()
+}
+
+/// R-2 de la revisión del Sprint 1: tras rehacer la clave, una conexión que
+/// sigue con la anterior recibe `clave_no_valida` en su siguiente petición y se
+/// cierra (EOF), dejando su hueco. Antes se quedaban abiertas para siempre: con
+/// dieciséis de cada una de dos claves rehechas, la vigente recibía `ocupado`.
+#[tokio::test]
+async fn las_conexiones_con_una_clave_rehecha_se_cierran_y_dejan_su_hueco() {
+    let mut escenario = montar(1).await;
+    let rutas = escenario.rutas().clone();
+    let primera = sembrar_clave(&rutas);
+    dar_modo(
+        &rutas,
+        ModoAgente::Mirar,
+        &[DestinoModo::Host(escenario.hosts[0])],
+    );
+    let mut abiertas = Vec::new();
+    for _ in 0..16 {
+        abiertas.push(Puerta::conectada(&rutas, &primera).await);
+    }
+    let segunda = rehacer_clave(&rutas);
+    for _ in 0..16 {
+        abiertas.push(Puerta::conectada(&rutas, &segunda).await);
+    }
+    let tercera = rehacer_clave(&rutas);
+    // Las 32 siguen abiertas sin hacer nada: la puerta está llena.
+    let (mut de_mas, respuesta) =
+        Puerta::saludar(&rutas, hola(&tercera, ClientePuerta::Mcp, None)).await;
+    assert_eq!(rechazo_de(&respuesta).0, CodigoError::Ocupado);
+    de_mas.debe_cerrarse().await;
+    esperar_conectados(&mut escenario, |lista| lista.len() == 32).await;
+
+    // Cada una, en su siguiente petición: clave_no_valida y EOF.
+    for (numero, abierta) in abiertas.iter_mut().enumerate() {
+        let (codigo, _) = abierta
+            .error_de(MensajePuertaCliente::Hosts {
+                id: numero as u64 + 1,
+            })
+            .await;
+        assert_eq!(codigo, CodigoError::ClaveNoValida);
+        abierta.debe_cerrarse().await;
+    }
+    // Ya no ocupan nada: la vigente entra y trabaja, y las ventanas solo la ven
+    // a ella.
+    let mut vigente = Puerta::conectada(&rutas, &tercera).await;
+    assert_eq!(vigente.hosts(100).await.len(), 1);
+    esperar_conectados(&mut escenario, |lista| lista.len() == 1).await;
+}
+
+/// R-1 de la revisión del Sprint 1: una lectura directa en vuelo cuyo host deja
+/// de estar cubierto se corta con la relectura de los modos (`ModosCambiados`),
+/// sin esperar a su final, y el agente no recibe lo que leyó.
+#[tokio::test]
+async fn modos_cambiados_corta_una_lectura_en_vuelo_cuyo_host_ya_no_esta_cubierto() {
+    let mut escenario = montar(1).await;
+    let rutas = escenario.rutas().clone();
+    let clave = sembrar_clave(&rutas);
+    let modo = dar_modo(
+        &rutas,
+        ModoAgente::Mirar,
+        &[DestinoModo::Host(escenario.hosts[0])],
+    );
+    let mut puerta = Puerta::conectada(&rutas, &clave).await;
+    con_gancho(
+        &escenario,
+        GanchoPruebas {
+            tramo: Duration::from_secs(20),
+            retardo: Duration::from_secs(4),
+            ..GanchoPruebas::default()
+        },
+    );
+    let inicio = Instant::now();
+    puerta.enviar(&listar(1, "prueba-1", "/tmp")).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    quitar_modo(&rutas, modo);
+    escenario.enviar(&MensajeCliente::ModosCambiados).await;
+    match puerta.esperar_id(1).await {
+        MensajePuertaServidor::Error { codigo, .. } => {
+            assert_eq!(codigo, CodigoError::SinPermiso);
+        }
+        otro => panic!("el agente recibió algo tras quitar el modo: {otro:?}"),
+    }
+    assert!(
+        inicio.elapsed() < Duration::from_millis(3500),
+        "la lectura no se cortó, esperó a su final: {:?}",
+        inicio.elapsed()
+    );
+    puerta::fijar_gancho_de_pruebas(&rutas, None);
 }
 
 /// El AC del nombre declarado: un cliente MCP que se presenta como «Claude Code»

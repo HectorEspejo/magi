@@ -7,7 +7,12 @@
 //!   fichero, se actualiza `CLAVE_AGENTES` en una transacción y solo entonces se
 //!   renombra el temporal encima; si la transacción falla, el temporal se borra.
 //!   Así dos «rehacer» a la vez (la ventana y la línea de órdenes) no dejan el
-//!   hash de una y el fichero de otra.
+//!   hash de una y el fichero de otra. Si lo que falla es el `rename`, se
+//!   vuelve a la fila de antes, en otra transacción, y la clave anterior sigue
+//!   valiendo; si tampoco se puede, el error es un [`ClaveSinColocar`] (la
+//!   anterior ya no vale) para que quien llama lo anote. Con la clave nueva ya
+//!   en su sitio, se borran los temporales que dejó un proceso que murió entre
+//!   la transacción y el `rename`.
 //! - **Leer** (`magi mcp`, `magi agente`, la vista, `magi agentes` y
 //!   `diagnostico`): con `lstat` y `O_NOFOLLOW`, comprobando que es un fichero
 //!   normal del usuario, sin permisos para grupo ni otros y con un tope de
@@ -105,9 +110,12 @@ pub fn rehacer(
 }
 
 /// Cuerpo de [`asegurar`] y [`rehacer`], todo bajo el cerrojo: mirar la fila
-/// (si `solo_si_falta`), generar, escribir el temporal 600, la transacción de
-/// `CLAVE_AGENTES` y el `rename`. Si la transacción falla, el temporal se borra
-/// al soltarlo y no queda nada a medias. Los errores no llevan nunca la clave.
+/// (la de antes, y si `solo_si_falta`, si hay), generar, escribir el temporal
+/// 600, la transacción de `CLAVE_AGENTES` y el `rename`. Si la transacción
+/// falla, el temporal se borra al soltarlo y no queda nada a medias. Si falla
+/// el `rename`, la transacción ya está confirmada: se vuelve a la fila de antes
+/// ([`restaurar_fila`]) y no queda nada cambiado; si tampoco se puede, el error
+/// lleva un [`ClaveSinColocar`]. Los errores no llevan nunca la clave.
 fn escribir(
     almacen: &Almacen,
     ruta: &Path,
@@ -115,12 +123,12 @@ fn escribir(
     solo_si_falta: bool,
 ) -> anyhow::Result<Option<ClaveEscrita>> {
     let _cerrojo = tomar_cerrojo(ruta)?;
-    if solo_si_falta
-        && almacen
-            .clave_agentes()
-            .context("leyendo la clave de agentes de MAGI")?
-            .is_some()
-    {
+    // La fila de antes, para volver a ella si el fichero no se puede colocar.
+    // Una que no se puede leer cuenta como ninguna: las dos fallan cerrado.
+    let anterior = almacen
+        .clave_agentes()
+        .context("leyendo la clave de agentes de MAGI")?;
+    if solo_si_falta && anterior.is_some() {
         return Ok(None);
     }
     let generada = generador()
@@ -137,30 +145,140 @@ fn escribir(
     let cambio = almacen
         .fijar_clave_agentes(&generada.hash, &generada.prefijo)
         .context("guardando la clave de agentes en MAGI")?;
-    temporal.colocar().with_context(|| {
-        format!(
-            "MAGI ya tiene la clave nueva, pero no se pudo colocar {}: rehazla (R en la vista \
-             Agentes)",
-            ruta.display()
-        )
-    })?;
-    Ok(Some(ClaveEscrita {
+    let escrita = ClaveEscrita {
         prefijo: generada.prefijo,
         cambio,
-    }))
+    };
+    // Si el `rename` falla, el temporal ya se ha borrado y la clave nueva no
+    // está en ninguna parte: con su hash en la fila, ningún agente podría
+    // entrar. Se vuelve a la fila de antes.
+    if let Err(error) = temporal.colocar() {
+        return Err(match restaurar_fila(almacen, anterior.as_ref()) {
+            Ok(()) => error.context(format!(
+                "no se pudo colocar {}; la clave de agentes queda como estaba",
+                ruta.display()
+            )),
+            Err(fallo) => anyhow::Error::new(ClaveSinColocar {
+                escrita,
+                motivo: format!(
+                    "{}: {error:#} (y no se pudo volver a la clave anterior: {fallo:#})",
+                    ruta.display()
+                ),
+            }),
+        });
+    }
+    limpiar_temporales(ruta);
+    Ok(Some(escrita))
+}
+
+/// Vuelve `CLAVE_AGENTES` a como estaba antes de [`escribir`], en su propia
+/// transacción: la fila `anterior` tal cual, con sus fechas, o ninguna (si no
+/// había o no se podía leer: las dos fallan cerrado igual). Solo bajo el
+/// cerrojo de [`escribir`], que es el único que cambia esa fila.
+fn restaurar_fila(almacen: &Almacen, anterior: Option<&ClaveAgentes>) -> anyhow::Result<()> {
+    let transaccion = crate::almacen::transaccion(almacen.conexion())
+        .context("volviendo a la clave de agentes anterior")?;
+    transaccion
+        .execute("DELETE FROM CLAVE_AGENTES", [])
+        .context("volviendo a la clave de agentes anterior")?;
+    if let Some(fila) = anterior {
+        // La tabla tiene una sola fila, la 1.
+        transaccion
+            .execute(
+                "INSERT INTO CLAVE_AGENTES (id, clave_hash, clave_prefijo, creada_en, \
+                 cambiada_en) VALUES (1, ?1, ?2, ?3, ?4)",
+                rusqlite::params![
+                    fila.clave_hash,
+                    fila.clave_prefijo,
+                    fila.creada_en,
+                    fila.cambiada_en
+                ],
+            )
+            .context("volviendo a la clave de agentes anterior")?;
+    }
+    transaccion
+        .commit()
+        .context("volviendo a la clave de agentes anterior")?;
+    Ok(())
+}
+
+/// ¿Es `candidato` un temporal de `nombre` como los que deja
+/// `ficheros::preparar_temporal`? `.<nombre>.<pid>.<marca>.<orden>.tmp`, con
+/// las tres partes de cifras y nada más.
+fn es_temporal_de(candidato: &str, nombre: &str) -> bool {
+    let Some(partes) = candidato
+        .strip_prefix('.')
+        .and_then(|resto| resto.strip_prefix(nombre))
+        .and_then(|resto| resto.strip_prefix('.'))
+        .and_then(|resto| resto.strip_suffix(".tmp"))
+    else {
+        return false;
+    };
+    let partes: Vec<&str> = partes.split('.').collect();
+    partes.len() == 3
+        && partes
+            .iter()
+            .all(|parte| !parte.is_empty() && parte.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+/// Borra los temporales de `agentes.clave` que dejó un proceso que murió entre
+/// la transacción y el `rename` (llevan una clave entera). Solo bajo el
+/// cerrojo, donde ninguno es de una escritura en curso, y solo los que casan
+/// con el nombre exacto de [`es_temporal_de`] y son ficheros normales del
+/// usuario (sin seguir enlaces). Lo que no se puede borrar se deja.
+fn limpiar_temporales(ruta: &Path) {
+    let (Some(directorio), Some(nombre)) = (
+        ruta.parent(),
+        ruta.file_name().and_then(std::ffi::OsStr::to_str),
+    ) else {
+        return;
+    };
+    let Ok(entradas) = fs::read_dir(directorio) else {
+        return;
+    };
+    let uid = nix::unistd::geteuid().as_raw();
+    for entrada in entradas.flatten() {
+        let es_suyo = entrada
+            .file_name()
+            .to_str()
+            .is_some_and(|candidato| es_temporal_de(candidato, nombre));
+        if !es_suyo {
+            continue;
+        }
+        let ruta_temporal = entrada.path();
+        let Ok(metadatos) = fs::symlink_metadata(&ruta_temporal) else {
+            continue;
+        };
+        if metadatos.file_type().is_file() && metadatos.uid() == uid {
+            let _ = fs::remove_file(&ruta_temporal);
+        }
+    }
 }
 
 /// La transacción de `CLAVE_AGENTES` se confirmó pero `agentes.clave` no se
 /// pudo colocar ni se pudo volver a la fila anterior: la clave anterior ya no
 /// vale. Va dentro del `anyhow::Error` de [`asegurar`] y [`rehacer`]; quien
-/// llama la saca con `downcast_ref` para anotar REGISTRO con el error.
-// CONTRATO-S1-CORRECCIONES: lo devuelve `escribir` (pista B) y lo tratan la
-// ventana (pista D) y `magi agentes config` (pista B).
+/// llama la saca con `downcast_ref` para anotar REGISTRO con el error
+/// ([`ClaveSinColocar::para_registro`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClaveSinColocar {
     pub escrita: ClaveEscrita,
     /// Sin la clave: solo la ruta y el error del sistema.
     pub motivo: String,
+}
+
+impl ClaveSinColocar {
+    /// La fila de REGISTRO, con `ResultadoRegistro::Error`: el tipo de
+    /// [`ClaveEscrita::para_registro`] (el efecto, dejar sin valor la clave
+    /// anterior, ya se produjo) y su detalle con el motivo corto, sin rutas.
+    #[must_use]
+    pub fn para_registro(&self) -> (&'static str, String) {
+        let (tipo, detalle) = self.escrita.para_registro();
+        (
+            tipo,
+            format!("{detalle} · no se pudo colocar {NOMBRE_FICHERO}"),
+        )
+    }
 }
 
 impl std::fmt::Display for ClaveSinColocar {
@@ -642,6 +760,216 @@ mod pruebas {
         arreglar_la_tabla(&almacen);
         rehacer(&almacen, &entorno.rutas, generador_fijo).unwrap();
         assert_eq!(leer(&fichero).unwrap().como_str(), CLAVE_FIJA);
+    }
+
+    /// Pone una carpeta con algo dentro donde va `agentes.clave`: el `rename`
+    /// del temporal falla (`EISDIR`).
+    fn estorbar_el_fichero(fichero: &Path) {
+        let _ = fs::remove_file(fichero);
+        fs::create_dir_all(fichero).unwrap();
+        fs::write(fichero.join("algo"), b"estorbo").unwrap();
+    }
+
+    fn quitar_el_estorbo(fichero: &Path) {
+        fs::remove_dir_all(fichero).unwrap();
+    }
+
+    /// Deja escribir CLAVE_AGENTES una vez (`fijar_clave_agentes` no borra) y
+    /// hace fallar la vuelta a la fila anterior, que sí borra.
+    fn impedir_la_vuelta_atras(almacen: &Almacen) {
+        almacen
+            .conexion()
+            .execute_batch(
+                "CREATE TRIGGER impedir_vuelta BEFORE DELETE ON CLAVE_AGENTES \
+                   BEGIN SELECT RAISE(ABORT, 'fallo de prueba'); END;",
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn si_el_rename_falla_al_rehacer_vuelve_la_fila_de_antes_y_la_anterior_sigue_valiendo() {
+        let entorno = Entorno::nuevo();
+        let almacen = entorno.almacen();
+        asegurar(&almacen, &entorno.rutas, claves::generar)
+            .unwrap()
+            .unwrap();
+        let fichero = entorno.fichero();
+        let contenido = fs::read(&fichero).unwrap();
+        let fila = almacen.clave_agentes().unwrap().unwrap();
+        estorbar_el_fichero(&fichero);
+
+        let error = rehacer(&almacen, &entorno.rutas, generador_fijo).unwrap_err();
+        assert!(
+            error.downcast_ref::<ClaveSinColocar>().is_none(),
+            "se volvió atrás: no es ClaveSinColocar"
+        );
+        let texto = format!("{error:#} {error:?}");
+        assert!(texto.contains("no se pudo colocar"), "{texto}");
+        assert!(texto.contains("queda como estaba"), "{texto}");
+        assert!(!texto.contains(CLAVE_FIJA), "la clave no sale en el error");
+        assert!(!texto.contains(&claves::hash_de(CLAVE_FIJA)));
+        // La fila es la de antes, entera (también sus fechas).
+        assert_eq!(almacen.clave_agentes().unwrap().unwrap(), fila);
+        assert_eq!(entorno.temporales(), Vec::<String>::new(), "sin temporales");
+        // La clave de antes sigue valiendo con esa fila.
+        quitar_el_estorbo(&fichero);
+        escribir_con(&fichero, &contenido, 0o600);
+        assert_eq!(estado(Some(&fila), &fichero), EstadoFichero::Bien);
+
+        // Sin el estorbo, rehacer funciona.
+        rehacer(&almacen, &entorno.rutas, generador_fijo).unwrap();
+        assert_eq!(leer(&fichero).unwrap().como_str(), CLAVE_FIJA);
+    }
+
+    #[test]
+    fn si_el_rename_falla_al_crear_no_queda_fila() {
+        let entorno = Entorno::nuevo();
+        let almacen = entorno.almacen();
+        let fichero = entorno.fichero();
+        estorbar_el_fichero(&fichero);
+        let error = asegurar(&almacen, &entorno.rutas, generador_fijo).unwrap_err();
+        assert!(error.downcast_ref::<ClaveSinColocar>().is_none());
+        assert_eq!(almacen.clave_agentes().unwrap(), None, "sin fila");
+        assert_eq!(entorno.temporales(), Vec::<String>::new(), "sin temporales");
+        assert_eq!(fs::read(fichero.join("algo")).unwrap(), b"estorbo");
+        // El siguiente `c` la crea de nuevo.
+        quitar_el_estorbo(&fichero);
+        let escrita = asegurar(&almacen, &entorno.rutas, generador_fijo)
+            .unwrap()
+            .expect("sin fila, se crea");
+        assert_eq!(escrita.cambio, CambioClave::Creada);
+    }
+
+    #[test]
+    fn si_tampoco_se_puede_volver_atras_el_error_es_clave_sin_colocar() {
+        // Al rehacer: la anterior ya no vale.
+        let entorno = Entorno::nuevo();
+        let almacen = entorno.almacen();
+        asegurar(&almacen, &entorno.rutas, claves::generar)
+            .unwrap()
+            .unwrap();
+        let fila = almacen.clave_agentes().unwrap().unwrap();
+        estorbar_el_fichero(&entorno.fichero());
+        impedir_la_vuelta_atras(&almacen);
+        let error = rehacer(&almacen, &entorno.rutas, generador_fijo).unwrap_err();
+        let sin_colocar = error
+            .downcast_ref::<ClaveSinColocar>()
+            .expect("no se pudo volver atrás");
+        let prefijo = &CLAVE_FIJA[..claves::LONGITUD_PREFIJO];
+        assert_eq!(
+            sin_colocar.escrita,
+            ClaveEscrita {
+                prefijo: prefijo.to_string(),
+                cambio: CambioClave::Cambiada,
+            }
+        );
+        let (tipo, detalle) = sin_colocar.para_registro();
+        assert_eq!(tipo, crate::registro::CLAVE_AGENTES_CAMBIADA);
+        assert_eq!(
+            detalle,
+            format!("prefijo {prefijo} · no se pudo colocar agentes.clave")
+        );
+        let texto = format!("{error:#} {error:?} {}", sin_colocar.motivo);
+        assert!(texto.contains("no se pudo volver"), "{texto}");
+        assert!(!texto.contains(CLAVE_FIJA), "la clave no sale en el error");
+        assert!(!texto.contains(&claves::hash_de(CLAVE_FIJA)));
+        let ahora = almacen.clave_agentes().unwrap().unwrap();
+        assert_ne!(ahora.clave_hash, fila.clave_hash, "la anterior ya no vale");
+        assert_eq!(entorno.temporales(), Vec::<String>::new(), "sin temporales");
+
+        // Al crear: queda una fila sin fichero.
+        let entorno = Entorno::nuevo();
+        let almacen = entorno.almacen();
+        estorbar_el_fichero(&entorno.fichero());
+        impedir_la_vuelta_atras(&almacen);
+        let error = asegurar(&almacen, &entorno.rutas, generador_fijo).unwrap_err();
+        let sin_colocar = error.downcast_ref::<ClaveSinColocar>().expect("creada");
+        assert_eq!(sin_colocar.escrita.cambio, CambioClave::Creada);
+        assert_eq!(
+            sin_colocar.para_registro().0,
+            crate::registro::CLAVE_AGENTES_CREADA
+        );
+        assert!(almacen.clave_agentes().unwrap().is_some());
+    }
+
+    #[test]
+    fn el_nombre_de_un_temporal_casa_solo_con_el_de_preparar_temporal() {
+        for si in [
+            ".agentes.clave.1234.1700000000123456789.0.tmp",
+            ".agentes.clave.1.2.3.tmp",
+        ] {
+            assert!(es_temporal_de(si, NOMBRE_FICHERO), "{si}");
+        }
+        for no in [
+            "agentes.clave.1.2.3.tmp",
+            ".agentes.clave.1.2.tmp",
+            ".agentes.clave.1.2.3.4.tmp",
+            ".agentes.clave.1.x.3.tmp",
+            ".agentes.clave.1..3.tmp",
+            ".agentes.clave.1.2.3.tmp.otro",
+            ".agentes.clave.1.2.3",
+            ".agentes.claves.1.2.3.tmp",
+            ".otro.1.2.3.tmp",
+            ".agentes.clave.lock",
+            "agentes.clave",
+            ".agentes.clave.-1.2.3.tmp",
+        ] {
+            assert!(!es_temporal_de(no, NOMBRE_FICHERO), "{no}");
+        }
+    }
+
+    #[test]
+    fn al_rehacer_se_borran_los_temporales_huerfanos_y_nada_mas() {
+        let entorno = Entorno::nuevo();
+        let almacen = entorno.almacen();
+        asegurar(&almacen, &entorno.rutas, claves::generar)
+            .unwrap()
+            .unwrap();
+        let datos = &entorno.rutas.datos;
+        // Lo que deja un proceso que murió tras la transacción.
+        let huerfanos = [
+            ".agentes.clave.4242.1700000000000000000.0.tmp",
+            ".agentes.clave.7.8.9.tmp",
+        ];
+        for huerfano in huerfanos {
+            escribir_con(&datos.join(huerfano), clave_buena().as_bytes(), 0o600);
+        }
+        // Lo que no es suyo, aunque se parezca, no se toca.
+        let ajenos = [".agentes.clave.1.2.tmp", ".otro.1.2.3.tmp", "notas.tmp"];
+        for ajeno in ajenos {
+            escribir_con(&datos.join(ajeno), b"ajeno", 0o600);
+        }
+        let fuera = tempfile::tempdir().unwrap();
+        let victima = fuera.path().join("victima");
+        fs::write(&victima, b"intacta").unwrap();
+        let enlace = datos.join(".agentes.clave.1.1.1.tmp");
+        std::os::unix::fs::symlink(&victima, &enlace).unwrap();
+        let carpeta = datos.join(".agentes.clave.2.2.2.tmp");
+        fs::create_dir(&carpeta).unwrap();
+
+        // Si el `rename` falla, no se borra nada: no se ha cambiado nada.
+        estorbar_el_fichero(&entorno.fichero());
+        rehacer(&almacen, &entorno.rutas, claves::generar).unwrap_err();
+        for huerfano in huerfanos {
+            assert!(datos.join(huerfano).exists(), "{huerfano}");
+        }
+        quitar_el_estorbo(&entorno.fichero());
+
+        rehacer(&almacen, &entorno.rutas, claves::generar).unwrap();
+        for huerfano in huerfanos {
+            assert!(!datos.join(huerfano).exists(), "{huerfano} sigue ahí");
+        }
+        for ajeno in ajenos {
+            assert_eq!(fs::read(datos.join(ajeno)).unwrap(), b"ajeno", "{ajeno}");
+        }
+        assert!(fs::symlink_metadata(&enlace)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read(&victima).unwrap(), b"intacta");
+        assert!(carpeta.is_dir());
+        let fila = almacen.clave_agentes().unwrap().unwrap();
+        assert_eq!(estado(Some(&fila), &entorno.fichero()), EstadoFichero::Bien);
     }
 
     #[test]

@@ -13,7 +13,8 @@
 //! mensajes constantes y nunca se reenvía el texto original.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::future::Future;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -44,6 +45,75 @@ pub(super) const MENSAJE_INALCANZABLE: &str =
 pub(super) const MENSAJE_FALLO_CONEXION: &str =
     "MAGI no pudo abrir una conexión con ese host. Avisa a la persona.";
 
+// ------------------------------------------- comprobación al conectar (R-1)
+
+/// Lo que comprueba una lectura directa de la puerta (las que no pasan por el
+/// registro de peticiones ni por la aprobación) en cuanto tiene su conexión con
+/// el host y antes de lanzar nada en él (R-1 de la revisión del Sprint 1 de la
+/// 18b): que la clave de la sesión sigue siendo la vigente y el host sigue
+/// cubierto por algún modo y sin `sin-agentes` (`puerta::comprobar_cobertura`).
+/// Conectar puede tardar (el plazo de la conexión, el llavero de `magi mcp`), y
+/// quitar el modo o poner `sin-agentes` mientras tanto vale desde ese momento.
+/// Una sola vez por lectura: en la primera conexión que toma.
+#[derive(Clone)]
+struct ComprobarAlConectar {
+    clave: super::puerta::IdClave,
+    hash_clave: Arc<str>,
+    hecha: Arc<AtomicBool>,
+}
+
+tokio::task_local! {
+    /// La comprobación de la lectura directa que corre en esta tarea, si la hay.
+    /// Solo la ponen las lecturas directas ([`con_comprobacion_al_conectar`]): lo
+    /// aprobado y la preparación de lo que pide aprobación no la llevan (lo
+    /// aprobado se comprueba una vez antes de lanzar su plan, y lo que ya se lanzó
+    /// termina con su plazo).
+    static AL_CONECTAR: ComprobarAlConectar;
+}
+
+/// Corre una lectura directa (`puerta::ejecutar_remota`) con la comprobación de
+/// cobertura en cuanto tome su primera conexión con el host ([`tomar_conexion`]
+/// o el canal SFTP de `puerta_sftp::Contexto::abrir`). Las herramientas no
+/// cambian: lo que validan antes de conectar (y lo que falla sin llegar a
+/// conectar) sigue igual, sin abrir ninguna conexión.
+pub(super) async fn con_comprobacion_al_conectar<F: Future>(
+    clave: super::puerta::IdClave,
+    hash_clave: &str,
+    lectura: F,
+) -> F::Output {
+    let comprobacion = ComprobarAlConectar {
+        clave,
+        hash_clave: Arc::from(hash_clave),
+        hecha: Arc::new(AtomicBool::new(false)),
+    };
+    AL_CONECTAR.scope(comprobacion, lectura).await
+}
+
+/// Si la tarea es una lectura directa que aún no comprobó su cobertura, la
+/// comprueba ahora (con la conexión con `host_id` ya hecha). Fuera de una
+/// lectura directa no hace nada. Solo cuenta como hecha si pasó: una que no pasa
+/// se vuelve a mirar en la siguiente conexión (si la herramienta siguiera).
+pub(super) async fn comprobar_al_conectar(
+    estado: &Estado,
+    host_id: i64,
+) -> Result<(), ErrorPuerta> {
+    let Ok(comprobacion) = AL_CONECTAR.try_with(Clone::clone) else {
+        return Ok(());
+    };
+    if comprobacion.hecha.load(Ordering::SeqCst) {
+        return Ok(());
+    }
+    super::puerta::comprobar_cobertura(
+        estado,
+        comprobacion.clave,
+        &comprobacion.hash_clave,
+        host_id,
+    )
+    .await?;
+    comprobacion.hecha.store(true, Ordering::SeqCst);
+    Ok(())
+}
+
 /// Toma una conexión del pool para una herramienta de la puerta: **sin
 /// diálogos** (política no interactiva con la conexión de la puerta como
 /// solicitante: solo el diálogo del llavero llega al cliente de la puerta, y
@@ -54,6 +124,10 @@ pub(super) const MENSAJE_FALLO_CONEXION: &str =
 /// huella o frase sin aceptar, sin credenciales) no se vuelve a intentar durante
 /// [`TTL_FALLO`]: se devuelve el mismo error al instante (ver
 /// [`fallo_reciente`]).
+///
+/// En una lectura directa, con la conexión ya tomada, comprueba antes de
+/// devolverla que el host sigue cubierto ([`comprobar_al_conectar`]): si no, la
+/// suelta y da el error que daría una petición nueva, sin lanzar nada.
 pub(super) async fn tomar_conexion(
     estado: &Estado,
     peticion: &PeticionRemota,
@@ -98,7 +172,12 @@ pub(super) async fn tomar_conexion(
         Err(error) => recordar_fallo(estado, peticion.host.id, error, peticion.puerta_id).await,
     }
     drop(guarda);
-    resultado
+    let tomada = resultado?;
+    if let Err(error) = comprobar_al_conectar(estado, peticion.host.id).await {
+        tomada.soltar().await;
+        return Err(error);
+    }
+    Ok(tomada)
 }
 
 /// Lo que espera, como mucho, una petición aprobada a la siguiente llamada del

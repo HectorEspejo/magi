@@ -6,8 +6,8 @@ source: tests/redimensionado/vistas_r.rs
 │▸⚠ claude web-01 ejecutar         systemctl restart nginx                                                                                                                                    hace NN s│
 │ ⚠ claude db-01  escribir_fichero /etc/postgresql┌ LO QUE VIO EL AGENTE ────────────────────────────────────────────────────────────────────────────┐                                        hace NN m│
 │ MODOS · 3 ──────────────────────────────────────│                                                                                                  │───────────────────────────── clave magi_ag_EJEM │
-│▸● libre          etiqueta staging               │  claude · web-01 · ejecutar                                                                      │ce 5 s     1 viva                                │
-│ ● con aprobación web-01                         │  df -h                                                                                           │n llamadas                                       │
+│▸● libre          etiqueta staging               │  claude · web-01 · ejecutar                                                                      │     1 viva                                      │
+│ ● con aprobación web-01                         │  df -h                                                                                           │adas                                             │
 │ ● mirar          grupo produccion               │                                                                                                  │                                                 │
 │ ○ mirar          todos los hosts                │  Filesystem      Size  Used Avail Use% Mounted on                                                │                                                 │
 │ ACTIVIDAD · 5 ──────────────────────────────────│  /dev/vda1         20G   1G   20G   1% /srv/datos-1                                              │─────────────────────────────────────────────────│

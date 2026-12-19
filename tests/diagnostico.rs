@@ -3203,12 +3203,18 @@ fn un_fichero_de_clave_que_no_se_puede_usar_es_un_aviso_con_su_arreglo() {
             )
             .expect("rompiendo la fila");
     });
-    let (estado, detalle, _) = linea_de_clave(&rutas);
+    let (estado, detalle, arreglo) = linea_de_clave(&rutas);
     assert_eq!(estado, Estado::Aviso);
     assert!(
         detalle.contains("CLAVE_AGENTES no se puede leer"),
         "{detalle}"
     );
+    // Con la fila ilegible la vista no ve ninguna clave y R no hace nada: el
+    // arreglo es c (que la crea encima) o `--rehacer`.
+    let arreglo = arreglo.expect("dice cómo arreglarlo");
+    assert!(arreglo.contains("c en la vista Agentes"), "{arreglo}");
+    assert!(arreglo.contains("--rehacer"), "{arreglo}");
+    assert!(!arreglo.contains("R en la vista"), "{arreglo}");
 }
 
 /// Con `datos_sanos` y lo que `observar_agentes` ve en esa base (que `daño`

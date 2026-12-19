@@ -714,13 +714,9 @@ async fn rehacer_la_clave_invalida_la_conexion_abierta_en_su_siguiente_peticion(
         puerta.error_de(MensajePuertaCliente::Hosts { id: 2 }).await,
         CodigoError::ClaveNoValida
     );
-    // Cualquier herramienta, y de forma persistente.
-    assert_eq!(
-        puerta
-            .error_de(leer_fichero(3, "prueba-1", "/etc/hostname"))
-            .await,
-        CodigoError::ClaveNoValida
-    );
+    // Contestado el error, la conexión se cierra (R-2 de la revisión del Sprint
+    // 1 de la 18b): el cliente abre otra con la clave releída.
+    puerta.debe_cerrarse().await;
     // La clave vieja ya no entra; la nueva sí.
     let (mut vieja, respuesta) = Puerta::saludar(rutas, &agente.clave).await;
     assert!(matches!(
@@ -1568,9 +1564,13 @@ async fn una_clave_rehecha_en_pleno_uso_tambien_se_anota_como_rechazo() {
         puerta.error_de(MensajePuertaCliente::Hosts { id: 1 }).await,
         CodigoError::ClaveNoValida
     );
-    // Cinco seguidas más: una sola fila (una por minuto), y ninguna de acción.
-    for id in 2..7 {
-        puerta.error_de(MensajePuertaCliente::Hosts { id }).await;
+    // La conexión se cierra (R-2), y cinco intentos más con la misma clave dan
+    // una sola fila (una por minuto y motivo), y ninguna de acción.
+    puerta.debe_cerrarse().await;
+    for _ in 2..7 {
+        let (mut otra, respuesta) = Puerta::saludar(rutas, &agente.clave).await;
+        assert_eq!(rechazo_de(&respuesta), CodigoError::ClaveNoValida);
+        otra.debe_cerrarse().await;
     }
     let rechazos = filas(&escenario, "agente_clave_rechazada");
     assert_eq!(rechazos.len(), 1, "{rechazos:?}");

@@ -67,6 +67,15 @@
 //! - **La deliberación** que llega con una resolución la cierra solo el
 //!   servidor: con cómo acabó lo que autorizó o, si no llegó a ejecutarse,
 //!   como `cancelada` (D505).
+//! - **Cobertura** (R-1 de la revisión del Sprint 1 de la 18b): quitar el modo,
+//!   que caduque o poner `sin-agentes` vale también para lo ya pedido. Lo
+//!   aprobado se vuelve a comprobar justo antes de lanzar su plan (con la
+//!   conexión ya hecha, también tras la espera del llavero) y, si ya no vale,
+//!   acaba con ese código sin ejecutar nada; lo que ya corre termina con su
+//!   plazo. `esperar` no entrega la salida de una petición cuyo host ya no está
+//!   cubierto ([`esperar`]), y las órdenes de lectura en curso de ese host se
+//!   cortan ([`cortar_lecturas_sin_cobertura`], [`cortar_lectura_directa`]).
+//!   Todo resultado lleva, en sus datos, el modo del host (`modo`).
 //! - **`X`** (`CortarAgentes`): las pendientes pasan a cortadas y lo que corre se
 //!   cancela con su token (se cierra su canal) y pasa a cortada. Las lecturas de
 //!   la puerta que van en vuelo sin estar en este registro (`leer_fichero`,
@@ -269,6 +278,17 @@ impl Salida {
             truncado: false,
             tapados: 0,
         }
+    }
+
+    /// La misma salida con el modo efectivo del host en sus datos, si es un
+    /// resultado (puerta v2: todo resultado de un host lleva `modo`; ver
+    /// `puerta::poner_modo`). Un error no lleva datos.
+    fn con_modo(mut self, modo: ModoAgente) -> Self {
+        if let Cuerpo::Resultado { texto, datos, .. } = &mut self.cuerpo {
+            puerta::poner_modo(datos, modo);
+            self.pesa = Self::peso(texto, datos);
+        }
+        self
     }
 
     /// El mensaje de la puerta que contesta a la llamada `id` sobre la petición
@@ -507,6 +527,8 @@ impl Viva {
 struct TerminadaGuardada {
     id: u64,
     clave: IdClave,
+    /// El host de la petición: su salida solo se entrega si sigue cubierto (R-1).
+    host_id: i64,
     salida: Arc<Salida>,
     fin: Instant,
     /// Es de una conexión de línea de órdenes y nadie ha recogido aún su
@@ -813,6 +835,7 @@ impl Peticiones {
         &mut self,
         id: u64,
         clave: IdClave,
+        host_id: i64,
         salida: Arc<Salida>,
         deliberacion_id: Option<i64>,
         retiene: bool,
@@ -821,6 +844,7 @@ impl Peticiones {
         self.terminadas.push_back(TerminadaGuardada {
             id,
             clave,
+            host_id,
             salida,
             fin: Instant::now(),
             retiene,
@@ -834,6 +858,19 @@ impl Peticiones {
                 self.terminadas_bytes = self.terminadas_bytes.saturating_sub(terminada.salida.pesa);
             }
         }
+    }
+
+    /// La terminada de esa clave que se guarda todavía, con su host, sin darla
+    /// por recogida (antes de entregarla se mira si su host sigue cubierto).
+    fn terminada_sin_recoger(&self, peticion: u64, clave: IdClave) -> Option<(Arc<Salida>, i64)> {
+        self.terminadas
+            .iter()
+            .find(|terminada| {
+                terminada.id == peticion
+                    && terminada.clave == clave
+                    && terminada.fin.elapsed() <= GUARDA_RESULTADO
+            })
+            .map(|terminada| (terminada.salida.clone(), terminada.host_id))
     }
 
     /// El resultado guardado de una petición de esa clave que ya terminó. Quien
@@ -1187,7 +1224,9 @@ pub(super) fn terminar(estado: &mut EstadoServidor, id: u64, desenlace: Desenlac
         return false;
     };
     let espera_min = estado.config.agentes.espera_aprobacion_efectiva().as_secs() / 60;
-    let salida = Arc::new(desenlace.salida(espera_min));
+    // Lo que ve el agente lleva el modo del host (el de la evaluación de la
+    // petición), como todo resultado de un host.
+    let salida = Arc::new(desenlace.salida(espera_min).con_modo(viva.modo));
     let estado_final = desenlace.estado();
     let duracion = viva.en_curso_desde.unwrap_or(viva.creada).elapsed();
     let en_curso = viva.estado == EstadoPeticion::EnCurso;
@@ -1363,6 +1402,7 @@ pub(super) fn terminar(estado: &mut EstadoServidor, id: u64, desenlace: Desenlac
     estado.peticiones_agentes.guardar_terminada(
         id,
         viva.clave,
+        viva.host_id,
         salida.clone(),
         deliberacion_id,
         viva.identidad.cliente == ClientePuerta::Cli && viva.conocida,
@@ -1578,23 +1618,131 @@ fn insertar_viva(
 
 // -------------------------------------------------------------------- esperar
 
+/// Lo que necesita [`esperar`]: de quién es la llamada y qué espera.
+pub(super) struct Espera<'a> {
+    /// La clave de la conexión que espera: solo alcanza peticiones suyas.
+    pub clave: IdClave,
+    /// El hash de esa clave, para comprobar, antes de entregar una salida, que
+    /// sigue siendo la vigente (R-1).
+    pub hash_clave: &'a str,
+    /// El token de la conexión: si se cierra, la espera termina.
+    pub token: &'a CancellationToken,
+    pub id_llamada: u64,
+    pub peticion: u64,
+    pub tramo: Duration,
+    /// La llamada acaba de comprobar, con las tablas leídas al empezarla, que el
+    /// host de la petición sigue cubierto (`Esperar`, en `puerta::tramitar`): lo
+    /// que ya estaba terminado al entrar se entrega sin volver a leerlas.
+    pub cubierta_al_entrar: bool,
+}
+
+/// El host de una petición de esa clave cuya cobertura hay que comprobar antes
+/// de esperarla (R-1): una viva (pendiente o en curso) o una terminada que trae
+/// lo que salió del host (`hecha`). `None` si no hay ninguna suya con ese número
+/// o si terminó sin nada del host (rechazada, caducada, cancelada, cortada,
+/// denegada o fallida, con su texto fijo): ese desenlace se entrega tal cual, y
+/// así el agente sabe, por ejemplo, que la persona lo cortó todo con la `X`
+/// (que también quita los modos).
+pub(super) fn host_de_peticion(
+    peticiones: &Peticiones,
+    peticion: u64,
+    clave: IdClave,
+) -> Option<i64> {
+    match peticiones.vivas.get(&peticion) {
+        Some(viva) if viva.clave == clave => Some(viva.host_id),
+        Some(_) => None,
+        None => peticiones
+            .terminada_sin_recoger(peticion, clave)
+            .filter(|(salida, _)| trae_salida_del_host(salida))
+            .map(|(_, host_id)| host_id),
+    }
+}
+
+/// ¿Trae lo que salió del host? Solo una petición `hecha`: los demás desenlaces
+/// (y los errores, con su texto fijo) no llevan nada del host.
+fn trae_salida_del_host(salida: &Salida) -> bool {
+    salida.estado == EstadoPeticion::Hecha
+}
+
+/// ¿Es una lectura directa en curso? Una orden de lectura (lo único del
+/// registro que no se prepara ni pasa por la aprobación) que ya corre. Es lo que
+/// se corta cuando su host deja de estar cubierto (R-1); lo aprobado por la
+/// persona, no: termina con su plazo.
+fn es_lectura_directa(viva: &Viva) -> bool {
+    viva.preparada.is_none() && !viva.aprobada && viva.estado == EstadoPeticion::EnCurso
+}
+
+/// Corta la lectura directa en curso `peticion`, si lo es, con el error que daría
+/// una petición nueva a su host (R-1: `Esperar` vio que ya no está cubierto). Se
+/// anota con ese código y su proceso en el host se para. Con el estado
+/// bloqueado.
+pub(super) fn cortar_lectura_directa(
+    estado: &mut EstadoServidor,
+    peticion: u64,
+    error: &ErrorPuerta,
+) {
+    let directa = estado
+        .peticiones_agentes
+        .vivas
+        .get(&peticion)
+        .is_some_and(es_lectura_directa);
+    if directa {
+        terminar(estado, peticion, Desenlace::Fallida(error.clone()));
+    }
+}
+
+/// Corta las lecturas directas en curso cuyo host ya no está cubierto según una
+/// relectura de los modos que empezó en `desde` (R-1): `perdida` da el error que
+/// daría una petición nueva a ese host, o nada si sigue cubierto. Solo las que
+/// se crearon antes de `desde`: de una más nueva, la relectura no dice nada que
+/// su evaluación no viera ya. Con el estado bloqueado; devuelve cuántas cortó.
+pub(super) fn cortar_lecturas_sin_cobertura(
+    estado: &mut EstadoServidor,
+    perdida: impl Fn(i64) -> Option<ErrorPuerta>,
+    desde: Instant,
+) -> usize {
+    let cortadas: Vec<(u64, ErrorPuerta)> = estado
+        .peticiones_agentes
+        .vivas
+        .values()
+        .filter(|viva| es_lectura_directa(viva) && viva.creada < desde)
+        .filter_map(|viva| perdida(viva.host_id).map(|error| (viva.id, error)))
+        .collect();
+    let cuantas = cortadas.len();
+    for (id, error) in cortadas {
+        terminar(estado, id, Desenlace::Fallida(error));
+    }
+    cuantas
+}
+
 /// Espera, como mucho `tramo`, a que la petición termine. Devuelve el resultado
 /// si terminó, o `Pendiente{peticion, estado}` con el estado en el que sigue
 /// (`pendiente` si espera la aprobación, `en_curso` si ya corre). Una petición
 /// que no es de esta clave, o que ya no existe, es `peticion_desconocida`.
-pub(super) async fn esperar(
-    estado: &Estado,
-    clave: IdClave,
-    token: &CancellationToken,
-    id_llamada: u64,
-    peticion: u64,
-    tramo: Duration,
-) -> MensajePuertaServidor {
+///
+/// Antes de entregar lo que salió del host (una petición `hecha`) se comprueba,
+/// leyendo las tablas en el momento, que la clave sigue siendo la vigente y el
+/// host de la petición sigue cubierto (R-1): si no, se contesta el error que
+/// daría una petición nueva a ese host y la salida no se entrega (sigue
+/// guardada). No hace falta con lo que ya estaba terminado al entrar si la
+/// llamada lo acaba de comprobar (`cubierta_al_entrar`).
+pub(super) async fn esperar(estado: &Estado, espera: Espera<'_>) -> MensajePuertaServidor {
+    let Espera {
+        clave,
+        hash_clave,
+        token,
+        id_llamada,
+        peticion,
+        tramo,
+        cubierta_al_entrar,
+    } = espera;
     let fin = tokio::time::Instant::now() + tramo;
+    // ¿Ya se esperó algo? Lo que termine después pasa la comprobación.
+    let mut comprobar = !cubierta_al_entrar;
     loop {
         enum Consulta {
             Desconocida,
-            Terminada(Arc<Salida>),
+            Terminada(Arc<Salida>, i64),
             Viva(watch::Receiver<EstadoPeticion>),
         }
         let consulta = {
@@ -1605,20 +1753,20 @@ pub(super) async fn esperar(
                 Some(_) => Consulta::Desconocida,
                 None => match estado_bloqueado
                     .peticiones_agentes
-                    .terminada_de(peticion, clave)
+                    .terminada_sin_recoger(peticion, clave)
                 {
-                    Some(salida) => Consulta::Terminada(salida),
+                    Some((salida, host_id)) => Consulta::Terminada(salida, host_id),
                     None => Consulta::Desconocida,
                 },
             }
         };
         match consulta {
             Consulta::Desconocida => return peticion_desconocida(id_llamada),
-            Consulta::Terminada(salida) => {
-                // La fila de REGISTRO se encoló antes que el resultado: con la
-                // barrera, quien lea REGISTRO al recibirlo la encuentra.
-                super::confirmar_escritura(estado).await;
-                return salida.mensaje(id_llamada, peticion);
+            Consulta::Terminada(salida, host_id) => {
+                return entregar(
+                    estado, clave, hash_clave, id_llamada, peticion, salida, host_id, comprobar,
+                )
+                .await;
             }
             Consulta::Viva(mut cambios) => {
                 tokio::select! {
@@ -1630,25 +1778,60 @@ pub(super) async fn esperar(
                         ));
                     }
                     () = tokio::time::sleep_until(fin) => {
-                        return estado_o_resultado(estado, clave, id_llamada, peticion).await;
+                        return estado_o_resultado(estado, clave, hash_clave, id_llamada, peticion)
+                            .await;
                     }
-                    _ = cambios.changed() => {}
+                    _ = cambios.changed() => comprobar = true,
                 }
             }
         }
     }
 }
 
-/// Al acabar el tramo: el resultado si justo terminó, o `Pendiente` con el
-/// estado de ahora.
+/// Entrega al agente el resultado guardado de una petición: antes, si hace falta
+/// (`comprobar`) y trae lo que salió del host (`hecha`), mira que la clave siga
+/// siendo la vigente y el host siga cubierto (R-1); si no, el error que daría
+/// una petición nueva a ese host, sin la salida (que sigue guardada, sin darse
+/// por recogida). Un desenlace sin nada del host (rechazada, cortada…) se
+/// entrega tal cual. Al entregarla, ya no mantiene vivo al servidor.
+#[allow(clippy::too_many_arguments)]
+async fn entregar(
+    estado: &Estado,
+    clave: IdClave,
+    hash_clave: &str,
+    id_llamada: u64,
+    peticion: u64,
+    salida: Arc<Salida>,
+    host_id: i64,
+    comprobar: bool,
+) -> MensajePuertaServidor {
+    if comprobar && trae_salida_del_host(&salida) {
+        if let Err(error) = puerta::comprobar_cobertura(estado, clave, hash_clave, host_id).await {
+            return error_con_id(id_llamada, &error);
+        }
+    }
+    let _ = estado
+        .lock()
+        .await
+        .peticiones_agentes
+        .terminada_de(peticion, clave);
+    // La fila de REGISTRO se encoló antes que el resultado: con la barrera,
+    // quien lea REGISTRO al recibirlo la encuentra.
+    super::confirmar_escritura(estado).await;
+    salida.mensaje(id_llamada, peticion)
+}
+
+/// Al acabar el tramo: el resultado si justo terminó (con la comprobación de
+/// [`entregar`]), o `Pendiente` con el estado de ahora.
 async fn estado_o_resultado(
     estado: &Estado,
     clave: IdClave,
+    hash_clave: &str,
     id_llamada: u64,
     peticion: u64,
 ) -> MensajePuertaServidor {
     let (actual, salida) = {
-        let mut estado_bloqueado = estado.lock().await;
+        let estado_bloqueado = estado.lock().await;
         match estado_bloqueado.peticiones_agentes.vivas.get(&peticion) {
             Some(viva) if viva.clave == clave => (Some(viva.estado), None),
             Some(_) => (None, None),
@@ -1656,7 +1839,7 @@ async fn estado_o_resultado(
                 None,
                 estado_bloqueado
                     .peticiones_agentes
-                    .terminada_de(peticion, clave),
+                    .terminada_sin_recoger(peticion, clave),
             ),
         }
     };
@@ -1670,9 +1853,11 @@ async fn estado_o_resultado(
                 EstadoPeticion::Pendiente
             },
         },
-        (None, Some(salida)) => {
-            super::confirmar_escritura(estado).await;
-            salida.mensaje(id_llamada, peticion)
+        (None, Some((salida, host_id))) => {
+            entregar(
+                estado, clave, hash_clave, id_llamada, peticion, salida, host_id, true,
+            )
+            .await
         }
         (None, None) => peticion_desconocida(id_llamada),
     }
@@ -1698,7 +1883,7 @@ pub(super) async fn cancelar(
     peticion: u64,
 ) -> MensajePuertaServidor {
     enum Resultado {
-        Cancelada,
+        Cancelada(Option<Arc<Salida>>),
         EnCurso,
         Terminada(Arc<Salida>),
         Desconocida,
@@ -1713,12 +1898,14 @@ pub(super) async fn cancelar(
         match situacion {
             Some((dueno, EstadoPeticion::Pendiente)) if dueno == clave => {
                 if terminar(&mut estado_bloqueado, peticion, Desenlace::Cancelada) {
-                    // El agente ya tiene su desenlace: no hace falta guardarlo
-                    // para nadie más (ni mantener vivo al servidor por él).
-                    let _ = estado_bloqueado
-                        .peticiones_agentes
-                        .terminada_de(peticion, clave);
-                    Resultado::Cancelada
+                    // El agente ya tiene su desenlace (lo guardado, con el modo
+                    // de su host): no hace falta guardarlo para nadie más (ni
+                    // mantener vivo al servidor por él).
+                    Resultado::Cancelada(
+                        estado_bloqueado
+                            .peticiones_agentes
+                            .terminada_de(peticion, clave),
+                    )
                 } else {
                     Resultado::Desconocida
                 }
@@ -1735,15 +1922,18 @@ pub(super) async fn cancelar(
         }
     };
     match resultado {
-        Resultado::Cancelada => {
+        Resultado::Cancelada(salida) => {
             super::confirmar_escritura(estado).await;
-            MensajePuertaServidor::Resultado {
-                id: id_llamada,
-                peticion,
-                estado: EstadoPeticion::Cancelada,
-                texto: "La petición se canceló.".to_string(),
-                datos: json!({ "codigo": CodigoError::Cancelada.como_texto() }),
-                codigo_salida: None,
+            match salida {
+                Some(salida) => salida.mensaje(id_llamada, peticion),
+                None => MensajePuertaServidor::Resultado {
+                    id: id_llamada,
+                    peticion,
+                    estado: EstadoPeticion::Cancelada,
+                    texto: "La petición se canceló.".to_string(),
+                    datos: json!({ "codigo": CodigoError::Cancelada.como_texto() }),
+                    codigo_salida: None,
+                },
             }
         }
         Resultado::EnCurso => MensajePuertaServidor::Pendiente {
@@ -1831,12 +2021,28 @@ async fn hay_verificaciones(estado: &Estado, host_id: i64) -> bool {
     .unwrap_or(true)
 }
 
+/// De quién es una petición que se lanza: su clave, para lo que se comprueba
+/// antes de lanzarla (R-1), y si es de `magi mcp`, que puede tener que esperar
+/// al llavero.
+struct Lanzamiento {
+    clave: IdClave,
+    /// El hash de la clave con la que se pidió: si se rehízo, no se lanza.
+    hash_clave: String,
+    /// Una petición aprobada de `magi mcp`: puede que no haya ninguna llamada
+    /// suya en vuelo para aportar la contraseña del llavero.
+    llavero: bool,
+}
+
 /// Hace el plan de una petición, con el gancho de pruebas si lo hay.
 ///
-/// `llavero` es la clave de una petición aprobada de `magi mcp`: puede que no
-/// haya ninguna llamada suya en vuelo para aportar la contraseña del llavero,
-/// así que antes del plan se deja hecha la conexión con el host, esperando si
-/// hace falta a su siguiente llamada (`puerta_herramientas::preconectar`, D503).
+/// Con `llavero` (una aprobada de `magi mcp`), antes del plan se deja hecha la
+/// conexión con el host, esperando si hace falta a la siguiente llamada del
+/// agente (`puerta_herramientas::preconectar`, D503). Y, en todos los casos,
+/// con la conexión ya hecha y justo antes de lanzar nada, se vuelve a leer y
+/// comprobar que la clave sigue siendo la vigente y el host sigue cubierto
+/// (R-1): quitar el modo, que caduque o poner `sin-agentes` entre la aprobación
+/// y el lanzamiento (también durante la espera del llavero) deja la petición en
+/// ese código sin ejecutar nada. Lo que ya se lanzó termina con su plazo.
 async fn ejecutar_plan(
     estado: &Estado,
     remota: &PeticionRemota,
@@ -1844,13 +2050,26 @@ async fn ejecutar_plan(
     sudo: Option<Secreto>,
     cancelar: &CancellationToken,
     gancho: Option<GanchoPruebas>,
-    llavero: Option<IdClave>,
+    lanzamiento: Lanzamiento,
 ) -> Result<RespuestaHerramienta, ErrorPuerta> {
-    if let Some(clave) = llavero {
-        super::puerta_herramientas::preconectar(estado, remota, clave).await?;
+    if lanzamiento.llavero {
+        super::puerta_herramientas::preconectar(estado, remota, lanzamiento.clave).await?;
     }
     if let Some(gancho) = gancho {
         aplicar_gancho(estado, remota, gancho).await?;
+    }
+    if lanzamiento.llavero {
+        // La conexión ya está en el pool (la dejó `preconectar`).
+        puerta::comprobar_cobertura(
+            estado,
+            lanzamiento.clave,
+            &lanzamiento.hash_clave,
+            remota.host.id,
+        )
+        .await?;
+    } else {
+        puerta::conectar_y_comprobar(estado, remota, lanzamiento.clave, &lanzamiento.hash_clave)
+            .await?;
     }
     puerta_acciones::ejecutar(estado, remota, plan, sudo, cancelar).await
 }
@@ -2387,6 +2606,11 @@ pub(super) async fn tramitar_con_aprobacion(entrada: Entrada<'_>) -> MensajePuer
         let remota = entrada.peticion.clone();
         let estado_tarea = estado.clone();
         let cancelar_tarea = cancelar.clone();
+        let lanzamiento = Lanzamiento {
+            clave: datos.clave,
+            hash_clave: datos.hash_clave.clone(),
+            llavero: false,
+        };
         let trabajo: Trabajo = Box::pin(async move {
             ejecutar_plan(
                 &estado_tarea,
@@ -2395,18 +2619,22 @@ pub(super) async fn tramitar_con_aprobacion(entrada: Entrada<'_>) -> MensajePuer
                 None,
                 &cancelar_tarea,
                 gancho,
-                None,
+                lanzamiento,
             )
             .await
         });
         lanzar(estado, id_peticion, trabajo, cancelar, Some(hueco));
         return esperar(
             estado,
-            datos.clave,
-            token,
-            id,
-            id_peticion,
-            restante_del_tramo(entrada.tramo, entrada.inicio),
+            Espera {
+                clave: datos.clave,
+                hash_clave: &datos.hash_clave,
+                token,
+                id_llamada: id,
+                peticion: id_peticion,
+                tramo: restante_del_tramo(entrada.tramo, entrada.inicio),
+                cubierta_al_entrar: false,
+            },
         )
         .await;
     }
@@ -2463,11 +2691,15 @@ pub(super) async fn tramitar_con_aprobacion(entrada: Entrada<'_>) -> MensajePuer
     programar_aviso(estado, ventana_avisos).await;
     esperar(
         estado,
-        datos.clave,
-        token,
-        id,
-        id_peticion,
-        restante_del_tramo(entrada.tramo, entrada.inicio),
+        Espera {
+            clave: datos.clave,
+            hash_clave: &datos.hash_clave,
+            token,
+            id_llamada: id,
+            peticion: id_peticion,
+            tramo: restante_del_tramo(entrada.tramo, entrada.inicio),
+            cubierta_al_entrar: false,
+        },
     )
     .await
 }
@@ -2527,11 +2759,15 @@ pub(super) async fn ejecutar_lectura(
     lanzar(estado, id_peticion, trabajo, cancelar, Some(hueco));
     esperar(
         estado,
-        datos.clave,
-        entrada.token,
-        id,
-        id_peticion,
-        restante_del_tramo(entrada.tramo, entrada.inicio),
+        Espera {
+            clave: datos.clave,
+            hash_clave: &datos.hash_clave,
+            token: entrada.token,
+            id_llamada: id,
+            peticion: id_peticion,
+            tramo: restante_del_tramo(entrada.tramo, entrada.inicio),
+            cubierta_al_entrar: false,
+        },
     )
     .await
 }
@@ -2723,6 +2959,7 @@ fn acotar_detalle(mut detalle: DetallePeticionAgente) -> DetallePeticionAgente {
     for texto in [
         &mut detalle.orden,
         &mut detalle.ruta,
+        &mut detalle.ruta_real,
         &mut detalle.cabecera,
         &mut detalle.diff,
         &mut detalle.objetivo,
@@ -3346,10 +3583,14 @@ async fn aprobar(
         difundir_peticiones(&estado_bloqueado);
         marcar_actividad(&mut estado_bloqueado);
         // Solo `magi mcp` llega al llavero, y quizá sin una llamada en vuelo.
-        let llavero = (cliente == ClientePuerta::Mcp).then_some(instantanea.clave);
-        (remota, gancho, cancelar, llavero)
+        let lanzamiento = Lanzamiento {
+            clave: instantanea.clave,
+            hash_clave: instantanea.hash_clave.clone(),
+            llavero: cliente == ClientePuerta::Mcp,
+        };
+        (remota, gancho, cancelar, lanzamiento)
     };
-    let (remota, gancho, cancelar, llavero) = lanzado;
+    let (remota, gancho, cancelar, lanzamiento) = lanzado;
     let estado_tarea = estado.clone();
     let cancelar_tarea = cancelar.clone();
     let trabajo: Trabajo = Box::pin(async move {
@@ -3360,7 +3601,7 @@ async fn aprobar(
             sudo_para_ejecutar,
             &cancelar_tarea,
             gancho,
-            llavero,
+            lanzamiento,
         )
         .await
     });
@@ -3519,6 +3760,7 @@ mod pruebas {
             peticiones.guardar_terminada(
                 id,
                 IdClave::de_prueba(7),
+                1,
                 salida_de_prueba(10),
                 None,
                 false,
@@ -3544,6 +3786,7 @@ mod pruebas {
             grandes.guardar_terminada(
                 id,
                 IdClave::de_prueba(7),
+                1,
                 salida_de_prueba(3 * 1024 * 1024),
                 None,
                 false,
@@ -3559,6 +3802,7 @@ mod pruebas {
         peticiones.guardar_terminada(
             1,
             IdClave::de_prueba(7),
+            1,
             salida_de_prueba(10),
             Some(5),
             false,
@@ -3574,10 +3818,24 @@ mod pruebas {
     #[test]
     fn lo_de_la_linea_de_ordenes_sin_recoger_retiene_al_servidor_hasta_que_se_recoge() {
         let mut peticiones = Peticiones::default();
-        peticiones.guardar_terminada(1, IdClave::de_prueba(7), salida_de_prueba(10), None, false);
+        peticiones.guardar_terminada(
+            1,
+            IdClave::de_prueba(7),
+            1,
+            salida_de_prueba(10),
+            None,
+            false,
+        );
         assert!(!peticiones.hay_guardadas_de([]));
         assert!(peticiones.hay_guardadas_de([IdClave::de_prueba(7)]));
-        peticiones.guardar_terminada(2, IdClave::de_prueba(8), salida_de_prueba(10), None, true);
+        peticiones.guardar_terminada(
+            2,
+            IdClave::de_prueba(8),
+            1,
+            salida_de_prueba(10),
+            None,
+            true,
+        );
         assert!(peticiones.hay_guardadas_de([]), "sin recoger, retiene");
         assert!(peticiones.terminada_de(2, IdClave::de_prueba(8)).is_some());
         assert!(!peticiones.hay_guardadas_de([]), "recogida, ya no");

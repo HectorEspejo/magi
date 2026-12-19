@@ -14,8 +14,9 @@
 //! tablas: están en el historial de git por si sirven de plantilla.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use rusqlite::params;
 
@@ -25,7 +26,7 @@ use magi_nucleo::almacen::agentes::{
     QUITADO_POR_CORTE, QUITADO_POR_USUARIO,
 };
 use magi_nucleo::almacen::migraciones::{
-    comprobar_version_en_disco, ESQUEMA_AGENTES_F18, MIGRACIONES, VERSION_BD,
+    self, comprobar_version_en_disco, ESQUEMA_AGENTES_F18, MIGRACIONES, VERSION_BD,
 };
 use magi_nucleo::almacen::Almacen;
 use magi_nucleo::escritorio::TipoHost;
@@ -856,6 +857,103 @@ fn abrir_a_la_vez_una_base_en_la_doce_migra_y_anota_una_sola_vez() {
         assert_eq!(user_version(&almacen), 13, "ronda {ronda}");
         assert_eq!(agentes_migrados(&almacen).len(), 1, "ronda {ronda}");
         comprobar_esquema_18b(&almacen, &format!("ronda {ronda}"));
+    }
+}
+
+/// Lo que avisa el manejador de espera de la prueba siguiente: que la
+/// migración ya espera el bloqueo de escritura.
+static MIGRACION_ESPERA: AtomicBool = AtomicBool::new(false);
+
+/// Manejador de `SQLITE_BUSY` de la conexión que migra: avisa de que espera y
+/// reintenta, como `busy_timeout` (hasta unos 10 s).
+fn avisar_que_la_migracion_espera(intentos: i32) -> bool {
+    MIGRACION_ESPERA.store(true, Ordering::SeqCst);
+    std::thread::sleep(Duration::from_millis(5));
+    intentos < 2_000
+}
+
+/// Regresión: si una versión más nueva de MAGI sube la base a 14 mientras esta
+/// espera el bloqueo para migrar (ya comprobada la versión), la relectura de
+/// dentro de la transacción la rechaza con el error de siempre y no toca nada:
+/// un binario que conoce la 13 no trabaja sobre una base 14. Con dos
+/// conexiones: la «nueva» tiene el bloqueo de escritura con la 14 sin
+/// confirmar (la que migra no la ve al comprobar) y la confirma en cuanto la
+/// que migra se pone a esperar. Desde la 12 (lo para la migración 13) y desde
+/// la 11 (lo para la 12).
+#[test]
+fn una_base_que_pasa_a_la_catorce_mientras_se_espera_para_migrar_no_se_abre() {
+    for desde in [12, 11] {
+        let (_directorio, ruta, almacen) = base_en_fichero();
+        let host = crear_host(&almacen, "web-01");
+        if desde == 12 {
+            dejar_en_la_doce(&almacen);
+            sembrar_fichas_y_permisos(&almacen, host);
+        } else {
+            dejar_en_la_doce_sin_tablas(&almacen);
+            almacen
+                .conexion()
+                .pragma_update(None, "user_version", desde)
+                .unwrap();
+        }
+        almacen.cerrar().unwrap();
+
+        let nueva = rusqlite::Connection::open(&ruta).unwrap();
+        nueva
+            .execute_batch("BEGIN IMMEDIATE; PRAGMA user_version = 14;")
+            .unwrap();
+        MIGRACION_ESPERA.store(false, Ordering::SeqCst);
+        let mut la_que_migra = rusqlite::Connection::open(&ruta).unwrap();
+        la_que_migra
+            .busy_handler(Some(avisar_que_la_migracion_espera))
+            .unwrap();
+        let migracion = std::thread::spawn(move || {
+            migraciones::aplicar(&mut la_que_migra, &equipo(), "0.0.0").map(|_| ())
+        });
+        let inicio = Instant::now();
+        while !MIGRACION_ESPERA.load(Ordering::SeqCst) {
+            assert!(
+                inicio.elapsed() < Duration::from_secs(10),
+                "desde la {desde}: la migración no llegó a esperar el bloqueo"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        nueva.execute_batch("COMMIT;").unwrap();
+
+        let error = migracion
+            .join()
+            .unwrap()
+            .expect_err("una base que ya está en la 14 no se migra ni se abre");
+        assert!(
+            format!("{error:#}").contains("versión más nueva de MAGI"),
+            "desde la {desde}: {error:#}"
+        );
+        // Intacta: en la 14, sin las tablas de la 13 (ni, desde la 11, las de
+        // la 12) y sin anotar nada.
+        let conexion = rusqlite::Connection::open(&ruta).unwrap();
+        let valor = |consulta: &str| -> i64 {
+            conexion
+                .query_row(consulta, [], |fila| fila.get(0))
+                .unwrap_or_else(|error| panic!("{consulta}: {error}"))
+        };
+        assert_eq!(valor("PRAGMA user_version"), 14, "desde la {desde}");
+        let tablas = |nombres: [&str; 3]| -> i64 {
+            valor(&format!(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('{}')",
+                nombres.join("', '")
+            ))
+        };
+        assert_eq!(tablas(TABLAS_18B), 0, "desde la {desde}");
+        if desde == 12 {
+            assert_eq!(valor("SELECT COUNT(*) FROM AGENTES"), 2);
+            assert_eq!(valor("SELECT COUNT(*) FROM PERMISOS_AGENTE"), 3);
+        } else {
+            assert_eq!(tablas(TABLAS_F18), 0, "desde la 11");
+        }
+        assert_eq!(
+            valor("SELECT COUNT(*) FROM REGISTRO WHERE tipo = 'agentes_migrados'"),
+            0,
+            "desde la {desde}"
+        );
     }
 }
 
@@ -1798,6 +1896,49 @@ fn renovar_un_caducado_lo_deja_vigente_desde_ahora() {
     assert_eq!(vigentes(&almacen, mas_tarde), vec![id]);
 }
 
+/// Regresión: una vía libre caducada no se renueva (se abre otra, preparada y
+/// con `Ctrl+K`, informe §7.12). Lo decide el almacén, con el `ahora` de su
+/// transacción, no solo la vista: da `false`, como un quitado, y la fila no
+/// cambia. Hasta el último segundo sí se renueva.
+#[test]
+fn una_via_libre_caducada_no_se_renueva() {
+    let almacen = almacen();
+    let web = crear_host(&almacen, "web-01");
+    let conexion = almacen.conexion();
+    let libre = dar(&almacen, ModoAgente::Libre, &[DestinoModo::Host(web)], 15);
+    let antes = fila_cruda(&almacen, libre);
+    for tarde in [
+        // El instante exacto de la caducidad ya no es vigente.
+        "2026-12-05T10:15:00+01:00",
+        "2026-12-05T09:15:00Z",
+        "2026-12-06T10:00:00+01:00",
+    ] {
+        assert!(
+            !agentes::renovar_modo(conexion, libre, 60, tarde).unwrap(),
+            "{tarde}"
+        );
+        assert_eq!(fila_cruda(&almacen, libre), antes, "{tarde}");
+        assert!(vigentes(&almacen, tarde).is_empty(), "{tarde}");
+    }
+    let justo = "2026-12-05T10:14:59+01:00";
+    assert!(agentes::renovar_modo(conexion, libre, 60, justo).unwrap());
+    assert_eq!(modo(&almacen, libre).caduca_en, "2026-12-05T11:14:59+01:00");
+
+    // El envoltorio de `Almacen`, con el reloj real: una vía libre de hace años
+    // tampoco se renueva.
+    let antigua = agentes::dar_modo(
+        conexion,
+        ModoAgente::Libre,
+        &[DestinoModo::Host(web)],
+        15,
+        "2020-01-01T10:00:00+01:00",
+    )
+    .unwrap();
+    let antes = fila_cruda(&almacen, antigua);
+    assert!(!almacen.renovar_modo_agentes(antigua, 15).unwrap());
+    assert_eq!(fila_cruda(&almacen, antigua), antes);
+}
+
 /// La duración de una renovación se valida con el modo de la fila: a la vía
 /// libre no se le dan 8 h ni a *mirar* 15 min. Si no vale, la fila no cambia.
 #[test]
@@ -2027,8 +2168,10 @@ fn quitar_solo_lo_hacen_el_usuario_o_un_corte() {
 
 // ===================================================================== cortar
 
-/// El corte (`X` o `magi agentes cortar`) quita los vigentes con «corte» y dice
-/// cuántos eran vías libres. Los caducados y los ya quitados no se tocan.
+/// El corte (`X` o `magi agentes cortar`) quita los vigentes con «corte», dice
+/// cuántos eran vías libres y devuelve cuáles quitó, como estaban y con sus
+/// destinos (para anotar un `modo_agentes_quitado` por cada uno). Los caducados
+/// y los ya quitados no se tocan ni se devuelven.
 #[test]
 fn cortar_quita_los_vigentes_con_corte_y_cuenta_las_vias_libres() {
     let almacen = almacen();
@@ -2049,6 +2192,15 @@ fn cortar_quita_los_vigentes_con_corte_y_cuenta_las_vias_libres() {
     agentes::quitar_modo(conexion, ya_quitado, QUITADO_POR_USUARIO, AHORA).unwrap();
     let quitado_antes = modo(&almacen, ya_quitado);
     let caducado_antes = modo(&almacen, libre_caducado);
+    let vigentes_antes: Vec<ModoDado> = [mirar, aprobacion, libre_1, libre_2]
+        .into_iter()
+        .map(|id| modo(&almacen, id))
+        .collect();
+    assert_eq!(
+        vigentes_antes[1].destinos,
+        vec![DestinoModo::Todos],
+        "con sus destinos"
+    );
 
     let corte = "2026-12-05T10:30:00+01:00";
     assert_eq!(
@@ -2056,7 +2208,7 @@ fn cortar_quita_los_vigentes_con_corte_y_cuenta_las_vias_libres() {
         CorteModos {
             modos: 4,
             libres: 2,
-            ..Default::default()
+            quitados: vigentes_antes,
         }
     );
     for id in [mirar, aprobacion, libre_1, libre_2] {
@@ -2122,13 +2274,16 @@ fn el_corte_no_se_cae_por_filas_rotas() {
     let modo_en_blob = modo_con(&almacen, &[("modo", "x'00ff'")]);
     let sin_fecha = modo_con(&almacen, &[("caduca_en", "'mañana'")]);
     let fecha_en_blob = modo_con(&almacen, &[("caduca_en", "x'00ff'")]);
+    let libre_antes = modo(&almacen, libre);
 
+    // Las rotas se quitan y cuentan, pero no van en `quitados`: no se sabe qué
+    // eran.
     assert_eq!(
         agentes::cortar_modos(almacen.conexion(), AHORA).unwrap(),
         CorteModos {
             modos: 3,
             libres: 1,
-            ..Default::default()
+            quitados: vec![libre_antes],
         }
     );
     assert!(modo(&almacen, libre).esta_quitado());
@@ -2262,8 +2417,11 @@ fn una_etiqueta_de_destino_sobrevive_a_quedarse_sin_hosts() {
 // ========================================================== lectura tolerante
 
 /// Un modo que no se entiende se salta: no se lista, no se obtiene y nunca es
-/// vigente, aunque tenga «todos» por destino y una caducidad futura. Las filas
-/// buenas siguen.
+/// vigente, aunque tenga «todos» o un host por destino y una caducidad futura.
+/// También uno cuyas fechas de creación o renovación no son fechas, o cuya
+/// caducidad pasa de lo que dura su modo contado desde la última de las dos
+/// (168 h *mirar* y *con aprobación*, 4 h la vía libre, con un minuto de
+/// margen): sería un modo sin fin. Las filas buenas siguen.
 #[test]
 fn los_modos_ilegibles_se_saltan_y_nunca_conceden_nada() {
     let almacen = almacen();
@@ -2310,12 +2468,69 @@ fn los_modos_ilegibles_se_saltan_y_nunca_conceden_nada() {
             "quitado por otro",
             vec![("quitado_en", &quitado_en), ("quitado_por", "'agente'")],
         ),
+        ("creado_en que no es fecha", vec![("creado_en", "'ayer'")]),
+        (
+            "creado_en sin desfase",
+            vec![
+                ("modo", "'libre'"),
+                ("creado_en", "'2026-12-05T10:00:00'"),
+                ("caduca_en", "'2026-12-05T11:00:00+01:00'"),
+            ],
+        ),
+        (
+            "renovado_en que no es fecha",
+            vec![("renovado_en", "'luego'")],
+        ),
+        (
+            "con aprobación hasta el año 9999",
+            vec![
+                ("modo", "'con_aprobacion'"),
+                ("caduca_en", "'9999-12-31T23:59:59+00:00'"),
+            ],
+        ),
+        (
+            "mirar más de 168 h y un minuto",
+            vec![("caduca_en", "'2026-12-12T10:01:01+01:00'")],
+        ),
+        (
+            "libre a un año",
+            vec![
+                ("modo", "'libre'"),
+                ("caduca_en", "'2027-12-05T10:00:00+01:00'"),
+            ],
+        ),
+        (
+            "libre más de 4 h y un minuto",
+            vec![
+                ("modo", "'libre'"),
+                ("caduca_en", "'2026-12-05T14:01:01+01:00'"),
+            ],
+        ),
+        (
+            "libre más de 4 h desde su renovación",
+            vec![
+                ("modo", "'libre'"),
+                ("renovado_en", "'2026-12-05T11:00:00+01:00'"),
+                ("caduca_en", "'2026-12-05T15:01:01+01:00'"),
+            ],
+        ),
+        (
+            "libre renovado antes de crearse: cuenta desde la renovación",
+            vec![
+                ("modo", "'libre'"),
+                ("creado_en", "'2026-12-05T12:00:00+01:00'"),
+                ("renovado_en", "'2026-12-05T10:00:00+01:00'"),
+                ("caduca_en", "'2026-12-05T15:00:00+01:00'"),
+            ],
+        ),
     ];
     let mut ids_rotos = Vec::new();
     for (que, cambios) in &rotos {
         let id = modo_con(&almacen, cambios);
-        // Con «todos»: si se leyera, cubriría toda la flota.
+        // Con «todos» y con el host: si se leyera, cubriría toda la flota (o,
+        // la vía libre, que no admite «todos», el host).
         destino_con(&almacen, id, &[("todos", "1")]);
+        destino_con(&almacen, id, &[("host_id", &web.to_string())]);
         ids_rotos.push((que, id));
     }
 
@@ -2323,8 +2538,10 @@ fn los_modos_ilegibles_se_saltan_y_nunca_conceden_nada() {
     assert_eq!(listados(&almacen, false), vec![bueno]);
     for ahora in [
         AHORA,
+        "2026-12-05T14:00:30+01:00",
         "2026-12-05T17:00:00+01:00",
         "2027-01-01T00:00:00+01:00",
+        "9000-01-01T00:00:00+00:00",
     ] {
         let vigentes_ahora = vigentes(&almacen, ahora);
         assert!(
@@ -2342,6 +2559,80 @@ fn los_modos_ilegibles_se_saltan_y_nunca_conceden_nada() {
     }
     // Ni la vista ni el servidor se caen por ellas, y el corte tampoco.
     agentes::cortar_modos(almacen.conexion(), AHORA).unwrap();
+}
+
+/// La duración máxima se cuenta desde la última vez que se dio o se renovó, con
+/// un minuto de margen y comparando instantes (con cualquier desfase): lo que
+/// cae dentro se lee y concede. Una caducidad que pasa avisa una sola vez, sin
+/// sus fechas.
+#[test]
+fn una_caducidad_en_el_limite_de_su_modo_se_lee_y_la_que_pasa_avisa_una_vez() {
+    let (_directorio, _ruta, almacen) = base_en_fichero();
+    let web = crear_host(&almacen, "web-01");
+    let en_el_limite: Vec<i64> = [
+        // 168 h y el minuto de margen.
+        vec![("caduca_en", "'2026-12-12T10:01:00+01:00'")],
+        vec![
+            ("modo", "'con_aprobacion'"),
+            ("caduca_en", "'2026-12-12T10:00:00+01:00'"),
+        ],
+        // 4 h y el minuto de margen; y 4 h escritas en UTC.
+        vec![
+            ("modo", "'libre'"),
+            ("caduca_en", "'2026-12-05T14:01:00+01:00'"),
+        ],
+        vec![("modo", "'libre'"), ("caduca_en", "'2026-12-05T13:00:00Z'")],
+        // Renovados: cuentan desde la renovación, aunque desde la creación
+        // pasen.
+        vec![
+            ("modo", "'libre'"),
+            ("renovado_en", "'2026-12-05T13:00:00+01:00'"),
+            ("caduca_en", "'2026-12-05T17:00:00+01:00'"),
+        ],
+        vec![
+            ("renovado_en", "'2026-12-11T10:00:00+01:00'"),
+            ("caduca_en", "'2026-12-18T10:00:00+01:00'"),
+        ],
+    ]
+    .iter()
+    .map(|cambios| {
+        let id = modo_con(&almacen, cambios);
+        destino_con(&almacen, id, &[("host_id", &web.to_string())]);
+        id
+    })
+    .collect();
+
+    let (lista, avisos) = con_avisos(|| agentes::listar_modos(almacen.conexion(), true).unwrap());
+    assert_eq!(ids(&lista), en_el_limite);
+    assert!(avisos.is_empty(), "{avisos:?}");
+    assert_eq!(vigentes(&almacen, "2026-12-05T12:59:59Z"), en_el_limite);
+
+    let pasa = modo_con(
+        &almacen,
+        &[
+            ("modo", "'libre'"),
+            ("caduca_en", "'2026-12-05T14:01:01+01:00'"),
+        ],
+    );
+    destino_con(&almacen, pasa, &[("host_id", &web.to_string())]);
+    let (lista, avisos) = con_avisos(|| agentes::listar_modos(almacen.conexion(), true).unwrap());
+    assert_eq!(ids(&lista), en_el_limite);
+    assert_eq!(avisos.len(), 1, "{avisos:?}");
+    assert!(avisos[0].contains("duración máxima"), "{}", avisos[0]);
+    assert!(
+        !avisos[0].contains("14:01:01"),
+        "el aviso no lleva sus fechas: {}",
+        avisos[0]
+    );
+    let (_, avisos) = con_avisos(|| {
+        agentes::modos_vigentes(almacen.conexion(), AHORA).unwrap();
+        agentes::obtener_modo(almacen.conexion(), pasa).unwrap()
+    });
+    assert!(avisos.is_empty(), "avisa una sola vez: {avisos:?}");
+    assert!(agentes::obtener_modo(almacen.conexion(), pasa)
+        .unwrap()
+        .is_none());
+    assert!(!vigentes(&almacen, AHORA).contains(&pasa));
 }
 
 /// Un texto que no es UTF-8 o un BLOB en cualquier columna de un modo lo hace
@@ -2497,7 +2788,13 @@ fn los_destinos_ilegibles_se_saltan_y_el_modo_conserva_los_buenos() {
     destino_con(&almacen, libre, &[("todos", "1")]);
     assert_eq!(modo(&almacen, libre).destinos, vec![DestinoModo::Host(web)]);
     // Un modo libre cuyo único destino es «todos» no cubre nada.
-    let solo_todos = modo_con(&almacen, &[("modo", "'libre'")]);
+    let solo_todos = modo_con(
+        &almacen,
+        &[
+            ("modo", "'libre'"),
+            ("caduca_en", "'2026-12-05T11:00:00+01:00'"),
+        ],
+    );
     destino_con(&almacen, solo_todos, &[("todos", "1")]);
     assert!(modo(&almacen, solo_todos).destinos.is_empty());
 }
@@ -2826,12 +3123,13 @@ fn los_envoltorios_del_almacen_hacen_el_flujo_completo_con_el_reloj_real() {
     let libre = almacen
         .dar_modo_agentes(ModoAgente::Libre, &[DestinoModo::Host(web)], 15)
         .unwrap();
+    let libre_antes = almacen.obtener_modo_agentes(libre).unwrap().unwrap();
     assert_eq!(
         almacen.cortar_modos_agentes().unwrap(),
         CorteModos {
             modos: 1,
             libres: 1,
-            ..Default::default()
+            quitados: vec![libre_antes],
         }
     );
     assert_eq!(

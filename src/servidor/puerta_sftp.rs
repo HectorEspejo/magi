@@ -324,7 +324,9 @@ impl<'a> Contexto<'a> {
     /// Abre (o reutiliza) el canal SFTP del host, sin diálogos. Un host que
     /// acaba de fallar de una forma que no cambia sola no se vuelve a intentar
     /// durante unos segundos (`puerta_herramientas::TTL_FALLO`): el cerrojo del
-    /// host no se mantiene ocupado por un agente que insiste.
+    /// host no se mantiene ocupado por un agente que insiste. En una lectura
+    /// directa, con el canal abierto, comprueba que el host sigue cubierto
+    /// (`puerta_herramientas::comprobar_al_conectar`, R-1).
     pub(super) async fn abrir(
         estado: &'a Estado,
         peticion: &PeticionRemota,
@@ -349,6 +351,9 @@ impl<'a> Contexto<'a> {
             }
         };
         olvidar_fallo(estado, host_id).await;
+        // En una lectura directa, con el canal ya abierto y antes de mirar nada
+        // en el host: ¿sigue cubierto? (R-1, `puerta_herramientas`).
+        super::puerta_herramientas::comprobar_al_conectar(estado, host_id).await?;
         Ok(Self {
             estado,
             host_id,
@@ -1247,16 +1252,15 @@ fn mensaje_sensible(modo: ModoAgente) -> &'static str {
 }
 
 /// La cabecera del diálogo de una lectura sensible: el aviso de que lo leído sale
-/// hacia el proveedor del modelo, el tamaño, el tramo si no empieza en el
-/// principio y a dónde apunta un enlace. Ejemplo: `fichero sensible: lo leído
-/// sale hacia el proveedor del modelo · 512 B · enlace a /srv/app/.env.real`.
-fn cabecera_de_lectura(tamano: u64, desde: u64, enlace_a: Option<&str>) -> String {
+/// hacia el proveedor del modelo, el tamaño y el tramo si no empieza en el
+/// principio. Ejemplo: `fichero sensible: lo leído sale hacia el proveedor del
+/// modelo · 512 B · desde el byte 100`. A dónde apunta un enlace no va aquí:
+/// va en `DetallePeticionAgente.ruta_real`, que el diálogo enseña dentro de lo
+/// que se aprueba (R-15 de la revisión del Sprint 1).
+fn cabecera_de_lectura(tamano: u64, desde: u64) -> String {
     let mut partes = vec![AVISO_LECTURA_SENSIBLE.to_string(), format!("{tamano} B")];
     if desde > 0 {
         partes.push(format!("desde el byte {desde}"));
-    }
-    if let Some(destino) = enlace_a {
-        partes.push(format!("enlace a {destino}"));
     }
     partes.join(" · ")
 }
@@ -1264,8 +1268,11 @@ fn cabecera_de_lectura(tamano: u64, desde: u64, enlace_a: Option<&str>) -> Strin
 /// Prepara la lectura de un sensible en *con aprobación* (Fase 18b, §7.3), antes
 /// de dejarla pendiente: mira en el host, sin abrir el fichero, que la ruta
 /// existe y es un fichero regular, y fija su ruta real (T33: si al leer ya es
-/// otra, no se lee). El detalle dice la ruta y que lo leído sale hacia el
-/// proveedor del modelo; lo leído pasará, como siempre, por el tapado.
+/// otra, no se lee). El detalle dice la ruta, la ruta real si es otra (un
+/// enlace: lo que de verdad se leerá, en su propio campo, `ruta_real`, para que
+/// el diálogo la enseñe dentro de lo que se aprueba) y, en la cabecera, que lo
+/// leído sale hacia el proveedor del modelo, el tamaño y el tramo; lo leído
+/// pasará, como siempre, por el tapado.
 pub(super) async fn preparar_lectura(
     estado: &Estado,
     peticion: &PeticionRemota,
@@ -1302,14 +1309,12 @@ pub(super) async fn preparar_lectura(
         }
         _ => return Err(invalida(MENSAJE_NO_REGULAR)),
     }
-    let enlace_a = (real != absoluta).then_some(real.as_str());
     let mut detalle = detalle_base(peticion, "leer_fichero");
     detalle.ruta = Some(ruta.clone());
-    detalle.cabecera = Some(cabecera_de_lectura(
-        atributos.size.unwrap_or(0),
-        *desde,
-        enlace_a,
-    ));
+    // La ruta real, si es otra que la pedida (un enlace); la sanea, como el
+    // resto del detalle, `puerta_peticiones::detalle`.
+    detalle.ruta_real = (real != absoluta).then(|| real.clone());
+    detalle.cabecera = Some(cabecera_de_lectura(atributos.size.unwrap_or(0), *desde));
     Ok(PeticionPreparada {
         plan: PlanPeticion::Lectura(PlanLectura {
             ruta: ruta.clone(),
@@ -1601,15 +1606,15 @@ mod pruebas {
     // ---- tipos y formatos
 
     #[test]
-    fn la_cabecera_de_una_lectura_sensible_avisa_del_proveedor_y_dice_el_enlace() {
+    fn la_cabecera_de_una_lectura_sensible_avisa_del_proveedor_con_el_tamano_y_el_tramo() {
         assert_eq!(
-            cabecera_de_lectura(512, 0, None),
+            cabecera_de_lectura(512, 0),
             "fichero sensible: lo leído sale hacia el proveedor del modelo · 512 B"
         );
         assert_eq!(
-            cabecera_de_lectura(2048, 100, Some("/srv/app/.env.real")),
+            cabecera_de_lectura(2048, 100),
             "fichero sensible: lo leído sale hacia el proveedor del modelo · 2048 B · desde el \
-             byte 100 · enlace a /srv/app/.env.real"
+             byte 100"
         );
     }
 

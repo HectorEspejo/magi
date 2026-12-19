@@ -257,6 +257,14 @@ async fn a_una_clave_invalida_arranca_pero_cada_llamada_da_clave_no_valida() {
     // Con el formato de una de verdad, pero no la del equipo.
     let ajena = claves::generar().expect("clave");
     let clave_ajena = ajena.clave.to_string();
+    // Con `agentes.clave` usable, `magi mcp` prueba una vez el fichero cuando la
+    // puerta rechaza la de la variable (en macOS, el `env` de Claude Code
+    // también llega a los servidores MCP) y sigue con él.
+    let mut respaldo = banco.mcp_con(Some(&clave_ajena)).await;
+    respaldo.herramienta("hosts", json!({})).await.bien();
+    respaldo.terminar().await;
+    // Sin fichero que probar, cada llamada da `clave_no_valida`.
+    banco.quitar_fichero_de_clave();
     let mut mcp = banco.mcp_con(Some(&clave_ajena)).await;
     // El saludo y el catálogo de herramientas no necesitan la puerta.
     assert_eq!(nombres(&mcp.lista_de_herramientas().await).len(), 13);
@@ -2293,11 +2301,10 @@ async fn f_rehacer_la_clave_con_magi_mcp_conectado_su_siguiente_llamada_sigue_y_
             "{copiada:?}"
         );
     }
-    // ...y un `magi mcp` con ella en el entorno tampoco entra.
+    // ...y un `magi mcp` con ella en el entorno pasa solo a `agentes.clave`
+    // (que ya lleva la nueva) cuando la puerta la rechaza.
     let mut con_la_vieja = banco.mcp_con(Some(&vieja)).await;
-    let llamada = con_la_vieja.herramienta("hosts", json!({})).await;
-    llamada.mal("clave_no_valida");
-    assert!(!llamada.mensaje().is_empty());
+    con_la_vieja.herramienta("hosts", json!({})).await.bien();
     con_la_vieja.terminar().await;
     // Con la nueva en la variable, sí.
     let mut con_la_nueva = banco.mcp_con(Some(&nueva)).await;

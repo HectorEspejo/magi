@@ -3,8 +3,8 @@ source: tests/redimensionado/vistas_r.rs
 ---
 ┌ MAGI · AGENTES ──────────────────────┐
 │ CONECTADOS · 2 ─────────────── ⇥ 3/4 │
-│▸● claude hace NN s                    │
-│ ● cli    sin llamadas                │
+│▸● claude mcp desde HH:MM hace NN s    │
+│ ● cli    cli desde HH:MM sin llamadas│
 │                                      │
 │                                      │
 │                                      │

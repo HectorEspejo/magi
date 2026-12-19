@@ -492,6 +492,9 @@ async fn listar_da_las_entradas_ordenadas_con_sus_siete_campos() {
     assert_eq!(respuesta.datos["truncado"], false);
     assert_eq!(respuesta.datos["total"], 4);
     assert_eq!(respuesta.datos["ruta"], ruta);
+    // Puerta v2: el resultado de un host lleva su modo (el de las entradas es el
+    // de cada fichero, dentro de `entradas`).
+    assert_eq!(respuesta.datos["modo"], "mirar");
 
     // El texto va entre las marcas de datos del host, con cada entrada; las
     // dos llevan el mismo nonce.
@@ -744,6 +747,7 @@ async fn leer_un_fichero_pequeno() {
     assert_eq!(respuesta.datos["binario"], false);
     assert_eq!(respuesta.datos["tapados"], 0);
     assert_eq!(respuesta.datos["neutralizados"], 0);
+    assert_eq!(respuesta.datos["modo"], "mirar");
     sin_datos_del_inventario(&respuesta.texto, &respuesta.datos);
 }
 
@@ -1337,6 +1341,8 @@ async fn en_con_aprobacion_leer_un_env_queda_pendiente_y_aprobado_llega_tapado()
         "{cabecera}"
     );
     assert!(!cabecera.contains("enlace a"), "{cabecera}");
+    // No es un enlace: no hay otra ruta real que enseñar.
+    assert_eq!(detalle.ruta_real, None);
     // Sin aprobar no se lee nada: esperar sigue en pendiente.
     let id = m.puerta.id();
     assert!(matches!(
@@ -1366,6 +1372,7 @@ async fn en_con_aprobacion_leer_un_env_queda_pendiente_y_aprobado_llega_tapado()
             assert!(!texto.contains(&token[4..]), "{texto}");
             assert!(datos["tapados"].as_u64().unwrap() >= 1, "{datos}");
             assert!(!datos.to_string().contains(&token[4..]), "{datos}");
+            assert_eq!(datos["modo"], "con_aprobacion");
             sin_datos_del_inventario(&texto, &datos);
         }
         otro => panic!("{otro:?}"),
@@ -1426,10 +1433,9 @@ async fn una_lectura_aprobada_cuya_ruta_real_cambio_no_lee_nada() {
     m.escribir("dos.txt", b"SEGUNDO=2\n");
     symlink(m.camino("uno.txt"), m.camino(".env")).unwrap();
     let peticion = m.lectura_pendiente(&m.ruta(".env")).await;
-    // El diálogo dice a dónde apunta.
-    let cabecera = m.detalle(peticion).await.cabecera.expect("cabecera");
-    assert!(cabecera.contains("enlace a"), "{cabecera}");
-    assert!(cabecera.contains("uno.txt"), "{cabecera}");
+    // El diálogo dice a dónde apunta (en su campo, `ruta_real`).
+    let ruta_real = m.detalle(peticion).await.ruta_real.expect("ruta real");
+    assert!(ruta_real.ends_with("/uno.txt"), "{ruta_real}");
     std::fs::remove_file(m.camino(".env")).unwrap();
     symlink(m.camino("dos.txt"), m.camino(".env")).unwrap();
 
@@ -1445,6 +1451,39 @@ async fn una_lectura_aprobada_cuya_ruta_real_cambio_no_lee_nada() {
         }
         otro => panic!("{otro:?}"),
     }
+}
+
+/// R-15 de la revisión del Sprint 1 (parte del servidor): una lectura que pide
+/// aprobación cuya ruta es un enlace (aquí un `.env` que apunta a las
+/// credenciales de otro sitio) lleva en el detalle, en su propio campo, la ruta
+/// real que de verdad se leerá, para que el diálogo la enseñe dentro de lo que
+/// se aprueba. La cabecera sigue con el aviso, el tamaño y el tramo, y ya no
+/// esconde el destino en su texto libre.
+#[tokio::test]
+async fn el_detalle_de_la_lectura_de_un_enlace_a_un_sensible_lleva_la_ruta_real() {
+    let Some(mut m) = montar_con_aprobacion().await else {
+        return;
+    };
+    std::fs::create_dir(m.camino("aws")).unwrap();
+    m.escribir("aws/credentials", b"[default]\nregion = eu-west-1\n");
+    symlink(m.camino("aws/credentials"), m.camino(".env")).unwrap();
+    let pedida = m.ruta(".env");
+    let peticion = m.lectura_pendiente(&pedida).await;
+    let detalle = m.detalle(peticion).await;
+    assert_eq!(detalle.ruta.as_deref(), Some(pedida.as_str()));
+    let real = std::fs::canonicalize(m.camino("aws/credentials"))
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    assert_eq!(detalle.ruta_real.as_deref(), Some(real.as_str()));
+    let cabecera = detalle.cabecera.expect("cabecera");
+    assert!(
+        cabecera.contains("lo leído sale hacia el proveedor del modelo"),
+        "{cabecera}"
+    );
+    assert!(cabecera.contains(" B"), "el tamaño: {cabecera}");
+    assert!(!cabecera.contains("enlace a"), "{cabecera}");
+    assert!(!cabecera.contains("credentials"), "{cabecera}");
 }
 
 /// Lo que no se puede leer no llega a pedirse a la persona: un sensible que no

@@ -1466,8 +1466,11 @@ fn r_renueva_un_modo_caducado_desde_ahora_con_su_duracion_y_lo_anota() {
         "{}",
         entradas[0].detalle
     );
+    // Y dice dónde: la fila de MODOS recorta los destinos.
     assert!(
-        prueba.barra().contains("modo «mirar» renovado"),
+        prueba
+            .barra()
+            .contains("modo «mirar» renovado en grupo produccion hasta"),
         "{}",
         prueba.barra()
     );
@@ -1605,6 +1608,150 @@ fn con_el_tiempo_la_vista_relee_el_almacen_por_si_otro_proceso_corta() {
     assert!(texto.contains("MODOS · 0"), "{texto}");
     assert!(texto.contains("sin modos"), "{texto}");
 }
+/// Dos grupos cuyos nombres solo difieren al final, con *mirar* en cada uno
+/// (por 8 h, desde ahora). Devuelve los dos modos.
+fn modos_en_grupos_parecidos(prueba: &mut Prueba) -> (i64, i64) {
+    let conexion = prueba.app.almacen.conexion();
+    let occidental =
+        magi::almacen::grupos::crear(conexion, "produccion-europa-occidental").unwrap();
+    let oriental = magi::almacen::grupos::crear(conexion, "produccion-europa-oriental").unwrap();
+    prueba.app.recargar_inventario().unwrap();
+    (
+        prueba.dar(ModoAgente::Mirar, &[DestinoModo::Grupo(occidental)], 8 * 60),
+        prueba.dar(ModoAgente::Mirar, &[DestinoModo::Grupo(oriental)], 8 * 60),
+    )
+}
+
+/// Regresión (revisión del Sprint 1, interfaz[2]): la fila de MODOS recorta los
+/// destinos («grupo producci…») y dos modos en grupos que solo difieren al final
+/// salían iguales, con `r` (que amplía el acceso) y `x` actuando sobre uno sin
+/// poder leer cuál. Ahora, con el foco en MODOS, una línea fija bajo la lista
+/// dice el modo elegido entero, y `r` y `x` dicen a qué destinos afectan.
+#[test]
+fn con_el_foco_en_modos_se_lee_entero_el_modo_elegido() {
+    for (cols, filas) in [(40, 12), (80, 24)] {
+        let mut prueba = Prueba::con_tamano(cols, filas);
+        let (occidental, oriental) = modos_en_grupos_parecidos(&mut prueba);
+        prueba.abrir_vista();
+        let contexto = format!("{cols}x{filas}");
+        if cols >= 80 {
+            // Con el foco en otro bloque no hay línea: solo filas recortadas
+            // («grupo produccion-europa-occid…»).
+            let texto = prueba.texto();
+            assert!(texto.contains("produccion-europa-"), "{contexto}:\n{texto}");
+            assert!(
+                !texto.contains("produccion-europa-occidental")
+                    && !texto.contains("produccion-europa-oriental"),
+                "{contexto}:\n{texto}"
+            );
+        }
+        prueba.ir_al_bloque(BloqueAgentes::Modos);
+        assert_eq!(prueba.app.agentes.cursor_modos.id, Some(occidental));
+        let texto = prueba.texto();
+        assert!(
+            texto.contains("produccion-europa-occidental"),
+            "{contexto}:\n{texto}"
+        );
+        assert!(!texto.contains("produccion-europa-oriental"), "{contexto}");
+        prueba.tecla(KeyCode::Down);
+        assert_eq!(prueba.app.agentes.cursor_modos.id, Some(oriental));
+        let texto = prueba.texto();
+        assert!(
+            texto.contains("produccion-europa-oriental"),
+            "{contexto}:\n{texto}"
+        );
+        assert!(
+            !texto.contains("produccion-europa-occidental"),
+            "{contexto}"
+        );
+        // `r` y `x` dicen a qué destinos afectan.
+        prueba.tecla(KeyCode::Char('r'));
+        let (mensaje, _) = mensaje_de_la_barra(&prueba);
+        assert!(
+            mensaje.contains("renovado en grupo produccion-europa-oriental"),
+            "{mensaje}"
+        );
+        prueba.tecla(KeyCode::Char('x'));
+        let (mensaje, _) = mensaje_de_la_barra(&prueba);
+        assert!(
+            mensaje.contains("quitado en grupo produccion-europa-oriental"),
+            "{mensaje}"
+        );
+        assert!(prueba.modo(oriental).esta_quitado());
+        assert!(!prueba.modo(occidental).esta_quitado());
+    }
+}
+
+/// Regresión (revisión del Sprint 1, interfaz[6]): borrar un host o un grupo,
+/// o cambiar el grupo o las etiquetas de un host, cambia a qué hosts llega un
+/// modo sin tocar MODOS_AGENTES, y la ventana no avisaba al servidor (relee
+/// cada 30 s). Ahora la recarga del inventario manda `ModosCambiados` si cambió
+/// lo que decide la cobertura, solo entonces y solo con el servidor vivo.
+#[test]
+fn cambiar_lo_que_cubre_un_modo_en_el_inventario_avisa_al_servidor() {
+    let mut prueba = Prueba::nueva();
+    prueba.drenar();
+    // Releer sin cambios no avisa.
+    prueba.app.recargar_inventario().unwrap();
+    assert_eq!(modos_cambiados(&prueba.drenar()), 0);
+    // Borrar un host desde Hosts (x y confirmar).
+    prueba.tecla(KeyCode::F(2));
+    prueba.app.seleccionar_host_id(prueba.sembrado.db01);
+    prueba.tecla(KeyCode::Char('x'));
+    prueba.tecla(KeyCode::Char('s'));
+    assert!(prueba
+        .app
+        .hosts
+        .iter()
+        .all(|host| host.id != prueba.sembrado.db01));
+    assert_eq!(modos_cambiados(&prueba.drenar()), 1);
+    // Renombrar un grupo no cambia a quién cubre nada.
+    prueba.app.seleccionar_host_id(prueba.sembrado.web01);
+    prueba.tecla(KeyCode::Char('g'));
+    prueba.tecla(KeyCode::Down);
+    prueba.tecla(KeyCode::Enter);
+    prueba.escribir("-nuevo");
+    prueba.tecla(KeyCode::Enter);
+    assert!(prueba
+        .app
+        .grupos
+        .iter()
+        .any(|grupo| grupo.nombre == "produccion-nuevo"));
+    assert_eq!(modos_cambiados(&prueba.drenar()), 0);
+    // Sacar un host de su grupo (escrito por otra vía y releído).
+    prueba
+        .app
+        .almacen
+        .mover_host_a_grupo(prueba.sembrado.web01, None)
+        .unwrap();
+    prueba.app.recargar_inventario().unwrap();
+    assert_eq!(modos_cambiados(&prueba.drenar()), 1);
+    // Borrar el grupo (sus hosts pasan a «sin grupo»).
+    prueba.app.seleccionar_host_id(prueba.sembrado.web02);
+    prueba.tecla(KeyCode::Char('g'));
+    for _ in 0..3 {
+        prueba.tecla(KeyCode::Down);
+    }
+    prueba.tecla(KeyCode::Enter);
+    prueba.tecla(KeyCode::Char('s'));
+    assert!(prueba.app.grupos.is_empty(), "{}", prueba.texto());
+    assert_eq!(modos_cambiados(&prueba.drenar()), 1);
+    // Con el servidor caído no hay a quién avisar.
+    prueba.evento(Evento::ServidorCaido);
+    prueba.tecla(KeyCode::Char('n'));
+    prueba.drenar();
+    prueba.tecla(KeyCode::F(2));
+    prueba.app.seleccionar_host_id(prueba.sembrado.web02);
+    prueba.tecla(KeyCode::Char('x'));
+    prueba.tecla(KeyCode::Char('s'));
+    assert!(prueba
+        .app
+        .hosts
+        .iter()
+        .all(|host| host.id != prueba.sembrado.web02));
+    assert_eq!(modos_cambiados(&prueba.drenar()), 0);
+}
+
 // ---------------------------------------------------------------- X: cortar
 
 #[test]
@@ -1689,6 +1836,52 @@ fn x_mayuscula_lo_corta_todo_sin_confirmar_y_manda_cortar_al_servidor() {
         libres: 0,
     });
     assert_eq!(prueba.registro("agentes_cortados").len(), 1);
+}
+
+/// Las filas de `modo_agentes_quitado`, ordenadas.
+fn quitados_en_registro(prueba: &Prueba) -> Vec<String> {
+    let mut detalles: Vec<String> = prueba
+        .registro("modo_agentes_quitado")
+        .into_iter()
+        .map(|entrada| entrada.detalle)
+        .collect();
+    detalles.sort();
+    detalles
+}
+
+/// Regresión (revisión del Sprint 1, interfaz[3]; informe §3): `X` solo anotaba
+/// `agentes_cortados` («2 modos quitados»), y REGISTRO no decía qué acceso
+/// tenía el agente hasta el corte. Ahora anota además un
+/// `modo_agentes_quitado` por modo, con sus destinos y «corte», en cuanto está
+/// quitado (con el servidor vivo o caído); el caducado no se toca ni se anota.
+#[test]
+fn x_mayuscula_anota_cada_modo_quitado_con_sus_destinos_y_corte() {
+    for con_servidor in [true, false] {
+        let mut prueba = Prueba::nueva();
+        con_dos_modos(&mut prueba);
+        prueba.dar(
+            ModoAgente::Libre,
+            &[
+                DestinoModo::Host(prueba.sembrado.db01),
+                DestinoModo::Etiqueta("staging".to_string()),
+            ],
+            15,
+        );
+        if !con_servidor {
+            prueba.evento(Evento::ServidorCaido);
+            prueba.tecla(KeyCode::Char('n')); // «seguir sin sesiones»
+        }
+        prueba.abrir_vista();
+        prueba.tecla(KeyCode::Char('X'));
+        assert_eq!(
+            quitados_en_registro(&prueba),
+            [
+                "con_aprobacion · web-01 · corte".to_string(),
+                "libre · db-01, etiqueta staging · corte".to_string(),
+            ],
+            "con servidor: {con_servidor}"
+        );
+    }
 }
 
 #[test]

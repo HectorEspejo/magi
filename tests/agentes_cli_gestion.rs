@@ -763,6 +763,45 @@ fn cortar_sin_servidor_quita_los_modos_vigentes_lo_anota_y_no_pide_confirmacion(
     );
 }
 
+/// Regresión (revisión del Sprint 1 de la 18b): el informe (§3, Registro) pide
+/// `modo_agentes_quitado` con el modo y por qué; un corte solo anotaba
+/// `agentes_cortados` con el recuento, y no se sabía qué acceso tenía el
+/// agente. Ahora va una fila por modo quitado, con sus destinos y «corte»,
+/// como la de `x` en la vista.
+#[test]
+fn cortar_anota_cada_modo_quitado_con_sus_destinos_y_el_motivo_corte() {
+    let entorno = Aislado::nuevo();
+    let esc = escenario_de_corte(&entorno);
+    let salida = entorno.ejecutar(&["agentes", "cortar"]);
+    assert_eq!(salida.status.code(), Some(0), "{salida:?}");
+    let ok = |detalle: &str| (detalle.to_string(), "ok".to_string());
+    // Uno por vigente, en orden; ni el caducado ni el quitado a mano.
+    assert_eq!(
+        entorno.registro("modo_agentes_quitado"),
+        [
+            ok("con_aprobacion · web-01 · corte"),
+            ok("mirar · db-01 · corte"),
+            ok("libre · etiqueta prod · corte"),
+        ],
+        "{}",
+        entorno.registro_entero()
+    );
+    assert_eq!(entorno.registro("agentes_cortados").len(), 1);
+    // Sin direcciones ni usuarios, solo los nombres del inventario.
+    sin_secretos(
+        "el registro",
+        &[&entorno.registro_entero()],
+        &[&esc.clave],
+        &["192.0.2.1", "usuario"],
+    );
+
+    // Repetirlo no quita nada ni anota ningún modo.
+    let segunda = entorno.ejecutar(&["agentes", "cortar"]);
+    assert_eq!(segunda.status.code(), Some(0), "{segunda:?}");
+    assert_eq!(entorno.registro("modo_agentes_quitado").len(), 3);
+    assert_eq!(entorno.registro("agentes_cortados").len(), 2);
+}
+
 #[test]
 fn cortar_sin_nada_que_quitar_sale_con_cero_y_lo_dice() {
     let entorno = Aislado::nuevo();

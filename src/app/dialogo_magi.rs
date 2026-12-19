@@ -130,6 +130,9 @@ impl PlanAgente {
     pub fn pista_detalle(&self) -> Option<&'static str> {
         if self.detalle.orden.is_some() {
             Some("la orden entera")
+        } else if crate::ui::agentes_aprobacion::hay_que_verla_entera(&self.detalle) {
+            // La lectura de un sensible: cuenta como vista al llegar al final.
+            Some("la ruta hasta el final (el fichero al que apunta)")
         } else if self.detalle.diff.is_some() || self.detalle.ruta.is_some() {
             Some("el diff")
         } else if self.detalle.comando.is_some() {

@@ -831,6 +831,8 @@ async fn caso_de_accion(banco: &mut Banco, esperado: Esperado) {
     let (estado, datos, texto, codigo) = resultado_de(&respuesta);
     assert_eq!(estado, EstadoPeticion::Hecha, "{texto}");
     assert_eq!(datos["resultado"], "hecho", "{texto}");
+    // Puerta v2: el resultado de un host lleva su modo.
+    assert_eq!(datos["modo"], "con_aprobacion", "{datos}");
     assert_eq!(codigo, Some(0));
     if let Some(estado_final) = esperado.estado_final {
         assert_eq!(datos["estado"], estado_final, "{texto}");
@@ -2203,6 +2205,8 @@ async fn un_snippet_que_no_es_critico_pide_aprobacion_sin_deliberar_y_devuelve_s
     assert_eq!(estado, EstadoPeticion::Hecha, "{texto}");
     assert_eq!(codigo, Some(3));
     assert_eq!(datos["codigo"], 3);
+    // Puerta v2: el resultado de un host lleva su modo.
+    assert_eq!(datos["modo"], "con_aprobacion", "{datos}");
     assert!(texto.contains("hola-mundo"), "{texto}");
     assert!(
         texto.contains("⟦datos de prueba-1: salida del snippet"),

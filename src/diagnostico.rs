@@ -2075,6 +2075,11 @@ fn sin_datos(nombre: &'static str, motivo: &str) -> Comprobacion {
 const REHACER_CLAVE: &str =
     "rehazla con R en la vista Agentes o con «magi agentes config claude --rehacer»";
 
+/// Cómo rehacer la clave cuando su fila no se puede leer: la vista no ve
+/// ninguna clave y `R` no hace nada, pero `c` la crea de nuevo encima.
+const REHACER_CLAVE_ILEGIBLE: &str =
+    "rehazla con c en la vista Agentes o con «magi agentes config claude --rehacer»";
+
 /// La clave de agentes: su prefijo, dónde está `agentes.clave` y sus
 /// permisos, y si es la clave de MAGI y se puede usar. Sin clave no es un
 /// fallo (no hay agentes configurados); un fichero que falta, no es seguro o
@@ -2095,7 +2100,7 @@ fn comprobar_clave_agentes(datos: &Datos) -> Comprobacion {
             "clave",
             "la fila de CLAVE_AGENTES no se puede leer: los agentes darán clave_no_valida"
                 .to_string(),
-            Some(REHACER_CLAVE.to_string()),
+            Some(REHACER_CLAVE_ILEGIBLE.to_string()),
         ),
         InventarioAgentes::Leido {
             clave_prefijo: None,

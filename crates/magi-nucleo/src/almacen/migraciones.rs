@@ -34,6 +34,12 @@ pub const VERSION_BD: i64 = MIGRACIONES.len() as i64 + 7;
 /// de activar WAL o ajustar permisos, para no modificarlo siquiera.
 pub fn comprobar_version(conexion: &Connection) -> Result<()> {
     let version: i64 = conexion.query_row("PRAGMA user_version", [], |fila| fila.get(0))?;
+    rechazar_si_es_mas_nueva(version)
+}
+
+/// El error de una `user_version` mayor que la que conoce este binario: el
+/// mismo en todas las comprobaciones.
+fn rechazar_si_es_mas_nueva(version: i64) -> Result<()> {
     if version > VERSION_BD {
         anyhow::bail!("esta base de datos es de una versión más nueva de MAGI; actualiza MAGI");
     }
@@ -129,10 +135,7 @@ pub fn comprobar_version_en_disco(ruta: &Path) -> Result<()> {
     } else {
         version_de_cabecera(ruta)?
     };
-    if version > VERSION_BD {
-        anyhow::bail!("esta base de datos es de una versión más nueva de MAGI; actualiza MAGI");
-    }
-    Ok(())
+    rechazar_si_es_mas_nueva(version)
 }
 
 const MIGRACION_1_INICIAL: &str = r#"
@@ -843,9 +846,12 @@ pub fn aplicar(
         // `IMMEDIATE` toma el bloqueo de escritura antes de mirar nada: si otro
         // proceso ya migró mientras esperábamos, `user_version` lo dice aquí
         // dentro (la lectura de arriba es de antes de esperar) y no se repite.
+        // Si quien migró es una versión más nueva de MAGI, la base ya no es
+        // de este binario: se sale sin tocar nada (la transacción se deshace).
         let transaccion =
             conexion.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let actual: i64 = transaccion.query_row("PRAGMA user_version", [], |fila| fila.get(0))?;
+        rechazar_si_es_mas_nueva(actual)?;
         if actual < 12 {
             transaccion.execute_batch(MIGRACION_12_AGENTES)?;
             transaccion.pragma_update(None, "user_version", 12)?;
@@ -854,12 +860,14 @@ pub fn aplicar(
     }
     if version < 13 {
         // Como la 12: el bloqueo de escritura antes de mirar, y `user_version`
-        // releída dentro. El recuento, el cambio de tablas, la anotación en
-        // REGISTRO (por `registro::anotar`, en la misma transacción: si algo
-        // falla, no queda nada a medias) y la versión van juntos.
+        // releída dentro (y rechazada si es más nueva). El recuento, el cambio
+        // de tablas, la anotación en REGISTRO (por `registro::anotar`, en la
+        // misma transacción: si algo falla, no queda nada a medias) y la
+        // versión van juntos.
         let transaccion =
             conexion.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let actual: i64 = transaccion.query_row("PRAGMA user_version", [], |fila| fila.get(0))?;
+        rechazar_si_es_mas_nueva(actual)?;
         if actual < 13 {
             let (fichas, permisos) = migracion_13_recuento(&transaccion)?;
             transaccion.execute_batch(MIGRACION_13_AGENTES)?;

@@ -6,8 +6,8 @@ source: tests/redimensionado/vistas_r.rs
 |>! claude web-01 ejecutar         systemctl restart nginx                                hace NN s|
 | ! claude db-01  escribir_fichero /etc/postgresql/16/main/postgresql.conf                hace NN m|
 | MODOS - 3 ---------------------------------------------| CONECTADOS - 2 ----- clave magi_ag_EJEM |
-|>* libre          etiqueta staging           4 h        |>* claude desde HH:MM hace NN s     |
-| * con aprobación web-01                     01/01 18:00| * cli    desde HH:MM       sin llamadas |
+|>* libre          etiqueta staging           4 h        |>* claude mcp desde HH:MM hace NN s       |
+| * con aprobación web-01                     01/01 18:00| * cli    cli desde HH:MM sin llamadas   |
 | * mirar          grupo produccion           02/01 10:00|                                         |
 | o mirar          todos los hosts            caducado   |                                         |
 | ACTIVIDAD - 5 -----------------------------------------------------------------------------------|

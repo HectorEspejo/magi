@@ -7,8 +7,8 @@ source: tests/redimensionado/vistas_r.rs
 │ ● con aprobación web-01   01/01 18:00│
 │ ● mirar          grupo p… 02/01 10:00│
 │ ○ mirar          todos l… caducado   │
-│                                      │
-│                                      │
+│  ▸ libre · etiqueta staging · quedan │
+│    4 h                               │
 │                                      │
 │                                      │
 └──────────────────────────────────────┘

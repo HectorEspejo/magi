@@ -1,0 +1,19 @@
+---
+source: tests/agentes_config.rs
+expression: bloque
+---
+{
+  "mcpServers": {
+    "magi": {
+      "command": "magi",
+      "args": [
+        "mcp"
+      ],
+      "env": {
+        "MAGI_AGENTE_NOMBRE": "agente",
+        "XDG_DATA_HOME": "/home/usuario/datos",
+        "XDG_RUNTIME_DIR": "/run/user/1000"
+      }
+    }
+  }
+}

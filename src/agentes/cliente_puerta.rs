@@ -24,7 +24,14 @@
 //!   se repite el `Hola` con la nueva y se repite la llamada. Así un agente
 //!   sigue tras rehacer la clave (`R`) sin reconfigurarlo. Las llamadas que
 //!   fallan a la vez se ordenan con una generación: solo la primera relee.
-//!   Una clave de `MAGI_AGENTE_CLAVE` no se relee nunca. Lo pedido con la
+//!   Una clave de `MAGI_AGENTE_CLAVE` no se relee nunca, salvo en `magi mcp`:
+//!   en macOS el bloque la pone en el `env` de los ajustes de Claude Code, que
+//!   heredan también los servidores MCP, y tras rehacerla `magi mcp` no
+//!   tendría arreglo sin tocar la configuración. Por eso, si la puerta la
+//!   rechaza con `clave_no_valida`, `magi mcp` prueba `agentes.clave` una vez
+//!   por llamada, con las mismas comprobaciones, y si trae otra clave pasa a
+//!   leerla de ahí desde ese momento (y la relee como siempre). `magi agente`
+//!   no lo hace. Lo pedido con la
 //!   clave anterior queda en otra clave: tras rehacerla, `esperar` y
 //!   `cancelar` de esas peticiones dan `peticion_desconocida`.
 //! - **El nombre** (18b, §7.9) es el que declara el agente:
@@ -1628,7 +1635,9 @@ async fn buscar_en_llavero(
 /// De dónde sale la clave de la puerta (informe de la 18b, §7.9).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FuenteClave {
-    /// `MAGI_AGENTE_CLAVE` (o una clave dada a mano): no se relee nunca.
+    /// `MAGI_AGENTE_CLAVE` (o una clave dada a mano): no se relee nunca. Con
+    /// un fichero de respaldo (`magi mcp`), un `clave_no_valida` prueba ese
+    /// fichero y, si trae otra clave, la fuente pasa a ser `Fichero`.
     Entorno,
     /// `agentes.clave`: se relee una vez por llamada ante `clave_no_valida`.
     Fichero(PathBuf),
@@ -1647,6 +1656,9 @@ struct ClaveActual {
     /// `sin_clave`. Solo con `clave` en `None`.
     motivo: Option<MotivoSinClave>,
     generacion: u64,
+    /// De dónde sale: cambia de `Entorno` a `Fichero` si la del entorno deja
+    /// de valer y el fichero de respaldo trae otra.
+    fuente: FuenteClave,
 }
 
 /// Lo que dejó una relectura de `agentes.clave`.
@@ -1673,7 +1685,9 @@ struct FalloConexion {
 pub struct Puerta {
     ruta: PathBuf,
     clave: MutexStd<ClaveActual>,
-    fuente: FuenteClave,
+    /// `agentes.clave`, para probarlo si la puerta rechaza la clave del
+    /// entorno (solo `magi mcp`).
+    respaldo: Option<PathBuf>,
     lector: LectorClave,
     /// El nombre que declara el agente, sin normalizar (lo normaliza el
     /// servidor): `MAGI_AGENTE_NOMBRE`, `--nombre` o el del cliente MCP.
@@ -1694,7 +1708,7 @@ impl fmt::Debug for Puerta {
             .debug_struct("Puerta")
             .field("ruta", &self.ruta)
             .field("cliente", &self.cliente)
-            .field("fuente", &self.fuente)
+            .field("fuente", &self.fuente())
             .field("con_clave", &self.tiene_clave())
             .field("con_llavero", &self.llavero.is_some())
             .field("con_arranque", &self.arranque.is_some())
@@ -1779,8 +1793,9 @@ impl Puerta {
                 clave,
                 motivo: None,
                 generacion: 0,
+                fuente: FuenteClave::Entorno,
             }),
-            fuente: FuenteClave::Entorno,
+            respaldo: None,
             lector: Arc::new(|ruta: &Path| super::clave::leer(ruta)),
             nombre: MutexStd::new(None),
             cliente,
@@ -1799,7 +1814,8 @@ impl Puerta {
     /// El cliente de este equipo: el socket de `servidor::puerta::ruta_puerta`,
     /// la clave de `MAGI_AGENTE_CLAVE` o, si no está, la de `agentes.clave`
     /// (que se relee ante `clave_no_valida`), y el nombre de
-    /// `MAGI_AGENTE_NOMBRE`.
+    /// `MAGI_AGENTE_NOMBRE`. En `magi mcp`, `agentes.clave` es además el
+    /// respaldo de la clave del entorno ([`Self::con_respaldo_de_clave`]).
     ///
     /// **Toma** la clave del entorno: la lee y la quita del entorno del
     /// proceso, para que ningún proceso hijo (el llavero, el servidor que se
@@ -1809,6 +1825,10 @@ impl Puerta {
     pub fn desde_entorno(rutas: &Rutas, cliente: ClientePuerta) -> Self {
         let socket = crate::servidor::puerta::ruta_puerta(rutas);
         let puerta = match tomar_clave_del_entorno() {
+            Some(clave) if cliente == ClientePuerta::Mcp => {
+                Self::nueva(socket, Some(clave), cliente)
+                    .con_respaldo_de_clave(super::clave::ruta(rutas))
+            }
             Some(clave) => Self::nueva(socket, Some(clave), cliente),
             None => {
                 Self::nueva(socket, None, cliente).con_fichero_de_clave(super::clave::ruta(rutas))
@@ -1900,7 +1920,20 @@ impl Puerta {
                 actual.motivo = Some(motivo);
             }
         }
-        self.fuente = FuenteClave::Fichero(ruta);
+        actual.fuente = FuenteClave::Fichero(ruta);
+        self
+    }
+
+    /// Con la clave del entorno, `agentes.clave` en `ruta` es su respaldo
+    /// (solo `magi mcp`): si la puerta dice `clave_no_valida`, se lee una vez
+    /// por llamada (con las comprobaciones de `clave::leer`) y, si trae otra
+    /// clave, se repite la llamada con ella y la fuente pasa a ser
+    /// `FuenteClave::Fichero` desde ese momento. Si no se puede usar o trae la
+    /// misma, la llamada da el `clave_no_valida` de siempre. Con la clave del
+    /// fichero no cambia nada.
+    #[must_use]
+    pub fn con_respaldo_de_clave(mut self, ruta: PathBuf) -> Self {
+        self.respaldo = Some(ruta);
         self
     }
 
@@ -1933,10 +1966,14 @@ impl Puerta {
             .clone()
     }
 
-    /// De dónde sale la clave.
+    /// De dónde sale la clave ahora.
     #[must_use]
-    pub fn fuente(&self) -> &FuenteClave {
-        &self.fuente
+    pub fn fuente(&self) -> FuenteClave {
+        self.clave
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .fuente
+            .clone()
     }
 
     /// ¿Hay clave configurada?
@@ -1969,7 +2006,8 @@ impl Puerta {
     /// Con la clave de `agentes.clave`, un `clave_no_valida` (en el saludo o al
     /// evaluar la petición: en ninguno de los dos se ejecutó nada) relee el
     /// fichero una vez y, si trae otra clave, repite el saludo y la llamada en
-    /// una conexión nueva (informe de la 18b, §7.9).
+    /// una conexión nueva (informe de la 18b, §7.9). Con la del entorno y un
+    /// respaldo (`magi mcp`), lo mismo con el respaldo.
     pub async fn pedir(&self, peticion: Peticion) -> Result<Respuesta, ErrorCliente> {
         peticion.validar()?;
         let construir = |id: u64| peticion.mensaje(id);
@@ -2042,18 +2080,24 @@ impl Puerta {
 
     /// Relee `agentes.clave` tras un `clave_no_valida` con la clave de la
     /// generación `usada`. `Ok(true)`: hay otra clave y se puede repetir;
-    /// `Ok(false)`: no se relee (la clave no salió del fichero) o trae la misma;
-    /// `Err`: el fichero ya no se puede usar (`sin_clave` con el motivo). Si
-    /// otra llamada ya releyó (la generación subió), no se toca el fichero.
+    /// `Ok(false)`: no se relee (la clave no salió del fichero ni tiene
+    /// respaldo) o trae la misma; `Err`: el fichero ya no se puede usar
+    /// (`sin_clave` con el motivo). Si otra llamada ya releyó (la generación
+    /// subió), no se toca el fichero. Con la clave del entorno y un respaldo,
+    /// se prueba el respaldo: si trae otra clave, la fuente pasa a ser ese
+    /// fichero; si no se puede usar, es como si trajera la misma (el error es
+    /// el `clave_no_valida` de la clave del entorno).
     fn releer_clave(&self, usada: u64) -> Result<bool, ErrorCliente> {
-        let FuenteClave::Fichero(ruta) = &self.fuente else {
-            return Ok(false);
-        };
         let mut actual = self.clave.lock().unwrap_or_else(PoisonError::into_inner);
+        let (ruta, de_respaldo) = match (&actual.fuente, &self.respaldo) {
+            (FuenteClave::Fichero(ruta), _) => (ruta.clone(), false),
+            (FuenteClave::Entorno, Some(respaldo)) => (respaldo.clone(), true),
+            (FuenteClave::Entorno, None) => return Ok(false),
+        };
         let relectura = if actual.generacion != usada {
             Relectura::Nueva
         } else {
-            match (self.lector)(ruta) {
+            match (self.lector)(&ruta) {
                 Ok(leida) => {
                     let igual = actual
                         .clave
@@ -2065,9 +2109,11 @@ impl Puerta {
                         actual.clave = Some(leida);
                         actual.motivo = None;
                         actual.generacion += 1;
+                        actual.fuente = FuenteClave::Fichero(ruta);
                         Relectura::Nueva
                     }
                 }
+                Err(_) if de_respaldo => Relectura::Igual,
                 Err(motivo) => Relectura::SinClave(motivo),
             }
         };
@@ -4858,7 +4904,7 @@ mod pruebas {
         let puerta = puerta_con_fichero(&falso, Arc::clone(&fichero), Arc::clone(&lecturas));
         assert_eq!(
             puerta.fuente(),
-            &FuenteClave::Fichero("/datos/agentes.clave".into())
+            FuenteClave::Fichero("/datos/agentes.clave".into())
         );
         puerta.pedir(Peticion::Hosts).await.unwrap();
         assert_eq!(lecturas.load(Ordering::SeqCst), 1, "solo al crearla");
@@ -4960,11 +5006,119 @@ mod pruebas {
             contador.fetch_add(1, Ordering::SeqCst);
             Ok(Secreto::nuevo(clave_k(2)))
         }));
-        assert_eq!(puerta.fuente(), &FuenteClave::Entorno);
+        assert_eq!(puerta.fuente(), FuenteClave::Entorno);
         let error = puerta.pedir(Peticion::Hosts).await.unwrap_err();
         assert_eq!(error.codigo(), Some(CodigoError::ClaveNoValida));
         assert_eq!(lecturas.load(Ordering::SeqCst), 0);
         assert_eq!(falso.saludos().len(), 1);
+    }
+
+    /// Una puerta con la clave del entorno y `agentes.clave` de respaldo (lo
+    /// que hace `desde_entorno` en `magi mcp`), con el «fichero» en memoria.
+    fn puerta_con_respaldo(
+        falso: &Falso,
+        del_entorno: &str,
+        fichero: Arc<MutexStd<Result<String, MotivoSinClave>>>,
+        lecturas: Arc<AtomicU64>,
+    ) -> Puerta {
+        let lector: LectorClave = Arc::new(move |ruta: &Path| {
+            assert_eq!(ruta, Path::new("/datos/agentes.clave"));
+            lecturas.fetch_add(1, Ordering::SeqCst);
+            fichero.lock().unwrap().clone().map(Secreto::nuevo)
+        });
+        Puerta::nueva(
+            falso.ruta.clone(),
+            Some(Secreto::nuevo(del_entorno)),
+            ClientePuerta::Mcp,
+        )
+        .con_plazos(cliente(falso, ClientePuerta::Mcp).plazos)
+        .con_lector_clave(lector)
+        .con_respaldo_de_clave(PathBuf::from("/datos/agentes.clave"))
+    }
+
+    #[tokio::test]
+    async fn la_clave_del_entorno_rechazada_pasa_al_fichero_de_respaldo_si_trae_otra() {
+        // macOS: la clave del `env` de los ajustes, y se rehízo.
+        let vigente = Arc::new(MutexStd::new(clave_k(2)));
+        let falso = servidor_con_clave(Arc::clone(&vigente), Duration::ZERO);
+        let fichero = Arc::new(MutexStd::new(Ok(clave_k(2))));
+        let lecturas = Arc::new(AtomicU64::new(0));
+        let puerta = puerta_con_respaldo(
+            &falso,
+            &clave_k(1),
+            Arc::clone(&fichero),
+            Arc::clone(&lecturas),
+        );
+        assert_eq!(puerta.fuente(), FuenteClave::Entorno);
+        assert_eq!(lecturas.load(Ordering::SeqCst), 0, "no se lee al crearla");
+
+        let respuesta = puerta.pedir(Peticion::Hosts).await.unwrap();
+        assert_eq!(respuesta.texto, "web-01 · mirar");
+        assert_eq!(
+            lecturas.load(Ordering::SeqCst),
+            1,
+            "una lectura del respaldo"
+        );
+        assert_eq!(claves_saludadas(&falso), [clave_k(1), clave_k(2)]);
+        assert_eq!(
+            puerta.fuente(),
+            FuenteClave::Fichero("/datos/agentes.clave".into()),
+            "desde ahora, del fichero"
+        );
+
+        // Se rehace otra vez: ya se relee como cualquier clave del fichero.
+        *vigente.lock().unwrap() = clave_k(3);
+        *fichero.lock().unwrap() = Ok(clave_k(3));
+        puerta.pedir(Peticion::Hosts).await.unwrap();
+        assert_eq!(lecturas.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            claves_saludadas(&falso),
+            [clave_k(1), clave_k(2), clave_k(3)]
+        );
+        puerta.cerrar().await;
+    }
+
+    #[tokio::test]
+    async fn la_clave_del_entorno_con_un_respaldo_que_no_sirve_da_clave_no_valida() {
+        let vigente = Arc::new(MutexStd::new(clave_k(3)));
+        let falso = servidor_con_clave(Arc::clone(&vigente), Duration::ZERO);
+        // El fichero trae la misma clave que el entorno, o no se puede usar:
+        // `clave_no_valida`, nunca `sin_clave`, y sin repetir la llamada.
+        for en_el_fichero in [
+            Ok(clave_k(1)),
+            Err(MotivoSinClave::PermisosAbiertos),
+            Err(MotivoSinClave::NoExiste),
+        ] {
+            let fichero = Arc::new(MutexStd::new(en_el_fichero.clone()));
+            let lecturas = Arc::new(AtomicU64::new(0));
+            let puerta = puerta_con_respaldo(&falso, &clave_k(1), fichero, Arc::clone(&lecturas));
+            let antes = falso.saludos().len();
+            let error = puerta.pedir(Peticion::Hosts).await.unwrap_err();
+            assert_eq!(
+                error.codigo(),
+                Some(CodigoError::ClaveNoValida),
+                "{en_el_fichero:?}"
+            );
+            assert_eq!(lecturas.load(Ordering::SeqCst), 1, "una por llamada");
+            assert_eq!(puerta.fuente(), FuenteClave::Entorno, "{en_el_fichero:?}");
+            assert_eq!(falso.saludos().len(), antes + 1, "no se repite");
+            // En la siguiente llamada se vuelve a probar (una vez).
+            let _ = puerta.pedir(Peticion::Hosts).await.unwrap_err();
+            assert_eq!(lecturas.load(Ordering::SeqCst), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn con_otra_clave_en_el_respaldo_que_tampoco_vale_no_se_prueba_otra_vez() {
+        let vigente = Arc::new(MutexStd::new(clave_k(3)));
+        let falso = servidor_con_clave(Arc::clone(&vigente), Duration::ZERO);
+        let fichero = Arc::new(MutexStd::new(Ok(clave_k(2))));
+        let lecturas = Arc::new(AtomicU64::new(0));
+        let puerta = puerta_con_respaldo(&falso, &clave_k(1), fichero, Arc::clone(&lecturas));
+        let error = puerta.pedir(Peticion::Hosts).await.unwrap_err();
+        assert_eq!(error.codigo(), Some(CodigoError::ClaveNoValida));
+        assert_eq!(lecturas.load(Ordering::SeqCst), 1, "una vez por llamada");
+        assert_eq!(claves_saludadas(&falso), [clave_k(1), clave_k(2)]);
     }
 
     #[tokio::test]

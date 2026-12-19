@@ -34,7 +34,9 @@ use crate::agentes::claves;
 use crate::agentes::config_claude::{self, ClienteBloque};
 use crate::agentes::peticiones::{InfoActividadAgente, InfoAgenteConectado, InfoPeticionAgente};
 use crate::agentes::protocolo::{ClientePuerta, CodigoError, EstadoPeticion};
-use crate::almacen::agentes::{ClaveAgentes, CorteModos, DestinoModo, ModoAgente, ModoDado};
+use crate::almacen::agentes::{
+    CambioClave, ClaveAgentes, CorteModos, DestinoModo, ModoAgente, ModoDado,
+};
 use crate::app::portapapeles::ParaQue;
 use crate::modelo::{Grupo, Host, ResultadoRegistro};
 use crate::protocolo::{MensajeCliente, MensajeServidor, RANGO_AGENTES};
@@ -331,6 +333,9 @@ pub struct EstadoAgentes {
     /// han terminado: petición y host. Si el host la rechaza después, la
     /// contraseña se olvida de la memoria de Servicios.
     con_sudo_en_vuelo: HashMap<u64, i64>,
+    /// La huella de lo que decide qué hosts cubre un modo, de la última vez que
+    /// se releyó el inventario (`None` antes de la primera lectura).
+    huella_cobertura: Option<u64>,
 }
 
 impl Default for EstadoAgentes {
@@ -357,8 +362,37 @@ impl Default for EstadoAgentes {
             salidas: HashMap::new(),
             cortes: HashMap::new(),
             con_sudo_en_vuelo: HashMap::new(),
+            huella_cobertura: None,
         }
     }
+}
+
+/// La huella de lo que decide qué hosts cubre un modo: los hosts (si son `ssh`,
+/// su grupo y sus etiquetas, `sin-agentes` incluida) y los grupos que existen.
+/// Si cambia, cambia a qué hosts llega algún modo aunque MODOS_AGENTES siga
+/// igual (un host borrado, otro grupo, `sin-agentes`...).
+fn huella_de_cobertura(hosts: &[Host], grupos: &[Grupo]) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut cobertura: Vec<(i64, bool, Option<i64>, Vec<&str>)> = hosts
+        .iter()
+        .map(|host| {
+            let mut etiquetas: Vec<&str> = host.etiquetas.iter().map(String::as_str).collect();
+            etiquetas.sort_unstable();
+            (
+                host.id,
+                host.tipo == crate::escritorio::TipoHost::Ssh,
+                host.grupo_id,
+                etiquetas,
+            )
+        })
+        .collect();
+    cobertura.sort_unstable();
+    let mut ids_de_grupos: Vec<i64> = grupos.iter().map(|grupo| grupo.id).collect();
+    ids_de_grupos.sort_unstable();
+    let mut huella = std::hash::DefaultHasher::new();
+    cobertura.hash(&mut huella);
+    ids_de_grupos.hash(&mut huella);
+    huella.finish()
 }
 
 /// Quita lo que no se puede pintar sin riesgo de un texto que llega de fuera:
@@ -494,6 +528,23 @@ pub fn texto_de_destinos(destinos: &[DestinoModo], hosts: &[Host], grupos: &[Gru
         })
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+/// El detalle de `modo_agentes_quitado` en REGISTRO: «mirar · grupo
+/// produccion, web-01 · usuario» (o «· corte»). Lo usan `x`, `X` y `magi
+/// agentes cortar`, para que las tres filas digan lo mismo.
+#[must_use]
+pub fn texto_de_modo_quitado(
+    modo: &ModoDado,
+    hosts: &[Host],
+    grupos: &[Grupo],
+    por: &str,
+) -> String {
+    format!(
+        "{} · {} · {por}",
+        modo.modo.como_texto(),
+        texto_de_destinos(&modo.destinos, hosts, grupos)
+    )
 }
 
 /// La duración con la que se dio (o se renovó por última vez) un modo, en
@@ -1468,6 +1519,23 @@ impl App {
         }
     }
 
+    /// Tras releer el inventario (`recargar_inventario`, el punto común de
+    /// guardar una ficha, borrar hosts o grupos, importar y la pasada de
+    /// sincronización): si cambió a qué hosts puede llegar un modo, avisa al
+    /// servidor con `ModosCambiados`, como al dar o quitar uno, para que relea
+    /// sin esperar a su relectura periódica. La primera lectura solo se apunta.
+    pub(crate) fn cobertura_tras_recargar(&mut self) {
+        let huella = huella_de_cobertura(&self.hosts, &self.grupos);
+        if self
+            .agentes
+            .huella_cobertura
+            .replace(huella)
+            .is_some_and(|antes| antes != huella)
+        {
+            self.modos_cambiados();
+        }
+    }
+
     /// `m`: MODO PARA AGENTES con el inventario de ahora (también la paleta).
     pub(crate) fn abrir_dar_modo(&mut self) {
         let formulario = FormularioModo::nuevo(
@@ -1605,12 +1673,15 @@ impl App {
                 let hasta = texto_de_fecha(&caduca).unwrap_or_default();
                 let mensaje = if acorta {
                     format!(
-                        "modo «{}» renovado hasta {hasta}: renovar cuenta desde ahora y antes \
-                         duraba más",
+                        "modo «{}» renovado en {nombres} hasta {hasta}: renovar cuenta desde \
+                         ahora y antes duraba más",
                         modo.modo.para_persona()
                     )
                 } else {
-                    format!("modo «{}» renovado hasta {hasta}", modo.modo.para_persona())
+                    format!(
+                        "modo «{}» renovado en {nombres} hasta {hasta}",
+                        modo.modo.para_persona()
+                    )
                 };
                 self.recargar_agentes();
                 self.mensaje(mensaje, false);
@@ -1618,7 +1689,8 @@ impl App {
             Ok(false) => {
                 self.recargar_agentes();
                 self.mensaje(
-                    "ese modo ya no se puede renovar: está quitado (da otro con m)",
+                    "ese modo ya no se puede renovar: está quitado o es una vía libre caducada \
+                     (da otro con m)",
                     true,
                 );
             }
@@ -1648,10 +1720,11 @@ impl App {
                     crate::registro::MODO_AGENTES_QUITADO,
                     None,
                     None,
-                    &format!(
-                        "{} · {nombres} · {}",
-                        modo.modo.como_texto(),
-                        crate::almacen::agentes::QUITADO_POR_USUARIO
+                    &texto_de_modo_quitado(
+                        &modo,
+                        &self.hosts,
+                        &self.grupos,
+                        crate::almacen::agentes::QUITADO_POR_USUARIO,
                     ),
                     ResultadoRegistro::Ok,
                 );
@@ -1692,13 +1765,7 @@ impl App {
         let creada = match clave::asegurar(&self.almacen, &self.rutas, self.agentes.generador) {
             Ok(creada) => creada,
             Err(error) => {
-                self.mensaje(
-                    format!(
-                        "no se pudo crear la clave de agentes: {}",
-                        texto_de_fuera(&format!("{error:#}"))
-                    ),
-                    true,
-                );
+                self.clave_no_escrita(&error, "crear");
                 return;
             }
         };
@@ -1812,14 +1879,49 @@ impl App {
                     false,
                 );
             }
-            Err(error) => self.mensaje(
+            Err(error) => self.clave_no_escrita(&error, "rehacer"),
+        }
+    }
+
+    /// `c` o `R` no pudieron crear o rehacer la clave. Si la transacción de
+    /// CLAVE_AGENTES se confirmó pero `agentes.clave` no se pudo colocar ni
+    /// volver atrás (`ClaveSinColocar`), la clave sí cambió en MAGI: se anota
+    /// (con el error y el motivo, que no lleva la clave), se relee para que se
+    /// vea el prefijo nuevo y el aviso rojo del fichero, y se dice qué pasa y
+    /// que `R` lo arregla. Cualquier otro error no cambió nada.
+    fn clave_no_escrita(&mut self, error: &anyhow::Error, verbo: &str) {
+        let Some(sin_colocar) = error.downcast_ref::<clave::ClaveSinColocar>() else {
+            self.mensaje(
                 format!(
-                    "no se pudo rehacer la clave de agentes: {}",
+                    "no se pudo {verbo} la clave de agentes: {}",
                     texto_de_fuera(&format!("{error:#}"))
                 ),
                 true,
+            );
+            return;
+        };
+        let (tipo, detalle) = sin_colocar.escrita.para_registro();
+        let motivo = texto_de_fuera(&sin_colocar.motivo);
+        self.anotar(
+            tipo,
+            None,
+            None,
+            &format!("{detalle} · no se pudo colocar agentes.clave: {motivo}"),
+            ResultadoRegistro::Error,
+        );
+        self.recargar_agentes();
+        let efecto = match sin_colocar.escrita.cambio {
+            CambioClave::Cambiada => "la anterior ya no vale para ningún agente",
+            CambioClave::Creada => "ningún agente puede usarla todavía",
+        };
+        self.mensaje(
+            format!(
+                "la clave de agentes cambió en MAGI ({}), pero no se pudo colocar \
+                 agentes.clave: {motivo} · {efecto}: R lo arregla",
+                texto_de_fuera(&sin_colocar.escrita.prefijo)
             ),
-        }
+            true,
+        );
     }
 
     // ---------------------------------------------------------- X: cortar
@@ -1836,6 +1938,24 @@ impl App {
             .almacen
             .cortar_modos_agentes()
             .map_err(|error| texto_de_fuera(&error.to_string()));
+        // Cada modo quitado, con sus destinos y «corte», en cuanto está quitado
+        // (informe §3): `agentes_cortados` solo dice cuántos.
+        if let Ok(corte) = &quitados {
+            for modo in &corte.quitados {
+                self.anotar(
+                    crate::registro::MODO_AGENTES_QUITADO,
+                    None,
+                    None,
+                    &texto_de_modo_quitado(
+                        modo,
+                        &self.hosts,
+                        &self.grupos,
+                        crate::almacen::agentes::QUITADO_POR_CORTE,
+                    ),
+                    ResultadoRegistro::Ok,
+                );
+            }
+        }
         self.recargar_agentes();
         if !self.servidor_de_agentes_vivo() {
             match quitados {
@@ -2432,5 +2552,146 @@ mod pruebas {
         assert_eq!(ids, vec![3]);
         estado.filtros[BloqueAgentes::Modos.indice()] = "todos".to_string();
         assert_eq!(estado.modos_visibles(&[], &[], ahora).len(), 3);
+    }
+
+    // ------------------------------------------- la clave que no se colocó
+
+    /// Una clave de ejemplo (sin ningún valor real) distinta en cada llamada.
+    fn generar_de_prueba() -> Result<claves::ClaveGenerada, String> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static CONTADOR: AtomicUsize = AtomicUsize::new(1);
+        let n = CONTADOR.fetch_add(1, Ordering::Relaxed);
+        // El contador va delante: el prefijo (12 caracteres) cambia con él.
+        let clave = ["magi_ag_", &format!("{n:04}"), "UNIDAD", &"0".repeat(33)].concat();
+        Ok(claves::ClaveGenerada {
+            hash: claves::hash_de(&clave),
+            prefijo: clave.chars().take(12).collect(),
+            clave: zeroize::Zeroizing::new(clave),
+        })
+    }
+
+    /// Una ventana de prueba (sin servidor real) con la clave creada: su fila
+    /// y su fichero.
+    fn ventana_con_clave() -> (App, tempfile::TempDir) {
+        let temporal = tempfile::Builder::new()
+            .prefix("magiagu")
+            .tempdir()
+            .expect("directorio temporal");
+        let raiz = temporal.path().to_path_buf();
+        let rutas = crate::config::Rutas {
+            datos: raiz.join("datos"),
+            config: raiz.join("config"),
+            estado: raiz.join("estado"),
+            hogar: raiz.join("hogar"),
+            runtime: raiz.join("runtime"),
+        };
+        std::fs::create_dir_all(&rutas.datos).expect("datos");
+        let almacen = crate::almacen::abrir(&rutas.base_datos()).expect("almacén");
+        let (mut app, _) = App::de_prueba(
+            rutas,
+            crate::config::Config::default(),
+            crate::tema::Tema::respaldo(),
+            almacen,
+        )
+        .expect("app");
+        app.agentes.generador = generar_de_prueba;
+        clave::asegurar(&app.almacen, &app.rutas, generar_de_prueba)
+            .expect("clave")
+            .expect("no había clave");
+        app.recargar_agentes();
+        (app, temporal)
+    }
+
+    fn filas_de_registro(app: &App, tipo: &str) -> Vec<crate::modelo::EntradaRegistro> {
+        crate::almacen::registro::listar_todas(app.almacen.conexion(), None)
+            .expect("registro")
+            .into_iter()
+            .filter(|entrada| entrada.tipo == tipo)
+            .collect()
+    }
+
+    /// Regresión (revisión del Sprint 1, clave[1]): si `R` (o `c`) confirma la
+    /// transacción de CLAVE_AGENTES pero no puede colocar `agentes.clave` ni
+    /// volver a la fila anterior, la clave sí cambió en MAGI, y la ventana no lo
+    /// anotaba, seguía con el prefijo viejo y decía que no se pudo. Ahora lo
+    /// anota como error con el motivo, relee (prefijo nuevo y aviso rojo del
+    /// fichero) y dice que la anterior ya no vale y que `R` lo arregla. El
+    /// error se arma a mano: `escribir` solo lo da si tampoco puede volver
+    /// atrás.
+    #[test]
+    fn una_clave_que_cambio_sin_su_fichero_se_anota_como_error_y_se_relee() {
+        let (mut app, _temporal) = ventana_con_clave();
+        let vieja = app.agentes.clave.clone().expect("clave").clave_prefijo;
+        // Lo que dejó la transacción: otra clave en la fila; el fichero, la vieja.
+        let nueva = generar_de_prueba().unwrap();
+        app.almacen
+            .fijar_clave_agentes(&nueva.hash, &nueva.prefijo)
+            .unwrap();
+        let error = anyhow::Error::new(clave::ClaveSinColocar {
+            escrita: clave::ClaveEscrita {
+                prefijo: nueva.prefijo.clone(),
+                cambio: CambioClave::Cambiada,
+            },
+            motivo: "rename de agentes.clave: Is a directory (os error 21)".to_string(),
+        })
+        .context("no se pudo rehacer la clave de agentes");
+        app.clave_no_escrita(&error, "rehacer");
+
+        let filas = filas_de_registro(&app, crate::registro::CLAVE_AGENTES_CAMBIADA);
+        assert_eq!(filas.len(), 1);
+        assert_eq!(filas[0].resultado, ResultadoRegistro::Error);
+        assert!(
+            filas[0].detalle.contains(&nueva.prefijo),
+            "{}",
+            filas[0].detalle
+        );
+        assert!(
+            filas[0].detalle.contains("Is a directory"),
+            "{}",
+            filas[0].detalle
+        );
+        assert!(!filas[0].detalle.contains(nueva.clave.as_str()));
+        // Releída: el prefijo nuevo y el fichero que no coincide.
+        assert_eq!(
+            app.agentes.clave.as_ref().map(|c| c.clave_prefijo.clone()),
+            Some(nueva.prefijo.clone())
+        );
+        assert_ne!(nueva.prefijo, vieja);
+        assert_eq!(app.agentes.fichero, Some(EstadoFichero::NoCoincide));
+        let mensaje = app.mensaje.as_ref().expect("mensaje");
+        assert!(mensaje.error);
+        assert!(
+            mensaje.texto.contains("la anterior ya no vale"),
+            "{}",
+            mensaje.texto
+        );
+        assert!(mensaje.texto.contains("R lo arregla"), "{}", mensaje.texto);
+
+        // Al crearla (`c`, sin clave previa) se anota como creada.
+        let error = anyhow::Error::new(clave::ClaveSinColocar {
+            escrita: clave::ClaveEscrita {
+                prefijo: nueva.prefijo.clone(),
+                cambio: CambioClave::Creada,
+            },
+            motivo: "sistema de ficheros de solo lectura".to_string(),
+        });
+        app.clave_no_escrita(&error, "crear");
+        let filas = filas_de_registro(&app, crate::registro::CLAVE_AGENTES_CREADA);
+        assert_eq!(filas.len(), 1);
+        assert_eq!(filas[0].resultado, ResultadoRegistro::Error);
+        let mensaje = &app.mensaje.as_ref().expect("mensaje").texto;
+        assert!(mensaje.contains("R lo arregla"), "{mensaje}");
+
+        // Otro error no cambió nada: ni se anota ni se dice que cambió.
+        app.clave_no_escrita(&anyhow::anyhow!("disco lleno"), "rehacer");
+        assert_eq!(
+            filas_de_registro(&app, crate::registro::CLAVE_AGENTES_CAMBIADA).len(),
+            1
+        );
+        let mensaje = &app.mensaje.as_ref().expect("mensaje").texto;
+        assert_eq!(
+            mensaje,
+            "no se pudo rehacer la clave de agentes: disco lleno"
+        );
     }
 }

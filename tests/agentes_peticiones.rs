@@ -673,6 +673,8 @@ async fn una_orden_libre_queda_pendiente_se_aprueba_y_el_agente_recibe_la_salida
                 "marcas del host: {texto}"
             );
             assert_eq!(datos["codigo"], 0);
+            // Todo resultado de un host lleva su modo (puerta v2).
+            assert_eq!(datos["modo"], "con_aprobacion");
             let bloques = bloques_de_datos(&texto);
             assert_eq!(bloques.len(), 1, "{texto}");
             bloques[0].marca.to_owned()
@@ -767,6 +769,7 @@ async fn rechazar_con_motivo_se_lo_dice_al_agente_y_sin_motivo_tambien() {
             // El motivo llega tal cual, saneado: sin el escape.
             assert_eq!(texto, "usa reload, no restart[2J");
             assert_eq!(datos["codigo"], "rechazada");
+            assert_eq!(datos["modo"], "con_aprobacion");
         }
         otro => panic!("{otro:?}"),
     }
@@ -946,9 +949,12 @@ async fn esperar_y_cancelar_van_por_clave_y_no_alcanzan_lo_de_una_clave_anterior
         MensajePuertaServidor::Resultado {
             estado,
             peticion: p,
+            datos,
             ..
         } => {
             assert_eq!((estado, p), (EstadoPeticion::Cancelada, peticion));
+            assert_eq!(datos["codigo"], "cancelada");
+            assert_eq!(datos["modo"], "con_aprobacion");
         }
         otro => panic!("{otro:?}"),
     }
@@ -1004,6 +1010,13 @@ async fn esperar_y_cancelar_van_por_clave_y_no_alcanzan_lo_de_una_clave_anterior
             otro => panic!("{otro:?}"),
         }
     }
+    // Aprobarla la deniega: la clave de su sesión ya no es la vigente.
+    let resolucion = banco.aprobar(anterior).await;
+    assert_eq!(resolucion.estado, EstadoPeticion::Denegada);
+    assert_eq!(resolucion.codigo, Some(CodigoError::ClaveNoValida));
+    assert_eq!(banco.ejecuciones_con("de-la-anterior"), 0);
+    // Y las conexiones con la anterior reciben clave_no_valida y se cierran
+    // (R-2 de la revisión del Sprint 1).
     for conexion in [&mut banco.puerta, &mut otro_nombre] {
         match conexion.pedir(esperar_peticion(904, anterior)).await {
             MensajePuertaServidor::Error { codigo, .. } => {
@@ -1011,12 +1024,11 @@ async fn esperar_y_cancelar_van_por_clave_y_no_alcanzan_lo_de_una_clave_anterior
             }
             otro => panic!("{otro:?}"),
         }
+        assert!(
+            conexion.leer().await.is_none(),
+            "la conexión con la clave anterior se cierra"
+        );
     }
-    // Y aprobarla la deniega: la clave de su sesión ya no es la vigente.
-    let resolucion = banco.aprobar(anterior).await;
-    assert_eq!(resolucion.estado, EstadoPeticion::Denegada);
-    assert_eq!(resolucion.codigo, Some(CodigoError::ClaveNoValida));
-    assert_eq!(banco.ejecuciones_con("de-la-anterior"), 0);
 }
 
 /// Fase 18b: las ocho pendientes son de la clave, para todos los agentes juntos
@@ -4483,4 +4495,303 @@ async fn las_consultas_de_inventario_no_desplazan_la_actividad_real() {
         de_consulta(&actividad),
         actividad.len()
     );
+}
+
+// ============================================================================
+// Revisión del Sprint 1 de la 18b (R-1): quitar el modo o poner `sin-agentes`
+// vale también para lo que ya se pidió
+// ============================================================================
+
+/// Espera a que REGISTRO tenga una fila `agente_accion` con los dos trozos.
+async fn hasta_la_fila(banco: &mut Banco, trozo: &str, otro: &str) -> String {
+    let cumplida = banco
+        .escenario
+        .hasta(Duration::from_secs(15), |e| {
+            acciones_con(e, trozo)
+                .iter()
+                .any(|fila| fila.contains(otro))
+        })
+        .await;
+    assert!(cumplida, "{:?}", banco.escenario.registro());
+    acciones_con(&banco.escenario, trozo)
+        .into_iter()
+        .find(|fila| fila.contains(otro))
+        .expect("fila")
+}
+
+/// El código del `Error` con que contesta `esperar`, o la prueba falla diciendo
+/// lo que llegó (nunca la salida).
+async fn esperar_da_error(banco: &mut Banco, peticion: u64) -> CodigoError {
+    let id = banco.siguiente_id();
+    match banco.puerta.pedir(esperar_peticion(id, peticion)).await {
+        MensajePuertaServidor::Error { codigo, .. } => codigo,
+        otro => panic!("esperar debía dar un error sin la salida y dio {otro:?}"),
+    }
+}
+
+/// R-1: una orden de lectura admitida que aún no se ha lanzado (el gancho la
+/// retiene antes de conectar) no llega a ejecutarse si mientras tanto se quita
+/// el modo y se pone `sin-agentes`: con la conexión ya tomada se vuelve a mirar
+/// y acaba en `sin_permiso` sin tocar el host. `esperar` contesta lo mismo.
+#[tokio::test]
+async fn una_lectura_admitida_no_se_lanza_si_antes_se_quita_el_modo() {
+    let mut banco = Banco::nuevo(ModoAgente::Mirar).await;
+    con_gancho(
+        &banco.escenario,
+        GanchoPruebas {
+            tramo: Duration::from_millis(300),
+            retardo: Duration::from_millis(2000),
+            ..GanchoPruebas::default()
+        },
+    );
+    let id = banco.siguiente_id();
+    let peticion = match banco.puerta.pedir(libre(id, "prueba-1", "uname -a")).await {
+        MensajePuertaServidor::Pendiente {
+            peticion, estado, ..
+        } => {
+            assert_eq!(estado, EstadoPeticion::EnCurso);
+            peticion
+        }
+        otro => panic!("{otro:?}"),
+    };
+    let rutas = banco.escenario.rutas().clone();
+    poner_etiqueta(&rutas, banco.escenario.hosts[0], "sin-agentes");
+    quitar_modo(&rutas, banco.agente.modo_id);
+    // Sin preguntar entre medias: la comprobación de antes de lanzar la para.
+    let fila = hasta_la_fila(&mut banco, "uname -a", "código sin_permiso").await;
+    assert!(fila.contains("fallida"), "{fila}");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(banco.ejecuciones_con("uname -a"), 0, "no llegó al host");
+    assert_eq!(
+        esperar_da_error(&mut banco, peticion).await,
+        CodigoError::SinPermiso
+    );
+}
+
+/// Un `uptime` falso que tarda: deja una marca al empezar y escribe su salida a
+/// los `segundos`.
+fn uptime_lento(dir: &Path, segundos: u32) -> PathBuf {
+    let marca = dir.join("uptime-empezado");
+    let guion = dir.join("uptime");
+    std::fs::write(
+        &guion,
+        format!(
+            "#!/bin/sh\ntouch '{}'\nsleep {segundos}\necho carga-de-prueba-lenta\n",
+            marca.display()
+        ),
+    )
+    .expect("uptime falso");
+    std::fs::set_permissions(&guion, std::fs::Permissions::from_mode(0o755))
+        .expect("permisos del uptime falso");
+    marca
+}
+
+async fn esperar_fichero(ruta: &Path) {
+    let fin = Instant::now() + Duration::from_secs(15);
+    while !ruta.exists() {
+        assert!(Instant::now() < fin, "no apareció {}", ruta.display());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Un banco en *mirar* con un `uptime` lento en el `PATH` del host.
+async fn banco_con_uptime_lento(segundos: u32) -> (Banco, tempfile::TempDir, PathBuf) {
+    let binarios = tempfile::tempdir().expect("directorio de binarios");
+    let marca = uptime_lento(binarios.path(), segundos);
+    let banco = Banco::con_opciones(
+        ModoAgente::Mirar,
+        OpcionesEscenario {
+            hosts: 1,
+            sftp: true,
+            binarios: Some(binarios.path().to_path_buf()),
+            config: Some(config_de_pruebas()),
+            ..OpcionesEscenario::default()
+        },
+    )
+    .await;
+    (banco, binarios, marca)
+}
+
+/// R-1 (el hallazgo): una orden de lectura que ya corre cuando se pone
+/// `sin-agentes` y se quita el modo. `esperar` contesta lo que contestaría una
+/// petición nueva a ese host y no entrega la salida, ni entonces ni cuando la
+/// orden habría terminado (se corta: es una lectura directa).
+#[tokio::test]
+async fn esperar_no_entrega_la_salida_de_una_lectura_cuyo_host_ya_no_esta_cubierto() {
+    let (mut banco, _binarios, marca) = banco_con_uptime_lento(2).await;
+    let id = banco.siguiente_id();
+    let peticion = match banco.puerta.pedir(libre(id, "prueba-1", "uptime")).await {
+        MensajePuertaServidor::Pendiente {
+            peticion, estado, ..
+        } => {
+            assert_eq!(estado, EstadoPeticion::EnCurso);
+            peticion
+        }
+        otro => panic!("{otro:?}"),
+    };
+    esperar_fichero(&marca).await;
+    let rutas = banco.escenario.rutas().clone();
+    poner_etiqueta(&rutas, banco.escenario.hosts[0], "sin-agentes");
+    quitar_modo(&rutas, banco.agente.modo_id);
+    assert_eq!(
+        esperar_da_error(&mut banco, peticion).await,
+        CodigoError::SinPermiso
+    );
+    // Pasado lo que tardaba la orden, tampoco.
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert_eq!(
+        esperar_da_error(&mut banco, peticion).await,
+        CodigoError::SinPermiso
+    );
+    let fila = hasta_la_fila(&mut banco, "uptime", "código sin_permiso").await;
+    assert!(!fila.contains("carga-de-prueba"), "{fila}");
+
+    // Ni aunque vuelva a haber un modo: se cortó, y eso es lo que se guarda.
+    dar_modo(
+        &rutas,
+        ModoAgente::Mirar,
+        &[DestinoModo::Host(banco.escenario.hosts[0])],
+    );
+    assert_eq!(
+        esperar_da_error(&mut banco, peticion).await,
+        CodigoError::SinPermiso
+    );
+}
+
+/// R-1: con `ModosCambiados` (la ventana acaba de quitar el modo), una orden de
+/// lectura larga que ya corre se corta enseguida, sin esperar a su final.
+#[tokio::test]
+async fn modos_cambiados_corta_una_orden_de_lectura_larga_cuyo_host_ya_no_esta_cubierto() {
+    let (mut banco, _binarios, marca) = banco_con_uptime_lento(8).await;
+    let id = banco.siguiente_id();
+    let peticion = match banco.puerta.pedir(libre(id, "prueba-1", "uptime")).await {
+        MensajePuertaServidor::Pendiente { peticion, .. } => peticion,
+        otro => panic!("{otro:?}"),
+    };
+    esperar_fichero(&marca).await;
+    quitar_modo(banco.escenario.rutas(), banco.agente.modo_id);
+    let inicio = Instant::now();
+    banco
+        .escenario
+        .enviar(&MensajeCliente::ModosCambiados)
+        .await;
+    let fila = hasta_la_fila(&mut banco, "uptime", "código sin_permiso").await;
+    assert!(
+        fila.contains("aprobación no_hace_falta · fallida"),
+        "{fila}"
+    );
+    assert!(
+        inicio.elapsed() < Duration::from_secs(6),
+        "no se cortó, esperó a su final: {:?}",
+        inicio.elapsed()
+    );
+    assert_eq!(
+        esperar_da_error(&mut banco, peticion).await,
+        CodigoError::SinPermiso
+    );
+}
+
+/// R-1: lo aprobado que aún no se ha lanzado (el gancho lo retiene antes) no se
+/// lanza si mientras tanto se quita el modo: la orden no llega al host.
+#[tokio::test]
+async fn lo_aprobado_no_se_lanza_si_antes_de_lanzarlo_se_quita_el_modo() {
+    let mut banco = Banco::nuevo(ModoAgente::ConAprobacion).await;
+    let peticion = banco.pendiente("echo aprobada-sin-lanzar").await;
+    con_gancho(
+        &banco.escenario,
+        GanchoPruebas {
+            tramo: Duration::from_millis(400),
+            retardo: Duration::from_millis(2000),
+            ..GanchoPruebas::default()
+        },
+    );
+    assert_eq!(
+        banco.aprobar(peticion).await.estado,
+        EstadoPeticion::EnCurso
+    );
+    let rutas = banco.escenario.rutas().clone();
+    quitar_modo(&rutas, banco.agente.modo_id);
+    let fila = hasta_la_fila(&mut banco, "aprobada-sin-lanzar", "código sin_permiso").await;
+    assert!(fila.contains("aprobación aprobada · fallida"), "{fila}");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(banco.ejecuciones_con("aprobada-sin-lanzar"), 0);
+    assert_eq!(
+        esperar_da_error(&mut banco, peticion).await,
+        CodigoError::SinPermiso
+    );
+}
+
+/// R-1: lo aprobado por la persona que ya corre en el host termina con su plazo
+/// (como se decidió para la vía libre), también con `ModosCambiados`, pero su
+/// salida no se entrega mientras el host no esté cubierto.
+#[tokio::test]
+async fn lo_aprobado_que_ya_corre_termina_pero_su_salida_no_se_entrega_sin_cobertura() {
+    let mut banco = Banco::nuevo(ModoAgente::ConAprobacion).await;
+    let peticion = banco.pendiente("sleep 2; echo aprobada-$((20+22))").await;
+    assert_eq!(
+        banco.aprobar(peticion).await.estado,
+        EstadoPeticion::EnCurso
+    );
+    let fin = Instant::now() + Duration::from_secs(10);
+    while banco.ejecuciones_con("aprobada-") == 0 {
+        assert!(Instant::now() < fin, "la orden aprobada no llegó al host");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let rutas = banco.escenario.rutas().clone();
+    poner_etiqueta(&rutas, banco.escenario.hosts[0], "sin-agentes");
+    banco
+        .escenario
+        .enviar(&MensajeCliente::ModosCambiados)
+        .await;
+    // Termina con su plazo: hecha, con su código.
+    let fila = hasta_la_fila(&mut banco, "aprobada-", "hecha · código 0").await;
+    assert!(fila.contains("aprobación aprobada"), "{fila}");
+    // Pero el agente no recibe la salida: el host ya no se ve.
+    assert_eq!(
+        esperar_da_error(&mut banco, peticion).await,
+        CodigoError::HostNoDisponible
+    );
+}
+
+/// R-1, lo que no trae nada del host: la `X` (`magi agentes cortar`) quita
+/// también los modos, y aun así `esperar` de lo cortado contesta `cortada` (lo
+/// que decidió la persona, con su texto), no `sin_permiso`: solo se retiene lo
+/// que salió del host. Lo mismo con una rechazada.
+#[tokio::test]
+async fn sin_modos_esperar_sigue_dando_los_desenlaces_que_no_traen_nada_del_host() {
+    let mut banco = Banco::nuevo(ModoAgente::ConAprobacion).await;
+    let rechazada = banco.pendiente("echo rechazame").await;
+    let resolucion = banco
+        .resolver(rechazada, DecisionAgente::Rechazar, None, None, None)
+        .await;
+    assert_eq!(resolucion.estado, EstadoPeticion::Rechazada);
+    let cortada = banco.pendiente("echo cortame").await;
+    banco.lista_con(1).await;
+    quitar_modo(banco.escenario.rutas(), banco.agente.modo_id);
+    assert_eq!(banco.cortar().await, (1, 0));
+    for (peticion, estado, codigo) in [
+        (cortada, EstadoPeticion::Cortada, "cortada"),
+        (rechazada, EstadoPeticion::Rechazada, "rechazada"),
+    ] {
+        let id = banco.siguiente_id();
+        match banco.puerta.pedir(esperar_peticion(id, peticion)).await {
+            MensajePuertaServidor::Resultado {
+                estado: llegado,
+                datos,
+                ..
+            } => {
+                assert_eq!(llegado, estado);
+                assert_eq!(datos["codigo"], codigo);
+            }
+            otro => panic!("{otro:?}"),
+        }
+    }
+    // Lo que sí trataría con el host ya no: sin_permiso.
+    let id = banco.siguiente_id();
+    match banco.puerta.pedir(libre(id, "prueba-1", "echo otra")).await {
+        MensajePuertaServidor::Error { codigo, .. } => {
+            assert_eq!(codigo, CodigoError::SinPermiso);
+        }
+        otro => panic!("{otro:?}"),
+    }
 }

@@ -135,7 +135,6 @@ pub struct DetallePeticionAgente {
     pub ruta: Option<String>,
     /// `leer_fichero`: la ruta real que se leerá, si es otra que `ruta` (un
     /// enlace): se enseña dentro de lo que se aprueba.
-    // CONTRATO-S1-CORRECCIONES: lo rellena puerta_sftp y lo pinta la aprobación.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ruta_real: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

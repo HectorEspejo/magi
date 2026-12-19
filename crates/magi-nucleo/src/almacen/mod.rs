@@ -432,8 +432,8 @@ impl Almacen {
         )
     }
 
-    /// Renueva un modo desde ahora (también uno caducado): `false` si está
-    /// quitado.
+    /// Renueva un modo desde ahora (también uno caducado, salvo una vía libre):
+    /// `false` si está quitado o si es una vía libre que ya caducó.
     pub fn renovar_modo_agentes(&self, id: i64, duracion_min: u32) -> Result<bool> {
         agentes::renovar_modo(
             &self.conexion,
@@ -455,7 +455,7 @@ impl Almacen {
     }
 
     /// Corta todos los modos vigentes (`X` o `magi agentes cortar`) y dice
-    /// cuántos quitó y cuántos de ellos eran vías libres.
+    /// cuántos quitó, cuántos de ellos eran vías libres y cuáles.
     pub fn cortar_modos_agentes(&self) -> Result<agentes::CorteModos> {
         agentes::cortar_modos(&self.conexion, &crate::modelo::fecha_ahora())
     }
