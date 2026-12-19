@@ -58,6 +58,14 @@ visible: lo que se protege desde ahora es lo que entra. Antes de etiquetar:
    exactos. La decisión de rotar el secreto es suya (el historial no se
    reescribe, D391).
 
+   Publicación de la 1.7.0 (19 de diciembre de 2026, 214 commits): 17
+   hallazgos, los 14 de antes y 3 nuevos que no son claves, revisados con el
+   desarrollador. Son una cadena de prueba `Authorization: Bearer …` en
+   `src/agentes/foto.rs` (commit `4cebdc45b`), la expresión regular que tapa los
+   bloques `BEGIN PGP PRIVATE KEY BLOCK` en `src/agentes/tapar.rs` (`edf978ae1`)
+   y una prueba de estrés del tapado que repite la cabecera `BEGIN PRIVATE KEY`
+   sin cuerpo (`bca49cb9e`).
+
    Nota: no uses `--no-git` para esta comprobación; sin git, gitleaks escanea
    el árbol de trabajo (incluido `target/`) y da falsos positivos con claves
    embebidas en artefactos de compilación de dependencias.
