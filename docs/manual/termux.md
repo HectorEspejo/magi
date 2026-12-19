@@ -20,15 +20,15 @@ Descarga de [la release](https://github.com/HectorEspejo/magi/releases) el `.deb
 otra arquitectura):
 
 ```sh
-curl -LO https://github.com/HectorEspejo/magi/releases/download/v1.6.1/magi-ssh_1.6.1_aarch64.deb
-curl -LO https://github.com/HectorEspejo/magi/releases/download/v1.6.1/magi-ssh_1.6.1_aarch64.deb.sha256
-sha256sum -c magi-ssh_1.6.1_aarch64.deb.sha256
-apt install ./magi-ssh_1.6.1_aarch64.deb
+curl -LO https://github.com/HectorEspejo/magi/releases/download/v1.7.0/magi-ssh_1.7.0_aarch64.deb
+curl -LO https://github.com/HectorEspejo/magi/releases/download/v1.7.0/magi-ssh_1.7.0_aarch64.deb.sha256
+sha256sum -c magi-ssh_1.7.0_aarch64.deb.sha256
+apt install ./magi-ssh_1.7.0_aarch64.deb
 magi --version
 ```
 
 Con `pkg install gh` puedes comprobar además la procedencia, como en el
-escritorio: `gh attestation verify magi-ssh_1.6.1_aarch64.deb --repo HectorEspejo/magi`.
+escritorio: `gh attestation verify magi-ssh_1.7.0_aarch64.deb --repo HectorEspejo/magi`.
 Si MAGI está en [TUR](https://github.com/termux-user-repository/tur) (la receta
 vive en [`packaging/termux/`](../../packaging/termux/)), se instala y se actualiza con
 `pkg`:

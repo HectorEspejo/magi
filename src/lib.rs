@@ -40,7 +40,7 @@ pub const COMMIT: &str = match option_env!("MAGI_COMMIT") {
 
 /// Fecha de la versión 1.7.0 (Fase 18). Fija la cabecera de la página man: la
 /// generación de recursos no puede cambiar en cada compilación.
-pub const FECHA_DE_VERSION: &str = "2026-12-06";
+pub const FECHA_DE_VERSION: &str = "2026-12-19";
 
 /// Versión larga como la imprime magi --version: versión, protocolo y commit.
 /// Se calcula una sola vez y se devuelve como cadena estática porque clap la

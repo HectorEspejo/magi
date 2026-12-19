@@ -7,7 +7,7 @@ política completa está en [`docs/publicar.md`](docs/publicar.md).
 
 ## [Sin publicar]
 
-## [1.7.0] - 2026-12-06
+## [1.7.0] - 2026-12-19
 
 **Resumen.** Los agentes de IA (Claude Code u otros) usan tus hosts sin ver nunca una clave ni una contraseña: `magi mcp` y `magi agente`, con tres modos que caducan (*mirar*, *con aprobación* y una vía libre con plazo), una sola clave por equipo y aprobaciones en MAGI, también desde la pestaña del host (`^] k`). MAGI tiene además web propia, magi.erratia.com.
 
