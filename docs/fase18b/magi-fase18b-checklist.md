@@ -32,7 +32,7 @@
 - [x] Preparar la vía libre (`agentes.sh preparar_libre`, 16 hosts a la vez, 10 s por host y 32 por apertura) sin cambiar nada: root, grupos que equivalen a root (`docker`, `lxd`, `incus`, `libvirt` y `disk`), bloqueo posible (`setpriv` o `python3`), sudo sin contraseña y si se puede tomar la foto
 - [x] PREPARADO en el diálogo: cada host con su clase (bien, amarillo, rojo, sin respuesta o con verificaciones), los rojos sin marcar y la frase de lo que significa; `Ctrl+K` abre la vía libre en los marcados, con lo preparado hace menos de 10 min
   - AC: Dado app-01 con su usuario en el grupo `docker`, cuando se prepara, entonces sale en rojo, sin marcar, con «grupo docker: con vía libre puede ser root»
-- [ ] Un host rojo sin marcar, o uno preparado tarde que sale en rojo, queda suspendido (*con aprobación*) hasta que alguien lo acepta en la vista o en el panel, viendo su aviso (`a` y `Ctrl+K`)
+- [x] Un host rojo sin marcar, o uno preparado tarde que sale en rojo, queda suspendido (*con aprobación*) hasta que alguien lo acepta en la vista o en el panel, viendo su aviso (`a` y `Ctrl+K`)
   - AC: Dado web-05, que entra en un grupo con vía libre y sale en rojo al prepararse, cuando el agente pide una orden libre, entonces queda pendiente y la barra dice «vía libre suspendida»
 - [x] La vía libre no se abre en hosts con verificaciones previas: en un destino de grupo o etiqueta, esos hosts quedan *con aprobación* durante la misma ventana, y el diálogo los nombra
   - AC: Dada vía libre en el grupo «produccion», con db-02 con verificaciones previas, cuando el agente pide reiniciar nginx en db-02, entonces delibera
@@ -43,7 +43,7 @@
 - [x] Un snippet cuyo comando lleva `sudo`, `su`, `doas` o `pkexec` cuenta como sudo con vía libre; los demás corren con el bloqueo
 - [x] La vía libre no cambia lo de siempre: `sin-agentes` la gana, `escribir_fichero` nunca escribe rutas protegidas, todo lo que vuelve pasa por el tapado y las marcas, y REGISTRO anota cada acción con su modo
 - [x] Aviso en la barra cuando a una vía libre le quedan `aviso_libre_min` minutos (5 por defecto), y renovarla antes de que caduque conserva su foto, sus recuentos y su sudo
-- [ ] Terminar la vía libre antes de tiempo (`t` en el panel, `x` en la vista), con la lista de hosts a los que afecta; `X` la corta con todo lo demás
+- [x] Terminar la vía libre antes de tiempo (`t` en el panel, `x` en la vista), con la lista de hosts a los que afecta; `X` la corta con todo lo demás
 
 ## sudo con vía libre
 - [x] Con vía libre, lo que va con sudo por MAGI (`ejecutar` con `sudo`, una escritura o una acción que lo necesitan, y los snippets con sudo) pide permiso la primera vez en cada host, aunque haya NOPASSWD
@@ -63,30 +63,30 @@
 - [x] Al acabar la vía libre, foto de después en cada host con actividad, y los procesos del usuario que siguen vivos y empezaron dentro, con sus argumentos tapados
   - AC: Dada una vía libre en la que el agente dejó `nohup sleep 999 &`, cuando acaba, entonces el resumen lista ese proceso
 - [x] Resumen FIN DE LA VÍA LIBRE por host: órdenes, escrituras con sus rutas, acciones, snippets, sudo, cambios de la foto y procesos que siguen; en rojo si algo cambió o sigue vivo
-- [ ] El resumen se apila fuera de la Sesión y, en la Sesión, sale como aviso en la barra y en el panel; si no hay ventanas, espera a la primera que se conecte, y siempre queda en REGISTRO (`agente_libre_cerrado`)
+- [x] El resumen se apila fuera de la Sesión y, en la Sesión, sale como aviso en la barra y en el panel; si no hay ventanas, espera a la primera que se conecte, y siempre queda en REGISTRO (`agente_libre_cerrado`)
 - [x] `↵` sobre una ruta del resumen abre Archivos en su carpeta; un host sin respuesta se reintenta al minuto y después queda «sin comprobar», con `r` para reintentar
 - [x] Si el servidor no estaba cuando acabó una vía libre, la cierra al arrancar con la foto de antes de la carpeta de estado; una vía libre con actividad mantiene vivo el servidor hasta cerrarse
   - AC: Dada una vía libre con actividad y el servidor parado antes de que caduque, cuando MAGI arranca después, entonces el resumen llega con la comparación hecha
 
 ## Panel de agentes en la pestaña
-- [ ] Aviso en la barra de la Sesión cuando hay una petición del host del panel enfocado (o de otro panel visible): «⚠ claude pide sudo en web-01 · ^] k», solo con el agente, el host y la clase de petición
-- [ ] `prefijo k` abre, encima del terminal, el panel de agentes del host: modo y lo que queda, sudo de la vía libre, peticiones y lo último que hizo el agente; nunca se abre solo
+- [x] Aviso en la barra de la Sesión cuando hay una petición del host del panel enfocado (o de otro panel visible): «⚠ claude pide sudo en web-01 · ^] k», solo con el agente, el host y la clase de petición
+- [x] `prefijo k` abre, encima del terminal, el panel de agentes del host: modo y lo que queda, sudo de la vía libre, peticiones y lo último que hizo el agente; nunca se abre solo
   - AC: Dada una petición que llega mientras se escribe en la pestaña, cuando llega, entonces todas las teclas siguen yendo al host hasta pulsar `prefijo k`
-- [ ] La petición elegida se ve entera en el panel (orden, diff con desplazamiento, ruta o acción), con la contraseña de sudo si hace falta y, con vía libre, las dos opciones; `Ctrl+K` aprueba lo visto entero y `x` rechaza con motivo
-- [ ] El panel y la vista Agentes resuelven la misma cola: lo resuelto en un sitio desaparece del otro, y el segundo ve «ya resuelta»
-- [ ] `m` en el panel cambia el modo de ese host (mirar, con aprobación, libre 15 min, 1 h o 4 h, o quitar el suyo); si lo cubre también un grupo o una etiqueta, lo dice y eso se cambia en la vista
-- [ ] Desde el panel, `t` termina la vía libre del host, `s` olvida su sudo y `a` acepta un host suspendido
-- [ ] El panel no se cierra solo: si la petición deja de estar pendiente con la contraseña o el motivo a medias, queda «YA NO PENDIENTE» y, al cerrarlo, ni lo escrito ni la tecla de cierre llegan al terminal
+- [x] La petición elegida se ve entera en el panel (orden, diff con desplazamiento, ruta o acción), con la contraseña de sudo si hace falta y, con vía libre, las dos opciones; `Ctrl+K` aprueba lo visto entero y `x` rechaza con motivo
+- [x] El panel y la vista Agentes resuelven la misma cola: lo resuelto en un sitio desaparece del otro, y el segundo ve «ya resuelta»
+- [x] `m` en el panel cambia el modo de ese host (mirar, con aprobación, libre 15 min, 1 h o 4 h, o quitar el suyo); si lo cubre también un grupo o una etiqueta, lo dice y eso se cambia en la vista
+- [x] Desde el panel, `t` termina la vía libre del host, `s` olvida su sudo y `a` acepta un host suspendido
+- [x] El panel no se cierra solo: si la petición deja de estar pendiente con la contraseña o el motivo a medias, queda «YA NO PENDIENTE» y, al cerrarlo, ni lo escrito ni la tecla de cierre llegan al terminal
   - AC: Dada la contraseña a medias en el panel, cuando el agente cancela la petición, entonces el panel sigue abierto en rojo y, tras `Esc`, la pestaña no recibe ningún carácter
-- [ ] En una pestaña de escritorio remoto, `prefijo k` dice que los escritorios no tienen agentes
+- [x] En una pestaña de escritorio remoto, `prefijo k` dice que los escritorios no tienen agentes
 
 ## Vista Agentes, barra y ayuda
 - [x] Vista Agentes con PETICIONES, MODOS (las vías libres en rojo, con su sudo), CONECTADOS (nombre, cliente, desde cuándo y última llamada) y ACTIVIDAD (lo de la vía libre marcado «libre»)
 - [x] `c` abre CONFIGURAR UN AGENTE (Claude Code u otro cliente MCP, con su nombre) y copia su bloque; sin clave, la crea; `R` la rehace con confirmación
 - [x] Indicador rojo `LIBRE 42m` a la derecha de la barra en todas las vistas mientras haya vía libre (la que antes acaba) y, si no hay nada más urgente, la línea «LIBRE · web-01, db-01 · claude · quedan 42 min»
-- [ ] Desde la Sesión, los avisos de agentes dicen la tecla que funciona ahí: `^] k` para el host de la pestaña y `^] a` para los demás
-- [ ] La ayuda (`?`) y la paleta (`Ctrl+P`) incluyen `prefijo k`, configurar un agente, dar un modo y terminar la vía libre
-- [ ] Glifo, color y ASCII para lo nuevo (T5), con `LIBRE` siempre como texto, y modo estrecho del panel y de los diálogos
+- [x] Desde la Sesión, los avisos de agentes dicen la tecla que funciona ahí: `^] k` para el host de la pestaña y `^] a` para los demás
+- [x] La ayuda (`?`) y la paleta (`Ctrl+P`) incluyen `prefijo k`, configurar un agente, dar un modo y terminar la vía libre
+- [x] Glifo, color y ASCII para lo nuevo (T5), con `LIBRE` siempre como texto, y modo estrecho del panel y de los diálogos
 
 ## Registro
 - [x] REGISTRO del cliente: `clave_agentes_creada`, `clave_agentes_cambiada`, `modo_agentes_dado`, `modo_agentes_renovado` y `modo_agentes_quitado`, en lugar de los de fichas y permisos
@@ -121,12 +121,12 @@
 
 ## Calidad, pruebas y publicación
 - [x] Pruebas de integración con el servidor SSH de prueba (`agentes_modos` y `agentes_libre`): modos y destinos, «todos», las cinco clases al preparar, bloqueo con `setpriv`, con `python3` y sin él, NOPASSWD bloqueado, sudo por host con sus dos opciones, arranque cambiado, foto con procesos, cierre tras reiniciar el servidor y `X`
-- [ ] Pruebas de interfaz e instantáneas (40×12, 80×24 y 200×60) del panel, la vista, el diálogo de modo con PREPARADO, el de configurar y el resumen, y una prueba de que ninguna tecla se cuela entre el panel y el terminal (`agentes_panel_ui`)
+- [x] Pruebas de interfaz e instantáneas (40×12, 80×24 y 200×60) del panel, la vista, el diálogo de modo con PREPARADO, el de configurar y el resumen, y una prueba de que ninguna tecla se cuela entre el panel y el terminal (`agentes_panel_ui`)
 - [x] `agentes_e2e` con un cliente MCP de prueba: clave del fichero, nombre declarado, un modo, una orden libre y una con sudo hasta que acabe la ventana
 - [x] `agentes.sh` con `preparar_libre`, `foto` y `ejecutar_libre` pasa `shellcheck` y `shellcheck -s dash`, y sus pruebas corren con `dash`, `bash` y el `sh` de BusyBox
-- [ ] Manual: `agentes.md` rehecho (modos, una clave, vía libre, sudo, foto y resumen, panel de la pestaña), `atajos.md`, `pestanas-y-terminal.md`, `seguridad.md` (qué protege la vía libre y qué no) y `estado.md`
-- [ ] CHANGELOG `[1.7.0]` con la 18b y su resumen en inglés, y el README si cambia lo que cuenta de los agentes
-- [ ] Revisión adversarial de cierre de la 18b con su informe (`docs/fase18b/magi-fase18b-revision-adversarial.md`), centrada en la vía libre, el bloqueo de sudo, la contraseña y el panel de la pestaña
+- [x] Manual: `agentes.md` rehecho (modos, una clave, vía libre, sudo, foto y resumen, panel de la pestaña), `atajos.md`, `pestanas-y-terminal.md`, `seguridad.md` (qué protege la vía libre y qué no) y `estado.md`
+- [x] CHANGELOG `[1.7.0]` con la 18b y su resumen en inglés, y el README si cambia lo que cuenta de los agentes
+- [x] Revisión adversarial de cierre de la 18b con su informe (`docs/fase18b/magi-fase18b-revision-adversarial.md`), centrada en la vía libre, el bloqueo de sudo, la contraseña y el panel de la pestaña
 
 ## Pasos del desarrollador
 - [ ] Guion de validación de la 18b con Claude Code real en Linux (los 16 pasos del informe, §11), que sustituye al de la F18
@@ -134,6 +134,6 @@
 
 ---
 
-**Progreso Fase 18b:** 62 / 82 funcionalidades
+**Progreso Fase 18b:** 80 / 82 funcionalidades
 
-**Total MAGI (Fases 1-18, 9b, 9c y 18b):** 1599 / 1708 funcionalidades
+**Total MAGI (Fases 1-18, 9b, 9c y 18b):** 1617 / 1708 funcionalidades

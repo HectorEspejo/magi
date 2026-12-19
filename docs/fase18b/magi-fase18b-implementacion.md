@@ -1,7 +1,7 @@
 # MAGI - Fase 18b: Agentes, Segunda Vuelta - Informe de implementación
 
 > Documento vivo: se actualiza en cada sesión, nunca se regenera desde cero.
-> **Estado al 19 de diciembre de 2026: sprints 0 (el cierre de la F18), 1 (modos y una clave) y 2 (vía libre) hechos, con su revisión adversarial y sus correcciones; el Sprint 3 (la pestaña y el cierre), sin empezar.** Checklist de la 18b: 62 / 82 (el cierre cuenta en el de la F18, que queda en 105 / 106).
+> **Estado al 19 de diciembre de 2026: la fase está hecha — sprints 0 (el cierre de la F18), 1 (modos y una clave), 2 (vía libre) y 3 (la pestaña y el cierre), con la revisión adversarial de cierre y sus correcciones.** Checklist de la 18b: 80 / 82; faltan los dos pasos del desarrollador (el guion con Claude Code real y publicar la 1.7.0). El cierre de la F18 cuenta en su checklist, que queda en 105 / 106.
 
 ## 1. Resumen de lo implementado
 
@@ -117,6 +117,59 @@ Commits de las correcciones: contrato `030c622`, primera oleada `9beb844` (suite
 
 **Incidente durante las correcciones:** una versión intermedia de una prueba (`agentes_peticiones::la_contrasena_de_sudo_llega_solo_en_la_resolucion_y_no_queda_en_ningun_sitio`) llamó dos veces al sudo real del equipo de desarrollo con su contraseña de relleno, que sudo rechazó. La causa: la aprobación probaba la contraseña aunque el plan no usara sudo, y ese banco no tenía dobles. Se corrigió de dos maneras: la contraseña solo se prueba si el plan usa sudo, y la prueba lleva una trampa `sudo` delante de `RUTA_SISTEMA` que falla si algún sudo recibe algo.
 
+### Sprint 3 — La pestaña y el cierre (19 dic 2026)
+
+Contrato `c8561b3`, ola 1 `1834f1e` (lógica, pintado, barras, ayuda y paleta), ola 2 `931f8e0` (pruebas de interfaz, instantáneas, manual y CHANGELOG), revisión adversarial de cierre, contrato de sus correcciones `3ced30d` y correcciones `f9472c1`.
+
+- **El panel de agentes de la pestaña** (`prefijo k`, también desde la paleta), en `src/app/agentes_panel.rs` y `src/ui/agentes_panel.rs`:
+  - Es un `Dialogo::PanelAgentes`: coge todas las teclas y el pegado antes que el remoto y se pinta encima. Lleva fijado el host del panel enfocado o el del aviso.
+  - **Cabecera:** el modo del host y lo que queda, por qué destino, y el sudo y el estado de su vía libre.
+  - **Cuerpo:** PENDIENTE con la petición elegida entera, FIN DE LA VÍA LIBRE de ese host si espera, y ÚLTIMO.
+  - **La elegida** es la misma `DialogoAprobacion` de la vista (sitios `PanelArriba` y `PanelPila`). Hereda la medida de «visto entero» por columnas, la contraseña en `Zeroizing`, las dos opciones de sudo, `aviso_n`, los procesos vivos, «YA NO PENDIENTE» y «EL ARRANQUE CAMBIÓ».
+  - **Teclas:** `↑↓`, `PgUp`, `PgDn`, `Inicio`, `Fin`, `Ctrl+K`, `x` con motivo, `m` (MODO PARA AGENTES con el host como destino fijo y su PREPARADO), `t`, `s`, `a` (ACEPTAR LA VÍA LIBRE de ese host), `↵` y `r`. Lo cierran `Esc`, `q` y `prefijo k`.
+  - No se abre ni se cierra solo, y ninguna tecla, pegado ni clic llega al terminal mientras está abierto.
+  - En una pestaña de escritorio dice que los escritorios no tienen agentes.
+  - Con menos de 60 columnas enseña un bloque cada vez. Tiene glifos y ASCII.
+- **Barra de la Sesión:**
+  - «⚠ claude pide sudo en web-01 · ^] k» para el host del panel enfocado o de otro panel visible («(otro panel)»), con la clase de petición y nunca la orden ni la ruta;
+  - «^] a» para los demás;
+  - el resumen FIN y la vía suspendida, con «^] k» para el host de la pestaña (D-54 queda resuelto);
+  - la barra del prefijo gana «k agentes».
+- **Ayuda y paleta:** `prefijo k`, configurar un agente, dar un modo y terminar la vía libre.
+- **El ratón** ya no llega al remoto con un diálogo o el panel abiertos. Era un fallo de antes de la fase, ligado a T164.
+- **Pruebas:**
+  - `tests/agentes_panel_ui.rs` (33 de punta a punta, con el bucle real) cubre:
+    - que ninguna tecla, pegado ni clic se cuela;
+    - la contraseña a medias con «YA NO PENDIENTE» y `Esc`;
+    - la misma cola que la vista;
+    - `Ctrl+K` con lo visto entero y `aviso_n`;
+    - `m`, `t`, `s`, `a` y el FIN en el panel;
+    - la barra, el escritorio, la paleta y la deliberación.
+  - `tests/redimensionado/vistas_u.rs` tiene 27 instantáneas del panel y de MODO con destino fijo y PREPARADO, a 40×12, 80×24 y 200×60, en estrecho y en ASCII.
+- **Documentación:**
+  - `docs/manual/agentes.md` rehecho para la 18b;
+  - `atajos.md`, `pestanas-y-terminal.md`, `seguridad.md` (con «Qué protege la vía libre y qué no»), `estado.md`, `servicios.md`, `snippets-y-deliberacion.md`, `servidor-de-sesiones.md`, `primeros-pasos.md` y el índice, al día;
+  - el CHANGELOG `[1.7.0]` ya incluye la 18b y reescribe las entradas de la F18 que ya no valen;
+  - los dos README.
+- **Arreglos tras la ola 2:**
+  - la elegida obsoleta que se suelta con `↵` arma la guarda;
+  - el modo del host cabe en el título a 40 columnas;
+  - «1 marcado».
+- **CI de los sprints anteriores:** la de `ed5668a` dio en verde los ocho checks obligatorios. Destapó que el bash 3.2 de macOS no entendía el script (D-76).
+
+**Revisión adversarial de cierre** (informe aparte: `docs/fase18b/magi-fase18b-revision-adversarial.md`). Cuatro revisores (servidor, vía libre, cliente y remoto) y un verificador por cada hallazgo alto o medio dieron 23 hallazgos.
+
+- **Altos (5):**
+  - el NOPASSWD acotado que no se veía (L1);
+  - la foto que no miraba detrás de los enlaces (R1);
+  - `~/.bashrc.d` y las funciones heredadas que cazan la contraseña (R2);
+  - lo tecleado sin campo de contraseña, que caía en los atajos del panel o en el motivo que llega al agente (C-1, C-2).
+- **Medios (8)** y **bajos (10).**
+
+Se corrigieron todos menos tres bajos (ptrace, «y N más» y uno que no hacía falta), cada uno con su regresión. Las decisiones que cambian el informe de la fase van en D-88 a D-98.
+
+Suite completa tras las correcciones (`TZ=UTC cargo test --workspace --locked --no-fail-fast`, con `MAGI_BUSYBOX`): 134 suites, 6345 pruebas en verde y 8 ignoradas.
+
 ## 2. Desviaciones respecto a la especificación
 
 Del Sprint 0: D-72 a D-83 del informe de implementación de la F18.
@@ -207,6 +260,34 @@ Del Sprint 0: D-72 a D-83 del informe de implementación de la F18.
 | D-75 | **Pruebas de la segunda oleada:** <ul><li>gancho `puerta_libre::fijar_procesos_de_pruebas`, que solo actúa en depuración (como D-37). En las pruebas el «host» es la propia máquina, así que la vía libre cuenta solo los procesos con `MAGI_PRUEBAS_HOST=<valor>` en su entorno, los que lanza el servidor SSH de prueba de cada banco;</li><li>el tramo de `agentes_e2e::l_con_via_libre_una_orden_libre_corre_ya_y_sudo_hasta_que_acabe_la_ventana_no_vuelve_a_preguntar` pasa de 1,5 s a 6 s, porque con «hasta que acabe la ventana» la comparación con los procesos corre dentro del tramo de la llamada (en producción, 50 s);</li><li>PREPARADO, en `vistas_r`, gana un sexto host (`app-02`, amarillo) para seguir enseñando las cinco clases ahora que el de `python3` con NOPASSWD sale rojo.</li></ul> | Sin el gancho, las pruebas con contraseña darían avisos al azar con lo que corra en la máquina. |
 | D-76 | **`agentes.sh` y el bash 3.2 de macOS:** dentro de `$( … )`, los `case` llevan los patrones con su `(` delante (`(gnu) …`). La CI de macOS lo destapó: el bash 3.2 toma el `)` de un patrón por el cierre de la sustitución y no entiende el script entero, así que fallaba toda suborden. Corregido en `ed5668a`. | Un host macOS con `/bin/sh` de serie no podía usar ninguna suborden de `agentes.sh` desde el Sprint 2. |
 
+
+### Sprint 3
+
+| # | Qué | Por qué |
+|---|---|---|
+| D-77 | **Un solo cursor en el panel:** recorre PENDIENTE, FIN y ÚLTIMO. `↑↓` eligen fila; `PgUp`, `PgDn`, `Inicio` y `Fin` desplazan la orden o el diff de la elegida (sin elegida, mueven por páginas). En estrecho se ve el bloque del cursor. En el panel, el aviso «baja hasta el final» dice `PgDn`, también en el borde. `⇥` no cambia de bloque: en la elegida mueve el foco de la contraseña. | El diálogo de la vista usa `↑↓` para desplazar; en el panel hacen falta para elegir. |
+| D-78 | **La elegida que se va no deja paso a la siguiente:** si desaparece sin que la persona lo pida, el panel no carga la siguiente sola y arma su guarda. Tras una resolución propia tampoco la carga, pero sin guarda, para no tragarse el `Esc` de después. Con `cargar_al_elegir`, carga la petición donde cae el cursor cuando llega otra lista (abierto sin peticiones y llega una). | Un segundo `Ctrl+K` no puede caer en una petición que no se ha visto. |
+| D-79 | **`m` en el panel** abre MODO PARA AGENTES con el host como destino fijo (no se edita; dice si lo cubre también un grupo o una etiqueta, que se cambian en la vista). Dar un modo es dar el nuevo y quitar después los propios del host (los modos cuyo único destino es ese host), con un solo `ModosCambiados`. Un modo con varios destinos se trata como uno de grupo. `x` dentro del diálogo quita el suyo sin dar otro. **Decisión del orquestador:** *libre* sobre la vía libre propia vigente la **renueva** (como `r` en la vista: conserva foto, recuentos y sudo), sin preparar. | El checklist pide «quitar el suyo» y no decía qué pasa con los de grupo. Renovar evita cerrar una vía y abrir otra con foto nueva. |
+| D-80 | **Lo que se abre desde el panel:** <ul><li>`a` abre ACEPTAR LA VÍA LIBRE (D-42) de ese host, encima del panel; `m` y LO QUE VIO EL AGENTE, también encima;</li><li>`↵` en una ruta de FIN cierra el panel y abre Archivos en su carpeta (el resumen no sale encima de Archivos);</li><li>`↵` en ÚLTIMO enseña lo que vio el agente;</li><li>una `SalidaAgente` que llega con la Sesión a la vista y sin panel no se abre encima del terminal: lo dice la barra (T164);</li><li>ÚLTIMO filtra la actividad por el nombre del host, porque `InfoActividadAgente` no lleva su id.</li></ul> | El informe no decía dónde se abren. |
+| D-81 | **La deliberación MAGI que sale del panel** aparca el panel mientras dura: `procesar_tecla` atiende el diálogo antes que la deliberación, y el panel la taparía. Al aprobar, vuelve con la petición «aprobando…»; al cancelar, en el mismo paso. Mientras está aparcado, ni el pegado ni el ratón llegan al remoto. | §4.4 dice «la deliberación MAGI encima del panel»; así es como se consigue. |
+| D-82 | **Barra de la Sesión:** <ul><li>«^] k» sale solo cuando `prefijo k` abre el panel de ese host: el del panel enfocado o el de una petición de otro panel visible, que se dice con «(otro panel)»;</li><li>para un resumen o una vía suspendida de otro panel visible, y en una pestaña de escritorio, sale «^] a»;</li><li>con «^] k», el aviso de que la vía libre acaba pierde «y r la renueva», porque el panel no tiene `r`;</li><li>sin peticiones, «vía libre suspendida en web-05 · ^] k» sustituye a la línea LIBRE, y con una petición pendiente la variante larga añade «· vía libre suspendida»;</li><li>con el panel abierto encima de su host, la barra sigue diciendo «^] k», que lo cierra;</li><li>a 200 columnas, «k agentes» entra en la barra del prefijo y sale «r reconectar».</li></ul> | Ítem 87: «la tecla que funciona ahí». |
+| D-83 | **Paleta:** la entrada del panel se ofrece desde cualquier vista mientras el panel enfocado de la Sesión tenga una pestaña de terminal, y va a la Sesión antes de abrirlo. «terminar la vía libre · <destinos>» lee los modos del almacén. | La paleta nunca se abre en la Sesión (`Ctrl+P` va al remoto). |
+| D-84 | **Un resumen FIN visto en el panel cuenta como visto** y no vuelve a salir fuera de la Sesión (sigue en REGISTRO). Solo cuenta si sus filas se pintaron todas, aunque sea en varios pintados (D-98). | Decisión del orquestador: lo visto ya se vio. |
+| D-85 | **Manual y CHANGELOG:** <ul><li>`seguridad.md` no sigue el consejo de §7.13 («mejor NOPASSWD acotado»): desde D-32 y D-88, un NOPASSWD, aunque sea acotado, pone el host en rojo para la vía libre;</li><li>la sección `[1.7.0]` reescribe las entradas de la F18 que ya no valen (fichas, permisos, niveles, `D`, protocolo 11);</li><li>`agentes.md` no escribe la ruta de macOS con el nombre heredado: remite a `magi agentes` y `magi diagnostico`.</li></ul> | Lo que la 1.7.0 ya no trae no debe salir en sus notas. |
+| D-86 | **`magi diagnostico` con una base anterior a la 13** dice «de un MAGI anterior: la migrará al abrirse», sin nombrar la fase. | Lo veía también quien viene de la 1.6.1, que nunca tuvo la F18. |
+| D-87 | **Glifos del panel:** la línea de teclas usa un ajuste propio por prioridad (el panel no tiene «? más») y, en estrecho, llega a «^K · x · m · t · Esc». En ÚLTIMO, `✓` pasa a `ok` en ASCII, como en PREPARADO. `glifo_de_estado` y `palabra_de_estado` son una sola versión, en `ui/agentes.rs`. | T5 y T45. |
+| D-88 | **Revisión de cierre, L1: sudo «parcial».** Si `sudo -n -- true` pide contraseña o no deja, `preparar_libre` prueba `sudo -n -l` (con plazo, sin `-S`). Si lista, el host sale **rojo y sin marcar, con bloqueo y sin él**: «sudo sin contraseña para algunas órdenes». Con `listpw=always` no se detecta. | El mismo motivo que D-32: con bloqueo, lo que se deje en el arranque usa esas órdenes sin bloqueo. **Decisión del orquestador, siguiendo la de Hector del 19 dic.** |
+| D-89 | **Revisión de cierre, R1: el destino de los enlaces.** En los grupos A, B y C, un enlace emite además su destino como otra entrada, `<ruta>@destino`: un fichero con tipo, tamaño, fecha y SHA-256; un directorio, del que se baja con los niveles del enlace; uno ilegible, `?`. Cuenta para el cupo de 400. Un nombre real acabado en `@destino` se trata como raro. | Con los dotfiles enlazados, la foto no veía nada (§7.7 no lo decía). |
+| D-90 | **Revisión de cierre, R2:** <ul><li>la línea del exec es `PATH='<sistema>':"$PATH" command sh -c …`;</li><li>los arranques (`ARRANQUE`, `ARRANQUE_CON_ENTRADA` y `servicios.sh`) quitan las funciones importadas cuando el `sh` es bash y hacen `set +xv`;</li><li>el grupo B gana `~/.bashrc.d` (a un nivel), `~/.config/fish/config.fish`, `~/.config/fish/conf.d` y `~/.pam_environment`.</li></ul> `servicios.sh` crece 5 líneas en la línea de órdenes. | Una función `read` o `sh` del arranque cazaba la contraseña (§6 lo dejaba para el analista). |
+| D-91 | **Revisión de cierre, C-1 y C-2: lo que se teclea sin campo de contraseña.** <ul><li>Con la elegida cargando, el panel se traga las teclas de escribir.</li><li>Al llegar una petición sin campo donde escribir (contraseña en memoria, intentos agotados, o tecleada mientras cargaba), se arma la guarda del panel o de la vista. Se renueva con cada tecla que no hace nada.</li><li>`x` solo abre el motivo sin guarda.</li><li>`^] k` cierra el panel siempre, también con la guarda; el `Esc` no se lo traga la guarda de una petición sin campo.</li><li>Tras 1,5 s quietos, la primera letra que sea un atajo actúa.</li><li>Con el foco quitado con `⇥` (hay campo, sin foco), lo tecleado sigue siendo atajos.</li></ul> | El motivo llega al agente: un trozo de la contraseña también. |
+| D-92 | **Revisión de cierre, L2 y L3: la retención de la contraseña (cambia D-59).** Tras un cierre que no sale limpio, la contraseña de sudo sigue retenida para ese host, también en Servicios. No sale limpio con procesos de la vía, «y N más», procesos sin mirar, cambios o grupos sin comprobar en A, B o C, sin foto de antes o «sin comprobar». <ul><li>Dura hasta que una foto rápida con F sale limpia o la persona aprueba con el aviso a la vista.</li><li>Una vía nueva en el host la hereda: no sustituye la base y toma el menor `procesos_desde`.</li><li>La retención se separa de la memoria de `r`: sin caducidad ni tope global. Por host, más de 8 se funden en una sin base.</li><li>Otra conexión (D-61) y «fuera del inventario» retienen con base `None`: la primera contraseña da aviso.</li><li>`MOTIVO_RETENIDA` dice «… (o tuvo una que no acabó limpia) …».</li><li>Lo recuperado al arrancar el servidor retiene desde el arranque (L7).</li><li>Vive en la memoria del servidor: un reinicio la pierde.</li></ul> | Un proceso vivo de la vía podía leer la contraseña después del resumen. |
+| D-93 | **Revisión de cierre, R3 y R4: `RUTA_SISTEMA`.** El orden nuevo es `/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/sbin:/usr/local/bin`, con las carpetas de root de NixOS y Guix al final (`/run/wrappers/bin`, `/run/current-system/sw/bin`, `/run/setuid-programs` y `/run/current-system/profile/bin`). `preparar_libre` emite `escribible <carpeta>` por cada carpeta de la lista que el usuario puede escribir o crear, o cuya carpeta de encima puede escribir (16 como mucho), y el host sale **rojo y sin marcar**. El 78 dice «El host no tiene sudo en las carpetas del sistema». | Cambia la lista de §7.6. En NixOS el sudo de los agentes había dejado de funcionar, y en un Mac Intel con Homebrew un `sudo` de `/usr/local/bin` ganaba al de verdad. |
+| D-94 | **Revisión de cierre, R5: lo programado.** La foto rápida de antes de la contraseña compara A, B y C (`Grupos::ANTES_DE_LA_CLAVE`). C gana `~/.local/share/systemd/user` y `/run/user/<uid>/systemd` (`transient/` y `user/`, con el uid de `id -u`), salvo los `*.scope` transitorios. `MENSAJE_ARRANQUE_CAMBIADO` dice «el arranque del host (o lo programado)». Las pruebas fijan esa raíz con `RAIZ_EJECUCION` (solo en depuración). | Un timer o una línea de crontab lanzaban el ladrón tras el muestreo de procesos. Los `*.scope` agrupan procesos que ya ve F y, con escritorio, cambian a cada momento. |
+| D-95 | **Revisión de cierre, L8: perder el bloqueo suspende el host,** con el motivo, hasta que la persona lo acepte; entonces se prepara otra vez y, si sale amarillo, queda abierto porque lo aceptó. Mientras tanto las lecturas siguen con el último bloqueo conocido y dan 90. Una lectura que da 90 avisa a la vía (L9). El agente recibe «El bloqueo de sudo ya no está disponible en este host: no se ejecutó nada; el host queda suspendido hasta que la persona lo acepte otra vez en MAGI.» (§7.5 citaba «pide a la persona que prepare otra vez la vía libre»). | El agente puede provocar que se pierda el bloqueo. |
+| D-96 | **Revisión de cierre, R6:** las subórdenes con `RUTA_SISTEMA` y la orden libre corren sin `LD_PRELOAD`, `LD_AUDIT`, `LD_LIBRARY_PATH`, `DYLD_*`, `BASH_ENV` ni `ENV`. | Un `LD_PRELOAD` del arranque falseaba el `prctl` de `python3`. |
+| D-97 | **Revisión de cierre, servidor:** <ul><li>«hasta que acabe la ventana» solo guarda el permiso con una contraseña probada (P-1); si la prueba falla por otro motivo, se aprueba solo esa orden y se dice;</li><li>el tope de tres contraseñas por petición lo aplica también el servidor, contando las que rechaza la foto E; la cuarta da «MAGI no manda ninguna más» (P-4);</li><li>una petición *con aprobación* aprobada con la vía libre ya abierta corre por la vía, con bloqueo, foto de antes y en el resumen; un snippet demasiado largo para la vía se deniega (P-2);</li><li>Servicios vuelve a mirar la retención con la conexión tomada (P-3).</li></ul> | Hallazgos P-1 a P-4. |
+| D-98 | **Revisión de cierre, C-3:** cerrar el panel da por visto solo el FIN de un resumen (por `(modo_id, generado)`) cuyas filas se pintaron todas, aunque sea en varios pintados. Un `ResumenLibre` nuevo de ese modo borra lo apuntado. | En estrecho, el FIN se daba por visto sin haberse pintado. |
+
 ## 3. Estructura de archivos creada/modificada
 
 Del Sprint 0: ver el informe de implementación de la F18, §3 («Cierre»).
@@ -228,6 +309,17 @@ Del Sprint 0: ver el informe de implementación de la F18, §3 («Cierre»).
   - **Borradas:** las instantáneas `aprobacion_sudo_comprobada_*`: ya no existe el estado «contraseña comprobada» (D-58).
   - **Modificados:** `crates/magi-nucleo/scripts/{agentes,servicios}.sh`, `crates/magi-nucleo/src/servicios/orden.rs` (`comando_con_ruta`), `crates/magi-nucleo/tests/fijos/servicios/binarios.rs` y `crates/magi-nucleo/tests/servicios_script.rs`; `src/protocolo.rs`; `src/agentes/{foto,peticiones}.rs`; `src/servidor/{mod,puerta_exec,puerta_herramientas,puerta_libre,puerta_peticiones,servicios}.rs`; `src/app.rs`, `src/app/{agentes,agentes/fin_libre,agentes_aprobacion}.rs`; `src/ui/{agentes,agentes/fin_libre,agentes_aprobacion}.rs`; `tests/{agentes_aprobacion_ui,agentes_cli_gestion,agentes_e2e,agentes_e2e/apoyo,agentes_escritura,agentes_exec,agentes_libre,agentes_libre/script,agentes_modos,agentes_peticiones,agentes_servicio,agentes_sftp,agentes_ui,servicios_servidor}.rs`, `tests/redimensionado/{vistas_r,vistas_s}.rs` y las instantáneas de PREPARADO y de la aprobación con sudo.
 
+### Sprint 3
+
+- **Nuevos:** `src/app/agentes_panel.rs` y `src/ui/agentes_panel.rs` (el panel), `tests/agentes_panel_ui.rs`, `tests/redimensionado/vistas_u.rs` con 27 instantáneas `agentes_panel_*`, `tests/agentes_libre/cierre.rs` (las correcciones de la revisión de cierre) y `docs/fase18b/magi-fase18b-revision-adversarial.md`.
+- **Modificados:**
+  - **Interfaz:** `src/app.rs` (la variante `Dialogo::PanelAgentes`, la paleta y el panel que vuelve tras la deliberación), `src/app/{sesion,agentes,agentes_aprobacion}.rs`, `src/app/agentes/{dialogos,fin_libre}.rs` y `src/ui/{mod,dialogos,disposicion,barra,sesion,ayuda,agentes,agentes_aprobacion}.rs`, `src/ui/agentes/{dialogos,fin_libre}.rs`.
+  - **Servidor:** `src/servidor/{puerta_libre,puerta_peticiones,puerta_exec,puerta_herramientas,servicios}.rs`, `src/agentes/foto.rs` y `src/diagnostico.rs`.
+  - **Scripts:** `crates/magi-nucleo/scripts/{agentes,servicios}.sh`, `crates/magi-nucleo/src/servicios/orden.rs` y el `sudo_agentes` falso.
+  - **Pruebas:** `tests/{agentes_aprobacion_ui,agentes_exec,agentes_libre,agentes_ui,diagnostico,redimensionado}.rs`, `tests/agentes_libre/{correcciones,script}.rs` y `tests/redimensionado/{vistas_c,vistas_r}.rs`.
+  - **Documentación:** `docs/manual/{agentes,atajos,pestanas-y-terminal,seguridad,estado,servicios,snippets-y-deliberacion,servidor-de-sesiones,primeros-pasos,README}.md`, `CHANGELOG.md`, `README.md` y `README.en.md`.
+- **Instantáneas que cambian a propósito:** `agentes_barra_sesion_*` y `agentes_barra_resumen_sesion_*` (de «F11» y «^] a» a «^] k»).
+
 ## 4. Decisiones técnicas tomadas durante el desarrollo
 
 - **Método (ultracode):** cada sprint empieza con un contrato compilable (marcas `CONTRATO-S<n>-*` y `LEGADO-S<n>`), sigue con oleadas de 3 o 4 agentes sobre ficheros disjuntos que no hacen commits, y termina con una revisión adversarial de solo lectura (pruebas temporales `tests/zz_rev_*.rs` que se borran, con un `CARGO_TARGET_DIR` aparte para no bloquear otras compilaciones) y una oleada de correcciones con regresión. Yo verifico (`fmt`, `clippy`, `deny`, `shellcheck`, las suites y la completa al cerrar) y hago los commits, sin firma.
@@ -247,6 +339,8 @@ Del Sprint 0: ver el informe de implementación de la F18, §3 («Cierre»).
 - **Sprint 2, vías en memoria:** `Libres` guarda las vías por `modo_id` y cada host en una sola, con su fase (abierta, suspendida, cerrándose, «sin comprobar»). Se concilian contra la base dentro de la relectura de los modos, con la lectura propia de la puerta, y la evaluación de cada petición pregunta a una copia hecha al leer las tablas.
 - **Sprint 2, la foto:** la salida de `agentes.sh foto` se lee como entrada hostil, con topes y un `FIN` obligatorio, y una foto incompleta nunca pasa por vacía. Se compara por ruta y por grupo, y una fecha distinta con el mismo SHA-256 no cuenta. Los argumentos de los procesos se tapan antes de recortar.
 - **Sprint 2, correcciones:** la revisión dio 31 hallazgos y se corrigieron en dos oleadas, cada una tras su contrato. La segunda esperó a las tres decisiones de Hector, porque cambiaban lo que debía hacer la primera con NOPASSWD.
+- **Sprint 3, el panel como diálogo:** `Dialogo::PanelAgentes(Box<PanelAgentes>)` coge las teclas y el pegado por el mismo camino que cualquier diálogo, antes que el remoto. La petición elegida es una `DialogoAprobacion` incrustada, con dos `Sitio` nuevos (`PanelArriba` y `PanelPila(i)`) para que los eventos del servidor la encuentren. No hay una segunda implementación de la aprobación: lo que se corrija en una vale para las dos. El pintado de la elegida registra su región como `Lista::Modal`, igual que el diálogo, y el bloque de filas, como `Lista::PanelAgentes`.
+- **Sprint 3, contratos:** el del sprint (`c8561b3`) y el de las correcciones de la revisión de cierre (`3ced30d`, con `SudoPreparado::Parcial` y `Preparacion.escribibles`) permitieron repartir el script, el servidor y el cliente en pistas sin ficheros comunes.
 
 ## 5. Funcionalidades del checklist completadas
 
@@ -325,22 +419,56 @@ Quedan para el Sprint 3, aunque el Sprint 2 ya hizo su parte, las que también h
 
 - [x] `agentes.sh` con `preparar_libre`, `foto` y `ejecutar_libre` pasa `shellcheck` y `shellcheck -s dash`, y sus pruebas corren con `dash`, `bash` y el `sh` de BusyBox
 
+### Sprint 3 (18)
+
+- [x] Un host rojo sin marcar, o uno preparado tarde que sale en rojo, queda suspendido (*con aprobación*) hasta que alguien lo acepta en la vista o en el panel, viendo su aviso (`a` y `Ctrl+K`)
+- [x] Terminar la vía libre antes de tiempo (`t` en el panel, `x` en la vista), con la lista de hosts a los que afecta; `X` la corta con todo lo demás
+- [x] El resumen se apila fuera de la Sesión y, en la Sesión, sale como aviso en la barra y en el panel; si no hay ventanas, espera a la primera que se conecte, y siempre queda en REGISTRO (`agente_libre_cerrado`)
+- [x] Aviso en la barra de la Sesión cuando hay una petición del host del panel enfocado (o de otro panel visible): «⚠ claude pide sudo en web-01 · ^] k», solo con el agente, el host y la clase de petición
+- [x] `prefijo k` abre, encima del terminal, el panel de agentes del host: modo y lo que queda, sudo de la vía libre, peticiones y lo último que hizo el agente; nunca se abre solo
+- [x] La petición elegida se ve entera en el panel (orden, diff con desplazamiento, ruta o acción), con la contraseña de sudo si hace falta y, con vía libre, las dos opciones; `Ctrl+K` aprueba lo visto entero y `x` rechaza con motivo
+- [x] El panel y la vista Agentes resuelven la misma cola: lo resuelto en un sitio desaparece del otro, y el segundo ve «ya resuelta»
+- [x] `m` en el panel cambia el modo de ese host (mirar, con aprobación, libre 15 min, 1 h o 4 h, o quitar el suyo); si lo cubre también un grupo o una etiqueta, lo dice y eso se cambia en la vista
+- [x] Desde el panel, `t` termina la vía libre del host, `s` olvida su sudo y `a` acepta un host suspendido
+- [x] El panel no se cierra solo: si la petición deja de estar pendiente con la contraseña o el motivo a medias, queda «YA NO PENDIENTE» y, al cerrarlo, ni lo escrito ni la tecla de cierre llegan al terminal
+- [x] En una pestaña de escritorio remoto, `prefijo k` dice que los escritorios no tienen agentes
+- [x] Desde la Sesión, los avisos de agentes dicen la tecla que funciona ahí: `^] k` para el host de la pestaña y `^] a` para los demás
+- [x] La ayuda (`?`) y la paleta (`Ctrl+P`) incluyen `prefijo k`, configurar un agente, dar un modo y terminar la vía libre
+- [x] Glifo, color y ASCII para lo nuevo (T5), con `LIBRE` siempre como texto, y modo estrecho del panel y de los diálogos
+- [x] Pruebas de interfaz e instantáneas (40×12, 80×24 y 200×60) del panel, la vista, el diálogo de modo con PREPARADO, el de configurar y el resumen, y una prueba de que ninguna tecla se cuela entre el panel y el terminal (`agentes_panel_ui`)
+- [x] Manual: `agentes.md` rehecho (modos, una clave, vía libre, sudo, foto y resumen, panel de la pestaña), `atajos.md`, `pestanas-y-terminal.md`, `seguridad.md` (qué protege la vía libre y qué no) y `estado.md`
+- [x] CHANGELOG `[1.7.0]` con la 18b y su resumen en inglés, y el README si cambia lo que cuenta de los agentes
+- [x] Revisión adversarial de cierre de la 18b con su informe (`docs/fase18b/magi-fase18b-revision-adversarial.md`), centrada en la vía libre, el bloqueo de sudo, la contraseña y el panel de la pestaña
+
+Quedan los dos pasos del desarrollador: el guion de validación con Claude Code real y publicar la 1.7.0.
+
 ## 6. Pendientes y bloqueos
 
-- **Sprint 3** (la pestaña y el cierre), con la revisión adversarial de cierre. Las dos notas de la revisión del Sprint 1 para el Sprint 2 están hechas: `LibreAgentes` sale antes que `AgentesConectados`, también a los clientes de línea de órdenes, y `libres` es nulo en `magi agentes --json` si no se pudo saber.
-- **Para Hector o el analista (vía libre):**
-  - Cuando el cierre de una vía acaba con su resumen, la retención de la contraseña termina y una contraseña posterior sale como en la F18, sin comparar. Si la vía dejó un proceso vivo, podría leerla entonces. El resumen lo enseña en rojo, pero no lo impide.
-  - `servicios.sh` (y con él la vista Servicios, `F9`) ejecuta `docker compose version`, que corre el plugin de `~/.docker/cli-plugins`, y `docker ps` sin bloqueo, también con vía libre en el host. Son órdenes fijas de MAGI, pero pueden ejecutar lo que dejó una orden libre: es el mismo caso que la decisión de las lecturas (D-74).
-  - Una lectura que da 90 (bloqueo perdido) no avisa a la vía, así que el host sigue «preparado» hasta la siguiente acción libre. Al revés, un host de la vía sin preparar lee sin bloqueo hasta que se prepara.
-  - Shells de acceso que no son POSIX: con fish, la orden libre ya va por la entrada estándar (D-67), pero quedan otras líneas de `exec` de la F18 que hay que repasar. El grupo B de la foto no mira `conf.d` de fish ni `~/.pam_environment`. `servicios.sh` del móvil no lleva todavía las carpetas del sistema delante del `PATH` (D-64). Si `/bin/sh` es bash, hereda las funciones exportadas (`BASH_FUNC_*`) del entorno; proponemos un `unset -f`. En macOS, el hogar sale del entorno, no de `dscl` (D-69). Un host editado puede reutilizar unos instantes una conexión del pool hecha con los datos viejos (D-61).
-  - D-16 y D-27 (abajo) siguen abiertos.
-- **Manual y CHANGELOG del Sprint 1:** van con el Sprint 3, cuando se rehace `agentes.md` (lo pide el checklist): la clave del equipo y `agentes.clave`, el nombre declarado, los tres modos y sus destinos, las teclas nuevas de la vista (`m`, `r`, `x`, `c`, `R`, `X`; salen `n`, `p` y `D`), CONFIGURAR UN AGENTE, el JSON nuevo de `magi agentes --json`, `config [--nombre] [--rehacer] [--si]`, la fila `clave_agentes` de `magi agente comprobar`, `magi agente --nombre`, el bloque AGENTES de `magi diagnostico`, que quitar un modo frena también lo ya pedido, que `magi mcp` prueba `agentes.clave` si la puerta rechaza la clave del entorno, que el bloque lleva `XDG_DATA_HOME` si la carpeta de datos no es la de siempre y que un corte anota un `modo_agentes_quitado` por modo.
-- **Para el analista:** el diagrama de estados y §7.12 se contradicen sobre renovar una vía libre caducada (D-16); y queda abierto que una fila de MODOS_AGENTES escrita a mano con la fecha de inicio en el futuro se lee como vigente (D-27).
-- **Guion de macOS con Claude Code real:** comprobar que el `env` de los ajustes de Claude Code llega también a los servidores MCP (el hallazgo era plausible, no confirmado) y que, tras `R`, `magi mcp` pasa solo al fichero (D-22).
-- No hay prueba de integración de que una conexión con la clave vieja no recibe `PideLlavero` (solo la unitaria `una_clave_que_ya_no_vale_no_es_destino_del_llavero`).
-- `dash` no está instalado en el equipo de desarrollo (BusyBox sí, en `/usr/lib/initcpio/busybox`): las pruebas de caja de `agentes.sh` con `dash` solo corren en la CI. `shellcheck -s dash` pasa en local.
+- **Del desarrollador:**
+  - el guion de validación de la 18b con Claude Code real en Linux (los 16 pasos de §11 del informe), que sustituye al de la F18;
+  - el paso de macOS: el `env` de los ajustes de Claude Code llega a los servidores MCP, y tras `R` `magi mcp` pasa solo al fichero (D-22);
+  - publicar la 1.7.0, con la fecha del CHANGELOG, `FECHA_DE_VERSION` y `assets/`.
+- **Para el analista (vía libre), lo que la revisión de cierre deja abierto** (`magi-fase18b-revision-adversarial.md`):
+  - **ptrace (L5):** con `kernel.yama.ptrace_scope=0`, lo habitual en Debian y RHEL, una orden libre puede meterse por ptrace en un proceso del usuario que ya existía, salirse del bloqueo y no aparecer como proceso de la vía. Mirarlo al preparar y poner el host en rojo dejaría en rojo casi todos esos hosts. Documentado en `seguridad.md`.
+  - **«y N más» visto (L6):** deja cambiar procesos mientras el total no crezca.
+  - **La retención de D-92 vive en la memoria del servidor:** un reinicio la pierde. Se propone persistirla con los ficheros de estado de la vía. Servicios (`F9`) no puede quitarla por su cuenta: la quitan una aprobación de agentes con el aviso a la vista, una foto rápida limpia o un `r` limpio. Si molesta, se podría añadir una acción explícita.
+  - **Los `*.scope` transitorios no se miran (D-94).** Si se cuentan, en hosts con escritorio casi todo sudo con vía libre dará aviso.
+  - **`servicios.sh` (y la vista Servicios) ejecuta `docker compose version`**, que corre el plugin de `~/.docker/cli-plugins`, y `docker ps` sin bloqueo, también con vía libre en el host.
+  - **Servicios no toma el cerrojo de sudo de D-60.**
+  - **R228 sigue siendo el límite de fondo:** ninguna lista fija cubre todo lo que un shell lee al arrancar. Por ejemplo, una función `command` del bash de acceso le gana a `command` (D-90).
+  - **Las líneas de `exec` de la F18 con shells que no son POSIX** (fish, csh y tcsh; D-64), por repasar.
+  - **macOS:** el hogar sale del entorno, no de `dscl` (D-69).
+  - **Hosts editados:** el pool puede reutilizar unos instantes una conexión hecha con los datos viejos (D-61).
+  - **Las listas de §7.6 y §7.7 cambian** con D-89, D-90, D-93 y D-94: el informe de la fase tiene que recogerlas.
+- **Para el analista (otros):**
+  - D-16: el diagrama de estados y §7.12 se contradicen sobre renovar una vía libre caducada;
+  - D-27: una fila de MODOS_AGENTES escrita a mano con la fecha de inicio en el futuro se lee como vigente.
+- **De antes de la 18b:** un vigilante de `agentes.sh` puede dejar un `sleep` huérfano todo su plazo si su `TERM` llega entre `sleep &` y `$!`. Bajo carga hizo fallar una vez `agentes_exec::el_vigilante_no_cambia_el_resultado_de_una_orden_que_acaba_a_tiempo`. Se arregla durmiendo a tramos.
+- **Pruebas:**
+  - no hay prueba de integración de que una conexión con la clave vieja no recibe `PideLlavero`, solo la unitaria `una_clave_que_ya_no_vale_no_es_destino_del_llavero`;
+  - D-88 y D-93 tienen pruebas unitarias y de caja del script, no de punta a punta;
+  - `dash`, fish, zsh y el bash 3.2 de macOS no están en el equipo de desarrollo: `dash` y macOS los prueba la CI, y fish y zsh quedan para el guion.
 - **Incidente:** una versión intermedia de una prueba llamó dos veces al sudo real del equipo de desarrollo (§1, Sprint 2). Pueden quedar dos intentos fallidos en `auth.log` o en `faillock`.
-- Del desarrollador: el guion de validación con Claude Code real (§11 del informe) y publicar la 1.7.0.
 
 ## 7. Ejecución y pruebas
 
@@ -383,3 +511,18 @@ shellcheck crates/magi-nucleo/scripts/agentes.sh && shellcheck -s dash crates/ma
 ```
 
 `agentes_libre` lleva dentro las pruebas de caja del script (`script.rs`, con `sh`, `bash`, `dash` y el `sh` de BusyBox; `dash` y BusyBox se omiten en local si faltan y fallan con `CI`), las correcciones de la revisión (`correcciones.rs`), las lecturas con bloqueo (`lecturas.rs`) y las decisiones del 19 dic (`decisiones.rs`). `MAGI_BUSYBOX` dice dónde está BusyBox si no está en el `PATH`. Ninguna prueba llega al sudo real: los bancos ponen los dobles delante de `RUTA_SISTEMA` (`fijar_ruta_sistema_de_pruebas`, solo en depuración), y la prueba del incidente lleva además una trampa `sudo`.
+
+**Sprint 3.** En la Sesión, `prefijo k` abre el panel de agentes del host de la pestaña; la paleta (`Ctrl+P`) también lo ofrece. Pruebas:
+
+```
+TZ=UTC cargo test -p magi-ssh --lib -- app:: ui:: servidor:: agentes::
+TZ=UTC INSTA_UPDATE=no cargo test -p magi-ssh --test agentes_panel_ui --test agentes_aprobacion_ui \
+  --test agentes_ui --test redimensionado --test terminal_ui --test diagnostico
+TZ=UTC MAGI_BUSYBOX=/usr/lib/initcpio/busybox cargo test -p magi-ssh --test agentes_libre
+TZ=UTC cargo test -p magi-ssh --test agentes_exec --test agentes_escritura --test agentes_peticiones \
+  --test agentes_servidor --test servicios_servidor --test agentes_e2e
+cargo test -p magi-nucleo --test servicios_script
+cargo test -p magi-ssh --test repositorio_publico && cargo test -p magi-web --test manual
+```
+
+`agentes_libre` lleva ahora también `cierre.rs`, con las correcciones de la revisión de cierre. Las instantáneas del panel están en `tests/redimensionado/vistas_u.rs`.
