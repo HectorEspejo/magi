@@ -22,16 +22,18 @@ use tokio::net::UnixStream;
 use tokio_stream::StreamExt as _;
 use tokio_util::codec::FramedRead;
 
-use magi::agentes::claves;
+use magi::agentes::peticiones::{DecisionAgente, InfoPeticionAgente};
 use magi::agentes::protocolo::{
-    ClientePuerta, CodigoError, MensajePuertaCliente, MensajePuertaServidor, VERSION_PUERTA,
+    ClientePuerta, CodigoError, EstadoPeticion, MensajePuertaCliente, MensajePuertaServidor,
+    VERSION_PUERTA,
 };
 use magi::agentes::salida::{bloques_de_datos, BloqueDeDatos};
-use magi::almacen::agentes::{DestinoPermiso, NivelAgente};
+use magi::almacen::agentes::{DestinoModo, ModoAgente};
 use magi::config::{Config, Rutas};
 use magi::protocolo::{MensajeCliente, MensajeServidor, Secreto};
 use magi::servidor::puerta;
 
+use comun::agentes::{dar_modo, sembrar_clave};
 use comun::*;
 
 // ------------------------------------------------------------- apoyo
@@ -63,7 +65,9 @@ impl Puerta {
                 cliente: ClientePuerta::Mcp,
                 version_app: Some("1.7.0".into()),
                 pid: Some(4242),
-                nombre: None,
+                // El nombre que declara el agente (Fase 18b): sale en REGISTRO, en
+                // la deliberación y en los avisos.
+                nombre: Some("claude".into()),
             })
             .await;
         let respuesta = puerta.leer().await.expect("respuesta al Hola");
@@ -149,7 +153,8 @@ impl Puerta {
 fn id_de_peticion(mensaje: &MensajePuertaCliente) -> u64 {
     match mensaje {
         MensajePuertaCliente::ListarDirectorio { id, .. }
-        | MensajePuertaCliente::LeerFichero { id, .. } => *id,
+        | MensajePuertaCliente::LeerFichero { id, .. }
+        | MensajePuertaCliente::Esperar { id, .. } => *id,
         otro => panic!("esta prueba no manda {otro:?}"),
     }
 }
@@ -157,7 +162,9 @@ fn id_de_peticion(mensaje: &MensajePuertaCliente) -> u64 {
 fn id_de_respuesta(mensaje: &MensajePuertaServidor) -> Option<u64> {
     match mensaje {
         MensajePuertaServidor::Directorio { id, .. }
-        | MensajePuertaServidor::Fichero { id, .. } => Some(*id),
+        | MensajePuertaServidor::Fichero { id, .. }
+        | MensajePuertaServidor::Pendiente { id, .. }
+        | MensajePuertaServidor::Resultado { id, .. } => Some(*id),
         MensajePuertaServidor::Error { id, .. } => *id,
         _ => None,
     }
@@ -211,6 +218,8 @@ struct Montaje {
     escenario: Escenario,
     puerta: Puerta,
     remoto: tempfile::TempDir,
+    /// El siguiente id de petición de la ventana del escenario.
+    ventana_id: u64,
 }
 
 impl Montaje {
@@ -234,6 +243,124 @@ impl Montaje {
         }
         std::fs::write(&camino, contenido).expect("fichero");
         camino
+    }
+
+    fn siguiente_ventana(&mut self) -> u64 {
+        self.ventana_id += 1;
+        self.ventana_id
+    }
+
+    /// La lista de peticiones que ve la ventana, cuando tiene `cuantas`.
+    async fn lista_con(&mut self, cuantas: usize) -> Vec<InfoPeticionAgente> {
+        let ultima = |escenario: &Escenario| {
+            escenario
+                .vistos
+                .iter()
+                .rev()
+                .find_map(|mensaje| match mensaje {
+                    MensajeServidor::PeticionesAgente { lista } => Some(lista.clone()),
+                    _ => None,
+                })
+                .unwrap_or_default()
+        };
+        let cumplida = self
+            .escenario
+            .hasta(Duration::from_secs(15), |e| ultima(e).len() == cuantas)
+            .await;
+        assert!(cumplida, "{:?}", ultima(&self.escenario));
+        ultima(&self.escenario)
+    }
+
+    /// El detalle que enseña el diálogo de aprobación de una petición.
+    async fn detalle(&mut self, peticion: u64) -> magi::agentes::peticiones::DetallePeticionAgente {
+        let peticion_id = self.siguiente_ventana();
+        self.escenario
+            .enviar(&MensajeCliente::PedirDetallePeticion {
+                peticion_id,
+                peticion,
+            })
+            .await;
+        match self
+            .escenario
+            .esperar(|m| {
+                matches!(m, MensajeServidor::DetallePeticion { peticion_id: id, .. } if *id == peticion_id)
+            })
+            .await
+        {
+            MensajeServidor::DetallePeticion {
+                detalle: Some(detalle),
+                ..
+            } => detalle,
+            otro => panic!("{otro:?}"),
+        }
+    }
+
+    /// Decide una petición desde la ventana del escenario (`Ctrl+K` o `x`).
+    async fn resolver(
+        &mut self,
+        peticion: u64,
+        decision: DecisionAgente,
+    ) -> magi::agentes::peticiones::ResolucionAgente {
+        let peticion_id = self.siguiente_ventana();
+        self.escenario
+            .enviar(&MensajeCliente::ResolverPeticionAgente {
+                peticion_id,
+                peticion,
+                decision,
+                motivo: None,
+                sudo: None,
+                deliberacion: None,
+                sudo_hasta_fin: false,
+            })
+            .await;
+        match self
+            .escenario
+            .esperar(|m| {
+                matches!(m, MensajeServidor::PeticionAgenteResuelta { peticion_id: id, .. } if *id == peticion_id)
+            })
+            .await
+        {
+            MensajeServidor::PeticionAgenteResuelta { resolucion, .. } => resolucion,
+            otro => panic!("{otro:?}"),
+        }
+    }
+
+    /// Pide una lectura que tiene que quedar pendiente y devuelve su número.
+    async fn lectura_pendiente(&mut self, ruta: &str) -> u64 {
+        match self.puerta.leer_fichero(ruta, 0, None).await {
+            MensajePuertaServidor::Pendiente {
+                peticion, estado, ..
+            } => {
+                assert_eq!(estado, EstadoPeticion::Pendiente);
+                peticion
+            }
+            otro => panic!("se esperaba Pendiente y llegó {otro:?}"),
+        }
+    }
+
+    /// Espera con `esperar` hasta que la petición termine.
+    async fn hasta_el_final(&mut self, peticion: u64) -> MensajePuertaServidor {
+        for _ in 0..60 {
+            let id = self.puerta.id();
+            let respuesta = self
+                .puerta
+                .pedir(MensajePuertaCliente::Esperar { id, peticion })
+                .await;
+            if !matches!(respuesta, MensajePuertaServidor::Pendiente { .. }) {
+                return respuesta;
+            }
+        }
+        panic!("la petición {peticion} no terminó");
+    }
+
+    /// Las filas `agente_accion` de REGISTRO con ese trozo.
+    fn acciones_con(&self, trozo: &str) -> Vec<String> {
+        self.escenario
+            .registro()
+            .into_iter()
+            .filter(|(tipo, detalle)| tipo == "agente_accion" && detalle.contains(trozo))
+            .map(|(_, detalle)| detalle)
+            .collect()
     }
 }
 
@@ -260,45 +387,41 @@ fn config_de_pruebas(tope_salida_kib: u64) -> Config {
     config
 }
 
-async fn montar_con(
-    opciones: OpcionesEscenario,
-    nivel: NivelAgente,
-    sensibles: bool,
-) -> Option<Montaje> {
+/// La clave del equipo y un modo en el host de la prueba (Fase 18b).
+async fn montar_con(opciones: OpcionesEscenario, modo: ModoAgente) -> Option<Montaje> {
     if !hay_sftp_server() {
         return None;
     }
     let escenario = escenario(opciones).await;
     let rutas = escenario.rutas().clone();
-    let almacen = magi::almacen::abrir(&rutas.base_datos()).expect("base de datos");
-    let generada = claves::generar().expect("clave");
-    let agente = almacen
-        .crear_agente("claude", "", &generada.hash, &generada.prefijo)
-        .expect("ficha");
-    almacen
-        .dar_permiso_agente(
-            agente,
-            nivel,
-            sensibles,
-            &[DestinoPermiso::Host(escenario.hosts[0])],
-            8,
-        )
-        .expect("permiso");
-    almacen.cerrar().expect("cerrando");
-    let puerta = Puerta::conectada(&rutas, &generada.clave).await;
+    let clave = sembrar_clave(&rutas);
+    dar_modo(&rutas, modo, &[DestinoModo::Host(escenario.hosts[0])]);
+    let puerta = Puerta::conectada(&rutas, &clave).await;
     Some(Montaje {
         escenario,
         puerta,
         remoto: tempfile::tempdir().expect("remoto"),
+        ventana_id: 1 << 48,
     })
 }
 
+/// En *mirar*: lo de siempre de estas herramientas, que son de lectura.
 async fn montar() -> Option<Montaje> {
-    montar_con(OpcionesEscenario::default(), NivelAgente::Mirar, false).await
+    montar_con(OpcionesEscenario::default(), ModoAgente::Mirar).await
 }
 
-async fn montar_con_sensibles() -> Option<Montaje> {
-    montar_con(OpcionesEscenario::default(), NivelAgente::Mirar, true).await
+/// En *con aprobación*: un sensible se lee con la aprobación de la persona. Con
+/// un tramo corto: una llamada pendiente no espera los 50 s de siempre.
+async fn montar_con_aprobacion() -> Option<Montaje> {
+    let montaje = montar_con(OpcionesEscenario::default(), ModoAgente::ConAprobacion).await?;
+    puerta::fijar_gancho_de_pruebas(
+        montaje.escenario.rutas(),
+        Some(puerta::GanchoPruebas {
+            tramo: Duration::from_millis(3000),
+            ..puerta::GanchoPruebas::default()
+        }),
+    );
+    Some(montaje)
 }
 
 /// El directorio de inicio de las pruebas del `sftp-server` (su directorio de
@@ -405,8 +528,7 @@ async fn listar_mas_de_mil_entradas_devuelve_las_mil_primeras_por_nombre() {
             config: Some(config_de_pruebas(1024)),
             ..OpcionesEscenario::default()
         },
-        NivelAgente::Mirar,
-        false,
+        ModoAgente::Mirar,
     )
     .await
     else {
@@ -439,8 +561,7 @@ async fn el_listado_respeta_el_tope_de_salida_de_la_configuracion() {
             config: Some(config_de_pruebas(16)),
             ..OpcionesEscenario::default()
         },
-        NivelAgente::Mirar,
-        false,
+        ModoAgente::Mirar,
     )
     .await
     else {
@@ -1153,16 +1274,18 @@ async fn un_secreto_partido_entre_tramos_no_aparece_en_ninguno() {
 // -------------------------------------------------------- sensibles
 
 #[tokio::test]
-async fn un_env_es_sensible_y_no_se_abre_sin_el_permiso() {
+async fn en_mirar_un_env_es_sensible_y_no_se_abre() {
     let Some(mut m) = montar().await else { return };
     m.escribir(".env", format!("TOKEN={}\n", token_de_ejemplo()).as_bytes());
     let (codigo, mensaje) = mal(m.puerta.leer_fichero(&m.ruta(".env"), 0, None).await);
     assert_eq!(codigo, CodigoError::FicheroSensible);
+    assert!(mensaje.contains("«mirar»"), "{mensaje}");
+    assert!(!mensaje.contains("«sensibles»"), "{mensaje}");
     assert!(!mensaje.contains(&token_de_ejemplo()));
 }
 
 #[tokio::test]
-async fn un_enlace_a_un_env_es_sensible_por_su_ruta_real() {
+async fn en_mirar_un_enlace_a_un_env_es_sensible_por_su_ruta_real() {
     let Some(mut m) = montar().await else { return };
     m.escribir(".env", format!("TOKEN={}\n", token_de_ejemplo()).as_bytes());
     symlink(m.camino(".env"), m.camino("notas.txt")).unwrap();
@@ -1171,13 +1294,20 @@ async fn un_enlace_a_un_env_es_sensible_por_su_ruta_real() {
     for nombre in ["notas.txt", "mas-notas.txt"] {
         let (codigo, mensaje) = mal(m.puerta.leer_fichero(&m.ruta(nombre), 0, None).await);
         assert_eq!(codigo, CodigoError::FicheroSensible, "{nombre}");
+        assert!(
+            mensaje.contains("en el modo «mirar» no se leen"),
+            "{mensaje}"
+        );
         assert!(!mensaje.contains(&m.dir()), "{mensaje}");
     }
 }
 
+/// AC de la Fase 18b (§7.3): con *con aprobación* en el host, leer un `.env`
+/// queda pendiente; el diálogo dice la ruta y que lo leído sale hacia el
+/// proveedor del modelo y, aprobado, llega tapado. Nada se lee antes.
 #[tokio::test]
-async fn con_el_permiso_de_sensibles_se_lee_pero_el_tapado_se_aplica_igual() {
-    let Some(mut m) = montar_con_sensibles().await else {
+async fn en_con_aprobacion_leer_un_env_queda_pendiente_y_aprobado_llega_tapado() {
+    let Some(mut m) = montar_con_aprobacion().await else {
         return;
     };
     let token = token_de_ejemplo();
@@ -1185,17 +1315,217 @@ async fn con_el_permiso_de_sensibles_se_lee_pero_el_tapado_se_aplica_igual() {
         ".env",
         format!("USUARIO_APP=lectura\nTOKEN={token}\n").as_bytes(),
     );
+    let ruta = m.ruta(".env");
+    let peticion = m.lectura_pendiente(&ruta).await;
+    assert!(peticion >= 1 << 50, "el id vive en su rango (2^50)");
+
+    // La ventana la ve en la lista, como leer_fichero y con el modo.
+    let lista = m.lista_con(1).await;
+    assert_eq!(lista[0].id, peticion);
+    assert_eq!(lista[0].herramienta, "leer_fichero");
+    assert_eq!(lista[0].modo, "con_aprobacion");
+    assert_eq!(lista[0].resumen, ruta);
+    assert!(!lista[0].delibera);
+    // El detalle: la ruta y el aviso del proveedor del modelo.
+    let detalle = m.detalle(peticion).await;
+    assert_eq!(detalle.herramienta, "leer_fichero");
+    assert_eq!(detalle.modo, "con_aprobacion");
+    assert_eq!(detalle.ruta.as_deref(), Some(ruta.as_str()));
+    let cabecera = detalle.cabecera.expect("cabecera");
+    assert!(
+        cabecera.contains("lo leído sale hacia el proveedor del modelo"),
+        "{cabecera}"
+    );
+    assert!(!cabecera.contains("enlace a"), "{cabecera}");
+    // Sin aprobar no se lee nada: esperar sigue en pendiente.
+    let id = m.puerta.id();
+    assert!(matches!(
+        m.puerta
+            .pedir(MensajePuertaCliente::Esperar { id, peticion })
+            .await,
+        MensajePuertaServidor::Pendiente {
+            estado: EstadoPeticion::Pendiente,
+            ..
+        }
+    ));
+
+    // Aprobada, llega el contenido, tapado.
+    let resolucion = m.resolver(peticion, DecisionAgente::Aprobar).await;
+    assert_eq!(resolucion.estado, EstadoPeticion::EnCurso, "{resolucion:?}");
+    match m.hasta_el_final(peticion).await {
+        MensajePuertaServidor::Resultado {
+            estado,
+            texto,
+            datos,
+            ..
+        } => {
+            assert_eq!(estado, EstadoPeticion::Hecha);
+            let cuerpo = contenido(&texto);
+            assert!(cuerpo.contains("USUARIO_APP=lectura"), "{cuerpo}");
+            assert!(!cuerpo.contains(&token), "{cuerpo}");
+            assert!(!texto.contains(&token[4..]), "{texto}");
+            assert!(datos["tapados"].as_u64().unwrap() >= 1, "{datos}");
+            assert!(!datos.to_string().contains(&token[4..]), "{datos}");
+            sin_datos_del_inventario(&texto, &datos);
+        }
+        otro => panic!("{otro:?}"),
+    }
+    m.lista_con(0).await;
+    // REGISTRO: la lectura aprobada, con su modo y sin el contenido.
+    let filas = m.acciones_con("leer_fichero");
+    assert_eq!(filas.len(), 1, "{filas:?}");
+    assert!(
+        filas[0].contains("leer_fichero · modo con_aprobacion · aprobación aprobada · hecha"),
+        "{}",
+        filas[0]
+    );
+    assert!(filas[0].contains("sudo no"), "{}", filas[0]);
+    assert!(!filas[0].contains("USUARIO_APP"), "{}", filas[0]);
+}
+
+#[tokio::test]
+async fn en_con_aprobacion_lo_que_no_es_sensible_se_lee_sin_preguntar() {
+    let Some(mut m) = montar_con_aprobacion().await else {
+        return;
+    };
+    m.escribir("a.txt", b"hola");
+    let respuesta = bien(m.puerta.leer_fichero(&m.ruta("a.txt"), 0, None).await);
+    assert_eq!(contenido(&respuesta.texto), "hola\n");
+    m.lista_con(0).await;
+}
+
+/// Decisión de la Fase 18b: si la ruta pedida no parece sensible y la real sí,
+/// no se convierte en pendiente: se deniega y el agente puede pedir esa ruta,
+/// que la persona aprobará.
+#[tokio::test]
+async fn en_con_aprobacion_una_ruta_real_sensible_se_deniega_y_se_dice_que_se_pida_esa() {
+    let Some(mut m) = montar_con_aprobacion().await else {
+        return;
+    };
+    m.escribir(".env", format!("TOKEN={}\n", token_de_ejemplo()).as_bytes());
     symlink(m.camino(".env"), m.camino("notas.txt")).unwrap();
-    for nombre in [".env", "notas.txt"] {
-        let respuesta = bien(m.puerta.leer_fichero(&m.ruta(nombre), 0, None).await);
-        let cuerpo = contenido(&respuesta.texto);
-        assert!(cuerpo.contains("USUARIO_APP=lectura"), "{nombre}: {cuerpo}");
-        assert!(!cuerpo.contains(&token), "{nombre}: {cuerpo}");
-        assert!(!respuesta.texto.contains(&token[4..]));
-        assert!(
-            respuesta.datos["tapados"].as_u64().unwrap() >= 1,
-            "{nombre}"
-        );
+    let (codigo, mensaje) = mal(m.puerta.leer_fichero(&m.ruta("notas.txt"), 0, None).await);
+    assert_eq!(codigo, CodigoError::FicheroSensible);
+    assert!(
+        mensaje.contains("La ruta real es sensible: pide esa ruta y la persona lo aprobará"),
+        "{mensaje}"
+    );
+    assert!(!mensaje.contains(&m.dir()), "{mensaje}");
+    assert!(!mensaje.contains(&token_de_ejemplo()));
+    m.lista_con(0).await;
+}
+
+/// T33: la lectura aprobada lee lo que vio la persona. Si el enlace pasa a
+/// apuntar a otro fichero entre la preparación y la aprobación, no se lee nada.
+#[tokio::test]
+async fn una_lectura_aprobada_cuya_ruta_real_cambio_no_lee_nada() {
+    let Some(mut m) = montar_con_aprobacion().await else {
+        return;
+    };
+    m.escribir("uno.txt", b"PRIMERO=1\n");
+    m.escribir("dos.txt", b"SEGUNDO=2\n");
+    symlink(m.camino("uno.txt"), m.camino(".env")).unwrap();
+    let peticion = m.lectura_pendiente(&m.ruta(".env")).await;
+    // El diálogo dice a dónde apunta.
+    let cabecera = m.detalle(peticion).await.cabecera.expect("cabecera");
+    assert!(cabecera.contains("enlace a"), "{cabecera}");
+    assert!(cabecera.contains("uno.txt"), "{cabecera}");
+    std::fs::remove_file(m.camino(".env")).unwrap();
+    symlink(m.camino("dos.txt"), m.camino(".env")).unwrap();
+
+    let resolucion = m.resolver(peticion, DecisionAgente::Aprobar).await;
+    assert_eq!(resolucion.estado, EstadoPeticion::EnCurso, "{resolucion:?}");
+    match m.hasta_el_final(peticion).await {
+        MensajePuertaServidor::Error {
+            codigo, mensaje, ..
+        } => {
+            assert_eq!(codigo, CodigoError::Cambiado, "{mensaje}");
+            assert!(!mensaje.contains("SEGUNDO"), "{mensaje}");
+            assert!(!mensaje.contains(&m.dir()), "{mensaje}");
+        }
+        otro => panic!("{otro:?}"),
+    }
+}
+
+/// Lo que no se puede leer no llega a pedirse a la persona: un sensible que no
+/// existe o que es un directorio falla al prepararlo, sin pendiente.
+#[tokio::test]
+async fn una_lectura_sensible_que_no_se_puede_hacer_no_queda_pendiente() {
+    let Some(mut m) = montar_con_aprobacion().await else {
+        return;
+    };
+    let (codigo, _) = mal(m.puerta.leer_fichero(&m.ruta(".env"), 0, None).await);
+    assert_eq!(codigo, CodigoError::NoExiste);
+    std::fs::create_dir(m.camino("secretos")).unwrap();
+    std::fs::create_dir(m.camino("secretos/.env")).unwrap();
+    let (codigo, _) = mal(m
+        .puerta
+        .leer_fichero(&m.ruta("secretos/.env"), 0, None)
+        .await);
+    assert_eq!(codigo, CodigoError::PeticionInvalida);
+    m.lista_con(0).await;
+}
+
+/// En un host con verificaciones previas todo lo que se aprueba delibera (T41),
+/// también la lectura de un sensible: sin la deliberación no se aprueba.
+#[tokio::test]
+async fn una_lectura_sensible_en_un_host_con_verificaciones_delibera() {
+    let Some(mut m) = montar_con_aprobacion().await else {
+        return;
+    };
+    let host = m.escenario.hosts[0];
+    let almacen = magi::almacen::abrir(&m.escenario.rutas().base_datos()).expect("base de datos");
+    almacen
+        .guardar_verificaciones(
+            host,
+            &magi::deliberacion::DatosVerificaciones {
+                salud: true,
+                ..magi::deliberacion::DatosVerificaciones::default()
+            },
+        )
+        .expect("verificaciones");
+    almacen.cerrar().expect("cerrando");
+    m.escribir(".env", b"CLAVE_APP=1\n");
+    let peticion = m.lectura_pendiente(&m.ruta(".env")).await;
+    let lista = m.lista_con(1).await;
+    assert!(lista[0].delibera, "{lista:?}");
+    let plan = m
+        .detalle(peticion)
+        .await
+        .plan
+        .expect("plan de deliberación");
+    assert_eq!(plan.hosts, vec![(host, "prueba-1".to_string())]);
+    assert!(
+        plan.accion.starts_with("agente claude: leer_fichero "),
+        "{}",
+        plan.accion
+    );
+    // Con `Ctrl+K` a secas, no: sigue pendiente y no se lee nada.
+    let resolucion = m.resolver(peticion, DecisionAgente::Aprobar).await;
+    assert_eq!(
+        resolucion.estado,
+        EstadoPeticion::Pendiente,
+        "{resolucion:?}"
+    );
+    m.lista_con(1).await;
+}
+
+#[tokio::test]
+async fn una_lectura_sensible_rechazada_no_lee_nada_y_el_agente_recibe_el_rechazo() {
+    let Some(mut m) = montar_con_aprobacion().await else {
+        return;
+    };
+    let token = token_de_ejemplo();
+    m.escribir(".env", format!("TOKEN={token}\n").as_bytes());
+    let peticion = m.lectura_pendiente(&m.ruta(".env")).await;
+    let resolucion = m.resolver(peticion, DecisionAgente::Rechazar).await;
+    assert_eq!(resolucion.estado, EstadoPeticion::Rechazada);
+    match m.hasta_el_final(peticion).await {
+        MensajePuertaServidor::Resultado { estado, texto, .. } => {
+            assert_eq!(estado, EstadoPeticion::Rechazada);
+            assert!(!texto.contains(&token[4..]), "{texto}");
+        }
+        otro => panic!("{otro:?}"),
     }
 }
 
@@ -1290,8 +1620,7 @@ async fn una_huella_sin_aceptar_es_huella_pendiente_sin_dialogos() {
             huella_conocida: false,
             ..OpcionesEscenario::default()
         },
-        NivelAgente::Mirar,
-        false,
+        ModoAgente::Mirar,
     )
     .await
     else {
@@ -1332,8 +1661,7 @@ async fn un_host_que_acaba_de_fallar_no_se_vuelve_a_intentar_hasta_pasado_un_rat
             huella_conocida: false,
             ..OpcionesEscenario::default()
         },
-        NivelAgente::Mirar,
-        false,
+        ModoAgente::Mirar,
     )
     .await
     else {
@@ -1380,8 +1708,7 @@ async fn un_host_sin_sftp_da_fallo_remoto_con_el_remedio() {
             sftp: false,
             ..OpcionesEscenario::default()
         },
-        NivelAgente::Mirar,
-        false,
+        ModoAgente::Mirar,
     )
     .await
     else {

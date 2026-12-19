@@ -25,12 +25,11 @@ use tokio::net::UnixStream;
 use tokio_stream::StreamExt as _;
 use tokio_util::codec::FramedRead;
 
-use magi::agentes::claves;
 use magi::agentes::protocolo::{
     ClientePuerta, CodigoError, MensajePuertaCliente, MensajePuertaServidor, VERSION_PUERTA,
 };
 use magi::agentes::salida::bloques_de_datos;
-use magi::almacen::agentes::{DestinoPermiso, NivelAgente};
+use magi::almacen::agentes::{DestinoModo, ModoAgente};
 use magi::config::Rutas;
 use magi::modelo::{DatosHost, IdentidadRef};
 use magi::protocolo::{MensajeServidor, Secreto};
@@ -39,6 +38,7 @@ use magi::servidor::puerta_exec::SCRIPT_AGENTES;
 use magi_nucleo::terminal::tmux::{ARRANQUE, MARCA_FIN};
 
 use binarios::BinariosFalsos;
+use comun::agentes::{dar_modo, sembrar_clave};
 use comun::*;
 
 // ------------------------------------------------------------- la puerta
@@ -68,7 +68,9 @@ impl Puerta {
                 cliente: ClientePuerta::Mcp,
                 version_app: Some("1.7.0".into()),
                 pid: Some(4242),
-                nombre: None,
+                // El nombre que declara el agente (Fase 18b): sale en REGISTRO, en
+                // la deliberación y en los avisos.
+                nombre: Some("claude".into()),
             })
             .await;
         let respuesta = puerta.leer().await.expect("respuesta al Hola");
@@ -136,20 +138,13 @@ fn abrir(rutas: &Rutas) -> magi::almacen::Almacen {
     magi::almacen::abrir(&rutas.base_datos()).expect("abriendo la base de datos")
 }
 
-/// Crea la ficha de un agente con su clave y un permiso de 8 h del nivel dado
-/// sobre esos hosts.
-fn sembrar_agente(rutas: &Rutas, nivel: NivelAgente, hosts: &[i64]) -> String {
-    let almacen = abrir(rutas);
-    let generada = claves::generar().expect("clave");
-    let id = almacen
-        .crear_agente("claude", "", &generada.hash, &generada.prefijo)
-        .expect("ficha");
-    let destinos: Vec<DestinoPermiso> = hosts.iter().map(|id| DestinoPermiso::Host(*id)).collect();
-    almacen
-        .dar_permiso_agente(id, nivel, false, &destinos, 8)
-        .expect("permiso");
-    almacen.cerrar().expect("cerrando");
-    generada.clave.to_string()
+/// Siembra la clave del equipo y un modo de 8 h sobre esos hosts (Fase 18b).
+/// Devuelve la clave, para el `Hola`.
+fn sembrar_agente(rutas: &Rutas, modo: ModoAgente, hosts: &[i64]) -> String {
+    let clave = sembrar_clave(rutas);
+    let destinos: Vec<DestinoModo> = hosts.iter().map(|id| DestinoModo::Host(*id)).collect();
+    dar_modo(rutas, modo, &destinos);
+    clave
 }
 
 // ----------------------------------------------------------- el banco
@@ -175,7 +170,7 @@ impl Default for OpcionesBanco {
 }
 
 /// Todo lo que necesita una prueba: el escenario (servidor de sesiones y host
-/// SSH de prueba con los binarios falsos), una puerta con un agente de nivel
+/// SSH de prueba con los binarios falsos), una puerta con un agente en el modo
 /// *mirar* sobre el host y el contador de peticiones.
 struct Banco {
     escenario: Escenario,
@@ -219,7 +214,7 @@ impl Banco {
             almacen.cerrar().expect("cerrando");
             puerto
         };
-        let clave = sembrar_agente(&rutas, NivelAgente::Mirar, &[host]);
+        let clave = sembrar_agente(&rutas, ModoAgente::Mirar, &[host]);
         let puerta = Puerta::conectada(&rutas, &clave).await;
         Banco {
             escenario,

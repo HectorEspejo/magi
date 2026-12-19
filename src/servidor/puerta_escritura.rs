@@ -11,7 +11,9 @@
 //!    fichero, o sin el directorio, `no_existe` (MAGI no crea directorios).
 //! 2. La ruta pedida, la absoluta y la **real** se clasifican (`rutas::clasificar_ambas`):
 //!    una protegida da `ruta_protegida` (también con aprobación), y una sensible
-//!    sin permiso, `fichero_sensible`. Esto va antes de leer nada.
+//!    en un modo que no la deja escribir (*mirar*), `fichero_sensible`. En *con
+//!    aprobación* un sensible se escribe con su diff, como toda escritura (Fase
+//!    18b, §7.3). Esto va antes de leer nada.
 //! 3. El fichero actual, si existe: solo un fichero normal, de texto UTF-8 y de
 //!    hasta 1 MiB. Se guardan tamaño, fecha, modo, dueño y grupo y su SHA-256.
 //! 4. El diff unificado (`similar`, tres líneas de contexto) se calcula aquí
@@ -213,7 +215,9 @@ impl MarcaSustitucion {
 // ------------------------------------------------------------------ mensajes
 
 const MENSAJE_PROTEGIDA: &str = "Esa ruta está protegida (claves SSH, sudoers, cuentas del sistema): ningún agente la escribe. Pide a la persona que lo haga ella desde MAGI.";
-const MENSAJE_SENSIBLE: &str = "Esa ruta, o el fichero al que apunta, es sensible (claves, secretos, .env…) y tu permiso no incluye «sensibles». Pide a la persona que te dé ese permiso o que lo escriba ella.";
+/// Un sensible en *mirar* (Fase 18b, §7.3): no se escribe. En *con aprobación*
+/// se escribe con su diff, como toda escritura, y con la vía libre también.
+const MENSAJE_SENSIBLE: &str = "Esa ruta, o el fichero al que apunta, es sensible (claves, secretos, .env…): en el modo «mirar» no se escriben ficheros sensibles. Pide a la persona el modo «con aprobación» para este host (verá el diff), o que lo escriba ella.";
 const MENSAJE_CAMBIADO: &str = "El fichero cambió desde que se calculó el diff: MAGI no escribió nada. Vuelve a pedirlo para que la persona vea un diff nuevo.";
 const MENSAJE_CAMBIA_AL_LEER: &str =
     "El fichero está cambiando mientras MAGI lo lee. Espera a que se quede quieto y vuelve a pedirlo.";
@@ -849,7 +853,6 @@ pub(super) async fn preparar(
         detalle,
         sudo: necesidad,
         deliberacion: None,
-        sin_aprobacion: false,
     })
 }
 
@@ -1020,7 +1023,7 @@ pub(super) async fn ejecutar(
 /// Repite lo de `preparar` con lo que hay ahora en el host y lo compara con el
 /// plan: si el destino, el fichero (tamaño, fecha, SHA-256, modo, dueño) o su
 /// existencia no son los mismos, `cambiado` y no se escribe nada. La
-/// clasificación de la ruta se vuelve a hacer con el permiso de ahora.
+/// clasificación de la ruta se vuelve a hacer con el modo de ahora.
 async fn verificar_sin_cambios(
     contexto: &Contexto<'_>,
     peticion: &PeticionRemota,

@@ -253,14 +253,15 @@ pub const ESTRECHO_LLAVERO: u16 = 44;
 pub const MINIMO_TECLAS_TERMUX: Tamano = Tamano::new(40, 12);
 pub const ESTRECHO_TECLAS_TERMUX: u16 = 44;
 
-/// Vista AGENTES (Fase 18, `F11`): con este tamaño se ve un bloque entero con su
-/// cabecera. Por debajo de `ESTRECHO_AGENTES` columnas se ve un bloque cada vez
-/// (`Tab` cambia de bloque) y la barra se queda en «⚠ 2 · F11»; por encima, los
-/// tres bloques (peticiones, agentes con sus permisos y actividad) a la vez.
+/// Vista AGENTES (Fase 18, `F11`; Fase 18b): con este tamaño se ve un bloque
+/// entero con su cabecera. Por debajo de `ESTRECHO_AGENTES` columnas se ve un
+/// bloque cada vez (`Tab` cambia de bloque) y la barra se queda en «⚠ 2 ·
+/// F11»; por encima, los cuatro (peticiones, modos con los conectados al lado y
+/// actividad) a la vez.
 pub const MINIMO_AGENTES: Tamano = Tamano::new(40, 12);
 pub const ESTRECHO_AGENTES: u16 = 80;
-/// Diálogos de la vista Agentes (nuevo agente y su clave, dar permiso y lo que
-/// vio el agente): con este tamaño se ven enteros (el cuerpo sigue al campo con
+/// Diálogos de la vista Agentes (modo para agentes, configurar un agente y lo
+/// que vio el agente): con este tamaño se ven enteros (el cuerpo sigue al campo con
 /// foco o se desplaza); por debajo de `ESTRECHO_DIALOGO_AGENTES` los textos de
 /// ayuda se acortan.
 pub const MINIMO_DIALOGO_AGENTES: Tamano = Tamano::new(40, 12);
@@ -679,10 +680,10 @@ pub enum Lista {
     ServiciosLogs,
     /// Peticiones pendientes de la vista Agentes (Fase 18).
     AgentesPeticiones,
-    /// Fichas de agente de la vista Agentes.
-    AgentesFichas,
-    /// Permisos del agente elegido en la vista Agentes.
-    AgentesPermisos,
+    /// Modos para agentes de la vista Agentes (Fase 18b).
+    AgentesModos,
+    /// Agentes conectados de la vista Agentes (Fase 18b).
+    AgentesConectados,
     /// Actividad en vivo de la vista Agentes.
     AgentesActividad,
 }

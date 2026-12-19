@@ -118,6 +118,16 @@ impl Puerta {
         version: u32,
         cliente: ClientePuerta,
     ) -> (Puerta, MensajePuertaServidor) {
+        Self::saludar_del_todo(rutas, clave, version, cliente, "claude").await
+    }
+
+    async fn saludar_del_todo(
+        rutas: &Rutas,
+        clave: &str,
+        version: u32,
+        cliente: ClientePuerta,
+        nombre: &str,
+    ) -> (Puerta, MensajePuertaServidor) {
         let mut puerta = Self::conectar(rutas).await;
         puerta
             .enviar(&MensajePuertaCliente::Hola {
@@ -126,11 +136,22 @@ impl Puerta {
                 cliente,
                 version_app: Some("1.7.0".into()),
                 pid: Some(4242),
-                nombre: Some("claude".into()),
+                nombre: Some(nombre.into()),
             })
             .await;
         let respuesta = puerta.leer().await.expect("respuesta al Hola");
         (puerta, respuesta)
+    }
+
+    /// Una conexión `magi mcp` ya aceptada que declara ese nombre.
+    async fn conectada_como(rutas: &Rutas, clave: &str, nombre: &str) -> Puerta {
+        let (puerta, respuesta) =
+            Self::saludar_del_todo(rutas, clave, VERSION_PUERTA, ClientePuerta::Mcp, nombre).await;
+        assert!(
+            matches!(respuesta, MensajePuertaServidor::Bienvenida { .. }),
+            "se esperaba Bienvenida y llegó {respuesta:?}"
+        );
+        puerta
     }
 
     /// Una conexión ya aceptada.
@@ -1039,10 +1060,10 @@ async fn las_rutas_sensibles_en_mirar_y_las_protegidas_se_deniegan_sin_tocar_el_
     );
 }
 
-/// CONTRATO-S1-P: era la casilla «sensibles» de la F18, que desaparece (D511).
-/// En *con aprobación* un sensible no se deniega (queda para aprobar, con la
-/// ruta a la vista: lo completa la pista de las peticiones) y lo protegido no
-/// se escribe. La pista de la puerta la rehace con la vía libre o la quita.
+/// Los sensibles los decide el modo (Fase 18b, D511: ya no hay casilla). En
+/// *con aprobación* un sensible no se deniega, pero tampoco se lee sin que la
+/// persona lo apruebe (queda para aprobar, con la ruta a la vista), y lo
+/// protegido no se escribe en ningún modo.
 #[tokio::test]
 async fn con_aprobacion_un_sensible_no_se_deniega_pero_lo_protegido_no_se_escribe() {
     let escenario = escenario_basico(1).await;
@@ -1052,6 +1073,15 @@ async fn con_aprobacion_un_sensible_no_se_deniega_pero_lo_protegido_no_se_escrib
         ModoAgente::ConAprobacion,
         &[DestinoModo::Host(escenario.hosts[0])],
     );
+    // Lo que queda pendiente contesta en el tramo corto.
+    con_gancho(
+        &escenario,
+        GanchoPruebas {
+            tramo: Duration::from_millis(1500),
+            ..GanchoPruebas::default()
+        },
+    )
+    .await;
     let mut puerta = Puerta::conectada(rutas, &agente.clave).await;
     let respuesta = puerta
         .pedir(leer_fichero(1, "prueba-1", "/home/usuario/.env"))
@@ -1062,9 +1092,9 @@ async fn con_aprobacion_un_sensible_no_se_deniega_pero_lo_protegido_no_se_escrib
             MensajePuertaServidor::Error {
                 codigo: CodigoError::FicheroSensible,
                 ..
-            }
+            } | MensajePuertaServidor::Fichero { .. }
         ),
-        "{respuesta:?}"
+        "ni se deniega ni se lee sin aprobar: {respuesta:?}"
     );
     let escribir = MensajePuertaCliente::EscribirFichero {
         id: 2,
@@ -1108,9 +1138,13 @@ async fn hosts_lista_solo_lo_cubierto_y_sin_direcciones_ni_usuarios() {
         assert!(!texto.contains(ajeno), "{ajeno} en el texto: {texto}");
     }
     let primero = &datos["hosts"][0];
-    // Fase 18b: el modo del host, en lugar del nivel y de «sensibles».
-    // CONTRATO-S1-P: con `libre_hasta` y `sudo`, que añade la pista de la puerta.
+    // Puerta v2: el modo efectivo del host, hasta cuándo dura su vía libre y su
+    // sudo, en lugar del nivel y de «sensibles». Sin vía libre, los dos últimos
+    // van a `null` (y no salen en el texto).
     assert_eq!(primero["modo"], "con_aprobacion");
+    assert!(primero["libre_hasta"].is_null(), "{primero}");
+    assert!(primero["sudo"].is_null(), "{primero}");
+    assert!(!texto.contains("libre hasta"), "{texto}");
     assert!(primero.get("nivel").is_none());
     assert!(primero.get("sensibles").is_none());
     assert!(primero["etiquetas"].is_array());
@@ -1261,51 +1295,6 @@ async fn la_quinta_operacion_a_la_vez_recibe_ocupado() {
         ),
         "{despues:?}"
     );
-}
-
-#[tokio::test]
-async fn el_tope_de_operaciones_suma_todas_las_conexiones_de_la_clave() {
-    // CONTRATO-S1-P: en la F18 era por agente y aquí había «otro agente» con sus
-    // propios huecos; desde la 18b hay una sola clave y el tope es suyo, así
-    // que una tercera conexión con la misma clave tampoco cabe. La pista de la
-    // puerta la rehace con nombres distintos («simultáneas por clave»).
-    let escenario = escenario_basico(1).await;
-    let rutas = escenario.rutas();
-    let agente = sembrar_en_hosts(rutas, ModoAgente::Mirar, &[escenario.hosts[0]]);
-    let mut primera = Puerta::conectada(rutas, &agente.clave).await;
-    let mut segunda = Puerta::conectada(rutas, &agente.clave).await;
-    let mut tercera = Puerta::conectada(rutas, &agente.clave).await;
-    con_gancho(
-        &escenario,
-        GanchoPruebas {
-            retardo: Duration::from_millis(2000),
-            ..GanchoPruebas::default()
-        },
-    )
-    .await;
-    for id in 1..=2 {
-        primera.enviar(&listar(id, "prueba-1", "/tmp")).await;
-        segunda.enviar(&listar(id, "prueba-1", "/tmp")).await;
-    }
-    // Deja que las cuatro tomen su hueco.
-    tokio::time::sleep(Duration::from_millis(400)).await;
-    // La quinta del mismo agente, por cualquiera de sus conexiones, no cabe...
-    assert_eq!(
-        primera.error_de(listar(3, "prueba-1", "/tmp")).await,
-        CodigoError::Ocupado
-    );
-    assert_eq!(
-        segunda.error_de(listar(3, "prueba-1", "/tmp")).await,
-        CodigoError::Ocupado
-    );
-    // ...ni por otra conexión con la misma clave: el tope es de la clave.
-    assert_eq!(
-        tercera.error_de(listar(1, "prueba-1", "/tmp")).await,
-        CodigoError::Ocupado
-    );
-    // hosts no ocupa hueco: con el máximo en marcha sigue respondiendo.
-    // (Se manda otra ronda para tenerlo lleno otra vez.)
-    puerta::fijar_gancho_de_pruebas(escenario.rutas(), None);
 }
 
 #[tokio::test]
@@ -1755,8 +1744,9 @@ async fn la_puerta_y_las_ventanas_conviven_sin_interferir() {
     let rutas = escenario.rutas().clone();
     let agente = sembrar_en_hosts(&rutas, ModoAgente::Mirar, &[escenario.hosts[0]]);
     let mut puerta = Puerta::conectada(&rutas, &agente.clave).await;
-    // Dos ventanas más: ninguna recibe nada de la puerta y la puerta no recibe
-    // las difusiones de las ventanas (no es una ventana).
+    // Dos ventanas más: ninguna recibe lo que contesta la puerta (solo la lista
+    // de conectados) y la puerta no recibe las difusiones de las ventanas (no
+    // es una ventana).
     let mut otra = escenario.otra_ventana().await;
     let host = escenario.hosts[1];
     let sesion = escenario.abrir_sesion(host).await;
@@ -2236,57 +2226,13 @@ async fn solo_se_aceptan_dieciseis_conexiones_sin_saludar_y_el_exceso_se_cierra_
     );
 }
 
-/// CONTRATO-S1-P: en la F18 eran 8 conexiones por agente y «los demás agentes
-/// no se ven afectados»; desde la 18b son 16 por clave y no hay otros agentes
-/// con su clave. La pista de la puerta la rehace con nombres distintos (la 17.ª,
-/// `ocupado`, se llame como se llame) y con la clave rehecha, que tiene su
-/// propio cupo.
-#[tokio::test]
-async fn la_decimoseptima_conexion_de_una_clave_recibe_ocupado() {
-    let escenario = escenario_basico(1).await;
-    let rutas = escenario.rutas();
-    let agente = sembrar_en_hosts(rutas, ModoAgente::Mirar, &[escenario.hosts[0]]);
-    let mut abiertas = Vec::new();
-    for _ in 0..16 {
-        abiertas.push(Puerta::conectada(rutas, &agente.clave).await);
-    }
-    let (mut de_mas, respuesta) = Puerta::saludar(rutas, &agente.clave).await;
-    assert_eq!(rechazo_de(&respuesta), CodigoError::Ocupado);
-    let MensajePuertaServidor::Rechazo { mensaje, .. } = &respuesta else {
-        unreachable!()
-    };
-    assert!(!mensaje.is_empty());
-    de_mas.debe_cerrarse().await;
-
-    // Las dieciséis siguen vivas.
-    assert_eq!(
-        hosts_de(
-            &abiertas[3]
-                .pedir(MensajePuertaCliente::Hosts { id: 1 })
-                .await
-        ),
-        ["prueba-1"]
-    );
-
-    // Al cerrar una, cabe otra.
-    abiertas.pop();
-    let _nueva = conectada_con_paciencia(rutas, &agente.clave).await;
-    // Control de flujo, no una denegación: nada en REGISTRO.
-    assert!(filas(&escenario, "agente_clave_rechazada").is_empty());
-    assert_eq!(
-        filas(&escenario, "agente_accion")
-            .iter()
-            .filter(|fila| fila.contains("denegada"))
-            .count(),
-        0
-    );
-}
-
-/// CONTRATO-S1-P: con una sola clave (16 conexiones como mucho) las 32 de toda
-/// la puerta solo se llenan con claves rehechas, cuyas conexiones siguen
-/// contando contra su propio cupo hasta que se van. Aquí: 16 con la primera
-/// clave, 16 con la segunda y la 33.ª con la tercera, que aún no tiene ninguna.
-/// La pista de la puerta la revisa con el resto de los topes por clave.
+/// El tope global de la puerta (32 conexiones, como en la F18) junto al de cada
+/// clave (16). Con una sola clave por equipo, las 32 solo se llenan con claves
+/// rehechas, cuyas conexiones siguen contando contra su propio cupo hasta que se
+/// van. Aquí: 16 con la primera clave, 16 con la segunda y la 33.ª con la
+/// tercera, que aún no tiene ninguna. Los topes por clave (la 17.ª, las
+/// operaciones a la vez y las pendientes, se llame como se llame cada agente)
+/// están en `agentes_modos`.
 #[tokio::test]
 async fn la_conexion_treinta_y_tres_de_la_puerta_recibe_ocupado() {
     let escenario = escenario_basico(1).await;
@@ -2363,10 +2309,10 @@ async fn el_texto_libre_del_agente_va_al_final_de_la_fila_y_no_la_forja() {
     assert!(fila.len() < 1500, "{} bytes", fila.len());
 }
 
-// ------------ 5. las denegaciones se anotan con un tope por agente
+// ------------- 5. las denegaciones se anotan con un tope por clave
 
 #[tokio::test]
-async fn las_denegaciones_de_un_agente_se_anotan_hasta_30_y_el_resto_sale_en_un_resumen() {
+async fn las_denegaciones_de_una_clave_se_anotan_hasta_30_y_el_resto_sale_en_un_resumen() {
     let escenario = escenario_basico(1).await;
     let rutas = escenario.rutas();
     let agente = sembrar_en_hosts(rutas, ModoAgente::Mirar, &[escenario.hosts[0]]);
@@ -2378,12 +2324,13 @@ async fn las_denegaciones_de_un_agente_se_anotan_hasta_30_y_el_resto_sale_en_un_
         },
     )
     .await;
+    // Cuatro conexiones insistentes con la misma clave, cada una con su nombre
+    // (cambiar de nombre no esquiva el tope, que es por clave): 20 peticiones
+    // cada una a un host que no existe.
     let mut conexiones = Vec::new();
-    for _ in 0..4 {
-        conexiones.push(Puerta::conectada(rutas, &agente.clave).await);
+    for nombre in ["claude", "revisor", "otro-agente", "cuarto"] {
+        conexiones.push(Puerta::conectada_como(rutas, &agente.clave, nombre).await);
     }
-    // Cuatro conexiones insistentes del mismo agente: 20 peticiones cada una a un
-    // host que no existe.
     for conexion in &mut conexiones {
         for id in 1..=20 {
             conexion
@@ -2409,7 +2356,7 @@ async fn las_denegaciones_de_un_agente_se_anotan_hasta_30_y_el_resto_sale_en_un_
     assert_eq!(
         denegaciones(&escenario),
         30,
-        "ni una fila más por agente y ventana"
+        "ni una fila más por clave y ventana"
     );
 
     // Lo que de verdad se ejecuta se anota siempre, aunque se haya pasado el tope.
@@ -2446,8 +2393,15 @@ async fn las_denegaciones_de_un_agente_se_anotan_hasta_30_y_el_resto_sale_en_un_
         "{}",
         resumenes[0]
     );
-    // CONTRATO-S1-P: el resumen pasa a decir la clave («clave magi_ag_AbCd»).
-    assert!(resumenes[0].starts_with("agente claude · "));
+    // Las filas se cuentan por clave: el resumen dice la clave por su prefijo,
+    // no el nombre de un agente.
+    let prefijo = &agente.clave[..12];
+    assert!(
+        resumenes[0].starts_with(&format!("clave {prefijo} · resumen de denegaciones · ")),
+        "{}",
+        resumenes[0]
+    );
+    assert!(!resumenes[0].contains("claude"), "{}", resumenes[0]);
     // Nada más sale solo: la cuenta de 80 cuadra.
     assert_eq!(denegaciones(&escenario), 30);
 
@@ -3123,8 +3077,15 @@ async fn las_consultas_de_inventario_se_anotan_hasta_30_y_lo_que_toca_un_host_si
         "{}",
         resumenes[0]
     );
-    // CONTRATO-S1-P: el resumen pasa a decir la clave («clave magi_ag_AbCd»).
-    assert!(resumenes[0].starts_with("agente claude · "));
+    // Por clave: el resumen dice su prefijo, no el nombre de un agente.
+    let prefijo = &agente.clave[..12];
+    assert!(
+        resumenes[0].starts_with(&format!(
+            "clave {prefijo} · resumen de consultas de inventario · "
+        )),
+        "{}",
+        resumenes[0]
+    );
     assert_eq!(de_consulta(&escenario), 30, "nada más sale solo");
     puerta::fijar_gancho_de_pruebas(escenario.rutas(), None);
 }

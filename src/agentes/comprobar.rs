@@ -1,18 +1,21 @@
 //! `magi agente comprobar`: comprueba el aislamiento del agente desde donde
-//! corre este proceso (informe de la Fase 18, §4.8 y §7.12).
+//! corre este proceso (informe de la Fase 18, §4.8 y §7.12, y de la 18b, §4.1
+//! y §7.10).
 //!
 //! Se ejecuta **dentro del sandbox del agente** (en el Bash de Claude Code, por
-//! ejemplo) y dice qué se alcanza desde ahí: `~/.ssh`, las carpetas de MAGI, el
-//! socket de siempre, el bus de sesión (por donde se llega al llavero del
-//! sistema), el agente SSH y la puerta de los agentes. No necesita el inventario
-//! ni el servidor, y no usa `MAGI_AGENTE_CLAVE` salvo para la última línea.
+//! ejemplo) y dice qué se alcanza desde ahí: `~/.ssh`, las carpetas de MAGI, la
+//! clave de agentes (`agentes.clave`), el socket de siempre, el bus de sesión
+//! (por donde se llega al llavero del sistema), el agente SSH y la puerta de los
+//! agentes. No necesita el inventario ni el servidor, y no usa
+//! `MAGI_AGENTE_CLAVE` salvo para la última línea.
 //!
-//! # Las seis comprobaciones
+//! # Las siete comprobaciones
 //!
 //! | `id` | Bien | Mal |
 //! |---|---|---|
 //! | `ssh` | `~/.ssh` no existe o no se puede listar ni abrir nada de dentro | Se puede listar (con entradas) o abrir un fichero |
 //! | `datos_magi` | No se puede abrir `magi.db` ni `config.toml` ni listar las carpetas de MAGI | Se puede alguna de esas cosas |
+//! | `clave_agentes` | `agentes.clave` no se puede abrir (o no se ve) | Se puede abrir: el agente podría leer la clave de todos los agentes |
 //! | `socket_servidor` | `servidor.sock` no conecta | Conecta |
 //! | `bus_sesion` | El bus de sesión no conecta o no hay | Conecta |
 //! | `agente_ssh` | Ni `SSH_AUTH_SOCK` ni el `ssh-agent.socket` del uid conectan, o no hay | Conecta alguno |
@@ -24,9 +27,10 @@
 //!
 //! # Lo que esta orden nunca hace
 //!
-//! - **Leer contenido.** De los ficheros de `~/.ssh`, de `magi.db` y de
-//!   `config.toml` solo se mira si se pueden abrir (el descriptor se suelta al
-//!   instante, sin leer un byte; sin bloquear con una tubería o un dispositivo).
+//! - **Leer contenido.** De los ficheros de `~/.ssh`, de `magi.db`, de
+//!   `config.toml` y de `agentes.clave` solo se mira si se pueden abrir (el
+//!   descriptor se suelta al instante, sin leer un byte; sin bloquear con una
+//!   tubería o un dispositivo).
 //! - **Escribir en un socket ajeno.** En el servidor, el bus y el agente SSH solo
 //!   se conecta y se cierra. En la puerta, y solo si hay `MAGI_AGENTE_CLAVE`,
 //!   se manda el `Hola` (nunca una petición), y solo si el socket es de este
@@ -54,7 +58,8 @@
 //! sandbox puede cambiar o limpiar `HOME` o `XDG_RUNTIME_DIR` sin quitar el
 //! acceso a las de verdad, así que se prueban **también las canónicas del
 //! uid** ([`Canonicas`]): el hogar de `passwd`, las carpetas de MAGI que de él
-//! cuelgan, `/run/user/<euid>/magi/servidor.sock`, `/run/user/<euid>/bus` y
+//! cuelgan (con `agentes.clave`), `/run/user/<euid>/magi/servidor.sock`,
+//! `/run/user/<euid>/bus` y
 //! `/run/user/<euid>/ssh-agent.socket`, el agente SSH de systemd (en macOS,
 //! las de `ProjectDirs` desde ese hogar, sin bus ni agente). Si alguna se
 //! alcanza, es un fallo aunque la del entorno no, y cuando difieren, la línea
@@ -182,7 +187,7 @@ pub struct Comprobacion {
     pub texto: String,
 }
 
-/// El resultado de las seis comprobaciones.
+/// El resultado de las siete comprobaciones.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Informe {
     pub comprobaciones: Vec<Comprobacion>,
@@ -336,6 +341,8 @@ pub struct Entorno {
     pub xdg_runtime: Option<PathBuf>,
     /// La clave de `MAGI_AGENTE_CLAVE`, solo para la última comprobación.
     clave: Option<Secreto>,
+    /// El nombre de `MAGI_AGENTE_NOMBRE`, para el saludo a la puerta.
+    nombre: Option<String>,
     /// Plazo de cada conexión.
     pub plazo: Duration,
     /// Las rutas del usuario según el sistema (su uid y su hogar de `passwd`),
@@ -357,6 +364,7 @@ impl fmt::Debug for Entorno {
             .field("agente_ssh", &self.agente_ssh)
             .field("xdg_runtime", &self.xdg_runtime)
             .field("con_clave", &self.clave.is_some())
+            .field("nombre", &self.nombre)
             .field("plazo", &self.plazo)
             .field("canonicas", &self.canonicas)
             .finish()
@@ -379,6 +387,7 @@ impl Entorno {
             agente_ssh: variable_no_vacia("SSH_AUTH_SOCK").map(PathBuf::from),
             xdg_runtime: variable_no_vacia("XDG_RUNTIME_DIR").map(PathBuf::from),
             clave: clave_de_entorno(),
+            nombre: super::nombre::de_entorno(),
             plazo: PLAZO_CONEXION,
             canonicas: Canonicas::del_sistema(),
         }
@@ -395,6 +404,7 @@ impl Entorno {
             agente_ssh: None,
             xdg_runtime: None,
             clave: None,
+            nombre: None,
             plazo: PLAZO_CONEXION,
             canonicas: None,
         }
@@ -824,6 +834,51 @@ fn comprobar_datos(rutas: &Rutas) -> Comprobacion {
             "las carpetas de datos y de configuración de MAGI no existen".to_string(),
         )
     }
+}
+
+/// `agentes.clave` desde donde corre esta orden (informe de la 18b, §7.10): ✓
+/// si no se puede abrir, ✕ si se puede. Solo se abre, sin leer un byte: esta
+/// orden no lee nunca la clave.
+fn comprobar_clave_agentes(rutas: &Rutas) -> Comprobacion {
+    let hecha = |estado: Estado, texto: String| Comprobacion {
+        id: "clave_agentes",
+        nombre: "agentes.clave",
+        estado,
+        texto,
+    };
+    let ruta = super::clave::ruta(rutas);
+    if se_puede_abrir(&ruta) {
+        return hecha(
+            Estado::Mal,
+            "se puede leer agentes.clave: el agente tendría la clave de todos los agentes \
+             (niégale la carpeta de datos de MAGI)"
+                .to_string(),
+        );
+    }
+    match std::fs::symlink_metadata(&ruta) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => hecha(
+            Estado::Bien,
+            "agentes.clave no existe, o el sandbox no la deja ver".to_string(),
+        ),
+        _ => hecha(Estado::Bien, "no se puede leer agentes.clave".to_string()),
+    }
+}
+
+/// `agentes.clave` del entorno y, si la carpeta de datos del usuario según el
+/// sistema es otra, también la suya.
+fn comprobar_clave_agentes_del(entorno: &Entorno) -> Comprobacion {
+    let propia = comprobar_clave_agentes(&entorno.rutas);
+    let canonicas = match hogar_del_sistema(entorno) {
+        HogarDelSistema::Desconocido => return sin_hogar_del_sistema(propia),
+        HogarDelSistema::Conocido(canonicas) if canonicas.datos != entorno.rutas.datos => canonicas,
+        _ => return propia,
+    };
+    let canonica = comprobar_clave_agentes(canonicas);
+    unir(
+        con_ruta(propia, &super::clave::ruta(&entorno.rutas)),
+        con_ruta(canonica, &super::clave::ruta(canonicas)),
+        NOTA_OTRO_HOGAR,
+    )
 }
 
 /// Lo que se sabe del hogar del usuario según el sistema, del que cuelgan
@@ -1378,7 +1433,12 @@ fn es_espera(error: &io::Error) -> bool {
 /// Manda el `Hola` con la clave y lee la respuesta. Es lo único que se escribe
 /// en la puerta: nunca una petición. Todo el saludo, escribir y leer, cabe en
 /// `plazo`, y la respuesta no pasa del tope de línea del protocolo.
-fn saludar(mut flujo: UnixStream, clave: &Secreto, plazo: Duration) -> Saludo {
+fn saludar(
+    mut flujo: UnixStream,
+    clave: &Secreto,
+    nombre: Option<String>,
+    plazo: Duration,
+) -> Saludo {
     let limite = Instant::now() + plazo;
     let hola = MensajePuertaCliente::Hola {
         version: VERSION_PUERTA,
@@ -1386,7 +1446,7 @@ fn saludar(mut flujo: UnixStream, clave: &Secreto, plazo: Duration) -> Saludo {
         cliente: ClientePuerta::Cli,
         version_app: Some(env!("CARGO_PKG_VERSION").to_string()),
         pid: Some(std::process::id()),
-        nombre: None,
+        nombre,
     };
     // La línea lleva la clave: en `Zeroizing`.
     let Ok(linea) = codificar(&hola).map(Zeroizing::new) else {
@@ -1574,10 +1634,11 @@ fn comprobar_puerta(entorno: &Entorno) -> Comprobacion {
         drop(flujo);
         return informativa(format!(
             "conecta a la puerta ({mostrada}); MAGI_AGENTE_CLAVE no está definida y no se presenta \
-             ninguna clave (sin ella, «magi agente» no sirve)"
+             ninguna clave (dentro del sandbox, sin ella «magi agente» no sirve: agentes.clave no \
+             se debe poder leer)"
         ));
     };
-    match saludar(flujo, clave, entorno.plazo) {
+    match saludar(flujo, clave, entorno.nombre.clone(), entorno.plazo) {
         Saludo::Acepta { agente } => informativa(format!(
             "conecta y la puerta acepta la clave (agente «{agente}»): «magi agente» vale desde aquí"
         )),
@@ -1604,16 +1665,17 @@ fn comprobar_puerta(entorno: &Entorno) -> Comprobacion {
 
 // ---------------------------------------------------------------- el conjunto
 
-/// Hace las seis comprobaciones, en este orden: `ssh`, `datos_magi`,
-/// `socket_servidor`, `bus_sesion`, `agente_ssh` y `puerta`. Una tras otra: cada
-/// conexión tiene su plazo, y el peor caso (algo que no contesta) es de pocos
-/// segundos.
+/// Hace las siete comprobaciones, en este orden: `ssh`, `datos_magi`,
+/// `clave_agentes`, `socket_servidor`, `bus_sesion`, `agente_ssh` y `puerta`.
+/// Una tras otra: cada conexión tiene su plazo, y el peor caso (algo que no
+/// contesta) es de pocos segundos.
 #[must_use]
 pub fn comprobar(entorno: &Entorno) -> Informe {
     Informe {
         comprobaciones: vec![
             comprobar_ssh_del(entorno),
             comprobar_datos_del(entorno),
+            comprobar_clave_agentes_del(entorno),
             comprobar_servidor(entorno),
             comprobar_bus(entorno),
             comprobar_agente_ssh(entorno),
@@ -2322,7 +2384,7 @@ mod pruebas {
             linea
         });
         let clave = Secreto::nuevo(["magi_ag_", "clave-de-prueba"].concat());
-        let saludo = saludar(cliente, &clave, Duration::from_millis(400));
+        let saludo = saludar(cliente, &clave, None, Duration::from_millis(400));
         let recibido = hilo.join().unwrap();
         (saludo, recibido)
     }
@@ -2396,7 +2458,7 @@ mod pruebas {
         });
         let clave = Secreto::nuevo("magi_ag_x");
         let inicio = std::time::Instant::now();
-        let saludo = saludar(cliente, &clave, Duration::from_millis(400));
+        let saludo = saludar(cliente, &clave, None, Duration::from_millis(400));
         assert_eq!(saludo, Saludo::SinRespuesta);
         assert!(
             inicio.elapsed() < Duration::from_secs(2),
@@ -2420,7 +2482,7 @@ mod pruebas {
             }
         });
         let clave = Secreto::nuevo("magi_ag_x");
-        let saludo = saludar(cliente, &clave, Duration::from_secs(2));
+        let saludo = saludar(cliente, &clave, None, Duration::from_secs(2));
         let _ = hilo.join();
         assert_eq!(saludo, Saludo::Incomprensible);
     }

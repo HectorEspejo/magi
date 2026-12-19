@@ -5,17 +5,17 @@ source: tests/redimensionado/vistas_r.rs
 | PETICIONES - 2 ----------------------------------------------------------------------------------|
 |>! claude web-01 ejecutar         systemctl restart nginx                                hace NN s|
 | ! claude db-01  escribir_fichero /etc/postgresql/16/main/postgresql.conf                hace NN m|
-| AGENTES - 2 -------------------------------| PERMISOS DE claude ---------------------------------|
-|>* claude   2 permisos   NN s   magi_ag_AAAA|> shell  web-01                     hasta 01/01 18:00|
-| o opencode sin permisos -      magi_ag_BBBB|  mirar  grupo produccion     sens. hasta 02/01 10:00|
-|                                            |  operar etiq. staging              caducado         |
+| MODOS - 3 ---------------------------------------------| CONECTADOS - 2 ----- clave magi_ag_EJEM |
+|>* libre          etiqueta staging           4 h        |>* claude desde HH:MM hace NN s     |
+| * con aprobación web-01                     01/01 18:00| * cli    desde HH:MM       sin llamadas |
+| * mirar          grupo produccion           02/01 10:00|                                         |
+| o mirar          todos los hosts            caducado   |                                         |
 | ACTIVIDAD - 5 -----------------------------------------------------------------------------------|
-|  HH:MM:SS claude web-01 leer_fichero /etc/nginx/nginx.conf                            + 3,1 KiB  |
-|  HH:MM:SS claude web-01 ejecutar     df -h                                            + 0 - 0,2 s|
-|  HH:MM:SS claude db-01  logs         postgresql                                       + 200 lín. |
-|  HH:MM:SS claude web-01 ejecutar     systemctl restart nginx                          ! pendiente|
-|> HH:MM:SS claude db-01  leer_fichero /srv/app/.env                                    x sensible |
-|                                                                                                  |
+|  HH:MM:SS claude web-01 leer_fichero /etc/nginx/nginx.conf                      + 3,1 KiB        |
+|  HH:MM:SS claude web-01 ejecutar     df -h                                      + 0 - 0,2 s libre|
+|  HH:MM:SS claude db-01  logs         postgresql                                 + 200 lín.       |
+|  HH:MM:SS claude web-01 ejecutar     systemctl restart nginx                    ! pendiente      |
+|> HH:MM:SS claude db-01  leer_fichero /srv/app/.env                              x sensible       |
 |                                                                                                  |
 |                                                                                                  |
 |                                                                                                  |
@@ -30,4 +30,4 @@ source: tests/redimensionado/vistas_r.rs
 |                                                                                                  |
 |                                                                                                  |
 +--------------------------------------------------------------------------------------------------+
- ! 2 peticiones de agentes - claude en web-01 - F11  enter revisar  n nuevo  X cortar  ? más
+ ! 2 peticiones de agentes - claude en web-01 - F11  enter revisar  m modo  X cortar  ? más

@@ -1,0 +1,23 @@
+---
+source: tests/redimensionado/vistas_r.rs
+---
+┌ MAGI · AGENTES ──────────────────────────────────────────┐
+│ MODOS · 3 ──────────────────────────────────────── ⇥ 2/4 │
+│▸● libre          etiqueta staging             4 h        │
+│ ● con aprobación web-01                       01/01 18:00│
+│ ● mirar          grupo produccion             02/01 10:00│
+│ ○ mirar          todos los hosts              caducado   │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+└──────────────────────────────────────────────────────────┘
+ ⚠ 2 peticiones de agentes · F11  ⇥ bloque  m modo  ? más

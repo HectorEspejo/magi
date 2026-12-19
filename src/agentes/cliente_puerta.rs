@@ -1,6 +1,7 @@
 //! Cliente de la puerta: la conexión por la que `magi mcp` y `magi agente`
 //! hablan con el servidor de sesiones (protocolo de la puerta v2,
-//! `agentes::protocolo`; informe de la Fase 18, §5.2, §5.3, §7.9 y §7.10).
+//! `agentes::protocolo`; informe de la Fase 18, §5.2, §5.3, §7.9 y §7.10, y
+//! de la 18b, §5.3 y §7.9).
 //!
 //! Es un cliente fino: no abre conexiones a los hosts, no decide permisos y no
 //! ve nunca una credencial salvo la contraseña de un host que el servidor le
@@ -10,9 +11,27 @@
 //!
 //! - Una conexión por proceso (`Puerta`), abierta de forma perezosa en la
 //!   primera petición y reabierta en la siguiente si se cae. Primer mensaje:
-//!   `Hola` con la clave de `MAGI_AGENTE_CLAVE`; sin ella, `sin_clave` sin
-//!   tocar el socket. El servidor no se arranca desde aquí (ver
-//!   `Puerta::con_arranque`).
+//!   `Hola` con la clave y el nombre declarado del agente; sin clave,
+//!   `sin_clave` (con el motivo) sin tocar el socket. El servidor no se
+//!   arranca desde aquí (ver `Puerta::con_arranque`).
+//! - **La clave** (18b, §7.9) sale de `MAGI_AGENTE_CLAVE` o, si no está, de
+//!   `agentes.clave`, leído con `clave::leer` (`lstat`, del usuario, normal,
+//!   sin enlaces y sin permisos de grupo ni otros). Si salió del fichero y el
+//!   servidor dice `clave_no_valida` (en el saludo o al evaluar una petición:
+//!   en los dos casos no se ejecutó nada), se relee el fichero **una vez por
+//!   llamada** y, si trae otra clave, se deja de usar la conexión vieja (sin
+//!   cerrar las llamadas que siguen en vuelo en ella: se cierra cuando acaban),
+//!   se repite el `Hola` con la nueva y se repite la llamada. Así un agente
+//!   sigue tras rehacer la clave (`R`) sin reconfigurarlo. Las llamadas que
+//!   fallan a la vez se ordenan con una generación: solo la primera relee.
+//!   Una clave de `MAGI_AGENTE_CLAVE` no se relee nunca. Lo pedido con la
+//!   clave anterior queda en otra clave: tras rehacerla, `esperar` y
+//!   `cancelar` de esas peticiones dan `peticion_desconocida`.
+//! - **El nombre** (18b, §7.9) es el que declara el agente:
+//!   `MAGI_AGENTE_NOMBRE`, el del cliente MCP (`fijar_nombre_si_falta`, desde
+//!   `initialize`) o `--nombre` en `magi agente`. Va en el `Hola`, que sale en
+//!   la primera petición, cuando ya se sabe; sin él, el servidor pone el de
+//!   cada cliente (`agente` o `cli`). Sirve para leer, no da permisos.
 //! - **Antes de hablar, se comprueba que el socket es de quien dice serlo**: ni
 //!   la carpeta de la puerta ni el socket son enlaces simbólicos, ambos son del
 //!   uid efectivo y sin permisos para grupo ni otros (700 y 600), y tras
@@ -75,13 +94,16 @@ use crate::config::Rutas;
 use crate::llavero::LlaveroHost;
 use crate::protocolo::{codec, codificar, decodificar, Secreto, LINEA_MAXIMA};
 
+use super::clave::MotivoSinClave;
 use super::herramientas::ErrorPuerta;
 use super::protocolo::{
     ClientePuerta, CodigoError, EstadoPeticion, MensajePuertaCliente, MensajePuertaServidor,
     TRAMO_ESPERA_SEG, VERSION_PUERTA,
 };
 
-/// La variable de entorno con la clave del agente (la da `magi agentes config`).
+/// La variable de entorno con la clave del agente. Desde la 18b es opcional: sin
+/// ella, la clave sale de `agentes.clave` (solo el bloque de macOS la pone, en
+/// el `env` del sandbox, para `magi agente`).
 pub const VARIABLE_CLAVE: &str = "MAGI_AGENTE_CLAVE";
 
 /// El único código de error que no es de la puerta: lo genera este cliente
@@ -253,12 +275,28 @@ impl fmt::Display for ErrorCliente {
 
 impl std::error::Error for ErrorCliente {}
 
-fn sin_clave() -> ErrorCliente {
+/// Por qué no hay clave, en palabras: el motivo de `agentes.clave` o, sin él
+/// (una puerta sin fichero), que falta la variable.
+#[must_use]
+pub fn motivo_sin_clave(motivo: Option<MotivoSinClave>) -> String {
+    match motivo {
+        Some(MotivoSinClave::NoExiste) => {
+            format!("{VARIABLE_CLAVE} no está definida y no existe agentes.clave")
+        }
+        Some(motivo) => motivo.texto().to_string(),
+        None => format!("{VARIABLE_CLAVE} no está definida o está vacía"),
+    }
+}
+
+/// `sin_clave` (informe de la 18b, §5.2): lo dan solo los clientes, con el
+/// motivo. Nunca lleva nada del contenido del fichero.
+fn sin_clave(motivo: Option<MotivoSinClave>) -> ErrorCliente {
     ErrorCliente::puerta(
         CodigoError::SinClave,
         format!(
-            "no hay clave de agente: {VARIABLE_CLAVE} no está definida o está vacía. \
-             Configúrala con el bloque que da «magi agentes config» (pídeselo a la persona)."
+            "MAGI no tiene clave de agentes, o su fichero no es seguro ({}): pide a la persona \
+             que configure el agente en MAGI (vista Agentes, tecla c, o «magi agentes config»).",
+            motivo_sin_clave(motivo)
         ),
     )
 }
@@ -854,6 +892,12 @@ struct Conexion {
     /// Quién habla (`magi mcp` o `magi agente`): decide cómo se dice al
     /// agente que siga una petición (`con_numero`).
     cliente: ClientePuerta,
+    /// La generación de la clave con la que saludó (`ClaveActual`): si el
+    /// servidor dice que no vale, se relee el fichero solo si nadie lo hizo ya.
+    generacion: u64,
+    /// Su clave dejó de valer y hay otra: no se usa para llamadas nuevas y se
+    /// cierra en cuanto no le queda ninguna en vuelo (`cerrar_si_sobra`).
+    retirada: AtomicBool,
 }
 
 /// ¿Puede la petición quedar esperando la aprobación de la persona? Las que
@@ -914,11 +958,15 @@ impl Drop for GuardiaPendiente {
             return;
         };
         if self.terminada || !en_vuelo.cancelable || en_vuelo.respuesta_final {
+            drop(pendientes);
+            self.conexion.cerrar_si_sobra();
             return;
         }
         match en_vuelo.peticion {
             Some(peticion) => {
                 drop(pendientes);
+                // Si la conexión está retirada, se cierra tras mandar el
+                // `Cancelar` (lo hace la tarea de `cancelar_aparte`).
                 self.conexion.cancelar_aparte(peticion);
             }
             // Sin acuse todavía (y sin respuesta): se cancela cuando llegue.
@@ -928,12 +976,18 @@ impl Drop for GuardiaPendiente {
                     en_vuelo.emisor = None;
                     en_vuelo.abandonada = true;
                     pendientes.insert(self.id, en_vuelo);
+                } else {
+                    drop(pendientes);
+                    self.conexion.cerrar_si_sobra();
                 }
             }
             // Sin emisor y sin número: no hay nada que cancelar (un
             // `Pendiente` habría traído el número, y una respuesta final ya
             // salió arriba).
-            None => {}
+            None => {
+                drop(pendientes);
+                self.conexion.cerrar_si_sobra();
+            }
         }
     }
 }
@@ -1067,6 +1121,8 @@ impl Conexion {
             } = mensaje
             {
                 self.cancelar_aparte(peticion);
+            } else {
+                self.cerrar_si_sobra();
             }
             return;
         }
@@ -1133,13 +1189,49 @@ impl Conexion {
                 return;
             }
             let id = conexion.siguiente_id.fetch_add(1, Ordering::SeqCst);
-            let Ok(linea) = codificar(&MensajePuertaCliente::Cancelar { id, peticion }) else {
-                return;
-            };
-            if conexion.enviar(&linea).await.is_err() {
-                tracing::debug!("no se pudo cancelar la petición abandonada {peticion}");
+            if let Ok(linea) = codificar(&MensajePuertaCliente::Cancelar { id, peticion }) {
+                if conexion.enviar(&linea).await.is_err() {
+                    tracing::debug!("no se pudo cancelar la petición abandonada {peticion}");
+                }
             }
+            // Una conexión retirada se cierra cuando ya no le queda nada: el
+            // `Cancelar` ya salió.
+            conexion.cerrar_si_sobra();
         });
+    }
+
+    /// Deja de usar la conexión porque su clave ya no vale y hay otra: ninguna
+    /// llamada nueva la toma (ya no está en `Puerta.conexion`), y se cierra en
+    /// cuanto no le queda ninguna en vuelo. Las que siguen (un `esperar`) no se
+    /// cortan: cerrar una conexión de `magi mcp` haría que el servidor cancelara
+    /// sus pendientes.
+    fn retirar(self: &Arc<Self>) {
+        self.retirada.store(true, Ordering::SeqCst);
+        self.cerrar_si_sobra();
+    }
+
+    /// Cierra una conexión retirada que ya no tiene llamadas en vuelo. La marca
+    /// de cerrada se pone con las pendientes bloqueadas: una llamada que se
+    /// registra después la ve y se repite en otra conexión (`NoEnviado`).
+    fn cerrar_si_sobra(self: &Arc<Self>) {
+        if !self.retirada.load(Ordering::SeqCst) || self.cerrada() {
+            return;
+        }
+        {
+            let pendientes = self
+                .pendientes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if !pendientes.is_empty() {
+                return;
+            }
+            self.cerrada.store(true, Ordering::SeqCst);
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let conexion = Arc::clone(self);
+        runtime.spawn(async move { conexion.cerrar_escritura().await });
     }
 
     /// Escribe una línea y su salto en una sola escritura, con plazo, bajo el
@@ -1533,12 +1625,59 @@ async fn buscar_en_llavero(
 
 // ------------------------------------------------------------------ Puerta
 
+/// De dónde sale la clave de la puerta (informe de la 18b, §7.9).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FuenteClave {
+    /// `MAGI_AGENTE_CLAVE` (o una clave dada a mano): no se relee nunca.
+    Entorno,
+    /// `agentes.clave`: se relee una vez por llamada ante `clave_no_valida`.
+    Fichero(PathBuf),
+}
+
+/// Cómo se lee `agentes.clave`: `clave::leer` (las pruebas lo cambian).
+pub type LectorClave = Arc<dyn Fn(&Path) -> Result<Secreto, MotivoSinClave> + Send + Sync>;
+
+/// La clave que usa la puerta ahora. La generación sube cada vez que una
+/// relectura trae otra: una conexión sabe con cuál saludó, y una llamada que
+/// recibe `clave_no_valida` con una generación ya superada no relee (ya lo hizo
+/// otra) y se repite con la nueva.
+struct ClaveActual {
+    clave: Option<Secreto>,
+    /// Por qué no hay clave (el fichero falta o no es seguro), para
+    /// `sin_clave`. Solo con `clave` en `None`.
+    motivo: Option<MotivoSinClave>,
+    generacion: u64,
+}
+
+/// Lo que dejó una relectura de `agentes.clave`.
+enum Relectura {
+    /// Hay otra clave (esta llamada la leyó, u otra lo hizo antes): se repite
+    /// la llamada con ella.
+    Nueva,
+    /// El fichero trae la misma clave: sigue sin valer.
+    Igual,
+    /// El fichero ya no se puede usar: `sin_clave` con el motivo.
+    SinClave(MotivoSinClave),
+}
+
+/// Un fallo al abrir la conexión, con la generación de la clave que se probó.
+#[derive(Debug)]
+struct FalloConexion {
+    error: ErrorCliente,
+    generacion: u64,
+}
+
 /// El cliente de la puerta: abre la conexión cuando hace falta, la reabre si se
 /// cae y reparte las respuestas por `id`. Compartible entre tareas
 /// (`Arc<Puerta>`): varias peticiones pueden estar en vuelo a la vez.
 pub struct Puerta {
     ruta: PathBuf,
-    clave: Option<Secreto>,
+    clave: MutexStd<ClaveActual>,
+    fuente: FuenteClave,
+    lector: LectorClave,
+    /// El nombre que declara el agente, sin normalizar (lo normaliza el
+    /// servidor): `MAGI_AGENTE_NOMBRE`, `--nombre` o el del cliente MCP.
+    nombre: MutexStd<Option<String>>,
     cliente: ClientePuerta,
     llavero: Option<Arc<dyn LlaveroHost>>,
     control_llavero: Arc<ControlLlavero>,
@@ -1555,7 +1694,8 @@ impl fmt::Debug for Puerta {
             .debug_struct("Puerta")
             .field("ruta", &self.ruta)
             .field("cliente", &self.cliente)
-            .field("con_clave", &self.clave.is_some())
+            .field("fuente", &self.fuente)
+            .field("con_clave", &self.tiene_clave())
             .field("con_llavero", &self.llavero.is_some())
             .field("con_arranque", &self.arranque.is_some())
             .finish_non_exhaustive()
@@ -1628,13 +1768,21 @@ fn comprobar_propiedad_previa(ruta: &Path, euid: u32) -> Result<(), ErrorSocket>
 }
 
 impl Puerta {
-    /// Un cliente hacia `ruta` (el socket de la puerta) con la clave dada.
-    /// Sin clave, toda petición da `sin_clave` sin tocar el socket.
+    /// Un cliente hacia `ruta` (el socket de la puerta) con la clave dada, que
+    /// no se relee (`FuenteClave::Entorno`). Sin clave, toda petición da
+    /// `sin_clave` sin tocar el socket.
     #[must_use]
     pub fn nueva(ruta: PathBuf, clave: Option<Secreto>, cliente: ClientePuerta) -> Self {
         Self {
             ruta,
-            clave,
+            clave: MutexStd::new(ClaveActual {
+                clave,
+                motivo: None,
+                generacion: 0,
+            }),
+            fuente: FuenteClave::Entorno,
+            lector: Arc::new(|ruta: &Path| super::clave::leer(ruta)),
+            nombre: MutexStd::new(None),
             cliente,
             llavero: None,
             control_llavero: Arc::new(ControlLlavero::nuevo(
@@ -1648,20 +1796,25 @@ impl Puerta {
         }
     }
 
-    /// El cliente de este equipo: el socket de `servidor::puerta::ruta_puerta`
-    /// y la clave de `MAGI_AGENTE_CLAVE`.
+    /// El cliente de este equipo: el socket de `servidor::puerta::ruta_puerta`,
+    /// la clave de `MAGI_AGENTE_CLAVE` o, si no está, la de `agentes.clave`
+    /// (que se relee ante `clave_no_valida`), y el nombre de
+    /// `MAGI_AGENTE_NOMBRE`.
     ///
-    /// **Toma** la clave: la lee y la quita del entorno del proceso, para que
-    /// ningún proceso hijo (el llavero, el servidor que se arranca) la herede.
-    /// Llámala una sola vez y antes de crear hilos (`remove_var` no es seguro
-    /// con otros hilos leyendo el entorno).
+    /// **Toma** la clave del entorno: la lee y la quita del entorno del
+    /// proceso, para que ningún proceso hijo (el llavero, el servidor que se
+    /// arranca) la herede. Llámala una sola vez y antes de crear hilos
+    /// (`remove_var` no es seguro con otros hilos leyendo el entorno).
     #[must_use]
     pub fn desde_entorno(rutas: &Rutas, cliente: ClientePuerta) -> Self {
-        let puerta = Self::nueva(
-            crate::servidor::puerta::ruta_puerta(rutas),
-            tomar_clave_del_entorno(),
-            cliente,
-        );
+        let socket = crate::servidor::puerta::ruta_puerta(rutas);
+        let puerta = match tomar_clave_del_entorno() {
+            Some(clave) => Self::nueva(socket, Some(clave), cliente),
+            None => {
+                Self::nueva(socket, None, cliente).con_fichero_de_clave(super::clave::ruta(rutas))
+            }
+        }
+        .con_nombre(super::nombre::de_entorno());
         if arranque_desactivado() {
             return puerta;
         }
@@ -1721,28 +1874,139 @@ impl Puerta {
         self
     }
 
+    /// Cómo se lee `agentes.clave` (las pruebas no tocan el sistema de
+    /// ficheros). Ponlo antes de [`Self::con_fichero_de_clave`].
+    #[doc(hidden)]
+    #[must_use]
+    pub fn con_lector_clave(mut self, lector: LectorClave) -> Self {
+        self.lector = lector;
+        self
+    }
+
+    /// La clave sale de `agentes.clave` en `ruta` (`FuenteClave::Fichero`): se
+    /// lee ahora y se relee una vez por llamada ante `clave_no_valida`. Si no
+    /// se puede usar, las peticiones dan `sin_clave` con el motivo.
+    #[must_use]
+    pub fn con_fichero_de_clave(mut self, ruta: PathBuf) -> Self {
+        let leida = (self.lector)(&ruta);
+        let actual = self.clave.get_mut().unwrap_or_else(PoisonError::into_inner);
+        match leida {
+            Ok(clave) => {
+                actual.clave = Some(clave);
+                actual.motivo = None;
+            }
+            Err(motivo) => {
+                actual.clave = None;
+                actual.motivo = Some(motivo);
+            }
+        }
+        self.fuente = FuenteClave::Fichero(ruta);
+        self
+    }
+
+    /// El nombre que declara el agente (`MAGI_AGENTE_NOMBRE` o `--nombre`);
+    /// `None` o vacío no cambia nada. Se recorta a lo que mira el servidor.
+    #[must_use]
+    pub fn con_nombre(self, nombre: Option<String>) -> Self {
+        if let Some(nombre) = nombre.as_deref().and_then(nombre_declarado) {
+            *self.nombre.lock().unwrap_or_else(PoisonError::into_inner) = Some(nombre);
+        }
+        self
+    }
+
+    /// Fija el nombre si nadie lo declaró antes (el del cliente MCP, desde
+    /// `initialize`: `MAGI_AGENTE_NOMBRE` manda sobre él). Antes del primer
+    /// `Hola`; una conexión ya abierta conserva el suyo.
+    pub fn fijar_nombre_si_falta(&self, nombre: &str) {
+        let mut actual = self.nombre.lock().unwrap_or_else(PoisonError::into_inner);
+        if actual.is_none() {
+            *actual = nombre_declarado(nombre);
+        }
+    }
+
+    /// El nombre que irá en el `Hola` (sin normalizar).
+    #[must_use]
+    pub fn nombre(&self) -> Option<String> {
+        self.nombre
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// De dónde sale la clave.
+    #[must_use]
+    pub fn fuente(&self) -> &FuenteClave {
+        &self.fuente
+    }
+
     /// ¿Hay clave configurada?
     #[must_use]
     pub fn tiene_clave(&self) -> bool {
-        self.clave.is_some()
+        self.clave
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clave
+            .is_some()
+    }
+
+    /// Por qué no hay clave (con `agentes.clave` que falta o no es seguro), si
+    /// no la hay.
+    #[must_use]
+    pub fn motivo_sin_clave(&self) -> Option<MotivoSinClave> {
+        let actual = self.clave.lock().unwrap_or_else(PoisonError::into_inner);
+        if actual.clave.is_some() {
+            None
+        } else {
+            actual.motivo
+        }
     }
 
     /// Una petición: conecta si hace falta, la envía y espera su respuesta.
     /// Si la conexión estaba caída y **no salió ni un byte** del mensaje, se
     /// repite una vez en una conexión nueva; una petición que salió, aunque
     /// fuera a medias, nunca se repite (podría hacerse dos veces).
+    ///
+    /// Con la clave de `agentes.clave`, un `clave_no_valida` (en el saludo o al
+    /// evaluar la petición: en ninguno de los dos se ejecutó nada) relee el
+    /// fichero una vez y, si trae otra clave, repite el saludo y la llamada en
+    /// una conexión nueva (informe de la 18b, §7.9).
     pub async fn pedir(&self, peticion: Peticion) -> Result<Respuesta, ErrorCliente> {
         peticion.validar()?;
         let construir = |id: u64| peticion.mensaje(id);
         let mut repetida = false;
+        let mut releida = false;
         loop {
-            let conexion = self.obtener().await?;
-            match conexion.llamar(&construir, self.plazos.respuesta).await {
-                Ok(mensaje) => {
-                    let mut respuesta = interpretar(mensaje)?;
-                    respuesta.marcar_si_orden_cortada(peticion.lanza_orden());
-                    return Ok(respuesta);
+            let conexion = match self.obtener().await {
+                Ok(conexion) => conexion,
+                Err(FalloConexion { error, generacion }) => {
+                    if es_de_clave(&error) && !releida {
+                        releida = true;
+                        if self.releer_clave(generacion)? {
+                            continue;
+                        }
+                    }
+                    return Err(error);
                 }
+            };
+            match conexion.llamar(&construir, self.plazos.respuesta).await {
+                Ok(mensaje) => match interpretar(mensaje) {
+                    Ok(mut respuesta) => {
+                        respuesta.marcar_si_orden_cortada(peticion.lanza_orden());
+                        return Ok(respuesta);
+                    }
+                    Err(error) if es_de_clave(&error) && !releida => {
+                        releida = true;
+                        if self.releer_clave(conexion.generacion)? {
+                            // La conexión vieja no vuelve a usarse; lo que siga
+                            // en vuelo en ella termina antes de cerrarla.
+                            self.descartar(&conexion).await;
+                            conexion.retirar();
+                            continue;
+                        }
+                        return Err(error);
+                    }
+                    Err(error) => return Err(error),
+                },
                 Err(FalloLlamada::Error(error)) => return Err(error),
                 Err(FalloLlamada::NoEnviado) => {
                     self.descartar(&conexion).await;
@@ -1764,7 +2028,7 @@ impl Puerta {
         }
     }
 
-    async fn obtener(&self) -> Result<Arc<Conexion>, ErrorCliente> {
+    async fn obtener(&self) -> Result<Arc<Conexion>, FalloConexion> {
         let mut guardada = self.conexion.lock().await;
         if let Some(conexion) = guardada.as_ref() {
             if !conexion.cerrada() {
@@ -1774,6 +2038,45 @@ impl Puerta {
         let nueva = self.conectar().await?;
         *guardada = Some(Arc::clone(&nueva));
         Ok(nueva)
+    }
+
+    /// Relee `agentes.clave` tras un `clave_no_valida` con la clave de la
+    /// generación `usada`. `Ok(true)`: hay otra clave y se puede repetir;
+    /// `Ok(false)`: no se relee (la clave no salió del fichero) o trae la misma;
+    /// `Err`: el fichero ya no se puede usar (`sin_clave` con el motivo). Si
+    /// otra llamada ya releyó (la generación subió), no se toca el fichero.
+    fn releer_clave(&self, usada: u64) -> Result<bool, ErrorCliente> {
+        let FuenteClave::Fichero(ruta) = &self.fuente else {
+            return Ok(false);
+        };
+        let mut actual = self.clave.lock().unwrap_or_else(PoisonError::into_inner);
+        let relectura = if actual.generacion != usada {
+            Relectura::Nueva
+        } else {
+            match (self.lector)(ruta) {
+                Ok(leida) => {
+                    let igual = actual
+                        .clave
+                        .as_ref()
+                        .is_some_and(|vieja| vieja.como_str() == leida.como_str());
+                    if igual {
+                        Relectura::Igual
+                    } else {
+                        actual.clave = Some(leida);
+                        actual.motivo = None;
+                        actual.generacion += 1;
+                        Relectura::Nueva
+                    }
+                }
+                Err(motivo) => Relectura::SinClave(motivo),
+            }
+        };
+        drop(actual);
+        match relectura {
+            Relectura::Nueva => Ok(true),
+            Relectura::Igual => Ok(false),
+            Relectura::SinClave(motivo) => Err(sin_clave(Some(motivo))),
+        }
     }
 
     async fn descartar(&self, conexion: &Arc<Conexion>) {
@@ -1786,9 +2089,26 @@ impl Puerta {
         }
     }
 
-    /// Abre el socket, saluda y deja la tarea lectora en marcha.
-    async fn conectar(&self) -> Result<Arc<Conexion>, ErrorCliente> {
-        let clave = self.clave.as_ref().ok_or_else(sin_clave)?;
+    /// Abre el socket, saluda y deja la tarea lectora en marcha. Un fallo lleva
+    /// la generación de la clave con la que se probó.
+    async fn conectar(&self) -> Result<Arc<Conexion>, FalloConexion> {
+        let (clave, generacion) = {
+            let actual = self.clave.lock().unwrap_or_else(PoisonError::into_inner);
+            (actual.clave.clone(), actual.generacion)
+        };
+        let fallo = |error: ErrorCliente| FalloConexion { error, generacion };
+        let Some(clave) = clave else {
+            return Err(fallo(sin_clave(self.motivo_sin_clave())));
+        };
+        self.saludar(clave, generacion).await.map_err(fallo)
+    }
+
+    /// El cuerpo de [`Self::conectar`], con la clave ya elegida.
+    async fn saludar(
+        &self,
+        clave: Secreto,
+        generacion: u64,
+    ) -> Result<Arc<Conexion>, ErrorCliente> {
         // Comprobado el socket y su otro extremo: solo entonces sale el `Hola`.
         let flujo = self.abrir_socket().await?;
         let (lectura, mut escritura) = flujo.into_split();
@@ -1796,13 +2116,11 @@ impl Puerta {
 
         let hola = MensajePuertaCliente::Hola {
             version: VERSION_PUERTA,
-            clave: clave.clone(),
+            clave,
             cliente: self.cliente,
             version_app: Some(env!("CARGO_PKG_VERSION").to_string()),
             pid: Some(std::process::id()),
-            // CONTRATO-S1-C: el nombre (`MAGI_AGENTE_NOMBRE`, el del cliente MCP
-            // o `--nombre`).
-            nombre: None,
+            nombre: self.nombre(),
         };
         // La línea lleva la clave: en `Zeroizing`.
         let linea = codificar(&hola).map(Zeroizing::new).map_err(|_| {
@@ -1865,6 +2183,8 @@ impl Puerta {
             motivo: MutexStd::new(None),
             plazo_escritura: self.plazos.saludo,
             cliente: self.cliente,
+            generacion,
+            retirada: AtomicBool::new(false),
         });
         tokio::spawn(bucle_lectura(
             Arc::clone(&conexion),
@@ -1978,6 +2298,21 @@ fn arranque_desactivado() -> bool {
     false
 }
 
+/// ¿Dice el servidor que la clave no vale? Solo entonces se relee el fichero.
+fn es_de_clave(error: &ErrorCliente) -> bool {
+    error.codigo() == Some(CodigoError::ClaveNoValida)
+}
+
+/// Un nombre declarado que se puede mandar: no vacío y recortado a lo que mira
+/// el servidor (`nombre::MIRADO_CARACTERES`), que lo normaliza.
+fn nombre_declarado(nombre: &str) -> Option<String> {
+    let recortado: String = nombre
+        .chars()
+        .take(super::nombre::MIRADO_CARACTERES)
+        .collect();
+    (!recortado.trim().is_empty()).then_some(recortado)
+}
+
 /// La clave de `MAGI_AGENTE_CLAVE`: sin espacios alrededor y sin valor vacío.
 /// Solo la lee; ver `tomar_clave_del_entorno` para quitarla del entorno.
 #[must_use]
@@ -2003,8 +2338,9 @@ fn tomar_clave_del_entorno() -> Option<Secreto> {
 // ----------------------------------------------------------------- pruebas
 
 /// Un servidor de la puerta falso para las pruebas unitarias del cliente, del
-/// MCP y de la línea de órdenes: habla el protocolo v1 por un socket Unix y
-/// responde lo que le diga el manejador de cada prueba.
+/// MCP y de la línea de órdenes: habla el protocolo de la puerta v2 por un
+/// socket Unix y responde lo que le diga el manejador de cada prueba (que puede
+/// depender del `Hola` de la conexión: `arrancar_con_hola`).
 #[cfg(test)]
 pub(crate) mod servidor_falso {
     use super::*;
@@ -2023,6 +2359,19 @@ pub(crate) mod servidor_falso {
 
     pub(crate) type Manejador =
         Arc<dyn Fn(&MensajePuertaCliente) -> Vec<Reaccion> + Send + Sync + 'static>;
+
+    /// Lo que contesta al `Hola` de cada conexión, según el `Hola`.
+    pub(crate) type Saludador =
+        Arc<dyn Fn(&MensajePuertaCliente) -> MensajePuertaServidor + Send + Sync + 'static>;
+
+    /// Un manejador que ve también el `Hola` de su conexión (la clave y el
+    /// nombre con que saludó).
+    pub(crate) type ManejadorConHola = Arc<
+        dyn Fn(&MensajePuertaCliente, &MensajePuertaCliente) -> Vec<Reaccion>
+            + Send
+            + Sync
+            + 'static,
+    >;
 
     pub(crate) struct Falso {
         pub(crate) ruta: PathBuf,
@@ -2078,12 +2427,21 @@ pub(crate) mod servidor_falso {
     /// Arranca un servidor falso. `saludo` es lo que contesta al `Hola`
     /// (`bienvenida()` por defecto).
     pub(crate) fn arrancar(saludo: MensajePuertaServidor, manejador: Manejador) -> Falso {
+        arrancar_con_hola(
+            Arc::new(move |_| saludo.clone()),
+            Arc::new(move |_, mensaje| manejador(mensaje)),
+        )
+    }
+
+    /// Arranca un servidor falso cuyo saludo y cuyas respuestas dependen del
+    /// `Hola` de cada conexión (la clave con que entró, su nombre).
+    pub(crate) fn arrancar_con_hola(saludador: Saludador, manejador: ManejadorConHola) -> Falso {
         let falso = preparar();
-        servir(
+        servir_con_hola(
             &falso.ruta,
             Arc::clone(&falso.recibidos),
             Arc::clone(&falso.conexiones),
-            saludo,
+            saludador,
             manejador,
         );
         falso
@@ -2109,6 +2467,23 @@ pub(crate) mod servidor_falso {
         saludo: MensajePuertaServidor,
         manejador: Manejador,
     ) {
+        servir_con_hola(
+            ruta,
+            recibidos,
+            conexiones,
+            Arc::new(move |_| saludo.clone()),
+            Arc::new(move |_, mensaje| manejador(mensaje)),
+        );
+    }
+
+    /// Como [`servir`], con el saludo y las respuestas según el `Hola`.
+    pub(crate) fn servir_con_hola(
+        ruta: &std::path::Path,
+        recibidos: Arc<MutexStd<Vec<MensajePuertaCliente>>>,
+        conexiones: Arc<AtomicUsize>,
+        saludador: Saludador,
+        manejador: ManejadorConHola,
+    ) {
         let listener = UnixListener::bind(ruta).expect("socket de prueba");
         // Como el de la puerta de verdad: 600 (el cliente no habla con un
         // socket que otros pueden tocar).
@@ -2122,7 +2497,7 @@ pub(crate) mod servidor_falso {
                 conexiones.fetch_add(1, Ordering::SeqCst);
                 let recibidos = Arc::clone(&recibidos);
                 let manejador = Arc::clone(&manejador);
-                let saludo = saludo.clone();
+                let saludador = Arc::clone(&saludador);
                 tokio::spawn(async move {
                     let (lectura, mut escritura) = flujo.into_split();
                     let mut lineas = tokio::io::BufReader::new(lectura).lines();
@@ -2133,7 +2508,8 @@ pub(crate) mod servidor_falso {
                     let Ok(hola) = decodificar::<MensajePuertaCliente>(&primera) else {
                         return;
                     };
-                    recibidos.lock().unwrap().push(hola);
+                    recibidos.lock().unwrap().push(hola.clone());
+                    let saludo = saludador(&hola);
                     let rechazo = matches!(saludo, MensajePuertaServidor::Rechazo { .. });
                     let _ = enviar(&mut escritura, &saludo).await;
                     if rechazo {
@@ -2144,7 +2520,7 @@ pub(crate) mod servidor_falso {
                             return;
                         };
                         recibidos.lock().unwrap().push(mensaje.clone());
-                        for reaccion in manejador(&mensaje) {
+                        for reaccion in manejador(&hola, &mensaje) {
                             match reaccion {
                                 Reaccion::Enviar(m) => {
                                     if enviar(&mut escritura, &m).await.is_err() {
@@ -2282,10 +2658,11 @@ mod pruebas {
                 cliente,
                 version_app,
                 pid,
-                // CONTRATO-S1-C: el nombre declarado.
-                nombre: _,
+                nombre,
             } => {
                 assert_eq!(*version, VERSION_PUERTA);
+                // Sin nombre declarado, el servidor pone el de cada cliente.
+                assert_eq!(*nombre, None);
                 assert_eq!(clave.como_str(), clave_de_prueba().como_str());
                 assert_eq!(*cliente, ClientePuerta::Mcp);
                 assert_eq!(version_app.as_deref(), Some(env!("CARGO_PKG_VERSION")));
@@ -4388,5 +4765,357 @@ mod pruebas {
         ] {
             assert_eq!(ErrorCliente::puerta(codigo, "m").desenlace(), esperado);
         }
+    }
+
+    // ------------------------------------------- la clave del fichero y el nombre
+
+    fn clave_k(numero: u8) -> String {
+        format!(
+            "magi_ag_{}",
+            char::from(b'A' + numero).to_string().repeat(43)
+        )
+    }
+
+    /// Un servidor falso con una clave vigente que se puede cambiar (como al
+    /// rehacerla): saluda solo a esa clave y, a una conexión que entró con
+    /// otra, le contesta `clave_no_valida` a cada petición (lo que hace la
+    /// puerta al recomparar el hash).
+    fn servidor_con_clave(vigente: Arc<MutexStd<String>>, pausa: Duration) -> Falso {
+        let de_hola = |hola: &MensajePuertaCliente| match hola {
+            MensajePuertaCliente::Hola { clave, .. } => clave.como_str().to_string(),
+            _ => String::new(),
+        };
+        let para_saludo = Arc::clone(&vigente);
+        arrancar_con_hola(
+            Arc::new(move |hola| {
+                if de_hola(hola) == *para_saludo.lock().unwrap() {
+                    bienvenida()
+                } else {
+                    MensajePuertaServidor::Rechazo {
+                        codigo: CodigoError::ClaveNoValida,
+                        mensaje: "La clave de agentes cambió".into(),
+                    }
+                }
+            }),
+            Arc::new(move |hola, mensaje| {
+                let MensajePuertaCliente::Hosts { id } = mensaje else {
+                    return Vec::new();
+                };
+                if de_hola(hola) != *vigente.lock().unwrap() {
+                    return vec![Reaccion::Enviar(MensajePuertaServidor::Error {
+                        id: Some(*id),
+                        codigo: CodigoError::ClaveNoValida,
+                        mensaje: "La clave de agentes cambió".into(),
+                    })];
+                }
+                vec![
+                    Reaccion::Pausa(pausa),
+                    Reaccion::Enviar(MensajePuertaServidor::ListaHosts {
+                        id: *id,
+                        texto: "web-01 · mirar".into(),
+                        datos: json!({"hosts": []}),
+                    }),
+                ]
+            }),
+        )
+    }
+
+    /// Una puerta cuya clave sale de un «fichero» en memoria; cuenta las
+    /// lecturas.
+    fn puerta_con_fichero(
+        falso: &Falso,
+        fichero: Arc<MutexStd<Result<String, MotivoSinClave>>>,
+        lecturas: Arc<AtomicU64>,
+    ) -> Puerta {
+        let lector: LectorClave = Arc::new(move |ruta: &Path| {
+            assert_eq!(ruta, Path::new("/datos/agentes.clave"));
+            lecturas.fetch_add(1, Ordering::SeqCst);
+            fichero.lock().unwrap().clone().map(Secreto::nuevo)
+        });
+        Puerta::nueva(falso.ruta.clone(), None, ClientePuerta::Mcp)
+            .con_plazos(cliente(falso, ClientePuerta::Mcp).plazos)
+            .con_lector_clave(lector)
+            .con_fichero_de_clave(PathBuf::from("/datos/agentes.clave"))
+    }
+
+    fn claves_saludadas(falso: &Falso) -> Vec<String> {
+        falso
+            .saludos()
+            .iter()
+            .map(|hola| match hola {
+                MensajePuertaCliente::Hola { clave, .. } => clave.como_str().to_string(),
+                _ => unreachable!(),
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn la_clave_del_fichero_se_relee_una_vez_y_la_llamada_sigue_tras_rehacerla() {
+        let vigente = Arc::new(MutexStd::new(clave_k(1)));
+        let falso = servidor_con_clave(Arc::clone(&vigente), Duration::ZERO);
+        let fichero = Arc::new(MutexStd::new(Ok(clave_k(1))));
+        let lecturas = Arc::new(AtomicU64::new(0));
+        let puerta = puerta_con_fichero(&falso, Arc::clone(&fichero), Arc::clone(&lecturas));
+        assert_eq!(
+            puerta.fuente(),
+            &FuenteClave::Fichero("/datos/agentes.clave".into())
+        );
+        puerta.pedir(Peticion::Hosts).await.unwrap();
+        assert_eq!(lecturas.load(Ordering::SeqCst), 1, "solo al crearla");
+
+        // Se rehace la clave: la conexión abierta recibe `clave_no_valida` al
+        // evaluar la petición, se relee el fichero y se repite todo.
+        *vigente.lock().unwrap() = clave_k(2);
+        *fichero.lock().unwrap() = Ok(clave_k(2));
+        let respuesta = puerta.pedir(Peticion::Hosts).await.unwrap();
+        assert_eq!(respuesta.texto, "web-01 · mirar");
+        assert_eq!(lecturas.load(Ordering::SeqCst), 2, "una relectura");
+        assert_eq!(claves_saludadas(&falso), [clave_k(1), clave_k(2)]);
+        let peticiones = falso
+            .peticiones()
+            .iter()
+            .filter(|m| matches!(m, MensajePuertaCliente::Hosts { .. }))
+            .count();
+        assert_eq!(peticiones, 3, "la petición rechazada se repitió una vez");
+        // Las siguientes ya van por la conexión nueva, sin releer.
+        puerta.pedir(Peticion::Hosts).await.unwrap();
+        assert_eq!(lecturas.load(Ordering::SeqCst), 2);
+        assert_eq!(falso.saludos().len(), 2);
+        puerta.cerrar().await;
+    }
+
+    #[tokio::test]
+    async fn un_rechazo_en_el_saludo_tambien_relee_el_fichero() {
+        // La clave se rehízo antes de la primera petición.
+        let vigente = Arc::new(MutexStd::new(clave_k(2)));
+        let falso = servidor_con_clave(Arc::clone(&vigente), Duration::ZERO);
+        let fichero = Arc::new(MutexStd::new(Ok(clave_k(1))));
+        let lecturas = Arc::new(AtomicU64::new(0));
+        let puerta = puerta_con_fichero(&falso, Arc::clone(&fichero), Arc::clone(&lecturas));
+        *fichero.lock().unwrap() = Ok(clave_k(2));
+        puerta.pedir(Peticion::Hosts).await.unwrap();
+        assert_eq!(claves_saludadas(&falso), [clave_k(1), clave_k(2)]);
+        assert_eq!(lecturas.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn con_la_misma_clave_en_el_fichero_no_se_repite_y_da_clave_no_valida() {
+        let vigente = Arc::new(MutexStd::new(clave_k(2)));
+        let falso = servidor_con_clave(Arc::clone(&vigente), Duration::ZERO);
+        let fichero = Arc::new(MutexStd::new(Ok(clave_k(1))));
+        let lecturas = Arc::new(AtomicU64::new(0));
+        let puerta = puerta_con_fichero(&falso, fichero, Arc::clone(&lecturas));
+        let error = puerta.pedir(Peticion::Hosts).await.unwrap_err();
+        assert_eq!(error.codigo(), Some(CodigoError::ClaveNoValida));
+        assert_eq!(lecturas.load(Ordering::SeqCst), 2);
+        assert_eq!(falso.saludos().len(), 1, "no se repite con la misma clave");
+        // En la siguiente llamada, otra relectura (una por llamada).
+        let _ = puerta.pedir(Peticion::Hosts).await.unwrap_err();
+        assert_eq!(lecturas.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn solo_se_relee_una_vez_por_llamada() {
+        // El fichero trae otra clave, pero tampoco vale: no se relee otra vez
+        // en la misma llamada.
+        let vigente = Arc::new(MutexStd::new(clave_k(3)));
+        let falso = servidor_con_clave(Arc::clone(&vigente), Duration::ZERO);
+        let fichero = Arc::new(MutexStd::new(Ok(clave_k(1))));
+        let lecturas = Arc::new(AtomicU64::new(0));
+        let puerta = puerta_con_fichero(&falso, Arc::clone(&fichero), Arc::clone(&lecturas));
+        *fichero.lock().unwrap() = Ok(clave_k(2));
+        let error = puerta.pedir(Peticion::Hosts).await.unwrap_err();
+        assert_eq!(error.codigo(), Some(CodigoError::ClaveNoValida));
+        assert_eq!(lecturas.load(Ordering::SeqCst), 2);
+        assert_eq!(claves_saludadas(&falso), [clave_k(1), clave_k(2)]);
+    }
+
+    #[tokio::test]
+    async fn un_fichero_que_deja_de_ser_seguro_da_sin_clave_con_el_motivo() {
+        let vigente = Arc::new(MutexStd::new(clave_k(2)));
+        let falso = servidor_con_clave(Arc::clone(&vigente), Duration::ZERO);
+        let fichero = Arc::new(MutexStd::new(Ok(clave_k(1))));
+        let lecturas = Arc::new(AtomicU64::new(0));
+        let puerta = puerta_con_fichero(&falso, Arc::clone(&fichero), lecturas);
+        *fichero.lock().unwrap() = Err(MotivoSinClave::PermisosAbiertos);
+        let error = puerta.pedir(Peticion::Hosts).await.unwrap_err();
+        assert_eq!(error.codigo(), Some(CodigoError::SinClave));
+        assert!(error.mensaje().contains("debe ser 600"), "{error}");
+        assert!(!error.mensaje().contains(&clave_k(1)), "{error}");
+    }
+
+    #[tokio::test]
+    async fn la_clave_del_entorno_no_se_relee_nunca() {
+        let vigente = Arc::new(MutexStd::new(clave_k(2)));
+        let falso = servidor_con_clave(Arc::clone(&vigente), Duration::ZERO);
+        let lecturas = Arc::new(AtomicU64::new(0));
+        let contador = Arc::clone(&lecturas);
+        let puerta = Puerta::nueva(
+            falso.ruta.clone(),
+            Some(Secreto::nuevo(clave_k(1))),
+            ClientePuerta::Mcp,
+        )
+        .con_plazos(cliente(&falso, ClientePuerta::Mcp).plazos)
+        .con_lector_clave(Arc::new(move |_| {
+            contador.fetch_add(1, Ordering::SeqCst);
+            Ok(Secreto::nuevo(clave_k(2)))
+        }));
+        assert_eq!(puerta.fuente(), &FuenteClave::Entorno);
+        let error = puerta.pedir(Peticion::Hosts).await.unwrap_err();
+        assert_eq!(error.codigo(), Some(CodigoError::ClaveNoValida));
+        assert_eq!(lecturas.load(Ordering::SeqCst), 0);
+        assert_eq!(falso.saludos().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn las_llamadas_que_fallan_a_la_vez_releen_una_sola_vez() {
+        let vigente = Arc::new(MutexStd::new(clave_k(1)));
+        let falso = servidor_con_clave(Arc::clone(&vigente), Duration::ZERO);
+        let fichero = Arc::new(MutexStd::new(Ok(clave_k(1))));
+        let lecturas = Arc::new(AtomicU64::new(0));
+        let puerta = Arc::new(puerta_con_fichero(
+            &falso,
+            Arc::clone(&fichero),
+            Arc::clone(&lecturas),
+        ));
+        puerta.pedir(Peticion::Hosts).await.unwrap();
+        *vigente.lock().unwrap() = clave_k(2);
+        *fichero.lock().unwrap() = Ok(clave_k(2));
+        let llamadas: Vec<_> = (0..8)
+            .map(|_| {
+                let puerta = Arc::clone(&puerta);
+                tokio::spawn(async move { puerta.pedir(Peticion::Hosts).await })
+            })
+            .collect();
+        for llamada in llamadas {
+            llamada
+                .await
+                .unwrap()
+                .expect("todas siguen con la clave nueva");
+        }
+        assert_eq!(lecturas.load(Ordering::SeqCst), 2, "una sola relectura");
+        assert_eq!(
+            claves_saludadas(&falso)
+                .iter()
+                .filter(|c| **c == clave_k(2))
+                .count(),
+            1,
+            "una sola conexión nueva"
+        );
+    }
+
+    #[tokio::test]
+    async fn la_conexion_vieja_no_corta_lo_que_sigue_en_vuelo_y_se_cierra_despues() {
+        let vigente = Arc::new(MutexStd::new(clave_k(1)));
+        let falso = servidor_con_clave(Arc::clone(&vigente), Duration::ZERO);
+        let fichero = Arc::new(MutexStd::new(Ok(clave_k(1))));
+        let lecturas = Arc::new(AtomicU64::new(0));
+        let puerta = puerta_con_fichero(&falso, Arc::clone(&fichero), lecturas);
+        let vieja = puerta.obtener().await.unwrap();
+        // Un `esperar` en vuelo por la conexión vieja (pasó su evaluación con
+        // la clave de entonces).
+        let (mut guardia, receptor, id) = llamada_en_vuelo(&vieja, 70);
+        // Se rehace la clave; otra llamada lo descubre y cambia de conexión.
+        *vigente.lock().unwrap() = clave_k(2);
+        *fichero.lock().unwrap() = Ok(clave_k(2));
+        puerta
+            .pedir(Peticion::Hosts)
+            .await
+            .expect("va con la clave nueva");
+        assert!(
+            vieja.retirada.load(Ordering::SeqCst),
+            "la vieja ya no se usa"
+        );
+        assert!(
+            !vieja.cerrada(),
+            "pero no se cierra con una llamada en vuelo"
+        );
+        let actual = puerta.obtener().await.unwrap();
+        assert!(!Arc::ptr_eq(&actual, &vieja));
+        assert_eq!(actual.generacion, 1);
+        // La que seguía en vuelo recibe su respuesta.
+        vieja.entregar(
+            id,
+            MensajePuertaServidor::Resultado {
+                id,
+                peticion: 70,
+                estado: EstadoPeticion::Hecha,
+                texto: "hecho".into(),
+                datos: Value::Null,
+                codigo_salida: Some(0),
+            },
+        );
+        assert!(matches!(receptor.await, Ok(Ok(_))));
+        guardia.terminada = true;
+        drop(guardia);
+        // Sin nada en vuelo, la vieja se cierra sola.
+        let limite = Instant::now() + Duration::from_secs(2);
+        while !vieja.cerrada() && Instant::now() < limite {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            vieja.cerrada(),
+            "la conexión vieja se cierra al quedarse sin llamadas"
+        );
+        // Y la nueva sigue sirviendo.
+        puerta.pedir(Peticion::Hosts).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn sin_fichero_de_clave_se_dice_el_motivo_sin_tocar_el_socket() {
+        for (motivo, texto) in [
+            (MotivoSinClave::NoExiste, "no existe agentes.clave"),
+            (MotivoSinClave::PermisosAbiertos, "debe ser 600"),
+            (MotivoSinClave::EsEnlace, "enlace simbólico"),
+        ] {
+            let puerta = Puerta::nueva(
+                PathBuf::from("/no/existe/agentes.sock"),
+                None,
+                ClientePuerta::Mcp,
+            )
+            .con_lector_clave(Arc::new(move |_| Err(motivo)))
+            .con_fichero_de_clave(PathBuf::from("/datos/agentes.clave"));
+            assert!(!puerta.tiene_clave());
+            assert_eq!(puerta.motivo_sin_clave(), Some(motivo));
+            let error = puerta.pedir(Peticion::Hosts).await.unwrap_err();
+            assert_eq!(error.codigo(), Some(CodigoError::SinClave));
+            assert!(error.mensaje().contains(texto), "{error}");
+            assert!(
+                error.mensaje().contains("vista Agentes, tecla c"),
+                "{error}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn el_nombre_declarado_va_en_el_hola_y_el_del_cliente_mcp_no_lo_pisa() {
+        let falso = arrancar(bienvenida(), responde_hosts());
+        let nombre_del_hola = |falso: &Falso, indice: usize| match &falso.saludos()[indice] {
+            MensajePuertaCliente::Hola { nombre, .. } => nombre.clone(),
+            _ => unreachable!(),
+        };
+        // `MAGI_AGENTE_NOMBRE` (o `--nombre`) manda sobre el del cliente MCP.
+        let puerta = cliente(&falso, ClientePuerta::Mcp).con_nombre(Some("Mi Agente".into()));
+        puerta.fijar_nombre_si_falta("claude-code");
+        puerta.pedir(Peticion::Hosts).await.unwrap();
+        assert_eq!(nombre_del_hola(&falso, 0).as_deref(), Some("Mi Agente"));
+        puerta.cerrar().await;
+        // Sin él, el del cliente MCP; uno vacío no cuenta.
+        let puerta = cliente(&falso, ClientePuerta::Mcp).con_nombre(Some("  ".into()));
+        assert_eq!(puerta.nombre(), None);
+        puerta.fijar_nombre_si_falta("");
+        assert_eq!(puerta.nombre(), None);
+        puerta.fijar_nombre_si_falta("Claude Code");
+        puerta.pedir(Peticion::Hosts).await.unwrap();
+        assert_eq!(nombre_del_hola(&falso, 1).as_deref(), Some("Claude Code"));
+        puerta.cerrar().await;
+        // Un nombre enorme se recorta a lo que mira el servidor.
+        let puerta = cliente(&falso, ClientePuerta::Cli).con_nombre(Some("x".repeat(10_000)));
+        puerta.pedir(Peticion::Hosts).await.unwrap();
+        assert_eq!(
+            nombre_del_hola(&falso, 2).map(|nombre| nombre.chars().count()),
+            Some(super::super::nombre::MIRADO_CARACTERES)
+        );
+        puerta.cerrar().await;
     }
 }

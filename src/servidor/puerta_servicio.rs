@@ -45,11 +45,12 @@
 //!   no puede llevar ningún carácter de control (un salto de línea rompe el
 //!   escapado dentro de un comentario o de un heredoc literal) ni empezar por `-`
 //!   (la herramienta del snippet lo leería como una opción): es más estricto que el
-//!   escritorio a propósito, porque un snippet no crítico corre sin que nadie vea
-//!   el comando. El comando queda
+//!   escritorio a propósito, porque con la vía libre un snippet corre sin que
+//!   nadie vea el comando. El comando queda
 //!   **ya resuelto** en el plan: la ejecución usa ESTO y no relee `SNIPPETS`.
-//!   Un snippet que no es crítico y está en un host sin verificaciones no pide
-//!   aprobación; uno crítico o en un host con verificaciones delibera.
+//!   Si pide aprobación lo decide el modo (Fase 18b, D510): en *con aprobación*
+//!   todo snippet espera el `Ctrl+K` de la persona, y uno crítico o en un host
+//!   con verificaciones, además, delibera.
 //! - **`ejecutar_snippet`**: `exec` por una conexión del pool sin diálogos, como
 //!   una ejecución del escritorio (`ejecuciones::ejecutar_exec`), con el plazo
 //!   del snippet y cancelable. Una ejecución de la puerta cuenta como trabajo del
@@ -183,8 +184,8 @@ pub(super) async fn preparar(
 }
 
 /// El detalle del diálogo de aprobación sin nada puesto: lo que rellena cada
-/// herramienta, y el ciclo de vida lo demás (agente, host, nivel y fechas).
-fn detalle_base(peticion: &PeticionRemota, herramienta: &str) -> DetallePeticionAgente {
+/// herramienta, y el ciclo de vida lo demás (agente, host, modo y fechas).
+pub(super) fn detalle_base(peticion: &PeticionRemota, herramienta: &str) -> DetallePeticionAgente {
     DetallePeticionAgente {
         peticion: 0,
         agente: String::new(),
@@ -520,7 +521,6 @@ async fn preparar_accion(
         detalle,
         sudo,
         deliberacion,
-        sin_aprobacion: false,
     })
 }
 
@@ -1094,8 +1094,8 @@ async fn preparar_snippet(
     };
     let comando = resolver_comando(&snippet, variables)?;
 
-    // Un snippet crítico, o en un host con verificaciones, delibera; el resto no
-    // pide aprobación y se ejecuta al momento.
+    // Un snippet crítico, o en un host con verificaciones, delibera. Si los
+    // demás piden la aprobación de la persona lo decide el modo (D510), no esto.
     let delibera = snippet.critico || lectura.verificaciones;
     let mut detalle = detalle_base(peticion, "lanzar_snippet");
     detalle.snippet = Some(snippet.nombre.clone());
@@ -1122,7 +1122,6 @@ async fn preparar_snippet(
         detalle,
         sudo: NecesidadSudo::No,
         deliberacion,
-        sin_aprobacion: !delibera,
     })
 }
 
@@ -1362,6 +1361,7 @@ mod pruebas {
             host,
             hosts: std::collections::HashMap::new(),
             config: crate::config::SeccionAgentes::default(),
+            modo: crate::almacen::agentes::ModoAgente::ConAprobacion,
             sensibles: false,
             patrones_sensibles: Vec::new(),
         }

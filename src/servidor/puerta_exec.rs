@@ -854,7 +854,7 @@ async fn correr_orden(
 
 /// La respuesta de `ejecutar`: texto legible con los dos flujos y el JSON
 /// `{salida, salida_error, codigo, duracion_ms, truncado, tapados,
-/// neutralizados}`. Si con el `tope_salida_kib` del permiso no cabe en un
+/// neutralizados}`. Si con el `tope_salida_kib` de `[agentes]` no cabe en un
 /// mensaje de la puerta (cada flujo va dos veces y el escapado duplica los
 /// saltos de línea), se rehace con un tope menor hasta que quepa.
 fn respuesta_de_orden(
@@ -1373,7 +1373,7 @@ fn error_de_logs(codigo: i32, objetivo: &ObjetivoLog) -> ErrorPuerta {
         ),
         SALIDA_NECESITA_SUDO => ErrorPuerta::nuevo(
             CodigoError::NecesitaSudo,
-            "Leer esos logs necesita la contraseña de sudo y en el nivel «mirar» MAGI no la pide. \
+            "Leer esos logs necesita la contraseña de sudo y MAGI no la pide para leer logs. \
              Pide a la persona que los lea ella o que dé acceso de lectura a ese usuario (grupo \
              systemd-journal o docker).",
         ),
@@ -2274,6 +2274,7 @@ mod pruebas {
             host: host("web-01"),
             hosts: std::collections::HashMap::new(),
             config: crate::config::SeccionAgentes::default(),
+            modo: crate::almacen::agentes::ModoAgente::ConAprobacion,
             sensibles: false,
             patrones_sensibles: Vec::new(),
         }

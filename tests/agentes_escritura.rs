@@ -37,7 +37,6 @@ use tokio::net::UnixStream;
 use tokio_stream::StreamExt as _;
 use tokio_util::codec::FramedRead;
 
-use magi::agentes::claves;
 use magi::agentes::peticiones::{
     DecisionAgente, DetallePeticionAgente, NecesidadSudo, ResolucionAgente,
 };
@@ -45,7 +44,7 @@ use magi::agentes::protocolo::{
     ClientePuerta, CodigoError, EstadoPeticion, MensajePuertaCliente, MensajePuertaServidor,
     VERSION_PUERTA,
 };
-use magi::almacen::agentes::{DestinoPermiso, NivelAgente};
+use magi::almacen::agentes::{DestinoModo, ModoAgente};
 use magi::config::{Config, Rutas};
 use magi::deliberacion::{
     ComprobacionesHost, DatosVerificaciones, NuevaDeliberacion, ResultadoDeliberacion, Veredicto,
@@ -55,6 +54,7 @@ use magi::servidor::puerta::{self, GanchoPruebas};
 use magi::servidor::puerta_exec::{ARRANQUE_CON_ENTRADA, SCRIPT_AGENTES};
 
 use binarios::BinariosFalsos;
+use comun::agentes::{dar_modo, sembrar_clave};
 use comun::*;
 
 // ------------------------------------------------------------- la puerta
@@ -84,7 +84,9 @@ impl Puerta {
                 cliente: ClientePuerta::Mcp,
                 version_app: Some("1.7.0".into()),
                 pid: Some(4242),
-                nombre: None,
+                // El nombre que declara el agente (Fase 18b): sale en REGISTRO, en
+                // la deliberación y en los avisos.
+                nombre: Some("claude".into()),
             })
             .await;
         let respuesta = puerta.leer().await.expect("respuesta al Hola");
@@ -187,20 +189,13 @@ struct Agente {
     clave: String,
 }
 
-fn sembrar(rutas: &Rutas, nivel: NivelAgente, sensibles: bool, hosts: &[i64]) -> Agente {
-    let destinos: Vec<DestinoPermiso> = hosts.iter().map(|id| DestinoPermiso::Host(*id)).collect();
-    con_almacen(rutas, |almacen| {
-        let generada = claves::generar().expect("clave");
-        let id = almacen
-            .crear_agente("claude", "", &generada.hash, &generada.prefijo)
-            .expect("ficha");
-        almacen
-            .dar_permiso_agente(id, nivel, sensibles, &destinos, 8)
-            .expect("permiso");
-        Agente {
-            clave: generada.clave.to_string(),
-        }
-    })
+/// La clave del equipo y un modo en esos hosts (Fase 18b: los sensibles los
+/// decide el modo).
+fn sembrar(rutas: &Rutas, modo: ModoAgente, hosts: &[i64]) -> Agente {
+    let clave = sembrar_clave(rutas);
+    let destinos: Vec<DestinoModo> = hosts.iter().map(|id| DestinoModo::Host(*id)).collect();
+    dar_modo(rutas, modo, &destinos);
+    Agente { clave }
 }
 
 fn cambiar_usuario_del_host(rutas: &Rutas, host_id: i64, usuario: &str) {
@@ -299,8 +294,7 @@ struct OpcionesBanco {
     /// corre las pruebas).
     usuario: Option<String>,
     sudo: &'static str,
-    sensibles: bool,
-    nivel: NivelAgente,
+    modo: ModoAgente,
     binarios: Vec<(&'static str, &'static str)>,
 }
 
@@ -309,8 +303,7 @@ impl Default for OpcionesBanco {
         Self {
             usuario: None,
             sudo: "sin_clave",
-            sensibles: false,
-            nivel: NivelAgente::Shell,
+            modo: ModoAgente::ConAprobacion,
             binarios: Vec::new(),
         }
     }
@@ -354,7 +347,7 @@ async fn montar(opciones: OpcionesBanco) -> Option<Banco> {
     if let Some(usuario) = &opciones.usuario {
         cambiar_usuario_del_host(&rutas, host, usuario);
     }
-    let agente = sembrar(&rutas, opciones.nivel, opciones.sensibles, &[host]);
+    let agente = sembrar(&rutas, opciones.modo, &[host]);
     let puerta = Puerta::conectada(&rutas, &agente.clave).await;
     puerta::fijar_gancho_de_pruebas(
         &rutas,
@@ -1122,14 +1115,21 @@ async fn sin_crear_y_sin_fichero_o_sin_el_directorio_da_no_existe_y_no_crea_dire
 }
 
 #[tokio::test]
-async fn las_rutas_protegidas_no_se_escriben_ni_con_permiso_de_sensibles_ni_a_traves_de_un_enlace()
-{
-    let Some(mut banco) = montar(OpcionesBanco {
-        sensibles: true,
+async fn las_rutas_protegidas_no_se_escriben_en_ningun_modo_ni_a_traves_de_un_enlace() {
+    // En *mirar* tampoco: el código es el de la ruta, no el del modo.
+    let Some(mut mirar) = montar(OpcionesBanco {
+        modo: ModoAgente::Mirar,
         ..OpcionesBanco::default()
     })
     .await
     else {
+        return;
+    };
+    let (codigo, _) = mal(mirar.escribir("/etc/sudoers", "x\n", false).await);
+    assert_eq!(codigo, CodigoError::RutaProtegida);
+    drop(mirar);
+
+    let Some(mut banco) = montar(OpcionesBanco::default()).await else {
         return;
     };
     // La ruta pedida.
@@ -1180,34 +1180,39 @@ async fn las_rutas_protegidas_no_se_escriben_ni_con_permiso_de_sensibles_ni_a_tr
         .all(|fila| !fila.contains("escritos")));
 }
 
+/// Fase 18b (§7.3): en *mirar* un sensible ni se escribe (`fichero_sensible`);
+/// en *con aprobación* se escribe como cualquier otro fichero, con su diff y el
+/// `Ctrl+K` de la persona, también a través de un enlace.
 #[tokio::test]
-async fn un_fichero_sensible_pide_el_permiso_y_con_el_se_escribe_tambien_a_traves_de_un_enlace() {
-    // Sin el permiso de «sensibles».
-    let Some(mut sin) = montar(OpcionesBanco::default()).await else {
-        return;
-    };
-    let ruta = sin.ruta(".env");
-    let (codigo, _) = mal(sin.escribir(&ruta, "A=1\n", true).await);
-    assert_eq!(codigo, CodigoError::FicheroSensible);
-    // Un enlace inocente a un .pem: la ruta real es sensible.
-    std::fs::write(sin.camino("clave.pem"), "x\n").unwrap();
-    symlink(sin.camino("clave.pem"), sin.camino("ok.txt")).unwrap();
-    let ruta = sin.ruta("ok.txt");
-    let (codigo, _) = mal(sin.escribir(&ruta, "y\n", false).await);
-    assert_eq!(codigo, CodigoError::FicheroSensible);
-    assert_eq!(
-        std::fs::read_to_string(sin.camino("clave.pem")).unwrap(),
-        "x\n"
-    );
-    drop(sin);
-
-    // Con el permiso, se escribe como cualquier otro (con aprobación).
-    let Some(mut con) = montar(OpcionesBanco {
-        sensibles: true,
+async fn un_fichero_sensible_en_mirar_no_se_escribe_y_en_con_aprobacion_va_con_su_diff() {
+    let Some(mut mirar) = montar(OpcionesBanco {
+        modo: ModoAgente::Mirar,
         ..OpcionesBanco::default()
     })
     .await
     else {
+        return;
+    };
+    let ruta = mirar.ruta(".env");
+    let (codigo, mensaje) = mal(mirar.escribir(&ruta, "A=1\n", true).await);
+    assert_eq!(codigo, CodigoError::FicheroSensible);
+    assert!(mensaje.contains("«mirar»"), "{mensaje}");
+    // Un enlace inocente a un .pem: en *mirar* no se escribe nada (no es una
+    // lectura), sea cual sea su ruta real.
+    std::fs::write(mirar.camino("clave.pem"), "x\n").unwrap();
+    symlink(mirar.camino("clave.pem"), mirar.camino("ok.txt")).unwrap();
+    let ruta = mirar.ruta("ok.txt");
+    let (codigo, _) = mal(mirar.escribir(&ruta, "y\n", false).await);
+    assert_eq!(codigo, CodigoError::NivelInsuficiente);
+    assert_eq!(
+        std::fs::read_to_string(mirar.camino("clave.pem")).unwrap(),
+        "x\n"
+    );
+    assert!(!mirar.camino(".env").exists());
+    drop(mirar);
+
+    // En *con aprobación*, se escribe como cualquier otro (con su diff).
+    let Some(mut con) = montar(OpcionesBanco::default()).await else {
         return;
     };
     let ruta = con.ruta(".env");
@@ -1217,6 +1222,19 @@ async fn un_fichero_sensible_pide_el_permiso_y_con_el_se_escribe_tambien_a_trave
     assert_eq!(
         std::fs::read_to_string(con.camino(".env")).unwrap(),
         "A=1\n"
+    );
+    // Y a través de un enlace a un .pem: la persona ve el diff del destino real.
+    std::fs::write(con.camino("clave.pem"), "x\n").unwrap();
+    symlink(con.camino("clave.pem"), con.camino("ok.txt")).unwrap();
+    let ruta = con.ruta("ok.txt");
+    let peticion = con.escribir_pendiente(&ruta, "y\n", false).await;
+    let detalle = con.detalle(peticion).await;
+    let diff = detalle.diff.expect("diff");
+    assert!(diff.contains("-x") && diff.contains("+y"), "{diff}");
+    let _ = con.aprobar_y_esperar_hecha(peticion).await;
+    assert_eq!(
+        std::fs::read_to_string(con.camino("clave.pem")).unwrap(),
+        "y\n"
     );
 }
 
@@ -1740,7 +1758,7 @@ async fn con_sudo_y_contrasena_buena_se_instala_con_install_y_mv_orden_a_orden()
 
     // REGISTRO: con sudo, la ruta, los bytes y el SHA-256; nada de la contraseña.
     let fila = banco.acciones().pop().unwrap();
-    assert!(fila.contains("sudo sí"), "{fila}");
+    assert!(fila.contains("sudo si ·"), "{fila}");
     assert!(fila.contains("escritos 10 B"), "{fila}");
     assert!(fila.contains(&sha256_hex(b"worker 4;\n")), "{fila}");
 
@@ -2160,7 +2178,7 @@ async fn ejecutar_con_sudo_pasa_los_argumentos_tal_cual_con_la_contrasena_por_la
     // El fichero de la orden quedó como pedía el agente, y REGISTRO lo anota con
     // sudo y la orden con sudo delante, sin la salida.
     let fila = banco.acciones().pop().unwrap();
-    assert!(fila.contains("sudo sí"), "{fila}");
+    assert!(fila.contains("sudo si ·"), "{fila}");
     assert!(fila.contains("sudo -- echo"), "{fila}");
     assert!(!fila.contains("hola mundo a;b $(x) it's\n"), "{fila}");
     comprobar_que_la_clave_no_esta_en_ningun_sitio(
@@ -2869,12 +2887,7 @@ impl Drop for LimpiezaDelHogar {
 /// o un `rc` que se ejecuta al entrar por SSH.
 #[tokio::test]
 async fn escribir_por_la_ruta_real_de_un_directorio_protegido_enlazado_es_protegido() {
-    let Some(mut banco) = montar(OpcionesBanco {
-        sensibles: true,
-        ..OpcionesBanco::default()
-    })
-    .await
-    else {
+    let Some(mut banco) = montar(OpcionesBanco::default()).await else {
         return;
     };
     let nombre = format!("magi-dotfiles-{}", std::process::id());
@@ -4474,7 +4487,7 @@ async fn una_escritura_con_sudo_cortada_con_el_mv_ya_lanzado_se_anota_cuando_se_
     assert!(fila.contains("escritos 6 B"), "{fila}");
     assert!(fila.contains(&sha256_hex(b"nuevo\n")), "{fila}");
     assert!(fila.contains("escribir_fichero"), "{fila}");
-    assert!(fila.contains("sudo sí"), "{fila}");
+    assert!(fila.contains("sudo si ·"), "{fila}");
     assert_eq!(sobrantes(banco.remoto.path()), Vec::<String>::new());
 }
 

@@ -5,6 +5,7 @@ use std::collections::HashMap;
 
 use serde_json::Value;
 
+use crate::almacen::agentes::ModoAgente;
 use crate::config::SeccionAgentes;
 use crate::modelo::Host;
 
@@ -64,8 +65,12 @@ pub struct PeticionRemota {
     pub hosts: HashMap<i64, Host>,
     /// `[agentes]` de `config.toml`: topes y plazos.
     pub config: SeccionAgentes,
-    /// Puede tocar ficheros sensibles (Fase 18b: lo decide el modo,
-    /// `modos::sensibles_permitidos`; LEGADO-S1: la casilla de la F18).
+    /// El modo efectivo del agente en el host (Fase 18b): lo que se le dice
+    /// cuando la ruta real de un fichero resulta sensible.
+    pub modo: ModoAgente,
+    /// Puede tocar ficheros sensibles: lo decide el modo
+    /// (`modos::sensibles_permitidos`, §7.3). En *con aprobación*, solo lo que
+    /// la persona aprueba (leer un sensible, escribir con su diff).
     pub sensibles: bool,
     /// Patrones de ficheros sensibles: la unión de `[archivos] avisar` con los
     /// de por defecto (así vaciar `avisar` para las subidas no deja a los

@@ -23,8 +23,9 @@ pub struct RefLibre {
 pub(super) const AUN_NO: &str = "la vía libre llega con el Sprint 2 de la Fase 18b";
 
 /// El servidor acaba de releer los modos (`ModosCambiados` o la relectura
-/// periódica): abre, cierra o rearma las vías libres. CONTRATO-S2-LIBRE.
-#[expect(dead_code, reason = "CONTRATO-S2-LIBRE")]
+/// periódica, `puerta::modos_cambiados`), ya en `estado.modos_agentes`: abre,
+/// cierra o rearma las vías libres. CONTRATO-S2-LIBRE: en el Sprint 1 no hace
+/// nada.
 pub(super) fn modos_releidos(estado: &mut EstadoServidor) {
     let _ = estado;
 }

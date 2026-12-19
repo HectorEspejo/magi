@@ -1,0 +1,15 @@
+---
+source: tests/redimensionado/vistas_r.rs
+---
+┌ MAGI · FLOTA ────────────── 4 hosts ─┐
+│┌ MODO PARA AGENTES ─────────────────┐│
+││    [ ] todos los h…                ││
+││    todos · 5 hosts                 ││
+││    [ ] produc…eu-01  host          ││
+││  ▸ [x] produc…eu-02  host          ││
+││ Destino  [x] produccion-web-eu-02  ││
+││          host                      ││
+││ espacio marcar   ⇥ campo   ↵ dar   ││
+││ esc cancelar                       ││
+└└────────────────────────────── 6/17 ┘┘
+ ↵ ssh  r sondear  ⇥ detalle  ? más

@@ -1,14 +1,21 @@
 //! Los bloques de configuración que MAGI da para conectar un agente (informe de
-//! la Fase 18, §7.11, D473 y R210): el de Claude Code y el genérico
-//! (`mcpServers`). MAGI no escribe la configuración de Claude Code ni la de
-//! otras aplicaciones: da el bloque y la persona lo aplica.
+//! la Fase 18, §7.11, D473 y R210, y de la 18b, §7.10): el de Claude Code y el
+//! genérico (`mcpServers`). MAGI no escribe la configuración de Claude Code ni
+//! la de otras aplicaciones: da el bloque y la persona lo aplica.
+//!
+//! Desde la 18b hay una sola clave por equipo, que `magi mcp` lee de
+//! `agentes.clave` (la carpeta de datos de MAGI, que el sandbox ya niega): **el
+//! bloque de Linux y el genérico no llevan la clave**, y sí el nombre del agente
+//! (`MAGI_AGENTE_NOMBRE`). El de macOS la lleva solo en el `env` del sandbox,
+//! para que `magi agente` funcione dentro (desde el sandbox no se lee el
+//! fichero): es el único que la lleva.
 //!
 //! # El bloque de Claude Code
 //!
 //! Tres pasos, con las rutas ya resueltas: absolutas, o con `~/`, que el
 //! sandbox entiende como el home (D506); las variables no las expande.
 //!
-//! 1. La orden `claude mcp add --env MAGI_AGENTE_CLAVE=… --scope user
+//! 1. La orden `claude mcp add --env MAGI_AGENTE_NOMBRE=… --scope user
 //!    --transport stdio magi -- magi mcp`, en dos líneas con `\`. Los `--env`
 //!    van primero: `--env` admite varios pares y, si el nombre fuera justo
 //!    detrás del último, `claude mcp add` lo leería como otro par y rechazaría
@@ -17,24 +24,25 @@
 //!    XDG_RUNTIME_DIR=<padre del directorio de ejecución de MAGI>`: un
 //!    anfitrión MCP que no la pasa calcula `/tmp/magi-agentes-<uid>`, no
 //!    encuentra la puerta del servidor que sí corre y arranca un segundo
-//!    servidor sobre la misma `magi.db` (decisión del sprint 1, que el ejemplo
-//!    del informe no recoge). Solo se pone cuando el directorio de ejecución
-//!    sale de ella (`<XDG_RUNTIME_DIR>/magi`); con el de reserva
+//!    servidor sobre la misma `magi.db` (decisión del sprint 1 de la F18, que
+//!    el ejemplo del informe no recoge). Solo se pone cuando el directorio de
+//!    ejecución sale de ella (`<XDG_RUNTIME_DIR>/magi`); con el de reserva
 //!    (`/tmp/magi-<uid>`) el agente calcula el mismo sin ayuda, y en macOS
-//!    MAGI no la lee.
+//!    MAGI no la lee. El nombre va normalizado (`nombre::normalizar`), como lo
+//!    guardará el servidor.
 //! 2. El JSON de ajustes para `~/.claude/settings.json`: el sandbox activado y
 //!    sin arrancar sin él ni reintentar fuera, `~/.ssh` negado como credencial
-//!    y `filesystem.denyRead` con las carpetas de MAGI (datos, configuración,
-//!    estado y ejecución), el bus de sesión (de `DBUS_SESSION_BUS_ADDRESS`,
-//!    solo si es `unix:path=`, y el de por defecto, `<XDG_RUNTIME_DIR>/bus`,
-//!    si existe, esté o no la variable: es donde lo buscan GDBus y `sd-bus`),
-//!    las carpetas de control del llavero (`keyring` y `gcr`, solo si existen)
-//!    y el agente SSH (`SSH_AUTH_SOCK`, si está, y `ssh-agent.socket` del
-//!    mismo directorio, si existe, esté o no la variable: como el bus, sigue
-//!    ahí aunque la variable apunte a otro agente). Sin duplicados y siempre en
-//!    ese orden. Si el
-//!    bloque se genera sin `DBUS_SESSION_BUS_ADDRESS`, [`avisos_del_bloque`] lo
-//!    dice: el bus podría estar en otra ruta que no se ve desde ahí.
+//!    y `filesystem.denyRead` con las carpetas de MAGI (datos, con
+//!    `agentes.clave` dentro, configuración, estado y ejecución), el bus de
+//!    sesión (de `DBUS_SESSION_BUS_ADDRESS`, solo si es `unix:path=`, y el de
+//!    por defecto, `<XDG_RUNTIME_DIR>/bus`, si existe, esté o no la variable:
+//!    es donde lo buscan GDBus y `sd-bus`), las carpetas de control del llavero
+//!    (`keyring` y `gcr`, solo si existen) y el agente SSH (`SSH_AUTH_SOCK`, si
+//!    está, y `ssh-agent.socket` del mismo directorio, si existe, esté o no la
+//!    variable: como el bus, sigue ahí aunque la variable apunte a otro
+//!    agente). Sin duplicados y siempre en ese orden. Si el bloque se genera
+//!    sin `DBUS_SESSION_BUS_ADDRESS`, [`avisos_del_bloque`] lo dice: el bus
+//!    podría estar en otra ruta que no se ve desde ahí.
 //! 3. Reiniciar Claude Code y pedir al agente que ejecute `magi agente
 //!    comprobar`.
 //!
@@ -51,17 +59,19 @@
 //!
 //! # El bloque genérico
 //!
-//! Solo el JSON `mcpServers` (el diálogo lo copia tal cual); los consejos de
-//! aislamiento los escribe la orden `magi agentes config generica` por la
-//! salida de errores ([`CONSEJO_GENERICO`]).
+//! Solo el JSON `mcpServers`, con el nombre y, en Linux, el directorio de
+//! ejecución en `env` (la vista lo copia tal cual); los consejos de aislamiento
+//! los escribe la orden `magi agentes config generica` por la salida de errores
+//! ([`CONSEJO_GENERICO`]).
 //!
 //! # Lo puro y lo del proceso
 //!
 //! Las funciones `*_con` son puras: la plataforma y el entorno (bus de sesión,
 //! agente SSH y qué carpetas del llavero existen) entran en un
-//! [`EntornoConfig`], para probar los dos sistemas desde Linux. Las de siempre
-//! ([`bloque_claude`] y [`bloque_generico`], que usa el diálogo de nuevo
-//! agente) lo toman del proceso con [`EntornoConfig::del_proceso`].
+//! [`EntornoConfig`], y la clave, ya leída, para probar los dos sistemas desde
+//! Linux. [`bloque`] (el que usan la vista Agentes, `c`, y `magi agentes
+//! config`) lo toma del proceso con [`EntornoConfig::del_proceso`] y lee
+//! `agentes.clave` solo si el bloque la lleva ([`lleva_clave`]).
 //!
 //! Las claves de ajustes son las de la documentación de Claude Code de
 //! diciembre de 2026. Si Claude Code las cambia (R210), el cambio va aquí, con
@@ -70,14 +80,110 @@
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
+use zeroize::Zeroizing;
 
+use crate::protocolo::Secreto;
 use crate::rutas::Rutas;
+
+use super::clave::MotivoSinClave;
 
 /// El nombre con que el bloque registra el servidor MCP en el agente.
 pub const NOMBRE_SERVIDOR_MCP: &str = "magi";
 
-/// La variable de entorno con la clave del agente.
+/// La variable de entorno con la clave del agente (solo en el `env` del
+/// sandbox del bloque de macOS).
 pub const VARIABLE_CLAVE: &str = "MAGI_AGENTE_CLAVE";
+
+/// La variable de entorno con el nombre que declara el agente.
+pub const VARIABLE_NOMBRE: &str = super::nombre::VARIABLE_NOMBRE;
+
+/// Para qué cliente es el bloque (la vista Agentes, `c`, y `magi agentes config
+/// claude|generica`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClienteBloque {
+    /// Claude Code: la orden `claude mcp add` y los ajustes del sandbox.
+    Claude,
+    /// Otro cliente MCP: el bloque `mcpServers`.
+    Generico,
+}
+
+impl ClienteBloque {
+    /// El nombre del agente cuando no se elige otro (informe de la 18b, §4.1):
+    /// `claude` para Claude Code y `agente` para otro cliente.
+    #[must_use]
+    pub const fn nombre_por_defecto(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Generico => super::nombre::POR_DEFECTO,
+        }
+    }
+}
+
+/// ¿Lleva la clave el bloque? Solo el de Claude Code en macOS, en el `env` del
+/// sandbox (§7.10): los demás no, porque `magi mcp` la lee de `agentes.clave`.
+#[must_use]
+pub fn lleva_clave(cliente: ClienteBloque, plataforma: Plataforma) -> bool {
+    cliente == ClienteBloque::Claude && plataforma == Plataforma::MacOs
+}
+
+/// El bloque de configuración de un agente con lo del proceso (la plataforma,
+/// su entorno y las carpetas que existen): el que copia la vista Agentes (`c`)
+/// y el que escribe `magi agentes config`. Lee `agentes.clave` solo si el bloque
+/// la lleva ([`lleva_clave`]); si no se puede usar, el motivo. Va en
+/// `Zeroizing`: en macOS lleva la clave.
+pub fn bloque(
+    cliente: ClienteBloque,
+    nombre: &str,
+    rutas: &Rutas,
+) -> Result<Zeroizing<String>, MotivoSinClave> {
+    bloque_con(
+        cliente,
+        nombre,
+        rutas,
+        &EntornoConfig::del_proceso(rutas),
+        &super::clave::leer,
+    )
+}
+
+/// El bloque de Claude Code con lo del proceso ([`bloque`] con
+/// `ClienteBloque::Claude`): en macOS lee `agentes.clave`, y si no se puede
+/// usar, el motivo.
+pub fn bloque_claude(nombre: &str, rutas: &Rutas) -> Result<Zeroizing<String>, MotivoSinClave> {
+    bloque(ClienteBloque::Claude, nombre, rutas)
+}
+
+/// El bloque genérico con lo del proceso: nunca lleva la clave, así que no lee
+/// nada ni puede fallar.
+#[must_use]
+pub fn bloque_generico(nombre: &str, rutas: &Rutas) -> String {
+    bloque_generico_con(nombre, rutas, &EntornoConfig::del_proceso(rutas))
+}
+
+/// [`bloque`] con el entorno y el lector de `agentes.clave` dados (las pruebas).
+pub fn bloque_con(
+    cliente: ClienteBloque,
+    nombre: &str,
+    rutas: &Rutas,
+    entorno: &EntornoConfig,
+    lector: &dyn Fn(&Path) -> Result<Secreto, MotivoSinClave>,
+) -> Result<Zeroizing<String>, MotivoSinClave> {
+    Ok(Zeroizing::new(match cliente {
+        ClienteBloque::Generico => bloque_generico_con(nombre, rutas, entorno),
+        ClienteBloque::Claude => {
+            let clave = if lleva_clave(cliente, entorno.plataforma) {
+                Some(lector(&super::clave::ruta(rutas))?)
+            } else {
+                None
+            };
+            bloque_claude_con(
+                nombre,
+                clave.as_ref().map(Secreto::como_str),
+                rutas,
+                entorno,
+            )
+        }
+    }))
+}
 
 /// Los consejos del bloque genérico (informe, §7.11): `magi agentes config
 /// generica` los escribe por la salida de errores, para que la estándar siga
@@ -420,9 +526,10 @@ struct EntornoDeAjustes {
 }
 
 /// Los ajustes del sandbox para `~/.claude/settings.json`, como JSON con
-/// sangría y un salto de línea al final.
+/// sangría y un salto de línea al final. La clave va en `env` solo en macOS (y
+/// solo si se da): en Linux no se usa.
 #[must_use]
-pub fn ajustes_de_claude(clave: &str, rutas: &Rutas, entorno: &EntornoConfig) -> String {
+pub fn ajustes_de_claude(clave: Option<&str>, rutas: &Rutas, entorno: &EntornoConfig) -> String {
     let macos = entorno.plataforma == Plataforma::MacOs;
     let ajustes = Ajustes {
         sandbox: AjustesSandbox {
@@ -446,7 +553,7 @@ pub fn ajustes_de_claude(clave: &str, rutas: &Rutas, entorno: &EntornoConfig) ->
                     .to_string()],
             }),
         },
-        env: macos.then(|| EntornoDeAjustes {
+        env: clave.filter(|_| macos).map(|clave| EntornoDeAjustes {
             clave: clave.to_string(),
         }),
     };
@@ -476,10 +583,11 @@ fn palabra_de_shell(texto: &str) -> String {
 const OPCIONES_DE_REGISTRO: &str = "--scope user --transport stdio";
 
 /// La orden `claude mcp add …`, en dos líneas con `\` como el ejemplo del
-/// informe (§7.11): primero todos los `--env`, y luego `--scope` y
-/// `--transport`, el nombre y `-- magi mcp`.
-fn orden_de_registro(clave: &str, rutas: &Rutas, entorno: &EntornoConfig) -> String {
-    let mut variables = vec![format!("{VARIABLE_CLAVE}={clave}")];
+/// informe (§7.10 de la 18b): primero todos los `--env` (el nombre y, en Linux,
+/// el directorio de ejecución), y luego `--scope` y `--transport`, el nombre del
+/// servidor y `-- magi mcp`. Nunca lleva la clave.
+fn orden_de_registro(nombre: &str, rutas: &Rutas, entorno: &EntornoConfig) -> String {
+    let mut variables = vec![format!("{VARIABLE_NOMBRE}={}", nombre_del_bloque(nombre))];
     if let Some(runtime) = runtime_para_el_agente(rutas, entorno.plataforma) {
         variables.push(format!("XDG_RUNTIME_DIR={runtime}"));
     }
@@ -493,34 +601,37 @@ fn orden_de_registro(clave: &str, rutas: &Rutas, entorno: &EntornoConfig) -> Str
     texto
 }
 
+/// El nombre del agente tal como lo guardará el servidor
+/// (`nombre::normalizar`): «Claude Code» queda `claude-code`, y lo que no deja
+/// nada, `agente`. Así el bloque dice lo que se verá en MAGI.
+fn nombre_del_bloque(nombre: &str) -> String {
+    super::nombre::normalizar(nombre)
+}
+
 /// La recomendación del filtro seccomp, solo en Linux (D506): el sandbox
 /// arranca sin él, pero sin él no bloquea los sockets Unix y la frontera queda
 /// en lo que `denyRead` esconda (R217).
 const RECOMENDACION_SECCOMP: &str = "# En Linux, el filtro seccomp del sandbox es opcional y es \
      el que bloquea los sockets Unix:\n#   npm install -g @anthropic-ai/sandbox-runtime\n";
 
-/// El bloque de Claude Code para un agente, con lo que dice el proceso (su
-/// plataforma, su entorno y las carpetas que existen). Lo usa el diálogo de
-/// nuevo agente y `magi agentes config claude`.
-#[must_use]
-pub fn bloque_claude(nombre: &str, clave: &str, rutas: &Rutas) -> String {
-    bloque_claude_con(nombre, clave, rutas, &EntornoConfig::del_proceso(rutas))
-}
-
 /// El bloque de Claude Code con el entorno dado (puro): la orden `claude mcp
 /// add`, los ajustes del sandbox, en Linux la recomendación del filtro seccomp
-/// y el paso de reiniciar y comprobar (§7.11). La clave sale una vez en Linux
-/// y dos en macOS (la orden y `env`).
+/// y el paso de reiniciar y comprobar (§7.10 de la 18b). En Linux no lleva la
+/// clave (`clave` se ignora); en macOS va una vez, en el `env` del sandbox, si
+/// se da ([`bloque`] la lee de `agentes.clave`).
 #[must_use]
 pub fn bloque_claude_con(
-    _nombre: &str,
-    clave: &str,
+    nombre: &str,
+    clave: Option<&str>,
     rutas: &Rutas,
     entorno: &EntornoConfig,
 ) -> String {
     let mut texto = String::new();
-    texto.push_str("# 1) El servidor MCP de MAGI en Claude Code, para todos tus proyectos:\n");
-    texto.push_str(&orden_de_registro(clave, rutas, entorno));
+    texto.push_str(
+        "# 1) El servidor MCP de MAGI en Claude Code, para todos tus proyectos.\n\
+         #    La clave no va aquí: magi mcp la lee de la carpeta de MAGI.\n",
+    );
+    texto.push_str(&orden_de_registro(nombre, rutas, entorno));
     texto.push_str("\n# 2) Fusiona esto con tu ~/.claude/settings.json:\n");
     texto.push_str(&ajustes_de_claude(clave, rutas, entorno));
     if entorno.plataforma == Plataforma::Linux {
@@ -558,36 +669,26 @@ struct ServidorMcp {
 
 #[derive(Serialize)]
 struct EntornoMcp {
-    #[serde(rename = "MAGI_AGENTE_CLAVE")]
-    clave: String,
+    #[serde(rename = "MAGI_AGENTE_NOMBRE")]
+    nombre: String,
     #[serde(rename = "XDG_RUNTIME_DIR", skip_serializing_if = "Option::is_none")]
     runtime: Option<String>,
 }
 
-/// El bloque genérico `mcpServers` para otros clientes MCP, con lo que dice el
-/// proceso. Es solo JSON válido: el diálogo lo copia al portapapeles tal cual.
+/// El bloque genérico con el entorno dado (puro): solo JSON válido, que la
+/// vista copia tal cual. `command` y `args` ven `magi` en el `PATH` del cliente
+/// MCP; `env` lleva el nombre del agente y, en Linux, el directorio de ejecución
+/// del usuario (como la orden de Claude Code). Nunca lleva la clave: `magi mcp`
+/// la lee de `agentes.clave`.
 #[must_use]
-pub fn bloque_generico(nombre: &str, clave: &str, rutas: &Rutas) -> String {
-    bloque_generico_con(nombre, clave, rutas, &EntornoConfig::del_proceso(rutas))
-}
-
-/// El bloque genérico con el entorno dado (puro). `command` y `args` ven
-/// `magi` en el `PATH` del cliente MCP; `env` lleva la clave y, en Linux, el
-/// directorio de ejecución del usuario (como la orden de Claude Code).
-#[must_use]
-pub fn bloque_generico_con(
-    _nombre: &str,
-    clave: &str,
-    rutas: &Rutas,
-    entorno: &EntornoConfig,
-) -> String {
+pub fn bloque_generico_con(nombre: &str, rutas: &Rutas, entorno: &EntornoConfig) -> String {
     en_json(&DocumentoMcp {
         servidores: ServidoresMcp {
             magi: ServidorMcp {
                 comando: "magi",
                 argumentos: ["mcp"],
                 env: EntornoMcp {
-                    clave: clave.to_string(),
+                    nombre: nombre_del_bloque(nombre),
                     runtime: runtime_para_el_agente(rutas, entorno.plataforma),
                 },
             },
@@ -972,15 +1073,25 @@ mod pruebas {
 
     #[test]
     fn la_orden_de_registro_es_la_del_informe_con_el_runtime_del_usuario() {
-        let bloque = bloque_claude_con("claude", &clave(), &rutas(), &entorno_linux());
-        // Como el ejemplo del informe (§7.11, D506): los `--env` primero y,
-        // entre el último y el nombre, `--scope` y `--transport`.
-        let orden = format!(
-            "claude mcp add --env MAGI_AGENTE_CLAVE={} --env XDG_RUNTIME_DIR=/run/user/1000 \\\n  --scope user --transport stdio magi -- magi mcp\n",
-            clave()
+        let bloque =
+            bloque_claude_con("claude", Some(clave().as_str()), &rutas(), &entorno_linux());
+        // Como el ejemplo del informe (§7.10 de la 18b, D506): los `--env`
+        // primero (el nombre, sin la clave) y, entre el último y el nombre,
+        // `--scope` y `--transport`.
+        let orden = "claude mcp add --env MAGI_AGENTE_NOMBRE=claude --env \
+             XDG_RUNTIME_DIR=/run/user/1000 \\\n  --scope user --transport stdio magi -- magi mcp\n";
+        assert!(bloque.contains(orden), "{bloque}");
+        assert!(
+            bloque.starts_with(
+                "# 1) El servidor MCP de MAGI en Claude Code, para todos tus proyectos.\n\
+                 #    La clave no va aquí: magi mcp la lee de la carpeta de MAGI.\n"
+            ),
+            "{bloque}"
         );
-        assert!(bloque.contains(&orden), "{bloque}");
-        assert!(bloque.starts_with("# 1) "), "{bloque}");
+        // En Linux, la clave no sale en ningún sitio aunque se dé.
+        assert!(!bloque.contains(&clave()), "{bloque}");
+        assert!(!bloque.contains("magi_ag_"), "{bloque}");
+        assert!(!bloque.contains("MAGI_AGENTE_CLAVE"), "{bloque}");
     }
 
     /// Lo que hay entre el último `--env` de la orden y el nombre del
@@ -1028,12 +1139,12 @@ mod pruebas {
             ..rutas()
         };
         let bloques = [
-            bloque_claude_con("c", &clave(), &rutas(), &entorno_linux()),
-            bloque_claude_con("c", &clave(), &rara, &entorno_linux()),
-            bloque_claude_con("c", &clave(), &reserva, &entorno_linux()),
+            bloque_claude_con("c", Some(clave().as_str()), &rutas(), &entorno_linux()),
+            bloque_claude_con("c", Some(clave().as_str()), &rara, &entorno_linux()),
+            bloque_claude_con("c", Some(clave().as_str()), &reserva, &entorno_linux()),
             bloque_claude_con(
                 "c",
-                &clave(),
+                Some(clave().as_str()),
                 &rutas_de_macos(),
                 &EntornoConfig::vacio(Plataforma::MacOs),
             ),
@@ -1051,7 +1162,7 @@ mod pruebas {
 
     #[test]
     fn el_filtro_seccomp_se_recomienda_solo_en_linux_entre_los_pasos_2_y_3() {
-        let linux = bloque_claude_con("c", &clave(), &rutas(), &entorno_linux());
+        let linux = bloque_claude_con("c", Some(clave().as_str()), &rutas(), &entorno_linux());
         let recomendacion = "\n# En Linux, el filtro seccomp del sandbox es opcional y es el que \
              bloquea los sockets Unix:\n#   npm install -g @anthropic-ai/sandbox-runtime\n\n# 3) ";
         assert!(linux.contains(recomendacion), "{linux}");
@@ -1062,7 +1173,7 @@ mod pruebas {
         );
         let macos = bloque_claude_con(
             "c",
-            &clave(),
+            Some(clave().as_str()),
             &rutas_de_macos(),
             &EntornoConfig::vacio(Plataforma::MacOs),
         );
@@ -1074,7 +1185,12 @@ mod pruebas {
     #[test]
     fn el_runtime_solo_va_cuando_sale_de_xdg_runtime_dir_y_en_linux() {
         let con = |rutas: &Rutas, plataforma| {
-            bloque_claude_con("c", &clave(), rutas, &EntornoConfig::vacio(plataforma))
+            bloque_claude_con(
+                "c",
+                Some(clave().as_str()),
+                rutas,
+                &EntornoConfig::vacio(plataforma),
+            )
         };
         assert!(con(&rutas(), Plataforma::Linux).contains("XDG_RUNTIME_DIR=/run/user/1000 "));
         // Con el directorio de reserva, el agente calcula el mismo sin ayuda:
@@ -1088,7 +1204,6 @@ mod pruebas {
         assert!(!con(&rutas_de_macos(), Plataforma::MacOs).contains("XDG_RUNTIME_DIR"));
         let generico = bloque_generico_con(
             "c",
-            &clave(),
             &rutas_de_macos(),
             &EntornoConfig::vacio(Plataforma::MacOs),
         );
@@ -1103,7 +1218,7 @@ mod pruebas {
         };
         let bloque = bloque_claude_con(
             "c",
-            &clave(),
+            Some(clave().as_str()),
             &rara,
             &EntornoConfig::vacio(Plataforma::Linux),
         );
@@ -1111,16 +1226,17 @@ mod pruebas {
             bloque.contains("--env 'XDG_RUNTIME_DIR=/run/user/mi usuario/it'\\''s' \\\n"),
             "{bloque}"
         );
-        // Una clave con algo que el shell interpretaría va entre comillas.
+        // Un nombre con algo que el shell interpretaría sale normalizado: solo
+        // minúsculas, cifras y guiones.
         let bloque = bloque_claude_con(
-            "c",
-            "magi_ag_$(reboot);x",
+            "$(reboot);x 'Claude Code'",
+            None,
             &rutas(),
             &EntornoConfig::vacio(Plataforma::Linux),
         );
         assert!(
             bloque.contains(
-                "--env 'MAGI_AGENTE_CLAVE=magi_ag_$(reboot);x' --env XDG_RUNTIME_DIR=/run/user/1000 \\\n"
+                "--env MAGI_AGENTE_NOMBRE=reboot-x-claude-code --env XDG_RUNTIME_DIR=/run/user/1000 \\\n"
             ),
             "{bloque}"
         );
@@ -1135,7 +1251,7 @@ mod pruebas {
             ..rutas()
         };
         let entorno = EntornoConfig::vacio(Plataforma::Linux);
-        let bloque = bloque_claude_con("c", &clave(), &rara, &entorno);
+        let bloque = bloque_claude_con("c", Some(clave().as_str()), &rara, &entorno);
         assert!(
             bloque.contains("--env 'XDG_RUNTIME_DIR=/run/user/a\n# 9) otra cosa\nb' \\\n"),
             "{bloque}"
@@ -1150,7 +1266,8 @@ mod pruebas {
 
     #[test]
     fn los_ajustes_de_linux_son_un_json_valido_con_las_claves_del_informe() {
-        let bloque = bloque_claude_con("claude", &clave(), &rutas(), &entorno_linux());
+        let bloque =
+            bloque_claude_con("claude", Some(clave().as_str()), &rutas(), &entorno_linux());
         let ajustes = ajustes_del_bloque(&bloque);
         let sandbox = &ajustes["sandbox"];
         assert_eq!(sandbox["enabled"], true);
@@ -1176,7 +1293,8 @@ mod pruebas {
 
     #[test]
     fn en_linux_no_se_abre_ningun_socket_unix_ni_todos() {
-        let bloque = bloque_claude_con("claude", &clave(), &rutas(), &entorno_linux());
+        let bloque =
+            bloque_claude_con("claude", Some(clave().as_str()), &rutas(), &entorno_linux());
         for prohibido in ["allowUnixSockets", "allowAllUnixSockets", "agentes.sock"] {
             assert!(!bloque.contains(prohibido), "{prohibido} en {bloque}");
         }
@@ -1194,7 +1312,7 @@ mod pruebas {
                 desde += sitio + buscada.len();
             }
         };
-        let linux = bloque_claude_con("c", &clave(), &rutas(), &entorno_linux());
+        let linux = bloque_claude_con("c", Some(clave().as_str()), &rutas(), &entorno_linux());
         orden_en(
             &linux,
             &[
@@ -1212,7 +1330,7 @@ mod pruebas {
         );
         let macos = bloque_claude_con(
             "c",
-            &clave(),
+            Some(clave().as_str()),
             &rutas_de_macos(),
             &EntornoConfig::vacio(Plataforma::MacOs),
         );
@@ -1235,9 +1353,14 @@ mod pruebas {
     }
 
     #[test]
-    fn en_macos_la_puerta_va_en_allow_unix_sockets_y_la_clave_en_env() {
+    fn en_macos_la_puerta_va_en_allow_unix_sockets_y_la_clave_solo_en_env() {
         let entorno = EntornoConfig::vacio(Plataforma::MacOs);
-        let bloque = bloque_claude_con("claude", &clave(), &rutas_de_macos(), &entorno);
+        let bloque = bloque_claude_con(
+            "claude",
+            Some(clave().as_str()),
+            &rutas_de_macos(),
+            &entorno,
+        );
         let ajustes = ajustes_del_bloque(&bloque);
         assert_eq!(
             ajustes["sandbox"]["network"]["allowUnixSockets"],
@@ -1247,10 +1370,25 @@ mod pruebas {
         );
         assert_eq!(ajustes["env"]["MAGI_AGENTE_CLAVE"], clave());
         assert!(!bloque.contains("allowAllUnixSockets"), "{bloque}");
-        // La clave sale dos veces en macOS (la orden y `env`) y una en Linux.
-        assert_eq!(bloque.matches(&clave()).count(), 2);
-        let linux = bloque_claude_con("claude", &clave(), &rutas(), &entorno_linux());
-        assert_eq!(linux.matches(&clave()).count(), 1);
+        // La clave sale una vez en macOS (`env`), nunca en la orden, y ninguna
+        // en Linux.
+        assert_eq!(bloque.matches(&clave()).count(), 1);
+        let orden = &bloque[..bloque.find("# 2) ").unwrap()];
+        assert!(!orden.contains("MAGI_AGENTE_CLAVE"), "{orden}");
+        assert!(
+            orden.contains("--env MAGI_AGENTE_NOMBRE=claude \\\n"),
+            "{orden}"
+        );
+        let linux = bloque_claude_con("claude", Some(clave().as_str()), &rutas(), &entorno_linux());
+        assert_eq!(linux.matches(&clave()).count(), 0);
+        // Sin clave, macOS sale sin `env`.
+        let sin = ajustes_del_bloque(&bloque_claude_con(
+            "claude",
+            None,
+            &rutas_de_macos(),
+            &entorno,
+        ));
+        assert!(sin.get("env").is_none(), "{sin}");
         // Las carpetas de MAGI son las de `ProjectDirs`, sin repetirse.
         let denegadas = &ajustes["sandbox"]["filesystem"]["denyRead"];
         assert_eq!(denegadas.as_array().unwrap().len(), 2, "{denegadas}");
@@ -1258,7 +1396,7 @@ mod pruebas {
 
     #[test]
     fn el_pie_manda_reiniciar_y_comprobar() {
-        let bloque = bloque_claude_con("c", &clave(), &rutas(), &entorno_linux());
+        let bloque = bloque_claude_con("c", Some(clave().as_str()), &rutas(), &entorno_linux());
         assert!(
             bloque.ends_with(
                 "# 3) Reinicia Claude Code: /mcp debe enseñar «magi». Pide al agente que ejecute\n#    «magi agente comprobar» en su terminal y que te diga lo que sale.\n"
@@ -1277,7 +1415,7 @@ mod pruebas {
             carpetas_llavero: Vec::new(),
             sockets_usuario: Vec::new(),
         };
-        let bloque = bloque_claude_con("c", &clave(), &rutas(), &hostil);
+        let bloque = bloque_claude_con("c", Some(clave().as_str()), &rutas(), &hostil);
         let ajustes = ajustes_del_bloque(&bloque);
         assert_eq!(ajustes["sandbox"]["allowUnsandboxedCommands"], false);
         let denegadas = ajustes["sandbox"]["filesystem"]["denyRead"]
@@ -1288,21 +1426,40 @@ mod pruebas {
     }
 
     #[test]
-    fn el_nombre_del_agente_no_entra_en_el_bloque() {
-        // El bloque no depende del nombre: un nombre raro no puede colarse.
-        let a = bloque_claude_con("claude", &clave(), &rutas(), &entorno_linux());
-        let b = bloque_claude_con("\"; rm -rf /", &clave(), &rutas(), &entorno_linux());
-        assert_eq!(a, b);
-        let a = bloque_generico_con("claude", &clave(), &rutas(), &entorno_linux());
-        let b = bloque_generico_con("\"; rm -rf /", &clave(), &rutas(), &entorno_linux());
-        assert_eq!(a, b);
+    fn el_nombre_del_agente_entra_normalizado_y_no_puede_colar_nada() {
+        // Un nombre raro sale como lo guardará el servidor: ni comillas, ni
+        // espacios, ni barras.
+        let raro = "\"; rm -rf /";
+        let bloque = bloque_claude_con(raro, None, &rutas(), &entorno_linux());
+        assert!(
+            bloque.contains("--env MAGI_AGENTE_NOMBRE=rm-rf "),
+            "{bloque}"
+        );
+        assert!(!bloque.contains("rm -rf"), "{bloque}");
+        let generico = bloque_generico_con(raro, &rutas(), &entorno_linux());
+        let valor: Value = serde_json::from_str(&generico).unwrap();
+        assert_eq!(
+            valor["mcpServers"]["magi"]["env"]["MAGI_AGENTE_NOMBRE"],
+            "rm-rf"
+        );
+        // «Claude Code» queda `claude-code`, y lo que no deja nada, `agente`.
+        let claude = bloque_claude_con("Claude Code", None, &rutas(), &entorno_linux());
+        assert!(
+            claude.contains("MAGI_AGENTE_NOMBRE=claude-code "),
+            "{claude}"
+        );
+        let vacio = bloque_generico_con("···", &rutas(), &entorno_linux());
+        assert!(
+            vacio.contains("\"MAGI_AGENTE_NOMBRE\": \"agente\""),
+            "{vacio}"
+        );
     }
 
     // ------------------------------------------------------------ el genérico
 
     #[test]
     fn el_bloque_generico_es_solo_json_con_el_servidor_magi() {
-        let bloque = bloque_generico_con("claude", &clave(), &rutas(), &entorno_linux());
+        let bloque = bloque_generico_con("agente", &rutas(), &entorno_linux());
         assert!(bloque.starts_with("{\n"), "{bloque}");
         assert!(bloque.ends_with("}\n"), "{bloque}");
         assert!(!bloque.contains('#'), "ni comentarios: {bloque}");
@@ -1311,10 +1468,12 @@ mod pruebas {
         let magi = &valor["mcpServers"]["magi"];
         assert_eq!(magi["command"], "magi");
         assert_eq!(magi["args"], serde_json::json!(["mcp"]));
-        assert_eq!(magi["env"]["MAGI_AGENTE_CLAVE"], clave());
+        assert_eq!(magi["env"]["MAGI_AGENTE_NOMBRE"], "agente");
         assert_eq!(magi["env"]["XDG_RUNTIME_DIR"], "/run/user/1000");
         assert_eq!(magi["env"].as_object().unwrap().len(), 2);
-        assert_eq!(bloque.matches(&clave()).count(), 1);
+        // Sin clave: `magi mcp` la lee de `agentes.clave`.
+        assert!(!bloque.contains("magi_ag_"), "{bloque}");
+        assert!(!bloque.contains("MAGI_AGENTE_CLAVE"), "{bloque}");
         // El orden del informe: command, args y env.
         let (c, a, e) = (
             bloque.find("\"command\"").unwrap(),
@@ -1322,7 +1481,7 @@ mod pruebas {
             bloque.find("\"env\"").unwrap(),
         );
         assert!(c < a && a < e, "{bloque}");
-        assert!(bloque.find("MAGI_AGENTE_CLAVE") < bloque.find("XDG_RUNTIME_DIR"));
+        assert!(bloque.find("MAGI_AGENTE_NOMBRE") < bloque.find("XDG_RUNTIME_DIR"));
     }
 
     #[test]
@@ -1336,18 +1495,103 @@ mod pruebas {
     }
 
     #[test]
-    fn las_funciones_de_siempre_dan_los_bloques_con_lo_del_proceso() {
-        // Las del diálogo de nuevo agente: la misma firma de siempre.
-        let rutas = rutas();
-        let claude = bloque_claude("claude", &clave(), &rutas);
-        assert!(claude.contains("claude mcp add --env "));
-        assert!(claude.contains(" \\\n  --scope user --transport stdio magi -- magi mcp\n"));
-        assert!(claude.contains(&format!("MAGI_AGENTE_CLAVE={}", clave())));
-        let generico = bloque_generico("claude", &clave(), &rutas);
+    fn las_funciones_del_proceso_dan_los_bloques_sin_leer_la_clave_en_linux() {
+        // Las de la vista Agentes (`c`) y `magi agentes config`: en Linux no
+        // leen `agentes.clave` (aquí no existe) y no fallan.
+        let rutas = Rutas {
+            datos: "/no/existe/magi".into(),
+            ..rutas()
+        };
+        if Plataforma::actual() == Plataforma::Linux {
+            let claude = bloque_claude("claude", &rutas).expect("en Linux no lee la clave");
+            assert!(claude.contains("claude mcp add --env MAGI_AGENTE_NOMBRE=claude"));
+            assert!(claude.contains(" \\\n  --scope user --transport stdio magi -- magi mcp\n"));
+            assert!(!claude.contains("MAGI_AGENTE_CLAVE"));
+            let igual = bloque(ClienteBloque::Claude, "claude", &rutas).unwrap();
+            assert_eq!(*igual, *claude);
+        }
+        let generico = bloque_generico("agente", &rutas);
         let valor: Value = serde_json::from_str(&generico).unwrap();
         assert_eq!(
-            valor["mcpServers"]["magi"]["env"]["MAGI_AGENTE_CLAVE"],
+            valor["mcpServers"]["magi"]["env"]["MAGI_AGENTE_NOMBRE"],
+            "agente"
+        );
+        assert_eq!(
+            *bloque(ClienteBloque::Generico, "agente", &rutas).unwrap(),
+            generico
+        );
+    }
+
+    #[test]
+    fn solo_el_bloque_de_claude_en_macos_lleva_la_clave_y_la_lee_del_fichero() {
+        assert!(lleva_clave(ClienteBloque::Claude, Plataforma::MacOs));
+        assert!(!lleva_clave(ClienteBloque::Claude, Plataforma::Linux));
+        assert!(!lleva_clave(ClienteBloque::Generico, Plataforma::MacOs));
+        assert!(!lleva_clave(ClienteBloque::Generico, Plataforma::Linux));
+        assert_eq!(ClienteBloque::Claude.nombre_por_defecto(), "claude");
+        assert_eq!(ClienteBloque::Generico.nombre_por_defecto(), "agente");
+
+        let leidas = std::cell::Cell::new(0);
+        let lector = |ruta: &Path| {
+            leidas.set(leidas.get() + 1);
+            assert_eq!(
+                ruta,
+                Path::new("/Users/usuario/Library/Application Support/org.4d3.magi/agentes.clave")
+            );
+            Ok(Secreto::nuevo(clave()))
+        };
+        let macos = EntornoConfig::vacio(Plataforma::MacOs);
+        let bloque_mac = bloque_con(
+            ClienteBloque::Claude,
+            "claude",
+            &rutas_de_macos(),
+            &macos,
+            &lector,
+        )
+        .unwrap();
+        assert_eq!(leidas.get(), 1);
+        assert_eq!(
+            ajustes_del_bloque(&bloque_mac)["env"]["MAGI_AGENTE_CLAVE"],
             clave()
+        );
+        // El genérico de macOS y los de Linux no la leen.
+        let _ = bloque_con(
+            ClienteBloque::Generico,
+            "agente",
+            &rutas_de_macos(),
+            &macos,
+            &lector,
+        )
+        .unwrap();
+        let _ = bloque_con(
+            ClienteBloque::Claude,
+            "claude",
+            &rutas(),
+            &entorno_linux(),
+            &lector,
+        )
+        .unwrap();
+        let _ = bloque_con(
+            ClienteBloque::Generico,
+            "agente",
+            &rutas(),
+            &entorno_linux(),
+            &lector,
+        )
+        .unwrap();
+        assert_eq!(leidas.get(), 1);
+        // Un fichero que no se puede usar da su motivo, sin bloque.
+        let mal = |_: &Path| Err(MotivoSinClave::PermisosAbiertos);
+        assert_eq!(
+            bloque_con(
+                ClienteBloque::Claude,
+                "claude",
+                &rutas_de_macos(),
+                &macos,
+                &mal
+            )
+            .unwrap_err(),
+            MotivoSinClave::PermisosAbiertos
         );
     }
 }

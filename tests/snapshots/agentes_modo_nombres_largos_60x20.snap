@@ -1,0 +1,23 @@
+---
+source: tests/redimensionado/vistas_r.rs
+---
+┌ MAGI · FLOTA ────── 4 hosts · 1 escritorios · 0 nominal ─┐
+│┌ MODO PARA AGENTES ─────────────────────────────────────┐│
+││  Modo      (•) mirar   ( ) con aprobación   ( ) libre  ││
+││  Destinos  [ ┃buscar host, grupo o etiqueta ]          ││
+││            1 marcado                                   ││
+││            [ ] todos los hosts     todos · 5 hosts     ││
+││            [ ] produccio…eb-eu-01  host                ││
+││          ▸ [x] produccio…eb-eu-02  host                ││
+││            [ ] produccio…eb-us-01  host                ││
+││            [ ] produccio…eb-us-02  host                ││
+││            3/8 (↑↓)                                    ││
+││  Duración  ( ) 1 h  (•) 8 h  ( ) 24 h  ( ) 7 días      ││
+││  Lee ficheros, logs, servicios y estado, y órdenes de  ││
+││  lectura. No cambia nada ni lee ficheros sensibles.    ││
+││  Lo que lea sale hacia el proveedor de su modelo.      ││
+││                                                        ││
+││  Destino  [x] produccion-web-eu-02  host               ││
+││  espacio marcar   ⇥ campo   ↵ dar   esc cancelar       ││
+└└────────────────────────────────────────────────────────┘┘
+ ↵ ssh  r sondear  ⇥ detalle  e editar  / filtrar  ? más

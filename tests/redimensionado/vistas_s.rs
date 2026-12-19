@@ -1,4 +1,4 @@
-//! Fase 18, grupo S: los diálogos de aprobación de las peticiones de agente a
+//! Fase 18 (con la 18b), grupo S: los diálogos de aprobación de las peticiones de agente a
 //! 40×12, 80×24 y 200×60 (T45): la orden (sin y con contraseña de sudo), la
 //! escritura con un diff largo desplazado, la acción de servicio, el snippet,
 //! la contraseña rechazada, el motivo del rechazo, «aprobando…», la
@@ -41,7 +41,7 @@ fn base(peticion: u64, herramienta: &str, sudo: NecesidadSudo) -> DetallePeticio
         host_id: 1,
         host: "web-01".to_string(),
         herramienta: herramienta.to_string(),
-        modo: "shell".to_string(),
+        modo: "con_aprobacion".to_string(),
         // Hace 1 min y caduca en 9: a mitad de su minuto.
         creada_epoca: ahora() - 90,
         caduca_epoca: ahora() + 570,
@@ -103,7 +103,7 @@ fn escritura() -> DetallePeticionAgente {
         sha256_actual: Some(
             "4f9c0a1b2c3d4e5f60718293a4b5c6d7e8f9a0b1c2d3e4f5061728394a5be21a".to_string(),
         ),
-        modo: "operar".to_string(),
+        modo: "con_aprobacion".to_string(),
         ..base(
             RANGO_AGENTES + 2,
             "escribir_fichero",
@@ -116,7 +116,7 @@ fn servicio() -> DetallePeticionAgente {
     DetallePeticionAgente {
         objetivo: Some("unidad nginx.service".to_string()),
         accion: Some("reiniciar".to_string()),
-        modo: "operar".to_string(),
+        modo: "con_aprobacion".to_string(),
         ..base(
             RANGO_AGENTES + 3,
             "accion_servicio",
@@ -129,8 +129,17 @@ fn snippet() -> DetallePeticionAgente {
     DetallePeticionAgente {
         snippet: Some("limpiar-logs".to_string()),
         comando: Some("journalctl --vacuum-time=7d && docker system prune -f".to_string()),
-        modo: "operar".to_string(),
+        modo: "con_aprobacion".to_string(),
         ..base(RANGO_AGENTES + 4, "lanzar_snippet", NecesidadSudo::No)
+    }
+}
+
+/// Leer un fichero sensible en *con aprobación* (Fase 18b, §7.3).
+fn lectura_sensible() -> DetallePeticionAgente {
+    DetallePeticionAgente {
+        ruta: Some("/srv/app/.env".to_string()),
+        host: "db-01".to_string(),
+        ..base(RANGO_AGENTES + 5, "leer_fichero", NecesidadSudo::No)
     }
 }
 
@@ -289,6 +298,15 @@ fn instantaneas_del_snippet() {
     por_tamano("snippet", |cols, filas| con_detalle(cols, filas, snippet()));
 }
 
+// ------------------------------------------- leer un sensible (Fase 18b)
+
+#[test]
+fn instantaneas_de_la_lectura_de_un_sensible() {
+    por_tamano("lectura_sensible", |cols, filas| {
+        con_detalle(cols, filas, lectura_sensible())
+    });
+}
+
 // -------------------------------------------------- motivo y esperas
 
 #[test]
@@ -423,6 +441,7 @@ pub(crate) fn dialogos() -> Vec<(&'static str, FabricaDialogo)> {
         ("DETALLE", Box::new(|| abierto(escritura()))),
         ("DETALLE", Box::new(|| abierto(servicio()))),
         ("DETALLE", Box::new(|| abierto(snippet()))),
+        ("DETALLE", Box::new(|| abierto(lectura_sensible()))),
     ]
 }
 

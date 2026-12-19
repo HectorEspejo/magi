@@ -9,10 +9,13 @@
 //! del llavero y no abre conexiones de red.
 //!
 //! Desde la Fase 18 suma el bloque AGENTES (`bloque_agentes`): el socket de la
-//! puerta para agentes de IA y su longitud, la herramienta de avisos, las
-//! fichas, los permisos vigentes y la etiqueta `sin-agentes`. Las tablas se
-//! leen sin modificarlas (como EQUIPOS) y un fallo de lectura dice «sin datos»,
-//! nunca «0 fichas».
+//! puerta para agentes de IA y su longitud, la herramienta de avisos, la clave
+//! de agentes (su prefijo, la ruta de `agentes.clave` y sus permisos), los
+//! modos vigentes, las vías libres y la etiqueta `sin-agentes` (desde la 18b;
+//! en la F18, fichas y permisos). Las tablas se leen sin modificarlas (como
+//! EQUIPOS) y un fallo de lectura dice «sin datos», nunca «0 modos».
+//! `agentes.clave` se lee solo para compararla con la huella de
+//! `CLAVE_AGENTES` (`clave::estado`): nunca se enseña.
 //!
 //! En Termux (Fase 17) gana un bloque TERMUX y adapta algunas líneas generales
 //! (`termux/diagnostico.rs`): solo cuando `Datos.termux` es `Some`, que
@@ -170,34 +173,53 @@ pub struct HerramientaAvisos {
     pub ruta: Option<PathBuf>,
 }
 
-/// Lo que se pudo leer de las tablas de agentes de `magi.db`.
+/// Lo que se pudo leer de las tablas de agentes de `magi.db` (Fase 18b).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InventarioAgentes {
-    /// `magi.db` no existe todavía: no hay fichas, permisos ni etiquetas.
+    /// `magi.db` no existe todavía: no hay clave, modos ni etiquetas.
     SinBaseDatos,
-    /// No se pudo leer (versión futura, anterior a la Fase 18, error de
+    /// No se pudo leer (versión futura, anterior a la Fase 18b, error de
     /// apertura o de lectura): sin cifras, con el motivo.
     SinDatos(String),
     Leido {
-        /// Fichas sin retirar.
-        fichas_activas: usize,
-        fichas_retiradas: usize,
-        /// Filas de AGENTES que no se pudieron leer (no conceden nada).
-        fichas_ilegibles: usize,
-        /// Permisos sin retirar ni caducar, de fichas activas.
-        permisos_vigentes: usize,
+        /// El prefijo de la clave de `CLAVE_AGENTES` (nunca su huella);
+        /// `None` sin clave o con su fila ilegible.
+        clave_prefijo: Option<String>,
+        /// La fila de `CLAVE_AGENTES` existe y no se puede leer: los agentes
+        /// darán `clave_no_valida` (falla cerrado).
+        clave_ilegible: bool,
+        /// Modos sin quitar ni caducar.
+        modos_vigentes: usize,
+        /// De ellos, los libres (las vías libres).
+        libres_vigentes: usize,
+        /// Filas de MODOS_AGENTES que no se pudieron leer (no conceden nada).
+        modos_ilegibles: usize,
         /// Hosts con la etiqueta `sin-agentes` (que saca al host de todo
-        /// permiso).
+        /// modo).
         hosts_sin_agentes: usize,
     },
 }
 
-/// Lo observado de la puerta para agentes de IA (Fase 18).
+/// `agentes.clave` tal como lo ve el diagnóstico: su ruta, sus permisos y si es
+/// la clave de MAGI. Nunca su contenido.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FicheroClaveAgentes {
+    pub ruta: PathBuf,
+    /// Los permisos del fichero (de `lstat`, sin seguir enlaces), si existe.
+    pub modo: Option<u32>,
+    /// Cómo está frente a `CLAVE_AGENTES` (`clave::estado`); `None` si no se
+    /// pudo leer la base.
+    pub estado: Option<crate::agentes::clave::EstadoFichero>,
+}
+
+/// Lo observado de la puerta para agentes de IA (Fase 18 y 18b).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentesObservados {
     /// El socket de la puerta (`magi-agentes/agentes.sock`).
     pub socket: PathBuf,
     pub avisos: HerramientaAvisos,
+    /// `agentes.clave`, en la carpeta de datos.
+    pub clave: FicheroClaveAgentes,
     pub inventario: InventarioAgentes,
 }
 
@@ -1032,12 +1054,14 @@ fn observar_agente(variables: &BTreeMap<String, String>) -> AgenteObservado {
 /// (`servidor::android`): el mismo programa y la misma regla de búsqueda.
 const AVISOS_DE_TERMUX: &str = "termux-notification";
 
-/// Primera versión de `magi.db` con las tablas de agentes (la migración 12).
-const VERSION_BD_AGENTES: i64 = 12;
+/// Primera versión de `magi.db` con las tablas de agentes de la 18b (la
+/// migración 13: la clave y los modos).
+const VERSION_BD_AGENTES: i64 = 13;
 
 /// Observa la puerta para agentes de IA sin modificar nada: la ruta de su
-/// socket, la herramienta de avisos en `path` y las fichas de `magi.db`
-/// (leídas como EQUIPOS: sin tocar los ficheros laterales).
+/// socket, la herramienta de avisos en `path`, la clave y los modos de
+/// `magi.db` (leídos como EQUIPOS: sin tocar los ficheros laterales) y
+/// `agentes.clave` (sus permisos y si es la clave de MAGI).
 pub fn observar_agentes(
     rutas: &Rutas,
     base_datos: &ResultadoBaseDatos,
@@ -1055,39 +1079,67 @@ pub fn observar_agentes(
             ruta: crate::agentes::avisos::herramienta_en(path),
         }
     };
+    let ruta_clave = crate::agentes::clave::ruta(rutas);
+    let (inventario, clave) = observar_inventario_agentes(&rutas.base_datos(), base_datos);
+    // Solo con la base leída se sabe si el fichero es la clave de MAGI.
+    let estado = matches!(inventario, InventarioAgentes::Leido { .. })
+        .then(|| crate::agentes::clave::estado(clave.as_ref(), &ruta_clave));
+    let modo = std::fs::symlink_metadata(&ruta_clave)
+        .ok()
+        .map(|metadatos| metadatos.permissions().mode() & 0o7777);
     AgentesObservados {
         socket: servidor::puerta::ruta_puerta(rutas),
         avisos,
-        inventario: observar_inventario_agentes(&rutas.base_datos(), base_datos),
+        clave: FicheroClaveAgentes {
+            ruta: ruta_clave,
+            modo,
+            estado,
+        },
+        inventario,
     }
 }
 
-fn observar_inventario_agentes(ruta: &Path, base_datos: &ResultadoBaseDatos) -> InventarioAgentes {
+/// El inventario de agentes y, si se leyó, la clave de `CLAVE_AGENTES` (para
+/// comparar su huella con `agentes.clave`; no sale de aquí).
+fn observar_inventario_agentes(
+    ruta: &Path,
+    base_datos: &ResultadoBaseDatos,
+) -> (
+    InventarioAgentes,
+    Option<crate::almacen::agentes::ClaveAgentes>,
+) {
+    let sin_datos = |motivo: String| (InventarioAgentes::SinDatos(motivo), None);
     match base_datos {
-        ResultadoBaseDatos::NoExiste => InventarioAgentes::SinBaseDatos,
-        ResultadoBaseDatos::Futura(version) => InventarioAgentes::SinDatos(format!(
+        ResultadoBaseDatos::NoExiste => (InventarioAgentes::SinBaseDatos, None),
+        ResultadoBaseDatos::Futura(version) => sin_datos(format!(
             "magi.db es de la versión {version}, más nueva que este MAGI"
         )),
-        ResultadoBaseDatos::Error(_) => {
-            InventarioAgentes::SinDatos("no se pudo leer magi.db".to_string())
-        }
+        ResultadoBaseDatos::Error(_) => sin_datos("no se pudo leer magi.db".to_string()),
         ResultadoBaseDatos::Version(version) if *version < VERSION_BD_AGENTES => {
-            InventarioAgentes::SinDatos(format!(
-                "magi.db es de la versión {version}, anterior a la Fase 18: MAGI la migrará al abrirse"
+            sin_datos(format!(
+                "magi.db es de la versión {version}, anterior a la Fase 18b: MAGI la migrará al abrirse"
             ))
         }
         ResultadoBaseDatos::Version(_) => match leer_inventario_agentes(ruta) {
-            Ok(inventario) => inventario,
-            Err(motivo) => InventarioAgentes::SinDatos(motivo),
+            Ok((inventario, clave)) => (inventario, clave),
+            Err(motivo) => sin_datos(motivo),
         },
     }
 }
 
-/// Lee fichas, permisos vigentes y hosts `sin-agentes` sin crear ni tocar
-/// ficheros laterales (si hay WAL o journal, sobre una copia temporal). Las
-/// filas de agentes se leen con el lector tolerante del almacén: una fila
+/// Lee la clave, los modos vigentes y los hosts `sin-agentes` sin crear ni
+/// tocar ficheros laterales (si hay WAL o journal, sobre una copia temporal).
+/// Las filas de agentes se leen con el lector tolerante del almacén: una fila
 /// ilegible no concede nada y se cuenta aparte.
-fn leer_inventario_agentes(ruta: &Path) -> std::result::Result<InventarioAgentes, String> {
+fn leer_inventario_agentes(
+    ruta: &Path,
+) -> std::result::Result<
+    (
+        InventarioAgentes,
+        Option<crate::almacen::agentes::ClaveAgentes>,
+    ),
+    String,
+> {
     con_fichero_legible(ruta, |ruta, es_original| {
         let conexion = if es_original {
             Connection::open_with_flags(ruta, OpenFlags::SQLITE_OPEN_READ_ONLY)
@@ -1096,23 +1148,29 @@ fn leer_inventario_agentes(ruta: &Path) -> std::result::Result<InventarioAgentes
         }
         .map_err(|_| "no se pudo abrir magi.db".to_string())?;
         let ilegible = |tabla: &str| format!("no se pudo leer {tabla} de magi.db");
-        let fichas =
-            crate::almacen::agentes::listar_agentes(&conexion).map_err(|_| ilegible("AGENTES"))?;
-        let filas: i64 = conexion
-            .query_row("SELECT COUNT(*) FROM AGENTES", [], |fila| fila.get(0))
-            .map_err(|_| ilegible("AGENTES"))?;
-        let fichas_ilegibles = usize::try_from(filas)
-            .unwrap_or(0)
-            .saturating_sub(fichas.len());
+        let contar = |tabla: &str| -> std::result::Result<usize, String> {
+            conexion
+                .query_row(&format!("SELECT COUNT(*) FROM {tabla}"), [], |fila| {
+                    fila.get::<_, i64>(0)
+                })
+                .map(|filas| usize::try_from(filas).unwrap_or(0))
+                .map_err(|_| ilegible(tabla))
+        };
+        // Una fila de la clave que no se puede leer cuenta como «sin clave»
+        // (falla cerrado): se dice aparte.
+        let clave = crate::almacen::agentes::leer_clave(&conexion)
+            .map_err(|_| ilegible("CLAVE_AGENTES"))?;
+        let clave_ilegible = clave.is_none() && contar("CLAVE_AGENTES")? > 0;
+        let modos = crate::almacen::agentes::listar_modos(&conexion, true)
+            .map_err(|_| ilegible("MODOS_AGENTES"))?;
+        let modos_ilegibles = contar("MODOS_AGENTES")?.saturating_sub(modos.len());
         let ahora = crate::modelo::fecha_ahora();
-        let mut permisos_vigentes = 0;
-        for ficha in fichas.iter().filter(|ficha| !ficha.esta_retirada()) {
-            permisos_vigentes +=
-                crate::almacen::agentes::permisos_vigentes(&conexion, ficha.id, &ahora)
-                    .map_err(|_| ilegible("PERMISOS_AGENTE"))?
-                    .len();
-        }
-        // Mismo criterio que `permisos::lleva_sin_agentes`: recortada y sin
+        let vigentes: Vec<_> = modos.iter().filter(|modo| modo.vigente(&ahora)).collect();
+        let libres_vigentes = vigentes
+            .iter()
+            .filter(|modo| modo.modo == crate::almacen::agentes::ModoAgente::Libre)
+            .count();
+        // Mismo criterio que `modos::lleva_sin_agentes`: recortada y sin
         // mirar mayúsculas.
         let mut sentencia = conexion
             .prepare(
@@ -1132,14 +1190,17 @@ fn leer_inventario_agentes(ruta: &Path) -> std::result::Result<InventarioAgentes
                 hosts.insert(host);
             }
         }
-        let fichas_activas = fichas.iter().filter(|ficha| !ficha.esta_retirada()).count();
-        Ok(InventarioAgentes::Leido {
-            fichas_activas,
-            fichas_retiradas: fichas.len() - fichas_activas,
-            fichas_ilegibles,
-            permisos_vigentes,
-            hosts_sin_agentes: hosts.len(),
-        })
+        Ok((
+            InventarioAgentes::Leido {
+                clave_prefijo: clave.as_ref().map(|clave| clave.clave_prefijo.clone()),
+                clave_ilegible,
+                modos_vigentes: vigentes.len(),
+                libres_vigentes,
+                modos_ilegibles,
+                hosts_sin_agentes: hosts.len(),
+            },
+            clave,
+        ))
     })
 }
 
@@ -1912,15 +1973,17 @@ fn describir_equipos(
 
 // ------------------------------------------------------- bloque AGENTES
 
-/// Las líneas del bloque AGENTES (informe de la Fase 18, §5.5 y §7.13): el
-/// socket de la puerta y su longitud, la herramienta de avisos, las fichas, los
-/// permisos vigentes y la etiqueta `sin-agentes`.
+/// Las líneas del bloque AGENTES (informe de la Fase 18, §5.5 y §7.13, y de la
+/// 18b, §5.5): el socket de la puerta y su longitud, la herramienta de avisos,
+/// la clave de agentes (prefijo, ruta y permisos de `agentes.clave`), los modos
+/// vigentes, las vías libres y la etiqueta `sin-agentes`.
 fn bloque_agentes(datos: &Datos, config: &Config) -> Vec<Comprobacion> {
     vec![
         comprobar_puerta_agentes(datos),
         comprobar_aviso_agentes(datos, config),
-        comprobar_fichas_agentes(datos),
-        comprobar_permisos_agentes(datos),
+        comprobar_clave_agentes(datos),
+        comprobar_modos_agentes(datos),
+        comprobar_libres_agentes(datos),
         comprobar_sin_agentes(datos),
     ]
 }
@@ -2007,59 +2070,136 @@ fn sin_datos(nombre: &'static str, motivo: &str) -> Comprobacion {
     Comprobacion::info(nombre, format!("sin datos ({motivo})"), None)
 }
 
-fn comprobar_fichas_agentes(datos: &Datos) -> Comprobacion {
+/// Cómo rehacer la clave de agentes, para los arreglos.
+const REHACER_CLAVE: &str =
+    "rehazla con R en la vista Agentes o con «magi agentes config claude --rehacer»";
+
+/// La clave de agentes: su prefijo, dónde está `agentes.clave` y sus
+/// permisos, y si es la clave de MAGI y se puede usar. Sin clave no es un
+/// fallo (no hay agentes configurados); un fichero que falta, no es seguro o
+/// es otra clave, sí: los agentes no podrían usarla.
+fn comprobar_clave_agentes(datos: &Datos) -> Comprobacion {
+    use crate::agentes::clave::{EstadoFichero, MotivoSinClave};
+    let fichero = &datos.agentes.clave;
+    let ruta = ruta_legible(&fichero.ruta, &datos.rutas.hogar);
     match &datos.agentes.inventario {
         InventarioAgentes::SinBaseDatos => {
-            Comprobacion::correcto("fichas", "ninguna (magi.db aún no existe)".to_string())
+            Comprobacion::correcto("clave", "ninguna (magi.db aún no existe)".to_string())
         }
-        InventarioAgentes::SinDatos(motivo) => sin_datos("fichas", motivo),
+        InventarioAgentes::SinDatos(motivo) => sin_datos("clave", motivo),
         InventarioAgentes::Leido {
-            fichas_activas,
-            fichas_retiradas,
-            fichas_ilegibles,
+            clave_ilegible: true,
+            ..
+        } => Comprobacion::aviso(
+            "clave",
+            "la fila de CLAVE_AGENTES no se puede leer: los agentes darán clave_no_valida"
+                .to_string(),
+            Some(REHACER_CLAVE.to_string()),
+        ),
+        InventarioAgentes::Leido {
+            clave_prefijo: None,
+            ..
+        } => Comprobacion::correcto(
+            "clave",
+            "ninguna: se crea al configurar el primer agente (vista Agentes, c, o «magi agentes \
+             config claude»)"
+                .to_string(),
+        ),
+        InventarioAgentes::Leido {
+            clave_prefijo: Some(prefijo),
             ..
         } => {
-            let mut texto = if *fichas_activas == 0 {
-                "ninguna activa".to_string()
-            } else {
-                plural(*fichas_activas as u32, "activa", "activas")
-            };
-            if *fichas_retiradas > 0 {
-                texto.push_str(&format!(
-                    " · {}",
-                    plural(*fichas_retiradas as u32, "retirada", "retiradas")
-                ));
-            }
-            if *fichas_ilegibles > 0 {
-                return Comprobacion::aviso(
-                    "fichas",
+            let prefijo = crate::agentes::cli_gestion::limpio(prefijo);
+            let permisos = fichero
+                .modo
+                .map(|modo| format!(" ({modo:03o})"))
+                .unwrap_or_default();
+            let base = format!("{prefijo}… · {ruta}{permisos}");
+            match &fichero.estado {
+                Some(EstadoFichero::Bien) => Comprobacion::correcto("clave", base),
+                Some(EstadoFichero::Falta) | None => Comprobacion::aviso(
+                    "clave",
+                    format!("{prefijo}… · {ruta} no existe: «magi mcp» no podrá leer la clave"),
+                    Some(REHACER_CLAVE.to_string()),
+                ),
+                Some(EstadoFichero::NoCoincide) => Comprobacion::aviso(
+                    "clave",
                     format!(
-                        "{texto} · {} (se saltan: no conceden nada)",
-                        plural(*fichas_ilegibles as u32, "fila ilegible", "filas ilegibles")
+                        "{base}: no es la clave de MAGI (los agentes que la lean darán \
+                         clave_no_valida)"
                     ),
-                    Some("revisa magi.db: la escribe MAGI, no la edites a mano".to_string()),
-                );
+                    Some(REHACER_CLAVE.to_string()),
+                ),
+                Some(EstadoFichero::NoSeguro(motivo)) => Comprobacion::aviso(
+                    "clave",
+                    format!("{base}: {}", motivo.texto()),
+                    Some(if *motivo == MotivoSinClave::PermisosAbiertos {
+                        format!("chmod 600 {ruta}")
+                    } else {
+                        REHACER_CLAVE.to_string()
+                    }),
+                ),
             }
-            Comprobacion::correcto("fichas", texto)
         }
     }
 }
 
-fn comprobar_permisos_agentes(datos: &Datos) -> Comprobacion {
+fn comprobar_modos_agentes(datos: &Datos) -> Comprobacion {
     match &datos.agentes.inventario {
         InventarioAgentes::SinBaseDatos => {
-            Comprobacion::correcto("permisos", "ninguno (magi.db aún no existe)".to_string())
+            Comprobacion::correcto("modos", "ninguno (magi.db aún no existe)".to_string())
         }
-        InventarioAgentes::SinDatos(motivo) => sin_datos("permisos", motivo),
+        InventarioAgentes::SinDatos(motivo) => sin_datos("modos", motivo),
         InventarioAgentes::Leido {
-            permisos_vigentes, ..
-        } => Comprobacion::correcto(
-            "permisos",
-            if *permisos_vigentes == 0 {
+            modos_vigentes,
+            modos_ilegibles,
+            ..
+        } => {
+            let texto = if *modos_vigentes == 0 {
                 "ninguno vigente".to_string()
             } else {
-                plural(*permisos_vigentes as u32, "vigente", "vigentes")
-            },
+                plural(*modos_vigentes as u32, "vigente", "vigentes")
+            };
+            if *modos_ilegibles > 0 {
+                return Comprobacion::aviso(
+                    "modos",
+                    format!(
+                        "{texto} · {} (se saltan: no conceden nada)",
+                        plural(*modos_ilegibles as u32, "fila ilegible", "filas ilegibles")
+                    ),
+                    Some("revisa magi.db: la escribe MAGI, no la edites a mano".to_string()),
+                );
+            }
+            Comprobacion::correcto("modos", texto)
+        }
+    }
+}
+
+/// Las vías libres: los modos libres vigentes. Una abierta no es un fallo, pero
+/// se dice aparte: el agente puede todo lo que puede el usuario en esos hosts.
+/// Sus hosts y su sudo (que viven en el servidor) los da `magi agentes`.
+fn comprobar_libres_agentes(datos: &Datos) -> Comprobacion {
+    match &datos.agentes.inventario {
+        InventarioAgentes::SinBaseDatos => {
+            Comprobacion::correcto("vía libre", "ninguna (magi.db aún no existe)".to_string())
+        }
+        InventarioAgentes::SinDatos(motivo) => sin_datos("vía libre", motivo),
+        InventarioAgentes::Leido {
+            libres_vigentes: 0, ..
+        } => Comprobacion::correcto("vía libre", "ninguna".to_string()),
+        InventarioAgentes::Leido {
+            libres_vigentes, ..
+        } => Comprobacion::info(
+            "vía libre",
+            format!(
+                "{}: sus hosts y su sudo, en «magi agentes»",
+                plural(
+                    *libres_vigentes as u32,
+                    "modo libre vigente",
+                    "modos libres vigentes"
+                )
+            ),
+            None,
         ),
     }
 }

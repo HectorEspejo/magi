@@ -1,0 +1,27 @@
+---
+source: tests/redimensionado/vistas_r.rs
+---
+┌ MAGI · AGENTES ──────────────────────────────────────────────────────────────┐
+│ P┌ MODO PARA AGENTES ─────────────────────────────────────────────────────┐──│
+│  │                                                                        │  │
+│ M│  Modo      (•) mirar   ( ) con aprobación   ( ) libre                  │M │
+│▸●│  Destinos  [ ┃buscar host, grupo o etiqueta ]                          │  │
+│ ●│          ▸ [ ] todos los hosts   todos · 3 hosts (1 sin-agentes)       │  │
+│ ●│            [ ] db-01             host                                  │  │
+│ ○│            [ ] web-01            host                                  │  │
+│ A│            [ ] web-02            host · sin-agentes                    │──│
+│  │            [ ] produccion        grupo · 3 hosts (1 sin-agentes)       │  │
+│  │            1/6 (↑↓)                                                    │  │
+│  │            sin-agentes: el agente no verá ese host.                    │  │
+│  │  Duración  ( ) 1 h  (•) 8 h  ( ) 24 h  ( ) 7 días                      │  │
+│  │                                                                        │  │
+│  │  Lee ficheros, logs, servicios y estado, y órdenes de lectura. No      │  │
+│  │  cambia nada ni lee ficheros sensibles.                                │  │
+│  │  Lo que lea sale hacia el proveedor de su modelo.                      │  │
+│  │                                                                        │  │
+│  │  ✕ marca al menos un destino (espacio)                                 │  │
+│  │  Destino  [ ] todos los hosts  todos · 3 hosts (1 sin-agentes)         │  │
+│  │  espacio marcar   ⇥ campo   ↵ dar   esc cancelar                       │  │
+│  │                                                                        │  │
+└──└────────────────────────────────────────────────────────────────────────┘──┘
+ ↵ revisar  m modo  c configurar  X cortar  / filtrar  q volver  ? más

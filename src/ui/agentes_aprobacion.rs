@@ -1,7 +1,10 @@
 //! Pintado de los diálogos de aprobación de las peticiones de agente (informe
 //! de la Fase 18, §6.4 y §6.5): la orden entera, la escritura con su diff, la
 //! acción de servicio y el snippet con su comando resuelto, más la contraseña de
-//! sudo, el motivo del rechazo y los estados de espera.
+//! sudo, el motivo del rechazo y los estados de espera. Desde la Fase 18b, el
+//! modo del host (en lugar del nivel) y la lectura de un fichero sensible en
+//! *con aprobación*: la ruta y el aviso de que lo leído sale hacia el
+//! proveedor del modelo.
 //!
 //! Se deriva todo del área en cada pintado (T45):
 //!
@@ -339,7 +342,7 @@ fn par(etiqueta: &str, valor: &str, tema: &Tema) -> Vec<Span<'static>> {
     ]
 }
 
-/// Dos pares en dos columnas (`Host   web-01      Nivel  shell`).
+/// Dos pares en dos columnas (`Host   web-01      Modo   con aprobación`).
 fn dos_columnas(
     (etiqueta_a, valor_a): (&str, &str),
     (etiqueta_b, valor_b): (&str, &str),
@@ -406,14 +409,22 @@ fn abreviar_suma(suma: &str, ascii: bool) -> String {
 enum Forma {
     Orden,
     Escritura,
+    /// Leer un fichero sensible en *con aprobación* (Fase 18b): la ruta es lo
+    /// que se aprueba.
+    Lectura,
     Snippet,
     Servicio,
     Otra,
 }
 
+/// La herramienta de la lectura de un sensible (la de la puerta).
+const HERRAMIENTA_LEER: &str = "leer_fichero";
+
 fn forma_de(detalle: &DetallePeticionAgente) -> Forma {
     if detalle.orden.is_some() {
         Forma::Orden
+    } else if detalle.herramienta == HERRAMIENTA_LEER && detalle.diff.is_none() {
+        Forma::Lectura
     } else if detalle.ruta.is_some() || detalle.diff.is_some() {
         Forma::Escritura
     } else if detalle.snippet.is_some() || detalle.comando.is_some() {
@@ -433,6 +444,15 @@ fn texto_de_sudo(necesidad: NecesidadSudo) -> &'static str {
     }
 }
 
+/// El modo como lo lee la persona («con aprobación»); uno que no se conoce,
+/// tal como llegó (saneado).
+fn texto_de_modo(modo: &str, ascii: bool) -> String {
+    crate::almacen::agentes::ModoAgente::desde_texto(modo).map_or_else(
+        || dato(modo, ascii),
+        |modo| dato(modo.para_persona(), ascii),
+    )
+}
+
 /// La cabecera de cada forma de diálogo.
 fn cabecera_de(
     detalle: &DetallePeticionAgente,
@@ -442,8 +462,7 @@ fn cabecera_de(
 ) -> Vec<LineaConPrioridad> {
     let ascii = tema.ascii;
     let host = dato(&detalle.host, ascii);
-    // CONTRATO-S1-U: el rótulo pasa a «Modo».
-    let nivel = dato(&detalle.modo, ascii);
+    let modo = texto_de_modo(&detalle.modo, ascii);
     let sudo = texto_de_sudo(detalle.sudo);
     let punto = tema.glifos.punto_medio;
     let mut lineas: Vec<LineaConPrioridad> = Vec::new();
@@ -462,7 +481,7 @@ fn cabecera_de(
                     0,
                     normal(
                         format!(
-                            "{host} {punto} {nivel} {punto} sudo {} {punto} {plazo}",
+                            "{host} {punto} {modo} {punto} sudo {} {punto} {plazo}",
                             if detalle.sudo == NecesidadSudo::No {
                                 "no"
                             } else {
@@ -473,10 +492,7 @@ fn cabecera_de(
                     ),
                 ));
             } else {
-                lineas.push((
-                    0,
-                    dos_columnas(("Host", &host), ("Nivel", &nivel), 36, tema),
-                ));
+                lineas.push((0, dos_columnas(("Host", &host), ("Modo", &modo), 36, tema)));
                 lineas.push((0, dos_columnas(("sudo", sudo), ("Plazo", &plazo), 36, tema)));
             }
         }
@@ -506,9 +522,9 @@ fn cabecera_de(
                 1,
                 normal(
                     if estrecho {
-                        format!("{antes} {flecha} {despues} {punto} {nivel}")
+                        format!("{antes} {flecha} {despues} {punto} {modo}")
                     } else {
-                        format!("{antes} {flecha} {despues} {punto} nivel {nivel}")
+                        format!("{antes} {flecha} {despues} {punto} modo {modo}")
                     },
                     tema,
                 ),
@@ -523,14 +539,31 @@ fn cabecera_de(
                 ));
             }
         }
+        Forma::Lectura => {
+            if estrecho {
+                lineas.push((0, normal(format!("{host} {punto} {modo}"), tema)));
+            } else {
+                lineas.push((0, dos_columnas(("Host", &host), ("Modo", &modo), 36, tema)));
+            }
+            // Lo que se aprueba es que lo leído salga hacia el proveedor del
+            // modelo: se dice siempre, antes que nada más.
+            lineas.push((
+                0,
+                en_acento(
+                    "Fichero sensible: lo leído sale hacia el proveedor del modelo.",
+                    tema,
+                ),
+            ));
+            lineas.push((
+                2,
+                tenue("Llega tapado, como todo lo que lee el agente.", tema),
+            ));
+        }
         Forma::Snippet | Forma::Servicio | Forma::Otra => {
             if estrecho {
-                lineas.push((0, normal(format!("{host} {punto} {nivel}"), tema)));
+                lineas.push((0, normal(format!("{host} {punto} {modo}"), tema)));
             } else {
-                lineas.push((
-                    0,
-                    dos_columnas(("Host", &host), ("Nivel", &nivel), 36, tema),
-                ));
+                lineas.push((0, dos_columnas(("Host", &host), ("Modo", &modo), 36, tema)));
             }
             match forma {
                 Forma::Snippet => {
@@ -567,6 +600,7 @@ fn region_de<'a>(
             Clase::Diff,
             "Cambios:",
         ),
+        Forma::Lectura => (detalle.ruta.as_deref()?, Clase::Orden, "Ruta que se leerá:"),
         Forma::Snippet => (detalle.comando.as_deref()?, Clase::Comando, "Comando:"),
         Forma::Servicio | Forma::Otra => return None,
     };

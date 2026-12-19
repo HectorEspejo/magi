@@ -20,7 +20,7 @@ use ratatui::Terminal;
 use zeroize::Zeroizing;
 
 use magi::agentes::protocolo::{CodigoError, EstadoPeticion};
-use magi::almacen::agentes::{DestinoPermiso, NivelAgente};
+use magi::almacen::agentes::{DestinoModo, ModoAgente};
 use magi::app::agentes_aprobacion::{DialogoAprobacion, FaseAprobacion, RANGO_APROBACIONES};
 use magi::app::dialogo_magi::PlanDeliberado;
 use magi::app::servicios::MemoriaSudo;
@@ -245,7 +245,7 @@ fn base(
         host_id,
         host: "web-01".to_string(),
         herramienta: herramienta.to_string(),
-        modo: "shell".to_string(),
+        modo: "con_aprobacion".to_string(),
         creada_epoca: ahora() - 100,
         caduca_epoca: ahora() + 500,
         sudo,
@@ -294,7 +294,7 @@ fn servicio(peticion: u64, host_id: i64) -> DetallePeticionAgente {
     DetallePeticionAgente {
         objetivo: Some("unidad nginx.service".to_string()),
         accion: Some("reiniciar".to_string()),
-        modo: "operar".to_string(),
+        modo: "con_aprobacion".to_string(),
         ..base(peticion, host_id, "accion_servicio", NecesidadSudo::No)
     }
 }
@@ -303,7 +303,7 @@ fn snippet(peticion: u64, host_id: i64) -> DetallePeticionAgente {
     DetallePeticionAgente {
         snippet: Some("limpiar-logs".to_string()),
         comando: Some("journalctl --vacuum-time=7d".to_string()),
-        modo: "operar".to_string(),
+        modo: "con_aprobacion".to_string(),
         ..base(peticion, host_id, "lanzar_snippet", NecesidadSudo::No)
     }
 }
@@ -324,7 +324,7 @@ fn info(id: u64, host_id: i64, estado: EstadoPeticion) -> InfoPeticionAgente {
         host_id,
         host: "web-01".to_string(),
         herramienta: "ejecutar".to_string(),
-        modo: "shell".to_string(),
+        modo: "con_aprobacion".to_string(),
         resumen: "systemctl restart nginx".to_string(),
         creada_epoca: ahora() - 100,
         caduca_epoca: ahora() + 500,
@@ -1287,6 +1287,76 @@ fn la_clave_solo_aparece_donde_debe() {
 }
 
 // ----------------------------------------------- formas del diálogo
+
+/// Leer un fichero sensible en *con aprobación* (Fase 18b, §7.3).
+fn lectura_sensible(peticion: u64, host_id: i64, ruta: &str) -> DetallePeticionAgente {
+    DetallePeticionAgente {
+        ruta: Some(ruta.to_string()),
+        ..base(peticion, host_id, "leer_fichero", NecesidadSudo::No)
+    }
+}
+
+#[test]
+fn la_cabecera_dice_el_modo_del_host_y_no_el_nivel() {
+    let mut prueba = Prueba::nueva(100, 30);
+    let host = prueba.host_id("web-01");
+    let id = agente(40);
+    prueba.abrir(id, orden(id, host, "df -h", NecesidadSudo::No));
+    let texto = prueba.texto();
+    assert!(texto.contains("Modo"), "{texto}");
+    assert!(texto.contains("con aprobación"), "{texto}");
+    assert!(!texto.contains("Nivel"), "{texto}");
+    assert!(!texto.contains("con_aprobacion"), "{texto}");
+}
+
+#[test]
+fn leer_un_sensible_enseña_la_ruta_y_que_lo_leido_sale_hacia_el_proveedor() {
+    for (cols, filas) in [(100, 30), (80, 24), (60, 16), (40, 12)] {
+        let mut prueba = Prueba::nueva(cols, filas);
+        let host = prueba.host_id("db-01");
+        let id = agente(41);
+        prueba.abrir(id, lectura_sensible(id, host, "/srv/app/.env"));
+        assert_eq!(prueba.fase(), Some(FaseAprobacion::Revisando));
+        let texto = prueba.texto();
+        assert!(
+            texto.contains("leer_fichero"),
+            "{cols}x{filas}:
+{texto}"
+        );
+        assert!(
+            texto.contains("/srv/app/.env"),
+            "{cols}x{filas}:
+{texto}"
+        );
+        assert!(
+            texto.contains("Fichero sensible"),
+            "{cols}x{filas}:
+{texto}"
+        );
+        assert!(
+            texto.contains("proveedor"),
+            "{cols}x{filas}:
+{texto}"
+        );
+        // No es una escritura: ni diff, ni tamaños.
+        assert!(
+            !texto.contains("Cambios:"),
+            "{cols}x{filas}:
+{texto}"
+        );
+        assert!(
+            !texto.contains("nuevo"),
+            "{cols}x{filas}:
+{texto}"
+        );
+        // La ruta se ve: Ctrl+K la aprueba, una vez.
+        prueba.ctrl_k();
+        let resueltas = resoluciones(&prueba.drenar());
+        assert_eq!(resueltas.len(), 1, "{cols}x{filas}");
+        assert_eq!(resueltas[0].decision, DecisionAgente::Aprobar);
+        assert_eq!(resueltas[0].peticion, id);
+    }
+}
 
 #[test]
 fn la_escritura_enseña_la_cabecera_y_el_diff_coloreado_y_se_desplaza() {
@@ -3076,52 +3146,44 @@ fn una_accion_de_servicio_sin_detalle_que_ver_se_aprueba_sin_v() {
 
 // ---- el diálogo no se cierra bajo los dedos de quien teclea (cliente[0])
 
-/// La vista Agentes con una ficha y un permiso vigente en web-01: lo que los
-/// atajos de la vista (`X`, `x`, `D`, `R`) tocarían si una pulsación les llegara.
-/// Devuelve el id del agente y el del permiso.
-fn vista_agentes_con_permiso(prueba: &mut Prueba) -> (i64, i64) {
+/// La vista Agentes con la clave del equipo y un modo vigente en web-01: lo que
+/// los atajos de la vista (`X`, `x`, `R`) tocarían si una pulsación les
+/// llegara. Devuelve la huella de la clave y el id del modo.
+fn vista_agentes_con_modo(prueba: &mut Prueba) -> (String, i64) {
     let clave = ["magi_ag_", "EJEMPLO", &"0".repeat(36)].concat();
-    let agente = prueba
+    let hash = magi::agentes::claves::hash_de(&clave);
+    prueba
         .app
         .almacen
-        .crear_agente(
-            "claude",
-            "",
-            &magi::agentes::claves::hash_de(&clave),
-            "magi_ag_EJEM",
-        )
-        .expect("agente de prueba");
+        .fijar_clave_agentes(&hash, "magi_ag_EJEM")
+        .expect("clave de prueba");
     let host = prueba.host_id("web-01");
-    let permiso = magi::almacen::agentes::dar_permiso(
-        prueba.app.almacen.conexion(),
-        agente,
-        NivelAgente::Shell,
-        false,
-        &[DestinoPermiso::Host(host)],
-        8,
-        &magi::modelo::fecha_ahora(),
-    )
-    .expect("permiso de prueba");
+    let modo = prueba
+        .app
+        .almacen
+        .dar_modo_agentes(
+            ModoAgente::ConAprobacion,
+            &[DestinoModo::Host(host)],
+            8 * 60,
+        )
+        .expect("modo de prueba");
     prueba.tecla(KeyCode::F(11));
     assert_eq!(prueba.app.vista, Vista::Agentes);
-    (agente, permiso)
+    (hash, modo)
 }
 
-/// Lo que los atajos de la vista habrían cambiado: el permiso retirado, la
-/// ficha retirada o algo mandado al servidor.
-fn nada_cambio(prueba: &mut Prueba, agente: i64, permiso: i64, contexto: &str) {
-    let conexion = prueba.app.almacen.conexion();
-    let vigente = magi::almacen::agentes::obtener_permiso(conexion, permiso)
+/// Lo que los atajos de la vista habrían cambiado: el modo quitado, la clave
+/// rehecha o algo mandado al servidor.
+fn nada_cambio(prueba: &mut Prueba, hash: &str, modo: i64, contexto: &str) {
+    let dado = prueba
+        .app
+        .almacen
+        .obtener_modo_agentes(modo)
         .unwrap()
-        .expect("permiso");
-    assert!(
-        vigente.retirado_en.is_none(),
-        "{contexto}: se retiró el permiso"
-    );
-    let ficha = magi::almacen::agentes::obtener_agente(conexion, agente)
-        .unwrap()
-        .expect("ficha");
-    assert!(!ficha.esta_retirada(), "{contexto}: se retiró la ficha");
+        .expect("modo");
+    assert!(dado.quitado_en.is_none(), "{contexto}: se quitó el modo");
+    let clave = prueba.app.almacen.clave_agentes().unwrap().expect("clave");
+    assert_eq!(clave.clave_hash, hash, "{contexto}: se rehízo la clave");
     let enviados = prueba.drenar();
     assert!(
         enviados.is_empty(),
@@ -3158,14 +3220,13 @@ fn eventos_externos() -> Vec<(&'static str, EventoExterno)> {
 /// sudo a medias se cerraba por un evento externo (el agente llama a `cancelar`,
 /// caduca, la aprueba otra ventana, una `Bienvenida`) y el resto de la
 /// contraseña caía como atajos en la vista de debajo: `X` cortaba todo, `x`
-/// retiraba un permiso, `D` y `R` con `↵` retiraban la ficha o rehacían la clave
-/// y `q` volvía a la sesión, donde seguía tecleándose en el shell remoto. Ahora
+/// quitaba un modo, `R` con `↵` rehacía la clave y `q` volvía a la sesión, donde seguía tecleándose en el shell remoto. Ahora
 /// el diálogo queda abierto, obsoleto, sin poder aprobar ni rechazar nada.
 #[test]
 fn el_dialogo_con_la_clave_a_medias_no_se_cierra_y_lo_que_sigue_no_son_atajos() {
     for (nombre, evento) in eventos_externos() {
         let mut prueba = Prueba::nueva(80, 24);
-        let (agente, permiso) = vista_agentes_con_permiso(&mut prueba);
+        let (hash, modo) = vista_agentes_con_modo(&mut prueba);
         let host = prueba.host_id("web-01");
         let id = agente_id_de_prueba(1);
         let detalle = orden(
@@ -3215,12 +3276,12 @@ fn el_dialogo_con_la_clave_a_medias_no_se_cierra_y_lo_que_sigue_no_son_atajos() 
         prueba.tecla(KeyCode::Tab);
         prueba.tecla(KeyCode::Char('x'));
         assert_eq!(prueba.fase(), Some(FaseAprobacion::Revisando), "{nombre}");
-        nada_cambio(&mut prueba, agente, permiso, nombre);
+        nada_cambio(&mut prueba, &hash, modo, nombre);
 
         // `Ctrl+K` no aprueba: solo cierra. Lo mismo `↵` y `Esc`.
         prueba.ctrl_k();
         assert!(prueba.aprobacion().is_none(), "{nombre}: Ctrl+K no cierra");
-        nada_cambio(&mut prueba, agente, permiso, nombre);
+        nada_cambio(&mut prueba, &hash, modo, nombre);
         assert_eq!(prueba.app.vista, Vista::Agentes);
         assert!(
             prueba.app.agentes.guarda.hasta.is_none(),
@@ -3233,7 +3294,7 @@ fn el_dialogo_con_la_clave_a_medias_no_se_cierra_y_lo_que_sigue_no_son_atajos() 
 fn el_dialogo_obsoleto_se_cierra_con_intro_y_con_esc_sin_mas_efecto() {
     for tecla in [KeyCode::Enter, KeyCode::Esc] {
         let mut prueba = Prueba::nueva(80, 24);
-        let (agente, permiso) = vista_agentes_con_permiso(&mut prueba);
+        let (hash, modo) = vista_agentes_con_modo(&mut prueba);
         let host = prueba.host_id("web-01");
         let id = agente_id_de_prueba(2);
         let detalle = orden(id, host, "sudo -- id", NecesidadSudo::ConClave);
@@ -3245,7 +3306,7 @@ fn el_dialogo_obsoleto_se_cierra_con_intro_y_con_esc_sin_mas_efecto() {
         prueba.tecla(tecla);
         assert!(prueba.aprobacion().is_none(), "{tecla:?}");
         assert_eq!(prueba.app.vista, Vista::Agentes);
-        nada_cambio(&mut prueba, agente, permiso, "cierre");
+        nada_cambio(&mut prueba, &hash, modo, "cierre");
     }
 }
 
@@ -3255,7 +3316,7 @@ fn el_dialogo_obsoleto_se_cierra_con_intro_y_con_esc_sin_mas_efecto() {
 #[test]
 fn una_comprobacion_de_sudo_en_vuelo_no_aprueba_si_la_peticion_ya_no_esta() {
     let mut prueba = Prueba::nueva(80, 24);
-    let (agente, permiso) = vista_agentes_con_permiso(&mut prueba);
+    let (hash, modo) = vista_agentes_con_modo(&mut prueba);
     let host = prueba.host_id("web-01");
     let id = agente_id_de_prueba(3);
     let detalle = orden(id, host, "sudo -- id", NecesidadSudo::ConClave);
@@ -3281,7 +3342,7 @@ fn una_comprobacion_de_sudo_en_vuelo_no_aprueba_si_la_peticion_ya_no_esta() {
     assert!(prueba.aprobacion().is_some_and(|d| d.obsoleta.is_some()));
     prueba.tecla(KeyCode::Esc);
     assert!(prueba.aprobacion().is_none());
-    nada_cambio(&mut prueba, agente, permiso, "comprobación en vuelo");
+    nada_cambio(&mut prueba, &hash, modo, "comprobación en vuelo");
 }
 
 /// Lo mismo con el motivo del rechazo: `x`, el motivo a medias y el agente la
@@ -3289,7 +3350,7 @@ fn una_comprobacion_de_sudo_en_vuelo_no_aprueba_si_la_peticion_ya_no_esta() {
 #[test]
 fn el_motivo_a_medias_tampoco_se_cierra_ni_se_envia() {
     let mut prueba = Prueba::nueva(80, 24);
-    let (agente, permiso) = vista_agentes_con_permiso(&mut prueba);
+    let (hash, modo) = vista_agentes_con_modo(&mut prueba);
     let host = prueba.host_id("web-01");
     let id = agente_id_de_prueba(4);
     let detalle = orden(id, host, "systemctl restart nginx", NecesidadSudo::No);
@@ -3304,14 +3365,14 @@ fn el_motivo_a_medias_tampoco_se_cierra_ni_se_envia() {
     assert!(dialogo.motivo.texto.is_empty(), "el motivo no se conserva");
     prueba.escribir("load, no restart XxDR");
     assert!(prueba.aprobacion().is_some());
-    nada_cambio(&mut prueba, agente, permiso, "motivo");
+    nada_cambio(&mut prueba, &hash, modo, "motivo");
     prueba.tecla(KeyCode::Enter);
     assert!(prueba.aprobacion().is_none());
     assert!(
         resoluciones(&prueba.drenar()).is_empty(),
         "↵ no rechaza una petición que ya no está"
     );
-    nada_cambio(&mut prueba, agente, permiso, "motivo, tras cerrar");
+    nada_cambio(&mut prueba, &hash, modo, "motivo, tras cerrar");
 }
 
 /// El pegado tampoco llega a ningún campo de un diálogo obsoleto: ni el
@@ -3319,7 +3380,7 @@ fn el_motivo_a_medias_tampoco_se_cierra_ni_se_envia() {
 #[test]
 fn el_pegado_no_entra_en_un_dialogo_obsoleto() {
     let mut prueba = Prueba::nueva(80, 24);
-    let _ = vista_agentes_con_permiso(&mut prueba);
+    let _ = vista_agentes_con_modo(&mut prueba);
     let host = prueba.host_id("web-01");
     let id = agente_id_de_prueba(5);
     prueba.abrir(id, orden(id, host, "sudo -- id", NecesidadSudo::ConClave));
@@ -3338,7 +3399,7 @@ fn el_pegado_no_entra_en_un_dialogo_obsoleto() {
 #[test]
 fn con_el_servidor_caido_el_dialogo_a_medias_queda_debajo_y_vuelve_obsoleto() {
     let mut prueba = Prueba::nueva(80, 24);
-    let (agente, permiso) = vista_agentes_con_permiso(&mut prueba);
+    let (hash, modo) = vista_agentes_con_modo(&mut prueba);
     let host = prueba.host_id("web-01");
     let id = agente_id_de_prueba(6);
     prueba.abrir(id, orden(id, host, "sudo -- id", NecesidadSudo::ConClave));
@@ -3365,16 +3426,24 @@ fn con_el_servidor_caido_el_dialogo_a_medias_queda_debajo_y_vuelve_obsoleto() {
     prueba.ctrl_k();
     assert!(prueba.aprobacion().is_none());
     assert!(resoluciones(&prueba.drenar()).is_empty());
-    let conexion = prueba.app.almacen.conexion();
-    assert!(magi::almacen::agentes::obtener_permiso(conexion, permiso)
+    assert!(prueba
+        .app
+        .almacen
+        .obtener_modo_agentes(modo)
         .unwrap()
         .unwrap()
-        .retirado_en
+        .quitado_en
         .is_none());
-    assert!(!magi::almacen::agentes::obtener_agente(conexion, agente)
-        .unwrap()
-        .unwrap()
-        .esta_retirada());
+    assert_eq!(
+        prueba
+            .app
+            .almacen
+            .clave_agentes()
+            .unwrap()
+            .unwrap()
+            .clave_hash,
+        hash
+    );
 }
 
 /// Las fases que no aceptan texto sí se cierran solas, pero las pulsaciones de
@@ -3384,7 +3453,7 @@ fn con_el_servidor_caido_el_dialogo_a_medias_queda_debajo_y_vuelve_obsoleto() {
 #[test]
 fn tras_un_cierre_que_no_pidio_la_persona_se_tragan_las_pulsaciones_un_rato() {
     let mut prueba = Prueba::nueva(80, 24);
-    let (agente, permiso) = vista_agentes_con_permiso(&mut prueba);
+    let (hash, modo) = vista_agentes_con_modo(&mut prueba);
     let host = prueba.host_id("web-01");
     let id = agente_id_de_prueba(7);
     let detalle = orden(id, host, "systemctl restart nginx", NecesidadSudo::No);
@@ -3399,7 +3468,7 @@ fn tras_un_cierre_que_no_pidio_la_persona_se_tragan_las_pulsaciones_un_rato() {
     prueba.tecla(KeyCode::Enter);
     prueba.tecla(KeyCode::Esc);
     assert_eq!(prueba.app.vista, Vista::Agentes);
-    nada_cambio(&mut prueba, agente, permiso, "guarda");
+    nada_cambio(&mut prueba, &hash, modo, "guarda");
     // Las flechas no son de escribir: la guarda no las toca.
     assert!(!prueba.app.agentes.guarda.traga(
         &KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
@@ -3423,7 +3492,7 @@ fn tras_un_cierre_que_no_pidio_la_persona_se_tragan_las_pulsaciones_un_rato() {
 #[test]
 fn el_motivo_de_un_forzado_a_medias_no_se_convierte_en_atajos_si_la_peticion_desaparece() {
     let mut prueba = Prueba::nueva(120, 40);
-    let (agente, permiso) = vista_agentes_con_permiso(&mut prueba);
+    let (hash, modo) = vista_agentes_con_modo(&mut prueba);
     let host = prueba.host_id("web-01");
     verificar_salud(&mut prueba, host);
     prueba
@@ -3440,7 +3509,7 @@ fn el_motivo_de_un_forzado_a_medias_no_se_convierte_en_atajos_si_la_peticion_des
     prueba.escribir("ído: hay que reiniciar XxDRq");
     prueba.tecla(KeyCode::Enter);
     assert_eq!(prueba.app.vista, Vista::Agentes);
-    nada_cambio(&mut prueba, agente, permiso, "forzado");
+    nada_cambio(&mut prueba, &hash, modo, "forzado");
 }
 
 fn agente_id_de_prueba(n: u64) -> u64 {

@@ -1,6 +1,5 @@
-//! Pintado de los diálogos de la vista Agentes (informe de la Fase 18, §6.2 y
-//! §6.3): NUEVO AGENTE, la clave que se enseña una sola vez, DAR PERMISO y LO
-//! QUE VIO EL AGENTE.
+//! Pintado de los diálogos de la vista Agentes (informe de la Fase 18b, §6.4 y
+//! §6.6): MODO PARA AGENTES, CONFIGURAR UN AGENTE y LO QUE VIO EL AGENTE.
 //!
 //! Todos son una `Hoja` de `dialogos.rs`: encogen al área, el pie con las
 //! teclas queda fijo abajo y el cuerpo se desplaza (siguiendo el foco en los
@@ -14,10 +13,13 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::Frame;
 
-use crate::almacen::agentes::NivelAgente;
+use crate::agentes::clave::EstadoFichero;
+use crate::agentes::config_claude::ClienteBloque;
+use crate::agentes::modos::frase_del_modo;
+use crate::almacen::agentes::ModoAgente;
 use crate::app::agentes::dialogos::{
-    texto_de_duracion, CampoNuevo, CampoPermiso, ClaveNueva, DialogoAgentes, FormularioNuevo,
-    FormularioPermiso, OpcionDestino, VistaSalida,
+    texto_de_duracion, CampoConfigurar, CampoModo, DialogoAgentes, FormularioConfigurar,
+    FormularioModo, OpcionDestino, VistaSalida,
 };
 use crate::app::App;
 use crate::tema::Tema;
@@ -29,13 +31,12 @@ use crate::ui::disposicion::{
 };
 
 /// Ancho que pide cada diálogo con sitio.
-const ANCHO_NUEVO: u16 = 64;
-const ANCHO_CLAVE: u16 = 64;
-const ANCHO_PERMISO: u16 = 74;
+const ANCHO_MODO: u16 = 74;
+const ANCHO_CONFIGURAR: u16 = 64;
 const ANCHO_SALIDA: u16 = 100;
 /// Ancho de la columna de rótulos de los formularios.
-const ROTULO: usize = 11;
-/// Destinos visibles a la vez en DAR PERMISO.
+const ROTULO: usize = 10;
+/// Destinos visibles a la vez en MODO PARA AGENTES.
 const DESTINOS_VISIBLES: usize = 5;
 /// Ancho mínimo de la columna del nombre de un destino en la lista (con sitio y
 /// en estrecho). La columna crece hasta lo que sobre del área para que los
@@ -51,9 +52,8 @@ pub fn minimo(dialogo: &DialogoAgentes) -> Minimo {
     Minimo {
         tamano: MINIMO_DIALOGO_AGENTES,
         exige: match dialogo {
-            DialogoAgentes::Nuevo(_) => "nuevo agente",
-            DialogoAgentes::Clave(_) => "clave del agente",
-            DialogoAgentes::Permiso(_) => "dar permiso",
+            DialogoAgentes::Modo(_) => "modo para agentes",
+            DialogoAgentes::Configurar(_) => "configurar un agente",
             DialogoAgentes::Salida(_) => "lo que vio el agente",
         },
     }
@@ -70,15 +70,17 @@ pub fn dibujar_dialogo(
     let tema = &app.tema;
     let estrecho = area.width < ESTRECHO_DIALOGO_AGENTES;
     let (ancho, hoja) = match dialogo {
-        DialogoAgentes::Nuevo(formulario) => (ANCHO_NUEVO, hoja_nuevo(formulario, estrecho, tema)),
-        DialogoAgentes::Clave(clave) => (ANCHO_CLAVE, hoja_clave(clave, estrecho, tema)),
-        DialogoAgentes::Permiso(formulario) => {
-            let (_, ancho_texto) = medidas(area, ANCHO_PERMISO);
+        DialogoAgentes::Modo(formulario) => {
+            let (_, ancho_texto) = medidas(area, ANCHO_MODO);
             (
-                ANCHO_PERMISO,
-                hoja_permiso(formulario, estrecho, ancho_texto, tema),
+                ANCHO_MODO,
+                hoja_modo(formulario, estrecho, ancho_texto, tema),
             )
         }
+        DialogoAgentes::Configurar(formulario) => (
+            ANCHO_CONFIGURAR,
+            hoja_configurar(formulario, estrecho, tema),
+        ),
         DialogoAgentes::Salida(vista) => (ANCHO_SALIDA, hoja_salida(vista, estrecho, tema)),
     };
     hoja.ancla(app.desplazamiento_modal)
@@ -152,183 +154,48 @@ fn campo(
     ]
 }
 
-// ----------------------------------------------------------- NUEVO AGENTE
+// ------------------------------------------------------ MODO PARA AGENTES
 
-fn hoja_nuevo(formulario: &FormularioNuevo, estrecho: bool, tema: &Tema) -> Hoja {
-    let activo = |campo: CampoNuevo| formulario.foco == campo;
-    let mut cuerpo = Vec::new();
+fn hoja_modo(formulario: &FormularioModo, estrecho: bool, ancho_texto: usize, tema: &Tema) -> Hoja {
+    let activo = |campo: CampoModo| formulario.foco == campo;
+    let mut cuerpo: Vec<Line<'static>> = Vec::new();
     let mut linea_con_foco = 0;
-    for (indice, (etiqueta, texto, clase)) in [
-        ("Nombre", &formulario.nombre, CampoNuevo::Nombre),
-        ("Nota", &formulario.nota, CampoNuevo::Nota),
+
+    // Modo: los tres, de menos a más. La vía libre elegida, en rojo.
+    if activo(CampoModo::Modo) {
+        linea_con_foco = cuerpo.len();
+    }
+    let mut modo = vec![rotulo("Modo", activo(CampoModo::Modo), tema)];
+    for (indice, posible) in [
+        ModoAgente::Mirar,
+        ModoAgente::ConAprobacion,
+        ModoAgente::Libre,
     ]
     .into_iter()
     .enumerate()
     {
-        if activo(clase) {
-            linea_con_foco = indicador_de_linea(indice);
-        }
-        let mut spans = vec![rotulo(etiqueta, activo(clase), tema)];
-        spans.extend(campo(texto, activo(clase), tema));
-        cuerpo.push(Line::from(spans));
-    }
-    cuerpo.push(Line::from(""));
-    if estrecho {
-        cuerpo.push(tenue("a-z, 0-9 y guiones (32 como mucho).", tema));
-        cuerpo.push(tenue("Después, su clave: una sola vez.", tema));
-    } else {
-        cuerpo.push(tenue(
-            "Nombre: minúsculas, cifras y guiones, hasta 32 caracteres. La nota es opcional.",
-            tema,
-        ));
-        cuerpo.push(tenue(
-            "Al crearlo se enseña su clave, una sola vez: sin permisos todavía.",
-            tema,
-        ));
-    }
-    let mut pie = Vec::new();
-    if let Some(error) = &formulario.error {
-        pie.push(en_error(error.clone(), tema));
-    }
-    pie.push(teclas(
-        &if estrecho {
-            vec![("↵", "crear"), ("⇥", "campo"), ("esc", "cancelar")]
-        } else {
-            vec![
-                ("↵", "crear"),
-                ("⇥", "siguiente campo"),
-                ("esc", "cancelar"),
-            ]
-        },
-        tema,
-    ));
-    Hoja::nueva("NUEVO AGENTE", cuerpo, pie).foco(linea_con_foco)
-}
-
-/// La línea del cuerpo de un campo (los campos van uno por línea desde la 0).
-fn indicador_de_linea(indice: usize) -> usize {
-    indice
-}
-
-// ----------------------------------------------------------- la clave
-
-fn hoja_clave(clave: &ClaveNueva, estrecho: bool, tema: &Tema) -> Hoja {
-    let punto = tema.glifos.punto_medio;
-    let mut cuerpo = vec![Line::from(vec![
-        rotulo("Agente", false, tema),
-        Span::styled(
-            clave.nombre.clone(),
-            Style::default()
-                .fg(tema.paleta.texto)
-                .add_modifier(Modifier::BOLD),
-        ),
-    ])];
-    cuerpo.push(Line::from(""));
-    cuerpo.push(normal(
-        if clave.rehecha {
-            "Clave nueva (la anterior ya no vale; solo se enseña ahora):"
-        } else {
-            "Clave (solo se enseña ahora):"
-        },
-        tema,
-    ));
-    // La clave entera, en una sola línea que la `Hoja` parte si no cabe.
-    cuerpo.push(Line::from(Span::styled(
-        (*clave.clave).clone(),
-        Style::default()
-            .fg(tema.paleta.acento)
-            .add_modifier(Modifier::BOLD),
-    )));
-    cuerpo.push(Line::from(""));
-    if estrecho {
-        cuerpo.push(normal("c  copiar para Claude Code", tema));
-        cuerpo.push(normal("g  copiar el genérico", tema));
-    } else {
-        cuerpo.push(normal(
-            "c  copiar el bloque de Claude Code (orden y sandbox)",
-            tema,
-        ));
-        cuerpo.push(normal("g  copiar el bloque genérico (mcpServers)", tema));
-    }
-    cuerpo.push(Line::from(""));
-    cuerpo.push(tenue(
-        if clave.rehecha {
-            "Sus permisos siguen como estaban."
-        } else {
-            "Sin permisos todavía: dáselos con p en la vista."
-        },
-        tema,
-    ));
-    cuerpo.push(tenue(
-        "Lo que el agente lea de tus hosts sale hacia el proveedor de su modelo.",
-        tema,
-    ));
-    let pie = vec![teclas(
-        &if estrecho {
-            vec![("c", "Claude"), ("g", "genérico"), ("esc", "cerrar")]
-        } else {
-            vec![
-                ("c", "Claude Code"),
-                ("g", "genérico"),
-                ("esc", "cerrar (no vuelve)"),
-            ]
-        },
-        tema,
-    )];
-    let _ = punto;
-    Hoja::nueva(
-        if clave.rehecha {
-            "CLAVE NUEVA"
-        } else {
-            "NUEVO AGENTE"
-        },
-        cuerpo,
-        pie,
-    )
-}
-
-// ------------------------------------------------------------ DAR PERMISO
-
-fn hoja_permiso(
-    formulario: &FormularioPermiso,
-    estrecho: bool,
-    ancho_texto: usize,
-    tema: &Tema,
-) -> Hoja {
-    let activo = |campo: CampoPermiso| formulario.foco == campo;
-    let mut cuerpo: Vec<Line<'static>> = Vec::new();
-    let mut linea_con_foco = 0;
-
-    // Nivel.
-    if activo(CampoPermiso::Nivel) {
-        linea_con_foco = cuerpo.len();
-    }
-    let mut nivel = vec![rotulo("Nivel", activo(CampoPermiso::Nivel), tema)];
-    for (indice, posible) in [NivelAgente::Mirar, NivelAgente::Operar, NivelAgente::Shell]
-        .into_iter()
-        .enumerate()
-    {
         if indice > 0 {
-            nivel.push(Span::raw("   "));
+            modo.push(Span::raw("   "));
         }
-        nivel.push(Span::styled(
-            format!(
-                "{} {}",
-                opcion(formulario.nivel == posible),
-                posible.como_texto()
-            ),
-            estilo_activo(
-                activo(CampoPermiso::Nivel) && formulario.nivel == posible,
-                tema,
-            ),
+        let elegido = formulario.modo == posible;
+        let estilo = if elegido && posible == ModoAgente::Libre {
+            Style::default()
+                .fg(tema.paleta.critico)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            estilo_activo(activo(CampoModo::Modo) && elegido, tema)
+        };
+        modo.push(Span::styled(
+            format!("{} {}", opcion(elegido), posible.para_persona()),
+            estilo,
         ));
     }
-    cuerpo.push(Line::from(nivel));
+    cuerpo.push(Line::from(modo));
 
     // Destinos: el buscador y las opciones.
     let visibles = formulario.visibles();
     let marcados = formulario.marcados().len();
-    let mut buscador = vec![rotulo("Destinos", activo(CampoPermiso::Destinos), tema)];
+    let mut buscador = vec![rotulo("Destinos", activo(CampoModo::Destinos), tema)];
     let buscando = &formulario.busqueda;
     if buscando.texto.is_empty() {
         // Sin nada escrito, el cuadro dice qué se busca (con el cursor delante
@@ -337,7 +204,7 @@ fn hoja_permiso(
             "[ ".to_string(),
             Style::default().fg(tema.paleta.acento),
         ));
-        if activo(CampoPermiso::Destinos) {
+        if activo(CampoModo::Destinos) {
             buscador.push(Span::styled(
                 "\u{2503}".to_string(),
                 Style::default()
@@ -359,7 +226,7 @@ fn hoja_permiso(
             Style::default().fg(tema.paleta.acento),
         ));
     } else {
-        buscador.extend(campo(buscando, activo(CampoPermiso::Destinos), tema));
+        buscador.extend(campo(buscando, activo(CampoModo::Destinos), tema));
     }
     if marcados > 0 {
         buscador.push(Span::styled(
@@ -370,7 +237,7 @@ fn hoja_permiso(
             Style::default().fg(tema.paleta.correcto),
         ));
     }
-    if activo(CampoPermiso::Destinos) {
+    if activo(CampoModo::Destinos) {
         linea_con_foco = cuerpo.len();
     }
     cuerpo.push(Line::from(buscador));
@@ -388,7 +255,7 @@ fn hoja_permiso(
         cuerpo.push(Line::from(vec![
             Span::raw(" ".repeat(sangria + 2)),
             Span::styled(
-                if formulario.opciones.is_empty() {
+                if formulario.opciones.len() <= 1 {
                     "no hay hosts ssh en el inventario".to_string()
                 } else {
                     "ningún host, grupo ni etiqueta coincide".to_string()
@@ -428,7 +295,7 @@ fn hoja_permiso(
             };
             hay_aviso |= destino.aviso;
             let nombre_en_columna = nombres.get(posicion).cloned().unwrap_or_default();
-            let es_la_resaltada = posicion == resaltada && activo(CampoPermiso::Destinos);
+            let es_la_resaltada = posicion == resaltada && activo(CampoModo::Destinos);
             if es_la_resaltada {
                 linea_con_foco = cuerpo.len();
             }
@@ -479,65 +346,49 @@ fn hoja_permiso(
         }
     }
 
-    // Duración.
-    if activo(CampoPermiso::Duracion) {
+    // Duración: la de cada modo.
+    if activo(CampoModo::Duracion) {
         linea_con_foco = cuerpo.len();
     }
-    let mut duracion = vec![rotulo("Duración", activo(CampoPermiso::Duracion), tema)];
-    for (indice, horas) in formulario.duraciones.iter().enumerate() {
+    let mut duracion = vec![rotulo("Duración", activo(CampoModo::Duracion), tema)];
+    let elegida = formulario.indice_duracion();
+    for (indice, minutos) in formulario.duraciones_min().iter().enumerate() {
         if indice > 0 {
             duracion.push(Span::raw("  "));
         }
-        let elegida = indice == formulario.duracion;
+        let es_la_elegida = indice == elegida;
         duracion.push(Span::styled(
-            format!("{} {}", opcion(elegida), texto_de_duracion(*horas)),
-            estilo_activo(activo(CampoPermiso::Duracion) && elegida, tema),
+            format!("{} {}", opcion(es_la_elegida), texto_de_duracion(*minutos)),
+            estilo_activo(activo(CampoModo::Duracion) && es_la_elegida, tema),
         ));
     }
     cuerpo.push(Line::from(duracion));
 
-    // Sensibles.
-    if activo(CampoPermiso::Sensibles) {
-        linea_con_foco = cuerpo.len();
-    }
-    cuerpo.push(Line::from(vec![
-        rotulo("Sensibles", activo(CampoPermiso::Sensibles), tema),
-        Span::styled(
-            format!(
-                "{} {}",
-                casilla(formulario.sensibles),
-                if estrecho {
-                    "puede leer .env*, *.pem, *.key…"
-                } else {
-                    "puede leer .env*, *.pem, *.key, id_*…"
-                }
-            ),
-            estilo_activo(activo(CampoPermiso::Sensibles), tema),
-        ),
-    ]));
-
+    // Lo que se aprueba en el modo elegido (§7.2).
     cuerpo.push(Line::from(""));
-    cuerpo.push(tenue(
-        match formulario.nivel {
-            NivelAgente::Mirar => {
-                "mirar: solo lee ficheros, logs, servicios y estado, y órdenes de lectura. \
-                 No cambia nada en el host."
-            }
-            NivelAgente::Operar => {
-                "operar: escribir ficheros, acciones de servicio y snippets críticos piden \
-                 tu aprobación; las órdenes libres no se permiten."
-            }
-            NivelAgente::Shell => {
-                "shell: órdenes libres, cada una con tu aprobación: puede hacer todo lo \
-                 que puedas tú en el host."
-            }
-        },
-        tema,
-    ));
-    cuerpo.push(tenue(
-        "Lo que lea sale hacia el proveedor de su modelo.",
-        tema,
-    ));
+    let frase = if formulario.modo == ModoAgente::Libre {
+        Style::default().fg(tema.paleta.critico)
+    } else {
+        Style::default().fg(tema.paleta.texto)
+    };
+    cuerpo.push(Line::from(Span::styled(
+        frase_del_modo(formulario.modo).to_string(),
+        frase,
+    )));
+    if formulario.modo == ModoAgente::Libre {
+        // CONTRATO-S2-LIBRE: aquí irá el bloque PREPARADO (cada host con su
+        // clase) y `Ctrl+K` abrirá la vía libre. Hasta entonces se da sin
+        // preparar y el servidor la trata como «con aprobación».
+        cuerpo.push(tenue(
+            "Por ahora se da sin preparar: hasta que se prepare, cuenta como «con aprobación».",
+            tema,
+        ));
+    } else {
+        cuerpo.push(tenue(
+            "Lo que lea sale hacia el proveedor de su modelo.",
+            tema,
+        ));
+    }
 
     let mut pie = Vec::new();
     if let Some(error) = &formulario.error {
@@ -545,7 +396,7 @@ fn hoja_permiso(
     }
     // Siempre, el nombre completo del destino resaltado (saneado y partido en
     // renglones por columnas por la `Hoja`): dos destinos con el mismo
-    // comienzo no se distinguen en la lista, y lo que se marca da permiso a
+    // comienzo no se distinguen en la lista, y lo que se marca da acceso a
     // ese host.
     if let Some(destino) = resaltado {
         pie.push(linea_del_destino(destino, estrecho, tema));
@@ -559,7 +410,150 @@ fn hoja_permiso(
         ],
         tema,
     ));
-    Hoja::nueva(format!("DAR PERMISO A {}", formulario.agente), cuerpo, pie).foco(linea_con_foco)
+    Hoja::nueva("MODO PARA AGENTES", cuerpo, pie)
+        .peligro(formulario.modo == ModoAgente::Libre)
+        .foco(linea_con_foco)
+}
+
+// ------------------------------------------------- CONFIGURAR UN AGENTE
+
+/// Lo que se dice del fichero de la clave si no está bien (en rojo): sin él,
+/// `magi mcp` no se conecta.
+fn aviso_del_fichero(fichero: &EstadoFichero) -> Option<String> {
+    match fichero {
+        EstadoFichero::Bien => None,
+        EstadoFichero::Falta => Some("Falta agentes.clave: R, en la vista, la rehace.".to_string()),
+        EstadoFichero::NoSeguro(motivo) => {
+            Some(format!("{}: R, en la vista, la rehace.", motivo.texto()))
+        }
+        EstadoFichero::NoCoincide => {
+            Some("agentes.clave no es la clave guardada: R, en la vista, la rehace.".to_string())
+        }
+    }
+}
+
+fn hoja_configurar(formulario: &FormularioConfigurar, estrecho: bool, tema: &Tema) -> Hoja {
+    let activo = |campo: CampoConfigurar| formulario.foco == campo;
+    let mut cuerpo: Vec<Line<'static>> = Vec::new();
+    let mut linea_con_foco = 0;
+
+    // Para: el cliente.
+    if activo(CampoConfigurar::Para) {
+        linea_con_foco = cuerpo.len();
+    }
+    let mut para = vec![rotulo("Para", activo(CampoConfigurar::Para), tema)];
+    for (indice, (cliente, texto)) in [
+        (ClienteBloque::Claude, "Claude Code"),
+        (
+            ClienteBloque::Generico,
+            if estrecho {
+                "otro MCP"
+            } else {
+                "otro cliente MCP"
+            },
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if indice > 0 {
+            para.push(Span::raw("   "));
+        }
+        let elegido = formulario.para == cliente;
+        para.push(Span::styled(
+            format!("{} {texto}", opcion(elegido)),
+            estilo_activo(activo(CampoConfigurar::Para) && elegido, tema),
+        ));
+    }
+    cuerpo.push(Line::from(para));
+
+    // Nombre, con el que verá MAGI si no es el mismo.
+    if activo(CampoConfigurar::Nombre) {
+        linea_con_foco = cuerpo.len();
+    }
+    let mut nombre = vec![rotulo("Nombre", activo(CampoConfigurar::Nombre), tema)];
+    nombre.extend(campo(
+        &formulario.nombre,
+        activo(CampoConfigurar::Nombre),
+        tema,
+    ));
+    cuerpo.push(Line::from(nombre));
+    let efectivo = formulario.nombre_efectivo();
+    if efectivo != formulario.nombre.texto {
+        cuerpo.push(Line::from(vec![
+            Span::raw(" ".repeat(ROTULO)),
+            Span::styled(
+                format!("se verá como «{efectivo}»"),
+                Style::default().fg(tema.paleta.inactivo),
+            ),
+        ]));
+    }
+
+    // La clave, solo por su prefijo.
+    cuerpo.push(Line::from(vec![
+        rotulo("Clave", false, tema),
+        Span::styled(
+            format!("{}…", formulario.prefijo),
+            Style::default()
+                .fg(tema.paleta.texto)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            if estrecho {
+                " (la de todos)".to_string()
+            } else {
+                " (la de todos tus agentes)".to_string()
+            },
+            Style::default().fg(tema.paleta.inactivo),
+        ),
+    ]));
+    if let Some(aviso) = aviso_del_fichero(&formulario.fichero) {
+        cuerpo.push(en_error(aviso, tema));
+    }
+
+    cuerpo.push(Line::from(""));
+    match formulario.para {
+        ClienteBloque::Claude => {
+            cuerpo.push(normal(
+                "c copia la orden claude mcp add y los ajustes del sandbox.",
+                tema,
+            ));
+            cuerpo.push(tenue(
+                "En Linux la clave no va en el bloque: magi mcp la lee de tu carpeta de MAGI, \
+                 que el sandbox no deja leer.",
+                tema,
+            ));
+        }
+        ClienteBloque::Generico => {
+            cuerpo.push(normal(
+                "c copia el bloque mcpServers para tu cliente MCP.",
+                tema,
+            ));
+            cuerpo.push(tenue(
+                "Aísla al agente: que no pueda leer ~/.ssh ni la carpeta de MAGI.",
+                tema,
+            ));
+        }
+    }
+    if !estrecho {
+        cuerpo.push(tenue(
+            "Sin un modo vigente (m), el agente se conecta pero no ve ningún host.",
+            tema,
+        ));
+    }
+
+    let mut pie = Vec::new();
+    if let Some(error) = &formulario.error {
+        pie.push(en_error(error.clone(), tema));
+    }
+    // En el nombre, `c` se escribe: allí copia `↵`.
+    let copiar = if activo(CampoConfigurar::Nombre) {
+        ("↵", "copiar")
+    } else {
+        ("c", "copiar")
+    };
+    pie.push(teclas(&[copiar, ("⇥", "campo"), ("esc", "cerrar")], tema));
+    Hoja::nueva("CONFIGURAR UN AGENTE", cuerpo, pie).foco(linea_con_foco)
 }
 
 // ----------------------------------------- los nombres de los destinos
@@ -822,11 +816,11 @@ fn hoja_salida(vista: &VistaSalida, estrecho: bool, tema: &Tema) -> Hoja {
 #[cfg(test)]
 mod pruebas {
     use super::*;
-    use crate::almacen::agentes::DestinoPermiso;
+    use crate::almacen::agentes::DestinoModo;
 
     fn opcion(id: i64, nombre: &str, detalle: &str) -> OpcionDestino {
         OpcionDestino {
-            destino: DestinoPermiso::Host(id),
+            destino: DestinoModo::Host(id),
             nombre: nombre.to_string(),
             detalle: detalle.to_string(),
             aviso: false,

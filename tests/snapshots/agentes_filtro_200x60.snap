@@ -5,14 +5,14 @@ source: tests/redimensionado/vistas_r.rs
 │ PETICIONES · 2 ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────│
 │▸⚠ claude web-01 ejecutar         systemctl restart nginx                                                                                                                                    hace NN s│
 │ ⚠ claude db-01  escribir_fichero /etc/postgresql/16/main/postgresql.conf                                                                                                                    hace NN m│
-│ AGENTES · 2 ────────────────────────────────────────────────────────────────────────────│ PERMISOS DE claude ────────────────────────────────────────────────────────────────────────────────────────│
-│▸● claude   2 permisos   NN s   magi_ag_AAAA Claude Code en el portátil                  │▸ shell  web-01                                                                            hasta 01/01 18:00│
-│ ○ opencode sin permisos —      magi_ag_BBBB                                             │  mirar  grupo produccion                                                            sens. hasta 02/01 10:00│
-│                                                                                         │  operar etiq. staging                                                                     caducado         │
+│ MODOS · 3 ───────────────────────────────────────────────────────────────────────────────────────────────────────│ CONECTADOS · 2 ─────────────────────────────────────────────── clave magi_ag_EJEM │
+│▸● libre          etiqueta staging                                                                     4 h        │▸● claude mcp desde HH:MM hace NN s     1 viva                                │
+│ ● con aprobación web-01                                                                               01/01 18:00│ ● cli    cli desde HH:MM       sin llamadas                                       │
+│ ● mirar          grupo produccion                                                                     02/01 10:00│                                                                                   │
+│ ○ mirar          todos los hosts                                                                      caducado   │                                                                                   │
 │ ACTIVIDAD · 5   / db-01▏ ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────│
 │  HH:MM:SS claude db-01  logs         postgresql                                                                                                                                    ✓ 200 lín. 1,4 s  │
 │▸ HH:MM:SS claude db-01  leer_fichero /srv/app/.env                                                                                                                                 ✕ sensible 5 ms   │
-│                                                                                                                                                                                                      │
 │                                                                                                                                                                                                      │
 │                                                                                                                                                                                                      │
 │                                                                                                                                                                                                      │

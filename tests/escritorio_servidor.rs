@@ -121,6 +121,18 @@ async fn la_bienvenida_no_manda_escritorios_si_no_hay_ninguno() {
     let entorno = entorno();
     let rutas = entorno.rutas.clone();
     let (tarea, escritura, mut lector, _) = arrancar(&rutas, &entorno.config).await;
+    // Detrás de la Bienvenida van siempre los agentes conectados a la puerta
+    // (Fase 18b), aunque no haya ninguno.
+    let conectados = tokio::time::timeout(
+        Duration::from_secs(5),
+        siguiente_framed::<MensajeServidor, _>(&mut lector),
+    )
+    .await
+    .expect("los agentes conectados detrás de la Bienvenida");
+    assert!(
+        matches!(&conectados, MensajeServidor::AgentesConectados { lista } if lista.is_empty()),
+        "{conectados:?}"
+    );
     // Sin sesiones de escritorio no hay difusión: la ventana arranca vacía.
     let siguiente = tokio::time::timeout(
         Duration::from_millis(300),

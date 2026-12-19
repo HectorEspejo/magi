@@ -22,8 +22,8 @@ use chrono::NaiveDate;
 use magi::config::{Config, Rutas};
 use magi::diagnostico::{
     comprobar, ejecutar_en, observar_agentes, recoger, AgenteObservado, AgentesObservados, Datos,
-    Directorios, EquipoObservado, Estado, EstadoDirectorio, HerramientaAvisos, InventarioAgentes,
-    ResultadoBaseDatos, ResultadoConfig, ResultadoEquipos, ServidorObservado,
+    Directorios, EquipoObservado, Estado, EstadoDirectorio, FicheroClaveAgentes, HerramientaAvisos,
+    InventarioAgentes, ResultadoBaseDatos, ResultadoConfig, ResultadoEquipos, ServidorObservado,
     SincronizacionObservada,
 };
 use magi::termux::diagnostico::{
@@ -83,12 +83,17 @@ fn datos_sanos(rutas: Rutas) -> Datos {
         "/run/user/1000/ssh-agent.sock".to_string(),
     );
     // La puerta para agentes (Fase 18): con herramienta de avisos y sin base
-    // de datos todavía.
+    // de datos todavía (ni clave).
     let agentes = AgentesObservados {
         socket: magi::servidor::puerta::ruta_puerta(&rutas),
         avisos: HerramientaAvisos {
             programa: "notify-send",
             ruta: Some(PathBuf::from("/usr/bin/notify-send")),
+        },
+        clave: FicheroClaveAgentes {
+            ruta: magi::agentes::clave::ruta(&rutas),
+            modo: None,
+            estado: None,
         },
         inventario: InventarioAgentes::SinBaseDatos,
     };
@@ -159,11 +164,12 @@ fn un_sistema_sano_no_tiene_avisos_ni_errores() {
             "terminal",
             "ssh_config",
             "sincronización",
-            // El bloque AGENTES (Fase 18).
+            // El bloque AGENTES (Fase 18 y 18b).
             "puerta",
             "aviso",
-            "fichas",
-            "permisos",
+            "clave",
+            "modos",
+            "vía libre",
             "sin-agentes",
         ]
     );
@@ -772,8 +778,9 @@ fn la_salida_completa_en_linux_es_la_de_siempre() {
   AGENTES
   ✓ puerta          /home/usuario/magi-agentes/agentes.sock · 39 bytes
   ✓ aviso           notify-send (/usr/bin/notify-send)
-  ✓ fichas          ninguna (magi.db aún no existe)
-  ✓ permisos        ninguno (magi.db aún no existe)
+  ✓ clave           ninguna (magi.db aún no existe)
+  ✓ modos           ninguno (magi.db aún no existe)
+  ✓ vía libre       ninguna (magi.db aún no existe)
   ✓ sin-agentes     ningún host la lleva (magi.db aún no existe)
 ";
     assert_eq!(
@@ -849,11 +856,12 @@ fn un_sistema_de_termux_sano_enseña_el_bloque_de_6_5() {
             "avisos",
             "segundo plano",
             "batería",
-            // El bloque AGENTES (Fase 18) va el último.
+            // El bloque AGENTES (Fase 18 y 18b) va el último.
             "puerta",
             "aviso",
-            "fichas",
-            "permisos",
+            "clave",
+            "modos",
+            "vía libre",
             "sin-agentes",
         ]
     );
@@ -2489,11 +2497,12 @@ fn una_senal_durante_la_espera_a_termux_api_mata_la_orden_y_sale_sin_informe() {
     }
 }
 
-// ------------------------------------------------ el bloque AGENTES (Fase 18)
+// ----------------------------------------- el bloque AGENTES (Fase 18 y 18b)
 //
-// Socket de la puerta y su longitud, herramienta de avisos, fichas, permisos
-// vigentes y etiqueta `sin-agentes`. Las tablas se leen sin modificarlas y un
-// fallo de lectura dice «sin datos», nunca «0 fichas».
+// Socket de la puerta y su longitud, herramienta de avisos, la clave de agentes
+// (prefijo, ruta y permisos de `agentes.clave`), los modos vigentes, las vías
+// libres y la etiqueta `sin-agentes`. Las tablas se leen sin modificarlas y un
+// fallo de lectura dice «sin datos», nunca «0 modos».
 
 /// Las líneas del bloque AGENTES de la salida, desde su título hasta la línea
 /// en blanco que precede al resumen.
@@ -2544,7 +2553,7 @@ fn el_bloque_agentes_va_aparte_y_al_final() {
     assert_eq!(informe.bloques.len(), 1);
     assert_eq!(informe.bloques[0].titulo, "AGENTES");
     assert_eq!(informe.bloques[0].inicio, 14, "tras las generales");
-    assert_eq!(informe.comprobaciones.len(), 19);
+    assert_eq!(informe.comprobaciones.len(), 20);
     let (codigo, texto) = texto_de(&datos, false);
     assert_eq!(codigo, 0);
     // El título va tras una línea en blanco y antes del resumen.
@@ -2552,7 +2561,7 @@ fn el_bloque_agentes_va_aparte_y_al_final() {
         texto.contains("\n\n  AGENTES\n  ✓ puerta "),
         "el bloque no va aparte:\n{texto}"
     );
-    assert_eq!(bloque_agentes_de(&texto).len(), 5, "{texto}");
+    assert_eq!(bloque_agentes_de(&texto).len(), 6, "{texto}");
     assert!(texto.ends_with("\n\n0 avisos, 0 errores\n"), "{texto}");
 }
 
@@ -2822,7 +2831,7 @@ fn en_termux_la_linea_de_avisos_habla_de_termux_api() {
     );
 }
 
-// ------------------------------------------------- fichas, permisos y etiqueta
+// ---------------------------------------------- la clave, los modos y la etiqueta
 
 /// Abre (creándola) la `magi.db` de `rutas`, hace `trabajo` y la cierra.
 fn con_almacen<R>(rutas: &Rutas, trabajo: impl FnOnce(&magi::almacen::Almacen) -> R) -> R {
@@ -2833,11 +2842,13 @@ fn con_almacen<R>(rutas: &Rutas, trabajo: impl FnOnce(&magi::almacen::Almacen) -
     resultado
 }
 
-fn nuevo_agente(almacen: &magi::almacen::Almacen, nombre: &str) -> i64 {
-    let clave = magi::agentes::claves::generar().expect("generando la clave");
-    almacen
-        .crear_agente(nombre, "", &clave.hash, &clave.prefijo)
-        .expect("creando la ficha")
+/// Crea la clave de agentes como la vista (`c`) o `magi agentes config`: su
+/// fila y `agentes.clave` (600). Devuelve su prefijo.
+fn nueva_clave(almacen: &magi::almacen::Almacen, rutas: &Rutas) -> String {
+    magi::agentes::clave::asegurar(almacen, rutas, magi::agentes::claves::generar)
+        .expect("creando la clave")
+        .expect("no había clave")
+        .prefijo
 }
 
 fn nuevo_host(almacen: &magi::almacen::Almacen, nombre: &str, etiquetas: &[&str]) -> i64 {
@@ -2855,23 +2866,27 @@ fn nuevo_host(almacen: &magi::almacen::Almacen, nombre: &str, etiquetas: &[&str]
     .expect("creando el host")
 }
 
-fn dar_permiso(almacen: &magi::almacen::Almacen, agente: i64, host: i64) -> i64 {
+fn dar_modo(
+    almacen: &magi::almacen::Almacen,
+    modo: magi::almacen::agentes::ModoAgente,
+    destino: magi::almacen::agentes::DestinoModo,
+) -> i64 {
+    let minutos = if modo == magi::almacen::agentes::ModoAgente::Libre {
+        60
+    } else {
+        8 * 60
+    };
     almacen
-        .dar_permiso_agente(
-            agente,
-            magi::almacen::agentes::NivelAgente::Mirar,
-            false,
-            &[magi::almacen::agentes::DestinoPermiso::Host(host)],
-            8,
-        )
-        .expect("dando el permiso")
+        .dar_modo_agentes(modo, &[destino], minutos)
+        .expect("dando el modo")
 }
 
-/// La siembra de las pruebas: dos fichas activas y una retirada, cuatro
-/// permisos (dos vigentes, uno caducado y uno retirado, más el que se llevó
-/// la ficha retirada) y dos hosts con la etiqueta `sin-agentes` (uno con otras
-/// mayúsculas y espacios), de cuatro.
-fn sembrar_agentes(rutas: &Rutas) {
+/// La siembra de las pruebas: la clave de agentes, cinco modos (tres vigentes,
+/// uno de ellos libre y otro en todos los hosts; uno caducado y uno quitado) y
+/// dos hosts con la etiqueta `sin-agentes` (uno con otras mayúsculas y
+/// espacios), de cuatro. Devuelve el prefijo de la clave.
+fn sembrar_agentes(rutas: &Rutas) -> String {
+    use magi::almacen::agentes::{DestinoModo, ModoAgente};
     con_almacen(rutas, |almacen| {
         let web_01 = nuevo_host(almacen, "web-01", &[]);
         let _web_02 = nuevo_host(almacen, "web-02", &["sin-agentes"]);
@@ -2894,30 +2909,36 @@ fn sembrar_agentes(rutas: &Rutas) {
                 [web_04],
             )
             .expect("etiqueta del host");
-        let uno = nuevo_agente(almacen, "claude");
-        let otro = nuevo_agente(almacen, "otro");
-        let viejo = nuevo_agente(almacen, "viejo");
-        // Vigente y caducado de `claude`.
-        dar_permiso(almacen, uno, web_01);
-        let caducado = dar_permiso(almacen, uno, web_03);
+        let prefijo = nueva_clave(almacen, rutas);
+        // Vigentes: mirar en web-01, libre en web-01 y mirar en todos.
+        dar_modo(almacen, ModoAgente::Mirar, DestinoModo::Host(web_01));
+        dar_modo(almacen, ModoAgente::Libre, DestinoModo::Host(web_01));
+        dar_modo(almacen, ModoAgente::Mirar, DestinoModo::Todos);
+        // Caducado.
+        let caducado = dar_modo(
+            almacen,
+            ModoAgente::ConAprobacion,
+            DestinoModo::Host(web_03),
+        );
         let hace_una_hora = (chrono::Local::now() - chrono::TimeDelta::hours(1))
             .format("%Y-%m-%dT%H:%M:%S%:z")
             .to_string();
         almacen
             .conexion()
             .execute(
-                "UPDATE PERMISOS_AGENTE SET caduca_en = ?1 WHERE id = ?2",
+                "UPDATE MODOS_AGENTES SET caduca_en = ?1 WHERE id = ?2",
                 rusqlite::params![hace_una_hora, caducado],
             )
             .expect("caducando");
-        // Vigente y retirado de `otro`.
-        dar_permiso(almacen, otro, web_01);
-        let retirado = dar_permiso(almacen, otro, web_03);
-        assert!(almacen.retirar_permiso_agente(retirado).expect("retirando"));
-        // Un permiso de `viejo` y su ficha, retirada con él.
-        dar_permiso(almacen, viejo, web_01);
-        assert!(almacen.retirar_agente(viejo).expect("retirando la ficha"));
-    });
+        // Quitado.
+        let quitado = dar_modo(
+            almacen,
+            ModoAgente::ConAprobacion,
+            DestinoModo::Host(web_03),
+        );
+        assert!(almacen.quitar_modo_agentes(quitado).expect("quitando"));
+        prefijo
+    })
 }
 
 /// Los ficheros de una carpeta con su tamaño y su contenido.
@@ -2934,9 +2955,11 @@ fn instantanea(carpeta: &Path) -> BTreeMap<String, Vec<u8>> {
         .collect()
 }
 
+/// Las líneas del inventario (modos, vía libre y etiqueta): la de la clave
+/// lleva una ruta y un prefijo de cada prueba y se mira aparte.
 fn lineas_de_inventario(datos: &Datos) -> Vec<String> {
     let informe = comprobar(datos);
-    ["fichas", "permisos", "sin-agentes"]
+    ["modos", "vía libre", "sin-agentes"]
         .iter()
         .map(|nombre| {
             let linea = linea_agentes(&informe, nombre);
@@ -2946,55 +2969,83 @@ fn lineas_de_inventario(datos: &Datos) -> Vec<String> {
 }
 
 #[test]
-fn las_fichas_los_permisos_y_la_etiqueta_se_cuentan_sin_tocar_la_base() {
+fn la_clave_los_modos_y_la_etiqueta_se_cuentan_sin_tocar_la_base() {
     let temporal = tempfile::tempdir().expect("directorio temporal");
     let rutas = rutas_de_prueba(temporal.path());
-    sembrar_agentes(&rutas);
+    let prefijo = sembrar_agentes(&rutas);
     let antes = instantanea(&rutas.datos);
     assert!(antes.contains_key("magi.db"));
+    assert!(antes.contains_key("agentes.clave"));
 
     let datos = recoger(rutas.clone());
     assert_eq!(
         datos.agentes.inventario,
         InventarioAgentes::Leido {
-            fichas_activas: 2,
-            fichas_retiradas: 1,
-            fichas_ilegibles: 0,
-            permisos_vigentes: 2,
+            clave_prefijo: Some(prefijo.clone()),
+            clave_ilegible: false,
+            modos_vigentes: 3,
+            libres_vigentes: 1,
+            modos_ilegibles: 0,
             hosts_sin_agentes: 2,
         }
     );
     assert_eq!(
+        datos.agentes.clave,
+        FicheroClaveAgentes {
+            ruta: magi::agentes::clave::ruta(&rutas),
+            modo: Some(0o600),
+            estado: Some(magi::agentes::clave::EstadoFichero::Bien),
+        }
+    );
+    let informe = comprobar(&datos);
+    let clave = linea_agentes(&informe, "clave");
+    assert_eq!(clave.estado, Estado::Correcto);
+    assert_eq!(
+        clave.detalle,
+        format!(
+            "{prefijo}… · {} (600)",
+            magi::agentes::clave::ruta(&rutas).display()
+        )
+    );
+    assert_eq!(
         lineas_de_inventario(&datos),
         [
-            "fichas|Correcto|2 activas · 1 retirada",
-            "permisos|Correcto|2 vigentes",
+            "modos|Correcto|3 vigentes",
+            "vía libre|Info|1 modo libre vigente: sus hosts y su sudo, en «magi agentes»",
             "sin-agentes|Correcto|2 hosts la llevan: los agentes no los ven",
         ]
     );
-    // Ni la base ni su carpeta han cambiado: ni un byte, ni un fichero nuevo.
+    // Ni la base, ni la clave, ni su carpeta han cambiado: ni un byte, ni un
+    // fichero nuevo.
     assert_eq!(
         instantanea(&rutas.datos),
         antes,
-        "el diagnóstico tocó magi.db"
+        "el diagnóstico tocó magi.db o agentes.clave"
     );
+    // Y la clave no sale en ninguna parte.
+    let clave_en_claro = std::fs::read_to_string(magi::agentes::clave::ruta(&rutas)).unwrap();
+    let (_, texto) = texto_de(&datos, false);
+    assert!(!texto.contains(clave_en_claro.trim()), "{texto}");
 }
 
 #[test]
-fn con_una_sola_ficha_y_un_solo_host_el_texto_va_en_singular() {
+fn con_un_solo_modo_y_un_solo_host_el_texto_va_en_singular() {
+    use magi::almacen::agentes::{DestinoModo, ModoAgente};
     let temporal = tempfile::tempdir().expect("directorio temporal");
     let rutas = rutas_de_prueba(temporal.path());
     con_almacen(&rutas, |almacen| {
         let host = nuevo_host(almacen, "web-01", &["sin-agentes"]);
-        let agente = nuevo_agente(almacen, "claude");
-        dar_permiso(almacen, agente, host);
+        let otro = nuevo_host(almacen, "web-02", &[]);
+        nueva_clave(almacen, &rutas);
+        dar_modo(almacen, ModoAgente::Mirar, DestinoModo::Host(host));
+        let _ = otro;
     });
     let datos = recoger(rutas);
     assert_eq!(
         lineas_de_inventario(&datos),
         [
-            "fichas|Correcto|1 activa",
-            "permisos|Correcto|1 vigente",
+            "modos|Correcto|1 vigente",
+            "vía libre|Correcto|ninguna",
             "sin-agentes|Correcto|1 host la lleva: los agentes no lo ven",
         ]
     );
@@ -3008,11 +3059,21 @@ fn una_base_sin_agentes_dice_ninguna_y_no_sin_datos() {
         nuevo_host(almacen, "web-01", &[]);
     });
     let datos = recoger(rutas);
+    let informe = comprobar(&datos);
+    let clave = linea_agentes(&informe, "clave");
+    assert_eq!(clave.estado, Estado::Correcto);
+    assert!(
+        clave
+            .detalle
+            .starts_with("ninguna: se crea al configurar el primer agente"),
+        "{}",
+        clave.detalle
+    );
     assert_eq!(
         lineas_de_inventario(&datos),
         [
-            "fichas|Correcto|ninguna activa",
-            "permisos|Correcto|ninguno vigente",
+            "modos|Correcto|ninguno vigente",
+            "vía libre|Correcto|ninguna",
             "sin-agentes|Correcto|ningún host lleva la etiqueta",
         ]
     );
@@ -3020,6 +3081,7 @@ fn una_base_sin_agentes_dice_ninguna_y_no_sin_datos() {
 
 #[test]
 fn con_la_base_en_uso_se_leen_los_datos_del_wal_sin_crear_ni_tocar_laterales() {
+    use magi::almacen::agentes::{DestinoModo, ModoAgente};
     let temporal = tempfile::tempdir().expect("directorio temporal");
     let rutas = rutas_de_prueba(temporal.path());
     std::fs::create_dir_all(&rutas.datos).expect("directorio de datos");
@@ -3027,17 +3089,21 @@ fn con_la_base_en_uso_se_leen_los_datos_del_wal_sin_crear_ni_tocar_laterales() {
     // en `magi.db-wal`.
     let almacen = magi::almacen::abrir(&rutas.base_datos()).expect("abriendo magi.db");
     let host = nuevo_host(&almacen, "web-01", &["sin-agentes"]);
-    let agente = nuevo_agente(&almacen, "claude");
-    dar_permiso(&almacen, agente, host);
+    let prefijo = nueva_clave(&almacen, &rutas);
+    dar_modo(&almacen, ModoAgente::Mirar, DestinoModo::Host(host));
     let antes = instantanea(&rutas.datos);
     assert!(antes.contains_key("magi.db-wal"), "{:?}", antes.keys());
 
     let datos = recoger(rutas.clone());
+    assert!(matches!(
+        &datos.agentes.inventario,
+        InventarioAgentes::Leido { clave_prefijo: Some(leido), .. } if *leido == prefijo
+    ));
     assert_eq!(
         lineas_de_inventario(&datos),
         [
-            "fichas|Correcto|1 activa",
-            "permisos|Correcto|1 vigente",
+            "modos|Correcto|1 vigente",
+            "vía libre|Correcto|ninguna",
             "sin-agentes|Correcto|1 host la lleva: los agentes no lo ven",
         ]
     );
@@ -3050,17 +3116,19 @@ fn con_la_base_en_uso_se_leen_los_datos_del_wal_sin_crear_ni_tocar_laterales() {
 }
 
 #[test]
-fn una_fila_de_ficha_ilegible_se_cuenta_aparte_y_es_un_aviso() {
+fn una_fila_de_modo_ilegible_se_cuenta_aparte_y_es_un_aviso() {
+    use magi::almacen::agentes::{DestinoModo, ModoAgente};
     let temporal = tempfile::tempdir().expect("directorio temporal");
     let rutas = rutas_de_prueba(temporal.path());
     con_almacen(&rutas, |almacen| {
-        nuevo_agente(almacen, "claude");
-        // Una ficha escrita a mano con un nombre que MAGI no admite.
+        let host = nuevo_host(almacen, "web-01", &[]);
+        dar_modo(almacen, ModoAgente::Mirar, DestinoModo::Host(host));
+        // Un modo escrito a mano que MAGI no conoce.
         almacen
             .conexion()
             .execute(
-                "INSERT INTO AGENTES (nombre, nota, clave_hash, clave_prefijo, clave_cambiada_en, creado_en) \
-                 VALUES ('NOMBRE ROTO', '', 'x', 'y', 'z', 'z')",
+                "INSERT INTO MODOS_AGENTES (modo, creado_en, caduca_en) \
+                 VALUES ('shell', '2026-12-01T10:00:00+00:00', '2999-01-01T00:00:00+00:00')",
                 [],
             )
             .expect("fila rota");
@@ -3069,18 +3137,77 @@ fn una_fila_de_ficha_ilegible_se_cuenta_aparte_y_es_un_aviso() {
     assert!(matches!(
         datos.agentes.inventario,
         InventarioAgentes::Leido {
-            fichas_activas: 1,
-            fichas_ilegibles: 1,
+            modos_vigentes: 1,
+            modos_ilegibles: 1,
             ..
         }
     ));
     let informe = comprobar(&datos);
-    let fichas = linea_agentes(&informe, "fichas");
-    assert_eq!(fichas.estado, Estado::Aviso);
+    let modos = linea_agentes(&informe, "modos");
+    assert_eq!(modos.estado, Estado::Aviso);
     assert!(
-        fichas.detalle.contains("1 activa") && fichas.detalle.contains("1 fila ilegible"),
+        modos.detalle.contains("1 vigente") && modos.detalle.contains("1 fila ilegible"),
         "{}",
-        fichas.detalle
+        modos.detalle
+    );
+}
+
+#[test]
+fn un_fichero_de_clave_que_no_se_puede_usar_es_un_aviso_con_su_arreglo() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let temporal = tempfile::tempdir().expect("directorio temporal");
+    let rutas = rutas_de_prueba(temporal.path());
+    let prefijo = con_almacen(&rutas, |almacen| nueva_clave(almacen, &rutas));
+    let ruta = magi::agentes::clave::ruta(&rutas);
+    let linea_de_clave = |rutas: &Rutas| {
+        let informe = comprobar(&recoger(rutas.clone()));
+        let linea = linea_agentes(&informe, "clave");
+        (linea.estado, linea.detalle.clone(), linea.arreglo.clone())
+    };
+
+    // Con permisos para otros: el motivo y `chmod 600`.
+    std::fs::set_permissions(&ruta, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let (estado, detalle, arreglo) = linea_de_clave(&rutas);
+    assert_eq!(estado, Estado::Aviso);
+    assert!(
+        detalle.starts_with(&format!("{prefijo}… · ")) && detalle.contains("(644)"),
+        "{detalle}"
+    );
+    assert!(detalle.contains("debe ser 600"), "{detalle}");
+    assert_eq!(arreglo, Some(format!("chmod 600 {}", ruta.display())));
+
+    // Otra clave en el fichero: no coincide.
+    std::fs::set_permissions(&ruta, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let otra = magi::agentes::claves::generar().unwrap();
+    std::fs::write(&ruta, format!("{}\n", otra.clave.as_str())).unwrap();
+    let (estado, detalle, arreglo) = linea_de_clave(&rutas);
+    assert_eq!(estado, Estado::Aviso);
+    assert!(detalle.contains("no es la clave de MAGI"), "{detalle}");
+    assert!(arreglo.unwrap().contains("--rehacer"));
+    assert!(!detalle.contains(otra.clave.as_str()), "la clave no sale");
+
+    // Sin fichero: no existe.
+    std::fs::remove_file(&ruta).unwrap();
+    let (estado, detalle, arreglo) = linea_de_clave(&rutas);
+    assert_eq!(estado, Estado::Aviso);
+    assert!(detalle.contains("no existe"), "{detalle}");
+    assert!(arreglo.unwrap().contains("R en la vista Agentes"));
+
+    // Una fila de la clave que no se puede leer: falla cerrado y lo dice.
+    con_almacen(&rutas, |almacen| {
+        almacen
+            .conexion()
+            .execute(
+                "UPDATE CLAVE_AGENTES SET clave_hash = 'no es una huella'",
+                [],
+            )
+            .expect("rompiendo la fila");
+    });
+    let (estado, detalle, _) = linea_de_clave(&rutas);
+    assert_eq!(estado, Estado::Aviso);
+    assert!(
+        detalle.contains("CLAVE_AGENTES no se puede leer"),
+        "{detalle}"
     );
 }
 
@@ -3095,15 +3222,17 @@ fn datos_con_base_danada(
     dano(&rutas);
     let mut datos = datos_sanos(rutas.clone());
     // Solo cambia lo leído de la base: la herramienta de avisos sigue.
-    datos.agentes.inventario = observar_agentes(&rutas, &base, false, None).inventario;
+    let observados = observar_agentes(&rutas, &base, false, None);
+    datos.agentes.inventario = observados.inventario;
+    datos.agentes.clave = observados.clave;
     (datos, temporal)
 }
 
-/// Un fallo de lectura nunca se parece a «0 fichas»: sin cifras, con el motivo,
+/// Un fallo de lectura nunca se parece a «0 modos»: sin cifras, con el motivo,
 /// informativo (el problema de fondo ya sale en la línea `datos`).
 fn comprobar_sin_datos(datos: &Datos, motivo: &str) {
     let informe = comprobar(datos);
-    for nombre in ["fichas", "permisos", "sin-agentes"] {
+    for nombre in ["clave", "modos", "vía libre", "sin-agentes"] {
         let linea = linea_agentes(&informe, nombre);
         assert_eq!(linea.estado, Estado::Info, "{nombre}: {}", linea.detalle);
         assert!(
@@ -3117,7 +3246,7 @@ fn comprobar_sin_datos(datos: &Datos, motivo: &str) {
             linea.detalle
         );
         assert!(
-            !linea.detalle.contains("activa") && !linea.detalle.contains("vigente"),
+            !linea.detalle.contains("vigente") && !linea.detalle.contains("magi_ag_"),
             "{nombre}: parece una cifra inventada: {}",
             linea.detalle
         );
@@ -3141,6 +3270,7 @@ fn si_no_se_puede_leer_la_base_el_bloque_dice_sin_datos() {
         "{:?}",
         datos.agentes.inventario
     );
+    assert_eq!(datos.agentes.clave.estado, None, "sin base, sin comparar");
     comprobar_sin_datos(&datos, "no se pudo");
 
     // Una base sin las tablas de agentes aunque diga ser la actual.
@@ -3151,25 +3281,30 @@ fn si_no_se_puede_leer_la_base_el_bloque_dice_sin_datos() {
                     .conexion()
                     .execute_batch(
                         "PRAGMA foreign_keys = OFF;
-                         DROP TABLE PERMISO_DESTINOS;
-                         DROP TABLE PERMISOS_AGENTE;
-                         DROP TABLE AGENTES;",
+                         DROP TABLE MODO_DESTINOS;
+                         DROP TABLE MODOS_AGENTES;
+                         DROP TABLE CLAVE_AGENTES;",
                     )
                     .expect("quitando las tablas");
             });
         },
         ResultadoBaseDatos::Version(magi::almacen::migraciones::VERSION_BD),
     );
-    comprobar_sin_datos(&datos, "no se pudo leer AGENTES");
+    comprobar_sin_datos(&datos, "no se pudo leer CLAVE_AGENTES");
 
-    // Una base de otra versión: más nueva y más antigua.
+    // Una base de otra versión: más nueva y más antigua (la de la F18).
     let (datos, _temporal) = datos_con_base_danada(
         |_| {},
         ResultadoBaseDatos::Futura(magi::almacen::migraciones::VERSION_BD + 1),
     );
     comprobar_sin_datos(&datos, "más nueva que este MAGI");
+    let (datos, _temporal) = datos_con_base_danada(|_| {}, ResultadoBaseDatos::Version(12));
+    comprobar_sin_datos(
+        &datos,
+        "magi.db es de la versión 12, anterior a la Fase 18b: MAGI la migrará al abrirse",
+    );
     let (datos, _temporal) = datos_con_base_danada(|_| {}, ResultadoBaseDatos::Version(11));
-    comprobar_sin_datos(&datos, "anterior a la Fase 18");
+    comprobar_sin_datos(&datos, "anterior a la Fase 18b");
     let (datos, _temporal) =
         datos_con_base_danada(|_| {}, ResultadoBaseDatos::Error("x".to_string()));
     comprobar_sin_datos(&datos, "no se pudo leer magi.db");
@@ -3192,7 +3327,8 @@ fn una_base_de_datos_ilegible_en_disco_no_da_cifras_de_agentes() {
     let (codigo, texto) = texto_de(&datos, false);
     assert_eq!(codigo, 1, "{texto}");
     assert!(texto.contains("✕ datos"), "{texto}");
-    assert!(texto.contains("· fichas          sin datos ("), "{texto}");
+    assert!(texto.contains("· clave           sin datos ("), "{texto}");
+    assert!(texto.contains("· modos           sin datos ("), "{texto}");
 }
 
 #[test]
@@ -3205,10 +3341,19 @@ fn sin_base_de_datos_el_bloque_dice_que_aun_no_hay_nada() {
         datos.agentes.socket,
         magi::servidor::puerta::ruta_puerta(&rutas)
     );
+    assert_eq!(
+        datos.agentes.clave,
+        FicheroClaveAgentes {
+            ruta: magi::agentes::clave::ruta(&rutas),
+            modo: None,
+            estado: None,
+        }
+    );
     let informe = comprobar(&datos);
     for (nombre, texto) in [
-        ("fichas", "ninguna (magi.db aún no existe)"),
-        ("permisos", "ninguno (magi.db aún no existe)"),
+        ("clave", "ninguna (magi.db aún no existe)"),
+        ("modos", "ninguno (magi.db aún no existe)"),
+        ("vía libre", "ninguna (magi.db aún no existe)"),
         (
             "sin-agentes",
             "ningún host la lleva (magi.db aún no existe)",
@@ -3269,7 +3414,7 @@ fn el_binario_enseña_el_bloque_agentes_con_su_base_y_su_path() {
         hogar: raiz.join("h"),
         runtime: raiz.join("r").join("magi"),
     };
-    sembrar_agentes(&rutas);
+    let prefijo = sembrar_agentes(&rutas);
     let antes = instantanea(&rutas.datos);
     let herramienta = magi::agentes::avisos::HERRAMIENTA;
     let con = directorio_con(herramienta, 0o755);
@@ -3294,8 +3439,13 @@ fn el_binario_enseña_el_bloque_agentes_con_su_base_y_su_path() {
                 "  ✓ aviso           {herramienta} ({})",
                 con.path().join(herramienta).display()
             ),
-            "  ✓ fichas          2 activas · 1 retirada".to_string(),
-            "  ✓ permisos        2 vigentes".to_string(),
+            format!(
+                "  ✓ clave           {prefijo}… · {} (600)",
+                rutas.datos.join("agentes.clave").display()
+            ),
+            "  ✓ modos           3 vigentes".to_string(),
+            "  · vía libre       1 modo libre vigente: sus hosts y su sudo, en «magi agentes»"
+                .to_string(),
             "  ✓ sin-agentes     2 hosts la llevan: los agentes no los ven".to_string(),
         ],
         "{texto}"

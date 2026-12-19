@@ -1,17 +1,18 @@
-//! Pruebas de la vista Agentes de la Fase 18 sin hilos, red ni servidor:
-//! `App::de_prueba`, el bucle real sobre un `TestBackend` y los mensajes del
-//! servidor inyectados a mano.
+//! Pruebas de la vista Agentes (Fase 18, con los modos y la clave única de la
+//! 18b) sin hilos, red ni servidor: `App::de_prueba`, el bucle real sobre un
+//! `TestBackend` y los mensajes del servidor inyectados a mano.
 //!
 //! Cubren la apertura con `F11`, con `prefijo a` y con la paleta; las listas
-//! del servidor (peticiones y actividad) y las fichas y permisos del almacén;
-//! cada tecla con su efecto en el almacén, en REGISTRO y en lo que se manda al
-//! servidor (`X` manda `CortarAgentes`; `x` y `r` no mandan nada); el alta de un
-//! agente y su clave, que se enseña una sola vez y no queda en ninguna parte;
-//! dar permiso con su aviso de `sin-agentes`; rehacer la clave y retirar la
-//! ficha con confirmación; lo que vio el agente; la barra global en todas las
-//! vistas; y entrada hostil (caracteres de control, respuestas que no se
-//! esperaban, listas enormes).
+//! del servidor (peticiones, actividad y conectados) y la clave y los modos del
+//! almacén; cada tecla con su efecto en el almacén, en REGISTRO y en lo que se
+//! manda al servidor (`m`, `r`, `x` y `X` mandan `ModosCambiados`; `X`, además,
+//! `CortarAgentes`); configurar un agente, que crea la clave si no la hay
+//! (`agentes.clave`, 600) y copia su bloque sin la clave; rehacerla con
+//! confirmación; dar un modo con su frase y sus duraciones; lo que vio el
+//! agente; la barra global en todas las vistas; y entrada hostil (caracteres de
+//! control, respuestas que no se esperaban, listas enormes).
 
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
@@ -22,9 +23,11 @@ use ratatui::Terminal;
 use zeroize::Zeroizing;
 
 use magi::agentes::claves::{self, ClaveGenerada};
-use magi::agentes::peticiones::{InfoActividadAgente, InfoPeticionAgente, NecesidadSudo};
-use magi::agentes::protocolo::EstadoPeticion;
-use magi::almacen::agentes::{DestinoPermiso, NivelAgente, RETIRADO_POR_CORTE};
+use magi::agentes::peticiones::{
+    InfoActividadAgente, InfoAgenteConectado, InfoPeticionAgente, NecesidadSudo,
+};
+use magi::agentes::protocolo::{ClientePuerta, EstadoPeticion};
+use magi::almacen::agentes::{DestinoModo, ModoAgente, QUITADO_POR_CORTE};
 use magi::app::agentes::BloqueAgentes;
 use magi::app::{App, Dialogo, Evento};
 use magi::config::{Config, Rutas};
@@ -99,10 +102,14 @@ impl Prueba {
         Self::con_tamano(80, 24)
     }
 
-    /// Una app con cinco hosts de ejemplo: `web-01` (etiqueta `staging`),
+    /// Una app con cuatro hosts de ejemplo: `web-01` (etiqueta `staging`),
     /// `web-02` (con `sin-agentes`), `db-01`, los tres `ssh` y en el grupo
     /// `produccion`, y un escritorio RDP que no tiene agente.
     fn con_tamano(cols: u16, filas: u16) -> Self {
+        Self::con_tema(cols, filas, Tema::respaldo())
+    }
+
+    fn con_tema(cols: u16, filas: u16, tema: Tema) -> Self {
         let entorno = entorno();
         let sembrado = {
             let almacen = magi::almacen::abrir(&entorno.rutas.base_datos()).expect("almacén");
@@ -136,13 +143,9 @@ impl Prueba {
             }
         };
         let almacen = magi::almacen::abrir(&entorno.rutas.base_datos()).expect("almacén");
-        let (mut app, enviados) = App::de_prueba(
-            entorno.rutas.clone(),
-            entorno.config.clone(),
-            Tema::respaldo(),
-            almacen,
-        )
-        .expect("app de prueba");
+        let (mut app, enviados) =
+            App::de_prueba(entorno.rutas.clone(), entorno.config.clone(), tema, almacen)
+                .expect("app de prueba");
         app.agentes.generador = generar_de_prueba;
         let mut terminal = Terminal::new(TestBackend::new(cols, filas)).expect("terminal");
         app.iniciar_pintado(&mut terminal).expect("pintado");
@@ -230,16 +233,64 @@ impl Prueba {
         assert_eq!(self.app.vista, Vista::Agentes);
     }
 
-    /// Crea un agente en el almacén como lo haría `n`, con su clave de ejemplo,
-    /// y devuelve su id y su clave.
-    fn sembrar_agente(&self, nombre: &str, nota: &str) -> (i64, String) {
-        let clave = generar_de_prueba().unwrap();
-        let id = self
-            .app
+    /// Lleva el foco al bloque `bloque` con `Tab`.
+    fn ir_al_bloque(&mut self, bloque: BloqueAgentes) {
+        for _ in 0..BloqueAgentes::TODOS.len() {
+            if self.app.agentes.bloque == bloque {
+                return;
+            }
+            self.tecla(KeyCode::Tab);
+        }
+        assert_eq!(self.app.agentes.bloque, bloque);
+    }
+
+    /// Deja una clave de agentes como la de `c` (la fila y el fichero) y
+    /// devuelve la clave en claro.
+    fn sembrar_clave(&self) -> String {
+        let escrita = magi::agentes::clave::asegurar(
+            &self.app.almacen,
+            &self.entorno.rutas,
+            generar_de_prueba,
+        )
+        .expect("clave de prueba")
+        .expect("no había clave");
+        self.clave_del_fichero()
+            .unwrap_or_else(|| panic!("la clave {} no está en su fichero", escrita.prefijo))
+    }
+
+    /// Lo que hay en `agentes.clave`, sin el salto de línea.
+    fn clave_del_fichero(&self) -> Option<String> {
+        std::fs::read_to_string(magi::agentes::clave::ruta(&self.entorno.rutas))
+            .ok()
+            .map(|texto| texto.trim().to_string())
+    }
+
+    /// Da un modo por `minutos` desde ahora y devuelve su id.
+    fn dar(&self, modo: ModoAgente, destinos: &[DestinoModo], minutos: u32) -> i64 {
+        self.app
             .almacen
-            .crear_agente(nombre, nota, &clave.hash, &clave.prefijo)
-            .expect("agente de prueba");
-        (id, clave.clave.to_string())
+            .dar_modo_agentes(modo, destinos, minutos)
+            .expect("modo de prueba")
+    }
+
+    /// Da un modo como si se hubiera dado en `ahora` (una fecha RFC 3339).
+    fn dar_en(&self, modo: ModoAgente, destinos: &[DestinoModo], minutos: u32, ahora: &str) -> i64 {
+        magi::almacen::agentes::dar_modo(
+            self.app.almacen.conexion(),
+            modo,
+            destinos,
+            minutos,
+            ahora,
+        )
+        .expect("modo de prueba")
+    }
+
+    fn modo(&self, id: i64) -> magi::almacen::agentes::ModoDado {
+        self.app
+            .almacen
+            .obtener_modo_agentes(id)
+            .unwrap()
+            .expect("el modo existe")
     }
 
     fn registro(&self, tipo: &str) -> Vec<EntradaRegistro> {
@@ -250,18 +301,23 @@ impl Prueba {
             .collect()
     }
 
-    /// ¿Aparece el texto en algún fichero del entorno (`magi.db`, su WAL, el
-    /// log...)? Es la prueba de que algo no se guardó «en ninguna parte».
+    /// ¿Aparece el texto en algún fichero del entorno salvo `agentes.clave`
+    /// (`magi.db`, su WAL, el log...)? Es la prueba de que la clave no se
+    /// guardó en otra parte.
     fn en_disco(&self, aguja: &str) -> Vec<String> {
         let mut donde = Vec::new();
-        fn recorrer(dir: &Path, aguja: &[u8], donde: &mut Vec<String>) {
+        let fichero_clave = magi::agentes::clave::ruta(&self.entorno.rutas);
+        fn recorrer(dir: &Path, aguja: &[u8], salvo: &Path, donde: &mut Vec<String>) {
             let Ok(entradas) = std::fs::read_dir(dir) else {
                 return;
             };
             for entrada in entradas.flatten() {
                 let ruta = entrada.path();
+                if ruta == salvo {
+                    continue;
+                }
                 if ruta.is_dir() {
-                    recorrer(&ruta, aguja, donde);
+                    recorrer(&ruta, aguja, salvo, donde);
                 } else if let Ok(bytes) = std::fs::read(&ruta) {
                     if bytes.windows(aguja.len()).any(|ventana| ventana == aguja) {
                         donde.push(ruta.display().to_string());
@@ -270,7 +326,7 @@ impl Prueba {
             }
         }
         if let Some(raiz) = self.entorno.rutas.datos.parent() {
-            recorrer(raiz, aguja.as_bytes(), &mut donde);
+            recorrer(raiz, aguja.as_bytes(), &fichero_clave, &mut donde);
         }
         donde
     }
@@ -297,7 +353,7 @@ fn peticion(
         host_id: 1,
         host: host.to_string(),
         herramienta: herramienta.to_string(),
-        modo: "shell".to_string(),
+        modo: ModoAgente::ConAprobacion.como_texto().to_string(),
         resumen: resumen.to_string(),
         creada_epoca: ahora - 40,
         caduca_epoca: ahora + 560,
@@ -332,6 +388,27 @@ fn actividad(
         duracion_ms: Some(200),
         resumen: resumen.to_string(),
         libre: false,
+    }
+}
+
+/// Una conexión de la puerta: `nombre` desde hace `hace_seg` y con su última
+/// llamada hace `llamada_seg` (si la hubo).
+fn conectado(
+    puerta_id: u32,
+    nombre: &str,
+    cliente: ClientePuerta,
+    hace_seg: i64,
+    llamada_seg: Option<i64>,
+) -> InfoAgenteConectado {
+    let ahora = ahora_epoca();
+    InfoAgenteConectado {
+        puerta_id,
+        nombre: nombre.to_string(),
+        cliente,
+        pid: Some(4000 + puerta_id),
+        desde_epoca: ahora - hace_seg,
+        ultima_llamada_epoca: llamada_seg.map(|segundos| ahora - segundos),
+        peticiones_vivas: 0,
     }
 }
 
@@ -372,13 +449,6 @@ fn sesion(id: u32, host: &str) -> InfoSesion {
     }
 }
 
-/// La clave que la pantalla enseña: `magi_ag_` y 43 caracteres.
-fn clave_en(texto: &str) -> Option<String> {
-    let inicio = texto.find("magi_ag_")?;
-    let clave: String = texto[inicio..].chars().take(51).collect();
-    (clave.chars().count() == 51).then_some(clave)
-}
-
 /// Minutos que faltan para una fecha RFC 3339.
 fn minutos_hasta(fecha: &str) -> i64 {
     chrono::DateTime::parse_from_rfc3339(fecha)
@@ -389,6 +459,31 @@ fn minutos_hasta(fecha: &str) -> i64 {
 
 fn ahora_epoca() -> i64 {
     chrono::Utc::now().timestamp()
+}
+
+/// ¿Mandó esto un `ModosCambiados`? Cuántos.
+fn modos_cambiados(enviados: &[MensajeCliente]) -> usize {
+    enviados
+        .iter()
+        .filter(|mensaje| matches!(mensaje, MensajeCliente::ModosCambiados))
+        .count()
+}
+
+/// El `CortarAgentes` que se mandó.
+fn corte_enviado(enviados: &[MensajeCliente]) -> Option<u64> {
+    enviados.iter().find_map(|mensaje| match mensaje {
+        MensajeCliente::CortarAgentes { peticion_id } => Some(*peticion_id),
+        _ => None,
+    })
+}
+
+fn mensaje_de_la_barra(prueba: &Prueba) -> (String, bool) {
+    prueba
+        .app
+        .mensaje
+        .as_ref()
+        .map(|mensaje| (mensaje.texto.clone(), mensaje.error))
+        .unwrap_or_default()
 }
 
 // ------------------------------------------------------------- abrir la vista
@@ -403,9 +498,12 @@ fn f11_abre_la_vista_con_sus_bloques_vacios_y_q_vuelve() {
         "MAGI · AGENTES",
         "PETICIONES · 0",
         "sin peticiones",
-        "AGENTES · 0",
-        "sin agentes",
-        "PERMISOS",
+        "MODOS · 0",
+        "sin modos",
+        "CONECTADOS · 0",
+        // Partido en dos renglones a 80 columnas.
+        "Sin clave: pulsa c para",
+        "configurar un agente",
         "ACTIVIDAD · 0",
     ] {
         assert!(texto.contains(esperado), "falta «{esperado}»:\n{texto}");
@@ -422,6 +520,33 @@ fn la_paleta_lleva_a_agentes_donde_f11_no_llega() {
     assert!(prueba.texto().contains("agentes de IA (F11)"));
     prueba.tecla(KeyCode::Enter);
     assert_eq!(prueba.app.vista, Vista::Agentes);
+}
+
+#[test]
+fn la_paleta_configura_un_agente_y_da_un_modo() {
+    let mut prueba = Prueba::nueva();
+    prueba.tecla_con(KeyCode::Char('p'), KeyModifiers::CONTROL);
+    prueba.escribir("configurar un agente");
+    assert!(prueba.texto().contains("configurar un agente"));
+    prueba.tecla(KeyCode::Enter);
+    assert_eq!(prueba.app.vista, Vista::Agentes);
+    assert!(
+        prueba.texto().contains("CONFIGURAR UN AGENTE"),
+        "{}",
+        prueba.texto()
+    );
+    assert!(prueba.app.almacen.clave_agentes().unwrap().is_some());
+    prueba.tecla(KeyCode::Esc);
+    prueba.tecla(KeyCode::Char('q'));
+    prueba.tecla_con(KeyCode::Char('p'), KeyModifiers::CONTROL);
+    prueba.escribir("dar un modo");
+    prueba.tecla(KeyCode::Enter);
+    assert_eq!(prueba.app.vista, Vista::Agentes);
+    assert!(
+        prueba.texto().contains("MODO PARA AGENTES"),
+        "{}",
+        prueba.texto()
+    );
 }
 
 #[test]
@@ -637,7 +762,7 @@ fn un_mensaje_de_la_barra_pasa_por_delante_de_las_peticiones() {
     prueba.tecla(KeyCode::Char('x'));
     let barra = prueba.barra();
     assert!(
-        barra.contains("elígelo en AGENTES") && !barra.contains("petición"),
+        barra.contains("elígelo en MODOS") && !barra.contains("petición"),
         "{barra}"
     );
 }
@@ -660,9 +785,13 @@ fn con_el_servidor_caido_la_barra_no_afirma_lo_que_no_sabe() {
             "0",
         )],
     });
+    prueba.servidor(MensajeServidor::AgentesConectados {
+        lista: vec![conectado(1, "claude", ClientePuerta::Mcp, 60, Some(5))],
+    });
     prueba.evento(Evento::ServidorCaido);
     assert!(prueba.app.agentes.peticiones.is_empty());
     assert!(prueba.app.agentes.actividad.is_empty());
+    assert!(prueba.app.agentes.conectados.is_empty());
     prueba.tecla(KeyCode::Char('n')); // cierra el diálogo SERVIDOR CAÍDO
     prueba.abrir_vista();
     let texto = prueba.texto();
@@ -673,21 +802,29 @@ fn con_el_servidor_caido_la_barra_no_afirma_lo_que_no_sabe() {
 // -------------------------------------------------- bloques, teclas y filtro
 
 #[test]
-fn tab_recorre_los_bloques_y_el_intro_de_agentes_pasa_a_sus_permisos() {
+fn tab_recorre_los_cuatro_bloques_en_los_dos_sentidos() {
     let mut prueba = Prueba::nueva();
-    prueba.sembrar_agente("claude", "");
     prueba.abrir_vista();
     assert_eq!(prueba.app.agentes.bloque, BloqueAgentes::Peticiones);
-    prueba.tecla(KeyCode::Tab);
-    assert_eq!(prueba.app.agentes.bloque, BloqueAgentes::Agentes);
-    prueba.tecla(KeyCode::Enter);
-    assert_eq!(prueba.app.agentes.bloque, BloqueAgentes::Permisos);
-    prueba.tecla(KeyCode::Tab);
-    assert_eq!(prueba.app.agentes.bloque, BloqueAgentes::Actividad);
-    prueba.tecla(KeyCode::Tab);
-    assert_eq!(prueba.app.agentes.bloque, BloqueAgentes::Peticiones);
+    for esperado in [
+        BloqueAgentes::Modos,
+        BloqueAgentes::Conectados,
+        BloqueAgentes::Actividad,
+        BloqueAgentes::Peticiones,
+    ] {
+        prueba.tecla(KeyCode::Tab);
+        assert_eq!(prueba.app.agentes.bloque, esperado);
+    }
     prueba.tecla(KeyCode::BackTab);
     assert_eq!(prueba.app.agentes.bloque, BloqueAgentes::Actividad);
+    // `↵` en MODOS y CONECTADOS no hace nada.
+    prueba.ir_al_bloque(BloqueAgentes::Modos);
+    prueba.drenar();
+    prueba.tecla(KeyCode::Enter);
+    prueba.ir_al_bloque(BloqueAgentes::Conectados);
+    prueba.tecla(KeyCode::Enter);
+    assert!(prueba.app.dialogo.is_none());
+    assert!(prueba.drenar().is_empty());
 }
 
 #[test]
@@ -841,248 +978,339 @@ fn intro_en_una_peticion_la_revisa_y_nunca_cambia_nada_en_un_host() {
     }
 }
 
-// ---------------------------------------------------------------- nuevo agente
+// ------------------------------------------------------ configurar y la clave
 
 #[test]
-fn n_crea_la_ficha_guarda_solo_el_hash_y_el_prefijo_y_ensena_la_clave_una_vez() {
+fn c_sin_clave_la_crea_con_su_fichero_600_y_la_anota_con_el_prefijo() {
     let mut prueba = Prueba::nueva();
     prueba.abrir_vista();
-    prueba.tecla(KeyCode::Char('n'));
-    assert!(prueba.texto().contains("NUEVO AGENTE"));
-    prueba.escribir("claude");
-    prueba.tecla(KeyCode::Tab);
-    prueba.escribir("Claude Code en el portátil");
-    prueba.tecla(KeyCode::Enter);
-
-    // La clave se ve, entera, con el aviso de a dónde sale lo que lea.
-    let texto = prueba.texto();
-    let clave = clave_en(&texto).unwrap_or_else(|| panic!("la clave a la vista:\n{texto}"));
-    assert!(texto.contains("solo se enseña ahora"), "{texto}");
-    assert!(texto.contains("proveedor"), "{texto}");
-    assert!(
-        texto.contains("Claude Code") && texto.contains("genérico"),
-        "{texto}"
-    );
-
-    // En el almacén: el hash y el prefijo, nunca la clave.
-    let fichas = prueba.app.almacen.listar_agentes().unwrap();
-    assert_eq!(fichas.len(), 1);
-    assert_eq!(fichas[0].nombre, "claude");
-    assert_eq!(fichas[0].nota, "Claude Code en el portátil");
-    assert_eq!(fichas[0].clave_hash, claves::hash_de(&clave));
-    assert_eq!(fichas[0].clave_prefijo, clave[..12]);
-    assert!(
-        prueba.en_disco(&clave).is_empty(),
-        "la clave en claro está en disco: {:?}",
-        prueba.en_disco(&clave)
-    );
-    assert!(
-        prueba.en_disco(&clave[8..]).is_empty(),
-        "el cuerpo de la clave está en disco"
-    );
-
+    assert!(prueba.app.almacen.clave_agentes().unwrap().is_none());
+    prueba.tecla(KeyCode::Char('c'));
+    // La fila de CLAVE_AGENTES y el fichero, 600.
+    let guardada = prueba
+        .app
+        .almacen
+        .clave_agentes()
+        .unwrap()
+        .expect("c crea la clave");
+    let ruta = magi::agentes::clave::ruta(&prueba.entorno.rutas);
+    let modo = std::fs::metadata(&ruta)
+        .expect("agentes.clave existe")
+        .permissions()
+        .mode();
+    assert_eq!(modo & 0o777, 0o600, "permisos de agentes.clave: {modo:o}");
+    let clave = prueba.clave_del_fichero().unwrap();
+    assert_eq!(claves::hash_de(&clave), guardada.clave_hash);
+    assert_eq!(guardada.clave_prefijo, clave[..12]);
     // REGISTRO: el prefijo, nunca la clave ni su hash.
-    let entradas = prueba.registro("agente_creado");
+    let entradas = prueba.registro("clave_agentes_creada");
     assert_eq!(entradas.len(), 1);
-    assert!(entradas[0].detalle.contains("claude"));
     assert!(entradas[0].detalle.contains(&clave[..12]));
     assert!(!entradas[0].detalle.contains(&clave[12..]));
-    assert!(!entradas[0].detalle.contains(&fichas[0].clave_hash));
-
-    // `c` y `g` copian los bloques sin cerrar el diálogo.
-    prueba.tecla(KeyCode::Char('c'));
+    assert!(!entradas[0].detalle.contains(&guardada.clave_hash));
+    // El diálogo enseña el prefijo y nunca la clave entera.
+    let texto = prueba.texto();
+    assert!(texto.contains("CONFIGURAR UN AGENTE"), "{texto}");
+    assert!(texto.contains(&format!("{}…", &clave[..12])), "{texto}");
+    assert!(!texto.contains(&clave[12..]), "{texto}");
     assert!(
-        prueba.barra().contains("bloque de Claude Code copiado"),
+        prueba.barra().contains("clave de agentes creada"),
         "{}",
         prueba.barra()
     );
-    assert!(clave_en(&prueba.texto()).is_some(), "sigue a la vista");
-    prueba.tecla(KeyCode::Char('g'));
-    assert!(prueba.barra().contains("genérico"), "{}", prueba.barra());
-    // `↵` y `q` no la cierran: solo `Esc`.
-    prueba.tecla(KeyCode::Enter);
-    prueba.tecla(KeyCode::Char('q'));
-    assert!(clave_en(&prueba.texto()).is_some());
-
-    // Al cerrarla, la clave no vuelve: ni en pantalla, ni en el estado.
-    prueba.tecla(KeyCode::Esc);
-    assert!(prueba.app.dialogo.is_none());
-    assert!(clave_en(&prueba.texto()).is_none(), "{}", prueba.texto());
+    // Ni el estado de la ventana ni otro fichero la guardan.
     assert!(!format!("{:?}", prueba.app.agentes).contains(&clave[12..]));
     assert!(
-        prueba.texto().contains("claude"),
-        "la ficha sale en la lista"
+        prueba.en_disco(&clave).is_empty(),
+        "la clave está fuera de agentes.clave: {:?}",
+        prueba.en_disco(&clave)
     );
-    prueba.tecla(KeyCode::Char('c'));
-    assert!(clave_en(&prueba.texto()).is_none());
+    // Con el diálogo cerrado, CONECTADOS dice la clave por su prefijo.
+    prueba.tecla(KeyCode::Esc);
+    let texto = prueba.texto();
+    assert!(texto.contains(&clave[..12]), "{texto}");
+    assert!(!texto.contains("Sin clave"), "{texto}");
 }
 
 #[test]
-fn n_rechaza_un_nombre_invalido_o_repetido_sin_crear_nada_y_sin_perder_el_dialogo() {
+fn c_con_clave_no_la_rehace() {
     let mut prueba = Prueba::nueva();
-    prueba.sembrar_agente("claude", "");
+    let clave = prueba.sembrar_clave();
+    let hash = claves::hash_de(&clave);
     prueba.abrir_vista();
-    prueba.tecla(KeyCode::Char('n'));
-    prueba.escribir("Claude");
-    prueba.tecla(KeyCode::Enter);
-    let texto = prueba.texto();
-    assert!(
-        texto.contains("NUEVO AGENTE") && texto.contains("minúsculas"),
-        "{texto}"
+    for _ in 0..2 {
+        prueba.tecla(KeyCode::Char('c'));
+        assert!(prueba.texto().contains("CONFIGURAR UN AGENTE"));
+        prueba.tecla(KeyCode::Esc);
+    }
+    assert_eq!(
+        prueba
+            .app
+            .almacen
+            .clave_agentes()
+            .unwrap()
+            .unwrap()
+            .clave_hash,
+        hash
     );
-    assert_eq!(prueba.app.almacen.listar_agentes().unwrap().len(), 1);
-    assert!(prueba.registro("agente_creado").is_empty());
-    // Repetido.
-    for _ in 0..6 {
+    assert_eq!(prueba.clave_del_fichero().as_deref(), Some(clave.as_str()));
+    // `sembrar_clave` ya la anotó: `c` no anota nada más.
+    assert!(prueba.registro("clave_agentes_creada").is_empty());
+    assert!(prueba.registro("clave_agentes_cambiada").is_empty());
+}
+
+#[test]
+fn c_copia_el_bloque_de_cada_cliente_con_su_nombre_y_sin_la_clave() {
+    let mut prueba = Prueba::nueva();
+    prueba.abrir_vista();
+    prueba.tecla(KeyCode::Char('c'));
+    let clave = prueba.clave_del_fichero().unwrap();
+    let texto = prueba.texto();
+    assert!(texto.contains("(•) Claude Code"), "{texto}");
+    assert!(texto.contains("[ claude"), "{texto}");
+    // `c` copia el bloque de Claude Code sin cerrar el diálogo.
+    prueba.tecla(KeyCode::Char('c'));
+    let barra = prueba.barra();
+    assert!(
+        barra.contains("bloque de Claude Code para «claude» copiado"),
+        "{barra}"
+    );
+    assert!(prueba.texto().contains("CONFIGURAR UN AGENTE"));
+    let Some(Dialogo::Agentes(dialogo)) = &prueba.app.dialogo else {
+        panic!("el diálogo sigue abierto");
+    };
+    let magi::app::agentes::DialogoAgentes::Configurar(formulario) = dialogo.as_ref() else {
+        panic!("es CONFIGURAR UN AGENTE");
+    };
+    let bloque = prueba
+        .app
+        .bloque_de_configuracion(formulario)
+        .expect("el bloque se arma");
+    assert!(bloque.contains("MAGI_AGENTE_NOMBRE=claude"), "{}", *bloque);
+    if cfg!(target_os = "linux") {
+        assert!(!bloque.contains("magi_ag_"), "en Linux sin la clave");
+        assert!(!bloque.contains(&clave[12..]));
+    }
+    // Espacio: otro cliente MCP, con su nombre por defecto.
+    prueba.tecla(KeyCode::Char(' '));
+    let texto = prueba.texto();
+    assert!(texto.contains("(•) otro cliente MCP"), "{texto}");
+    assert!(texto.contains("[ agente"), "{texto}");
+    prueba.tecla(KeyCode::Char('c'));
+    assert!(prueba.barra().contains("genérico"), "{}", prueba.barra());
+    // El nombre se escribe (en él, `c` es una letra y `↵` copia) y se
+    // normaliza al usarlo.
+    prueba.tecla(KeyCode::Tab);
+    for _ in 0.."agente".len() {
         prueba.tecla(KeyCode::Backspace);
     }
-    prueba.escribir("claude");
+    prueba.escribir("Claude Code");
+    let texto = prueba.texto();
+    assert!(texto.contains("se verá como «claude-code»"), "{texto}");
     prueba.tecla(KeyCode::Enter);
-    assert!(prueba.texto().contains("ya existe"), "{}", prueba.texto());
-    assert_eq!(prueba.app.almacen.listar_agentes().unwrap().len(), 1);
-    // Una nota con caracteres de control tampoco.
+    assert!(
+        prueba.barra().contains("para «claude-code» copiado"),
+        "{}",
+        prueba.barra()
+    );
+    let Some(Dialogo::Agentes(dialogo)) = &prueba.app.dialogo else {
+        panic!("el diálogo sigue abierto");
+    };
+    let magi::app::agentes::DialogoAgentes::Configurar(formulario) = dialogo.as_ref() else {
+        panic!("es CONFIGURAR UN AGENTE");
+    };
+    let bloque = prueba.app.bloque_de_configuracion(formulario).unwrap();
+    assert!(bloque.contains("claude-code"), "{}", *bloque);
+    assert!(!bloque.contains("magi_ag_"), "el genérico nunca la lleva");
+    // `Esc` lo cierra.
     prueba.tecla(KeyCode::Esc);
     assert!(prueba.app.dialogo.is_none());
 }
 
 #[test]
-fn la_clave_sale_desde_arriba_aunque_el_formulario_estuviera_desplazado() {
-    let mut prueba = Prueba::con_tamano(40, 12);
+fn si_el_fichero_de_la_clave_no_esta_bien_la_vista_y_el_dialogo_lo_dicen() {
+    let mut prueba = Prueba::con_tamano(120, 30);
+    prueba.sembrar_clave();
+    let ruta = magi::agentes::clave::ruta(&prueba.entorno.rutas);
+    std::fs::set_permissions(&ruta, std::fs::Permissions::from_mode(0o644)).unwrap();
     prueba.abrir_vista();
-    prueba.tecla(KeyCode::Char('n'));
-    prueba.escribir("Mal");
-    prueba.tecla(KeyCode::Enter); // el error alarga el formulario: se desplaza
-    for _ in 0..3 {
-        prueba.tecla(KeyCode::Backspace);
-    }
-    prueba.escribir("bien");
-    prueba.tecla(KeyCode::Tab);
-    prueba.tecla(KeyCode::Enter);
+    let texto = prueba.texto();
+    assert!(texto.contains("agentes.clave tiene permisos"), "{texto}");
+    assert!(texto.contains("R la rehace"), "{texto}");
+    prueba.tecla(KeyCode::Char('c'));
+    let texto = prueba.texto();
+    assert!(texto.contains("CONFIGURAR UN AGENTE"), "{texto}");
+    assert!(texto.contains("agentes.clave tiene permisos"), "{texto}");
+    // `c` no la toca: la fila sigue siendo la misma y el fichero, 644.
+    let modo = std::fs::metadata(&ruta).unwrap().permissions().mode();
+    assert_eq!(modo & 0o777, 0o644);
+    // Sin el fichero, «falta».
+    prueba.tecla(KeyCode::Esc);
+    std::fs::remove_file(&ruta).unwrap();
+    prueba.app.recargar_agentes();
+    prueba.paso();
+    assert!(
+        prueba.texto().contains("falta agentes.clave"),
+        "{}",
+        prueba.texto()
+    );
+}
+
+#[test]
+fn r_mayuscula_pide_confirmacion_y_rehace_la_clave_del_equipo() {
+    let mut prueba = Prueba::nueva();
+    let vieja = prueba.sembrar_clave();
+    let hash_viejo = claves::hash_de(&vieja);
+    prueba.abrir_vista();
+    prueba.tecla(KeyCode::Char('R'));
     let texto = prueba.texto();
     assert!(
-        texto.contains("magi_ag_EJEMPLO"),
-        "la clave a la vista:\n{texto}"
+        texto.contains("REHACER LA CLAVE") && texto.contains(&vieja[..12]),
+        "{texto}"
     );
-    assert!(texto.contains("↑↓ 1/"), "empieza arriba:\n{texto}");
-    assert_eq!(prueba.app.desplazamiento_modal, 0);
-}
-
-#[test]
-fn un_nombre_retirado_no_se_reutiliza() {
-    let mut prueba = Prueba::nueva();
-    let (id, _) = prueba.sembrar_agente("claude", "");
-    prueba.app.almacen.retirar_agente(id).unwrap();
-    prueba.abrir_vista();
+    // Cancelar no cambia nada.
     prueba.tecla(KeyCode::Char('n'));
-    prueba.escribir("claude");
-    prueba.tecla(KeyCode::Enter);
-    assert!(prueba.texto().contains("retirada"), "{}", prueba.texto());
+    assert_eq!(
+        prueba
+            .app
+            .almacen
+            .clave_agentes()
+            .unwrap()
+            .unwrap()
+            .clave_hash,
+        hash_viejo
+    );
+    assert!(prueba.registro("clave_agentes_cambiada").is_empty());
+    // Confirmar la rehace: fila y fichero nuevos.
+    prueba.tecla(KeyCode::Char('R'));
+    prueba.tecla(KeyCode::Char('s'));
+    let nueva = prueba.clave_del_fichero().unwrap();
+    assert_ne!(nueva, vieja);
+    let guardada = prueba.app.almacen.clave_agentes().unwrap().unwrap();
+    assert_eq!(guardada.clave_hash, claves::hash_de(&nueva));
+    assert_eq!(guardada.clave_prefijo, nueva[..12]);
+    let entradas = prueba.registro("clave_agentes_cambiada");
+    assert_eq!(entradas.len(), 1);
+    assert!(entradas[0].detalle.contains(&nueva[..12]));
+    assert!(!entradas[0].detalle.contains(&nueva[12..]));
+    let barra = prueba.barra();
+    assert!(barra.contains("la anterior ya no vale"), "{barra}");
+    // Nada de la clave nueva en pantalla, salvo su prefijo.
+    let texto = prueba.texto();
+    assert!(!texto.contains(&nueva[12..]), "{texto}");
+    assert!(prueba.en_disco(&nueva).is_empty());
 }
 
-// ---------------------------------------------------------------- dar permiso
+#[test]
+fn r_mayuscula_sin_clave_no_hace_nada_y_dice_que_c_la_crea() {
+    let mut prueba = Prueba::nueva();
+    prueba.abrir_vista();
+    prueba.tecla(KeyCode::Char('R'));
+    assert!(prueba.app.dialogo.is_none());
+    assert!(prueba.barra().contains("c la crea"), "{}", prueba.barra());
+    assert!(prueba.app.almacen.clave_agentes().unwrap().is_none());
+}
+
+// ------------------------------------------------------------- dar un modo
+
+/// Abre MODO PARA AGENTES y lleva el foco al campo del modo (empieza en los
+/// destinos).
+fn abrir_modo(prueba: &mut Prueba) {
+    prueba.tecla(KeyCode::Char('m'));
+    assert!(
+        prueba.texto().contains("MODO PARA AGENTES"),
+        "{}",
+        prueba.texto()
+    );
+}
 
 #[test]
-fn p_da_un_permiso_con_su_nivel_destinos_duracion_y_sensibles() {
-    let mut prueba = Prueba::nueva();
-    let (agente, _) = prueba.sembrar_agente("claude", "");
+fn m_da_un_modo_con_su_frase_destinos_y_duracion_y_avisa_al_servidor() {
+    let mut prueba = Prueba::con_tamano(100, 40);
     prueba.abrir_vista();
-    prueba.tecla(KeyCode::Char('p'));
+    prueba.drenar();
+    abrir_modo(&mut prueba);
     let texto = prueba.texto();
-    for esperado in [
-        "DAR PERMISO A claude",
-        "( ) operar",
-        "(•) mirar",
-        "web-01",
-        "grupo · 3 hosts (1 sin-agentes)",
-        "(•) 8 h",
-        "proveedor",
-    ] {
-        assert!(texto.contains(esperado), "falta «{esperado}»:\n{texto}");
+    // Empieza por *mirar*, con su frase, y sin casilla de sensibles.
+    assert!(texto.contains("(•) mirar"), "{texto}");
+    assert!(texto.contains("ni lee ficheros sensibles"), "{texto}");
+    assert!(!texto.contains("Sensibles"), "{texto}");
+    assert!(texto.contains("(•) 8 h"), "{texto}");
+    // Al modo: con aprobación (la frase cambia).
+    prueba.tecla(KeyCode::BackTab);
+    prueba.tecla(KeyCode::Right);
+    let texto = prueba.texto();
+    assert!(texto.contains("(•) con aprobación"), "{texto}");
+    assert!(texto.contains("Lee sin preguntar."), "{texto}");
+    assert!(!texto.contains("ni lee ficheros sensibles"), "{texto}");
+    // Destinos: web-01 y el grupo produccion, buscándolos.
+    prueba.tecla(KeyCode::Tab);
+    prueba.escribir("web-01");
+    prueba.tecla(KeyCode::Char(' '));
+    for _ in 0.."web-01".len() {
+        prueba.tecla(KeyCode::Backspace);
     }
-    // Los escritorios no tienen agente y `sin-agentes` no es un destino.
-    assert!(!texto.contains("demo-escritorio"), "{texto}");
-    // Marca web-01 (db-01 es la primera, por orden), elige 24 h, sensibles y
-    // operar.
-    prueba.tecla(KeyCode::Down);
+    prueba.escribir("grupo");
     prueba.tecla(KeyCode::Char(' '));
-    prueba.tecla(KeyCode::Tab); // duración
+    assert!(prueba.texto().contains("2 marcados"), "{}", prueba.texto());
+    // Duración: 24 h.
+    prueba.tecla(KeyCode::Tab);
     prueba.tecla(KeyCode::Right);
-    prueba.tecla(KeyCode::Tab); // sensibles
-    prueba.tecla(KeyCode::Char(' '));
-    prueba.tecla(KeyCode::Tab); // nivel
-    prueba.tecla(KeyCode::Right);
+    assert!(prueba.texto().contains("(•) 24 h"), "{}", prueba.texto());
     prueba.tecla(KeyCode::Enter);
     assert!(prueba.app.dialogo.is_none(), "{}", prueba.texto());
 
-    let permisos = prueba.app.almacen.listar_permisos_agente(agente).unwrap();
-    assert_eq!(permisos.len(), 1);
-    assert_eq!(permisos[0].nivel, NivelAgente::Operar);
-    assert!(permisos[0].sensibles);
+    let modos = prueba.app.almacen.listar_modos_agentes().unwrap();
+    assert_eq!(modos.len(), 1);
+    let modo = &modos[0];
+    assert_eq!(modo.modo, ModoAgente::ConAprobacion);
     assert_eq!(
-        permisos[0].destinos,
-        vec![DestinoPermiso::Host(prueba.sembrado.web01)]
+        modo.destinos,
+        vec![
+            DestinoModo::Host(prueba.sembrado.web01),
+            DestinoModo::Grupo(prueba.sembrado.produccion)
+        ]
     );
-    let creado = chrono::DateTime::parse_from_rfc3339(&permisos[0].creado_en).unwrap();
-    let caduca = chrono::DateTime::parse_from_rfc3339(&permisos[0].caduca_en).unwrap();
-    assert_eq!((caduca - creado).num_hours(), 24);
-    // REGISTRO, con el efecto.
-    let entradas = prueba.registro("permiso_agente_dado");
+    let minutos = minutos_hasta(&modo.caduca_en);
+    assert!((23 * 60..=24 * 60).contains(&minutos), "{minutos} min");
+    let entradas = prueba.registro("modo_agentes_dado");
     assert_eq!(entradas.len(), 1);
-    for esperado in ["claude", "operar", "web-01", "sensibles: sí"] {
-        assert!(
-            entradas[0].detalle.contains(esperado),
-            "{}",
-            entradas[0].detalle
-        );
-    }
-    // La vista lo enseña.
-    let texto = prueba.texto();
-    assert!(texto.contains("PERMISOS DE claude"), "{texto}");
     assert!(
-        texto.contains("operar") && texto.contains("sens."),
-        "{texto}"
-    );
-    assert!(texto.contains("1 permiso"), "{texto}");
-    // Dar un permiso no manda nada al servidor.
-    assert!(prueba.drenar().is_empty());
-}
-
-#[test]
-fn p_busca_destinos_cuenta_hosts_y_avisa_de_sin_agentes() {
-    let mut prueba = Prueba::nueva();
-    prueba.sembrar_agente("claude", "");
-    prueba.abrir_vista();
-    prueba.tecla(KeyCode::Char('p'));
-    prueba.escribir("etiqueta");
-    let texto = prueba.texto();
-    assert!(
-        texto.contains("etiqueta · 2 hosts (1 sin-agentes)"),
-        "{texto}"
-    );
-    assert!(!texto.contains("web-01   "), "la búsqueda filtra: {texto}");
-    // Un host con `sin-agentes` se ve con su aviso.
-    for _ in 0..8 {
-        prueba.tecla(KeyCode::Backspace);
-    }
-    prueba.escribir("web-02");
-    assert!(
-        prueba.texto().contains("host · sin-agentes"),
+        entradas[0]
+            .detalle
+            .starts_with("con_aprobacion · web-01, grupo produccion · hasta "),
         "{}",
-        prueba.texto()
+        entradas[0].detalle
     );
+    assert_eq!(modos_cambiados(&prueba.drenar()), 1);
+    // La vista lo enseña en MODOS, elegido.
+    let texto = prueba.texto();
+    assert!(texto.contains("MODOS · 1"), "{texto}");
+    assert!(texto.contains("web-01, grupo produccion"), "{texto}");
+    assert_eq!(prueba.app.agentes.bloque, BloqueAgentes::Modos);
     assert!(
-        prueba.texto().contains("el agente no verá ese host"),
+        prueba.barra().contains("modo «con aprobación» dado"),
         "{}",
-        prueba.texto()
+        prueba.barra()
     );
 }
 
 #[test]
-fn p_sin_destinos_no_da_nada_y_dice_por_que() {
-    let mut prueba = Prueba::nueva();
-    let (agente, _) = prueba.sembrar_agente("claude", "");
+fn m_con_la_via_libre_no_ofrece_todos_y_dura_15_60_o_240_minutos() {
+    let mut prueba = Prueba::con_tamano(100, 40);
     prueba.abrir_vista();
-    prueba.tecla(KeyCode::Char('p'));
+    abrir_modo(&mut prueba);
+    assert!(prueba.texto().contains("todos los hosts"));
+    prueba.tecla(KeyCode::Char(' ')); // marca «todos»
+    prueba.tecla(KeyCode::BackTab);
+    prueba.tecla(KeyCode::Left); // de mirar a libre
+    let texto = prueba.texto();
+    assert!(texto.contains("(•) libre"), "{texto}");
+    assert!(texto.contains("Nada pide permiso salvo sudo"), "{texto}");
+    assert!(!texto.contains("todos los hosts"), "{texto}");
+    assert!(texto.contains("15 min") && texto.contains("(•) 1 h") && texto.contains("4 h"));
+    assert!(!texto.contains("7 días"), "{texto}");
+    // «Todos» se desmarcó: sin destinos no se da nada.
     prueba.tecla(KeyCode::Enter);
     assert!(
         prueba.texto().contains("marca al menos un destino"),
@@ -1092,240 +1320,302 @@ fn p_sin_destinos_no_da_nada_y_dice_por_que() {
     assert!(prueba
         .app
         .almacen
-        .listar_permisos_agente(agente)
+        .listar_modos_agentes()
         .unwrap()
         .is_empty());
-    assert!(prueba.registro("permiso_agente_dado").is_empty());
+    // Con un host, se da (sin preparar todavía: CONTRATO-S2-LIBRE).
+    prueba.tecla(KeyCode::Tab);
+    prueba.escribir("db-01");
+    prueba.tecla(KeyCode::Char(' '));
+    prueba.tecla(KeyCode::Enter);
+    let modos = prueba.app.almacen.listar_modos_agentes().unwrap();
+    assert_eq!(modos.len(), 1);
+    assert_eq!(modos[0].modo, ModoAgente::Libre);
+    let minutos = minutos_hasta(&modos[0].caduca_en);
+    assert!((59..=60).contains(&minutos), "{minutos} min");
+    // En la vista, en MODOS, con su nombre y lo que le queda.
+    let texto = prueba.texto();
+    let fila = texto
+        .lines()
+        .find(|linea| linea.contains("libre") && linea.contains("db-01"))
+        .unwrap_or_else(|| panic!("la fila de la vía libre:\n{texto}"));
+    assert!(fila.contains(" 1 h") || fila.contains("59 min"), "{fila}");
 }
 
 #[test]
-fn p_enseña_el_error_del_almacen_si_el_host_ya_no_existe() {
+fn m_sin_destinos_no_da_nada_y_dice_por_que() {
     let mut prueba = Prueba::nueva();
-    let (agente, _) = prueba.sembrar_agente("claude", "");
     prueba.abrir_vista();
-    prueba.tecla(KeyCode::Char('p'));
-    prueba.tecla(KeyCode::Down);
-    prueba.tecla(KeyCode::Char(' ')); // web-01
-                                      // Mientras el diálogo está abierto, el host se borra en otro sitio.
-    prueba
-        .app
-        .almacen
-        .borrar_host(prueba.sembrado.web01)
-        .unwrap();
+    prueba.drenar();
+    abrir_modo(&mut prueba);
     prueba.tecla(KeyCode::Enter);
     assert!(
-        prueba.texto().contains("ya no existe"),
+        prueba.texto().contains("marca al menos un destino"),
         "{}",
         prueba.texto()
     );
+    assert!(matches!(prueba.app.dialogo, Some(Dialogo::Agentes(_))));
     assert!(prueba
         .app
         .almacen
-        .listar_permisos_agente(agente)
+        .listar_modos_agentes()
         .unwrap()
         .is_empty());
-    assert!(prueba.registro("permiso_agente_dado").is_empty());
-    prueba.tecla(KeyCode::Esc);
+    assert!(prueba.registro("modo_agentes_dado").is_empty());
+    assert_eq!(modos_cambiados(&prueba.drenar()), 0);
 }
 
 #[test]
-fn p_sin_ningun_agente_dice_que_se_cree_uno() {
+fn m_busca_destinos_cuenta_hosts_y_avisa_de_sin_agentes() {
+    let mut prueba = Prueba::con_tamano(100, 40);
+    prueba.abrir_vista();
+    abrir_modo(&mut prueba);
+    let texto = prueba.texto();
+    // Los escritorios no tienen agente: no se ofrecen.
+    assert!(!texto.contains("demo-escritorio"), "{texto}");
+    assert!(texto.contains("grupo · 3 hosts (1 sin-agentes)"), "{texto}");
+    prueba.escribir("web-02");
+    let texto = prueba.texto();
+    assert!(texto.contains("host · sin-agentes"), "{texto}");
+    assert!(texto.contains("el agente no verá ese host"), "{texto}");
+}
+
+#[test]
+fn m_enseña_el_error_del_almacen_si_el_host_ya_no_existe() {
     let mut prueba = Prueba::nueva();
     prueba.abrir_vista();
-    prueba.tecla(KeyCode::Char('p'));
-    assert!(prueba.app.dialogo.is_none());
-    assert!(prueba.barra().contains("n crea uno"), "{}", prueba.barra());
+    abrir_modo(&mut prueba);
+    prueba.escribir("db-01");
+    prueba.tecla(KeyCode::Char(' '));
+    // Otro proceso borra el host con el diálogo abierto.
+    let otro = magi::almacen::abrir(&prueba.entorno.rutas.base_datos()).unwrap();
+    magi::almacen::hosts::borrar(otro.conexion(), prueba.sembrado.db01).unwrap();
+    prueba.tecla(KeyCode::Enter);
+    assert!(matches!(prueba.app.dialogo, Some(Dialogo::Agentes(_))));
+    assert!(prueba
+        .app
+        .almacen
+        .listar_modos_agentes()
+        .unwrap()
+        .is_empty());
 }
 
 #[test]
-fn la_duracion_por_defecto_es_la_de_modo_horas() {
-    let mut entorno_config = Prueba::nueva();
-    entorno_config.sembrar_agente("claude", "");
-    entorno_config.app.config.agentes.modo_horas = 12;
-    entorno_config.abrir_vista();
-    entorno_config.tecla(KeyCode::Char('p'));
-    let texto = entorno_config.texto();
-    assert!(texto.contains("(•) 12 h"), "{texto}");
-    assert!(texto.contains("( ) 8 h"), "{texto}");
+fn la_duracion_marcada_es_la_de_modo_horas_y_la_de_libre_min() {
+    let mut prueba = Prueba::con_tamano(100, 40);
+    prueba.app.config.agentes.modo_horas = 12;
+    prueba.app.config.agentes.libre_min = 240;
+    prueba.abrir_vista();
+    abrir_modo(&mut prueba);
+    assert!(prueba.texto().contains("(•) 12 h"), "{}", prueba.texto());
+    prueba.tecla(KeyCode::BackTab);
+    prueba.tecla(KeyCode::Left);
+    assert!(prueba.texto().contains("(•) 4 h"), "{}", prueba.texto());
 }
 
-// ----------------------------------------------- renovar, retirar y cortar
+// ------------------------------------------------------- renovar y quitar
 
-/// Un agente con un permiso vigente (8 h) y otro caducado, en web-01.
-fn con_dos_permisos(prueba: &mut Prueba) -> (i64, i64, i64) {
-    let (agente, _) = prueba.sembrar_agente("claude", "");
-    let conexion = prueba.app.almacen.conexion();
-    let vigente = magi::almacen::agentes::dar_permiso(
-        conexion,
-        agente,
-        NivelAgente::Shell,
-        false,
-        &[DestinoPermiso::Host(prueba.sembrado.web01)],
-        8,
-        &fecha(0),
-    )
-    .unwrap();
-    let caducado = magi::almacen::agentes::dar_permiso(
-        conexion,
-        agente,
-        NivelAgente::Mirar,
-        false,
-        &[DestinoPermiso::Grupo(prueba.sembrado.produccion)],
-        1,
+/// Un modo vigente en web-01 (8 h) y otro caducado en el grupo (se dio hace
+/// 3 h por 1 h). Devuelve los dos ids.
+fn con_dos_modos(prueba: &mut Prueba) -> (i64, i64) {
+    let vigente = prueba.dar(
+        ModoAgente::ConAprobacion,
+        &[DestinoModo::Host(prueba.sembrado.web01)],
+        8 * 60,
+    );
+    let caducado = prueba.dar_en(
+        ModoAgente::Mirar,
+        &[DestinoModo::Grupo(prueba.sembrado.produccion)],
+        60,
         &fecha(-3),
-    )
-    .unwrap();
-    (agente, vigente, caducado)
+    );
+    (vigente, caducado)
 }
 
 #[test]
-fn r_renueva_un_permiso_caducado_y_anota_su_efecto() {
+fn r_renueva_un_modo_caducado_desde_ahora_con_su_duracion_y_lo_anota() {
     let mut prueba = Prueba::nueva();
-    let (_, _, caducado) = con_dos_permisos(&mut prueba);
+    let (_, caducado) = con_dos_modos(&mut prueba);
     prueba.abrir_vista();
     let texto = prueba.texto();
     assert!(
-        texto.contains("caducado") && !texto.contains("2 permisos"),
-        "{texto}"
-    );
-    assert!(
-        texto.contains("1 permiso"),
+        texto.contains("MODOS · 1"),
         "solo cuenta el vigente: {texto}"
     );
+    assert!(texto.contains("caducado"), "{texto}");
     prueba.drenar();
-    // Al bloque de permisos y al segundo (el caducado va detrás de los vigentes).
-    prueba.tecla(KeyCode::Tab);
-    prueba.tecla(KeyCode::Tab);
+    // A MODOS y al segundo (el caducado va detrás de los vigentes).
+    prueba.ir_al_bloque(BloqueAgentes::Modos);
     prueba.tecla(KeyCode::Down);
-    assert_eq!(
-        prueba.app.agentes.cursor_permisos.id,
-        Some(caducado),
-        "el caducado es el segundo"
-    );
+    assert_eq!(prueba.app.agentes.cursor_modos.id, Some(caducado));
     prueba.tecla(KeyCode::Char('r'));
-    let permiso = prueba
-        .app
-        .almacen
-        .obtener_permiso_agente(caducado)
-        .unwrap()
-        .unwrap();
-    assert!(permiso.renovado_en.is_some());
-    assert!(permiso.vigente(&magi::modelo::fecha_ahora()), "ahora vale");
-    let minutos = minutos_hasta(&permiso.caduca_en);
+    let modo = prueba.modo(caducado);
+    assert!(modo.renovado_en.is_some());
+    assert!(modo.vigente(&magi::modelo::fecha_ahora()), "ahora vale");
+    let minutos = minutos_hasta(&modo.caduca_en);
     assert!(
-        (7 * 60..=8 * 60).contains(&minutos),
-        "caduca en 8 h, no suma: {minutos} min"
+        (59..=60).contains(&minutos),
+        "la hora con la que se dio, desde ahora: {minutos} min"
     );
-    let entradas = prueba.registro("permiso_agente_renovado");
+    let entradas = prueba.registro("modo_agentes_renovado");
     assert_eq!(entradas.len(), 1);
-    assert!(entradas[0].detalle.contains("claude"));
-    assert!(entradas[0].detalle.contains(&format!("permiso {caducado}")));
     assert!(
-        prueba.barra().contains("permiso renovado"),
+        entradas[0]
+            .detalle
+            .starts_with("mirar · grupo produccion · hasta "),
+        "{}",
+        entradas[0].detalle
+    );
+    assert!(
+        prueba.barra().contains("modo «mirar» renovado"),
         "{}",
         prueba.barra()
     );
-    // No toca el servidor ni ningún host.
-    assert!(prueba.drenar().is_empty());
+    assert_eq!(modos_cambiados(&prueba.drenar()), 1);
 }
 
 #[test]
-fn r_sobre_un_permiso_que_dura_mas_avisa_de_que_lo_acorta() {
+fn r_cuenta_desde_ahora_con_la_duracion_elegida_al_darlo() {
     let mut prueba = Prueba::nueva();
-    let (agente, _) = prueba.sembrar_agente("claude", "");
-    let largo = magi::almacen::agentes::dar_permiso(
-        prueba.app.almacen.conexion(),
-        agente,
-        NivelAgente::Mirar,
-        false,
-        &[DestinoPermiso::Host(prueba.sembrado.web01)],
-        168,
-        &fecha(0),
-    )
-    .unwrap();
+    // Un día, dado hace tres horas: le quedan 21 h.
+    let id = prueba.dar_en(
+        ModoAgente::Mirar,
+        &[DestinoModo::Host(prueba.sembrado.web01)],
+        24 * 60,
+        &fecha(-3),
+    );
     prueba.abrir_vista();
-    prueba.tecla(KeyCode::Tab);
+    prueba.ir_al_bloque(BloqueAgentes::Modos);
     prueba.tecla(KeyCode::Char('r'));
-    let barra = prueba.barra();
-    assert!(barra.contains("renovar cuenta desde ahora"), "{barra}");
-    let permiso = prueba
-        .app
-        .almacen
-        .obtener_permiso_agente(largo)
-        .unwrap()
-        .unwrap();
-    let horas = minutos_hasta(&permiso.caduca_en) / 60;
-    assert!(horas <= 8, "fija ahora + duración: {horas} h");
+    let minutos = minutos_hasta(&prueba.modo(id).caduca_en);
+    assert!((23 * 60..=24 * 60).contains(&minutos), "{minutos} min");
 }
 
 #[test]
-fn x_retira_el_permiso_elegido_sin_confirmar_y_sin_tocar_el_servidor() {
+fn una_via_libre_caducada_no_se_renueva() {
     let mut prueba = Prueba::nueva();
-    let (_, vigente, _) = con_dos_permisos(&mut prueba);
+    let id = prueba.dar_en(
+        ModoAgente::Libre,
+        &[DestinoModo::Host(prueba.sembrado.web01)],
+        15,
+        &fecha(-1),
+    );
     prueba.abrir_vista();
     prueba.drenar();
-    prueba.tecla(KeyCode::Tab);
-    prueba.tecla(KeyCode::Char('x'));
-    assert!(prueba.app.dialogo.is_none(), "sin confirmar");
-    let permiso = prueba
-        .app
-        .almacen
-        .obtener_permiso_agente(vigente)
-        .unwrap()
-        .unwrap();
-    assert!(permiso.esta_retirado());
-    assert_eq!(permiso.retirado_por.as_deref(), Some("usuario"));
-    let entradas = prueba.registro("permiso_agente_retirado");
-    assert_eq!(entradas.len(), 1);
-    assert!(entradas[0].detalle.contains("claude"));
+    prueba.ir_al_bloque(BloqueAgentes::Modos);
+    prueba.tecla(KeyCode::Char('r'));
     assert!(
-        prueba.drenar().is_empty(),
-        "retirar un permiso no manda nada"
+        prueba.barra().contains("da otra con m"),
+        "{}",
+        prueba.barra()
     );
-    // Un retirado no vuelve: ya no sale en la lista.
-    assert!(!prueba.texto().contains("shell"), "{}", prueba.texto());
+    assert!(prueba.modo(id).renovado_en.is_none());
+    assert!(prueba.registro("modo_agentes_renovado").is_empty());
+    assert_eq!(modos_cambiados(&prueba.drenar()), 0);
 }
 
 #[test]
-fn r_y_x_fuera_de_agentes_y_permisos_no_hacen_nada_y_lo_dicen() {
+fn x_quita_el_modo_elegido_sin_confirmar_y_no_vuelve() {
     let mut prueba = Prueba::nueva();
-    let (_, vigente, _) = con_dos_permisos(&mut prueba);
+    let (vigente, _) = con_dos_modos(&mut prueba);
+    prueba.abrir_vista();
+    prueba.drenar();
+    prueba.ir_al_bloque(BloqueAgentes::Modos);
+    assert_eq!(prueba.app.agentes.cursor_modos.id, Some(vigente));
+    prueba.tecla(KeyCode::Char('x'));
+    assert!(prueba.app.dialogo.is_none(), "sin confirmar");
+    let modo = prueba.modo(vigente);
+    assert!(modo.esta_quitado());
+    assert_eq!(modo.quitado_por.as_deref(), Some("usuario"));
+    let entradas = prueba.registro("modo_agentes_quitado");
+    assert_eq!(entradas.len(), 1);
+    assert_eq!(
+        entradas[0].detalle, "con_aprobacion · web-01 · usuario",
+        "modo, destinos y por qué"
+    );
+    assert_eq!(modos_cambiados(&prueba.drenar()), 1);
+    // Un quitado no vuelve: ya no sale en la lista y no se renueva.
+    assert!(prueba.app.agentes.modos.iter().all(|m| m.id != vigente));
+    assert!(!prueba
+        .app
+        .almacen
+        .renovar_modo_agentes(vigente, 60)
+        .unwrap());
+}
+
+#[test]
+fn r_y_x_fuera_de_modos_no_hacen_nada_y_lo_dicen() {
+    let mut prueba = Prueba::nueva();
+    let (vigente, _) = con_dos_modos(&mut prueba);
     prueba.servidor(MensajeServidor::PeticionesAgente {
         lista: vec![peticion(1, "claude", "web-01", "ejecutar", "df -h")],
     });
     prueba.abrir_vista();
+    prueba.drenar();
     prueba.tecla(KeyCode::Char('x'));
     assert!(
-        prueba.barra().contains("elígelo en AGENTES o PERMISOS"),
+        prueba.barra().contains("elígelo en MODOS"),
         "{}",
         prueba.barra()
     );
     prueba.tecla(KeyCode::Char('r'));
-    let permiso = prueba
-        .app
-        .almacen
-        .obtener_permiso_agente(vigente)
-        .unwrap()
-        .unwrap();
-    assert!(!permiso.esta_retirado() && permiso.renovado_en.is_none());
+    let modo = prueba.modo(vigente);
+    assert!(!modo.esta_quitado() && modo.renovado_en.is_none());
     assert!(prueba.drenar().is_empty());
 }
 
 #[test]
+fn con_el_servidor_caido_dar_un_modo_no_manda_nada() {
+    let mut prueba = Prueba::nueva();
+    prueba.evento(Evento::ServidorCaido);
+    prueba.tecla(KeyCode::Char('n')); // «seguir sin sesiones»
+    prueba.abrir_vista();
+    prueba.drenar();
+    abrir_modo(&mut prueba);
+    prueba.escribir("db-01");
+    prueba.tecla(KeyCode::Char(' '));
+    prueba.tecla(KeyCode::Enter);
+    assert_eq!(prueba.app.almacen.listar_modos_agentes().unwrap().len(), 1);
+    assert_eq!(
+        modos_cambiados(&prueba.drenar()),
+        0,
+        "sin servidor no hay a quién avisar: al arrancar los lee"
+    );
+}
+
+#[test]
+fn con_el_tiempo_la_vista_relee_el_almacen_por_si_otro_proceso_corta() {
+    let mut prueba = Prueba::nueva();
+    prueba.dar(
+        ModoAgente::Mirar,
+        &[DestinoModo::Host(prueba.sembrado.web01)],
+        8 * 60,
+    );
+    prueba.abrir_vista();
+    assert!(prueba.texto().contains("MODOS · 1"), "{}", prueba.texto());
+    // `magi agentes cortar`, desde otro proceso, quita los modos.
+    let otro = magi::almacen::abrir(&prueba.entorno.rutas.base_datos()).unwrap();
+    assert_eq!(otro.cortar_modos_agentes().unwrap().modos, 1);
+    assert!(
+        prueba.texto().contains("MODOS · 1"),
+        "aún no se ha enterado"
+    );
+    prueba.evento(Evento::Tick);
+    let texto = prueba.texto();
+    assert!(texto.contains("MODOS · 0"), "{texto}");
+    assert!(texto.contains("sin modos"), "{texto}");
+}
+// ---------------------------------------------------------------- X: cortar
+
+#[test]
 fn x_mayuscula_lo_corta_todo_sin_confirmar_y_manda_cortar_al_servidor() {
     let mut prueba = Prueba::nueva();
-    let (agente, vigente, caducado) = con_dos_permisos(&mut prueba);
-    let (otro, _) = prueba.sembrar_agente("opencode", "");
-    let otro_permiso = magi::almacen::agentes::dar_permiso(
-        prueba.app.almacen.conexion(),
-        otro,
-        NivelAgente::Mirar,
-        false,
-        &[DestinoPermiso::Host(prueba.sembrado.db01)],
-        1,
-        &fecha(0),
-    )
-    .unwrap();
+    let (vigente, caducado) = con_dos_modos(&mut prueba);
+    let libre = prueba.dar(
+        ModoAgente::Libre,
+        &[DestinoModo::Host(prueba.sembrado.db01)],
+        15,
+    );
     prueba.abrir_vista();
     prueba.drenar();
     prueba.tecla(KeyCode::Char('X'));
@@ -1333,50 +1623,53 @@ fn x_mayuscula_lo_corta_todo_sin_confirmar_y_manda_cortar_al_servidor() {
         prueba.app.dialogo.is_none(),
         "X no pide confirmación (D482)"
     );
-    // Retira los vigentes de todos los agentes; el caducado no se toca.
-    let conexion = prueba.app.almacen.conexion();
-    for (id, retirado) in [(vigente, true), (otro_permiso, true), (caducado, false)] {
-        let permiso = magi::almacen::agentes::obtener_permiso(conexion, id)
-            .unwrap()
-            .unwrap();
-        assert_eq!(permiso.esta_retirado(), retirado, "permiso {id}");
-        if retirado {
-            assert_eq!(permiso.retirado_por.as_deref(), Some(RETIRADO_POR_CORTE));
+    // Quita los vigentes (también la vía libre); el caducado no se toca.
+    for (id, quitado) in [(vigente, true), (libre, true), (caducado, false)] {
+        let modo = prueba.modo(id);
+        assert_eq!(modo.esta_quitado(), quitado, "modo {id}");
+        if quitado {
+            assert_eq!(modo.quitado_por.as_deref(), Some(QUITADO_POR_CORTE));
         }
     }
     assert!(prueba
         .app
         .almacen
-        .permisos_vigentes_agente(agente)
+        .modos_vigentes_agentes()
         .unwrap()
         .is_empty());
-    // Y manda `CortarAgentes` al servidor.
+    // Y manda `CortarAgentes` y `ModosCambiados` al servidor.
     let enviados = prueba.drenar();
-    let cortar: Vec<u64> = enviados
-        .iter()
-        .filter_map(|mensaje| match mensaje {
-            MensajeCliente::CortarAgentes { peticion_id } => Some(*peticion_id),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(cortar.len(), 1, "{enviados:?}");
+    let cortar = corte_enviado(&enviados).expect("CortarAgentes");
+    assert_eq!(
+        enviados
+            .iter()
+            .filter(|m| matches!(m, MensajeCliente::CortarAgentes { .. }))
+            .count(),
+        1,
+        "{enviados:?}"
+    );
+    assert_eq!(modos_cambiados(&enviados), 1, "{enviados:?}");
     // Aún no se anota: falta lo que diga el servidor.
     assert!(prueba.registro("agentes_cortados").is_empty());
     prueba.servidor(MensajeServidor::AgentesCortados {
-        peticion_id: cortar[0],
+        peticion_id: cortar,
         pendientes: 2,
         en_curso: 1,
         libres: 0,
     });
     assert!(
-        prueba.barra().contains("Cortado: 2 pendientes, 1 en curso"),
+        prueba
+            .barra()
+            .contains("Cortado: 2 modos (1 vía libre), 2 pendientes, 1 en curso"),
         "{}",
         prueba.barra()
     );
     let entradas = prueba.registro("agentes_cortados");
     assert_eq!(entradas.len(), 1);
     assert!(
-        entradas[0].detalle.contains("2 permisos retirados"),
+        entradas[0]
+            .detalle
+            .contains("2 modos quitados (1 vía libre)"),
         "{}",
         entradas[0].detalle
     );
@@ -1384,7 +1677,7 @@ fn x_mayuscula_lo_corta_todo_sin_confirmar_y_manda_cortar_al_servidor() {
     assert!(entradas[0].detalle.contains("1 en curso"));
     // Una respuesta repetida o de otro no se anota dos veces.
     prueba.servidor(MensajeServidor::AgentesCortados {
-        peticion_id: cortar[0],
+        peticion_id: cortar,
         pendientes: 9,
         en_curso: 9,
         libres: 0,
@@ -1402,19 +1695,13 @@ fn x_mayuscula_lo_corta_todo_sin_confirmar_y_manda_cortar_al_servidor() {
 fn x_mayuscula_funciona_desde_cualquier_bloque_y_sin_nada_que_cortar() {
     let mut prueba = Prueba::nueva();
     prueba.abrir_vista();
-    prueba.tecla(KeyCode::Tab);
-    prueba.tecla(KeyCode::Tab);
-    prueba.tecla(KeyCode::Tab);
+    prueba.ir_al_bloque(BloqueAgentes::Actividad);
     prueba.drenar();
     prueba.tecla(KeyCode::Char('X'));
-    let cortar = prueba
-        .drenar()
-        .into_iter()
-        .find_map(|mensaje| match mensaje {
-            MensajeCliente::CortarAgentes { peticion_id } => Some(peticion_id),
-            _ => None,
-        })
-        .expect("también se corta lo pendiente aunque no haya permisos");
+    let enviados = prueba.drenar();
+    let cortar =
+        corte_enviado(&enviados).expect("también se corta lo pendiente aunque no haya modos");
+    assert_eq!(modos_cambiados(&enviados), 0, "no se quitó ningún modo");
     prueba.servidor(MensajeServidor::AgentesCortados {
         peticion_id: cortar,
         pendientes: 0,
@@ -1422,46 +1709,38 @@ fn x_mayuscula_funciona_desde_cualquier_bloque_y_sin_nada_que_cortar() {
         libres: 0,
     });
     assert!(
-        prueba.barra().contains("Cortado: 0 pendientes, 0 en curso"),
+        prueba
+            .barra()
+            .contains("Cortado: 0 modos, 0 pendientes, 0 en curso"),
         "{}",
         prueba.barra()
     );
 }
 
 #[test]
-fn x_mayuscula_con_el_servidor_caido_retira_los_permisos_igual() {
+fn x_mayuscula_con_el_servidor_caido_quita_los_modos_igual() {
     let mut prueba = Prueba::nueva();
-    let (agente, vigente, _) = con_dos_permisos(&mut prueba);
+    let (vigente, _) = con_dos_modos(&mut prueba);
     prueba.evento(Evento::ServidorCaido);
     prueba.tecla(KeyCode::Char('n')); // «seguir sin sesiones»
     prueba.abrir_vista();
     prueba.drenar();
     prueba.tecla(KeyCode::Char('X'));
-    assert!(prueba
-        .app
-        .almacen
-        .permisos_vigentes_agente(agente)
-        .unwrap()
-        .is_empty());
-    let permiso = prueba
-        .app
-        .almacen
-        .obtener_permiso_agente(vigente)
-        .unwrap()
-        .unwrap();
-    assert_eq!(permiso.retirado_por.as_deref(), Some("corte"));
+    assert_eq!(
+        prueba.modo(vigente).quitado_por.as_deref(),
+        Some(QUITADO_POR_CORTE)
+    );
+    let enviados = prueba.drenar();
     assert!(
-        prueba
-            .drenar()
-            .iter()
-            .all(|m| !matches!(m, MensajeCliente::CortarAgentes { .. })),
+        corte_enviado(&enviados).is_none(),
         "sin servidor no se manda nada"
     );
+    assert_eq!(modos_cambiados(&enviados), 0);
     // Se anota ya, con lo que hubo: no hay respuesta que esperar.
     let entradas = prueba.registro("agentes_cortados");
     assert_eq!(entradas.len(), 1);
     assert!(
-        entradas[0].detalle.contains("1 permisos retirados"),
+        entradas[0].detalle.contains("1 modo quitado"),
         "{}",
         entradas[0].detalle
     );
@@ -1473,9 +1752,9 @@ fn x_mayuscula_con_el_servidor_caido_retira_los_permisos_igual() {
 }
 
 #[test]
-fn si_el_servidor_cae_con_un_corte_en_vuelo_los_permisos_retirados_se_anotan() {
+fn si_el_servidor_cae_con_un_corte_en_vuelo_los_modos_quitados_se_anotan() {
     let mut prueba = Prueba::nueva();
-    let (_, _, _) = con_dos_permisos(&mut prueba);
+    con_dos_modos(&mut prueba);
     prueba.abrir_vista();
     prueba.tecla(KeyCode::Char('X'));
     assert!(prueba.registro("agentes_cortados").is_empty());
@@ -1486,27 +1765,20 @@ fn si_el_servidor_cae_con_un_corte_en_vuelo_los_permisos_retirados_se_anotan() {
 }
 
 #[test]
-fn un_error_del_servidor_al_cortar_no_pierde_la_nota_de_los_permisos() {
+fn un_error_del_servidor_al_cortar_no_pierde_la_nota_de_los_modos() {
     let mut prueba = Prueba::nueva();
-    con_dos_permisos(&mut prueba);
+    con_dos_modos(&mut prueba);
     prueba.abrir_vista();
     prueba.drenar();
     prueba.tecla(KeyCode::Char('X'));
-    let id = prueba
-        .drenar()
-        .into_iter()
-        .find_map(|mensaje| match mensaje {
-            MensajeCliente::CortarAgentes { peticion_id } => Some(peticion_id),
-            _ => None,
-        })
-        .unwrap();
+    let id = corte_enviado(&prueba.drenar()).unwrap();
     prueba.servidor(MensajeServidor::Error {
         mensaje: "las peticiones de agente aún no están disponibles".to_string(),
         peticion_id: Some(id),
     });
     let entradas = prueba.registro("agentes_cortados");
     assert_eq!(entradas.len(), 1);
-    assert!(entradas[0].detalle.contains("1 permisos retirados"));
+    assert!(entradas[0].detalle.contains("1 modo quitado"));
     assert!(entradas[0].detalle.contains("no pudo cortar"));
     assert_eq!(
         entradas[0].resultado,
@@ -1514,61 +1786,42 @@ fn un_error_del_servidor_al_cortar_no_pierde_la_nota_de_los_permisos() {
     );
 }
 
-/// Hace fallar toda escritura en PERMISOS_AGENTE, como un disco lleno o una base
-/// ocupada: `X` no puede retirar nada.
-fn romper_la_base_de_permisos(prueba: &Prueba) {
+/// Hace fallar toda escritura en MODOS_AGENTES, como un disco lleno o una base
+/// ocupada: `X` no puede quitar nada.
+fn romper_la_base_de_modos(prueba: &Prueba) {
     prueba
         .app
         .almacen
         .conexion()
         .execute_batch(
-            "CREATE TRIGGER prueba_disco_lleno BEFORE UPDATE ON PERMISOS_AGENTE \
+            "CREATE TRIGGER prueba_disco_lleno BEFORE UPDATE ON MODOS_AGENTES \
              BEGIN SELECT RAISE(ABORT, 'disco lleno'); END;",
         )
         .expect("trigger de prueba");
 }
 
-fn mensaje_de_la_barra(prueba: &Prueba) -> (String, bool) {
-    prueba
-        .app
-        .mensaje
-        .as_ref()
-        .map(|mensaje| (mensaje.texto.clone(), mensaje.error))
-        .unwrap_or_default()
-}
-
 #[test]
-fn x_con_la_base_rota_no_dice_que_retiro_los_permisos_y_lo_anota_como_error() {
+fn x_con_la_base_rota_no_dice_que_quito_los_modos_y_lo_anota_como_error() {
     let mut prueba = Prueba::nueva();
-    let (agente, vigente, _) = con_dos_permisos(&mut prueba);
-    romper_la_base_de_permisos(&prueba);
+    let (vigente, _) = con_dos_modos(&mut prueba);
+    romper_la_base_de_modos(&prueba);
     prueba.abrir_vista();
     prueba.drenar();
     prueba.tecla(KeyCode::Char('X'));
-    // Los permisos siguen vigentes: el agente conserva el acceso.
+    // Los modos siguen vigentes: el agente conserva el acceso.
     assert_eq!(
-        prueba
-            .app
-            .almacen
-            .permisos_vigentes_agente(agente)
-            .unwrap()
-            .len(),
+        prueba.app.almacen.modos_vigentes_agentes().unwrap().len(),
         1
     );
     // El error no se pisa con «cortando…»: se queda, en rojo.
     let (texto, error) = mensaje_de_la_barra(&prueba);
-    assert!(texto.contains("NO se retiraron los permisos"), "{texto}");
+    assert!(texto.contains("NO se quitaron los modos"), "{texto}");
     assert!(texto.contains("disco lleno"), "{texto}");
     assert!(error, "en rojo: {texto}");
     // Aun así corta lo pendiente: el freno de emergencia intenta todo.
-    let cortar = prueba
-        .drenar()
-        .into_iter()
-        .find_map(|mensaje| match mensaje {
-            MensajeCliente::CortarAgentes { peticion_id } => Some(peticion_id),
-            _ => None,
-        })
-        .expect("también se manda cortar al servidor");
+    let enviados = prueba.drenar();
+    let cortar = corte_enviado(&enviados).expect("también se manda cortar al servidor");
+    assert_eq!(modos_cambiados(&enviados), 0);
     assert!(prueba.registro("agentes_cortados").is_empty());
     prueba.servidor(MensajeServidor::AgentesCortados {
         peticion_id: cortar,
@@ -1578,10 +1831,10 @@ fn x_con_la_base_rota_no_dice_que_retiro_los_permisos_y_lo_anota_como_error() {
     });
     // Ni la respuesta del servidor lo da por bueno.
     let (texto, error) = mensaje_de_la_barra(&prueba);
-    assert!(texto.contains("NO se retiraron los permisos"), "{texto}");
+    assert!(texto.contains("NO se quitaron los modos"), "{texto}");
     assert!(texto.contains("1 pendiente"), "{texto}");
     assert!(error, "{texto}");
-    assert!(!texto.contains("0 permisos retirados"), "{texto}");
+    assert!(!texto.starts_with("Cortado"), "{texto}");
     let entradas = prueba.registro("agentes_cortados");
     assert_eq!(entradas.len(), 1);
     assert_eq!(
@@ -1593,33 +1846,26 @@ fn x_con_la_base_rota_no_dice_que_retiro_los_permisos_y_lo_anota_como_error() {
     assert!(
         entradas[0]
             .detalle
-            .contains("no se pudieron retirar los permisos"),
+            .contains("no se pudieron quitar los modos"),
         "{}",
         entradas[0].detalle
     );
     assert!(entradas[0].detalle.contains("disco lleno"));
-    assert!(!entradas[0].detalle.contains("0 permisos retirados"));
-    let permiso = prueba
-        .app
-        .almacen
-        .obtener_permiso_agente(vigente)
-        .unwrap()
-        .unwrap();
-    assert!(!permiso.esta_retirado());
+    assert!(!prueba.modo(vigente).esta_quitado());
 }
 
 #[test]
 fn x_con_la_base_rota_y_sin_servidor_lo_dice_y_lo_anota_como_error() {
     let mut prueba = Prueba::nueva();
-    con_dos_permisos(&mut prueba);
-    romper_la_base_de_permisos(&prueba);
+    con_dos_modos(&mut prueba);
+    romper_la_base_de_modos(&prueba);
     prueba.evento(Evento::ServidorCaido);
     prueba.tecla(KeyCode::Char('n')); // «seguir sin sesiones»
     prueba.abrir_vista();
     prueba.drenar();
     prueba.tecla(KeyCode::Char('X'));
     let (texto, error) = mensaje_de_la_barra(&prueba);
-    assert!(texto.contains("NO se retiraron los permisos"), "{texto}");
+    assert!(texto.contains("NO se quitaron los modos"), "{texto}");
     assert!(error, "{texto}");
     assert!(!texto.starts_with("Cortado"), "{texto}");
     let entradas = prueba.registro("agentes_cortados");
@@ -1635,25 +1881,18 @@ fn x_con_la_base_rota_y_sin_servidor_lo_dice_y_lo_anota_como_error() {
 fn x_con_la_base_rota_y_un_error_del_servidor_o_una_caida_lo_anota_como_error() {
     // Un error del servidor al cortar.
     let mut prueba = Prueba::nueva();
-    con_dos_permisos(&mut prueba);
-    romper_la_base_de_permisos(&prueba);
+    con_dos_modos(&mut prueba);
+    romper_la_base_de_modos(&prueba);
     prueba.abrir_vista();
     prueba.drenar();
     prueba.tecla(KeyCode::Char('X'));
-    let id = prueba
-        .drenar()
-        .into_iter()
-        .find_map(|mensaje| match mensaje {
-            MensajeCliente::CortarAgentes { peticion_id } => Some(peticion_id),
-            _ => None,
-        })
-        .unwrap();
+    let id = corte_enviado(&prueba.drenar()).unwrap();
     prueba.servidor(MensajeServidor::Error {
         mensaje: "no se pudo cortar".to_string(),
         peticion_id: Some(id),
     });
     let (texto, error) = mensaje_de_la_barra(&prueba);
-    assert!(texto.contains("NO se retiraron los permisos"), "{texto}");
+    assert!(texto.contains("NO se quitaron los modos"), "{texto}");
     assert!(error);
     let entradas = prueba.registro("agentes_cortados");
     assert_eq!(entradas.len(), 1);
@@ -1662,12 +1901,11 @@ fn x_con_la_base_rota_y_un_error_del_servidor_o_una_caida_lo_anota_como_error() 
         magi::modelo::ResultadoRegistro::Error
     );
     assert!(entradas[0].detalle.contains("disco lleno"));
-    assert!(!entradas[0].detalle.contains(" 0 permisos retirados"));
 
     // El servidor cae con el corte en vuelo.
     let mut prueba = Prueba::nueva();
-    con_dos_permisos(&mut prueba);
-    romper_la_base_de_permisos(&prueba);
+    con_dos_modos(&mut prueba);
+    romper_la_base_de_modos(&prueba);
     prueba.abrir_vista();
     prueba.tecla(KeyCode::Char('X'));
     prueba.evento(Evento::ServidorCaido);
@@ -1680,235 +1918,83 @@ fn x_con_la_base_rota_y_un_error_del_servidor_o_una_caida_lo_anota_como_error() 
     assert!(entradas[0].detalle.contains("disco lleno"));
 }
 
-// ----------------- la clave que se enseña una sola vez no se pierde con la caída
+// ------------------------------------------------------------- conectados
 
 #[test]
-fn la_clave_recien_hecha_sobrevive_a_la_caida_del_servidor() {
+fn conectados_enseña_nombre_cliente_desde_cuando_y_ultima_llamada() {
+    let mut prueba = Prueba::con_tamano(120, 30);
+    prueba.sembrar_clave();
+    prueba.servidor(MensajeServidor::AgentesConectados {
+        lista: vec![
+            conectado(2, "claude-code", ClientePuerta::Mcp, 600, Some(5)),
+            conectado(3, "cli", ClientePuerta::Cli, 30, None),
+        ],
+    });
+    assert_eq!(prueba.app.agentes.conectados.len(), 2);
+    prueba.abrir_vista();
+    let texto = prueba.texto();
+    for esperado in [
+        "CONECTADOS · 2",
+        "claude-code",
+        "mcp",
+        "desde ",
+        "hace 5 s",
+        "sin llamadas",
+    ] {
+        assert!(texto.contains(esperado), "falta «{esperado}»:\n{texto}");
+    }
+    // La lista nueva sustituye a la anterior (lista completa, T27).
+    prueba.servidor(MensajeServidor::AgentesConectados {
+        lista: vec![conectado(3, "cli", ClientePuerta::Cli, 30, Some(1))],
+    });
+    let texto = prueba.texto();
+    assert!(texto.contains("CONECTADOS · 1"), "{texto}");
+    assert!(!texto.contains("claude-code"), "{texto}");
+    // Una `Bienvenida` nueva la vacía hasta que llegue la suya.
+    prueba.servidor(bienvenida(Vec::new(), Vec::new()));
+    assert!(prueba.app.agentes.conectados.is_empty());
+    assert!(prueba.texto().contains("ningún agente conectado"));
+}
+
+#[test]
+fn conectados_sin_clave_dice_que_c_configura_un_agente() {
     let mut prueba = Prueba::nueva();
     prueba.abrir_vista();
-    prueba.tecla(KeyCode::Char('n'));
-    prueba.escribir("claude");
-    prueba.tecla(KeyCode::Enter);
-    let clave = clave_en(&prueba.texto()).expect("la clave a la vista");
-    // El servidor cae con la clave en pantalla: arriba, SERVIDOR CAÍDO; la
-    // clave (que no se puede volver a ver) queda debajo.
-    prueba.evento(Evento::ServidorCaido);
-    let texto = prueba.texto();
-    assert!(texto.contains("SERVIDOR CAÍDO"), "{texto}");
+    prueba.ir_al_bloque(BloqueAgentes::Conectados);
     assert!(
-        matches!(prueba.app.dialogo, Some(Dialogo::ServidorCaido { .. })),
-        "arriba, SERVIDOR CAÍDO"
+        prueba.texto().contains("Sin clave: pulsa c"),
+        "{}",
+        prueba.texto()
     );
-    // `Esc` lo deja de vuelta: la clave sigue ahí, entera.
+    prueba.tecla(KeyCode::Char('c'));
     prueba.tecla(KeyCode::Esc);
-    let texto = prueba.texto();
-    assert_eq!(
-        clave_en(&texto).as_deref(),
-        Some(clave.as_str()),
-        "la clave se perdió con la caída:\n{texto}"
-    );
-    assert!(matches!(prueba.app.dialogo, Some(Dialogo::Agentes(_))));
-    // Y al cerrarla ya no vuelve.
-    prueba.tecla(KeyCode::Esc);
-    assert!(prueba.app.dialogo.is_none());
-    assert!(clave_en(&prueba.texto()).is_none());
+    assert!(!prueba.texto().contains("Sin clave"), "{}", prueba.texto());
 }
 
 #[test]
-fn la_clave_rehecha_sobrevive_a_la_caida_del_servidor() {
-    let mut prueba = Prueba::nueva();
-    prueba.sembrar_agente("claude", "");
+fn lo_hecho_por_la_via_libre_sale_marcado_en_la_actividad() {
+    let mut prueba = Prueba::con_tamano(120, 30);
+    let mut libre = actividad(
+        1,
+        ahora_epoca(),
+        "claude",
+        "web-01",
+        "ejecutar",
+        "systemctl status nginx",
+        EstadoPeticion::Hecha,
+        "0",
+    );
+    libre.libre = true;
+    prueba.servidor(MensajeServidor::ActividadAgentes { lista: vec![libre] });
     prueba.abrir_vista();
-    prueba.tecla(KeyCode::Tab);
-    prueba.tecla(KeyCode::Char('R'));
-    prueba.tecla(KeyCode::Enter);
-    let clave = clave_en(&prueba.texto()).expect("la clave rehecha a la vista");
-    prueba.evento(Evento::ServidorCaido);
-    assert!(prueba.texto().contains("SERVIDOR CAÍDO"));
-    // `n` (seguir sin sesiones) también deja la clave de vuelta.
-    prueba.tecla(KeyCode::Char('n'));
-    let texto = prueba.texto();
-    assert_eq!(
-        clave_en(&texto).as_deref(),
-        Some(clave.as_str()),
-        "la clave se perdió al seguir sin sesiones:\n{texto}"
-    );
+    let fila = prueba
+        .texto()
+        .lines()
+        .find(|linea| linea.contains("systemctl status nginx"))
+        .map(str::to_string)
+        .expect("la fila");
+    assert!(fila.contains("libre"), "{fila}");
 }
-
-// ------------------------------------------- rehacer la clave y retirar ficha
-
-#[test]
-fn r_mayuscula_pide_confirmacion_y_rehace_la_clave_que_se_enseña_una_vez() {
-    let mut prueba = Prueba::nueva();
-    let (agente, clave_vieja) = prueba.sembrar_agente("claude", "");
-    let hash_viejo = claves::hash_de(&clave_vieja);
-    prueba.abrir_vista();
-    prueba.tecla(KeyCode::Tab);
-    prueba.tecla(KeyCode::Char('R'));
-    let texto = prueba.texto();
-    assert!(
-        texto.contains("REHACER LA CLAVE") && texto.contains("«claude»"),
-        "{texto}"
-    );
-    assert!(
-        prueba
-            .app
-            .almacen
-            .obtener_agente(agente)
-            .unwrap()
-            .unwrap()
-            .clave_hash
-            == hash_viejo,
-        "no cambia nada hasta confirmar"
-    );
-    // Cancelar no cambia nada.
-    prueba.tecla(KeyCode::Char('n'));
-    assert_eq!(
-        prueba
-            .app
-            .almacen
-            .obtener_agente(agente)
-            .unwrap()
-            .unwrap()
-            .clave_hash,
-        hash_viejo
-    );
-    assert!(prueba.registro("agente_clave_cambiada").is_empty());
-    // Confirmar la rehace.
-    prueba.tecla(KeyCode::Char('R'));
-    prueba.tecla(KeyCode::Char('s'));
-    let texto = prueba.texto();
-    let clave_nueva =
-        clave_en(&texto).unwrap_or_else(|| panic!("clave nueva a la vista:\n{texto}"));
-    assert_ne!(clave_nueva, clave_vieja);
-    assert!(texto.contains("la anterior ya no vale"), "{texto}");
-    let ficha = prueba.app.almacen.obtener_agente(agente).unwrap().unwrap();
-    assert_ne!(
-        ficha.clave_hash, hash_viejo,
-        "la anterior deja de valer al momento"
-    );
-    assert_eq!(ficha.clave_hash, claves::hash_de(&clave_nueva));
-    assert_eq!(ficha.clave_prefijo, clave_nueva[..12]);
-    assert!(prueba.en_disco(&clave_nueva).is_empty());
-    let entradas = prueba.registro("agente_clave_cambiada");
-    assert_eq!(entradas.len(), 1);
-    assert!(entradas[0].detalle.contains("claude"));
-    assert!(!entradas[0].detalle.contains(&clave_nueva[12..]));
-    prueba.tecla(KeyCode::Esc);
-    assert!(clave_en(&prueba.texto()).is_none());
-}
-
-#[test]
-fn d_mayuscula_pide_confirmacion_y_retira_la_ficha_con_sus_permisos() {
-    let mut prueba = Prueba::nueva();
-    let (agente, vigente, _) = con_dos_permisos(&mut prueba);
-    prueba.abrir_vista();
-    prueba.tecla(KeyCode::Tab);
-    prueba.tecla(KeyCode::Char('D'));
-    let texto = prueba.texto();
-    assert!(
-        texto.contains("RETIRAR LA FICHA") && texto.contains("«claude»"),
-        "{texto}"
-    );
-    assert!(!prueba
-        .app
-        .almacen
-        .obtener_agente(agente)
-        .unwrap()
-        .unwrap()
-        .esta_retirada());
-    prueba.tecla(KeyCode::Esc);
-    assert!(!prueba
-        .app
-        .almacen
-        .obtener_agente(agente)
-        .unwrap()
-        .unwrap()
-        .esta_retirada());
-    assert!(prueba.registro("agente_retirado").is_empty());
-    prueba.tecla(KeyCode::Char('D'));
-    prueba.tecla(KeyCode::Char('s'));
-    assert!(prueba
-        .app
-        .almacen
-        .obtener_agente(agente)
-        .unwrap()
-        .unwrap()
-        .esta_retirada());
-    assert!(prueba
-        .app
-        .almacen
-        .obtener_permiso_agente(vigente)
-        .unwrap()
-        .unwrap()
-        .esta_retirado());
-    let entradas = prueba.registro("agente_retirado");
-    assert_eq!(entradas.len(), 1);
-    assert!(entradas[0].detalle.contains("claude"));
-    let texto = prueba.texto();
-    assert!(texto.contains("AGENTES · 0 · 1 retirada"), "{texto}");
-    // R y D sin ningún agente activo no hacen nada.
-    prueba.tecla(KeyCode::Char('R'));
-    assert!(prueba.app.dialogo.is_none());
-}
-
-#[test]
-fn la_confirmacion_lleva_fijado_el_agente_aunque_cambie_la_eleccion() {
-    let mut prueba = Prueba::nueva();
-    let (primero, _) = prueba.sembrar_agente("claude", "");
-    let (segundo, _) = prueba.sembrar_agente("opencode", "");
-    prueba.abrir_vista();
-    prueba.tecla(KeyCode::Tab);
-    prueba.tecla(KeyCode::Char('D'));
-    // Mientras se pregunta por «claude», la lista llega con otra elección: la
-    // acción sigue siendo la de «claude».
-    prueba.app.agentes.cursor_fichas.id = Some(segundo);
-    prueba.tecla(KeyCode::Char('s'));
-    assert!(prueba
-        .app
-        .almacen
-        .obtener_agente(primero)
-        .unwrap()
-        .unwrap()
-        .esta_retirada());
-    assert!(!prueba
-        .app
-        .almacen
-        .obtener_agente(segundo)
-        .unwrap()
-        .unwrap()
-        .esta_retirada());
-}
-
-#[test]
-fn con_el_tiempo_la_vista_relee_el_almacen_por_si_otro_proceso_corta() {
-    let mut prueba = Prueba::nueva();
-    let (agente, _) = prueba.sembrar_agente("claude", "");
-    magi::almacen::agentes::dar_permiso(
-        prueba.app.almacen.conexion(),
-        agente,
-        NivelAgente::Mirar,
-        false,
-        &[DestinoPermiso::Host(prueba.sembrado.web01)],
-        8,
-        &fecha(0),
-    )
-    .unwrap();
-    prueba.abrir_vista();
-    assert!(prueba.texto().contains("1 permiso"), "{}", prueba.texto());
-    // `magi agentes cortar`, desde otro proceso, retira los permisos.
-    let otro = magi::almacen::abrir(&prueba.entorno.rutas.base_datos()).unwrap();
-    assert_eq!(otro.cortar_permisos_agentes().unwrap(), 1);
-    assert!(
-        prueba.texto().contains("1 permiso"),
-        "aún no se ha enterado"
-    );
-    prueba.evento(Evento::Tick);
-    let texto = prueba.texto();
-    assert!(texto.contains("sin permisos"), "{texto}");
-    assert!(!texto.contains("1 permiso"), "{texto}");
-}
-
 // ------------------------------------------------- lo que vio el agente
 
 fn con_actividad(prueba: &mut Prueba) -> u64 {
@@ -2128,6 +2214,15 @@ fn nada_de_lo_que_llega_del_servidor_manda_secuencias_a_la_terminal() {
         "rm -rf /\u{1b}]52;c;AAAA\u{7} \u{202e}atad",
     );
     prueba.servidor(MensajeServidor::PeticionesAgente { lista: vec![mala] });
+    prueba.servidor(MensajeServidor::AgentesConectados {
+        lista: vec![conectado(
+            1,
+            "cla\u{1b}[2Jude\u{202e}",
+            ClientePuerta::Mcp,
+            10,
+            Some(1),
+        )],
+    });
     prueba.servidor(MensajeServidor::ActividadAgentes {
         lista: vec![actividad(
             1,
@@ -2204,6 +2299,11 @@ fn una_lista_enorme_se_acota_y_la_vista_sigue_funcionando() {
         lista: actividad_enorme,
     });
     assert!(prueba.app.agentes.actividad.len() <= 1000);
+    let conectados: Vec<InfoAgenteConectado> = (0..5000)
+        .map(|n| conectado(n, "claude", ClientePuerta::Mcp, 10, None))
+        .collect();
+    prueba.servidor(MensajeServidor::AgentesConectados { lista: conectados });
+    assert!(prueba.app.agentes.conectados.len() <= 256);
     prueba.abrir_vista();
     for _ in 0..3 {
         prueba.tecla(KeyCode::Tab);
@@ -2236,7 +2336,12 @@ fn textos_enormes_del_servidor_se_acotan() {
 #[test]
 fn por_debajo_de_80_columnas_se_ve_un_bloque_cada_vez_y_tab_cambia() {
     let mut prueba = Prueba::con_tamano(60, 20);
-    prueba.sembrar_agente("claude", "");
+    prueba.sembrar_clave();
+    prueba.dar(
+        ModoAgente::Mirar,
+        &[DestinoModo::Host(prueba.sembrado.web01)],
+        8 * 60,
+    );
     prueba.servidor(MensajeServidor::PeticionesAgente {
         lista: vec![peticion(1, "claude", "web-01", "ejecutar", "df -h")],
     });
@@ -2247,7 +2352,7 @@ fn por_debajo_de_80_columnas_se_ve_un_bloque_cada_vez_y_tab_cambia() {
         "{texto}"
     );
     assert!(
-        !texto.contains("ACTIVIDAD") && !texto.contains("AGENTES · "),
+        !texto.contains("ACTIVIDAD") && !texto.contains("MODOS · "),
         "{texto}"
     );
     assert!(
@@ -2257,33 +2362,33 @@ fn por_debajo_de_80_columnas_se_ve_un_bloque_cada_vez_y_tab_cambia() {
     prueba.tecla(KeyCode::Tab);
     let texto = prueba.texto();
     assert!(
-        texto.contains("AGENTES · 1") && !texto.contains("PETICIONES"),
+        texto.contains("MODOS · 1") && !texto.contains("PETICIONES"),
         "{texto}"
     );
+    assert!(texto.contains("⇥ 2/4"), "{texto}");
     assert!(
         prueba.barra().contains("⚠ 1"),
         "la barra sigue: {}",
         prueba.barra()
     );
     prueba.tecla(KeyCode::Tab);
-    assert!(prueba.texto().contains("PERMISOS DE claude"));
+    assert!(prueba.texto().contains("CONECTADOS"));
     prueba.tecla(KeyCode::Tab);
     assert!(prueba.texto().contains("ACTIVIDAD"));
 }
 
 #[test]
-fn a_80_columnas_o_mas_se_ven_los_tres_bloques_a_la_vez() {
+fn a_80_columnas_o_mas_se_ven_los_cuatro_bloques_a_la_vez() {
     for (cols, filas) in [(80, 24), (200, 60), (80, 12)] {
         let mut prueba = Prueba::con_tamano(cols, filas);
-        prueba.sembrar_agente("claude", "");
+        prueba.dar(
+            ModoAgente::Mirar,
+            &[DestinoModo::Host(prueba.sembrado.web01)],
+            8 * 60,
+        );
         prueba.abrir_vista();
         let texto = prueba.texto();
-        for esperado in [
-            "PETICIONES",
-            "AGENTES · 1",
-            "PERMISOS DE claude",
-            "ACTIVIDAD",
-        ] {
+        for esperado in ["PETICIONES", "MODOS · 1", "CONECTADOS", "ACTIVIDAD"] {
             assert!(
                 texto.contains(esperado),
                 "{cols}×{filas} sin «{esperado}»:\n{texto}"
@@ -2295,12 +2400,19 @@ fn a_80_columnas_o_mas_se_ven_los_tres_bloques_a_la_vez() {
 #[test]
 fn la_vista_y_sus_dialogos_aguantan_cualquier_tamano_sin_panico() {
     let mut prueba = Prueba::con_tamano(80, 24);
-    prueba.sembrar_agente("claude", "una nota");
+    prueba.dar(
+        ModoAgente::ConAprobacion,
+        &[DestinoModo::Host(prueba.sembrado.web01)],
+        8 * 60,
+    );
     prueba.servidor(MensajeServidor::PeticionesAgente {
         lista: vec![peticion(1, "claude", "web-01", "ejecutar", "df -h")],
     });
+    prueba.servidor(MensajeServidor::AgentesConectados {
+        lista: vec![conectado(1, "claude", ClientePuerta::Mcp, 60, Some(5))],
+    });
     prueba.abrir_vista();
-    for (cols, filas) in [
+    let tamanos = [
         (40, 12),
         (30, 10),
         (20, 5),
@@ -2308,58 +2420,55 @@ fn la_vista_y_sus_dialogos_aguantan_cualquier_tamano_sin_panico() {
         (60, 14),
         (10, 3),
         (80, 24),
-    ] {
+    ];
+    for (cols, filas) in tamanos {
         prueba.redimensionar(cols, filas);
     }
-    prueba.tecla(KeyCode::Char('p'));
-    for (cols, filas) in [(40, 12), (30, 10), (20, 5), (200, 60), (80, 24)] {
-        prueba.redimensionar(cols, filas);
+    for tecla in ['m', 'c'] {
+        prueba.tecla(KeyCode::Char(tecla));
+        assert!(prueba.app.dialogo.is_some());
+        for (cols, filas) in tamanos {
+            prueba.redimensionar(cols, filas);
+        }
+        prueba.tecla(KeyCode::Esc);
+        assert!(prueba.app.dialogo.is_none());
     }
-    prueba.tecla(KeyCode::Esc);
-    prueba.tecla(KeyCode::Char('n'));
-    for (cols, filas) in [(40, 12), (30, 10), (20, 5), (80, 24)] {
-        prueba.redimensionar(cols, filas);
-    }
-    prueba.escribir("otro");
-    prueba.tecla(KeyCode::Enter);
-    for (cols, filas) in [(40, 12), (30, 10), (20, 5), (80, 24)] {
-        prueba.redimensionar(cols, filas);
-    }
-    assert!(clave_en(&prueba.texto()).is_some());
 }
 
 #[test]
-fn en_ascii_la_vista_no_pinta_ningun_glifo_fuera_de_ascii() {
-    let entorno = entorno();
-    {
-        magi::almacen::abrir(&entorno.rutas.base_datos()).expect("almacén");
-    }
-    let almacen = magi::almacen::abrir(&entorno.rutas.base_datos()).expect("almacén");
+fn en_ascii_la_vista_y_sus_dialogos_no_pintan_ningun_glifo_fuera_de_ascii() {
     let mut tema = Tema::respaldo();
     tema.ascii = true;
     tema.glifos = magi::tema::Glifos::ascii();
-    let (mut app, _enviados) =
-        App::de_prueba(entorno.rutas.clone(), entorno.config.clone(), tema, almacen).unwrap();
-    app.agentes.generador = generar_de_prueba;
-    let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
-    app.iniciar_pintado(&mut terminal).unwrap();
-    let mut prueba = Prueba {
-        app,
-        terminal,
-        enviados: tokio::sync::mpsc::unbounded_channel().1,
-        sembrado: Sembrado {
-            web01: 0,
-            web02: 0,
-            db01: 0,
-            escritorio: 0,
-            produccion: 0,
-        },
-        entorno,
-    };
-    prueba.sembrar_agente("claude", "nota");
+    let mut prueba = Prueba::con_tema(100, 30, tema);
+    prueba.sembrar_clave();
+    prueba.dar(
+        ModoAgente::ConAprobacion,
+        &[DestinoModo::Host(prueba.sembrado.web01)],
+        8 * 60,
+    );
+    prueba.dar(
+        ModoAgente::Libre,
+        &[DestinoModo::Grupo(prueba.sembrado.produccion)],
+        60,
+    );
     prueba.servidor(MensajeServidor::PeticionesAgente {
         lista: vec![peticion(1, "claude", "web-01", "ejecutar", "df -h")],
     });
+    prueba.servidor(MensajeServidor::AgentesConectados {
+        lista: vec![conectado(1, "claude", ClientePuerta::Mcp, 60, Some(5))],
+    });
+    let mut libre = actividad(
+        3,
+        ahora_epoca(),
+        "claude",
+        "web-01",
+        "ejecutar",
+        "y",
+        EstadoPeticion::EnCurso,
+        "",
+    );
+    libre.libre = true;
     prueba.servidor(MensajeServidor::ActividadAgentes {
         lista: vec![
             actividad(
@@ -2382,28 +2491,22 @@ fn en_ascii_la_vista_no_pinta_ningun_glifo_fuera_de_ascii() {
                 EstadoPeticion::Denegada,
                 "sensible",
             ),
-            actividad(
-                3,
-                ahora_epoca(),
-                "claude",
-                "web-01",
-                "ejecutar",
-                "y",
-                EstadoPeticion::EnCurso,
-                "",
-            ),
+            libre,
         ],
     });
     prueba.abrir_vista();
-    let texto = prueba.texto();
     // Solo letras (con o sin tilde) y ASCII: ningún glifo Unicode.
     let solo_ascii = |texto: &str| texto.chars().all(|c| c.is_ascii() || c.is_alphabetic());
+    let texto = prueba.texto();
     assert!(solo_ascii(&texto), "glifos fuera de ASCII:\n{texto}");
     assert!(texto.contains("! 1 petición de agentes"), "{texto}");
-    prueba.tecla(KeyCode::Char('n'));
-    prueba.escribir("otro");
-    prueba.tecla(KeyCode::Enter);
-    assert!(solo_ascii(&prueba.texto()), "{}", prueba.texto());
+    // La vía libre se dice con su palabra, no solo con el color.
+    assert!(texto.contains("libre"), "{texto}");
+    for tecla in ['m', 'c'] {
+        prueba.tecla(KeyCode::Char(tecla));
+        assert!(solo_ascii(&prueba.texto()), "{}", prueba.texto());
+        prueba.tecla(KeyCode::Esc);
+    }
 }
 
 // --------------------------------------------------- el resto de las teclas
@@ -2411,7 +2514,7 @@ fn en_ascii_la_vista_no_pinta_ningun_glifo_fuera_de_ascii() {
 #[test]
 fn ninguna_tecla_de_la_vista_manda_nada_que_cambie_un_host() {
     let mut prueba = Prueba::nueva();
-    con_dos_permisos(&mut prueba);
+    con_dos_modos(&mut prueba);
     prueba.servidor(MensajeServidor::PeticionesAgente {
         lista: vec![peticion(1, "claude", "web-01", "ejecutar", "reboot")],
     });
@@ -2430,11 +2533,11 @@ fn ninguna_tecla_de_la_vista_manda_nada_que_cambie_un_host() {
         KeyCode::End,
         KeyCode::Enter,
     ]);
-    for bloque in 0..4 {
+    for _ in BloqueAgentes::TODOS {
         for tecla in &teclas {
-            // `q` y `Esc` salen de la vista; `S` no existe aquí pero en otras
-            // vistas apaga el servidor: aquí no debe hacer nada.
-            if matches!(tecla, KeyCode::Char('q' | 'X' | 'D' | 'R')) {
+            // `q` sale de la vista; `X` corta y `R` rehace la clave (tienen sus
+            // pruebas).
+            if matches!(tecla, KeyCode::Char('q' | 'X' | 'R')) {
                 continue;
             }
             prueba.app.agentes.filtrando = false;
@@ -2452,7 +2555,6 @@ fn ninguna_tecla_de_la_vista_manda_nada_que_cambie_un_host() {
                 prueba.tecla(KeyCode::Esc);
             }
         }
-        let _ = bloque;
         prueba.tecla(KeyCode::Tab);
     }
     for mensaje in prueba.drenar() {
@@ -2462,6 +2564,7 @@ fn ninguna_tecla_de_la_vista_manda_nada_que_cambie_un_host() {
                 MensajeCliente::PedirDetallePeticion { .. }
                     | MensajeCliente::PedirSalidaAgente { .. }
                     | MensajeCliente::Desadjuntar { .. }
+                    | MensajeCliente::ModosCambiados
             ),
             "una tecla de la vista mandó {mensaje:?}"
         );
@@ -2469,7 +2572,7 @@ fn ninguna_tecla_de_la_vista_manda_nada_que_cambie_un_host() {
 }
 
 #[test]
-fn ctrl_k_no_aprueba_nada_en_la_vista() {
+fn ctrl_k_no_aprueba_nada_en_la_vista_ni_en_el_dialogo_de_modo() {
     let mut prueba = Prueba::nueva();
     prueba.servidor(MensajeServidor::PeticionesAgente {
         lista: vec![peticion(1, "claude", "web-01", "ejecutar", "reboot")],
@@ -2479,6 +2582,17 @@ fn ctrl_k_no_aprueba_nada_en_la_vista() {
     prueba.tecla_con(KeyCode::Char('k'), KeyModifiers::CONTROL);
     assert!(prueba.drenar().is_empty());
     assert!(prueba.app.dialogo.is_none());
+    abrir_modo(&mut prueba);
+    prueba.escribir("db-01");
+    prueba.tecla(KeyCode::Char(' '));
+    prueba.tecla_con(KeyCode::Char('k'), KeyModifiers::CONTROL);
+    assert!(prueba.drenar().is_empty());
+    assert!(prueba
+        .app
+        .almacen
+        .listar_modos_agentes()
+        .unwrap()
+        .is_empty());
 }
 
 #[test]
@@ -2487,7 +2601,14 @@ fn la_ayuda_de_la_vista_lista_sus_teclas() {
     prueba.abrir_vista();
     prueba.tecla(KeyCode::Char('?'));
     let texto = prueba.texto();
-    for esperado in ["AYUDA · AGENTES", "dar un permiso", "cortarlo todo", "F11"] {
+    for esperado in [
+        "AYUDA · AGENTES",
+        "dar un modo",
+        "configurar un agente",
+        "rehacer la clave",
+        "cortarlo todo",
+        "F11",
+    ] {
         assert!(texto.contains(esperado), "falta «{esperado}»:\n{texto}");
     }
 }
@@ -2496,8 +2617,8 @@ fn la_ayuda_de_la_vista_lista_sus_teclas() {
 fn los_dialogos_de_la_vista_no_pisan_una_pregunta_del_servidor() {
     let mut prueba = Prueba::nueva();
     prueba.abrir_vista();
-    prueba.tecla(KeyCode::Char('n'));
-    prueba.escribir("claude");
+    abrir_modo(&mut prueba);
+    prueba.escribir("db");
     // Llega una pregunta del servidor con el diálogo abierto: se apila encima.
     prueba.servidor(MensajeServidor::HuellaDesconocida {
         sesion_id: 1,
@@ -2512,11 +2633,11 @@ fn los_dialogos_de_la_vista_no_pisan_una_pregunta_del_servidor() {
     prueba.tecla(KeyCode::Char('n'));
     // El formulario sigue donde estaba, con lo escrito.
     assert!(
-        prueba.texto().contains("NUEVO AGENTE"),
+        prueba.texto().contains("MODO PARA AGENTES"),
         "{}",
         prueba.texto()
     );
-    assert!(prueba.texto().contains("claude"));
+    assert!(prueba.texto().contains("[ db"), "{}", prueba.texto());
 }
 
 /// Regresión (revisión de cierre, cliente[0]): la guarda de teclas que arma un

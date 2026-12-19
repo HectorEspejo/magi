@@ -95,6 +95,18 @@
 //!    son UTF-8) solo se devuelve el tamaño y los metadatos (`binario: true`,
 //!    `bytes_devueltos: 0`, sin contenido): el checklist dice «de un binario,
 //!    solo el tamaño», y un agente no puede paginar un binario.
+//!
+//! # Un sensible en *con aprobación* (Fase 18b, §7.3)
+//!
+//! Si la ruta PEDIDA es sensible, la lectura espera la aprobación de la persona
+//! (pasa por el ciclo de vida de las peticiones): [`preparar_lectura`] mira en
+//! el host, sin abrir el fichero, que existe y es regular, y fija su ruta real;
+//! el diálogo dice la ruta y que lo leído sale hacia el proveedor del modelo.
+//! Aprobada, [`ejecutar_lectura_aprobada`] la lee con los sensibles permitidos,
+//! solo si la ruta real sigue siendo la que vio la persona, y lo leído pasa por
+//! el tapado como siempre. Si la pedida no parece sensible y la real sí, no se
+//! convierte en pendiente: se deniega con `fichero_sensible` y el agente puede
+//! pedir esa ruta (en *mirar*, no se lee).
 
 use std::collections::{BinaryHeap, HashMap};
 use std::future::Future;
@@ -113,19 +125,23 @@ use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
 use tokio::time::{timeout, timeout_at, Instant};
 
 use crate::agentes::herramientas::{ErrorPuerta, PeticionRemota, RespuestaHerramienta};
+use crate::agentes::peticiones::NecesidadSudo;
 use crate::agentes::protocolo::CodigoError;
 use crate::agentes::rutas as rutas_agentes;
 use crate::agentes::salida::{
     salida_para_agente, salida_para_agente_con_contexto, salida_para_agente_con_extras, Origen,
     CONTEXTO_ANTES_BYTES, CONTEXTO_DESPUES_BYTES,
 };
+use crate::almacen::agentes::ModoAgente;
 
 use crate::conexion::cliente::Cliente;
 
+use super::puerta_acciones::{PeticionPreparada, PlanLectura, PlanPeticion, Solicitud};
 use super::puerta_herramientas::{
     clasificar_error_conexion, clasificar_error_remoto, fallo_reciente, largo_json, olvidar_fallo,
     recordar_fallo, Estado, Resultado, MENSAJE_INALCANZABLE, PRESUPUESTO_JSON,
 };
+use super::puerta_servicio::detalle_base;
 use super::sftp::{self, MapaNombres, ModoSftp, Renombrador};
 
 // ------------------------------------------------------------------ límites
@@ -165,7 +181,18 @@ const TROZO_LECTURA: usize = 128 * 1024;
 const MENSAJE_PLAZO: &str =
     "El host tardó demasiado en responder a esa operación. Prueba con algo más acotado o más tarde.";
 const MENSAJE_SIN_SFTP: &str = "Ese host no ofrece SFTP, así que no se puede listar ni leer por aquí. Usa la herramienta ejecutar con una orden de lectura.";
-const MENSAJE_SENSIBLE: &str = "Esa ruta, o el fichero al que apunta, es sensible (claves, secretos, .env…) y tu permiso no incluye «sensibles». Pide a la persona que te dé ese permiso o que te pase ella el dato.";
+/// Una lectura cuya ruta real es sensible, en *mirar* (la pedida no lo parecía:
+/// la evaluación ya rechaza la pedida sensible con el mismo código).
+const MENSAJE_SENSIBLE_MIRAR: &str = "Esa ruta, o el fichero al que apunta, es sensible (claves, secretos, .env…): en el modo «mirar» no se leen ficheros sensibles. Pide a la persona el modo «con aprobación» para este host, o que te pase ella el dato.";
+/// Una lectura sin aprobación cuya ruta real es sensible, en *con aprobación*:
+/// solo se aprueba lo que se pide por su ruta (Fase 18b, decisión de §7.3).
+const MENSAJE_SENSIBLE_REAL: &str = "Esa ruta apunta a un fichero sensible (claves, secretos, .env…). La ruta real es sensible: pide esa ruta y la persona lo aprobará.";
+/// La ruta real de una lectura aprobada ya no es la que vio la persona.
+const MENSAJE_LECTURA_CAMBIADA: &str = "Esa ruta apunta ahora a otro fichero que el que vio la persona al aprobarla: MAGI no leyó nada. Vuelve a pedirla.";
+/// Lo que el diálogo de aprobación de una lectura sensible le recuerda a la
+/// persona (§7.3).
+const AVISO_LECTURA_SENSIBLE: &str =
+    "fichero sensible: lo leído sale hacia el proveedor del modelo";
 const MENSAJE_NO_ES_DIRECTORIO: &str =
     "Esa ruta no es un directorio. Si es un fichero, léelo con leer_fichero.";
 const MENSAJE_ES_DIRECTORIO: &str =
@@ -1208,31 +1235,123 @@ async fn leer_bytes_fichero(
     resultado
 }
 
-/// Prepara la lectura de un sensible en *con aprobación* (Fase 18b, §7.3): el
-/// detalle dice la ruta y que lo leído sale hacia el proveedor del modelo.
-///
-/// CONTRATO-S1-PETICIONES: esqueleto.
-#[expect(unused_variables, reason = "CONTRATO-S1-PETICIONES")]
+/// Lo que se dice al agente cuando la ruta REAL de una lectura resulta sensible
+/// y la petición no puede leer sensibles (§7.3): en *mirar* no se leen; en *con
+/// aprobación*, la persona aprueba la lectura si el agente pide esa ruta (lo que
+/// se aprueba es lo que se ve: la ruta pedida).
+fn mensaje_sensible(modo: ModoAgente) -> &'static str {
+    match modo {
+        ModoAgente::Mirar => MENSAJE_SENSIBLE_MIRAR,
+        ModoAgente::ConAprobacion | ModoAgente::Libre => MENSAJE_SENSIBLE_REAL,
+    }
+}
+
+/// La cabecera del diálogo de una lectura sensible: el aviso de que lo leído sale
+/// hacia el proveedor del modelo, el tamaño, el tramo si no empieza en el
+/// principio y a dónde apunta un enlace. Ejemplo: `fichero sensible: lo leído
+/// sale hacia el proveedor del modelo · 512 B · enlace a /srv/app/.env.real`.
+fn cabecera_de_lectura(tamano: u64, desde: u64, enlace_a: Option<&str>) -> String {
+    let mut partes = vec![AVISO_LECTURA_SENSIBLE.to_string(), format!("{tamano} B")];
+    if desde > 0 {
+        partes.push(format!("desde el byte {desde}"));
+    }
+    if let Some(destino) = enlace_a {
+        partes.push(format!("enlace a {destino}"));
+    }
+    partes.join(" · ")
+}
+
+/// Prepara la lectura de un sensible en *con aprobación* (Fase 18b, §7.3), antes
+/// de dejarla pendiente: mira en el host, sin abrir el fichero, que la ruta
+/// existe y es un fichero regular, y fija su ruta real (T33: si al leer ya es
+/// otra, no se lee). El detalle dice la ruta y que lo leído sale hacia el
+/// proveedor del modelo; lo leído pasará, como siempre, por el tapado.
 pub(super) async fn preparar_lectura(
     estado: &Estado,
     peticion: &PeticionRemota,
-    solicitud: &super::puerta_acciones::Solicitud,
-) -> Result<super::puerta_acciones::PeticionPreparada, ErrorPuerta> {
-    todo!("CONTRATO-S1-PETICIONES: puerta_sftp::preparar_lectura")
+    solicitud: &Solicitud,
+) -> Result<PeticionPreparada, ErrorPuerta> {
+    let Solicitud::Leer {
+        ruta,
+        desde,
+        tope_kib,
+    } = solicitud
+    else {
+        return Err(invalida("Petición no válida."));
+    };
+    let contexto = Contexto::abrir(estado, peticion).await?;
+    let absoluta = contexto.ruta_absoluta(ruta).await?;
+    let real = contexto
+        .fase(
+            PLAZO_METADATOS,
+            contexto.sesion.canonicalize(absoluta.clone()),
+        )
+        .await?;
+    let atributos = contexto
+        .fase(PLAZO_METADATOS, contexto.sesion.metadata(real.clone()))
+        .await?;
+    drop(contexto);
+    match tipo_de(atributos.permissions) {
+        TipoRemoto::Fichero => {}
+        TipoRemoto::Directorio => return Err(invalida(MENSAJE_ES_DIRECTORIO)),
+        TipoRemoto::Desconocido => {
+            return Err(ErrorPuerta::nuevo(
+                CodigoError::FalloRemoto,
+                MENSAJE_TIPO_DESCONOCIDO,
+            ))
+        }
+        _ => return Err(invalida(MENSAJE_NO_REGULAR)),
+    }
+    let enlace_a = (real != absoluta).then_some(real.as_str());
+    let mut detalle = detalle_base(peticion, "leer_fichero");
+    detalle.ruta = Some(ruta.clone());
+    detalle.cabecera = Some(cabecera_de_lectura(
+        atributos.size.unwrap_or(0),
+        *desde,
+        enlace_a,
+    ));
+    Ok(PeticionPreparada {
+        plan: PlanPeticion::Lectura(PlanLectura {
+            ruta: ruta.clone(),
+            real,
+            desde: *desde,
+            tope_kib: *tope_kib,
+        }),
+        herramienta: "leer_fichero",
+        resumen: ruta.clone(),
+        detalle,
+        sudo: NecesidadSudo::No,
+        deliberacion: None,
+    })
 }
 
 /// Hace la lectura aprobada de un sensible: `leer_fichero` con los sensibles
-/// permitidos, cancelable.
-///
-/// CONTRATO-S1-PETICIONES: esqueleto.
-#[expect(unused_variables, reason = "CONTRATO-S1-PETICIONES")]
+/// permitidos (lo aprobó la persona), por la ruta real que se fijó al
+/// prepararla, y cancelable (`X`, el apagado). Contesta con un `Resultado`, como
+/// todo lo que pasa por la aprobación; el contenido llega tapado.
 pub(super) async fn ejecutar_lectura_aprobada(
     estado: &Estado,
     peticion: &PeticionRemota,
-    plan: &super::puerta_acciones::PlanLectura,
+    plan: &PlanLectura,
     cancelar: &tokio_util::sync::CancellationToken,
 ) -> Result<RespuestaHerramienta, ErrorPuerta> {
-    todo!("CONTRATO-S1-PETICIONES: puerta_sftp::ejecutar_lectura_aprobada")
+    let mut aprobada = peticion.clone();
+    aprobada.sensibles = true;
+    let lectura = leer_con(
+        estado,
+        &aprobada,
+        &plan.ruta,
+        plan.desde,
+        plan.tope_kib,
+        Some(&plan.real),
+    );
+    tokio::select! {
+        resultado = lectura => resultado,
+        () = cancelar.cancelled() => Err(ErrorPuerta::nuevo(
+            CodigoError::Cortada,
+            "La persona cortó la petición.",
+        )),
+    }
 }
 
 /// `leer_fichero`: un tramo de un fichero de texto por SFTP. `ruta` llega ya
@@ -1257,6 +1376,19 @@ pub(super) async fn leer_fichero(
     desde: u64,
     tope_kib: usize,
 ) -> Resultado {
+    leer_con(estado, peticion, ruta, desde, tope_kib, None).await
+}
+
+/// [`leer_fichero`] con, si la lectura se aprobó, la ruta real que vio la
+/// persona: si ahora es otra, no se lee nada.
+async fn leer_con(
+    estado: &Estado,
+    peticion: &PeticionRemota,
+    ruta: &str,
+    desde: u64,
+    tope_kib: usize,
+    real_aprobada: Option<&str>,
+) -> Resultado {
     let tope_kib = tope_kib.clamp(1, 1024);
     let tope_bytes = tope_kib * 1024;
     let contexto = Contexto::abrir(estado, peticion).await?;
@@ -1267,12 +1399,18 @@ pub(super) async fn leer_fichero(
     let real = contexto
         .fase(PLAZO_METADATOS, contexto.sesion.canonicalize(absoluta))
         .await?;
+    if real_aprobada.is_some_and(|aprobada| aprobada != real) {
+        return Err(ErrorPuerta::nuevo(
+            CodigoError::Cambiado,
+            MENSAJE_LECTURA_CAMBIADA,
+        ));
+    }
     let clasificacion =
         rutas_agentes::clasificar_ambas(ruta, Some(&real), &peticion.patrones_sensibles);
     if clasificacion.sensible && !peticion.sensibles {
         return Err(ErrorPuerta::nuevo(
             CodigoError::FicheroSensible,
-            MENSAJE_SENSIBLE,
+            mensaje_sensible(peticion.modo),
         ));
     }
 
@@ -1461,6 +1599,34 @@ mod pruebas {
     }
 
     // ---- tipos y formatos
+
+    #[test]
+    fn la_cabecera_de_una_lectura_sensible_avisa_del_proveedor_y_dice_el_enlace() {
+        assert_eq!(
+            cabecera_de_lectura(512, 0, None),
+            "fichero sensible: lo leído sale hacia el proveedor del modelo · 512 B"
+        );
+        assert_eq!(
+            cabecera_de_lectura(2048, 100, Some("/srv/app/.env.real")),
+            "fichero sensible: lo leído sale hacia el proveedor del modelo · 2048 B · desde el \
+             byte 100 · enlace a /srv/app/.env.real"
+        );
+    }
+
+    #[test]
+    fn lo_que_se_dice_de_una_ruta_real_sensible_depende_del_modo() {
+        assert!(mensaje_sensible(ModoAgente::Mirar).contains("en el modo «mirar» no se leen"));
+        assert!(mensaje_sensible(ModoAgente::ConAprobacion)
+            .contains("La ruta real es sensible: pide esa ruta y la persona lo aprobará"));
+        for texto in [
+            MENSAJE_SENSIBLE_MIRAR,
+            MENSAJE_SENSIBLE_REAL,
+            MENSAJE_LECTURA_CAMBIADA,
+        ] {
+            assert!(!texto.contains("«sensibles»"), "{texto}");
+            assert!(!texto.contains("permiso"), "{texto}");
+        }
+    }
 
     #[test]
     fn el_tipo_se_saca_del_campo_entero_y_no_de_bits_sueltos() {

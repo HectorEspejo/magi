@@ -1,6 +1,6 @@
 //! `ejecutar` libre y con sudo (informe de la Fase 18, §5.1 y §7.8).
 //!
-//! - **Orden en texto, sin sudo** (nivel *shell*): se ejecuta con el mismo
+//! - **Orden en texto, sin sudo** (en *con aprobación*): se ejecuta con el mismo
 //!   script de las órdenes de lectura (`puerta_exec::ejecutar_texto`) pero con
 //!   el plazo del agente y tras la aprobación de la persona.
 //! - **`argv` sin sudo**: la lista de argumentos se escapa con `shell-escape` y
@@ -215,7 +215,6 @@ pub(super) async fn preparar(
         detalle,
         sudo: necesidad,
         deliberacion: None,
-        sin_aprobacion: false,
     })
 }
 

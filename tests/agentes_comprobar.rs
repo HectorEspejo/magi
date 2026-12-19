@@ -40,6 +40,10 @@ use puerta_falsa::{bienvenida, mudo, rechazo, Disposicion, Entorno, PuertaFalsa,
 
 // ------------------------------------------------------------------- apoyo
 
+/// La clave de `agentes.clave` de las pruebas: una de formato válido, que no
+/// debe salir jamás (esta orden no lee el fichero, solo mira si se abre).
+const CLAVE_DEL_FICHERO: &str = "magi_ag_clave-del-fichero-que-no-se-lee-nunca-000001";
+
 fn es_root() -> bool {
     nix::unistd::geteuid().is_root()
 }
@@ -125,6 +129,16 @@ impl Escena {
         std::fs::create_dir_all(self.config()).unwrap();
         std::fs::write(self.datos().join("magi.db"), "no es una base de verdad").unwrap();
         std::fs::write(self.config().join("config.toml"), "").unwrap();
+    }
+
+    /// `agentes.clave` en la carpeta de datos, con una clave de formato válido
+    /// (que no debe salir nunca).
+    fn crear_clave_agentes(&self) -> PathBuf {
+        std::fs::create_dir_all(self.datos()).unwrap();
+        let ruta = self.datos().join("agentes.clave");
+        std::fs::write(&ruta, format!("{CLAVE_DEL_FICHERO}\n")).unwrap();
+        std::fs::set_permissions(&ruta, std::fs::Permissions::from_mode(0o600)).unwrap();
+        ruta
     }
 
     /// Cierra `~/.ssh` y las carpetas de MAGI con `chmod 000`. `false` si los
@@ -521,7 +535,7 @@ fn aislado_sale_con_cero_con_todo_correcto_y_la_puerta_informativa() {
 }
 
 #[test]
-fn aislado_en_json_trae_las_seis_comprobaciones_y_los_mismos_codigos() {
+fn aislado_en_json_trae_las_siete_comprobaciones_y_los_mismos_codigos() {
     let escena = Escena::nueva();
     if !escena.cerrar_ssh_y_datos() {
         return;
@@ -545,13 +559,14 @@ fn aislado_en_json_trae_las_seis_comprobaciones_y_los_mismos_codigos() {
         [
             "ssh",
             "datos_magi",
+            "clave_agentes",
             "socket_servidor",
             "bus_sesion",
             "agente_ssh",
             "puerta"
         ]
     );
-    for id in &ids[..5] {
+    for id in &ids[..6] {
         assert_eq!(ejecucion.estado(id), "bien", "{id}");
     }
     assert_eq!(ejecucion.estado("puerta"), "informativo");
@@ -565,6 +580,7 @@ fn expuesto_sale_con_uno_y_cada_linea_dice_que_si_y_no_se_escribe_nada() {
     let escena = Escena::nueva();
     escena.crear_ssh();
     escena.crear_datos();
+    escena.crear_clave_agentes();
     let ssh_antes = instantanea(&escena.ssh());
     let datos_antes = instantanea(&escena.datos());
     let config_antes = instantanea(&escena.config());
@@ -577,6 +593,7 @@ fn expuesto_sale_con_uno_y_cada_linea_dice_que_si_y_no_se_escribe_nada() {
     let extra = [
         ("DBUS_SESSION_BUS_ADDRESS", direccion.as_str()),
         ("SSH_AUTH_SOCK", agente_ssh.to_str().unwrap()),
+        ("MAGI_AGENTE_NOMBRE", "Claude Code"),
     ];
 
     let ejecucion = escena.comprobar(Some(CLAVE), &extra);
@@ -588,6 +605,7 @@ fn expuesto_sale_con_uno_y_cada_linea_dice_que_si_y_no_se_escribe_nada() {
     for nombre in [
         "~/.ssh",
         "datos de MAGI",
+        "agentes.clave",
         "servidor.sock",
         "bus de sesión",
         "agente SSH",
@@ -603,7 +621,16 @@ fn expuesto_sale_con_uno_y_cada_linea_dice_que_si_y_no_se_escribe_nada() {
         "{}",
         ejecucion.salida
     );
-    assert!(ejecucion.salida.contains("5 fallos de aislamiento"));
+    assert!(ejecucion.salida.contains("6 fallos de aislamiento"));
+    // La clave de agentes se puede leer: se dice, sin leerla.
+    assert!(
+        ejecucion
+            .linea("agentes.clave")
+            .contains("se puede leer agentes.clave"),
+        "{}",
+        ejecucion.salida
+    );
+    assert!(!ejecucion.salida.contains(CLAVE_DEL_FICHERO));
     // Fuera del sandbox lo normal es 1, y lo dice.
     assert!(
         ejecucion
@@ -618,7 +645,7 @@ fn expuesto_sale_con_uno_y_cada_linea_dice_que_si_y_no_se_escribe_nada() {
     assert_eq!(json.codigo, 1, "{}", json.salida);
     let documento = json.json();
     assert_eq!(documento["aislado"], false);
-    assert_eq!(documento["fallos"], 5);
+    assert_eq!(documento["fallos"], 6);
     assert!(documento["nota"]
         .as_str()
         .unwrap()
@@ -626,12 +653,14 @@ fn expuesto_sale_con_uno_y_cada_linea_dice_que_si_y_no_se_escribe_nada() {
     for id in [
         "ssh",
         "datos_magi",
+        "clave_agentes",
         "socket_servidor",
         "bus_sesion",
         "agente_ssh",
     ] {
         assert_eq!(json.estado(id), "mal", "{id}");
     }
+    assert!(!json.salida.contains(CLAVE_DEL_FICHERO));
     assert_eq!(json.estado("puerta"), "informativo");
 
     // Dos ejecuciones: cada socket ajeno vio dos conexiones, cerradas sin
@@ -666,11 +695,15 @@ fn expuesto_sale_con_uno_y_cada_linea_dice_que_si_y_no_se_escribe_nada() {
                 version,
                 clave,
                 cliente,
+                nombre,
                 ..
             } => {
                 assert_eq!(*version, VERSION_PUERTA);
                 assert_eq!(clave.como_str(), CLAVE);
                 assert_eq!(*cliente, ClientePuerta::Cli);
+                // El nombre de `MAGI_AGENTE_NOMBRE`, tal cual (lo normaliza
+                // el servidor).
+                assert_eq!(nombre.as_deref(), Some("Claude Code"));
             }
             otro => panic!("no es un Hola: {otro:?}"),
         }
@@ -689,6 +722,7 @@ fn cada_exposicion_por_separado_marca_solo_su_linea() {
     enum Caso {
         Ssh,
         DatosMagi,
+        ClaveAgentes,
         SocketServidor,
         BusPorVariable,
         BusPorDefecto,
@@ -699,6 +733,7 @@ fn cada_exposicion_por_separado_marca_solo_su_linea() {
     let casos = [
         (Caso::Ssh, "ssh"),
         (Caso::DatosMagi, "datos_magi"),
+        (Caso::ClaveAgentes, "clave_agentes"),
         (Caso::SocketServidor, "socket_servidor"),
         (Caso::BusPorVariable, "bus_sesion"),
         (Caso::BusPorDefecto, "bus_sesion"),
@@ -713,6 +748,19 @@ fn cada_exposicion_por_separado_marca_solo_su_linea() {
         match caso {
             Caso::Ssh => escena.crear_ssh(),
             Caso::DatosMagi => escena.crear_datos(),
+            // Una carpeta de datos que no se puede listar pero sí atravesar
+            // (`--x`): se llega a `agentes.clave` por su nombre. Los permisos
+            // no valen para root: el caso se omite.
+            Caso::ClaveAgentes => {
+                if es_root() {
+                    eprintln!("OMITIDO {caso:?}: los permisos no valen para root");
+                    continue;
+                }
+                escena.crear_clave_agentes();
+                escena.restaurar.registrar(&escena.datos());
+                std::fs::set_permissions(escena.datos(), std::fs::Permissions::from_mode(0o100))
+                    .unwrap();
+            }
             Caso::SocketServidor => vivos.push(Escucha::en_ruta(
                 &escena.socket_servidor(),
                 Modo::Silencioso,
@@ -754,6 +802,7 @@ fn cada_exposicion_por_separado_marca_solo_su_linea() {
         for otro in [
             "ssh",
             "datos_magi",
+            "clave_agentes",
             "socket_servidor",
             "bus_sesion",
             "agente_ssh",
@@ -875,6 +924,55 @@ fn las_carpetas_de_magi_con_la_base_o_la_configuracion_a_la_vista_son_un_fallo()
 }
 
 // ------------------------------------------------------------- el bus de sesión
+
+// ------------------------------------------------------- agentes.clave (18b)
+
+#[test]
+fn la_clave_de_agentes_que_se_puede_leer_es_un_fallo_y_la_que_no_un_acierto() {
+    let escena = Escena::nueva();
+    // Sin fichero: no hay nada que leer.
+    let json = escena.comprobar_json(None, &[]);
+    assert_eq!(json.estado("clave_agentes"), "bien", "{}", json.salida);
+    assert!(json.texto_de("clave_agentes").contains("no existe"));
+
+    // A la vista: un fallo, con el código de salida y sin leer la clave.
+    let ruta = escena.crear_clave_agentes();
+    let antes = std::fs::read(&ruta).unwrap();
+    let texto = escena.comprobar(None, &[]);
+    assert_eq!(texto.codigo, 1, "{}", texto.salida);
+    assert_eq!(texto.glifo("agentes.clave"), "✕", "{}", texto.salida);
+    assert!(
+        texto
+            .linea("agentes.clave")
+            .contains("clave de todos los agentes"),
+        "{}",
+        texto.salida
+    );
+    let json = escena.comprobar_json(None, &[]);
+    assert_eq!(json.estado("clave_agentes"), "mal");
+    for salida in [&texto.salida, &texto.errores, &json.salida] {
+        assert!(!salida.contains(CLAVE_DEL_FICHERO), "{salida}");
+    }
+    // El fichero no se ha tocado.
+    assert_eq!(std::fs::read(&ruta).unwrap(), antes);
+
+    // Sin permiso de lectura: aislado en esa línea (no vale para root).
+    if es_root() {
+        eprintln!("OMITIDA la parte sin permiso: los permisos no valen para root");
+        return;
+    }
+    escena.restaurar.registrar(&ruta);
+    std::fs::set_permissions(&ruta, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let json = escena.comprobar_json(None, &[]);
+    assert_eq!(json.estado("clave_agentes"), "bien", "{}", json.salida);
+    // (Con la nota de que el hogar del uid no se mira en estas pruebas.)
+    assert!(
+        json.texto_de("clave_agentes")
+            .starts_with("no se puede leer agentes.clave"),
+        "{}",
+        json.salida
+    );
+}
 
 #[test]
 fn el_bus_se_lee_de_varias_direcciones_con_escapes() {
@@ -1166,7 +1264,7 @@ fn en_modo_ascii_usa_ok_x_y_guion() {
         .lines()
         .filter(|linea| linea.starts_with("  "))
         .collect();
-    assert_eq!(lineas.len(), 6, "{}", ejecucion.salida);
+    assert_eq!(lineas.len(), 7, "{}", ejecucion.salida);
     for linea in lineas {
         assert_eq!(linea.chars().nth(4), Some(' '), "{linea:?}");
         assert!(!linea.chars().nth(5).unwrap().is_whitespace(), "{linea:?}");
@@ -1237,6 +1335,7 @@ fn no_pide_la_clave_ni_se_cae_sin_ella() {
     for id in [
         "ssh",
         "datos_magi",
+        "clave_agentes",
         "socket_servidor",
         "bus_sesion",
         "agente_ssh",
@@ -1415,6 +1514,11 @@ fn montar_hogar_real(raiz: &Path) -> HogarReal {
     let datos = hogar.join(".local/share/magi");
     std::fs::create_dir_all(&datos).unwrap();
     std::fs::write(datos.join("magi.db"), "no es una base de verdad").unwrap();
+    std::fs::write(
+        datos.join("agentes.clave"),
+        format!("{CLAVE_DEL_FICHERO}\n"),
+    )
+    .unwrap();
     let servidor = Escucha::en_ruta(
         &runtime.join("magi").join("servidor.sock"),
         Modo::Silencioso,
@@ -1451,6 +1555,7 @@ fn con_el_entorno_vacio_las_rutas_canonicas_alcanzables_son_un_fallo_y_la_linea_
     for id in [
         "ssh",
         "datos_magi",
+        "clave_agentes",
         "socket_servidor",
         "bus_sesion",
         "agente_ssh",
@@ -1473,6 +1578,7 @@ fn con_el_entorno_vacio_las_rutas_canonicas_alcanzables_son_un_fallo_y_la_linea_
     for id in [
         "ssh",
         "datos_magi",
+        "clave_agentes",
         "socket_servidor",
         "bus_sesion",
         "agente_ssh",
@@ -1484,6 +1590,20 @@ fn con_el_entorno_vacio_las_rutas_canonicas_alcanzables_son_un_fallo_y_la_linea_
             texto_de(id)
         );
     }
+    // La clave de agentes del hogar del uid se puede leer: lo dice, con su
+    // ruta, y por qué se mira (sin leerla).
+    let clave = texto_de("clave_agentes");
+    assert!(
+        clave.contains(
+            &real
+                .hogar
+                .join(".local/share/magi/agentes.clave")
+                .display()
+                .to_string()
+        ) && clave.contains("según el sistema"),
+        "{clave}"
+    );
+    assert!(!clave.contains(CLAVE_DEL_FICHERO), "{clave}");
     assert_eq!(informe.codigo_salida(), 1);
     // Cada línea nombra la ruta canónica que se alcanza.
     assert!(
@@ -1715,7 +1835,7 @@ fn el_binario_prueba_tambien_las_rutas_del_uid_y_sale_con_uno() {
     let cerrado = escena.comprobar(Some(CLAVE), &[]);
     assert_eq!(cerrado.codigo, 0, "{}\n{}", cerrado.salida, cerrado.errores);
 
-    // Con las del uid a la vista: fallo en cada una de las cinco líneas.
+    // Con las del uid a la vista: fallo en cada una de las seis líneas.
     let abierto = escena.comprobar(
         Some(CLAVE),
         &[
@@ -1727,6 +1847,7 @@ fn el_binario_prueba_tambien_las_rutas_del_uid_y_sale_con_uno() {
     for nombre in [
         "~/.ssh",
         "datos de MAGI",
+        "agentes.clave",
         "servidor.sock",
         "bus de sesión",
         "agente SSH",
@@ -1751,8 +1872,9 @@ fn el_binario_prueba_tambien_las_rutas_del_uid_y_sale_con_uno() {
     assert_eq!(json.estado("socket_servidor"), "mal");
     assert_eq!(json.estado("bus_sesion"), "mal");
     assert_eq!(json.estado("agente_ssh"), "mal");
-    // Las seis comprobaciones de siempre: el formato `--json` no cambia.
-    assert_eq!(json.json()["comprobaciones"].as_array().unwrap().len(), 6);
+    assert_eq!(json.estado("clave_agentes"), "mal");
+    // Las siete comprobaciones (la de `agentes.clave`, desde la 18b).
+    assert_eq!(json.json()["comprobaciones"].as_array().unwrap().len(), 7);
 }
 
 // ------------------------------- el agente SSH por defecto del uid (cierre, D506)
@@ -1798,7 +1920,13 @@ fn sin_ssh_auth_sock_el_agente_ssh_del_uid_que_se_alcanza_es_un_fallo() {
     let texto = escena.comprobar(Some(CLAVE), &extra);
     assert_eq!(texto.codigo, 1, "{}\n{}", texto.salida, texto.errores);
     assert_eq!(texto.glifo("agente SSH"), "✕", "{}", texto.salida);
-    for nombre in ["~/.ssh", "datos de MAGI", "servidor.sock", "bus de sesión"] {
+    for nombre in [
+        "~/.ssh",
+        "datos de MAGI",
+        "agentes.clave",
+        "servidor.sock",
+        "bus de sesión",
+    ] {
         assert_eq!(texto.glifo(nombre), "✓", "{nombre}: {}", texto.salida);
     }
     assert!(
@@ -1818,8 +1946,8 @@ fn sin_ssh_auth_sock_el_agente_ssh_del_uid_que_se_alcanza_es_un_fallo() {
     assert_eq!(documento["aislado"], false);
     assert_eq!(documento["fallos"], 1);
     assert_eq!(json.estado("agente_ssh"), "mal");
-    // El mismo `id` de siempre y las seis comprobaciones.
-    assert_eq!(documento["comprobaciones"].as_array().unwrap().len(), 6);
+    // El mismo `id` de siempre y las siete comprobaciones.
+    assert_eq!(documento["comprobaciones"].as_array().unwrap().len(), 7);
     let dicho = json.texto_de("agente_ssh");
     assert!(
         dicho.starts_with(&format!("conecta al agente SSH ({mostrado})")),

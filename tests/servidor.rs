@@ -286,6 +286,13 @@ async fn un_mensaje_mal_formado_cierra_solo_ese_cliente() {
 
     let mut lector = cliente(&servidor::ruta_socket(&rutas), VERSION_PROTOCOLO).await;
     let _bienvenida: MensajeServidor = siguiente(&mut lector).await;
+    // Detrás de la Bienvenida van siempre los agentes conectados a la puerta
+    // (v12), aunque no haya ninguno.
+    let conectados: MensajeServidor = siguiente(&mut lector).await;
+    assert!(
+        matches!(&conectados, MensajeServidor::AgentesConectados { lista } if lista.is_empty()),
+        "{conectados:?}"
+    );
 
     lector
         .get_mut()

@@ -32,15 +32,15 @@ use tokio::net::UnixStream;
 use tokio_stream::StreamExt as _;
 use tokio_util::codec::FramedRead;
 
-use magi::agentes::claves;
 use magi::agentes::protocolo::{
     ClientePuerta, CodigoError, MensajePuertaCliente, MensajePuertaServidor, VERSION_PUERTA,
 };
-use magi::almacen::agentes::{DestinoPermiso, NivelAgente};
+use magi::almacen::agentes::{DestinoModo, ModoAgente};
 use magi::config::Rutas;
 use magi::protocolo::Secreto;
 use magi::servidor::puerta;
 
+use comun::agentes::{dar_modo, sembrar_clave};
 use comun::*;
 
 // ------------------------------------------------------- el host hostil
@@ -402,7 +402,9 @@ impl Puerta {
                 cliente: ClientePuerta::Mcp,
                 version_app: Some("1.7.0".into()),
                 pid: Some(4242),
-                nombre: None,
+                // El nombre que declara el agente (Fase 18b): sale en REGISTRO, en
+                // la deliberación y en los avisos.
+                nombre: Some("claude".into()),
             })
             .await;
         let respuesta = puerta.leer().await.expect("respuesta al Hola");
@@ -533,22 +535,14 @@ async fn montar() -> Option<Montaje> {
     let _ = hostil()?;
     let escenario = escenario(OpcionesEscenario::default()).await;
     let rutas = escenario.rutas().clone();
-    let almacen = magi::almacen::abrir(&rutas.base_datos()).expect("base de datos");
-    let generada = claves::generar().expect("clave");
-    let agente = almacen
-        .crear_agente("claude", "", &generada.hash, &generada.prefijo)
-        .expect("ficha");
-    almacen
-        .dar_permiso_agente(
-            agente,
-            NivelAgente::Mirar,
-            false,
-            &[DestinoPermiso::Host(escenario.hosts[0])],
-            8,
-        )
-        .expect("permiso");
-    almacen.cerrar().expect("cerrando");
-    let puerta = Puerta::conectada(&rutas, &generada.clave).await;
+    // La clave del equipo y *mirar* en el host (Fase 18b).
+    let clave = sembrar_clave(&rutas);
+    dar_modo(
+        &rutas,
+        ModoAgente::Mirar,
+        &[DestinoModo::Host(escenario.hosts[0])],
+    );
+    let puerta = Puerta::conectada(&rutas, &clave).await;
     Some(Montaje {
         _escenario: escenario,
         puerta,

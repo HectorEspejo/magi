@@ -39,8 +39,8 @@
 //! - **Una sola resolución** (T62): resolver una petición toma su cerrojo; la
 //!   segunda ventana espera y, al entrar, ve que ya no está pendiente («ya
 //!   resuelta en otra ventana»). La primera gana.
-//! - **Recomprobación al aprobar**: ficha y clave de su sesión, permiso vigente,
-//!   host `ssh` cubierto y sin `sin-agentes`, nivel y ruta, con la misma
+//! - **Recomprobación al aprobar**: la clave de su sesión, un modo vigente, host
+//!   `ssh` cubierto y sin `sin-agentes`, el modo del host y la ruta, con la misma
 //!   evaluación de una petición nueva; si algo ya no vale, queda `denegada` con
 //!   su código y no se ejecuta nada. Y la deliberación, si la hay, con la regla
 //!   común (`ejecuciones::validar_deliberacion`) más: la acción, los hosts y el
@@ -84,7 +84,7 @@
 //! persona, tampoco: solo el objetivo, tapado y recortado.
 //!
 //! Las que **no llegaron a ejecutarse** (`cancelada`, `caducada` o `cortada` sin
-//! haber pasado por la aprobación) llevan el mismo límite de ritmo por agente que
+//! haber pasado por la aprobación) llevan el mismo límite de ritmo por clave que
 //! las denegaciones (30 filas por minuto, con una fila de resumen): lo decide el
 //! agente y no le cuesta nada repetirlo. Lo que se ejecutó se anota siempre.
 //!
@@ -1082,6 +1082,16 @@ fn solicitud_de(
             nombre: nombre.clone(),
             variables: variables.clone(),
         }),
+        // Un sensible en *con aprobación* (§7.3): la ruta normalizada y el tope
+        // ya validados por la evaluación.
+        MensajePuertaCliente::LeerFichero { desde, .. } => Ok(Solicitud::Leer {
+            ruta: admision
+                .ruta
+                .clone()
+                .ok_or_else(|| invalida("Petición sin ruta."))?,
+            desde: *desde,
+            tope_kib: admision.tope_kib,
+        }),
         _ => Err(invalida("Petición no válida.")),
     }
 }
@@ -1265,8 +1275,8 @@ pub(super) fn terminar(estado: &mut EstadoServidor, id: u64, desenlace: Desenlac
         ms: duracion.as_millis(),
         bytes,
         tapados,
-        // CONTRATO-S1-PETICIONES: `si_ventana` con el permiso «hasta que acabe
-        // la ventana» de una vía libre.
+        // `si` o `no` según use sudo. CONTRATO-S2-LIBRE: `si_ventana` con el
+        // permiso «hasta que acabe la ventana» de una vía libre.
         sudo: viva
             .preparada
             .as_ref()
@@ -1466,6 +1476,8 @@ struct NuevaViva {
     host: Host,
     herramienta: &'static str,
     modo: ModoAgente,
+    /// Pide el permiso de sudo del host con vía libre (`Requisito::sudo_libre`).
+    sudo_libre: bool,
     mensaje: MensajePuertaCliente,
     hash_clave: String,
     preparada: Option<PeticionPreparada>,
@@ -1525,7 +1537,7 @@ fn insertar_viva(
         herramienta: nueva.herramienta,
         modo: nueva.modo,
         libre: None,
-        sudo_libre: false,
+        sudo_libre: nueva.sudo_libre,
         aviso_arranque: None,
         mensaje: nueva.mensaje,
         hash_clave: nueva.hash_clave,
@@ -2338,10 +2350,12 @@ pub(super) async fn tramitar_con_aprobacion(entrada: Entrada<'_>) -> MensajePuer
     let objetivo_registro = prefijo_de(&preparada.resumen, MIRADO_REGISTRO_BYTES).to_string();
     let id_peticion = puerta::nueva_peticion_id();
 
-    // 4. Sin aprobación (un snippet que no es crítico): se ejecuta ya.
-    // CONTRATO-S1-PETICIONES: en la 18b lo decide `admision.requisito.aprobacion`
-    // (D510: en *con aprobación* también se aprueban los snippets no críticos).
-    if preparada.sin_aprobacion {
+    // 4. Sin aprobación: se ejecuta ya. Lo decide el modo, no la herramienta
+    // (D510): en *con aprobación* todo lo que llega aquí se aprueba, también los
+    // snippets que no son críticos y la lectura de un sensible. Solo la vía libre
+    // pasa por aquí (CONTRATO-S2-LIBRE: su aprobación `libre`, su foto de antes y
+    // su bloqueo de sudo).
+    if !entrada.admision.requisito.aprobacion {
         let plan = preparada.plan.clone();
         let nueva = NuevaViva {
             id: id_peticion,
@@ -2352,6 +2366,7 @@ pub(super) async fn tramitar_con_aprobacion(entrada: Entrada<'_>) -> MensajePuer
             host,
             herramienta: preparada.herramienta,
             modo,
+            sudo_libre: entrada.admision.requisito.sudo_libre,
             mensaje: aligerar(entrada.mensaje),
             hash_clave: datos.hash_clave.clone(),
             preparada: Some(preparada),
@@ -2427,6 +2442,7 @@ pub(super) async fn tramitar_con_aprobacion(entrada: Entrada<'_>) -> MensajePuer
         host,
         herramienta: preparada.herramienta,
         modo,
+        sudo_libre: entrada.admision.requisito.sudo_libre,
         mensaje: aligerar(entrada.mensaje),
         hash_clave: datos.hash_clave.clone(),
         preparada: Some(preparada),
@@ -2488,6 +2504,7 @@ pub(super) async fn ejecutar_lectura(
         host,
         herramienta: "ejecutar",
         modo: entrada.admision.modo.unwrap_or(ModoAgente::Mirar),
+        sudo_libre: false,
         mensaje: aligerar(entrada.mensaje),
         hash_clave: datos.hash_clave.clone(),
         preparada: None,
@@ -2676,9 +2693,9 @@ pub(super) fn cortar(estado: &mut EstadoServidor) -> (u32, u32) {
 // ------------------------------------------------- detalle y salida (ventanas)
 
 /// `PedirDetallePeticion`: la petición con todo lo que enseña el diálogo de
-/// aprobación (la orden entera, el diff, la unidad y la acción, el host, el
-/// nivel, las fechas, el sudo y el plan de deliberación). `None` si no existe o
-/// no pasa por aprobación.
+/// aprobación (la orden entera, el diff, la ruta, la unidad y la acción, el
+/// host, el modo, las fechas, el sudo y el plan de deliberación). `None` si no
+/// existe o no pasa por aprobación.
 #[must_use]
 pub(super) fn detalle(estado: &EstadoServidor, peticion: u64) -> Option<DetallePeticionAgente> {
     let viva = estado.peticiones_agentes.vivas.get(&peticion)?;
@@ -2774,9 +2791,8 @@ pub(super) struct Resolucion {
     pub sudo: Option<Secreto>,
     pub deliberacion: Option<DeliberacionLanzada>,
     /// El permiso de sudo de una vía libre vale «hasta que acabe la ventana»
-    /// (v12). CONTRATO-S1-PETICIONES: sin `sudo_libre` da `peticion_invalida` y
-    /// la petición sigue pendiente; con vía libre, lo usa el Sprint 2.
-    #[expect(dead_code, reason = "CONTRATO-S1-PETICIONES")]
+    /// (v12). Solo en una petición con `sudo_libre`: en otra, la resolución da
+    /// `peticion_invalida` y la petición sigue pendiente (§7.11).
     pub sudo_hasta_fin: bool,
 }
 
@@ -2810,18 +2826,18 @@ fn sigue_pendiente(mensaje: impl Into<String>) -> ResolucionAgente {
 fn mensaje_de_denegacion(codigo: CodigoError) -> &'static str {
     match codigo {
         CodigoError::SinPermiso => {
-            "El agente ya no tiene un permiso vigente: la petición no se ejecuta."
+            "Ya no queda ningún modo vigente para los agentes: la petición no se ejecuta."
         }
-        CodigoError::ClaveNoValida => "La clave del agente se rehízo: la petición no se ejecuta.",
+        CodigoError::ClaveNoValida => "La clave de agentes se rehízo: la petición no se ejecuta.",
         CodigoError::HostNoDisponible => {
-            "El host ya no está disponible para el agente (borrado, con sin-agentes o fuera de \
-             su permiso): la petición no se ejecuta."
+            "El host ya no está disponible para los agentes (borrado, con sin-agentes o sin \
+             ningún modo que lo cubra): la petición no se ejecuta."
         }
         CodigoError::NivelInsuficiente => {
-            "El nivel del agente en ese host ya no alcanza para esta petición."
+            "El modo de ese host ya no permite esta petición: la petición no se ejecuta."
         }
         CodigoError::RutaProtegida | CodigoError::FicheroSensible => {
-            "La ruta ya no está permitida para este agente."
+            "El modo de ese host ya no permite esa ruta: la petición no se ejecuta."
         }
         _ => "La petición ya no pasa la evaluación de MAGI: no se ejecuta.",
     }
@@ -2948,6 +2964,12 @@ pub(super) async fn resolver(
     resolucion
 }
 
+/// Lo que se le dice a la ventana que pide «hasta que acabe la ventana» para una
+/// petición que no pide el permiso de sudo de una vía libre.
+const SUDO_HASTA_FIN_SIN_VIA_LIBRE: &str =
+    "«Hasta que acabe la ventana» solo vale para el permiso \
+     de sudo de una vía libre: la petición sigue pendiente.";
+
 /// Lo que se le dice a la ventana que no consigue el cerrojo de la petición.
 const OTRA_VENTANA_RESOLVIENDO: &str =
     "Otra ventana la está resolviendo ahora mismo. Vuelve a abrirla en un momento.";
@@ -3040,8 +3062,7 @@ async fn resolver_con_cerrojo(
         motivo,
         sudo,
         deliberacion,
-        // CONTRATO-S1-PETICIONES.
-        sudo_hasta_fin: _,
+        sudo_hasta_fin,
     } = resolucion_pedida;
 
     // Lo que hay ahora, ya con el cerrojo.
@@ -3061,6 +3082,17 @@ async fn resolver_con_cerrojo(
             drop(estado_bloqueado);
             super::confirmar_escritura(estado).await;
             return Some(ya_resuelta(EstadoPeticion::Caducada));
+        }
+        // «Hasta que acabe la ventana» solo vale para el permiso de sudo de una
+        // vía libre (§7.11): una resolución que lo trae para otra cosa está mal
+        // formada y no cambia nada, ni para aprobar ni para rechazar.
+        // CONTRATO-S2-LIBRE: con `sudo_libre`, el Sprint 2 guarda el permiso.
+        if sudo_hasta_fin && !viva.sudo_libre {
+            return Some(resolucion(
+                EstadoPeticion::Pendiente,
+                Some(CodigoError::PeticionInvalida),
+                Some(SUDO_HASTA_FIN_SIN_VIA_LIBRE.to_string()),
+            ));
         }
         Instantanea {
             clave: viva.clave,
@@ -3151,8 +3183,8 @@ async fn aprobar(
         return Some(sigue_pendiente("Esta petición no pide aprobación."));
     };
 
-    // 1. La evaluación entera otra vez: ficha y clave de la sesión, permiso
-    // vigente, host cubierto y sin `sin-agentes`, nivel y ruta.
+    // 1. La evaluación entera otra vez: la clave de la sesión, un modo vigente,
+    // host cubierto y sin `sin-agentes`, el modo del host y la ruta.
     let reevaluada = match puerta::reevaluar(
         estado,
         instantanea.clave,
@@ -3294,6 +3326,7 @@ async fn aprobar(
             host,
             hosts: reevaluada.hosts,
             config: estado_bloqueado.config.agentes.clone(),
+            modo: reevaluada.admision.modo.unwrap_or(ModoAgente::Mirar),
             sensibles: reevaluada.admision.sensibles,
             patrones_sensibles: reevaluada.patrones,
         };
@@ -3826,6 +3859,69 @@ mod pruebas {
             let error = objetivo_de_servicio(malo).unwrap_err();
             assert_eq!(error.codigo, CodigoError::PeticionInvalida, "{malo:?}");
         }
+    }
+
+    #[test]
+    fn la_lectura_de_un_sensible_se_prepara_con_la_ruta_y_el_tope_de_la_evaluacion() {
+        use crate::agentes::modos::{Clase, Herramienta, Requisito};
+        let admision = Admision {
+            herramienta: Herramienta::LeerFichero,
+            host: None,
+            modo: Some(ModoAgente::ConAprobacion),
+            clase: Clase::Sensible,
+            sensibles: true,
+            requisito: Requisito {
+                aprobacion: true,
+                ..Requisito::default()
+            },
+            ruta: Some("/srv/app/.env".to_string()),
+            tope_kib: 64,
+            lineas: 0,
+            plazo: Duration::ZERO,
+        };
+        let mensaje = MensajePuertaCliente::LeerFichero {
+            id: 1,
+            host: "db-01".into(),
+            ruta: "/srv/app//.env".into(),
+            desde: 10,
+            tope: Some(64),
+        };
+        // La ruta y el tope son los que validó la evaluación, no los del agente.
+        match solicitud_de(&mensaje, &admision).unwrap() {
+            Solicitud::Leer {
+                ruta,
+                desde,
+                tope_kib,
+            } => assert_eq!((ruta.as_str(), desde, tope_kib), ("/srv/app/.env", 10, 64)),
+            otra => panic!("{otra:?}"),
+        }
+        let sin_ruta = Admision {
+            ruta: None,
+            ..admision
+        };
+        assert_eq!(
+            solicitud_de(&mensaje, &sin_ruta).unwrap_err().codigo,
+            CodigoError::PeticionInvalida
+        );
+    }
+
+    #[test]
+    fn lo_que_se_dice_al_denegar_al_aprobar_habla_de_modos() {
+        for codigo in [
+            CodigoError::SinPermiso,
+            CodigoError::ClaveNoValida,
+            CodigoError::HostNoDisponible,
+            CodigoError::NivelInsuficiente,
+            CodigoError::RutaProtegida,
+            CodigoError::FicheroSensible,
+        ] {
+            let texto = mensaje_de_denegacion(codigo);
+            for viejo in ["ficha", "permiso", "nivel", "«sensibles»"] {
+                assert!(!texto.contains(viejo), "{codigo:?}: {texto}");
+            }
+        }
+        assert!(mensaje_de_denegacion(CodigoError::NivelInsuficiente).contains("modo"));
+        assert!(mensaje_de_denegacion(CodigoError::SinPermiso).contains("modo"));
     }
 
     #[test]

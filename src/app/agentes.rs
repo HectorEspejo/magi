@@ -1,21 +1,22 @@
-//! La vista Agentes (Fase 18, informe §6.1): las peticiones pendientes, las
-//! fichas y sus permisos, y la actividad en vivo; el alta de agentes, dar,
-//! renovar y retirar permisos, rehacer la clave, retirar una ficha y `X`, que lo
-//! corta todo.
+//! La vista Agentes (Fase 18, informe §6.1; Fase 18b, §6.3): las peticiones
+//! pendientes, los modos para agentes, los agentes conectados y la actividad
+//! en vivo; dar, renovar y quitar un modo, configurar un agente (y crear la
+//! clave del equipo si no la hay), rehacer la clave y `X`, que lo corta todo.
 //!
 //! De dónde sale cada cosa:
 //!
-//! - **Fichas y permisos** son del equipo y viven en `magi.db`: se leen del
-//!   almacén al abrir la vista y tras cada cambio (`recargar_agentes`). Solo las
-//!   escribe esta ventana, y solo con el efecto ya decidido por una tecla de la
-//!   persona.
-//! - **Peticiones y actividad** viven en la memoria del servidor, que las
-//!   difunde como lista completa en cada cambio (T27): aquí se guarda la última
-//!   que llegó. Si el servidor cae se vacían (la interfaz no afirma lo que no
-//!   sabe).
-//! - **La clave** de un agente solo existe, en `Zeroizing`, dentro del diálogo
-//!   que la enseña una vez. En el almacén van su SHA-256 y su prefijo, y a
-//!   REGISTRO solo el prefijo.
+//! - **La clave y los modos** son del equipo y viven en `magi.db` (la clave,
+//!   además, en `agentes.clave`): se leen del almacén al abrir la vista, cada
+//!   5 s y tras cada cambio (`recargar_agentes`). Solo los escribe esta
+//!   ventana (o `magi agentes`), y solo con el efecto ya decidido por una
+//!   tecla de la persona. Tras escribir MODOS_AGENTES se avisa al servidor con
+//!   `ModosCambiados`.
+//! - **Peticiones, actividad y conectados** viven en la memoria del servidor,
+//!   que los difunde como lista completa en cada cambio (T27): aquí se guarda
+//!   la última que llegó. Si el servidor cae se vacían (la interfaz no afirma
+//!   lo que no sabe).
+//! - **La clave en claro** no pasa nunca por aquí: la escribe y la lee
+//!   `agentes::clave`. La vista enseña su prefijo, y REGISTRO lleva solo eso.
 //!
 //! Ninguna tecla de esta vista cambia nada en un host. Lo que aprueba una
 //! petición no está aquí: lo hace el diálogo de aprobación
@@ -28,20 +29,20 @@ use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-use crate::agentes::claves::{self, ClaveGenerada};
-use crate::agentes::config_claude;
-use crate::agentes::peticiones::{InfoActividadAgente, InfoPeticionAgente};
-use crate::agentes::protocolo::{CodigoError, EstadoPeticion};
-use crate::almacen::agentes::{Agente, DestinoPermiso, PermisoAgente};
+use crate::agentes::clave::{self, EstadoFichero};
+use crate::agentes::claves;
+use crate::agentes::config_claude::{self, ClienteBloque};
+use crate::agentes::peticiones::{InfoActividadAgente, InfoAgenteConectado, InfoPeticionAgente};
+use crate::agentes::protocolo::{ClientePuerta, CodigoError, EstadoPeticion};
+use crate::almacen::agentes::{ClaveAgentes, CorteModos, DestinoModo, ModoAgente, ModoDado};
 use crate::app::portapapeles::ParaQue;
-use crate::modelo::ResultadoRegistro;
+use crate::modelo::{Grupo, Host, ResultadoRegistro};
 use crate::protocolo::{MensajeCliente, MensajeServidor, RANGO_AGENTES};
 use crate::ui::disposicion::{Disposicion, Lista};
 use crate::ui::Vista;
 
 pub use dialogos::{
-    AccionNuevo, AccionPermiso, ClaveNueva, DialogoAgentes, FormularioNuevo, FormularioPermiso,
-    VistaSalida,
+    AccionConfigurar, AccionModo, DialogoAgentes, FormularioConfigurar, FormularioModo, VistaSalida,
 };
 
 use super::{AccionDialogo, App, Dialogo};
@@ -53,10 +54,11 @@ use super::{AccionDialogo, App, Dialogo};
 pub const TRAMO_VISTA: u64 = RANGO_AGENTES + (1 << 44);
 
 /// Lo máximo que se guarda de cada lista del servidor: por encima de lo que
-/// dice el contrato (8 pendientes por agente, 200 en la actividad), para que un
-/// servidor raro no llene la memoria de la ventana.
+/// dice el contrato (8 pendientes por clave, 200 en la actividad, 32
+/// conexiones), para que un servidor raro no llene la memoria de la ventana.
 const TOPE_PETICIONES: usize = 256;
 const TOPE_ACTIVIDAD: usize = 1000;
+const TOPE_CONECTADOS: usize = 256;
 /// Lo máximo que se guarda de cada texto que llega del servidor.
 const TOPE_TEXTO: usize = 1024;
 /// Respuestas esperadas a la vez: por encima, se olvidan las más viejas (un
@@ -80,9 +82,9 @@ pub const GUARDA_TOPE: Duration = Duration::from_secs(10);
 /// canceló, caducó o la resolvió otra ventana; el servidor cayó o cambió):
 /// durante [`GUARDA_TRAS_CIERRE`] después, las pulsaciones de escribir (letras,
 /// `↵`, `Esc`, borrar, `⇥`) no llegan a la vista Agentes, donde `X` corta todo,
-/// `x` retira un permiso, `D` y `R` abren confirmaciones que aceptan `↵` y `q`
-/// o `Esc` vuelven a la sesión, que las recibiría el shell remoto. El reloj es
-/// un dato (`Instant`), no una espera: las pruebas lo ponen donde quieran.
+/// `x` quita un modo, `R` abre una confirmación que acepta `↵` y `q` o `Esc`
+/// vuelven a la sesión, que las recibiría el shell remoto. El reloj es un dato
+/// (`Instant`), no una espera: las pruebas lo ponen donde quieran.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct GuardaDeTeclas {
     /// Hasta cuándo se tragan las pulsaciones; `None`, ninguna guarda.
@@ -167,10 +169,10 @@ pub enum BloqueAgentes {
     /// PETICIONES: lo que espera tu aprobación (siempre arriba).
     #[default]
     Peticiones,
-    /// AGENTES: las fichas.
-    Agentes,
-    /// PERMISOS DE `<agente>`: los del agente elegido.
-    Permisos,
+    /// MODOS: los modos para agentes, con sus destinos y lo que les queda.
+    Modos,
+    /// CONECTADOS: las conexiones de la puerta (solo lectura).
+    Conectados,
     /// ACTIVIDAD en vivo.
     Actividad,
 }
@@ -178,8 +180,8 @@ pub enum BloqueAgentes {
 impl BloqueAgentes {
     pub const TODOS: [BloqueAgentes; 4] = [
         BloqueAgentes::Peticiones,
-        BloqueAgentes::Agentes,
-        BloqueAgentes::Permisos,
+        BloqueAgentes::Modos,
+        BloqueAgentes::Conectados,
         BloqueAgentes::Actividad,
     ];
 
@@ -187,8 +189,8 @@ impl BloqueAgentes {
     pub fn indice(self) -> usize {
         match self {
             BloqueAgentes::Peticiones => 0,
-            BloqueAgentes::Agentes => 1,
-            BloqueAgentes::Permisos => 2,
+            BloqueAgentes::Modos => 1,
+            BloqueAgentes::Conectados => 2,
             BloqueAgentes::Actividad => 3,
         }
     }
@@ -268,9 +270,9 @@ impl<Id: Copy + PartialEq> Cursor<Id> {
     }
 }
 
-/// Genera una clave de agente: la de verdad es `claves::generar`; las pruebas
-/// ponen una con valor conocido.
-pub type GeneradorClave = fn() -> Result<ClaveGenerada, String>;
+/// Genera la clave de agentes del equipo: la de verdad es `claves::generar`;
+/// las pruebas ponen una con valor conocido.
+pub type GeneradorClave = clave::Generador;
 
 /// Lo que se pidió de una fila de la actividad y espera su respuesta.
 #[derive(Debug, Clone)]
@@ -290,18 +292,23 @@ pub struct EstadoAgentes {
     pub peticiones: Vec<InfoPeticionAgente>,
     /// La actividad: las en curso y las últimas terminadas, por hora.
     pub actividad: Vec<InfoActividadAgente>,
-    /// Todas las fichas del almacén, retiradas incluidas.
-    pub fichas: Vec<Agente>,
-    /// Los permisos no retirados de cada ficha activa: vigentes y caducados.
-    pub permisos_por_agente: HashMap<i64, Vec<PermisoAgente>>,
+    /// Las conexiones de la puerta (la última `AgentesConectados`).
+    pub conectados: Vec<InfoAgenteConectado>,
+    /// La clave del equipo (su huella y su prefijo), o `None` si no hay.
+    pub clave: Option<ClaveAgentes>,
+    /// Cómo estaba `agentes.clave` frente a la clave guardada la última vez
+    /// que se miró (al releer el almacén). `None` si no hay clave.
+    pub fichero: Option<EstadoFichero>,
+    /// Los modos sin quitar: vigentes y caducados.
+    pub modos: Vec<ModoDado>,
     pub bloque: BloqueAgentes,
     pub cursor_peticiones: Cursor<u64>,
-    pub cursor_fichas: Cursor<i64>,
-    pub cursor_permisos: Cursor<i64>,
+    pub cursor_modos: Cursor<i64>,
+    pub cursor_conectados: Cursor<u32>,
     pub cursor_actividad: Cursor<u64>,
     /// La elección está en la última fila de la actividad: lo que llega se ve.
     pub seguir_actividad: bool,
-    /// Un filtro por bloque (el de permisos no se usa).
+    /// Un filtro por bloque.
     pub filtros: [String; 4],
     /// Se perdió la conexión con el servidor y todavía no ha vuelto una
     /// `Bienvenida`: lo que dicen las listas no vale y no hay a quién cortar.
@@ -312,14 +319,14 @@ pub struct EstadoAgentes {
     pub filtrando: bool,
     /// La red de seguridad tras un cierre que no pidió la persona.
     pub guarda: GuardaDeTeclas,
-    /// Cómo se hace una clave (solo las pruebas lo cambian).
+    /// Cómo se hace la clave (solo las pruebas lo cambian).
     #[doc(hidden)]
     pub generador: GeneradorClave,
     siguiente_peticion: u64,
     salidas: HashMap<u64, SalidaPedida>,
-    /// Cortes en vuelo: `peticion_id` y cuántos permisos se retiraron o, si no
-    /// se pudieron retirar, por qué (el error no se pierde ni se da por Ok).
-    cortes: HashMap<u64, Result<usize, String>>,
+    /// Cortes en vuelo: `peticion_id` y lo que se quitó de los modos o, si no
+    /// se pudieron quitar, por qué (el error no se pierde ni se da por Ok).
+    cortes: HashMap<u64, Result<CorteModos, String>>,
     /// Peticiones que esta ventana aprobó con una contraseña de sudo y aún no
     /// han terminado: petición y host. Si el host la rechaza después, la
     /// contraseña se olvida de la memoria de Servicios.
@@ -331,12 +338,14 @@ impl Default for EstadoAgentes {
         Self {
             peticiones: Vec::new(),
             actividad: Vec::new(),
-            fichas: Vec::new(),
-            permisos_por_agente: HashMap::new(),
+            conectados: Vec::new(),
+            clave: None,
+            fichero: None,
+            modos: Vec::new(),
             bloque: BloqueAgentes::Peticiones,
             cursor_peticiones: Cursor::default(),
-            cursor_fichas: Cursor::default(),
-            cursor_permisos: Cursor::default(),
+            cursor_modos: Cursor::default(),
+            cursor_conectados: Cursor::default(),
             cursor_actividad: Cursor::default(),
             seguir_actividad: true,
             filtros: Default::default(),
@@ -426,6 +435,23 @@ fn actividad_de_fuera(info: &InfoActividadAgente) -> InfoActividadAgente {
     }
 }
 
+fn conectado_de_fuera(info: &InfoAgenteConectado) -> InfoAgenteConectado {
+    InfoAgenteConectado {
+        nombre: texto_de_fuera(&info.nombre),
+        ..info.clone()
+    }
+}
+
+/// Cómo se llama el cliente de una conexión de la puerta: `mcp` (`magi mcp`)
+/// o `cli` (`magi agente`).
+#[must_use]
+pub fn texto_de_cliente(cliente: ClientePuerta) -> &'static str {
+    match cliente {
+        ClientePuerta::Mcp => "mcp",
+        ClientePuerta::Cli => "cli",
+    }
+}
+
 /// ¿Casa el texto con el filtro? Todas las palabras escritas aparecen, sin
 /// distinguir mayúsculas.
 fn casa(filtro: &str, campos: &[&str]) -> bool {
@@ -437,6 +463,50 @@ fn casa(filtro: &str, campos: &[&str]) -> bool {
     filtro
         .split_whitespace()
         .all(|palabra| pajar.contains(palabra))
+}
+
+/// Una fecha guardada como instante, para comparar.
+fn instante(fecha: &str) -> Option<chrono::DateTime<chrono::FixedOffset>> {
+    chrono::DateTime::parse_from_rfc3339(fecha).ok()
+}
+
+/// Los nombres de unos destinos con el inventario de ahora: «web-01, grupo
+/// produccion, etiqueta staging» o «todos los hosts». Sin destinos (se
+/// borraron el host o el grupo), «sin destinos».
+#[must_use]
+pub fn texto_de_destinos(destinos: &[DestinoModo], hosts: &[Host], grupos: &[Grupo]) -> String {
+    if destinos.is_empty() {
+        return "sin destinos".to_string();
+    }
+    destinos
+        .iter()
+        .map(|destino| match destino {
+            DestinoModo::Host(id) => hosts
+                .iter()
+                .find(|host| host.id == *id)
+                .map_or_else(|| format!("host #{id}"), |host| limpiar(&host.nombre)),
+            DestinoModo::Grupo(id) => grupos.iter().find(|grupo| grupo.id == *id).map_or_else(
+                || format!("grupo #{id}"),
+                |grupo| format!("grupo {}", limpiar(&grupo.nombre)),
+            ),
+            DestinoModo::Etiqueta(etiqueta) => format!("etiqueta {}", limpiar(etiqueta)),
+            DestinoModo::Todos => dialogos::NOMBRE_TODOS.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// La duración con la que se dio (o se renovó por última vez) un modo, en
+/// minutos: de `renovado_en` (o `creado_en`) a `caduca_en`. `None` si las
+/// fechas no se entienden o no dan una duración que ese modo admita.
+#[must_use]
+pub fn duracion_elegida(modo: &ModoDado) -> Option<u32> {
+    let desde = instante(modo.renovado_en.as_deref().unwrap_or(&modo.creado_en))?;
+    let hasta = instante(&modo.caduca_en)?;
+    let segundos = (hasta - desde).num_seconds();
+    let minutos = u32::try_from((segundos + 30) / 60).ok()?;
+    crate::almacen::agentes::validar_duracion(modo.modo, minutos).ok()?;
+    Some(minutos)
 }
 
 impl EstadoAgentes {
@@ -510,66 +580,64 @@ impl EstadoAgentes {
             .collect()
     }
 
-    /// Las fichas activas (no retiradas) que pasan el filtro de AGENTES.
+    /// Los modos sin quitar que pasan el filtro de MODOS: primero los
+    /// vigentes, del mayor al menor y, a igualdad, el que antes caduca;
+    /// después los caducados (se pueden renovar).
     #[must_use]
-    pub fn fichas_visibles(&self) -> Vec<&Agente> {
-        let filtro = self.filtro(BloqueAgentes::Agentes);
-        self.fichas
+    pub fn modos_visibles(&self, hosts: &[Host], grupos: &[Grupo], ahora: &str) -> Vec<&ModoDado> {
+        let filtro = self.filtro(BloqueAgentes::Modos);
+        let mut modos: Vec<&ModoDado> = self
+            .modos
             .iter()
-            .filter(|ficha| !ficha.esta_retirada())
-            .filter(|f| casa(filtro, &[&f.nombre, &f.nota, &f.clave_prefijo]))
-            .collect()
+            .filter(|modo| !modo.esta_quitado())
+            .filter(|modo| {
+                casa(
+                    filtro,
+                    &[
+                        modo.modo.para_persona(),
+                        modo.modo.como_texto(),
+                        &texto_de_destinos(&modo.destinos, hosts, grupos),
+                    ],
+                )
+            })
+            .collect();
+        modos.sort_by(|a, b| {
+            (!a.vigente(ahora))
+                .cmp(&!b.vigente(ahora))
+                .then(b.modo.cmp(&a.modo))
+                .then(instante(&a.caduca_en).cmp(&instante(&b.caduca_en)))
+                .then(a.id.cmp(&b.id))
+        });
+        modos
     }
 
-    /// Cuántas fichas están retiradas.
+    /// Cuántos modos están vigentes en `ahora`.
     #[must_use]
-    pub fn fichas_retiradas(&self) -> usize {
-        self.fichas.iter().filter(|f| f.esta_retirada()).count()
+    pub fn modos_vigentes(&self, ahora: &str) -> usize {
+        self.modos.iter().filter(|modo| modo.vigente(ahora)).count()
     }
 
-    /// La ficha elegida.
+    /// El modo elegido.
     #[must_use]
-    pub fn ficha_actual(&self) -> Option<&Agente> {
-        let visibles = self.fichas_visibles();
-        let ids: Vec<i64> = visibles.iter().map(|f| f.id).collect();
-        let posicion = self.cursor_fichas.posicion(&ids);
+    pub fn modo_actual(&self, hosts: &[Host], grupos: &[Grupo], ahora: &str) -> Option<&ModoDado> {
+        let visibles = self.modos_visibles(hosts, grupos, ahora);
+        let ids: Vec<i64> = visibles.iter().map(|m| m.id).collect();
+        let posicion = self.cursor_modos.posicion(&ids);
         visibles.get(posicion).copied()
     }
 
-    /// Los permisos de la ficha elegida: los vigentes primero y, dentro de cada
-    /// grupo, por id.
+    /// Las conexiones de la puerta que pasan el filtro de CONECTADOS, de la
+    /// más antigua a la más nueva.
     #[must_use]
-    pub fn permisos_visibles(&self, ahora: &str) -> Vec<&PermisoAgente> {
-        let Some(ficha) = self.ficha_actual() else {
-            return Vec::new();
-        };
-        let mut permisos: Vec<&PermisoAgente> = self
-            .permisos_por_agente
-            .get(&ficha.id)
-            .map(|permisos| permisos.iter().filter(|p| !p.esta_retirado()).collect())
-            .unwrap_or_default();
-        permisos.sort_by_key(|permiso| (!permiso.vigente(ahora), permiso.id));
-        permisos
-    }
-
-    /// Cuántos permisos vigentes tiene una ficha.
-    #[must_use]
-    pub fn vigentes_de(&self, agente_id: i64, ahora: &str) -> usize {
-        self.permisos_por_agente
-            .get(&agente_id)
-            .map_or(0, |permisos| {
-                permisos.iter().filter(|p| p.vigente(ahora)).count()
-            })
-    }
-
-    /// Cuándo fue lo último que hizo un agente (segundos desde la época).
-    #[must_use]
-    pub fn ultima_actividad_de(&self, agente: &str) -> Option<i64> {
-        self.actividad
+    pub fn conectados_visibles(&self) -> Vec<&InfoAgenteConectado> {
+        let filtro = self.filtro(BloqueAgentes::Conectados);
+        let mut conectados: Vec<&InfoAgenteConectado> = self
+            .conectados
             .iter()
-            .filter(|fila| fila.agente == agente)
-            .map(|fila| fila.epoca)
-            .max()
+            .filter(|c| casa(filtro, &[&c.nombre, texto_de_cliente(c.cliente)]))
+            .collect();
+        conectados.sort_by_key(|c| (c.desde_epoca, c.puerta_id));
+        conectados
     }
 
     /// La petición pendiente elegida.
@@ -604,23 +672,22 @@ impl EstadoAgentes {
         self.cursor_actividad.reanclar(&ids);
     }
 
-    fn reanclar_fichas(&mut self) {
-        let ids: Vec<i64> = self.fichas_visibles().iter().map(|f| f.id).collect();
-        self.cursor_fichas.reanclar(&ids);
+    fn reanclar_modos(&mut self, hosts: &[Host], grupos: &[Grupo], ahora: &str) {
+        let ids: Vec<i64> = self
+            .modos_visibles(hosts, grupos, ahora)
+            .iter()
+            .map(|m| m.id)
+            .collect();
+        self.cursor_modos.reanclar(&ids);
     }
 
-    fn reanclar_permisos(&mut self, ahora: &str) {
-        let ids: Vec<i64> = self.permisos_visibles(ahora).iter().map(|p| p.id).collect();
-        self.cursor_permisos.reanclar(&ids);
-    }
-
-    /// El permiso elegido.
-    #[must_use]
-    pub fn permiso_actual(&self, ahora: &str) -> Option<&PermisoAgente> {
-        let visibles = self.permisos_visibles(ahora);
-        let ids: Vec<i64> = visibles.iter().map(|p| p.id).collect();
-        let posicion = self.cursor_permisos.posicion(&ids);
-        visibles.get(posicion).copied()
+    fn reanclar_conectados(&mut self) {
+        let ids: Vec<u32> = self
+            .conectados_visibles()
+            .iter()
+            .map(|c| c.puerta_id)
+            .collect();
+        self.cursor_conectados.reanclar(&ids);
     }
 
     /// Lo que se vacía cuando se pierde la conexión con el servidor: nada de
@@ -628,52 +695,84 @@ impl EstadoAgentes {
     fn olvidar_lo_del_servidor(&mut self) {
         self.peticiones.clear();
         self.actividad.clear();
+        self.conectados.clear();
         self.salidas.clear();
         self.con_sudo_en_vuelo.clear();
         self.reanclar_peticiones();
         self.reanclar_actividad();
+        self.reanclar_conectados();
+    }
+
+    /// El filtro del bloque con el foco.
+    #[must_use]
+    pub fn filtro_del_bloque(&self) -> &str {
+        &self.filtros[self.bloque.indice()]
     }
 }
 
 /// Las acciones confirmadas de la vista Agentes (viven en
-/// `AccionDialogo::Agentes`). Cada una lleva fijados el id y el nombre del
-/// agente sobre el que se preguntó: confirmar no relee la lista.
+/// `AccionDialogo::Agentes`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AccionAgentes {
-    /// `R`: hacer una clave nueva; la anterior deja de valer al momento.
-    RehacerClave { agente_id: i64, nombre: String },
-    /// `D`: retirar la ficha (baja lógica final).
-    RetirarFicha { agente_id: i64, nombre: String },
+    /// `R`: rehacer la clave del equipo; la anterior deja de valer al momento.
+    RehacerClave,
 }
 
-/// «Cortado: 2 pendientes, 1 en curso · 3 permisos retirados».
-#[must_use]
-pub fn texto_del_corte(permisos: usize, pendientes: u32, en_curso: u32) -> String {
-    let pendientes_texto = if pendientes == 1 {
+/// «2 modos (1 vía libre)», «1 modo» o «0 modos».
+fn texto_de_modos(corte: CorteModos) -> String {
+    let modos = if corte.modos == 1 {
+        "1 modo".to_string()
+    } else {
+        format!("{} modos", corte.modos)
+    };
+    match corte.libres {
+        0 => modos,
+        1 => format!("{modos} (1 vía libre)"),
+        libres => format!("{modos} ({libres} vías libres)"),
+    }
+}
+
+/// «2 modos quitados (1 vía libre)» o «1 modo quitado», para REGISTRO.
+fn texto_de_quitados(corte: CorteModos) -> String {
+    let modos = if corte.modos == 1 {
+        "1 modo quitado".to_string()
+    } else {
+        format!("{} modos quitados", corte.modos)
+    };
+    match corte.libres {
+        0 => modos,
+        1 => format!("{modos} (1 vía libre)"),
+        libres => format!("{modos} ({libres} vías libres)"),
+    }
+}
+
+/// «1 pendiente» o «2 pendientes».
+fn texto_de_pendientes(pendientes: u32) -> String {
+    if pendientes == 1 {
         "1 pendiente".to_string()
     } else {
         format!("{pendientes} pendientes")
-    };
-    let permisos_texto = if permisos == 1 {
-        "1 permiso retirado".to_string()
-    } else {
-        format!("{permisos} permisos retirados")
-    };
-    format!("Cortado: {pendientes_texto}, {en_curso} en curso · {permisos_texto}")
+    }
 }
 
-/// «NO se retiraron los permisos: disco lleno · cortado: 2 pendientes, 1 en
-/// curso»: el corte cuyos permisos no se pudieron retirar. Lo primero que se
-/// lee es lo que falló: los permisos siguen vigentes.
+/// «Cortado: 2 modos (1 vía libre), 1 pendiente, 1 en curso».
 #[must_use]
-pub fn texto_del_corte_sin_permisos(motivo: &str, pendientes: u32, en_curso: u32) -> String {
-    let pendientes_texto = if pendientes == 1 {
-        "1 pendiente".to_string()
-    } else {
-        format!("{pendientes} pendientes")
-    };
+pub fn texto_del_corte(corte: CorteModos, pendientes: u32, en_curso: u32) -> String {
     format!(
-        "NO se retiraron los permisos: {motivo} · cortado: {pendientes_texto}, {en_curso} en curso"
+        "Cortado: {}, {}, {en_curso} en curso",
+        texto_de_modos(corte),
+        texto_de_pendientes(pendientes)
+    )
+}
+
+/// «NO se quitaron los modos: disco lleno · cortado: 2 pendientes, 1 en
+/// curso»: el corte cuyos modos no se pudieron quitar. Lo primero que se lee
+/// es lo que falló: los modos siguen vigentes.
+#[must_use]
+pub fn texto_del_corte_sin_modos(motivo: &str, pendientes: u32, en_curso: u32) -> String {
+    format!(
+        "NO se quitaron los modos: {motivo} · cortado: {}, {en_curso} en curso",
+        texto_de_pendientes(pendientes)
     )
 }
 
@@ -701,7 +800,8 @@ impl App {
 
     // ------------------------------------------------------- entrar y salir
 
-    /// `F11`, `prefijo a` y la paleta: abre la vista y relee fichas y permisos.
+    /// `F11`, `prefijo a` y la paleta: abre la vista y relee la clave y los
+    /// modos.
     pub(crate) fn abrir_agentes(&mut self) {
         if self.vista != Vista::Agentes {
             self.vista_previa = Some(self.vista);
@@ -734,29 +834,31 @@ impl App {
         self.sucio = true;
     }
 
-    /// Relee fichas y permisos del almacén y ajusta las filas elegidas.
+    /// Relee del almacén la clave (y mira su fichero) y los modos, y ajusta las
+    /// filas elegidas. Si algo no se puede leer, lo dice y conserva lo que
+    /// había.
     pub fn recargar_agentes(&mut self) {
-        let fichas = match self.almacen.listar_agentes() {
-            Ok(fichas) => fichas,
+        let clave = match self.almacen.clave_agentes() {
+            Ok(clave) => clave,
             Err(error) => {
                 self.mensaje(error.to_string(), true);
                 return;
             }
         };
-        let mut permisos = HashMap::new();
-        for ficha in fichas.iter().filter(|ficha| !ficha.esta_retirada()) {
-            match self.almacen.listar_permisos_agente(ficha.id) {
-                Ok(lista) => {
-                    permisos.insert(ficha.id, lista);
-                }
-                Err(error) => {
-                    self.mensaje(error.to_string(), true);
-                    return;
-                }
+        let modos = match self.almacen.listar_modos_agentes() {
+            Ok(modos) => modos,
+            Err(error) => {
+                self.mensaje(error.to_string(), true);
+                return;
             }
-        }
-        self.agentes.fichas = fichas;
-        self.agentes.permisos_por_agente = permisos;
+        };
+        // El fichero solo se mira si hay clave guardada: sin ella, la vista
+        // dice «sin clave» y no hay nada con qué comparar.
+        self.agentes.fichero = clave
+            .as_ref()
+            .map(|guardada| clave::estado(Some(guardada), &clave::ruta(&self.rutas)));
+        self.agentes.clave = clave;
+        self.agentes.modos = modos;
         self.reanclar_todo_agentes();
         self.sucio = true;
     }
@@ -765,8 +867,9 @@ impl App {
         let ahora = crate::modelo::fecha_ahora();
         self.agentes.reanclar_peticiones();
         self.agentes.reanclar_actividad();
-        self.agentes.reanclar_fichas();
-        self.agentes.reanclar_permisos(&ahora);
+        self.agentes
+            .reanclar_modos(&self.hosts, &self.grupos, &ahora);
+        self.agentes.reanclar_conectados();
     }
 
     /// Las líneas del diálogo APAGAR SERVIDOR: lo que se pierde. Las peticiones
@@ -790,23 +893,24 @@ impl App {
     /// El servidor ha caído (o se ha apagado): lo que decían sus listas ya no
     /// vale y lo que esperaba su respuesta (las aprobaciones abiertas y los
     /// cortes en vuelo) tampoco. Un corte que esperaba su respuesta se anota
-    /// igualmente: Ok si los permisos se retiraron y Error, con su motivo, si no.
+    /// igualmente: Ok si los modos se quitaron y Error, con su motivo, si no.
     pub(crate) fn agentes_servidor_caido(&mut self) {
-        let cortes: Vec<Result<usize, String>> = self
+        let cortes: Vec<Result<CorteModos, String>> = self
             .agentes
             .cortes
             .drain()
             .map(|(_, cortes)| cortes)
             .collect();
-        for retirados in cortes {
-            match retirados {
-                Ok(permisos) => self.anotar(
+        for quitados in cortes {
+            match quitados {
+                Ok(corte) => self.anotar(
                     crate::registro::AGENTES_CORTADOS,
                     None,
                     None,
                     &format!(
-                        "{permisos} permisos retirados · sin respuesta del servidor: lo \
-                         pendiente y lo que corría se cortó con él"
+                        "{} · sin respuesta del servidor: lo pendiente y lo que corría se \
+                         cortó con él",
+                        texto_de_quitados(corte)
                     ),
                     ResultadoRegistro::Ok,
                 ),
@@ -816,12 +920,12 @@ impl App {
                         None,
                         None,
                         &format!(
-                            "no se pudieron retirar los permisos: {motivo} · sin respuesta del \
+                            "no se pudieron quitar los modos: {motivo} · sin respuesta del \
                              servidor: lo pendiente y lo que corría se cortó con él"
                         ),
                         ResultadoRegistro::Error,
                     );
-                    self.mensaje(format!("NO se retiraron los permisos: {motivo}"), true);
+                    self.mensaje(format!("NO se quitaron los modos: {motivo}"), true);
                 }
             }
         }
@@ -835,9 +939,9 @@ impl App {
     }
 
     /// Cada tick (200 ms), con la vista a la vista: repinta cada segundo (las
-    /// antigüedades y los permisos que caducan cambian solos) y relee el
-    /// almacén cada 5 s, porque `magi agentes cortar` y otras ventanas cambian
-    /// fichas y permisos por fuera. No relee con un diálogo abierto.
+    /// antigüedades y los modos que caducan cambian solos) y relee el almacén
+    /// cada 5 s, porque `magi agentes` y otras ventanas cambian la clave y los
+    /// modos por fuera. No relee con un diálogo abierto.
     pub(crate) fn tick_agentes(&mut self) {
         if self.vista != Vista::Agentes {
             return;
@@ -860,11 +964,11 @@ impl App {
         if let Some(inicio) = inicio(Lista::AgentesPeticiones) {
             self.agentes.cursor_peticiones.inicio = inicio;
         }
-        if let Some(inicio) = inicio(Lista::AgentesFichas) {
-            self.agentes.cursor_fichas.inicio = inicio;
+        if let Some(inicio) = inicio(Lista::AgentesModos) {
+            self.agentes.cursor_modos.inicio = inicio;
         }
-        if let Some(inicio) = inicio(Lista::AgentesPermisos) {
-            self.agentes.cursor_permisos.inicio = inicio;
+        if let Some(inicio) = inicio(Lista::AgentesConectados) {
+            self.agentes.cursor_conectados.inicio = inicio;
         }
         if let Some(inicio) = inicio(Lista::AgentesActividad) {
             self.agentes.cursor_actividad.inicio = inicio;
@@ -874,9 +978,10 @@ impl App {
     // ------------------------------------------------- eventos del servidor
 
     /// Eventos del servidor de los agentes (`PeticionesAgente`,
-    /// `ActividadAgentes`, `AgentesCortados`...). Devuelve `true` si consume el
-    /// mensaje. Los del diálogo de aprobación (`DetallePeticion`,
-    /// `PeticionAgenteResuelta`...) los resuelve antes `evento_aprobacion_agente`.
+    /// `ActividadAgentes`, `AgentesConectados`, `AgentesCortados`...). Devuelve
+    /// `true` si consume el mensaje. Los del diálogo de aprobación
+    /// (`DetallePeticion`, `PeticionAgenteResuelta`...) los resuelve antes
+    /// `evento_aprobacion_agente`.
     pub(crate) fn evento_agentes(&mut self, mensaje: &MensajeServidor) -> bool {
         if self.evento_aprobacion_agente(mensaje) {
             return true;
@@ -888,6 +993,10 @@ impl App {
             }
             MensajeServidor::ActividadAgentes { lista } => {
                 self.actividad_recibida(lista);
+                true
+            }
+            MensajeServidor::AgentesConectados { lista } => {
+                self.conectados_recibidos(lista);
                 true
             }
             MensajeServidor::SalidaAgente {
@@ -906,7 +1015,8 @@ impl App {
                 );
                 true
             }
-            // CONTRATO-S1-U: «Cortado: N modos (M vías libres)…», con `libres`.
+            // `libres` son las vías libres que cerró el servidor (Sprint 2);
+            // lo que dice la barra cuenta los modos libres quitados aquí.
             MensajeServidor::AgentesCortados {
                 peticion_id,
                 pendientes,
@@ -927,9 +1037,12 @@ impl App {
                 peticiones_agente, ..
             } => {
                 // Lo que estaba en vuelo se perdió con la conexión anterior; la
-                // lista de peticiones es la del servidor al que nos hemos unido.
+                // lista de peticiones es la del servidor al que nos hemos unido,
+                // y la de conectados llega justo detrás (`AgentesConectados`).
                 self.agentes.sin_servidor = false;
                 self.agentes.salidas.clear();
+                self.agentes.conectados.clear();
+                self.agentes.reanclar_conectados();
                 self.peticiones_recibidas(peticiones_agente);
                 false
             }
@@ -968,6 +1081,16 @@ impl App {
         }
         self.agentes.actividad = actividad;
         self.agentes.reanclar_actividad();
+        self.sucio = true;
+    }
+
+    fn conectados_recibidos(&mut self, lista: &[InfoAgenteConectado]) {
+        self.agentes.conectados = lista
+            .iter()
+            .take(TOPE_CONECTADOS)
+            .map(conectado_de_fuera)
+            .collect();
+        self.agentes.reanclar_conectados();
         self.sucio = true;
     }
 
@@ -1045,38 +1168,38 @@ impl App {
     }
 
     fn cortados_recibidos(&mut self, peticion_id: u64, pendientes: u32, en_curso: u32) {
-        let Some(retirados) = self.agentes.cortes.remove(&peticion_id) else {
+        let Some(quitados) = self.agentes.cortes.remove(&peticion_id) else {
             return;
         };
-        match retirados {
-            Ok(permisos) => {
+        match quitados {
+            Ok(corte) => {
                 self.anotar(
                     crate::registro::AGENTES_CORTADOS,
                     None,
                     None,
                     &format!(
-                        "{permisos} permisos retirados · {pendientes} pendientes y {en_curso} en \
-                         curso cortadas"
+                        "{} · {pendientes} pendientes y {en_curso} en curso cortadas",
+                        texto_de_quitados(corte)
                     ),
                     ResultadoRegistro::Ok,
                 );
-                self.mensaje(texto_del_corte(permisos, pendientes, en_curso), false);
+                self.mensaje(texto_del_corte(corte, pendientes, en_curso), false);
             }
             Err(motivo) => {
-                // Lo pendiente se cortó, pero los permisos siguen vigentes: el
+                // Lo pendiente se cortó, pero los modos siguen vigentes: el
                 // agente conserva el acceso. Se dice y se anota como un fallo.
                 self.anotar(
                     crate::registro::AGENTES_CORTADOS,
                     None,
                     None,
                     &format!(
-                        "no se pudieron retirar los permisos: {motivo} · {pendientes} pendientes \
-                         y {en_curso} en curso cortadas"
+                        "no se pudieron quitar los modos: {motivo} · {pendientes} pendientes y \
+                         {en_curso} en curso cortadas"
                     ),
                     ResultadoRegistro::Error,
                 );
                 self.mensaje(
-                    texto_del_corte_sin_permisos(&motivo, pendientes, en_curso),
+                    texto_del_corte_sin_modos(&motivo, pendientes, en_curso),
                     true,
                 );
             }
@@ -1090,25 +1213,25 @@ impl App {
                 format!("no se pudo pedir lo que vio el agente: {mensaje}"),
                 true,
             );
-        } else if let Some(retirados) = self.agentes.cortes.remove(&peticion_id) {
-            match retirados {
-                Ok(permisos) => {
-                    // Los permisos sí se retiraron: eso queda dicho aunque el
+        } else if let Some(quitados) = self.agentes.cortes.remove(&peticion_id) {
+            match quitados {
+                Ok(corte) => {
+                    // Los modos sí se quitaron: eso queda dicho aunque el
                     // servidor no haya podido cortar lo demás.
                     self.anotar(
                         crate::registro::AGENTES_CORTADOS,
                         None,
                         None,
                         &format!(
-                            "{permisos} permisos retirados · el servidor no pudo cortar lo \
-                             pendiente: {mensaje}"
+                            "{} · el servidor no pudo cortar lo pendiente: {mensaje}",
+                            texto_de_quitados(corte)
                         ),
                         ResultadoRegistro::Error,
                     );
                     self.mensaje(
                         format!(
-                            "permisos retirados ({permisos}), pero el servidor no pudo cortar lo \
-                             pendiente: {mensaje}"
+                            "{}, pero el servidor no pudo cortar lo pendiente: {mensaje}",
+                            texto_de_quitados(corte)
                         ),
                         true,
                     );
@@ -1119,15 +1242,15 @@ impl App {
                         None,
                         None,
                         &format!(
-                            "no se pudieron retirar los permisos: {motivo} · el servidor no pudo \
+                            "no se pudieron quitar los modos: {motivo} · el servidor no pudo \
                              cortar lo pendiente: {mensaje}"
                         ),
                         ResultadoRegistro::Error,
                     );
                     self.mensaje(
                         format!(
-                            "NO se retiraron los permisos: {motivo} · y el servidor no pudo \
-                             cortar lo pendiente: {mensaje}"
+                            "NO se quitaron los modos: {motivo} · y el servidor no pudo cortar lo \
+                             pendiente: {mensaje}"
                         ),
                         true,
                     );
@@ -1169,12 +1292,11 @@ impl App {
             KeyCode::Home => self.mover_agentes(isize::MIN / 2),
             KeyCode::End => self.mover_agentes(isize::MAX / 2),
             KeyCode::Enter => self.intro_agentes(),
-            KeyCode::Char('n') => self.abrir_nuevo_agente(),
-            KeyCode::Char('p') => self.abrir_dar_permiso(),
-            KeyCode::Char('r') => self.renovar_permiso_elegido(),
-            KeyCode::Char('x') => self.retirar_permiso_elegido(),
+            KeyCode::Char('m') => self.abrir_dar_modo(),
+            KeyCode::Char('r') => self.renovar_modo_elegido(),
+            KeyCode::Char('x') => self.quitar_modo_elegido(),
+            KeyCode::Char('c') => self.abrir_configurar_agente(),
             KeyCode::Char('R') => self.preguntar_rehacer_clave(),
-            KeyCode::Char('D') => self.preguntar_retirar_ficha(),
             KeyCode::Char('X') => self.cortar_todo_agentes(),
             KeyCode::Char('/') => self.empezar_filtro_agentes(),
             KeyCode::Esc | KeyCode::Char('q') => {
@@ -1191,8 +1313,8 @@ impl App {
     fn filas_de_pagina_agentes(&self) -> isize {
         let lista = match self.agentes.bloque {
             BloqueAgentes::Peticiones => Lista::AgentesPeticiones,
-            BloqueAgentes::Agentes => Lista::AgentesFichas,
-            BloqueAgentes::Permisos => Lista::AgentesPermisos,
+            BloqueAgentes::Modos => Lista::AgentesModos,
+            BloqueAgentes::Conectados => Lista::AgentesConectados,
             BloqueAgentes::Actividad => Lista::AgentesActividad,
         };
         self.disposicion.filas(lista) as isize
@@ -1209,7 +1331,6 @@ impl App {
 
     /// Mueve la elección del bloque con el foco.
     fn mover_agentes(&mut self, delta: isize) {
-        let ahora = crate::modelo::fecha_ahora();
         match self.agentes.bloque {
             BloqueAgentes::Peticiones => {
                 let ids: Vec<u64> = self
@@ -1220,26 +1341,24 @@ impl App {
                     .collect();
                 self.agentes.cursor_peticiones.mover(&ids, delta);
             }
-            BloqueAgentes::Agentes => {
+            BloqueAgentes::Modos => {
+                let ahora = crate::modelo::fecha_ahora();
                 let ids: Vec<i64> = self
                     .agentes
-                    .fichas_visibles()
+                    .modos_visibles(&self.hosts, &self.grupos, &ahora)
                     .iter()
-                    .map(|f| f.id)
+                    .map(|m| m.id)
                     .collect();
-                self.agentes.cursor_fichas.mover(&ids, delta);
-                // Otro agente, otros permisos: la elección empieza arriba.
-                self.agentes.cursor_permisos = Cursor::default();
-                self.agentes.reanclar_permisos(&ahora);
+                self.agentes.cursor_modos.mover(&ids, delta);
             }
-            BloqueAgentes::Permisos => {
-                let ids: Vec<i64> = self
+            BloqueAgentes::Conectados => {
+                let ids: Vec<u32> = self
                     .agentes
-                    .permisos_visibles(&ahora)
+                    .conectados_visibles()
                     .iter()
-                    .map(|p| p.id)
+                    .map(|c| c.puerta_id)
                     .collect();
-                self.agentes.cursor_permisos.mover(&ids, delta);
+                self.agentes.cursor_conectados.mover(&ids, delta);
             }
             BloqueAgentes::Actividad => {
                 let ids: Vec<u64> = self
@@ -1257,8 +1376,7 @@ impl App {
         }
     }
 
-    /// `↵`: revisa la petición, enseña lo que vio el agente o pasa a los
-    /// permisos del agente elegido.
+    /// `↵`: revisa la petición o enseña lo que vio el agente.
     fn intro_agentes(&mut self) {
         match self.agentes.bloque {
             BloqueAgentes::Peticiones => {
@@ -1266,12 +1384,7 @@ impl App {
                     self.revisar_peticion_agente(id);
                 }
             }
-            BloqueAgentes::Agentes => {
-                if self.agentes.ficha_actual().is_some() {
-                    self.agentes.bloque = BloqueAgentes::Permisos;
-                }
-            }
-            BloqueAgentes::Permisos => {}
+            BloqueAgentes::Modos | BloqueAgentes::Conectados => {}
             BloqueAgentes::Actividad => self.pedir_salida_agente(),
         }
     }
@@ -1279,25 +1392,13 @@ impl App {
     // ------------------------------------------------------------- filtro
 
     fn empezar_filtro_agentes(&mut self) {
-        if self.agentes.bloque == BloqueAgentes::Permisos {
-            self.mensaje(
-                "los permisos no se filtran: son los del agente elegido",
-                true,
-            );
-            return;
-        }
         self.agentes.filtrando = true;
     }
 
     fn cambiar_filtro_agentes(&mut self, filtro: String) {
         let indice = self.agentes.bloque.indice();
         self.agentes.filtros[indice] = filtro;
-        let ahora = crate::modelo::fecha_ahora();
-        self.agentes.reanclar_peticiones();
-        self.agentes.reanclar_actividad();
-        self.agentes.reanclar_fichas();
-        self.agentes.cursor_permisos = Cursor::default();
-        self.agentes.reanclar_permisos(&ahora);
+        self.reanclar_todo_agentes();
     }
 
     fn tecla_filtro_agentes(&mut self, tecla: KeyEvent) {
@@ -1356,181 +1457,75 @@ impl App {
         true
     }
 
-    // ------------------------------------------------- nuevo agente y clave
+    // ------------------------------------------------------ dar un modo
 
-    /// `n`: nombre y nota del agente nuevo.
-    fn abrir_nuevo_agente(&mut self) {
-        self.dialogo = Some(Dialogo::Agentes(Box::new(DialogoAgentes::Nuevo(
-            FormularioNuevo::default(),
-        ))));
-    }
-
-    /// `↵` en NUEVO AGENTE: valida, hace la clave, guarda la ficha con su
-    /// huella y su prefijo y enseña la clave una sola vez. Si algo falla, el
-    /// diálogo sigue con el error.
-    fn crear_agente_desde(&mut self, mut formulario: FormularioNuevo) {
-        let nombre = formulario.nombre.texto.trim().to_string();
-        let nota = formulario.nota.texto.trim().to_string();
-        let resultado = crate::almacen::agentes::validar_nombre(&nombre)
-            .and_then(|()| crate::almacen::agentes::validar_nota(&nota));
-        if let Err(error) = resultado {
-            formulario.error = Some(error.to_string());
-            self.dialogo = Some(Dialogo::Agentes(Box::new(DialogoAgentes::Nuevo(
-                formulario,
-            ))));
-            return;
+    /// Avisa al servidor de que esta ventana escribió MODOS_AGENTES, para que
+    /// relea los modos (y, desde el Sprint 2, abra, cierre o rearme las vías
+    /// libres). Sin servidor no hay a quién avisar: al arrancar los lee.
+    fn modos_cambiados(&mut self) {
+        if self.servidor_de_agentes_vivo() {
+            self.servidor.enviar(MensajeCliente::ModosCambiados);
         }
-        let clave = match (self.agentes.generador)() {
-            Ok(clave) => clave,
-            Err(error) => {
-                formulario.error = Some(error);
-                self.dialogo = Some(Dialogo::Agentes(Box::new(DialogoAgentes::Nuevo(
-                    formulario,
-                ))));
-                return;
-            }
-        };
-        let id = match self
-            .almacen
-            .crear_agente(&nombre, &nota, &clave.hash, &clave.prefijo)
-        {
-            Ok(id) => id,
-            Err(error) => {
-                formulario.error = Some(error.to_string());
-                self.dialogo = Some(Dialogo::Agentes(Box::new(DialogoAgentes::Nuevo(
-                    formulario,
-                ))));
-                return;
-            }
-        };
-        // La ficha ya está guardada: ahora sí consta, y solo con el prefijo.
-        self.anotar(
-            crate::registro::AGENTE_CREADO,
-            None,
-            None,
-            &format!("{nombre} · clave {}", clave.prefijo),
-            ResultadoRegistro::Ok,
-        );
-        self.agentes.filtros = Default::default();
-        self.recargar_agentes();
-        self.elegir_ficha(id);
-        self.mensaje(
-            format!("agente «{nombre}» creado: la clave se enseña una sola vez"),
-            false,
-        );
-        // Otro diálogo, otra vez desde arriba: la clave no puede quedar
-        // desplazada fuera de la vista por lo que desplazó el formulario.
-        self.desplazamiento_modal = 0;
-        self.dialogo = Some(Dialogo::Agentes(Box::new(DialogoAgentes::Clave(
-            ClaveNueva {
-                nombre,
-                clave: clave.clave,
-                prefijo: clave.prefijo,
-                rehecha: false,
-            },
-        ))));
     }
 
-    /// Deja elegida la ficha `id` y los permisos desde arriba.
-    fn elegir_ficha(&mut self, id: i64) {
-        let ids: Vec<i64> = self
-            .agentes
-            .fichas_visibles()
-            .iter()
-            .map(|f| f.id)
-            .collect();
-        self.agentes.cursor_fichas.elegir(id, &ids);
-        self.agentes.cursor_permisos = Cursor::default();
-        let ahora = crate::modelo::fecha_ahora();
-        self.agentes.reanclar_permisos(&ahora);
-    }
-
-    /// `c` y `g` en el diálogo de la clave: copia el bloque de configuración
-    /// (con la clave dentro) por la única vía de copiar. La clave se queda en
-    /// el diálogo; el texto que se copia se borra de la memoria al terminar.
-    fn copiar_bloque_de_clave(&mut self, clave: &ClaveNueva, generico: bool) {
-        let texto = if generico {
-            config_claude::bloque_generico(&clave.nombre, &clave.clave, &self.rutas)
-        } else {
-            config_claude::bloque_claude(&clave.nombre, &clave.clave, &self.rutas)
-        };
-        let que = if generico {
-            "bloque genérico (mcpServers)"
-        } else {
-            "bloque de Claude Code"
-        };
-        self.copiar(texto, ParaQue::Texto(que.to_string()));
-    }
-
-    // ----------------------------------------------------------- dar permiso
-
-    /// `p`: nivel, destinos, duración y «sensibles» para el agente elegido.
-    fn abrir_dar_permiso(&mut self) {
-        let Some(ficha) = self.agentes.ficha_actual().cloned() else {
-            self.mensaje("no hay ningún agente: n crea uno", true);
-            return;
-        };
-        let horas = self.config.agentes.modo_horas_efectivo();
-        let formulario = FormularioPermiso::nuevo(
-            ficha.id,
-            &ficha.nombre,
+    /// `m`: MODO PARA AGENTES con el inventario de ahora (también la paleta).
+    pub(crate) fn abrir_dar_modo(&mut self) {
+        let formulario = FormularioModo::nuevo(
             &self.hosts,
             &self.grupos,
             &self.etiquetas,
-            horas,
+            self.config.agentes.modo_horas_efectivo(),
+            self.config.agentes.libre_min_efectivo(),
         );
-        self.dialogo = Some(Dialogo::Agentes(Box::new(DialogoAgentes::Permiso(
-            Box::new(formulario),
-        ))));
+        self.desplazamiento_modal = 0;
+        self.dialogo = Some(Dialogo::Agentes(Box::new(DialogoAgentes::Modo(Box::new(
+            formulario,
+        )))));
     }
 
-    /// `↵` en DAR PERMISO: lo guarda con lo que había marcado al abrir. Si el
-    /// almacén lo rechaza (un host que no es `ssh`, `sin-agentes`...), enseña
-    /// su error en el diálogo.
-    fn dar_permiso_desde(&mut self, mut formulario: Box<FormularioPermiso>) {
+    /// `↵` en MODO PARA AGENTES: lo da con lo que había marcado al abrir. Si
+    /// el almacén lo rechaza (un host que no es `ssh`, `sin-agentes`, «todos»
+    /// con la vía libre...), enseña su error en el diálogo.
+    ///
+    /// CONTRATO-S2-LIBRE: con *libre*, `↵` dará paso a la preparación
+    /// (`PrepararLibre`) y la vía libre se abrirá con `Ctrl+K`. Hasta el Sprint
+    /// 2 se da sin preparar, y el servidor la trata como *con aprobación*.
+    fn dar_modo_desde(&mut self, mut formulario: Box<FormularioModo>) {
         let destinos = formulario.marcados();
         if destinos.is_empty() {
             formulario.error = Some("marca al menos un destino (espacio)".to_string());
-            self.dialogo = Some(Dialogo::Agentes(Box::new(DialogoAgentes::Permiso(
-                formulario,
-            ))));
+            self.reabrir_dialogo_agentes(DialogoAgentes::Modo(formulario));
             return;
         }
-        let resultado = self.almacen.dar_permiso_agente(
-            formulario.agente_id,
-            formulario.nivel,
-            formulario.sensibles,
-            &destinos,
-            formulario.horas(),
-        );
+        let modo = formulario.modo;
+        let resultado = self
+            .almacen
+            .dar_modo_agentes(modo, &destinos, formulario.duracion_min());
         match resultado {
-            Ok(permiso_id) => {
+            Ok(modo_id) => {
                 let caduca = self
                     .almacen
-                    .obtener_permiso_agente(permiso_id)
+                    .obtener_modo_agentes(modo_id)
                     .ok()
                     .flatten()
-                    .map(|permiso| permiso.caduca_en)
+                    .map(|dado| dado.caduca_en)
                     .unwrap_or_default();
-                let nombres = self.texto_de_destinos(&destinos);
+                let nombres = texto_de_destinos(&destinos, &self.hosts, &self.grupos);
                 self.anotar(
-                    crate::registro::PERMISO_AGENTE_DADO,
+                    crate::registro::MODO_AGENTES_DADO,
                     None,
                     None,
-                    &format!(
-                        "{} · {} · {nombres} · hasta {caduca} · sensibles: {}",
-                        formulario.agente,
-                        formulario.nivel.como_texto(),
-                        if formulario.sensibles { "sí" } else { "no" }
-                    ),
+                    &format!("{} · {nombres} · hasta {caduca}", modo.como_texto()),
                     ResultadoRegistro::Ok,
                 );
+                self.modos_cambiados();
+                self.agentes.filtros[BloqueAgentes::Modos.indice()].clear();
                 self.recargar_agentes();
+                self.elegir_modo(modo_id);
                 self.mensaje(
                     format!(
-                        "permiso dado a «{}»: {} en {nombres}{}",
-                        formulario.agente,
-                        formulario.nivel.como_texto(),
+                        "modo «{}» dado en {nombres}{}",
+                        modo.para_persona(),
                         texto_de_fecha(&caduca)
                             .map(|fecha| format!(" hasta {fecha}"))
                             .unwrap_or_default()
@@ -1540,88 +1535,82 @@ impl App {
             }
             Err(error) => {
                 formulario.error = Some(error.to_string());
-                self.dialogo = Some(Dialogo::Agentes(Box::new(DialogoAgentes::Permiso(
-                    formulario,
-                ))));
+                self.reabrir_dialogo_agentes(DialogoAgentes::Modo(formulario));
             }
         }
     }
 
-    /// Los nombres de unos destinos con el inventario de ahora: «web-01, grupo
-    /// produccion, etiqueta staging».
-    #[must_use]
-    pub fn texto_de_destinos(&self, destinos: &[DestinoPermiso]) -> String {
-        if destinos.is_empty() {
-            return "sin destinos".to_string();
-        }
-        destinos
+    /// Deja elegido el modo `id` con el foco en MODOS.
+    fn elegir_modo(&mut self, id: i64) {
+        let ahora = crate::modelo::fecha_ahora();
+        let ids: Vec<i64> = self
+            .agentes
+            .modos_visibles(&self.hosts, &self.grupos, &ahora)
             .iter()
-            .map(|destino| match destino {
-                DestinoPermiso::Host(id) => self
-                    .hosts
-                    .iter()
-                    .find(|host| host.id == *id)
-                    .map_or_else(|| format!("host #{id}"), |host| limpiar(&host.nombre)),
-                DestinoPermiso::Grupo(id) => self
-                    .grupos
-                    .iter()
-                    .find(|grupo| grupo.id == *id)
-                    .map_or_else(
-                        || format!("grupo #{id}"),
-                        |grupo| format!("grupo {}", limpiar(&grupo.nombre)),
-                    ),
-                DestinoPermiso::Etiqueta(etiqueta) => format!("etiqueta {}", limpiar(etiqueta)),
-            })
-            .collect::<Vec<_>>()
-            .join(", ")
+            .map(|m| m.id)
+            .collect();
+        self.agentes.cursor_modos.elegir(id, &ids);
+        self.agentes.bloque = BloqueAgentes::Modos;
     }
 
-    /// `r`: renueva el permiso elegido con la duración por defecto. Renovar
-    /// fija `caduca_en = ahora + duración`: no suma, así que renovar uno que
-    /// aún tiene mucho puede acortarlo, y se dice.
-    fn renovar_permiso_elegido(&mut self) {
-        if !self.puede_actuar_sobre_permiso("renovar") {
+    /// `r`: renueva el modo elegido desde ahora, con la duración con la que se
+    /// dio (o, si no se sabe, la de `[agentes]`). Renovar fija `caduca_en =
+    /// ahora + duración`: no suma. Una vía libre caducada no se renueva: se da
+    /// otra (informe §7.12).
+    fn renovar_modo_elegido(&mut self) {
+        if !self.puede_actuar_sobre_modo("renovar") {
             return;
         }
         let ahora = crate::modelo::fecha_ahora();
-        let Some(permiso) = self.agentes.permiso_actual(&ahora).cloned() else {
-            self.mensaje("este agente no tiene permisos que renovar: p da uno", true);
+        let Some(modo) = self
+            .agentes
+            .modo_actual(&self.hosts, &self.grupos, &ahora)
+            .cloned()
+        else {
+            self.mensaje("no hay ningún modo que renovar: m da uno", true);
             return;
         };
-        let agente = self
-            .agentes
-            .ficha_actual()
-            .map(|ficha| ficha.nombre.clone())
-            .unwrap_or_default();
-        let horas = self.config.agentes.modo_horas_efectivo();
-        match self.almacen.renovar_permiso_agente(permiso.id, horas) {
+        if modo.modo == ModoAgente::Libre && !modo.vigente(&ahora) {
+            self.mensaje("una vía libre caducada no se renueva: da otra con m", true);
+            return;
+        }
+        let minutos = duracion_elegida(&modo).unwrap_or(match modo.modo {
+            ModoAgente::Libre => self.config.agentes.libre_min_efectivo(),
+            ModoAgente::Mirar | ModoAgente::ConAprobacion => {
+                self.config.agentes.modo_horas_efectivo() * 60
+            }
+        });
+        match self.almacen.renovar_modo_agentes(modo.id, minutos) {
             Ok(true) => {
-                let nuevo = self
+                let caduca = self
                     .almacen
-                    .obtener_permiso_agente(permiso.id)
+                    .obtener_modo_agentes(modo.id)
                     .ok()
-                    .flatten();
-                let caduca = nuevo.map(|p| p.caduca_en).unwrap_or_default();
+                    .flatten()
+                    .map(|dado| dado.caduca_en)
+                    .unwrap_or_default();
+                let nombres = texto_de_destinos(&modo.destinos, &self.hosts, &self.grupos);
                 self.anotar(
-                    crate::registro::PERMISO_AGENTE_RENOVADO,
+                    crate::registro::MODO_AGENTES_RENOVADO,
                     None,
                     None,
-                    &format!("{agente} · permiso {} · hasta {caduca}", permiso.id),
+                    &format!("{} · {nombres} · hasta {caduca}", modo.modo.como_texto()),
                     ResultadoRegistro::Ok,
                 );
-                let acorta = permiso.vigente(&ahora)
-                    && chrono::DateTime::parse_from_rfc3339(&caduca)
-                        .ok()
-                        .zip(chrono::DateTime::parse_from_rfc3339(&permiso.caduca_en).ok())
+                self.modos_cambiados();
+                let acorta = modo.vigente(&ahora)
+                    && instante(&caduca)
+                        .zip(instante(&modo.caduca_en))
                         .is_some_and(|(nueva, antes)| nueva < antes);
                 let hasta = texto_de_fecha(&caduca).unwrap_or_default();
                 let mensaje = if acorta {
                     format!(
-                        "permiso renovado hasta {hasta}: renovar cuenta desde ahora y antes \
-                         duraba más"
+                        "modo «{}» renovado hasta {hasta}: renovar cuenta desde ahora y antes \
+                         duraba más",
+                        modo.modo.para_persona()
                     )
                 } else {
-                    format!("permiso renovado hasta {hasta}")
+                    format!("modo «{}» renovado hasta {hasta}", modo.modo.para_persona())
                 };
                 self.recargar_agentes();
                 self.mensaje(mensaje, false);
@@ -1629,7 +1618,7 @@ impl App {
             Ok(false) => {
                 self.recargar_agentes();
                 self.mensaje(
-                    "ese permiso ya no se puede renovar: está retirado (da otro con p)",
+                    "ese modo ya no se puede renovar: está quitado (da otro con m)",
                     true,
                 );
             }
@@ -1637,216 +1626,235 @@ impl App {
         }
     }
 
-    /// `x`: retira el permiso elegido, sin confirmar (solo quita acceso).
-    fn retirar_permiso_elegido(&mut self) {
-        if !self.puede_actuar_sobre_permiso("retirar") {
+    /// `x`: quita el modo elegido, sin confirmar (solo quita acceso) y sin
+    /// vuelta atrás: se da otro.
+    fn quitar_modo_elegido(&mut self) {
+        if !self.puede_actuar_sobre_modo("quitar") {
             return;
         }
         let ahora = crate::modelo::fecha_ahora();
-        let Some(permiso) = self.agentes.permiso_actual(&ahora).cloned() else {
-            self.mensaje("este agente no tiene permisos que retirar", true);
+        let Some(modo) = self
+            .agentes
+            .modo_actual(&self.hosts, &self.grupos, &ahora)
+            .cloned()
+        else {
+            self.mensaje("no hay ningún modo que quitar", true);
             return;
         };
-        let agente = self
-            .agentes
-            .ficha_actual()
-            .map(|ficha| ficha.nombre.clone())
-            .unwrap_or_default();
-        match self.almacen.retirar_permiso_agente(permiso.id) {
+        match self.almacen.quitar_modo_agentes(modo.id) {
             Ok(true) => {
+                let nombres = texto_de_destinos(&modo.destinos, &self.hosts, &self.grupos);
                 self.anotar(
-                    crate::registro::PERMISO_AGENTE_RETIRADO,
+                    crate::registro::MODO_AGENTES_QUITADO,
                     None,
                     None,
-                    &format!("{agente} · permiso {}", permiso.id),
+                    &format!(
+                        "{} · {nombres} · {}",
+                        modo.modo.como_texto(),
+                        crate::almacen::agentes::QUITADO_POR_USUARIO
+                    ),
                     ResultadoRegistro::Ok,
                 );
+                self.modos_cambiados();
                 self.recargar_agentes();
-                self.mensaje(format!("permiso de «{agente}» retirado"), false);
+                self.mensaje(
+                    format!(
+                        "modo «{}» quitado en {nombres}: no vale desde la siguiente petición",
+                        modo.modo.para_persona()
+                    ),
+                    false,
+                );
             }
             Ok(false) => {
                 self.recargar_agentes();
-                self.mensaje("ese permiso ya estaba retirado", true);
+                self.mensaje("ese modo ya estaba quitado", true);
             }
             Err(error) => self.mensaje(error.to_string(), true),
         }
     }
 
-    /// `r` y `x` actúan sobre el permiso elegido: solo desde AGENTES y
-    /// PERMISOS, donde se ve cuál es.
-    fn puede_actuar_sobre_permiso(&mut self, verbo: &str) -> bool {
-        if matches!(
-            self.agentes.bloque,
-            BloqueAgentes::Agentes | BloqueAgentes::Permisos
-        ) {
+    /// `r` y `x` actúan sobre el modo elegido: solo desde MODOS, donde se ve
+    /// cuál es.
+    fn puede_actuar_sobre_modo(&mut self, verbo: &str) -> bool {
+        if self.agentes.bloque == BloqueAgentes::Modos {
             return true;
         }
-        self.mensaje(
-            format!("para {verbo} un permiso elígelo en AGENTES o PERMISOS (⇥)"),
-            true,
-        );
+        self.mensaje(format!("para {verbo} un modo elígelo en MODOS (⇥)"), true);
         false
     }
 
-    // --------------------------------------------- rehacer la clave y retirar
+    // --------------------------------------------- configurar y la clave
 
-    /// `R`: pide confirmación, con el agente fijado.
-    fn preguntar_rehacer_clave(&mut self) {
-        let Some(ficha) = self.agentes.ficha_actual() else {
-            self.mensaje("no hay ningún agente: n crea uno", true);
+    /// `c` (también la paleta): CONFIGURAR UN AGENTE. Si el equipo no tiene
+    /// clave, la crea en ese momento (`agentes.clave`, 600, y su hash) y lo
+    /// anota con el prefijo. Si no se puede crear, lo dice y no abre nada.
+    pub(crate) fn abrir_configurar_agente(&mut self) {
+        let creada = match clave::asegurar(&self.almacen, &self.rutas, self.agentes.generador) {
+            Ok(creada) => creada,
+            Err(error) => {
+                self.mensaje(
+                    format!(
+                        "no se pudo crear la clave de agentes: {}",
+                        texto_de_fuera(&format!("{error:#}"))
+                    ),
+                    true,
+                );
+                return;
+            }
+        };
+        if let Some(escrita) = &creada {
+            let (tipo, detalle) = escrita.para_registro();
+            self.anotar(tipo, None, None, &detalle, ResultadoRegistro::Ok);
+        }
+        self.recargar_agentes();
+        let Some(guardada) = self.agentes.clave.clone() else {
+            self.mensaje(
+                "la clave de agentes no se puede leer de la base: R la rehace",
+                true,
+            );
             return;
         };
-        let (agente_id, nombre) = (ficha.id, ficha.nombre.clone());
+        let fichero = self.agentes.fichero.clone().unwrap_or(EstadoFichero::Falta);
+        self.desplazamiento_modal = 0;
+        self.dialogo = Some(Dialogo::Agentes(Box::new(DialogoAgentes::Configurar(
+            FormularioConfigurar::nuevo(&guardada.clave_prefijo, fichero),
+        ))));
+        if let Some(escrita) = creada {
+            self.mensaje(
+                format!(
+                    "clave de agentes creada ({}): la usan todos tus agentes",
+                    escrita.prefijo
+                ),
+                false,
+            );
+        }
+    }
+
+    /// El bloque de configuración del cliente elegido, tal como se copia. Lo
+    /// arma `config_claude` (el mismo de `magi agentes config`); solo el de
+    /// Claude Code en macOS lleva la clave y la lee de `agentes.clave`.
+    #[doc(hidden)]
+    pub fn bloque_de_configuracion(
+        &self,
+        formulario: &FormularioConfigurar,
+    ) -> Result<zeroize::Zeroizing<String>, String> {
+        config_claude::bloque(formulario.para, &formulario.nombre_efectivo(), &self.rutas)
+            .map_err(|motivo| format!("{}: R rehace la clave", motivo.texto()))
+    }
+
+    /// `c` (o `↵`) en CONFIGURAR UN AGENTE: copia el bloque por la única vía
+    /// de copiar. El texto copiado se borra de la memoria al terminar.
+    fn copiar_bloque_de_agente(&mut self, formulario: &mut FormularioConfigurar) {
+        match self.bloque_de_configuracion(formulario) {
+            Ok(mut texto) => {
+                formulario.error = None;
+                let que = match formulario.para {
+                    ClienteBloque::Claude => {
+                        format!(
+                            "bloque de Claude Code para «{}»",
+                            formulario.nombre_efectivo()
+                        )
+                    }
+                    ClienteBloque::Generico => format!(
+                        "bloque genérico (mcpServers) para «{}»",
+                        formulario.nombre_efectivo()
+                    ),
+                };
+                // Se saca del `Zeroizing` sin copiarlo: `copiar` lo vuelve a
+                // envolver y lo borra al terminar (en macOS lleva la clave).
+                self.copiar(std::mem::take(&mut *texto), ParaQue::Texto(que));
+            }
+            Err(motivo) => formulario.error = Some(motivo),
+        }
+    }
+
+    /// `R`: pide confirmación antes de rehacer la clave del equipo.
+    fn preguntar_rehacer_clave(&mut self) {
+        let Some(guardada) = self.agentes.clave.as_ref() else {
+            self.mensaje(
+                "no hay clave de agentes: c la crea al configurar un agente",
+                true,
+            );
+            return;
+        };
+        let prefijo = guardada.clave_prefijo.clone();
         self.dialogo = Some(Dialogo::Confirmar {
             titulo: "REHACER LA CLAVE".to_string(),
             lineas: vec![
-                format!("¿Rehacer la clave de «{nombre}»?"),
-                "La anterior deja de valer al momento: lo que la use fallará en su siguiente \
-                 llamada."
-                    .to_string(),
-                "La nueva se enseña una sola vez.".to_string(),
-            ],
-            peligro: true,
-            accion: AccionDialogo::Agentes(AccionAgentes::RehacerClave { agente_id, nombre }),
-        });
-    }
-
-    /// `D`: pide confirmación, con el agente fijado.
-    fn preguntar_retirar_ficha(&mut self) {
-        let Some(ficha) = self.agentes.ficha_actual() else {
-            self.mensaje("no hay ningún agente: n crea uno", true);
-            return;
-        };
-        let (agente_id, nombre) = (ficha.id, ficha.nombre.clone());
-        self.dialogo = Some(Dialogo::Confirmar {
-            titulo: "RETIRAR LA FICHA".to_string(),
-            lineas: vec![
-                format!("¿Retirar la ficha de «{nombre}»?"),
-                "Es definitiva: no se reactiva y su nombre no se reutiliza. Se retiran sus \
-                 permisos y sus peticiones pendientes se rechazan."
+                format!("¿Rehacer la clave de agentes ({prefijo}…)?"),
+                "La anterior deja de valer al momento para todos los agentes. magi mcp lee \
+                 la nueva solo; lo que tenga la clave copiada fallará en su siguiente llamada."
                     .to_string(),
             ],
             peligro: true,
-            accion: AccionDialogo::Agentes(AccionAgentes::RetirarFicha { agente_id, nombre }),
+            accion: AccionDialogo::Agentes(AccionAgentes::RehacerClave),
         });
     }
 
     /// Lo que ejecuta `Dialogo::Confirmar` de la vista.
     pub(crate) fn ejecutar_accion_agentes(&mut self, accion: AccionAgentes) {
         match accion {
-            AccionAgentes::RehacerClave { agente_id, nombre } => {
-                self.rehacer_clave(agente_id, &nombre);
-            }
-            AccionAgentes::RetirarFicha { agente_id, nombre } => {
-                self.retirar_ficha(agente_id, &nombre);
-            }
+            AccionAgentes::RehacerClave => self.rehacer_clave(),
         }
     }
 
-    fn rehacer_clave(&mut self, agente_id: i64, nombre: &str) {
-        let clave = match (self.agentes.generador)() {
-            Ok(clave) => clave,
-            Err(error) => {
-                self.mensaje(error, true);
-                return;
-            }
-        };
-        match self
-            .almacen
-            .cambiar_clave_agente(agente_id, &clave.hash, &clave.prefijo)
-        {
-            Ok(true) => {
-                self.anotar(
-                    crate::registro::AGENTE_CLAVE_CAMBIADA,
-                    None,
-                    None,
-                    &format!("{nombre} · clave nueva {}", clave.prefijo),
-                    ResultadoRegistro::Ok,
-                );
+    fn rehacer_clave(&mut self) {
+        match clave::rehacer(&self.almacen, &self.rutas, self.agentes.generador) {
+            Ok(escrita) => {
+                let (tipo, detalle) = escrita.para_registro();
+                self.anotar(tipo, None, None, &detalle, ResultadoRegistro::Ok);
                 self.recargar_agentes();
                 self.mensaje(
-                    format!("clave de «{nombre}» rehecha: la anterior ya no vale"),
+                    format!(
+                        "clave de agentes rehecha ({}): la anterior ya no vale",
+                        escrita.prefijo
+                    ),
                     false,
                 );
-                self.desplazamiento_modal = 0;
-                self.dialogo = Some(Dialogo::Agentes(Box::new(DialogoAgentes::Clave(
-                    ClaveNueva {
-                        nombre: nombre.to_string(),
-                        clave: clave.clave,
-                        prefijo: clave.prefijo,
-                        rehecha: true,
-                    },
-                ))));
             }
-            Ok(false) => {
-                self.recargar_agentes();
-                self.mensaje(
-                    format!("la ficha de «{nombre}» ya está retirada: no se rehace su clave"),
-                    true,
-                );
-            }
-            Err(error) => self.mensaje(error.to_string(), true),
-        }
-    }
-
-    fn retirar_ficha(&mut self, agente_id: i64, nombre: &str) {
-        match self.almacen.retirar_agente(agente_id) {
-            Ok(true) => {
-                self.anotar(
-                    crate::registro::AGENTE_RETIRADO,
-                    None,
-                    None,
-                    nombre,
-                    ResultadoRegistro::Ok,
-                );
-                self.recargar_agentes();
-                self.mensaje(format!("agente «{nombre}» retirado"), false);
-            }
-            Ok(false) => {
-                self.recargar_agentes();
-                self.mensaje(format!("«{nombre}» ya estaba retirado"), true);
-            }
-            Err(error) => self.mensaje(error.to_string(), true),
+            Err(error) => self.mensaje(
+                format!(
+                    "no se pudo rehacer la clave de agentes: {}",
+                    texto_de_fuera(&format!("{error:#}"))
+                ),
+                true,
+            ),
         }
     }
 
     // ---------------------------------------------------------- X: cortar
 
-    /// `X`: lo corta todo, sin confirmar (D482). Retira los permisos vigentes
-    /// aquí y manda al servidor que corte lo pendiente y lo que corre; con el
-    /// servidor caído, los permisos se retiran igual y no hay nada que cortar.
-    /// Es el freno de emergencia: se intenta todo aunque algo falle.
+    /// `X`: lo corta todo, sin confirmar (D482). Quita los modos vigentes aquí
+    /// y manda al servidor que corte lo pendiente y lo que corre; con el
+    /// servidor caído, los modos se quitan igual y no hay nada que cortar. Es
+    /// el freno de emergencia: se intenta todo aunque algo falle.
     fn cortar_todo_agentes(&mut self) {
-        // El resultado se conserva: si los permisos no se pudieron retirar, el
+        // El resultado se conserva: si los modos no se pudieron quitar, el
         // agente sigue con acceso y nada de lo que se diga después puede
         // parecer que el corte salió bien.
-        let retirados: Result<usize, String> = self
+        let quitados: Result<CorteModos, String> = self
             .almacen
-            .cortar_permisos_agentes()
+            .cortar_modos_agentes()
             .map_err(|error| texto_de_fuera(&error.to_string()));
         self.recargar_agentes();
-        let plural = |permisos: usize| {
-            if permisos == 1 {
-                "1 permiso retirado".to_string()
-            } else {
-                format!("{permisos} permisos retirados")
-            }
-        };
         if !self.servidor_de_agentes_vivo() {
-            match retirados {
-                Ok(retirados) => {
+            match quitados {
+                Ok(corte) => {
                     self.anotar(
                         crate::registro::AGENTES_CORTADOS,
                         None,
                         None,
-                        &format!("{retirados} permisos retirados · sin conexión con el servidor"),
+                        &format!(
+                            "{} · sin conexión con el servidor",
+                            texto_de_quitados(corte)
+                        ),
                         ResultadoRegistro::Ok,
                     );
                     self.mensaje(
                         format!(
                             "Cortado: {} · sin conexión con el servidor: no hay nada pendiente \
                              que cortar",
-                            plural(retirados)
+                            texto_de_modos(corte)
                         ),
                         false,
                     );
@@ -1857,15 +1865,15 @@ impl App {
                         None,
                         None,
                         &format!(
-                            "no se pudieron retirar los permisos: {motivo} · sin conexión con el \
+                            "no se pudieron quitar los modos: {motivo} · sin conexión con el \
                              servidor"
                         ),
                         ResultadoRegistro::Error,
                     );
                     self.mensaje(
                         format!(
-                            "NO se retiraron los permisos: {motivo} · sin conexión con el \
-                             servidor: no hay nada pendiente que cortar"
+                            "NO se quitaron los modos: {motivo} · sin conexión con el servidor: \
+                             no hay nada pendiente que cortar"
                         ),
                         true,
                     );
@@ -1877,17 +1885,21 @@ impl App {
         if self.agentes.cortes.len() >= TOPE_EN_VUELO {
             self.agentes.cortes.clear();
         }
-        let aviso = match &retirados {
+        let aviso = match &quitados {
             // El error no se pisa con «cortando…»: se queda en rojo hasta que
             // conteste el servidor, y entonces se repite con lo que cortó.
             Err(motivo) => Some(format!(
-                "NO se retiraron los permisos: {motivo} · cortando lo pendiente…"
+                "NO se quitaron los modos: {motivo} · cortando lo pendiente…"
             )),
             Ok(_) => None,
         };
-        self.agentes.cortes.insert(peticion_id, retirados);
+        let algo_quitado = matches!(&quitados, Ok(corte) if corte.modos > 0);
+        self.agentes.cortes.insert(peticion_id, quitados);
         self.servidor
             .enviar(MensajeCliente::CortarAgentes { peticion_id });
+        if algo_quitado {
+            self.servidor.enviar(MensajeCliente::ModosCambiados);
+        }
         match aviso {
             Some(aviso) => self.mensaje(aviso, true),
             None => self.mensaje("cortando…", false),
@@ -1940,33 +1952,22 @@ impl App {
     /// `self.dialogo`: si sigue abierto, se vuelve a dejar ahí.
     pub(crate) fn tecla_dialogo_agentes(&mut self, dialogo: DialogoAgentes, tecla: KeyEvent) {
         match dialogo {
-            DialogoAgentes::Nuevo(mut formulario) => match formulario.manejar(&tecla) {
-                AccionNuevo::Nada => {
-                    self.reabrir_dialogo_agentes(DialogoAgentes::Nuevo(formulario))
-                }
-                AccionNuevo::Cancelar => {}
-                AccionNuevo::Crear => self.crear_agente_desde(formulario),
+            DialogoAgentes::Modo(mut formulario) => match formulario.manejar(&tecla) {
+                AccionModo::Nada => self.reabrir_dialogo_agentes(DialogoAgentes::Modo(formulario)),
+                AccionModo::Cancelar => {}
+                AccionModo::Dar => self.dar_modo_desde(formulario),
             },
-            DialogoAgentes::Clave(clave) => match tecla.code {
-                // Solo `Esc` la cierra: la clave no vuelve, y un `↵` o una `q`
-                // a destiempo no deben costar rehacerla.
-                KeyCode::Esc => {}
-                KeyCode::Char('c') | KeyCode::Char('C') => {
-                    self.copiar_bloque_de_clave(&clave, false);
-                    self.reabrir_dialogo_agentes(DialogoAgentes::Clave(clave));
+            DialogoAgentes::Configurar(mut formulario) => match formulario.manejar(&tecla) {
+                AccionConfigurar::Nada => {
+                    self.reabrir_dialogo_agentes(DialogoAgentes::Configurar(formulario));
                 }
-                KeyCode::Char('g') | KeyCode::Char('G') => {
-                    self.copiar_bloque_de_clave(&clave, true);
-                    self.reabrir_dialogo_agentes(DialogoAgentes::Clave(clave));
+                AccionConfigurar::Cerrar => {}
+                AccionConfigurar::Copiar => {
+                    // Se deja abierto antes de copiar: el aviso de la copia
+                    // (en Termux, al rato) no debe cerrarlo.
+                    self.copiar_bloque_de_agente(&mut formulario);
+                    self.reabrir_dialogo_agentes(DialogoAgentes::Configurar(formulario));
                 }
-                _ => self.reabrir_dialogo_agentes(DialogoAgentes::Clave(clave)),
-            },
-            DialogoAgentes::Permiso(mut formulario) => match formulario.manejar(&tecla) {
-                AccionPermiso::Nada => {
-                    self.reabrir_dialogo_agentes(DialogoAgentes::Permiso(formulario));
-                }
-                AccionPermiso::Cancelar => {}
-                AccionPermiso::Dar => self.dar_permiso_desde(formulario),
             },
             DialogoAgentes::Salida(vista) => match tecla.code {
                 KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter => {}
@@ -1977,14 +1978,6 @@ impl App {
 
     fn reabrir_dialogo_agentes(&mut self, dialogo: DialogoAgentes) {
         self.dialogo = Some(Dialogo::Agentes(Box::new(dialogo)));
-    }
-}
-
-impl EstadoAgentes {
-    /// El filtro del bloque con el foco.
-    #[must_use]
-    pub fn filtro_del_bloque(&self) -> &str {
-        &self.filtros[self.bloque.indice()]
     }
 }
 
@@ -2176,18 +2169,46 @@ mod pruebas {
     #[test]
     fn el_texto_del_corte_dice_lo_que_se_corto() {
         assert_eq!(
-            texto_del_corte(3, 2, 1),
-            "Cortado: 2 pendientes, 1 en curso · 3 permisos retirados"
+            texto_del_corte(
+                CorteModos {
+                    modos: 2,
+                    libres: 1
+                },
+                1,
+                1
+            ),
+            "Cortado: 2 modos (1 vía libre), 1 pendiente, 1 en curso"
         );
         assert_eq!(
-            texto_del_corte(1, 1, 0),
-            "Cortado: 1 pendiente, 0 en curso · 1 permiso retirado"
+            texto_del_corte(
+                CorteModos {
+                    modos: 1,
+                    libres: 0
+                },
+                2,
+                0
+            ),
+            "Cortado: 1 modo, 2 pendientes, 0 en curso"
         );
-        assert!(texto_del_corte(0, 0, 0).starts_with("Cortado: 0 pendientes, 0 en curso"));
+        assert_eq!(
+            texto_del_corte(
+                CorteModos {
+                    modos: 3,
+                    libres: 2
+                },
+                0,
+                0
+            ),
+            "Cortado: 3 modos (2 vías libres), 0 pendientes, 0 en curso"
+        );
+        assert_eq!(
+            texto_del_corte_sin_modos("disco lleno", 1, 2),
+            "NO se quitaron los modos: disco lleno · cortado: 1 pendiente, 2 en curso"
+        );
     }
 
     #[test]
-    fn la_fecha_de_un_permiso_se_lee_corta_y_sin_fecha_no_afirma_nada() {
+    fn la_fecha_de_un_modo_se_lee_corta_y_sin_fecha_no_afirma_nada() {
         assert_eq!(texto_de_fecha("no es una fecha"), None);
         assert_eq!(texto_de_fecha(""), None);
         let ahora = chrono::Local::now()
@@ -2199,6 +2220,81 @@ mod pruebas {
         assert!(lejos.len() > 5, "otro día lleva la fecha: {lejos}");
     }
 
+    fn modo_dado(modo: ModoAgente, desde: &str, renovado: Option<&str>, hasta: &str) -> ModoDado {
+        ModoDado {
+            id: 1,
+            modo,
+            creado_en: desde.to_string(),
+            caduca_en: hasta.to_string(),
+            renovado_en: renovado.map(str::to_string),
+            quitado_en: None,
+            quitado_por: None,
+            destinos: vec![DestinoModo::Todos],
+        }
+    }
+
+    #[test]
+    fn la_duracion_elegida_sale_de_las_fechas_del_modo() {
+        let dado = modo_dado(
+            ModoAgente::ConAprobacion,
+            "2026-12-19T10:00:00+01:00",
+            None,
+            "2026-12-20T10:00:00+01:00",
+        );
+        assert_eq!(duracion_elegida(&dado), Some(24 * 60));
+        // Renovado: cuenta desde la última renovación.
+        let renovado = modo_dado(
+            ModoAgente::Mirar,
+            "2026-12-18T10:00:00+01:00",
+            Some("2026-12-19T09:00:00+01:00"),
+            "2026-12-19T10:00:00+01:00",
+        );
+        assert_eq!(duracion_elegida(&renovado), Some(60));
+        let libre = modo_dado(
+            ModoAgente::Libre,
+            "2026-12-19T10:00:00+01:00",
+            None,
+            "2026-12-19T10:15:00+01:00",
+        );
+        assert_eq!(duracion_elegida(&libre), Some(15));
+        // Lo que el modo no admite, o unas fechas rotas, no dan duración.
+        let rara = modo_dado(
+            ModoAgente::Libre,
+            "2026-12-19T10:00:00+01:00",
+            None,
+            "2026-12-19T10:20:00+01:00",
+        );
+        assert_eq!(duracion_elegida(&rara), None);
+        let rota = modo_dado(ModoAgente::Mirar, "ayer", None, "mañana");
+        assert_eq!(duracion_elegida(&rota), None);
+    }
+
+    #[test]
+    fn los_destinos_se_nombran_con_el_inventario_de_ahora() {
+        let mut web = crate::modelo::host_de_prueba();
+        web.id = 7;
+        web.nombre = "web\u{1b}-01".to_string();
+        let grupo = Grupo {
+            id: 3,
+            nombre: "produccion".to_string(),
+            orden: 0,
+            plegado: false,
+            creado_en: String::new(),
+        };
+        let destinos = [
+            DestinoModo::Host(7),
+            DestinoModo::Grupo(3),
+            DestinoModo::Etiqueta("staging".to_string()),
+            DestinoModo::Host(99),
+            DestinoModo::Todos,
+        ];
+        assert_eq!(
+            texto_de_destinos(&destinos, &[web], &[grupo]),
+            "web\u{fffd}-01, grupo produccion, etiqueta staging, host #99, todos los hosts"
+        );
+        assert_eq!(texto_de_destinos(&[], &[], &[]), "sin destinos");
+    }
+
     #[test]
     fn los_bloques_giran_en_los_dos_sentidos() {
         let mut bloque = BloqueAgentes::Peticiones;
@@ -2207,7 +2303,7 @@ mod pruebas {
         }
         assert_eq!(bloque, BloqueAgentes::Peticiones);
         assert_eq!(bloque.anterior(), BloqueAgentes::Actividad);
-        assert_eq!(BloqueAgentes::Permisos.indice(), 2);
+        assert_eq!(BloqueAgentes::Conectados.indice(), 2);
     }
 
     #[test]
@@ -2219,24 +2315,35 @@ mod pruebas {
         assert!(!estado.es_de_la_vista(a));
     }
 
-    #[test]
-    fn la_peticion_que_llega_se_sanea_sin_tocar_lo_demas() {
-        let info = InfoPeticionAgente {
+    fn peticion_de_prueba() -> InfoPeticionAgente {
+        InfoPeticionAgente {
             id: RANGO_AGENTES + 1,
-            agente: "cla\u{1b}ude".to_string(),
-            host_id: 7,
+            agente: "claude".to_string(),
+            host_id: 1,
             host: "web-01".to_string(),
             herramienta: "ejecutar".to_string(),
-            modo: "shell".to_string(),
-            resumen: "rm -rf /\u{7}".to_string(),
-            creada_epoca: 5,
-            caduca_epoca: 605,
-            delibera: true,
-            sudo: crate::agentes::peticiones::NecesidadSudo::ConClave,
+            modo: ModoAgente::ConAprobacion.como_texto().to_string(),
+            resumen: "df -h".to_string(),
+            creada_epoca: 0,
+            caduca_epoca: 600,
+            delibera: false,
+            sudo: crate::agentes::peticiones::NecesidadSudo::No,
             estado: EstadoPeticion::Pendiente,
             libre: false,
             sudo_libre: false,
             aviso_arranque: None,
+        }
+    }
+
+    #[test]
+    fn la_peticion_que_llega_se_sanea_sin_tocar_lo_demas() {
+        let info = InfoPeticionAgente {
+            agente: "cla\u{1b}ude".to_string(),
+            host_id: 7,
+            resumen: "rm -rf /\u{7}".to_string(),
+            delibera: true,
+            sudo: crate::agentes::peticiones::NecesidadSudo::ConClave,
+            ..peticion_de_prueba()
         };
         let limpia = peticion_de_fuera(&info);
         assert_eq!(limpia.agente, "cla\u{fffd}ude");
@@ -2249,30 +2356,78 @@ mod pruebas {
     }
 
     #[test]
+    fn el_conectado_que_llega_se_sanea() {
+        let info = InfoAgenteConectado {
+            puerta_id: 3,
+            nombre: "claude\u{202e}".to_string(),
+            cliente: crate::agentes::protocolo::ClientePuerta::Mcp,
+            pid: Some(4242),
+            desde_epoca: 10,
+            ultima_llamada_epoca: Some(20),
+            peticiones_vivas: 1,
+        };
+        let limpio = conectado_de_fuera(&info);
+        assert_eq!(limpio.nombre, "claude\u{fffd}");
+        assert_eq!((limpio.puerta_id, limpio.pid), (3, Some(4242)));
+    }
+
+    #[test]
     fn las_pendientes_no_incluyen_las_que_ya_corren() {
         let mut estado = EstadoAgentes::default();
-        let base = InfoPeticionAgente {
-            id: RANGO_AGENTES + 1,
-            agente: "claude".to_string(),
-            host_id: 1,
-            host: "web-01".to_string(),
-            herramienta: "ejecutar".to_string(),
-            modo: "shell".to_string(),
-            resumen: "df -h".to_string(),
-            creada_epoca: 0,
-            caduca_epoca: 600,
-            delibera: false,
-            sudo: crate::agentes::peticiones::NecesidadSudo::No,
-            estado: EstadoPeticion::Pendiente,
-            libre: false,
-            sudo_libre: false,
-            aviso_arranque: None,
-        };
+        let base = peticion_de_prueba();
         let mut en_curso = base.clone();
         en_curso.id += 1;
         en_curso.estado = EstadoPeticion::EnCurso;
         estado.peticiones = vec![base, en_curso];
         assert_eq!(estado.pendientes().len(), 1);
         assert_eq!(estado.peticiones_visibles().len(), 1);
+    }
+
+    #[test]
+    fn los_modos_salen_vigentes_primero_del_mayor_al_menor() {
+        let mut estado = EstadoAgentes::default();
+        let ahora = "2026-12-19T12:00:00+00:00";
+        let mut mirar = modo_dado(
+            ModoAgente::Mirar,
+            "2026-12-19T10:00:00+00:00",
+            None,
+            "2026-12-19T18:00:00+00:00",
+        );
+        mirar.id = 1;
+        let mut caducado = modo_dado(
+            ModoAgente::Libre,
+            "2026-12-19T10:00:00+00:00",
+            None,
+            "2026-12-19T11:00:00+00:00",
+        );
+        caducado.id = 2;
+        let mut aprobacion = modo_dado(
+            ModoAgente::ConAprobacion,
+            "2026-12-19T10:00:00+00:00",
+            None,
+            "2026-12-19T20:00:00+00:00",
+        );
+        aprobacion.id = 3;
+        let mut quitado = aprobacion.clone();
+        quitado.id = 4;
+        quitado.quitado_en = Some(ahora.to_string());
+        estado.modos = vec![mirar, caducado, aprobacion, quitado];
+        let ids: Vec<i64> = estado
+            .modos_visibles(&[], &[], ahora)
+            .iter()
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(ids, vec![3, 1, 2], "el quitado no sale");
+        assert_eq!(estado.modos_vigentes(ahora), 2);
+        // El filtro mira el modo y los destinos.
+        estado.filtros[BloqueAgentes::Modos.indice()] = "aprobación".to_string();
+        let ids: Vec<i64> = estado
+            .modos_visibles(&[], &[], ahora)
+            .iter()
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(ids, vec![3]);
+        estado.filtros[BloqueAgentes::Modos.indice()] = "todos".to_string();
+        assert_eq!(estado.modos_visibles(&[], &[], ahora).len(), 3);
     }
 }

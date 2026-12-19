@@ -450,6 +450,7 @@ _arguments "${_arguments_options[@]}" : \
 ;;
 (agente)
 _arguments "${_arguments_options[@]}" : \
+'--nombre=[Nombre del agente, para leer la barra y el registro de MAGI (no da permisos). Manda sobre MAGI_AGENTE_NOMBRE; sin ninguno, «cli»]:NOMBRE:_default' \
 '-h[Print help (see more with '\''--help'\'')]' \
 '--help[Print help (see more with '\''--help'\'')]' \
 ":: :_magi__subcmd__agente_commands" \
@@ -464,6 +465,7 @@ _arguments "${_arguments_options[@]}" : \
         case $line[1] in
             (hosts)
 _arguments "${_arguments_options[@]}" : \
+'--nombre=[Nombre del agente, para leer la barra y el registro de MAGI (no da permisos). Manda sobre MAGI_AGENTE_NOMBRE; sin ninguno, «cli»]:NOMBRE:_default' \
 '--json[Escribe el resultado en JSON (el mismo contenido estructurado que MCP) en lugar del texto]' \
 '-h[Print help (see more with '\''--help'\'')]' \
 '--help[Print help (see more with '\''--help'\'')]' \
@@ -471,6 +473,7 @@ _arguments "${_arguments_options[@]}" : \
 ;;
 (estado)
 _arguments "${_arguments_options[@]}" : \
+'--nombre=[Nombre del agente, para leer la barra y el registro de MAGI (no da permisos). Manda sobre MAGI_AGENTE_NOMBRE; sin ninguno, «cli»]:NOMBRE:_default' \
 '--json[Escribe el resultado en JSON (el mismo contenido estructurado que MCP) en lugar del texto]' \
 '-h[Print help]' \
 '--help[Print help]' \
@@ -479,6 +482,7 @@ _arguments "${_arguments_options[@]}" : \
 ;;
 (listar)
 _arguments "${_arguments_options[@]}" : \
+'--nombre=[Nombre del agente, para leer la barra y el registro de MAGI (no da permisos). Manda sobre MAGI_AGENTE_NOMBRE; sin ninguno, «cli»]:NOMBRE:_default' \
 '--json[Escribe el resultado en JSON (el mismo contenido estructurado que MCP) en lugar del texto]' \
 '-h[Print help]' \
 '--help[Print help]' \
@@ -490,6 +494,7 @@ _arguments "${_arguments_options[@]}" : \
 _arguments "${_arguments_options[@]}" : \
 '--desde=[Byte desde el que leer (0 por defecto)]:DESDE:_default' \
 '--tope=[Tope de lectura en KiB]:TOPE:_default' \
+'--nombre=[Nombre del agente, para leer la barra y el registro de MAGI (no da permisos). Manda sobre MAGI_AGENTE_NOMBRE; sin ninguno, «cli»]:NOMBRE:_default' \
 '--json[Escribe el resultado en JSON (el mismo contenido estructurado que MCP) en lugar del texto]' \
 '-h[Print help (see more with '\''--help'\'')]' \
 '--help[Print help (see more with '\''--help'\'')]' \
@@ -501,6 +506,7 @@ _arguments "${_arguments_options[@]}" : \
 _arguments "${_arguments_options[@]}" : \
 '--lineas=[Cuántas líneas, de 1 a 500]:LINEAS:_default' \
 '--desde=[Desde cuándo\: un número y una unidad (10m, 1h, 1d)]:DESDE:_default' \
+'--nombre=[Nombre del agente, para leer la barra y el registro de MAGI (no da permisos). Manda sobre MAGI_AGENTE_NOMBRE; sin ninguno, «cli»]:NOMBRE:_default' \
 '--json[Escribe el resultado en JSON (el mismo contenido estructurado que MCP) en lugar del texto]' \
 '-h[Print help]' \
 '--help[Print help]' \
@@ -510,6 +516,7 @@ _arguments "${_arguments_options[@]}" : \
 ;;
 (servicios)
 _arguments "${_arguments_options[@]}" : \
+'--nombre=[Nombre del agente, para leer la barra y el registro de MAGI (no da permisos). Manda sobre MAGI_AGENTE_NOMBRE; sin ninguno, «cli»]:NOMBRE:_default' \
 '--json[Escribe el resultado en JSON (el mismo contenido estructurado que MCP) en lugar del texto]' \
 '-h[Print help]' \
 '--help[Print help]' \
@@ -518,6 +525,7 @@ _arguments "${_arguments_options[@]}" : \
 ;;
 (snippets)
 _arguments "${_arguments_options[@]}" : \
+'--nombre=[Nombre del agente, para leer la barra y el registro de MAGI (no da permisos). Manda sobre MAGI_AGENTE_NOMBRE; sin ninguno, «cli»]:NOMBRE:_default' \
 '--json[Escribe el resultado en JSON (el mismo contenido estructurado que MCP) en lugar del texto]' \
 '-h[Print help]' \
 '--help[Print help]' \
@@ -526,6 +534,7 @@ _arguments "${_arguments_options[@]}" : \
 (ejecutar)
 _arguments "${_arguments_options[@]}" : \
 '--plazo=[Plazo en segundos (60 por defecto, hasta 600)]:PLAZO:_default' \
+'--nombre=[Nombre del agente, para leer la barra y el registro de MAGI (no da permisos). Manda sobre MAGI_AGENTE_NOMBRE; sin ninguno, «cli»]:NOMBRE:_default' \
 '--sudo[Ejecuta con sudo (pide aprobación; la orden va como lista de argumentos)]' \
 '--json[Escribe el resultado en JSON (el mismo contenido estructurado que MCP) en lugar del texto]' \
 '-h[Print help (see more with '\''--help'\'')]' \
@@ -536,6 +545,7 @@ _arguments "${_arguments_options[@]}" : \
 ;;
 (escribir)
 _arguments "${_arguments_options[@]}" : \
+'--nombre=[Nombre del agente, para leer la barra y el registro de MAGI (no da permisos). Manda sobre MAGI_AGENTE_NOMBRE; sin ninguno, «cli»]:NOMBRE:_default' \
 '--crear[Crea el fichero si no existe (sin esto, solo sustituye uno existente)]' \
 '--vacio[Permite un contenido vacío (deja el fichero vacío)]' \
 '--json[Escribe el resultado en JSON (el mismo contenido estructurado que MCP) en lugar del texto]' \
@@ -547,6 +557,7 @@ _arguments "${_arguments_options[@]}" : \
 ;;
 (servicio)
 _arguments "${_arguments_options[@]}" : \
+'--nombre=[Nombre del agente, para leer la barra y el registro de MAGI (no da permisos). Manda sobre MAGI_AGENTE_NOMBRE; sin ninguno, «cli»]:NOMBRE:_default' \
 '--json[Escribe el resultado en JSON (el mismo contenido estructurado que MCP) en lugar del texto]' \
 '-h[Print help (see more with '\''--help'\'')]' \
 '--help[Print help (see more with '\''--help'\'')]' \
@@ -567,6 +578,7 @@ _arguments "${_arguments_options[@]}" : \
 ;;
 (esperar)
 _arguments "${_arguments_options[@]}" : \
+'--nombre=[Nombre del agente, para leer la barra y el registro de MAGI (no da permisos). Manda sobre MAGI_AGENTE_NOMBRE; sin ninguno, «cli»]:NOMBRE:_default' \
 '--json[Escribe el resultado en JSON (el mismo contenido estructurado que MCP) en lugar del texto]' \
 '-h[Print help]' \
 '--help[Print help]' \
@@ -575,6 +587,7 @@ _arguments "${_arguments_options[@]}" : \
 ;;
 (cancelar)
 _arguments "${_arguments_options[@]}" : \
+'--nombre=[Nombre del agente, para leer la barra y el registro de MAGI (no da permisos). Manda sobre MAGI_AGENTE_NOMBRE; sin ninguno, «cli»]:NOMBRE:_default' \
 '--json[Escribe el resultado en JSON (el mismo contenido estructurado que MCP) en lugar del texto]' \
 '-h[Print help]' \
 '--help[Print help]' \
@@ -583,6 +596,7 @@ _arguments "${_arguments_options[@]}" : \
 ;;
 (comprobar)
 _arguments "${_arguments_options[@]}" : \
+'--nombre=[Nombre del agente, para leer la barra y el registro de MAGI (no da permisos). Manda sobre MAGI_AGENTE_NOMBRE; sin ninguno, «cli»]:NOMBRE:_default' \
 '--json[Escribe el resultado en JSON (el mismo contenido estructurado que MCP) en lugar del texto]' \
 '-h[Print help (see more with '\''--help'\'')]' \
 '--help[Print help (see more with '\''--help'\'')]' \
@@ -670,7 +684,7 @@ esac
 ;;
 (agentes)
 _arguments "${_arguments_options[@]}" : \
-'--json[Escribe la lista en JSON (agentes, permisos y peticiones, estas últimas null si no se pudo preguntar al servidor)]' \
+'--json[Escribe la lista en JSON (clave, modos, vías libres, conectados y peticiones; las tres últimas null si no se pudo preguntar al servidor)]' \
 '-h[Print help (see more with '\''--help'\'')]' \
 '--help[Print help (see more with '\''--help'\'')]' \
 ":: :_magi__subcmd__agentes_commands" \
@@ -705,18 +719,20 @@ _arguments "${_arguments_options[@]}" : \
         case $line[1] in
             (claude)
 _arguments "${_arguments_options[@]}" : \
-'--si[No preguntar\: rehace la clave sin pedir confirmación]' \
+'--nombre=[Nombre del agente, para leer la barra y el registro (no da permisos)\: «claude» por defecto para Claude Code y «agente» para otro cliente. Se normaliza\: minúsculas, cifras y guiones, 32 caracteres como mucho]:NOMBRE:_default' \
+'--rehacer[Rehace la clave de agentes\: la anterior deja de valer para todos los agentes. Pregunta antes, salvo con --si]' \
+'--si[No preguntar\: con --rehacer, rehace la clave sin pedir confirmación]' \
 '-h[Print help (see more with '\''--help'\'')]' \
 '--help[Print help (see more with '\''--help'\'')]' \
-':nombre -- Nombre del agente\: el que enseña «magi agentes» (de 1 a 32 caracteres\: letras minúsculas sin acentos, cifras y guiones):_default' \
 && ret=0
 ;;
 (generica)
 _arguments "${_arguments_options[@]}" : \
-'--si[No preguntar\: rehace la clave sin pedir confirmación]' \
+'--nombre=[Nombre del agente, para leer la barra y el registro (no da permisos)\: «claude» por defecto para Claude Code y «agente» para otro cliente. Se normaliza\: minúsculas, cifras y guiones, 32 caracteres como mucho]:NOMBRE:_default' \
+'--rehacer[Rehace la clave de agentes\: la anterior deja de valer para todos los agentes. Pregunta antes, salvo con --si]' \
+'--si[No preguntar\: con --rehacer, rehace la clave sin pedir confirmación]' \
 '-h[Print help (see more with '\''--help'\'')]' \
 '--help[Print help (see more with '\''--help'\'')]' \
-':nombre -- Nombre del agente\: el que enseña «magi agentes» (de 1 a 32 caracteres\: letras minúsculas sin acentos, cifras y guiones):_default' \
 && ret=0
 ;;
 (help)
@@ -1170,7 +1186,7 @@ _magi_commands() {
 'termux:Utilidades de Termux\: la fila de teclas y un aviso de prueba' \
 'mcp:El servidor MCP de MAGI por stdio, para agentes de IA (lo arranca el agente)' \
 'agente:Usa los hosts de MAGI como un agente de IA, por la línea de órdenes' \
-'agentes:Fichas de los agentes de IA, permisos vigentes y peticiones pendientes; «cortar» es el freno de emergencia' \
+'agentes:La clave de los agentes de IA, los modos vigentes, las vías libres, los agentes conectados y las peticiones pendientes; «cortar» es el freno de emergencia y «config», el bloque para conectar un agente' \
 'autocompletado:Escribe el script de autocompletado de la shell en la salida estándar' \
 'man:Escribe la página man de MAGI en la salida estándar' \
 'help:Print this message or the help of the given subcommand(s)' \
@@ -1367,8 +1383,8 @@ _magi__subcmd__agente__subcmd__snippets_commands() {
 (( $+functions[_magi__subcmd__agentes_commands] )) ||
 _magi__subcmd__agentes_commands() {
     local commands; commands=(
-'cortar:Corta todo\: retira los permisos vigentes y corta lo pendiente y lo que corre, sin pedir confirmación' \
-'config:Rehace la clave de un agente y escribe el bloque de configuración para conectarlo' \
+'cortar:Corta todo\: quita los modos vigentes (también los libres) y corta lo pendiente y lo que corre, sin pedir confirmación' \
+'config:Escribe el bloque de configuración para conectar un agente; crea la clave de agentes si no hay ninguna' \
 'help:Print this message or the help of the given subcommand(s)' \
     )
     _describe -t commands 'magi agentes commands' commands "$@"
@@ -1424,8 +1440,8 @@ _magi__subcmd__agentes__subcmd__cortar_commands() {
 (( $+functions[_magi__subcmd__agentes__subcmd__help_commands] )) ||
 _magi__subcmd__agentes__subcmd__help_commands() {
     local commands; commands=(
-'cortar:Corta todo\: retira los permisos vigentes y corta lo pendiente y lo que corre, sin pedir confirmación' \
-'config:Rehace la clave de un agente y escribe el bloque de configuración para conectarlo' \
+'cortar:Corta todo\: quita los modos vigentes (también los libres) y corta lo pendiente y lo que corre, sin pedir confirmación' \
+'config:Escribe el bloque de configuración para conectar un agente; crea la clave de agentes si no hay ninguna' \
 'help:Print this message or the help of the given subcommand(s)' \
     )
     _describe -t commands 'magi agentes help commands' commands "$@"
@@ -1499,7 +1515,7 @@ _magi__subcmd__help_commands() {
 'termux:Utilidades de Termux\: la fila de teclas y un aviso de prueba' \
 'mcp:El servidor MCP de MAGI por stdio, para agentes de IA (lo arranca el agente)' \
 'agente:Usa los hosts de MAGI como un agente de IA, por la línea de órdenes' \
-'agentes:Fichas de los agentes de IA, permisos vigentes y peticiones pendientes; «cortar» es el freno de emergencia' \
+'agentes:La clave de los agentes de IA, los modos vigentes, las vías libres, los agentes conectados y las peticiones pendientes; «cortar» es el freno de emergencia y «config», el bloque para conectar un agente' \
 'autocompletado:Escribe el script de autocompletado de la shell en la salida estándar' \
 'man:Escribe la página man de MAGI en la salida estándar' \
 'help:Print this message or the help of the given subcommand(s)' \
@@ -1599,8 +1615,8 @@ _magi__subcmd__help__subcmd__agente__subcmd__snippets_commands() {
 (( $+functions[_magi__subcmd__help__subcmd__agentes_commands] )) ||
 _magi__subcmd__help__subcmd__agentes_commands() {
     local commands; commands=(
-'cortar:Corta todo\: retira los permisos vigentes y corta lo pendiente y lo que corre, sin pedir confirmación' \
-'config:Rehace la clave de un agente y escribe el bloque de configuración para conectarlo' \
+'cortar:Corta todo\: quita los modos vigentes (también los libres) y corta lo pendiente y lo que corre, sin pedir confirmación' \
+'config:Escribe el bloque de configuración para conectar un agente; crea la clave de agentes si no hay ninguna' \
     )
     _describe -t commands 'magi help agentes commands' commands "$@"
 }

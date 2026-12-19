@@ -1,5 +1,7 @@
-//! Pruebas de `magi agente …` (Fase 18, informe §5.5): el binario real contra
-//! una puerta de agentes de mentira (protocolo v1, respuestas enlatadas).
+//! Pruebas de `magi agente …` (Fase 18, informe §5.5; Fase 18b, §5.5 y §7.9):
+//! el binario real contra una puerta de agentes de mentira (protocolo de la
+//! puerta v2, respuestas enlatadas), con la clave de `MAGI_AGENTE_CLAVE` o de
+//! `agentes.clave` y el nombre de `--nombre` o de `MAGI_AGENTE_NOMBRE`.
 //!
 //! Por cada orden: qué petición manda a la puerta, qué imprime (texto y
 //! `--json`) y con qué código sale (0, el de la orden remota, 75, 77 o 1). Sin
@@ -40,10 +42,24 @@ impl Ejecucion {
 
 /// `magi agente <argumentos>` con `stdin` (si hay) y la clave dada.
 fn correr(entorno: &Entorno, argumentos: &[&str], clave: Option<&str>, stdin: &[u8]) -> Ejecucion {
+    correr_con(entorno, argumentos, clave, stdin, &[])
+}
+
+/// [`correr`] con variables de entorno de más.
+fn correr_con(
+    entorno: &Entorno,
+    argumentos: &[&str],
+    clave: Option<&str>,
+    stdin: &[u8],
+    extra: &[(&str, &str)],
+) -> Ejecucion {
     let mut todos = vec!["agente"];
     todos.extend_from_slice(argumentos);
-    let mut hijo = entorno
-        .comando(&todos, clave)
+    let mut comando = entorno.comando(&todos, clave);
+    for (nombre, valor) in extra {
+        comando.env(nombre, valor);
+    }
+    let mut hijo = comando
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -191,10 +207,11 @@ fn hosts_imprime_el_texto_y_con_json_el_contenido_estructurado() {
                 cliente,
                 version_app,
                 pid,
-                // CONTRATO-S1-C: `--nombre` y `MAGI_AGENTE_NOMBRE`.
-                nombre: _,
+                nombre,
             } => {
                 assert_eq!(version, 2);
+                // Sin `--nombre` ni `MAGI_AGENTE_NOMBRE`: el servidor pone `cli`.
+                assert_eq!(nombre, None);
                 assert_eq!(clave.como_str(), CLAVE);
                 assert_eq!(cliente, ClientePuerta::Cli);
                 assert_eq!(version_app.as_deref(), Some(env!("CARGO_PKG_VERSION")));
@@ -908,6 +925,98 @@ fn sin_clave_sale_con_1_sin_conectar() {
         assert!(ejecucion.errores.contains("MAGI_AGENTE_CLAVE"));
     }
     assert_eq!(puerta.conexiones(), 0);
+}
+
+/// La clave y el nombre de cada `Hola` que vio la puerta.
+fn saludos_de(puerta: &PuertaFalsa) -> Vec<(String, Option<String>)> {
+    puerta
+        .saludos()
+        .iter()
+        .map(|hola| match hola {
+            MensajePuertaCliente::Hola { clave, nombre, .. } => {
+                (clave.como_str().to_string(), nombre.clone())
+            }
+            otro => panic!("no es un Hola: {otro:?}"),
+        })
+        .collect()
+}
+
+#[test]
+fn el_nombre_sale_de_nombre_o_de_magi_agente_nombre() {
+    let entorno = Entorno::nuevo();
+    let puerta = arrancar_amable(&entorno);
+    // `--nombre` antes de la orden, o detrás (es global).
+    assert_eq!(
+        orden(&entorno, &["--nombre", "Revisor 1", "hosts"]).codigo,
+        0
+    );
+    assert_eq!(orden(&entorno, &["hosts", "--nombre", "otro"]).codigo, 0);
+    // Sin él, la variable.
+    let variable = correr_con(
+        &entorno,
+        &["hosts"],
+        Some(CLAVE),
+        b"",
+        &[("MAGI_AGENTE_NOMBRE", "de-la-variable")],
+    );
+    assert_eq!(variable.codigo, 0, "{}", variable.errores);
+    // Con los dos, manda `--nombre`.
+    let los_dos = correr_con(
+        &entorno,
+        &["--nombre", "manda", "hosts"],
+        Some(CLAVE),
+        b"",
+        &[("MAGI_AGENTE_NOMBRE", "de-la-variable")],
+    );
+    assert_eq!(los_dos.codigo, 0, "{}", los_dos.errores);
+    let nombres: Vec<Option<String>> = saludos_de(&puerta).into_iter().map(|(_, n)| n).collect();
+    assert_eq!(
+        nombres,
+        [
+            Some("Revisor 1".to_string()),
+            Some("otro".to_string()),
+            Some("de-la-variable".to_string()),
+            Some("manda".to_string()),
+        ]
+    );
+    // `--nombre` sin valor es un error de uso.
+    let mal = orden(&entorno, &["hosts", "--nombre"]);
+    assert_eq!(mal.codigo, 1, "{}", mal.errores);
+}
+
+#[test]
+fn sin_la_variable_la_clave_sale_de_agentes_clave() {
+    let entorno = Entorno::nuevo();
+    let puerta = arrancar_amable(&entorno);
+    let clave = format!("magi_ag_{}", "f".repeat(43));
+    entorno.escribir_clave(&clave, 0o600);
+    let ejecucion = correr(&entorno, &["hosts"], None, b"");
+    assert_eq!(ejecucion.codigo, 0, "{}", ejecucion.errores);
+    assert_eq!(saludos_de(&puerta), [(clave.clone(), None)]);
+    // Con la variable, manda la variable (y el fichero ni se mira).
+    assert_eq!(orden(&entorno, &["hosts"]).codigo, 0);
+    assert_eq!(saludos_de(&puerta)[1].0, CLAVE);
+}
+
+#[test]
+fn con_agentes_clave_que_no_es_seguro_sale_con_1_y_sin_clave_con_el_motivo() {
+    let entorno = Entorno::nuevo();
+    let puerta = arrancar_amable(&entorno);
+    let clave = format!("magi_ag_{}", "f".repeat(43));
+    entorno.escribir_clave(&clave, 0o640);
+    let ejecucion = correr(&entorno, &["hosts"], None, b"");
+    assert_eq!(ejecucion.codigo, 1, "{}", ejecucion.errores);
+    assert!(
+        ejecucion.errores.contains("sin_clave"),
+        "{}",
+        ejecucion.errores
+    );
+    assert!(
+        ejecucion.errores.contains("debe ser 600"),
+        "{}",
+        ejecucion.errores
+    );
+    assert_eq!(puerta.conexiones(), 0, "no se presentó la clave");
 }
 
 #[test]

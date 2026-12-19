@@ -11,12 +11,17 @@
 //! gancho de pruebas); lo que se deniega no toca el host. Los datos son de
 //! ejemplo (`prueba-N`, `192.0.2.x`, el usuario `usuario`).
 //!
-//! La segunda parte (topes por clave, conectados, `ModosCambiados` y el nombre
-//! en REGISTRO) es de la pista de la puerta.
+//! La segunda parte es la de la puerta: los topes por clave para todos los
+//! agentes juntos (16 conexiones, 4 operaciones a la vez y 8 pendientes, se
+//! llame como se llame cada uno), `AgentesConectados` (siempre detrás de la
+//! `Bienvenida`, al entrar y al salir, y la última llamada agrupada),
+//! `ModosCambiados` y la relectura periódica de los modos, el nombre declarado
+//! en CONECTADOS y en REGISTRO, y lo que el servidor contesta en el Sprint 1 a
+//! los mensajes de la vía libre.
 
 mod comun;
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::io::AsyncWriteExt as _;
 use tokio::net::UnixStream;
@@ -24,6 +29,7 @@ use tokio_stream::StreamExt as _;
 use tokio_util::codec::FramedRead;
 
 use magi::agentes::claves;
+use magi::agentes::peticiones::InfoAgenteConectado;
 use magi::agentes::protocolo::{
     ClientePuerta, CodigoError, EstadoPeticion, MensajePuertaCliente, MensajePuertaServidor,
 };
@@ -31,7 +37,7 @@ use magi::almacen::agentes::{DestinoModo, ModoAgente};
 use magi::config::Rutas;
 use magi::escritorio::TipoHost;
 use magi::modelo::{DatosHost, Origen};
-use magi::protocolo::Secreto;
+use magi::protocolo::{MensajeCliente, MensajeServidor, Secreto, RANGO_LIBRE};
 use magi::servidor::puerta::{self, GanchoPruebas};
 
 use comun::agentes::{dar_modo, hola, quitar_modo, sembrar_clave};
@@ -98,7 +104,17 @@ impl Puerta {
 
     /// Una conexión `magi mcp` ya aceptada, sin nombre declarado.
     async fn conectada(rutas: &Rutas, clave: &str) -> Puerta {
-        let (puerta, respuesta) = Self::saludar(rutas, hola(clave, ClientePuerta::Mcp, None)).await;
+        Self::conectada_como(rutas, clave, ClientePuerta::Mcp, None).await
+    }
+
+    /// Una conexión ya aceptada con ese cliente y ese nombre declarado.
+    async fn conectada_como(
+        rutas: &Rutas,
+        clave: &str,
+        cliente: ClientePuerta,
+        nombre: Option<&str>,
+    ) -> Puerta {
+        let (puerta, respuesta) = Self::saludar(rutas, hola(clave, cliente, nombre)).await;
         assert!(
             matches!(respuesta, MensajePuertaServidor::Bienvenida { .. }),
             "se esperaba Bienvenida y llegó {respuesta:?}"
@@ -111,6 +127,11 @@ impl Puerta {
     async fn pedir(&mut self, mensaje: MensajePuertaCliente) -> MensajePuertaServidor {
         let id = id_de_peticion(&mensaje);
         self.enviar(&mensaje).await;
+        self.esperar_id(id).await
+    }
+
+    /// La respuesta que repite ese `id` (de una petición ya enviada).
+    async fn esperar_id(&mut self, id: u64) -> MensajePuertaServidor {
         loop {
             let respuesta = self.leer().await.expect("la puerta cerró la conexión");
             if id_de_respuesta(&respuesta) == Some(id) {
@@ -788,4 +809,597 @@ async fn una_ruta_protegida_no_se_escribe_en_ningun_modo() {
         }
         quitar_modo(&rutas, dado);
     }
+}
+
+// ============================================================================
+// Segunda parte (la puerta): topes por clave, conectados, modos releídos y el
+// nombre declarado en REGISTRO.
+// ============================================================================
+
+/// Fija el gancho de pruebas del servidor del escenario.
+fn con_gancho(escenario: &Escenario, gancho: GanchoPruebas) {
+    puerta::fijar_gancho_de_pruebas(escenario.rutas(), Some(gancho));
+}
+
+/// El código y el texto de un `Rechazo` al saludar.
+fn rechazo_de(respuesta: &MensajePuertaServidor) -> (CodigoError, String) {
+    match respuesta {
+        MensajePuertaServidor::Rechazo { codigo, mensaje } => (*codigo, mensaje.clone()),
+        otro => panic!("se esperaba Rechazo y llegó {otro:?}"),
+    }
+}
+
+fn listar(id: u64, host: &str, ruta: &str) -> MensajePuertaCliente {
+    MensajePuertaCliente::ListarDirectorio {
+        id,
+        host: host.into(),
+        ruta: ruta.into(),
+    }
+}
+
+/// ¿Es `ocupado`?
+fn es_ocupado(respuesta: &MensajePuertaServidor) -> bool {
+    matches!(
+        respuesta,
+        MensajePuertaServidor::Error {
+            codigo: CodigoError::Ocupado,
+            ..
+        }
+    )
+}
+
+/// Lee la ventana del escenario hasta un `AgentesConectados` cuya lista cumpla
+/// `vale`, y la devuelve.
+async fn esperar_conectados(
+    escenario: &mut Escenario,
+    vale: impl Fn(&[InfoAgenteConectado]) -> bool,
+) -> Vec<InfoAgenteConectado> {
+    let fin = Instant::now() + Duration::from_secs(15);
+    loop {
+        assert!(
+            Instant::now() < fin,
+            "no llegó la lista de conectados esperada"
+        );
+        let mensaje = escenario
+            .esperar(|mensaje| matches!(mensaje, MensajeServidor::AgentesConectados { .. }))
+            .await;
+        let MensajeServidor::AgentesConectados { lista } = mensaje else {
+            unreachable!();
+        };
+        if vale(&lista) {
+            return lista;
+        }
+    }
+}
+
+fn nombres(lista: &[InfoAgenteConectado]) -> Vec<&str> {
+    lista
+        .iter()
+        .map(|conectado| conectado.nombre.as_str())
+        .collect()
+}
+
+/// La instantánea de los modos del servidor del escenario, en cuanto el servidor
+/// la tenga registrada (con el gancho puesto, en su siguiente revisión).
+async fn modos_leidos(rutas: &Rutas) -> (u64, Vec<i64>) {
+    let fin = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(leidos) = puerta::modos_leidos_para_pruebas(rutas).await {
+            return leidos;
+        }
+        assert!(Instant::now() < fin, "el servidor no registró su estado");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Espera (con plazo) a que la instantánea de los modos cumpla `vale`.
+async fn esperar_modos(rutas: &Rutas, vale: impl Fn(u64, &[i64]) -> bool) -> (u64, Vec<i64>) {
+    let fin = Instant::now() + Duration::from_secs(10);
+    loop {
+        let (generacion, ids) = modos_leidos(rutas).await;
+        if vale(generacion, &ids) {
+            return (generacion, ids);
+        }
+        assert!(
+            Instant::now() < fin,
+            "los modos no se releyeron: generación {generacion}, {ids:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+// ------------------------------------------------------- topes por clave
+
+#[tokio::test]
+async fn la_decimoseptima_conexion_de_la_clave_recibe_ocupado_se_llame_como_se_llame() {
+    let escenario = montar(1).await;
+    let rutas = escenario.rutas().clone();
+    let clave = sembrar_clave(&rutas);
+    dar_modo(
+        &rutas,
+        ModoAgente::Mirar,
+        &[DestinoModo::Host(escenario.hosts[0])],
+    );
+    // Dieciséis conexiones con la misma clave, cada una con su nombre y de los
+    // dos clientes: el tope es de la clave, no de cada nombre.
+    let mut abiertas = Vec::new();
+    for numero in 1..=16 {
+        let cliente = if numero % 2 == 0 {
+            ClientePuerta::Cli
+        } else {
+            ClientePuerta::Mcp
+        };
+        let nombre = format!("agente-{numero}");
+        abiertas.push(Puerta::conectada_como(&rutas, &clave, cliente, Some(&nombre)).await);
+    }
+    let (mut de_mas, respuesta) = Puerta::saludar(
+        &rutas,
+        hola(&clave, ClientePuerta::Mcp, Some("uno-que-no-estaba")),
+    )
+    .await;
+    let (codigo, mensaje) = rechazo_de(&respuesta);
+    assert_eq!(codigo, CodigoError::Ocupado);
+    assert!(mensaje.contains("16 con la misma clave"), "{mensaje}");
+    de_mas.debe_cerrarse().await;
+    // Las dieciséis siguen atendiendo.
+    assert_eq!(abiertas[7].hosts(1).await.len(), 1);
+
+    // La clave se rehace: la nueva tiene su propio cupo (las dieciséis de la
+    // vieja cuentan contra el suyo hasta que se van) y la vieja ya no entra.
+    let nueva = claves::generar().expect("clave");
+    con_almacen(&rutas, |almacen| {
+        almacen
+            .fijar_clave_agentes(&nueva.hash, &nueva.prefijo)
+            .expect("rehaciendo la clave")
+    });
+    let mut con_la_nueva = Puerta::conectada_como(
+        &rutas,
+        &nueva.clave,
+        ClientePuerta::Mcp,
+        Some("uno-que-no-estaba"),
+    )
+    .await;
+    assert_eq!(con_la_nueva.hosts(2).await.len(), 1);
+    let (_, respuesta) = Puerta::saludar(&rutas, hola(&clave, ClientePuerta::Mcp, None)).await;
+    assert_eq!(rechazo_de(&respuesta).0, CodigoError::ClaveNoValida);
+
+    // `ocupado` es control de flujo: no va a REGISTRO.
+    assert!(filas(&escenario, "agente_accion")
+        .iter()
+        .all(|fila| !fila.contains("ocupado")));
+}
+
+#[tokio::test]
+async fn las_operaciones_a_la_vez_son_de_la_clave_aunque_cambie_el_nombre() {
+    let escenario = montar(1).await;
+    let rutas = escenario.rutas().clone();
+    let clave = sembrar_clave(&rutas);
+    dar_modo(
+        &rutas,
+        ModoAgente::Mirar,
+        &[DestinoModo::Host(escenario.hosts[0])],
+    );
+    let mut claude =
+        Puerta::conectada_como(&rutas, &clave, ClientePuerta::Mcp, Some("claude")).await;
+    let mut revisor =
+        Puerta::conectada_como(&rutas, &clave, ClientePuerta::Mcp, Some("revisor")).await;
+    let mut cli = Puerta::conectada_como(&rutas, &clave, ClientePuerta::Cli, None).await;
+    con_gancho(
+        &escenario,
+        GanchoPruebas {
+            retardo: Duration::from_millis(2500),
+            tramo: Duration::from_millis(3000),
+            ..GanchoPruebas::default()
+        },
+    );
+    // Dos operaciones lentas de cada uno de los dos primeros: las cuatro de
+    // `[agentes] simultaneas` (por defecto) de la clave.
+    for id in 1..=2 {
+        claude.enviar(&listar(id, "prueba-1", "/tmp")).await;
+        revisor.enviar(&listar(id, "prueba-1", "/tmp")).await;
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    // La quinta no cabe, venga de quien venga: tampoco de un nombre nuevo.
+    for puerta in [&mut claude, &mut revisor, &mut cli] {
+        let respuesta = puerta.pedir(listar(10, "prueba-1", "/tmp")).await;
+        assert!(es_ocupado(&respuesta), "{respuesta:?}");
+        let MensajePuertaServidor::Error { mensaje, .. } = &respuesta else {
+            unreachable!();
+        };
+        assert!(mensaje.contains('4'), "{mensaje}");
+    }
+    // `hosts` no ocupa hueco: con el máximo en marcha sigue respondiendo.
+    assert_eq!(cli.hosts(11).await.len(), 1);
+    // Cuando terminan las cuatro, vuelve a caber (para cualquiera de ellos).
+    for id in 1..=2 {
+        assert!(!es_ocupado(&claude.esperar_id(id).await));
+        assert!(!es_ocupado(&revisor.esperar_id(id).await));
+    }
+    puerta::fijar_gancho_de_pruebas(&rutas, None);
+    let despues = cli.pedir(listar(12, "prueba-1", "/tmp")).await;
+    assert!(!es_ocupado(&despues), "{despues:?}");
+}
+
+#[tokio::test]
+async fn ocho_pendientes_por_clave_aunque_las_pidan_agentes_distintos() {
+    let escenario = montar(1).await;
+    let rutas = escenario.rutas().clone();
+    let clave = sembrar_clave(&rutas);
+    dar_modo(
+        &rutas,
+        ModoAgente::ConAprobacion,
+        &[DestinoModo::Host(escenario.hosts[0])],
+    );
+    // Lo pendiente contesta enseguida.
+    con_gancho(
+        &escenario,
+        GanchoPruebas {
+            tramo: Duration::from_millis(400),
+            ..GanchoPruebas::default()
+        },
+    );
+    let mut agentes = Vec::new();
+    for nombre in ["claude", "revisor", "tercero"] {
+        agentes
+            .push(Puerta::conectada_como(&rutas, &clave, ClientePuerta::Mcp, Some(nombre)).await);
+    }
+    let mut peticiones = Vec::new();
+    for numero in 0..8u64 {
+        let agente = &mut agentes[(numero % 3) as usize];
+        let respuesta = agente
+            .pedir(ejecutar(
+                100 + numero,
+                "prueba-1",
+                &format!("touch /tmp/magi-pendiente-{numero}"),
+            ))
+            .await;
+        let MensajePuertaServidor::Pendiente {
+            peticion, estado, ..
+        } = respuesta
+        else {
+            panic!("se esperaba Pendiente y llegó {respuesta:?}");
+        };
+        assert_eq!(estado, EstadoPeticion::Pendiente);
+        peticiones.push(peticion);
+    }
+    // La novena no cabe, tampoco desde otro nombre.
+    let mut cuarto =
+        Puerta::conectada_como(&rutas, &clave, ClientePuerta::Mcp, Some("cuarto")).await;
+    let (codigo, mensaje) = cuarto
+        .error_de(ejecutar(200, "prueba-1", "touch /tmp/magi-novena"))
+        .await;
+    assert_eq!(codigo, CodigoError::Ocupado);
+    assert!(mensaje.contains("8 peticiones"), "{mensaje}");
+    // Cancelada una (por quien la pidió), cabe otra.
+    let cancelada = agentes[0]
+        .pedir(MensajePuertaCliente::Cancelar {
+            id: 300,
+            peticion: peticiones[0],
+        })
+        .await;
+    assert!(
+        !matches!(cancelada, MensajePuertaServidor::Error { .. }),
+        "{cancelada:?}"
+    );
+    debe_quedar_pendiente(
+        &cuarto
+            .pedir(ejecutar(201, "prueba-1", "touch /tmp/magi-novena"))
+            .await,
+    );
+}
+
+// --------------------------------------------------- agentes conectados
+
+#[tokio::test]
+async fn las_ventanas_ven_a_los_conectados_al_entrar_y_al_salir() {
+    let mut escenario = montar(1).await;
+    let rutas = escenario.rutas().clone();
+    // Lo primero detrás de la Bienvenida, aunque no haya nadie.
+    let primero = escenario.siguiente().await;
+    assert!(
+        matches!(&primero, MensajeServidor::AgentesConectados { lista } if lista.is_empty()),
+        "{primero:?}"
+    );
+    let clave = sembrar_clave(&rutas);
+    dar_modo(
+        &rutas,
+        ModoAgente::Mirar,
+        &[DestinoModo::Host(escenario.hosts[0])],
+    );
+
+    let antes = magi::modelo::fecha_ahora_epoca();
+    let claude =
+        Puerta::conectada_como(&rutas, &clave, ClientePuerta::Mcp, Some("Claude Code")).await;
+    let lista = esperar_conectados(&mut escenario, |lista| lista.len() == 1).await;
+    let entrada = &lista[0];
+    assert_eq!(entrada.nombre, "claude-code");
+    assert_eq!(entrada.cliente, ClientePuerta::Mcp);
+    assert!(entrada.desde_epoca >= antes, "{entrada:?}");
+    assert_eq!(entrada.ultima_llamada_epoca, None);
+    assert_eq!(entrada.peticiones_vivas, 0);
+
+    let cli = Puerta::conectada_como(&rutas, &clave, ClientePuerta::Cli, None).await;
+    let lista = esperar_conectados(&mut escenario, |lista| lista.len() == 2).await;
+    // Por orden de llegada.
+    assert_eq!(nombres(&lista), ["claude-code", "cli"]);
+    assert_eq!(lista[1].cliente, ClientePuerta::Cli);
+    assert!(lista[0].puerta_id < lista[1].puerta_id);
+
+    // Una ventana que llega los recibe detrás de su Bienvenida.
+    let mut otra = escenario.otra_ventana().await;
+    let primero: MensajeServidor =
+        tokio::time::timeout(Duration::from_secs(10), siguiente_framed(&mut otra.lector))
+            .await
+            .expect("la ventana nueva no recibió nada tras su Bienvenida");
+    let MensajeServidor::AgentesConectados { lista: vistos } = primero else {
+        panic!("se esperaba AgentesConectados detrás de la Bienvenida: {primero:?}");
+    };
+    assert_eq!(nombres(&vistos), ["claude-code", "cli"]);
+
+    // Al salir, al momento.
+    drop(cli);
+    let lista = esperar_conectados(&mut escenario, |lista| lista.len() == 1).await;
+    assert_eq!(nombres(&lista), ["claude-code"]);
+    drop(claude);
+    esperar_conectados(&mut escenario, <[InfoAgenteConectado]>::is_empty).await;
+    otra.esperar(|mensaje| {
+        matches!(mensaje, MensajeServidor::AgentesConectados { lista } if lista.is_empty())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn la_ultima_llamada_y_las_peticiones_vivas_se_difunden_agrupadas() {
+    let mut escenario = montar(1).await;
+    let rutas = escenario.rutas().clone();
+    let clave = sembrar_clave(&rutas);
+    dar_modo(
+        &rutas,
+        ModoAgente::ConAprobacion,
+        &[DestinoModo::Host(escenario.hosts[0])],
+    );
+    con_gancho(
+        &escenario,
+        GanchoPruebas {
+            tramo: Duration::from_millis(400),
+            ..GanchoPruebas::default()
+        },
+    );
+    let mut claude =
+        Puerta::conectada_como(&rutas, &clave, ClientePuerta::Mcp, Some("claude")).await;
+    esperar_conectados(&mut escenario, |lista| {
+        lista.len() == 1 && lista[0].ultima_llamada_epoca.is_none()
+    })
+    .await;
+
+    // Una llamada: la lista lleva su hora.
+    let antes = magi::modelo::fecha_ahora_epoca();
+    assert_eq!(claude.hosts(1).await.len(), 1);
+    let lista = esperar_conectados(&mut escenario, |lista| {
+        lista[0].ultima_llamada_epoca.is_some()
+    })
+    .await;
+    assert!(lista[0].ultima_llamada_epoca.unwrap() >= antes);
+
+    // Una ráfaga de llamadas no da una difusión por llamada: como mucho 4 por
+    // segundo.
+    let ya_vistos = escenario.vistos.len();
+    let inicio = Instant::now();
+    for id in 10..70u64 {
+        assert_eq!(claude.hosts(id).await.len(), 1);
+    }
+    escenario.escuchar(Duration::from_millis(600)).await;
+    let segundos = inicio.elapsed().as_secs_f64();
+    let maximo = (segundos * 4.0).ceil() as usize + 1;
+    let difusiones = escenario.vistos[ya_vistos..]
+        .iter()
+        .filter(|mensaje| matches!(mensaje, MensajeServidor::AgentesConectados { .. }))
+        .count();
+    assert!(
+        difusiones <= maximo,
+        "{difusiones} difusiones en {segundos:.1} s (como mucho {maximo})"
+    );
+
+    // Una petición pendiente cuenta como viva de su conexión.
+    debe_quedar_pendiente(
+        &claude
+            .pedir(ejecutar(100, "prueba-1", "touch /tmp/x"))
+            .await,
+    );
+    let lista = esperar_conectados(&mut escenario, |lista| lista[0].peticiones_vivas == 1).await;
+    assert_eq!(lista[0].nombre, "claude");
+}
+
+/// El AC del nombre declarado: un cliente MCP que se presenta como «Claude Code»
+/// (sin `MAGI_AGENTE_NOMBRE`, que lo resolvería el propio `magi mcp`) sale como
+/// `claude-code` en la `Bienvenida`, en CONECTADOS y en REGISTRO, con el prefijo
+/// de la clave y el cliente.
+#[tokio::test]
+async fn un_cliente_que_se_presenta_como_claude_code_sale_asi_en_conectados_y_en_registro() {
+    let mut escenario = montar(1).await;
+    let rutas = escenario.rutas().clone();
+    let clave = sembrar_clave(&rutas);
+    dar_modo(
+        &rutas,
+        ModoAgente::Mirar,
+        &[DestinoModo::Host(escenario.hosts[0])],
+    );
+    let (mut puerta, respuesta) = Puerta::saludar(
+        &rutas,
+        hola(&clave, ClientePuerta::Mcp, Some("Claude Code")),
+    )
+    .await;
+    let MensajePuertaServidor::Bienvenida { agente, .. } = respuesta else {
+        panic!("se esperaba Bienvenida y llegó {respuesta:?}");
+    };
+    assert_eq!(agente, "claude-code");
+    let lista = esperar_conectados(&mut escenario, |lista| !lista.is_empty()).await;
+    assert_eq!(nombres(&lista), ["claude-code"]);
+    assert_eq!(lista[0].cliente, ClientePuerta::Mcp);
+
+    // Una acción hecha y una denegada: las dos con la identidad delante.
+    assert_eq!(puerta.hosts(1).await.len(), 1);
+    let (codigo, _) = puerta
+        .error_de(leer_fichero(2, "no-existe", "/etc/hostname"))
+        .await;
+    assert_eq!(codigo, CodigoError::HostNoDisponible);
+    let identidad = format!(
+        "agente claude-code · clave {} · cliente mcp · ",
+        &clave[..12]
+    );
+    let acciones = filas(&escenario, "agente_accion");
+    assert_eq!(acciones.len(), 2, "{acciones:?}");
+    assert!(
+        acciones
+            .iter()
+            .any(|fila| fila.starts_with(&format!("{identidad}hosts · modo - · "))),
+        "{acciones:?}"
+    );
+    assert!(
+        acciones.iter().any(|fila| fila.starts_with(&format!(
+            "{identidad}leer_fichero · modo - · aprobación denegada · "
+        ))),
+        "{acciones:?}"
+    );
+    // Nunca la clave entera.
+    for fila in &acciones {
+        assert!(!fila.contains(&clave), "{fila}");
+    }
+}
+
+// ------------------------------------------------- modos que se releen
+
+#[tokio::test]
+async fn modos_cambiados_relee_los_modos_sin_parar_a_la_ventana() {
+    let mut escenario = montar(1).await;
+    let rutas = escenario.rutas().clone();
+    // La primera lectura, al arrancar el servidor.
+    let (al_arrancar, ids) = esperar_modos(&rutas, |generacion, _| generacion >= 1).await;
+    assert!(ids.is_empty(), "{ids:?}");
+
+    // Se da un modo sin avisar: el servidor no se entera hasta que se lo dicen
+    // (o hasta su relectura de cada 30 s).
+    sembrar_clave(&rutas);
+    let modo = dar_modo(
+        &rutas,
+        ModoAgente::Mirar,
+        &[DestinoModo::Host(escenario.hosts[0])],
+    );
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(modos_leidos(&rutas).await, (al_arrancar, Vec::new()));
+
+    // Con la lectura de la puerta ocupada, `ModosCambiados` no para los mensajes
+    // de la ventana: relee en una tarea aparte.
+    let retenida = puerta::retener_lectura_de_la_puerta_para_pruebas(&rutas)
+        .await
+        .expect("el servidor de pruebas");
+    escenario.enviar(&MensajeCliente::ModosCambiados).await;
+    let inicio = Instant::now();
+    escenario.enviar(&MensajeCliente::Listar).await;
+    escenario
+        .esperar(|mensaje| matches!(mensaje, MensajeServidor::Sesiones { .. }))
+        .await;
+    assert!(
+        inicio.elapsed() < Duration::from_secs(3),
+        "la ventana esperó a la relectura: {:?}",
+        inicio.elapsed()
+    );
+    assert_eq!(modos_leidos(&rutas).await.1, Vec::<i64>::new());
+    drop(retenida);
+    let (generacion, _) = esperar_modos(&rutas, |_, ids| ids == [modo]).await;
+    assert!(generacion > al_arrancar);
+
+    // `ModosCambiados` no tiene respuesta: ningún error para la ventana.
+    let vistos = escenario.escuchar(Duration::from_millis(300)).await;
+    assert!(
+        escenario
+            .vistos
+            .iter()
+            .chain(vistos.iter())
+            .all(|mensaje| !matches!(mensaje, MensajeServidor::Error { .. })),
+        "{:?}",
+        escenario.vistos
+    );
+
+    // Quitar el modo y avisar: la siguiente relectura ya no lo tiene.
+    quitar_modo(&rutas, modo);
+    escenario.enviar(&MensajeCliente::ModosCambiados).await;
+    let (despues, ids) = esperar_modos(&rutas, |_, ids| ids.is_empty()).await;
+    assert!(despues > generacion, "{despues} > {generacion}");
+    assert!(ids.is_empty());
+}
+
+#[tokio::test]
+async fn el_servidor_relee_los_modos_por_su_cuenta_cada_rato() {
+    let escenario = montar(1).await;
+    let rutas = escenario.rutas().clone();
+    // Los 30 s de siempre, acortados por el gancho.
+    con_gancho(
+        &escenario,
+        GanchoPruebas {
+            tramo: Duration::from_millis(3000),
+            relectura_modos: Duration::from_millis(300),
+            ..GanchoPruebas::default()
+        },
+    );
+    let (al_empezar, _) = modos_leidos(&rutas).await;
+    sembrar_clave(&rutas);
+    // Sin `ModosCambiados`: lo encuentra la relectura periódica.
+    let modo = dar_modo(&rutas, ModoAgente::ConAprobacion, &[DestinoModo::Todos]);
+    let (generacion, _) = esperar_modos(&rutas, |_, ids| ids == [modo]).await;
+    assert!(generacion > al_empezar);
+    quitar_modo(&rutas, modo);
+    esperar_modos(&rutas, |_, ids| ids.is_empty()).await;
+}
+
+// ---------------------------------- cortar y la vía libre en el Sprint 1
+
+#[tokio::test]
+async fn cortar_no_cuenta_vias_libres_y_la_via_libre_contesta_error_en_el_sprint_1() {
+    let mut escenario = montar(1).await;
+    let rutas = escenario.rutas().clone();
+    let clave = sembrar_clave(&rutas);
+    dar_modo(
+        &rutas,
+        ModoAgente::Libre,
+        &[DestinoModo::Host(escenario.hosts[0])],
+    );
+    let _puerta = Puerta::conectada(&rutas, &clave).await;
+
+    // CONTRATO-S2-LIBRE: `CortarAgentes` cuenta las vías libres cortadas, que en
+    // el Sprint 1 no hay.
+    let id_corte = magi::protocolo::RANGO_AGENTES + (1 << 46) + 1;
+    escenario
+        .enviar(&MensajeCliente::CortarAgentes {
+            peticion_id: id_corte,
+        })
+        .await;
+    let cortados = escenario
+        .esperar(|mensaje| {
+            matches!(mensaje, MensajeServidor::AgentesCortados { peticion_id, .. } if *peticion_id == id_corte)
+        })
+        .await;
+    let MensajeServidor::AgentesCortados { libres, .. } = cortados else {
+        unreachable!();
+    };
+    assert_eq!(libres, 0);
+
+    // Los mensajes de la vía libre contestan `Error` con su id, y la ventana
+    // sigue conectada.
+    let id_libre = RANGO_LIBRE + 1;
+    escenario
+        .enviar(&MensajeCliente::PrepararLibre {
+            peticion_id: id_libre,
+            hosts: vec![escenario.hosts[0]],
+        })
+        .await;
+    escenario
+        .esperar(|mensaje| {
+            matches!(mensaje, MensajeServidor::Error { peticion_id: Some(id), .. } if *id == id_libre)
+        })
+        .await;
+    escenario.enviar(&MensajeCliente::Listar).await;
+    escenario
+        .esperar(|mensaje| matches!(mensaje, MensajeServidor::Sesiones { .. }))
+        .await;
 }

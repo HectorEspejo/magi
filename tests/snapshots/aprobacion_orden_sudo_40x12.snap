@@ -3,8 +3,8 @@ source: tests/redimensionado/arnes.rs
 ---
 ┌ MAGI · FLOTA ── 0 hosts · 0 nominal ─┐
 │┌ APROBAR · claude · ejecutar ───────┐│
-││ web-01 · shell · sudo sí · 60 s    ││
-││ Orden:                             ││
+││ web-01 · con aprobación · sudo sí  ││
+││ · 60 s                             ││
 ││   sudo -- systemctl restart nginx  ││
 ││                                    ││
 ││                                    ││

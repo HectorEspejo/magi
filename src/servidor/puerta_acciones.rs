@@ -59,9 +59,6 @@ pub(super) enum Solicitud {
     },
     /// `leer_fichero` de un sensible en *con aprobación* (Fase 18b, §7.3): la
     /// ruta ya normalizada, el byte desde el que leer y el tope ya validado.
-    /// CONTRATO-S1-PETICIONES: lo arma `solicitud_de` y lo prepara
-    /// `puerta_sftp::preparar_lectura`.
-    #[expect(dead_code, reason = "CONTRATO-S1-PETICIONES")]
     Leer {
         ruta: String,
         desde: u64,
@@ -136,9 +133,12 @@ pub(super) struct PlanSnippet {
 /// Lo que hará la lectura aprobada de un sensible (Fase 18b): se lee con los
 /// sensibles permitidos y se contesta con un `Resultado`.
 #[derive(Debug, Clone)]
-#[expect(dead_code, reason = "CONTRATO-S1-PETICIONES")]
 pub(super) struct PlanLectura {
+    /// La ruta pedida (normalizada): la que vio la persona.
     pub ruta: String,
+    /// La ruta real al prepararla (`realpath`): si al leer ya es otra (alguien
+    /// cambió un enlace), no se lee nada (T33).
+    pub real: String,
     pub desde: u64,
     pub tope_kib: usize,
 }
@@ -150,8 +150,6 @@ pub(super) enum PlanPeticion {
     Escritura(PlanEscritura),
     Servicio(PlanServicio),
     Snippet(PlanSnippet),
-    /// CONTRATO-S1-PETICIONES: lo crea `puerta_sftp::preparar_lectura`.
-    #[expect(dead_code, reason = "CONTRATO-S1-PETICIONES")]
     Lectura(PlanLectura),
 }
 
@@ -159,23 +157,23 @@ pub(super) enum PlanPeticion {
 #[derive(Debug, Clone)]
 pub(super) struct PeticionPreparada {
     pub plan: PlanPeticion,
-    /// `ejecutar`, `escribir_fichero`, `accion_servicio` o `lanzar_snippet`.
+    /// `ejecutar`, `escribir_fichero`, `accion_servicio`, `lanzar_snippet` o
+    /// (un sensible en *con aprobación*) `leer_fichero`.
     pub herramienta: &'static str,
     /// El objetivo en una línea para la lista de peticiones y la actividad (se
     /// tapa y se recorta antes de enseñarlo o anotarlo).
     pub resumen: String,
     /// El detalle del diálogo de aprobación, sin los datos de la petición
-    /// (agente, host, nivel y fechas), que rellena el ciclo de vida.
+    /// (agente, host, modo y fechas), que rellena el ciclo de vida.
     pub detalle: DetallePeticionAgente,
     pub sudo: NecesidadSudo,
     /// Si la petición pasa por la deliberación MAGI (snippet crítico, acción de
     /// servicio que deja algo parado o un host con verificaciones): lo que esta
-    /// necesita. El ciclo de vida añade lo de los hosts con verificaciones.
+    /// necesita. El ciclo de vida añade lo de los hosts con verificaciones. Si
+    /// pide la aprobación de la persona no lo decide la herramienta, sino el modo
+    /// (`Admision.requisito.aprobacion`, D510): en *con aprobación* también los
+    /// snippets que no son críticos.
     pub deliberacion: Option<PlanDeliberacionAgente>,
-    /// Esta petición no pide aprobación (un snippet que no es crítico): se
-    /// ejecuta al momento. CONTRATO-S1-PETICIONES: sale en la 18b; lo decide
-    /// `Admision.requisito.aprobacion` (D510).
-    pub sin_aprobacion: bool,
 }
 
 /// Prepara una petición que puede necesitar aprobación.

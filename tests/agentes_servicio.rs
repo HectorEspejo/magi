@@ -24,7 +24,6 @@ use tokio::net::UnixStream;
 use tokio_stream::StreamExt as _;
 use tokio_util::codec::FramedRead;
 
-use magi::agentes::claves;
 use magi::agentes::peticiones::{
     DecisionAgente, DetallePeticionAgente, InfoPeticionAgente, NecesidadSudo, ResolucionAgente,
 };
@@ -33,7 +32,7 @@ use magi::agentes::protocolo::{
     VERSION_PUERTA,
 };
 use magi::agentes::salida::bloques_de_datos;
-use magi::almacen::agentes::{DestinoPermiso, NivelAgente};
+use magi::almacen::agentes::{DestinoModo, ModoAgente};
 use magi::config::{Config, Rutas};
 use magi::deliberacion::{
     ComprobacionesHost, DatosVerificaciones, NuevaDeliberacion, ResultadoDeliberacion, Veredicto,
@@ -75,7 +74,9 @@ impl Puerta {
                 cliente: ClientePuerta::Mcp,
                 version_app: Some("1.7.0".into()),
                 pid: Some(4242),
-                nombre: None,
+                // El nombre que declara el agente (Fase 18b): sale en REGISTRO, en
+                // la deliberación y en los avisos.
+                nombre: Some("claude".into()),
             })
             .await;
         let respuesta = puerta.leer().await.expect("respuesta al Hola");
@@ -194,20 +195,12 @@ struct Agente {
     clave: String,
 }
 
-fn sembrar(rutas: &Rutas, nombre: &str, nivel: NivelAgente, hosts: &[i64]) -> Agente {
-    let destinos: Vec<DestinoPermiso> = hosts.iter().map(|id| DestinoPermiso::Host(*id)).collect();
-    con_almacen(rutas, |almacen| {
-        let generada = claves::generar().expect("clave");
-        let id = almacen
-            .crear_agente(nombre, "", &generada.hash, &generada.prefijo)
-            .expect("ficha");
-        almacen
-            .dar_permiso_agente(id, nivel, false, &destinos, 8)
-            .expect("permiso");
-        Agente {
-            clave: generada.clave.to_string(),
-        }
-    })
+/// La clave del equipo y un modo en esos hosts (Fase 18b).
+fn sembrar(rutas: &Rutas, modo: ModoAgente, hosts: &[i64]) -> Agente {
+    let clave = comun::agentes::sembrar_clave(rutas);
+    let destinos: Vec<DestinoModo> = hosts.iter().map(|id| DestinoModo::Host(*id)).collect();
+    comun::agentes::dar_modo(rutas, modo, &destinos);
+    Agente { clave }
 }
 
 fn filas(escenario: &Escenario, tipo: &str) -> Vec<String> {
@@ -364,22 +357,17 @@ fn estado_base() -> BinariosFalsos {
 }
 
 impl Banco {
-    async fn nuevo(nivel: NivelAgente) -> Banco {
-        Self::con(nivel, config_de_pruebas(), estado_base(), 1).await
+    async fn nuevo(modo: ModoAgente) -> Banco {
+        Self::con(modo, config_de_pruebas(), estado_base(), 1).await
     }
 
-    async fn con_estado(nivel: NivelAgente, preparar: impl FnOnce(&BinariosFalsos)) -> Banco {
+    async fn con_estado(modo: ModoAgente, preparar: impl FnOnce(&BinariosFalsos)) -> Banco {
         let falsos = estado_base();
         preparar(&falsos);
-        Self::con(nivel, config_de_pruebas(), falsos, 1).await
+        Self::con(modo, config_de_pruebas(), falsos, 1).await
     }
 
-    async fn con(
-        nivel: NivelAgente,
-        config: Config,
-        falsos: BinariosFalsos,
-        hosts: usize,
-    ) -> Banco {
+    async fn con(modo: ModoAgente, config: Config, falsos: BinariosFalsos, hosts: usize) -> Banco {
         let escenario = escenario(OpcionesEscenario {
             hosts,
             sftp: false,
@@ -389,7 +377,7 @@ impl Banco {
         })
         .await;
         let rutas = escenario.rutas().clone();
-        let agente = sembrar(&rutas, "claude", nivel, &[escenario.hosts[0]]);
+        let agente = sembrar(&rutas, modo, &[escenario.hosts[0]]);
         let puerta = Puerta::conectada(&rutas, &agente.clave).await;
         // Un tramo largo por defecto: preparar lista el host con el script, y las
         // pruebas que quieren ver `en_curso` lo acortan.
@@ -469,6 +457,45 @@ impl Banco {
                     .collect(),
             })
             .await
+    }
+
+    /// Lanza un snippet, que en *con aprobación* espera siempre el `Ctrl+K` de la
+    /// persona (D510), lo aprueba desde la ventana y devuelve cómo acabó. Lo que
+    /// falla antes de quedar pendiente (variables, destinos) vuelve tal cual. Con
+    /// un tramo corto: una llamada pendiente no espera los 25 s del banco.
+    async fn lanzar_aprobado(
+        &mut self,
+        nombre: &str,
+        variables: &[(&str, &str)],
+    ) -> MensajePuertaServidor {
+        self.tramo(1500);
+        let final_ = match self.lanzar_snippet(nombre, variables).await {
+            MensajePuertaServidor::Pendiente {
+                peticion,
+                estado: EstadoPeticion::Pendiente,
+                ..
+            } => {
+                let resolucion = self.aprobar(peticion).await;
+                assert_eq!(resolucion.estado, EstadoPeticion::EnCurso, "{resolucion:?}");
+                self.hasta_el_final(peticion).await
+            }
+            otro => otro,
+        };
+        self.tramo(25_000);
+        final_
+    }
+
+    /// Lanza un snippet que tiene que quedar pendiente y devuelve su número.
+    async fn snippet_pendiente(&mut self, nombre: &str) -> u64 {
+        match self.lanzar_snippet(nombre, &[]).await {
+            MensajePuertaServidor::Pendiente {
+                peticion, estado, ..
+            } => {
+                assert_eq!(estado, EstadoPeticion::Pendiente);
+                peticion
+            }
+            otro => panic!("se esperaba Pendiente y llegó {otro:?}"),
+        }
     }
 
     /// Espera con `Esperar` hasta que la petición termine.
@@ -828,7 +855,7 @@ async fn caso_de_accion(banco: &mut Banco, esperado: Esperado) {
 
 #[tokio::test]
 async fn recargar_una_unidad_pide_aprobacion_simple_y_comprueba_la_configuracion_antes() {
-    let mut banco = Banco::con_estado(NivelAgente::Operar, |falsos| {
+    let mut banco = Banco::con_estado(ModoAgente::ConAprobacion, |falsos| {
         falsos.escribir("accion_estado", "active");
     })
     .await;
@@ -854,7 +881,7 @@ async fn recargar_una_unidad_pide_aprobacion_simple_y_comprueba_la_configuracion
 
 #[tokio::test]
 async fn arrancar_una_unidad_caida_pide_aprobacion_simple() {
-    let mut banco = Banco::con_estado(NivelAgente::Operar, |falsos| {
+    let mut banco = Banco::con_estado(ModoAgente::ConAprobacion, |falsos| {
         falsos.escribir("accion_estado", "active");
     })
     .await;
@@ -873,7 +900,7 @@ async fn arrancar_una_unidad_caida_pide_aprobacion_simple() {
 
 #[tokio::test]
 async fn parar_una_unidad_delibera() {
-    let mut banco = Banco::con_estado(NivelAgente::Operar, |falsos| {
+    let mut banco = Banco::con_estado(ModoAgente::ConAprobacion, |falsos| {
         falsos.escribir("accion_estado", "inactive");
     })
     .await;
@@ -892,7 +919,7 @@ async fn parar_una_unidad_delibera() {
 
 #[tokio::test]
 async fn reiniciar_una_unidad_delibera_y_comprueba_la_configuracion() {
-    let mut banco = Banco::con_estado(NivelAgente::Operar, |falsos| {
+    let mut banco = Banco::con_estado(ModoAgente::ConAprobacion, |falsos| {
         falsos.escribir("accion_estado", "active");
     })
     .await;
@@ -912,7 +939,7 @@ async fn reiniciar_una_unidad_delibera_y_comprueba_la_configuracion() {
 
 #[tokio::test]
 async fn activar_una_unidad_pide_aprobacion_simple() {
-    let mut banco = Banco::con_estado(NivelAgente::Operar, |falsos| {
+    let mut banco = Banco::con_estado(ModoAgente::ConAprobacion, |falsos| {
         falsos.escribir("accion_estado", "enabled");
     })
     .await;
@@ -931,7 +958,7 @@ async fn activar_una_unidad_pide_aprobacion_simple() {
 
 #[tokio::test]
 async fn desactivar_una_unidad_delibera() {
-    let mut banco = Banco::con_estado(NivelAgente::Operar, |falsos| {
+    let mut banco = Banco::con_estado(ModoAgente::ConAprobacion, |falsos| {
         falsos.escribir("accion_estado", "disabled");
     })
     .await;
@@ -950,7 +977,7 @@ async fn desactivar_una_unidad_delibera() {
 
 #[tokio::test]
 async fn lanzar_un_timer_pide_aprobacion_simple() {
-    let mut banco = Banco::nuevo(NivelAgente::Operar).await;
+    let mut banco = Banco::nuevo(ModoAgente::ConAprobacion).await;
     caso_de_accion(
         &mut banco,
         Esperado {
@@ -967,7 +994,7 @@ async fn lanzar_un_timer_pide_aprobacion_simple() {
 
 #[tokio::test]
 async fn un_contenedor_se_arranca_con_aprobacion_simple() {
-    let mut banco = Banco::con_estado(NivelAgente::Operar, |falsos| {
+    let mut banco = Banco::con_estado(ModoAgente::ConAprobacion, |falsos| {
         contenedor_parado(falsos);
         falsos.escribir("docker_accion_estado", "running");
     })
@@ -1007,7 +1034,7 @@ async fn parar_y_reiniciar_un_contenedor_deliberan() {
         ("parar", "exited", "docker stop web-app-1"),
         ("reiniciar", "running", "docker restart web-app-1"),
     ] {
-        let mut banco = Banco::con_estado(NivelAgente::Operar, |falsos| {
+        let mut banco = Banco::con_estado(ModoAgente::ConAprobacion, |falsos| {
             falsos.escribir("docker_accion_estado", estado_final);
         })
         .await;
@@ -1051,7 +1078,7 @@ async fn un_proyecto_compose_se_para_se_arranca_y_se_reinicia() {
             "compose -p web -f /srv/web/docker-compose.yml start",
         ),
     ] {
-        let mut banco = Banco::con_estado(NivelAgente::Operar, |falsos| {
+        let mut banco = Banco::con_estado(ModoAgente::ConAprobacion, |falsos| {
             // El `ps` falso contesta con este fichero tanto al listado (que lee
             // `proyecto|ficheros`) como a la acción (que lee los ficheros).
             falsos.escribir(
@@ -1105,7 +1132,7 @@ async fn un_proyecto_compose_se_para_se_arranca_y_se_reinicia() {
 
 #[tokio::test]
 async fn un_objetivo_que_no_existe_o_una_accion_que_no_vale_se_rechazan_sin_pedir_nada() {
-    let mut banco = Banco::nuevo(NivelAgente::Operar).await;
+    let mut banco = Banco::nuevo(ModoAgente::ConAprobacion).await;
     // Unidad, contenedor y proyecto que no existen.
     for objetivo in ["nada.service", "contenedor:nada", "proyecto:nada"] {
         let respuesta = banco.pedir_accion(objetivo, "reiniciar").await;
@@ -1160,7 +1187,7 @@ async fn un_objetivo_que_no_existe_o_una_accion_que_no_vale_se_rechazan_sin_pedi
 
 #[tokio::test]
 async fn un_agente_en_mirar_no_puede_pedir_acciones() {
-    let mut banco = Banco::nuevo(NivelAgente::Mirar).await;
+    let mut banco = Banco::nuevo(ModoAgente::Mirar).await;
     let (codigo, _) = error_completo(&banco.pedir_accion("nginx.service", "recargar").await);
     assert_eq!(codigo, CodigoError::NivelInsuficiente);
     let (codigo, _) = error_completo(&banco.lanzar_snippet("x", &[]).await);
@@ -1170,7 +1197,7 @@ async fn un_agente_en_mirar_no_puede_pedir_acciones() {
 #[tokio::test]
 async fn un_host_sin_sudo_rechaza_las_unidades_pero_no_los_contenedores_con_docker_directo() {
     // Un host sin sudo: ni las unidades (siempre con sudo)…
-    let mut banco = Banco::con_estado(NivelAgente::Operar, |falsos| {
+    let mut banco = Banco::con_estado(ModoAgente::ConAprobacion, |falsos| {
         falsos.escribir("sudo_modo", "sin_sudo");
     })
     .await;
@@ -1197,7 +1224,7 @@ fn clave_de_sudo() -> String {
 async fn con_sudo_con_contrasena_la_pide_al_aprobar_y_llega_solo_por_la_entrada_estandar() {
     let clave = clave_de_sudo();
     let mala = format!("{clave}-mala");
-    let mut banco = Banco::con_estado(NivelAgente::Operar, |falsos| {
+    let mut banco = Banco::con_estado(ModoAgente::ConAprobacion, |falsos| {
         falsos.escribir("sudo_modo", "con_clave");
         falsos.escribir("sudo_clave", &clave_de_sudo());
         falsos.escribir("accion_estado", "active");
@@ -1290,7 +1317,7 @@ async fn con_podman_nunca_se_usa_sudo_ni_se_pide_la_contrasena() {
     falsos.escribir("podman_etiquetas", "");
     falsos.escribir("docker_ps", "");
     falsos.escribir("docker_contenedores", "");
-    let mut banco = Banco::con(NivelAgente::Operar, config, falsos, 1).await;
+    let mut banco = Banco::con(ModoAgente::ConAprobacion, config, falsos, 1).await;
     banco.falsos.escribir("podman_accion_estado", "running");
     let peticion = banco
         .accion_pendiente("contenedor:api-1", "reiniciar")
@@ -1343,7 +1370,7 @@ fn id_que_falla_una_vez(falsos: &BinariosFalsos, modo: &str, dormir_seg: u32) {
 /// servidor. Ahora el fallo es un error de esa petición y no se guarda nada.
 #[tokio::test]
 async fn una_salida_que_no_se_entiende_al_averiguar_el_privilegio_no_deja_el_host_sin_sudo() {
-    let mut banco = Banco::con_estado(NivelAgente::Operar, |falsos| {
+    let mut banco = Banco::con_estado(ModoAgente::ConAprobacion, |falsos| {
         id_que_falla_una_vez(falsos, "falla", 0);
     })
     .await;
@@ -1369,7 +1396,7 @@ async fn una_salida_que_no_se_entiende_al_averiguar_el_privilegio_no_deja_el_hos
 /// que el plazo de la suborden `privilegio` (10 s), solo la primera vez.
 #[tokio::test]
 async fn un_plazo_agotado_al_averiguar_el_privilegio_no_deja_el_host_sin_sudo() {
-    let mut banco = Banco::con_estado(NivelAgente::Operar, |falsos| {
+    let mut banco = Banco::con_estado(ModoAgente::ConAprobacion, |falsos| {
         id_que_falla_una_vez(falsos, "dormir", 13);
     })
     .await;
@@ -1398,7 +1425,7 @@ async fn un_plazo_agotado_al_averiguar_el_privilegio_no_deja_el_host_sin_sudo() 
 /// caché compartida. El agente que venía después se encontraba el host sin sudo.
 #[tokio::test]
 async fn un_listado_de_la_vista_sin_privilegio_averiguado_no_envenena_la_cache_del_agente() {
-    let mut banco = Banco::con_estado(NivelAgente::Operar, |falsos| {
+    let mut banco = Banco::con_estado(ModoAgente::ConAprobacion, |falsos| {
         id_que_falla_una_vez(falsos, "falla", 0);
     })
     .await;
@@ -1440,7 +1467,7 @@ async fn un_listado_de_la_vista_sin_privilegio_averiguado_no_envenena_la_cache_d
 /// deliberan con cualquier acción.
 #[tokio::test]
 async fn arrancar_una_unidad_que_apaga_el_host_delibera() {
-    let mut banco = Banco::con_estado(NivelAgente::Operar, |falsos| {
+    let mut banco = Banco::con_estado(ModoAgente::ConAprobacion, |falsos| {
         falsos.unidad(
             "systemd-poweroff.service",
             &[
@@ -1470,7 +1497,7 @@ async fn arrancar_una_unidad_que_apaga_el_host_delibera() {
 
 #[tokio::test]
 async fn activar_o_reiniciar_una_unidad_que_apaga_el_host_tambien_delibera() {
-    let mut banco = Banco::con_estado(NivelAgente::Operar, |falsos| {
+    let mut banco = Banco::con_estado(ModoAgente::ConAprobacion, |falsos| {
         falsos.unidad(
             "systemd-reboot.service",
             &[
@@ -1541,7 +1568,7 @@ async fn activar_o_reiniciar_una_unidad_que_apaga_el_host_tambien_delibera() {
 /// contraseña a la persona). Ahora el agente recibe un texto pensado para él.
 #[tokio::test]
 async fn el_mensaje_de_sudo_de_la_vista_no_llega_al_agente() {
-    let mut banco = Banco::con_estado(NivelAgente::Operar, |falsos| {
+    let mut banco = Banco::con_estado(ModoAgente::ConAprobacion, |falsos| {
         falsos.escribir("sudo_modo", "con_clave");
         falsos.escribir("sudo_clave", &clave_de_sudo());
     })
@@ -1586,7 +1613,7 @@ async fn el_mensaje_de_sudo_de_la_vista_no_llega_al_agente() {
 
 #[tokio::test]
 async fn si_la_comprobacion_de_configuracion_falla_no_se_ejecuta_nada() {
-    let mut banco = Banco::con_estado(NivelAgente::Operar, |falsos| {
+    let mut banco = Banco::con_estado(ModoAgente::ConAprobacion, |falsos| {
         falsos.escribir("nginx_codigo", "1");
         falsos.escribir(
             "nginx_salida",
@@ -1621,7 +1648,7 @@ async fn si_la_comprobacion_de_configuracion_falla_no_se_ejecuta_nada() {
 
 #[tokio::test]
 async fn una_comprobacion_propia_que_falla_rechaza_la_accion_sin_ejecutarla() {
-    let mut banco = Banco::con_estado(NivelAgente::Operar, |falsos| {
+    let mut banco = Banco::con_estado(ModoAgente::ConAprobacion, |falsos| {
         falsos.unidad(
             "web.service",
             &[
@@ -1665,7 +1692,7 @@ async fn una_comprobacion_propia_que_falla_rechaza_la_accion_sin_ejecutarla() {
 
 #[tokio::test]
 async fn otra_accion_sobre_el_mismo_objetivo_da_ocupado_y_la_vista_la_ve() {
-    let mut banco = Banco::con_estado(NivelAgente::Operar, |falsos| {
+    let mut banco = Banco::con_estado(ModoAgente::ConAprobacion, |falsos| {
         // La acción tarda: hay tiempo de ver que está en curso.
         falsos.escribir("accion_dormir", "4");
         falsos.escribir("accion_estado", "active");
@@ -1770,7 +1797,7 @@ async fn otra_accion_sobre_el_mismo_objetivo_da_ocupado_y_la_vista_la_ve() {
 
 #[tokio::test]
 async fn una_accion_de_la_vista_en_curso_hace_que_el_agente_reciba_ocupado() {
-    let mut banco = Banco::con_estado(NivelAgente::Operar, |falsos| {
+    let mut banco = Banco::con_estado(ModoAgente::ConAprobacion, |falsos| {
         falsos.escribir("accion_dormir", "4");
         falsos.escribir("accion_estado", "active");
     })
@@ -1799,7 +1826,7 @@ async fn una_accion_de_la_vista_en_curso_hace_que_el_agente_reciba_ocupado() {
 
 #[tokio::test]
 async fn cortar_con_x_cierra_el_canal_de_una_accion_en_curso_y_retira_la_accion() {
-    let mut banco = Banco::con_estado(NivelAgente::Operar, |falsos| {
+    let mut banco = Banco::con_estado(ModoAgente::ConAprobacion, |falsos| {
         falsos.escribir("accion_dormir", "30");
         falsos.escribir("accion_estado", "active");
     })
@@ -1836,7 +1863,7 @@ async fn cortar_con_x_cierra_el_canal_de_una_accion_en_curso_y_retira_la_accion(
 
 #[tokio::test]
 async fn si_el_agente_se_va_lo_aprobado_termina_y_se_anota() {
-    let mut banco = Banco::con_estado(NivelAgente::Operar, |falsos| {
+    let mut banco = Banco::con_estado(ModoAgente::ConAprobacion, |falsos| {
         falsos.escribir("accion_dormir", "3");
         falsos.escribir("accion_estado", "active");
     })
@@ -1874,7 +1901,7 @@ async fn una_accion_que_no_termina_a_tiempo_es_sin_confirmar() {
     config.servicios.espera_seg = 5;
     let falsos = estado_base();
     falsos.escribir("accion_dormir", "60");
-    let mut banco = Banco::con(NivelAgente::Operar, config, falsos, 1).await;
+    let mut banco = Banco::con(ModoAgente::ConAprobacion, config, falsos, 1).await;
     let peticion = banco.accion_pendiente("nginx.service", "recargar").await;
     assert_eq!(
         banco.aprobar(peticion).await.estado,
@@ -1890,7 +1917,7 @@ async fn una_accion_que_no_termina_a_tiempo_es_sin_confirmar() {
 
 #[tokio::test]
 async fn una_accion_fallida_trae_el_motivo_entre_las_marcas_y_cierra_la_deliberacion_como_error() {
-    let mut banco = Banco::con_estado(NivelAgente::Operar, |falsos| {
+    let mut banco = Banco::con_estado(ModoAgente::ConAprobacion, |falsos| {
         falsos.escribir("accion_codigo", "1");
         falsos.escribir(
             "journal_short/nginx.service",
@@ -1924,7 +1951,7 @@ async fn una_accion_fallida_trae_el_motivo_entre_las_marcas_y_cierra_la_delibera
 
 #[tokio::test]
 async fn una_accion_deliberada_valida_cierra_su_deliberacion_y_no_vale_dos_veces() {
-    let mut banco = Banco::con_estado(NivelAgente::Operar, |falsos| {
+    let mut banco = Banco::con_estado(ModoAgente::ConAprobacion, |falsos| {
         falsos.escribir("accion_estado", "inactive");
     })
     .await;
@@ -2057,7 +2084,7 @@ async fn una_accion_deliberada_valida_cierra_su_deliberacion_y_no_vale_dos_veces
 
 #[tokio::test]
 async fn un_host_con_verificaciones_hace_deliberar_hasta_una_recarga() {
-    let mut banco = Banco::nuevo(NivelAgente::Operar).await;
+    let mut banco = Banco::nuevo(ModoAgente::ConAprobacion).await;
     let host = banco.host();
     con_verificaciones(&banco.rutas(), host);
     let peticion = banco.accion_pendiente("nginx.service", "recargar").await;
@@ -2072,7 +2099,7 @@ async fn un_host_con_verificaciones_hace_deliberar_hasta_una_recarga() {
 
 #[tokio::test]
 async fn el_host_caido_da_un_error_sin_colgarse_ni_dejar_nada_en_curso() {
-    let mut banco = Banco::nuevo(NivelAgente::Operar).await;
+    let mut banco = Banco::nuevo(ModoAgente::ConAprobacion).await;
     banco.escenario.apagar_servidor_ssh().await;
     let (codigo, mensaje) = error_completo(&banco.pedir_accion("nginx.service", "recargar").await);
     assert!(
@@ -2090,7 +2117,7 @@ async fn el_host_caido_da_un_error_sin_colgarse_ni_dejar_nada_en_curso() {
 
 #[tokio::test]
 async fn lo_que_ve_el_agente_de_una_accion_no_lleva_datos_del_inventario() {
-    let mut banco = Banco::con_estado(NivelAgente::Operar, |falsos| {
+    let mut banco = Banco::con_estado(ModoAgente::ConAprobacion, |falsos| {
         falsos.escribir("accion_estado", "active");
     })
     .await;
@@ -2134,18 +2161,45 @@ fn snippet_en(banco: &Banco, nombre: &str, comando: &str, critico: bool) -> i64 
     )
 }
 
+/// Fase 18b (D510): en *con aprobación* un snippet que no es crítico también
+/// espera el `Ctrl+K` de la persona, sin deliberar; aprobado, devuelve su salida
+/// y su código.
 #[tokio::test]
-async fn un_snippet_que_no_es_critico_se_ejecuta_sin_aprobacion_y_devuelve_salida_y_codigo() {
-    let mut banco = Banco::nuevo(NivelAgente::Operar).await;
+async fn un_snippet_que_no_es_critico_pide_aprobacion_sin_deliberar_y_devuelve_salida_y_codigo() {
+    let mut banco = Banco::nuevo(ModoAgente::ConAprobacion).await;
     snippet_en(
         &banco,
         "saludar",
         "echo hola-{{quien}}; echo aviso-error >&2; exit 3",
         false,
     );
-    let respuesta = banco.lanzar_snippet("saludar", &[("quien", "mundo")]).await;
-    // Ni pendiente ni aprobación: el resultado llega en la misma llamada.
-    let (estado, datos, texto, codigo) = resultado_de(&respuesta);
+    banco.tramo(1500);
+    let peticion = match banco.lanzar_snippet("saludar", &[("quien", "mundo")]).await {
+        MensajePuertaServidor::Pendiente {
+            peticion, estado, ..
+        } => {
+            assert_eq!(estado, EstadoPeticion::Pendiente);
+            peticion
+        }
+        otro => panic!("se esperaba Pendiente y llegó {otro:?}"),
+    };
+    // Pendiente, sin deliberar y sin ejecutar nada todavía.
+    let lista = banco.lista_con(1).await;
+    assert_eq!(lista[0].herramienta, "lanzar_snippet");
+    assert_eq!(lista[0].modo, "con_aprobacion");
+    assert!(!lista[0].delibera);
+    assert!(banco.comandos().is_empty(), "{:?}", banco.comandos());
+    // La persona ve el comando ya resuelto.
+    let detalle = banco.detalle(peticion).await.unwrap();
+    assert_eq!(
+        detalle.comando.as_deref(),
+        Some("echo hola-mundo; echo aviso-error >&2; exit 3")
+    );
+    assert!(detalle.plan.is_none());
+
+    let resolucion = banco.aprobar(peticion).await;
+    assert_eq!(resolucion.estado, EstadoPeticion::EnCurso, "{resolucion:?}");
+    let (estado, datos, texto, codigo) = resultado_de(&banco.hasta_el_final(peticion).await);
     assert_eq!(estado, EstadoPeticion::Hecha, "{texto}");
     assert_eq!(codigo, Some(3));
     assert_eq!(datos["codigo"], 3);
@@ -2168,16 +2222,16 @@ async fn un_snippet_que_no_es_critico_se_ejecuta_sin_aprobacion_y_devuelve_salid
         banco.comandos(),
         vec!["echo hola-mundo; echo aviso-error >&2; exit 3".to_string()]
     );
-    // Nunca estuvo pendiente: la lista de peticiones sigue vacía.
     banco.lista_con(0).await;
-    // REGISTRO: sin aprobación, el efecto y sin la salida ni el comando.
+    // REGISTRO: aprobada, con el modo, el efecto y sin la salida ni el comando.
     let filas = acciones_con(&banco.escenario, "lanzar_snippet");
     assert_eq!(filas.len(), 1, "{filas:?}");
     assert!(
-        filas[0].contains("aprobación no_hace_falta"),
+        filas[0].contains("lanzar_snippet · modo con_aprobacion · aprobación aprobada · hecha"),
         "{}",
         filas[0]
     );
+    assert!(filas[0].contains("sudo no"), "{}", filas[0]);
     assert!(filas[0].contains("objetivo «saludar»"), "{}", filas[0]);
     assert!(!filas[0].contains("hola-mundo"), "{}", filas[0]);
     assert!(!filas[0].contains("aviso-error"), "{}", filas[0]);
@@ -2190,7 +2244,7 @@ async fn un_snippet_que_no_es_critico_se_ejecuta_sin_aprobacion_y_devuelve_salid
 /// ventanas al abrir o reconectar pestañas.)
 #[tokio::test]
 async fn lanzar_snippet_no_espera_al_cerrojo_de_lectura_de_las_ventanas() {
-    let mut banco = Banco::nuevo(NivelAgente::Operar).await;
+    let mut banco = Banco::nuevo(ModoAgente::ConAprobacion).await;
     snippet_en(&banco, "saludar", "echo hola", false);
     // Una conexión nueva, con el gancho ya fijado: así el servidor de pruebas
     // queda registrado para retener su cerrojo.
@@ -2199,21 +2253,30 @@ async fn lanzar_snippet_no_espera_al_cerrojo_de_lectura_de_las_ventanas() {
     let retenida = puerta::retener_lectura_del_servidor_para_pruebas(&rutas)
         .await
         .expect("el servidor de pruebas");
+    banco.tramo(1500);
     let respuesta = tokio::time::timeout(
         Duration::from_secs(10),
         banco.lanzar_snippet("saludar", &[]),
     )
     .await
     .expect("lanzar_snippet esperó al cerrojo de lectura de las ventanas");
-    let (estado, _, texto, _) = resultado_de(&respuesta);
-    assert_eq!(estado, EstadoPeticion::Hecha, "{texto}");
-    assert!(texto.contains("hola"), "{texto}");
+    // Preparado y pendiente de la persona (D510), sin esperar al cerrojo.
+    assert!(
+        matches!(
+            respuesta,
+            MensajePuertaServidor::Pendiente {
+                estado: EstadoPeticion::Pendiente,
+                ..
+            }
+        ),
+        "{respuesta:?}"
+    );
     drop(retenida);
 }
 
 #[tokio::test]
 async fn un_snippet_critico_delibera_y_la_deliberacion_es_de_ese_snippet() {
-    let mut banco = Banco::nuevo(NivelAgente::Operar).await;
+    let mut banco = Banco::nuevo(ModoAgente::ConAprobacion).await;
     let id = snippet_en(&banco, "rotar-logs", "echo rotado-{{dias:7}}", true);
     let otro = snippet_en(&banco, "otro", "echo otro", true);
     let peticion = match banco.lanzar_snippet("rotar-logs", &[]).await {
@@ -2324,7 +2387,7 @@ async fn un_snippet_critico_delibera_y_la_deliberacion_es_de_ese_snippet() {
 
 #[tokio::test]
 async fn un_snippet_critico_que_sale_con_error_cierra_su_deliberacion_como_error() {
-    let mut banco = Banco::nuevo(NivelAgente::Operar).await;
+    let mut banco = Banco::nuevo(ModoAgente::ConAprobacion).await;
     snippet_en(&banco, "falla", "echo roto >&2; exit 2", true);
     let peticion = match banco.lanzar_snippet("falla", &[]).await {
         MensajePuertaServidor::Pendiente { peticion, .. } => peticion,
@@ -2351,7 +2414,7 @@ async fn un_snippet_critico_que_sale_con_error_cierra_su_deliberacion_como_error
 
 #[tokio::test]
 async fn un_snippet_no_critico_en_un_host_con_verificaciones_delibera() {
-    let mut banco = Banco::nuevo(NivelAgente::Operar).await;
+    let mut banco = Banco::nuevo(ModoAgente::ConAprobacion).await;
     let host = banco.host();
     let id = snippet_en(&banco, "ligero", "echo ligero-ok", false);
     con_verificaciones(&banco.rutas(), host);
@@ -2384,7 +2447,7 @@ async fn un_snippet_no_critico_en_un_host_con_verificaciones_delibera() {
 
 #[tokio::test]
 async fn las_variables_hostiles_viajan_escapadas_y_el_host_las_recibe_como_un_argumento() {
-    let mut banco = Banco::nuevo(NivelAgente::Operar).await;
+    let mut banco = Banco::nuevo(ModoAgente::ConAprobacion).await;
     snippet_en(&banco, "eco", "printf '%s|' {{v}}", false);
     for valor in [
         "a b; $(echo EXPANDIDO) `echo EXPANDIDO` '\"",
@@ -2397,7 +2460,7 @@ async fn las_variables_hostiles_viajan_escapadas_y_el_host_las_recibe_como_un_ar
         "ñandú ☃",
     ] {
         let (estado, datos, texto, codigo) =
-            resultado_de(&banco.lanzar_snippet("eco", &[("v", valor)]).await);
+            resultado_de(&banco.lanzar_aprobado("eco", &[("v", valor)]).await);
         assert_eq!(estado, EstadoPeticion::Hecha, "{valor:?}: {texto}");
         assert_eq!(codigo, Some(0), "{valor:?}: {texto}");
         // La salida es el valor tal cual, seguido de `|`: un solo argumento.
@@ -2421,18 +2484,18 @@ async fn las_variables_hostiles_viajan_escapadas_y_el_host_las_recibe_como_un_ar
         }
     }
     // Un valor sin nada especial va sin comillas.
-    let _ = banco.lanzar_snippet("eco", &[("v", "simple")]).await;
+    let _ = banco.lanzar_aprobado("eco", &[("v", "simple")]).await;
     assert_eq!(banco.comandos().last().unwrap(), "printf '%s|' simple");
 }
 
 /// Hallazgo servicio[0] de la revisión del sprint 2: un valor con salto de línea
 /// rompe el escapado dentro de un comentario `#` o del cuerpo de un heredoc de
 /// delimitador entre comillas, y la segunda línea corría como una orden SIN que
-/// nadie aprobara nada (un snippet no crítico se ejecuta sin que la persona vea el
-/// comando). Ahora se rechaza antes de ejecutar y el fichero marcador no existe.
+/// nadie la viera (con la vía libre, un snippet se ejecuta sin que la persona vea
+/// el comando). Ahora se rechaza antes de ejecutar y el fichero marcador no existe.
 #[tokio::test]
 async fn un_valor_con_salto_de_linea_no_ejecuta_nada_en_un_comentario_ni_en_un_heredoc() {
-    let mut banco = Banco::nuevo(NivelAgente::Operar).await;
+    let mut banco = Banco::nuevo(ModoAgente::ConAprobacion).await;
     let marca = banco
         .escenario
         .entorno
@@ -2495,14 +2558,14 @@ async fn un_valor_con_salto_de_linea_no_ejecuta_nada_en_un_comentario_ni_en_un_h
     // Con un valor de una sola línea, los dos snippets funcionan.
     let (estado, _, texto, _) = resultado_de(
         &banco
-            .lanzar_snippet("comentado", &[("motivo", "mantenimiento")])
+            .lanzar_aprobado("comentado", &[("motivo", "mantenimiento")])
             .await,
     );
     assert_eq!(estado, EstadoPeticion::Hecha, "{texto}");
     assert!(texto.contains("hecho"), "{texto}");
     let (estado, datos, texto, _) = resultado_de(
         &banco
-            .lanzar_snippet("heredoc", &[("motivo", "web-01")])
+            .lanzar_aprobado("heredoc", &[("motivo", "web-01")])
             .await,
     );
     assert_eq!(estado, EstadoPeticion::Hecha, "{texto}");
@@ -2522,7 +2585,7 @@ async fn un_valor_con_salto_de_linea_no_ejecuta_nada_en_un_comentario_ni_en_un_h
 /// propósito (aquí escribe un agente no fiable y nadie ve el comando).
 #[tokio::test]
 async fn un_valor_que_empieza_por_guion_se_rechaza_sin_ejecutar_nada() {
-    let mut banco = Banco::nuevo(NivelAgente::Operar).await;
+    let mut banco = Banco::nuevo(ModoAgente::ConAprobacion).await;
     snippet_en(&banco, "copiar", "printf '%s|' {{dir}}", false);
     for valor in [
         "--checkpoint-action=exec=sh x.sh",
@@ -2547,7 +2610,7 @@ async fn un_valor_que_empieza_por_guion_se_rechaza_sin_ejecutar_nada() {
     );
     // Con el «-» en otro sitio, sí.
     let (estado, datos, texto, _) =
-        resultado_de(&banco.lanzar_snippet("copiar", &[("dir", "a-b")]).await);
+        resultado_de(&banco.lanzar_aprobado("copiar", &[("dir", "a-b")]).await);
     assert_eq!(estado, EstadoPeticion::Hecha, "{texto}");
     assert!(
         datos["salida"].as_str().unwrap().contains("a-b|"),
@@ -2557,7 +2620,7 @@ async fn un_valor_que_empieza_por_guion_se_rechaza_sin_ejecutar_nada() {
 
 #[tokio::test]
 async fn las_variables_que_faltan_sobran_o_no_valen_se_rechazan_sin_ejecutar_nada() {
-    let mut banco = Banco::nuevo(NivelAgente::Operar).await;
+    let mut banco = Banco::nuevo(ModoAgente::ConAprobacion).await;
     snippet_en(
         &banco,
         "limpiar",
@@ -2600,7 +2663,7 @@ async fn las_variables_que_faltan_sobran_o_no_valen_se_rechazan_sin_ejecutar_nad
     // Con lo que toca, sí.
     let (estado, _, texto, _) = resultado_de(
         &banco
-            .lanzar_snippet("limpiar", &[("unidad", "nginx")])
+            .lanzar_aprobado("limpiar", &[("unidad", "nginx")])
             .await,
     );
     assert_eq!(estado, EstadoPeticion::Hecha);
@@ -2611,7 +2674,13 @@ async fn las_variables_que_faltan_sobran_o_no_valen_se_rechazan_sin_ejecutar_nad
 
 #[tokio::test]
 async fn un_snippet_fuera_de_destino_y_uno_que_no_existe_dan_el_mismo_error() {
-    let mut banco = Banco::con(NivelAgente::Operar, config_de_pruebas(), estado_base(), 2).await;
+    let mut banco = Banco::con(
+        ModoAgente::ConAprobacion,
+        config_de_pruebas(),
+        estado_base(),
+        2,
+    )
+    .await;
     // Un snippet crítico cuyo único destino es el otro host.
     crear_snippet(
         &banco.rutas(),
@@ -2636,7 +2705,7 @@ async fn un_snippet_fuera_de_destino_y_uno_que_no_existe_dan_el_mismo_error() {
 
 #[tokio::test]
 async fn una_fila_corrupta_de_snippets_se_ignora_o_se_rechaza_sin_entrar_en_panico() {
-    let mut banco = Banco::nuevo(NivelAgente::Operar).await;
+    let mut banco = Banco::nuevo(ModoAgente::ConAprobacion).await;
     let rutas = banco.rutas();
     let comando_vacio = snippet_en(&banco, "vacio", "echo x", false);
     let plazo_roto = snippet_en(&banco, "plazo-roto", "echo x", false);
@@ -2683,7 +2752,7 @@ async fn una_fila_corrupta_de_snippets_se_ignora_o_se_rechaza_sin_entrar_en_pani
         assert!(!mensaje.contains("echo"), "{nombre}: {mensaje}");
     }
     // Las demás siguen funcionando.
-    let (estado, _, texto, _) = resultado_de(&banco.lanzar_snippet("bueno", &[]).await);
+    let (estado, _, texto, _) = resultado_de(&banco.lanzar_aprobado("bueno", &[]).await);
     assert_eq!(estado, EstadoPeticion::Hecha);
     assert!(texto.contains("bueno-ok"));
     assert_eq!(banco.comandos(), vec!["echo bueno-ok".to_string()]);
@@ -2692,7 +2761,7 @@ async fn una_fila_corrupta_de_snippets_se_ignora_o_se_rechaza_sin_entrar_en_pani
 
 #[tokio::test]
 async fn un_snippet_por_etiqueta_alcanza_a_los_hosts_que_la_llevan() {
-    let mut banco = Banco::nuevo(NivelAgente::Operar).await;
+    let mut banco = Banco::nuevo(ModoAgente::ConAprobacion).await;
     let host = banco.host();
     con_almacen(&banco.rutas(), |almacen| {
         magi::almacen::etiquetas::fijar_de_host(
@@ -2720,7 +2789,7 @@ async fn un_snippet_por_etiqueta_alcanza_a_los_hosts_que_la_llevan() {
             ..DatosSnippet::default()
         },
     );
-    let (estado, _, texto, _) = resultado_de(&banco.lanzar_snippet("por-etiqueta", &[]).await);
+    let (estado, _, texto, _) = resultado_de(&banco.lanzar_aprobado("por-etiqueta", &[]).await);
     assert_eq!(estado, EstadoPeticion::Hecha, "{texto}");
     assert!(texto.contains("etiqueta-ok"));
     let (codigo, _) = error_completo(&banco.lanzar_snippet("otra-etiqueta", &[]).await);
@@ -2731,7 +2800,7 @@ async fn un_snippet_por_etiqueta_alcanza_a_los_hosts_que_la_llevan() {
 
 #[tokio::test]
 async fn la_salida_de_un_snippet_se_tapa_se_sanea_y_no_va_a_registro() {
-    let mut banco = Banco::nuevo(NivelAgente::Operar).await;
+    let mut banco = Banco::nuevo(ModoAgente::ConAprobacion).await;
     let secreto = format!("{}{}", "ghp_", "A1b2C3d4".repeat(5));
     snippet_en(
         &banco,
@@ -2741,7 +2810,7 @@ async fn la_salida_de_un_snippet_se_tapa_se_sanea_y_no_va_a_registro() {
     );
     let (estado, datos, texto, _) = resultado_de(
         &banco
-            .lanzar_snippet("revela", &[("token", secreto.as_str())])
+            .lanzar_aprobado("revela", &[("token", secreto.as_str())])
             .await,
     );
     assert_eq!(estado, EstadoPeticion::Hecha, "{texto}");
@@ -2766,14 +2835,14 @@ async fn la_salida_de_un_snippet_se_tapa_se_sanea_y_no_va_a_registro() {
 
 #[tokio::test]
 async fn una_salida_enorme_se_recorta_y_cabe_en_la_respuesta() {
-    let mut banco = Banco::nuevo(NivelAgente::Operar).await;
+    let mut banco = Banco::nuevo(ModoAgente::ConAprobacion).await;
     snippet_en(
         &banco,
         "mucho",
         "yes linea-de-relleno | head -c 6000000",
         false,
     );
-    let (estado, datos, texto, codigo) = resultado_de(&banco.lanzar_snippet("mucho", &[]).await);
+    let (estado, datos, texto, codigo) = resultado_de(&banco.lanzar_aprobado("mucho", &[]).await);
     assert_eq!(estado, EstadoPeticion::Hecha);
     assert_eq!(codigo, Some(0));
     assert_eq!(datos["truncado"], true);
@@ -2794,7 +2863,7 @@ async fn una_salida_enorme_se_recorta_y_cabe_en_la_respuesta() {
 
 #[tokio::test]
 async fn el_plazo_del_snippet_corta_el_canal_y_lo_dice() {
-    let mut banco = Banco::nuevo(NivelAgente::Operar).await;
+    let mut banco = Banco::nuevo(ModoAgente::ConAprobacion).await;
     crear_snippet(
         &banco.rutas(),
         DatosSnippet {
@@ -2808,17 +2877,14 @@ async fn el_plazo_del_snippet_corta_el_canal_y_lo_dice() {
             ..DatosSnippet::default()
         },
     );
-    // El tramo es corto: la llamada devuelve `en_curso` y se sigue con `esperar`.
+    // El tramo es corto: la llamada devuelve `pendiente`, se aprueba y se sigue
+    // con `esperar`.
     banco.tramo(500);
-    let peticion = match banco.lanzar_snippet("lento", &[]).await {
-        MensajePuertaServidor::Pendiente {
-            peticion, estado, ..
-        } => {
-            assert_eq!(estado, EstadoPeticion::EnCurso);
-            peticion
-        }
-        otro => panic!("{otro:?}"),
-    };
+    let peticion = banco.snippet_pendiente("lento").await;
+    assert_eq!(
+        banco.aprobar(peticion).await.estado,
+        EstadoPeticion::EnCurso
+    );
     banco.tramo(25_000);
     match banco.hasta_el_final(peticion).await {
         MensajePuertaServidor::Error {
@@ -2834,13 +2900,28 @@ async fn el_plazo_del_snippet_corta_el_canal_y_lo_dice() {
 
 #[tokio::test]
 async fn cortar_con_x_cancela_un_snippet_en_marcha_y_cierra_su_canal() {
-    let mut banco = Banco::nuevo(NivelAgente::Operar).await;
+    let mut banco = Banco::nuevo(ModoAgente::ConAprobacion).await;
     snippet_en(&banco, "largo", "sleep 60", false);
     banco.tramo(500);
-    let peticion = match banco.lanzar_snippet("largo", &[]).await {
-        MensajePuertaServidor::Pendiente { peticion, .. } => peticion,
-        otro => panic!("{otro:?}"),
-    };
+    let peticion = banco.snippet_pendiente("largo").await;
+    assert_eq!(
+        banco.aprobar(peticion).await.estado,
+        EstadoPeticion::EnCurso
+    );
+    // En marcha en el host antes de cortar.
+    let observado = banco.escenario.observado.clone();
+    let en_marcha = banco
+        .escenario
+        .hasta(Duration::from_secs(10), |_| {
+            observado
+                .comandos
+                .lock()
+                .expect("comandos")
+                .iter()
+                .any(|comando| comando.contains("sleep 60"))
+        })
+        .await;
+    assert!(en_marcha, "el snippet aprobado no llegó al host");
     let (pendientes, en_curso) = banco.cortar().await;
     assert_eq!((pendientes, en_curso), (0, 1));
     banco.tramo(25_000);
@@ -2851,33 +2932,38 @@ async fn cortar_con_x_cancela_un_snippet_en_marcha_y_cierra_su_canal() {
     assert!(filas[0].contains("cortada"), "{}", filas[0]);
 }
 
+/// En *con aprobación* un snippet espera la aprobación: si el agente (`magi
+/// mcp`) se va antes, se cancela y no llega a ejecutarse ni deja canal.
 #[tokio::test]
-async fn si_el_agente_se_va_un_snippet_sin_aprobacion_se_cancela_y_no_deja_canal() {
-    let mut banco = Banco::nuevo(NivelAgente::Operar).await;
+async fn si_el_agente_se_va_un_snippet_pendiente_se_cancela_y_no_se_ejecuta() {
+    let mut banco = Banco::nuevo(ModoAgente::ConAprobacion).await;
     snippet_en(&banco, "largo", "sleep 60", false);
     banco.tramo(500);
-    match banco.lanzar_snippet("largo", &[]).await {
-        MensajePuertaServidor::Pendiente { estado, .. } => {
-            assert_eq!(estado, EstadoPeticion::EnCurso)
-        }
-        otro => panic!("{otro:?}"),
-    }
-    // El agente cae: lo que no pidió aprobación muere con él.
+    let peticion = banco.snippet_pendiente("largo").await;
+    banco.lista_con(1).await;
+    // El agente cae: lo que esperaba la aprobación se cancela con él.
     let rutas = banco.rutas();
     let clave = banco.agente.clave.clone();
     drop(std::mem::replace(
         &mut banco.puerta,
         Puerta::conectada(&rutas, &clave).await,
     ));
+    banco.lista_con(0).await;
+    assert_eq!(
+        banco.aprobar(peticion).await.estado,
+        EstadoPeticion::Cancelada
+    );
+    assert!(banco.comandos().is_empty(), "{:?}", banco.comandos());
     banco.sin_exec_vivos().await;
 }
 
 #[tokio::test]
 async fn un_host_caido_da_un_error_al_lanzar_un_snippet_y_no_cuelga_nada() {
-    let mut banco = Banco::nuevo(NivelAgente::Operar).await;
+    let mut banco = Banco::nuevo(ModoAgente::ConAprobacion).await;
     snippet_en(&banco, "simple", "echo x", false);
     banco.escenario.apagar_servidor_ssh().await;
-    let (codigo, mensaje) = error_completo(&banco.lanzar_snippet("simple", &[]).await);
+    // Prepararlo no toca el host: queda pendiente y, aprobado, falla al conectar.
+    let (codigo, mensaje) = error_completo(&banco.lanzar_aprobado("simple", &[]).await);
     assert!(
         matches!(
             codigo,
@@ -2891,13 +2977,14 @@ async fn un_host_caido_da_un_error_al_lanzar_un_snippet_y_no_cuelga_nada() {
 
 #[tokio::test]
 async fn un_snippet_en_marcha_cuenta_como_trabajo_del_servidor() {
-    let mut banco = Banco::nuevo(NivelAgente::Operar).await;
+    let mut banco = Banco::nuevo(ModoAgente::ConAprobacion).await;
     snippet_en(&banco, "dormilon", "sleep 4; echo despierto", false);
     banco.tramo(500);
-    let peticion = match banco.lanzar_snippet("dormilon", &[]).await {
-        MensajePuertaServidor::Pendiente { peticion, .. } => peticion,
-        otro => panic!("{otro:?}"),
-    };
+    let peticion = banco.snippet_pendiente("dormilon").await;
+    assert_eq!(
+        banco.aprobar(peticion).await.estado,
+        EstadoPeticion::EnCurso
+    );
     let rutas = banco.rutas();
     let mut stream = UnixStream::connect(magi::servidor::ruta_socket(&rutas))
         .await
@@ -2929,8 +3016,14 @@ async fn un_snippet_en_marcha_cuenta_como_trabajo_del_servidor() {
 // ===================================================== lo común
 
 #[tokio::test]
-async fn un_agente_sin_el_host_en_su_permiso_no_ve_ni_acciones_ni_snippets() {
-    let mut banco = Banco::con(NivelAgente::Operar, config_de_pruebas(), estado_base(), 2).await;
+async fn un_host_que_no_cubre_ningun_modo_no_tiene_ni_acciones_ni_snippets() {
+    let mut banco = Banco::con(
+        ModoAgente::ConAprobacion,
+        config_de_pruebas(),
+        estado_base(),
+        2,
+    )
+    .await;
     let respuesta = banco
         .puerta
         .pedir(MensajePuertaCliente::AccionServicio {
@@ -2964,7 +3057,7 @@ async fn un_agente_sin_el_host_en_su_permiso_no_ve_ni_acciones_ni_snippets() {
 #[tokio::test]
 async fn con_el_privilegio_desconocido_la_accion_pide_la_contrasena_al_aprobar() {
     let clave = clave_de_sudo();
-    let mut banco = Banco::con_estado(NivelAgente::Operar, |falsos| {
+    let mut banco = Banco::con_estado(ModoAgente::ConAprobacion, |falsos| {
         falsos.escribir("sudo_modo", "raro");
         falsos.escribir("sudo_clave", &clave_de_sudo());
         falsos.escribir("accion_estado", "active");

@@ -1,35 +1,40 @@
 //! `magi agentes`: la gestión de los agentes de IA por línea de órdenes, para
-//! la persona (informe de la Fase 18, §4.5, §5.5 y D482). `magi agente` (sin
-//! «s»), que es lo que usa el agente, vive en `cli.rs`.
+//! la persona (informe de la Fase 18, §4.5 y D482, y de la 18b, §5.5). `magi
+//! agente` (sin «s»), que es lo que usa el agente, vive en `cli.rs`.
 //!
-//! - **`magi agentes [--json]`**: las fichas de los agentes (con el prefijo de
-//!   su clave, nunca la clave ni su huella), los permisos vigentes con lo que
-//!   les falta para caducar y las peticiones que esperan aprobación o corren
-//!   ahora. Las dos primeras salen de `magi.db`; las peticiones, del servidor
-//!   de sesiones (tras la `Bienvenida` llega `peticiones_agente`). Sin
-//!   servidor arrancado no se arranca ninguno y se dice «el servidor no está
-//!   arrancado: sin peticiones que mostrar»: no es un error.
+//! - **`magi agentes [--json]`**: la clave de agentes del equipo (su prefijo,
+//!   nunca la clave ni su huella; la ruta de `agentes.clave` y si está bien),
+//!   los modos vigentes con sus destinos y lo que les falta para caducar, las
+//!   vías libres con su sudo, los agentes conectados y las peticiones que
+//!   esperan aprobación o corren ahora. La clave y los modos salen de
+//!   `magi.db`; lo demás, del servidor de sesiones (tras la `Bienvenida`, que
+//!   trae las peticiones, llega `AgentesConectados`). Sin servidor arrancado no
+//!   se arranca ninguno y se dice «el servidor no está arrancado: sin
+//!   peticiones que mostrar»: no es un error.
 //! - **`magi agentes cortar`**: lo mismo que `X` en la vista Agentes, sin
-//!   confirmación (D482): retira todos los permisos vigentes
-//!   (`retirado_por = corte`), manda `CortarAgentes` al servidor si lo hay
-//!   (con 5 s de plazo) y anota `agentes_cortados` en REGISTRO cuando el efecto
-//!   ya se produjo. Sin servidor, o sin respuesta, los permisos se retiran
-//!   igual y lo dice.
-//! - **`magi agentes config claude|generica <nombre> [--si]`**: rehace la
-//!   clave del agente (tras confirmarlo en el terminal; `--si` no pregunta) y
-//!   escribe en la salida estándar el bloque de configuración para conectarlo
-//!   (informe §5.5 y §7.11, en `config_claude.rs`). La clave anterior deja de
-//!   valer al momento y la nueva solo sale dentro del bloque, por la salida
-//!   estándar: nunca por la de errores, ni al log, ni a REGISTRO (que anota
-//!   `agente_clave_cambiada` con el prefijo, cuando la clave ya está
-//!   cambiada). No habla con el servidor ni con la puerta, y tampoco lee
-//!   `MAGI_AGENTE_CLAVE`: la puerta recompara el hash en cada petición.
+//!   confirmación (D482): quita todos los modos vigentes, también los libres
+//!   (`quitado_por = corte`), manda `CortarAgentes` al servidor si lo hay (con
+//!   5 s de plazo) y, tras su respuesta, `ModosCambiados`; anota
+//!   `agentes_cortados` en REGISTRO cuando el efecto ya se produjo. Sin
+//!   servidor, o sin respuesta, los modos se quitan igual y lo dice.
+//! - **`magi agentes config claude|generica [--nombre N] [--rehacer] [--si]`**:
+//!   crea la clave si el equipo no tiene ninguna (`clave_agentes_creada`) y
+//!   escribe en la salida estándar el bloque de configuración del agente
+//!   (`config_claude.rs`). No rehace la clave salvo con `--rehacer` (D524), que
+//!   pregunta en el terminal (`--si` no pregunta) y anota
+//!   `clave_agentes_cambiada`: la anterior deja de valer en la siguiente
+//!   petición de cualquier agente, y `magi mcp` relee el fichero solo. La clave
+//!   vive en `agentes.clave` (600, en la carpeta de datos) y solo sale en el
+//!   bloque de macOS (en el `env` del sandbox); nunca por la salida de errores,
+//!   ni al log, ni a REGISTRO, que anota su prefijo. No habla con el servidor ni
+//!   con la puerta, y tampoco lee `MAGI_AGENTE_CLAVE`.
 //!
 //! `magi agentes` y `cortar` hablan con el servidor por el socket de siempre
 //! (`servidor.sock`, protocolo de las ventanas) y **nunca por la puerta de los
-//! agentes ni con la clave de ningún agente**: aunque `MAGI_AGENTE_CLAVE`
-//! esté en el entorno, ni se lee. Nada de lo que llega del servidor se pinta sin
-//! sanear (caracteres de control y marcas que reordenan el texto) ni sin tope.
+//! agentes ni con la clave de agentes**: aunque `MAGI_AGENTE_CLAVE` esté en el
+//! entorno, ni se lee. Nada de lo que llega del servidor o de la base se pinta
+//! sin sanear (caracteres de control y marcas que reordenan el texto) ni sin
+//! tope.
 //!
 //! # Códigos de salida
 //!
@@ -37,40 +42,63 @@
 //! |---|---|---|
 //! | `magi agentes` | 0 | Se leyó `magi.db`; sin servidor arrancado también es 0 |
 //! | `magi agentes` | 1 | No se pudo leer `magi.db`, o hay servidor y no se le pudo preguntar (otra versión, sin respuesta en 5 s) |
-//! | `magi agentes cortar` | 0 | Se retiraron los permisos (también si no había ninguno; si el servidor no respondió, lo dice en la salida de error) |
-//! | `magi agentes cortar` | 1 | No se pudieron retirar los permisos |
-//! | `magi agentes config …` | 0 | Se rehízo la clave y se escribió el bloque |
-//! | `magi agentes config …` | 1 | Cualquier otra cosa: nombre no válido, agente inexistente o retirado, sin terminal y sin `--si`, respuesta que no es «s», base de datos no disponible o no se pudo escribir el bloque (en este último caso la clave YA se rehízo y lo dice) |
+//! | `magi agentes cortar` | 0 | Se quitaron los modos (también si no había ninguno; si el servidor no respondió, lo dice en la salida de error) |
+//! | `magi agentes cortar` | 1 | No se pudieron quitar los modos |
+//! | `magi agentes config …` | 0 | Se escribió el bloque (y, si hacía falta, se creó o se rehízo la clave) |
+//! | `magi agentes config …` | 1 | Cualquier otra cosa: `--rehacer` sin terminal y sin `--si`, una respuesta que no es «s», la base de datos no disponible, `agentes.clave` ilegible cuando el bloque la necesita (macOS) o no se pudo escribir el bloque (si la clave se creó o se rehízo, lo dice) |
 //!
 //! # Salida JSON de `magi agentes --json`
 //!
-//! Un objeto con tres listas, en este orden. Los campos de cada objeto, y su
+//! Un objeto con cinco campos, en este orden. Los campos de cada objeto, y su
 //! orden, son estables: solo se añaden campos al final. Todas las horas son
 //! segundos Unix (como `magi sesiones --json`) o `null` si no se entienden.
-//! Nunca sale una clave, su huella ni nada del inventario que no sea el
-//! nombre de un host o de un grupo.
+//! Nunca sale la clave, su huella ni nada del inventario que no sea el nombre
+//! de un host o de un grupo.
 //!
-//! **`agentes`**, una ficha por agente (retiradas incluidas), por antigüedad:
-//!
-//! | Campo | Tipo | Significado |
-//! |---|---|---|
-//! | `nombre` | texto | Nombre del agente (`^[a-z0-9][a-z0-9-]{0,31}$`) |
-//! | `nota` | texto | Nota de la ficha (vacía si no tiene) |
-//! | `prefijo` | texto | Los 12 primeros caracteres de su clave (`magi_ag_…`), para reconocerla |
-//! | `estado` | texto | `activo` o `retirado` |
-//! | `creada_en` | entero o `null` | Cuándo se creó la ficha |
-//! | `retirada_en` | entero o `null` | Cuándo se retiró (`null` si está activa) |
-//!
-//! **`permisos`**, solo los vigentes (ni retirados ni caducados), por agente:
+//! **`clave`**, la clave de agentes del equipo:
 //!
 //! | Campo | Tipo | Significado |
 //! |---|---|---|
-//! | `agente` | texto | Nombre del agente |
-//! | `nivel` | texto | `mirar`, `operar` o `shell` |
-//! | `destinos` | lista | Cada destino es `{"tipo": "host"\|"grupo"\|"etiqueta", "nombre": …}`; vacía si el host o el grupo se borraron (el permiso no cubre nada) |
-//! | `sensibles` | booleano | Cubre también ficheros sensibles |
+//! | `prefijo` | texto o `null` | Los 12 primeros caracteres de la clave (`magi_ag_…`), para reconocerla; `null` si el equipo no tiene clave |
+//! | `ruta` | texto | Dónde está `agentes.clave` |
+//! | `fichero` | texto | `bien` (es la clave de MAGI y es seguro), `falta`, `no_seguro` (enlace, de otro usuario, permisos abiertos, ilegible o sin formato) o `no_coincide` (es otra clave) |
+//! | `motivo` | texto o `null` | Por qué no es seguro (solo con `no_seguro`) |
+//! | `creada_en` | entero o `null` | Cuándo se creó la primera |
+//! | `cambiada_en` | entero o `null` | Cuándo se hizo la vigente |
+//!
+//! **`modos`**, los vigentes (ni quitados ni caducados), del más antiguo al más
+//! nuevo:
+//!
+//! | Campo | Tipo | Significado |
+//! |---|---|---|
+//! | `id` | entero | Id del modo |
+//! | `modo` | texto | `mirar`, `con_aprobacion` o `libre` |
+//! | `destinos` | lista | Cada destino es `{"tipo": "host"\|"grupo"\|"etiqueta"\|"todos", "nombre": …}` (con `todos`, el nombre es `null`); vacía si el host o el grupo se borraron (el modo no cubre nada) |
 //! | `caduca_en` | entero o `null` | Cuándo caduca |
 //! | `falta_seg` | entero | Segundos que le quedan (siempre mayor que 0) |
+//!
+//! **`libres`**, las vías libres abiertas, por host, o `null` si no se pudo
+//! preguntar al servidor:
+//!
+//! | Campo | Tipo | Significado |
+//! |---|---|---|
+//! | `modo_id` | entero | El modo libre que la abrió |
+//! | `host` | texto | Nombre del host |
+//! | `hasta` | entero | Cuándo acaba |
+//! | `estado` | texto | `abierta`, `suspendida` o `cerrando` |
+//! | `sudo` | texto | `pide_permiso` o `permitido` (hasta que acabe la ventana) |
+//!
+//! **`conectados`**, las conexiones de la puerta, o `null` si no se pudo
+//! preguntar al servidor:
+//!
+//! | Campo | Tipo | Significado |
+//! |---|---|---|
+//! | `nombre` | texto | El nombre que declara el agente (sirve para leer, no da permisos) |
+//! | `cliente` | texto | `mcp` o `cli` |
+//! | `pid` | entero o `null` | El proceso del cliente |
+//! | `desde` | entero | Desde cuándo está conectado |
+//! | `ultima_llamada` | entero o `null` | Su última petición |
+//! | `peticiones_vivas` | entero | Peticiones suyas pendientes o en curso |
 //!
 //! **`peticiones`**, las que esperan aprobación o corren ahora, de la más
 //! antigua a la más nueva, o `null` si no se pudo preguntar al servidor (no
@@ -79,16 +107,18 @@
 //! | Campo | Tipo | Significado |
 //! |---|---|---|
 //! | `id` | entero | Id de la petición (el que el agente usa con `esperar`) |
-//! | `agente` | texto | Quién la pide |
+//! | `agente` | texto | Quién la pide (su nombre declarado) |
 //! | `host` | texto | Nombre del host en el inventario |
-//! | `herramienta` | texto | `ejecutar`, `escribir_fichero`, `accion_servicio` o `lanzar_snippet` |
-//! | `nivel` | texto | Nivel del agente en ese host |
+//! | `herramienta` | texto | `ejecutar`, `escribir_fichero`, `accion_servicio`, `lanzar_snippet` o `leer_fichero` |
+//! | `modo` | texto | Modo efectivo en ese host |
 //! | `estado` | texto | `pendiente` o `en_curso` |
 //! | `resumen` | texto | El objetivo en una línea, ya saneado y tapado por el servidor |
 //! | `creada_en` | entero | Cuándo se pidió |
 //! | `caduca_en` | entero | Cuándo caduca la espera de la aprobación |
 //! | `delibera` | booleano | Pasa por la deliberación de MAGI |
 //! | `sudo` | texto | `no`, `sin_clave` o `con_clave` |
+//! | `libre` | booleano | Va por la vía libre |
+//! | `sudo_libre` | booleano | Pide el permiso de sudo del host con vía libre |
 
 use std::collections::HashMap;
 use std::io::Write as _;
@@ -102,19 +132,21 @@ use tokio::net::UnixStream;
 use tokio::time::Instant;
 use tokio_stream::StreamExt as _;
 use tokio_util::codec::FramedRead;
-use zeroize::Zeroizing;
 
-use crate::agentes::claves::{self, ClaveGenerada};
-use crate::agentes::config_claude::{self, EntornoConfig, CONSEJO_GENERICO};
-use crate::agentes::peticiones::{InfoPeticionAgente, NecesidadSudo};
-use crate::agentes::protocolo::EstadoPeticion;
-use crate::almacen::agentes::{Agente, DestinoPermiso, PermisoAgente};
+use crate::agentes::clave::{self, ClaveEscrita, EstadoFichero, Generador, MotivoSinClave};
+use crate::agentes::claves;
+use crate::agentes::config_claude::{self, ClienteBloque, EntornoConfig, CONSEJO_GENERICO};
+use crate::agentes::peticiones::{
+    EstadoLibre, InfoAgenteConectado, InfoLibreHost, InfoPeticionAgente, NecesidadSudo, SudoLibre,
+};
+use crate::agentes::protocolo::{ClientePuerta, EstadoPeticion};
+use crate::almacen::agentes::{ClaveAgentes, CorteModos, DestinoModo, ModoAgente, ModoDado};
 use crate::app::agentes::es_marca_peligrosa;
 use crate::config::Rutas;
 use crate::llavero_cli::{Consola, ConsolaTerminal, ErrorEntrada};
 use crate::modelo::{Grupo, Host, ResultadoRegistro};
 use crate::protocolo::{
-    self, LinesCodec, MensajeCliente, MensajeServidor, RANGO_AGENTES, VERSION_PROTOCOLO,
+    self, LinesCodec, MensajeCliente, MensajeServidor, Secreto, RANGO_AGENTES, VERSION_PROTOCOLO,
 };
 use crate::registro;
 
@@ -129,9 +161,9 @@ const PETICION_CORTE: u64 = RANGO_AGENTES + (1 << 46);
 /// Lo máximo que se lee de un texto de fuera antes de sanearlo y pintarlo.
 const TOPE_TEXTO: usize = 1000;
 
-/// Cuántas peticiones se enseñan como mucho (el servidor ya acota las
-/// pendientes por agente; esto es un tope de lo que se acepta de fuera).
-const TOPE_PETICIONES: usize = 1000;
+/// Cuántas filas de cada lista del servidor se enseñan como mucho (el servidor
+/// ya acota las suyas; esto es un tope de lo que se acepta de fuera).
+const TOPE_FILAS: usize = 1000;
 
 /// Ancho del resumen de una petición en la tabla de texto.
 const ANCHO_RESUMEN: usize = 80;
@@ -143,42 +175,43 @@ pub const SIN_SERVIDOR: &str = "el servidor no está arrancado: sin peticiones q
 /// Las subórdenes de `magi agentes`. Sin subórden, lista.
 #[derive(Debug, Clone, Subcommand, PartialEq, Eq)]
 pub enum OrdenAgentes {
-    /// Corta todo: retira los permisos vigentes y corta lo pendiente y lo que
-    /// corre, sin pedir confirmación.
+    /// Corta todo: quita los modos vigentes (también los libres) y corta lo
+    /// pendiente y lo que corre, sin pedir confirmación.
     ///
     /// Es el freno de emergencia, lo mismo que X en la vista Agentes (F11).
-    /// Solo retira acceso: no borra ninguna ficha ni nada de lo tuyo. Lo que
-    /// estaba en marcha en un host se corta como si se cayera la red. Sin
-    /// servidor de sesiones (o si no responde en 5 s), los permisos se retiran
-    /// igual y lo dice. Anota «agentes_cortados» en el registro. Código de
-    /// salida 0 si retiró los permisos (aunque no hubiera ninguno), 1 si no
-    /// pudo.
+    /// Solo quita acceso: no toca la clave ni nada de lo tuyo. Lo que estaba
+    /// en marcha en un host se corta como si se cayera la red. Sin servidor de
+    /// sesiones (o si no responde en 5 s), los modos se quitan igual y lo dice.
+    /// Anota «agentes_cortados» en el registro y dice, por ejemplo, «Cortado: 2
+    /// modos (1 vía libre), 1 pendiente, 1 en curso». Código de salida 0 si
+    /// quitó los modos (aunque no hubiera ninguno), 1 si no pudo.
     Cortar,
-    /// Rehace la clave de un agente y escribe el bloque de configuración para
-    /// conectarlo.
+    /// Escribe el bloque de configuración para conectar un agente; crea la
+    /// clave de agentes si no hay ninguna.
     ///
-    /// Es lo que da la vista Agentes (F11) al crear un agente o al rehacer su
-    /// clave con R, desde la línea de órdenes: la clave solo se ve una vez, así
-    /// que cada vez que la necesites se rehace. «claude» escribe la orden
-    /// «claude mcp add» y los ajustes del sandbox para ~/.claude/settings.json;
-    /// «generica» escribe el bloque «mcpServers» que entienden casi todos los
-    /// clientes MCP. MAGI no escribe la configuración de ninguna otra
-    /// aplicación: tú aplicas el bloque.
+    /// Es lo que da la vista Agentes (F11) con c, desde la línea de órdenes.
+    /// «claude» escribe la orden «claude mcp add» y los ajustes del sandbox
+    /// para ~/.claude/settings.json; «generica» escribe el bloque «mcpServers»
+    /// que entienden casi todos los clientes MCP. MAGI no escribe la
+    /// configuración de ninguna otra aplicación: tú aplicas el bloque.
     ///
-    /// Rehacer la clave es inmediato: la anterior deja de valer en su siguiente
-    /// petición, también para un agente que esté conectado ahora. Por eso
-    /// pregunta antes en el terminal («¿Seguir? [s/N]»); con --si no pregunta, y
-    /// sin terminal y sin --si no hace nada y sale con 1. La clave sale solo
-    /// dentro del bloque, por la salida estándar (si la rediriges a un fichero,
-    /// que no lo lea nadie más, y bórralo al aplicarlo): nunca por la salida de
-    /// errores, ni al log, ni al registro, que anota «agente_clave_cambiada» con
-    /// su prefijo. MAGI no guarda la clave y no se puede volver a ver.
+    /// Hay una sola clave para todos tus agentes, en agentes.clave (600, en la
+    /// carpeta de datos de MAGI), y «magi mcp» la lee de ahí: el bloque de
+    /// Linux y el genérico no la llevan, y el de macOS solo en el «env» del
+    /// sandbox. Si el equipo no tiene clave, se crea y se anota
+    /// «clave_agentes_creada» con su prefijo.
+    ///
+    /// No rehace la clave salvo con --rehacer: la anterior deja de valer en la
+    /// siguiente petición de todos los agentes («magi mcp» relee el fichero y
+    /// sigue solo). Por eso pregunta antes en el terminal («¿Seguir? [s/N]»);
+    /// con --si no pregunta, y sin terminal y sin --si no hace nada y sale con
+    /// 1. Anota «clave_agentes_cambiada» con el prefijo nuevo, nunca la clave.
     ///
     /// Códigos de salida: 0 si escribió el bloque; 1 en cualquier otro caso
-    /// (nombre no válido, agente inexistente o retirado, sin terminal y sin
-    /// --si, una respuesta que no es «s», la base de datos no disponible o no
-    /// se pudo escribir en la salida estándar; en este último caso la clave ya
-    /// se rehízo y lo dice).
+    /// (--rehacer sin terminal y sin --si, una respuesta que no es «s», la base
+    /// de datos no disponible, agentes.clave ilegible cuando el bloque la
+    /// necesita o no se pudo escribir en la salida estándar; si la clave se
+    /// creó o se rehízo, lo dice).
     Config {
         #[command(subcommand)]
         para: ParaConfig,
@@ -191,75 +224,106 @@ pub enum ParaConfig {
     /// Bloque para Claude Code: la orden «claude mcp add» (con ámbito de
     /// usuario) y los ajustes del sandbox para ~/.claude/settings.json.
     ///
-    /// La orden lleva primero los «--env» y después «--scope user --transport
-    /// stdio», el nombre «magi» y «-- magi mcp». Los ajustes activan el sandbox
+    /// La orden lleva primero los «--env» (MAGI_AGENTE_NOMBRE y, en Linux,
+    /// XDG_RUNTIME_DIR) y después «--scope user --transport stdio», el nombre
+    /// «magi» y «-- magi mcp»; nunca la clave. Los ajustes activan el sandbox
     /// sin arrancar sin él ni reintentar fuera, y le niegan ~/.ssh, las
-    /// carpetas de MAGI, el bus de sesión, las carpetas de control del llavero
-    /// que existan y el agente SSH. En Linux no se abre ningún socket Unix: el
-    /// agente usa MCP; y el bloque recomienda instalar el filtro seccomp del
-    /// sandbox (@anthropic-ai/sandbox-runtime), que es el que bloquea los
-    /// sockets Unix. En macOS se añade la puerta de los agentes a
-    /// «allowUnixSockets» y la clave a «env», para que «magi agente» funcione
+    /// carpetas de MAGI (con agentes.clave), el bus de sesión, las carpetas de
+    /// control del llavero que existan y el agente SSH. En Linux no se abre
+    /// ningún socket Unix: el agente usa MCP; y el bloque recomienda instalar
+    /// el filtro seccomp del sandbox (@anthropic-ai/sandbox-runtime), que es el
+    /// que bloquea los sockets Unix. En macOS se añade la puerta de los agentes
+    /// a «allowUnixSockets» y la clave a «env», para que «magi agente» funcione
     /// dentro. Después de aplicarlo, reinicia Claude Code y pide al agente que
     /// ejecute «magi agente comprobar».
     Claude(ArgumentosConfig),
     /// Bloque «mcpServers» genérico para otros clientes MCP.
     ///
-    /// Por la salida estándar sale solo el JSON (redirigible a un fichero); los
-    /// tres consejos de aislamiento (que el agente no lea ~/.ssh ni las
-    /// carpetas de MAGI ni llegue al socket de siempre, y que lo compruebe con
-    /// «magi agente comprobar») salen por la salida de errores.
+    /// Por la salida estándar sale solo el JSON (redirigible a un fichero), con
+    /// el nombre del agente y sin la clave; los tres consejos de aislamiento
+    /// (que el agente no lea ~/.ssh ni las carpetas de MAGI ni llegue al socket
+    /// de siempre, y que lo compruebe con «magi agente comprobar») salen por la
+    /// salida de errores.
     Generica(ArgumentosConfig),
 }
 
 /// Los argumentos de `magi agentes config claude|generica`.
 #[derive(Debug, Clone, Args, PartialEq, Eq)]
 pub struct ArgumentosConfig {
-    /// Nombre del agente: el que enseña «magi agentes» (de 1 a 32 caracteres:
-    /// letras minúsculas sin acentos, cifras y guiones).
-    #[arg(value_name = "NOMBRE")]
-    pub nombre: String,
-    /// No preguntar: rehace la clave sin pedir confirmación.
+    /// Nombre del agente, para leer la barra y el registro (no da permisos):
+    /// «claude» por defecto para Claude Code y «agente» para otro cliente. Se
+    /// normaliza: minúsculas, cifras y guiones, 32 caracteres como mucho.
+    #[arg(long, value_name = "NOMBRE")]
+    pub nombre: Option<String>,
+    /// Rehace la clave de agentes: la anterior deja de valer para todos los
+    /// agentes. Pregunta antes, salvo con --si.
+    #[arg(long)]
+    pub rehacer: bool,
+    /// No preguntar: con --rehacer, rehace la clave sin pedir confirmación.
     ///
     /// Sin esta opción la orden pregunta en el terminal; sin terminal no hace
     /// nada.
-    #[arg(long)]
+    #[arg(long, requires = "rehacer")]
     pub si: bool,
 }
 
 // ------------------------------------------------------------------ el modelo
 
-/// Una ficha en `magi agentes`. Nunca lleva la clave ni su huella: solo su
-/// prefijo.
+/// La clave de agentes en `magi agentes`: su prefijo y cómo está su fichero.
+/// Nunca lleva la clave ni su huella.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct FilaAgente {
-    pub nombre: String,
-    pub nota: String,
-    pub prefijo: String,
-    /// `activo` o `retirado`.
-    pub estado: &'static str,
+pub struct FilaClave {
+    pub prefijo: Option<String>,
+    pub ruta: String,
+    /// `bien`, `falta`, `no_seguro` o `no_coincide`.
+    pub fichero: &'static str,
+    pub motivo: Option<String>,
     pub creada_en: Option<i64>,
-    pub retirada_en: Option<i64>,
+    pub cambiada_en: Option<i64>,
 }
 
-/// Un destino de un permiso, tal como se escribe en la vista (el texto) y como
-/// lo lee un script (el tipo y el nombre por separado).
+/// Un destino de un modo, tal como se escribe en la vista (el texto) y como lo
+/// lee un script (el tipo y el nombre por separado).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct FilaDestino {
-    /// `host`, `grupo` o `etiqueta`.
+    /// `host`, `grupo`, `etiqueta` o `todos`.
     pub tipo: &'static str,
-    pub nombre: String,
+    /// `None` con `todos`.
+    pub nombre: Option<String>,
 }
 
-/// Un permiso vigente en `magi agentes`.
+/// Un modo vigente en `magi agentes`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct FilaPermiso {
-    pub agente: String,
-    pub nivel: String,
+pub struct FilaModo {
+    pub id: i64,
+    pub modo: &'static str,
     pub destinos: Vec<FilaDestino>,
-    pub sensibles: bool,
     pub caduca_en: Option<i64>,
     pub falta_seg: i64,
+}
+
+/// Una vía libre abierta en `magi agentes`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FilaLibre {
+    pub modo_id: i64,
+    pub host: String,
+    pub hasta: i64,
+    /// `abierta`, `suspendida` o `cerrando`.
+    pub estado: &'static str,
+    /// `pide_permiso` o `permitido`.
+    pub sudo: &'static str,
+}
+
+/// Un agente conectado a la puerta en `magi agentes`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FilaConectado {
+    pub nombre: String,
+    /// `mcp` o `cli`.
+    pub cliente: &'static str,
+    pub pid: Option<u32>,
+    pub desde: i64,
+    pub ultima_llamada: Option<i64>,
+    pub peticiones_vivas: u32,
 }
 
 /// Una petición de agente en `magi agentes`.
@@ -269,7 +333,7 @@ pub struct FilaPeticion {
     pub agente: String,
     pub host: String,
     pub herramienta: String,
-    pub nivel: String,
+    pub modo: String,
     /// `pendiente` o `en_curso`.
     pub estado: &'static str,
     pub resumen: String,
@@ -278,33 +342,51 @@ pub struct FilaPeticion {
     pub delibera: bool,
     /// `no`, `sin_clave` o `con_clave`.
     pub sudo: &'static str,
+    pub libre: bool,
+    pub sudo_libre: bool,
 }
 
 /// Todo lo que enseña `magi agentes`. Es también el objeto de `--json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Vista {
-    pub agentes: Vec<FilaAgente>,
-    pub permisos: Vec<FilaPermiso>,
+    pub clave: FilaClave,
+    pub modos: Vec<FilaModo>,
+    /// `None` si no se pudo preguntar al servidor (sale `null`).
+    pub libres: Option<Vec<FilaLibre>>,
+    /// `None` si no se pudo preguntar al servidor (sale `null`).
+    pub conectados: Option<Vec<FilaConectado>>,
     /// `None` si no se pudo preguntar al servidor (sale `null`).
     pub peticiones: Option<Vec<FilaPeticion>>,
-    /// Por qué no hay peticiones, para la salida de texto. No se serializa.
+    /// Por qué no hay datos del servidor, para la salida de texto. No se
+    /// serializa.
     #[serde(skip)]
-    pub motivo_sin_peticiones: Option<String>,
+    pub motivo_sin_servidor: Option<String>,
 }
 
-/// Una ficha con todos sus permisos, tal como salen del almacén.
-#[derive(Debug, Clone)]
-pub struct FichaConPermisos {
-    pub agente: Agente,
-    pub permisos: Vec<PermisoAgente>,
-}
-
-/// Lo que se lee de `magi.db` para armar la vista.
+/// Lo que se lee de `magi.db` (y de `agentes.clave`) para armar la vista.
 #[derive(Debug, Clone)]
 pub struct LecturaAlmacen {
-    pub fichas: Vec<FichaConPermisos>,
+    pub clave: Option<ClaveAgentes>,
+    /// La ruta de `agentes.clave` y cómo está frente a `CLAVE_AGENTES`.
+    pub ruta_clave: std::path::PathBuf,
+    pub fichero: EstadoFichero,
+    /// Los modos vigentes ahora.
+    pub modos: Vec<ModoDado>,
     pub hosts: Vec<Host>,
     pub grupos: Vec<Grupo>,
+}
+
+/// Lo que dijo el servidor de sesiones a `magi agentes`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DelServidor {
+    /// Las que trajo la `Bienvenida`.
+    pub peticiones: Vec<InfoPeticionAgente>,
+    /// `AgentesConectados`, que va detrás de la `Bienvenida`; `None` si no
+    /// llegó en el plazo.
+    pub conectados: Option<Vec<InfoAgenteConectado>>,
+    /// `LibreAgentes`, si llegó antes que `AgentesConectados`.
+    // CONTRATO-S2-LIBRE: el servidor manda las vías libres con la Bienvenida.
+    pub libres: Vec<InfoLibreHost>,
 }
 
 // -------------------------------------------------------------- lo puro
@@ -334,22 +416,31 @@ fn epoca(fecha: &str) -> Option<i64> {
         .map(|instante| instante.timestamp())
 }
 
+/// Cómo está el fichero de la clave, como lo escribe el JSON.
+fn texto_de_fichero(estado: &EstadoFichero) -> (&'static str, Option<MotivoSinClave>) {
+    match estado {
+        EstadoFichero::Bien => ("bien", None),
+        EstadoFichero::Falta => ("falta", None),
+        EstadoFichero::NoSeguro(motivo) => ("no_seguro", Some(*motivo)),
+        EstadoFichero::NoCoincide => ("no_coincide", None),
+    }
+}
+
 /// Arma lo que enseña `magi agentes`.
 ///
 /// `ahora` es la hora de este equipo en el formato de las fechas del almacén
-/// (`fecha_ahora()`). `peticiones` es lo que dijo el servidor, o `None` si no
-/// se pudo preguntar, con su motivo en `motivo`. Los permisos de una ficha
-/// retirada no salen (retirar la ficha los retira en su transacción, pero un
-/// permiso vigente de una ficha retirada no autoriza nada), y un `ahora` que
-/// no se entiende no deja ningún permiso vigente.
+/// (`fecha_ahora()`). `servidor` es lo que dijo el servidor, o `None` si no se
+/// pudo preguntar, con su motivo en `motivo`. Solo salen los modos vigentes en
+/// `ahora` (uno quitado o caducado no autoriza nada), y un `ahora` que no se
+/// entiende no deja ninguno.
 #[must_use]
 pub fn armar(
     lectura: &LecturaAlmacen,
-    peticiones: Option<&[InfoPeticionAgente]>,
+    servidor: Option<&DelServidor>,
     motivo: Option<&str>,
     ahora: &str,
 ) -> Vista {
-    let ahora_epoca = epoca(ahora).unwrap_or_default();
+    let ahora_epoca = epoca(ahora);
     let hosts: HashMap<i64, &str> = lectura
         .hosts
         .iter()
@@ -361,90 +452,140 @@ pub fn armar(
         .map(|grupo| (grupo.id, grupo.nombre.as_str()))
         .collect();
 
-    let agentes = lectura
-        .fichas
-        .iter()
-        .map(|ficha| FilaAgente {
-            nombre: limpio(&ficha.agente.nombre),
-            nota: limpio(&ficha.agente.nota),
-            prefijo: limpio(&ficha.agente.clave_prefijo),
-            estado: if ficha.agente.esta_retirada() {
-                "retirado"
-            } else {
-                "activo"
-            },
-            creada_en: epoca(&ficha.agente.creado_en),
-            retirada_en: ficha.agente.retirado_en.as_deref().and_then(epoca),
-        })
-        .collect();
+    let (fichero, motivo_fichero) = texto_de_fichero(&lectura.fichero);
+    let clave = FilaClave {
+        prefijo: lectura
+            .clave
+            .as_ref()
+            .map(|clave| limpio(&clave.clave_prefijo)),
+        ruta: limpio(&lectura.ruta_clave.display().to_string()),
+        fichero,
+        motivo: motivo_fichero.map(|motivo| motivo.texto().to_string()),
+        creada_en: lectura.clave.as_ref().and_then(|c| epoca(&c.creada_en)),
+        cambiada_en: lectura.clave.as_ref().and_then(|c| epoca(&c.cambiada_en)),
+    };
 
-    let mut permisos: Vec<(i64, FilaPermiso)> = Vec::new();
-    for ficha in lectura
-        .fichas
-        .iter()
-        .filter(|ficha| !ficha.agente.esta_retirada())
-    {
-        for permiso in ficha
-            .permisos
+    let mut modos: Vec<FilaModo> = match ahora_epoca {
+        None => Vec::new(),
+        Some(ahora_epoca) => lectura
+            .modos
             .iter()
-            .filter(|permiso| permiso.vigente(ahora))
-        {
-            let caduca_en = epoca(&permiso.caduca_en);
-            permisos.push((
-                permiso.id,
-                FilaPermiso {
-                    agente: limpio(&ficha.agente.nombre),
-                    nivel: permiso.nivel.como_texto().to_string(),
-                    destinos: permiso
+            .filter(|modo| modo.vigente(ahora))
+            .map(|modo| {
+                let caduca_en = epoca(&modo.caduca_en);
+                FilaModo {
+                    id: modo.id,
+                    modo: modo.modo.como_texto(),
+                    destinos: modo
                         .destinos
                         .iter()
                         .map(|destino| fila_de_destino(destino, &hosts, &grupos))
                         .collect(),
-                    sensibles: permiso.sensibles,
                     caduca_en,
-                    falta_seg: caduca_en.map_or(0, |caduca| caduca.saturating_sub(ahora_epoca)),
-                },
-            ));
-        }
-    }
-    permisos.sort_by(|a, b| (&a.1.agente, a.0).cmp(&(&b.1.agente, b.0)));
+                    falta_seg: caduca_en
+                        .map_or(0, |caduca| caduca.saturating_sub(ahora_epoca))
+                        .max(1),
+                }
+            })
+            .collect(),
+    };
+    modos.sort_by_key(|fila| fila.id);
 
     Vista {
-        agentes,
-        permisos: permisos.into_iter().map(|(_, fila)| fila).collect(),
-        peticiones: peticiones.map(|lista| {
-            lista
+        clave,
+        modos,
+        libres: servidor.map(|servidor| {
+            servidor
+                .libres
                 .iter()
-                .take(TOPE_PETICIONES)
+                .take(TOPE_FILAS)
+                .map(fila_de_libre)
+                .collect()
+        }),
+        conectados: servidor.and_then(|servidor| {
+            servidor.conectados.as_ref().map(|lista| {
+                let mut filas: Vec<(u32, FilaConectado)> = lista
+                    .iter()
+                    .take(TOPE_FILAS)
+                    .map(|info| (info.puerta_id, fila_de_conectado(info)))
+                    .collect();
+                filas.sort_by_key(|(id, fila)| (fila.desde, *id));
+                filas.into_iter().map(|(_, fila)| fila).collect()
+            })
+        }),
+        peticiones: servidor.map(|servidor| {
+            servidor
+                .peticiones
+                .iter()
+                .take(TOPE_FILAS)
                 .map(fila_de_peticion)
                 .collect()
         }),
-        motivo_sin_peticiones: motivo.map(limpio),
+        motivo_sin_servidor: motivo.map(limpio),
     }
 }
 
 fn fila_de_destino(
-    destino: &DestinoPermiso,
+    destino: &DestinoModo,
     hosts: &HashMap<i64, &str>,
     grupos: &HashMap<i64, &str>,
 ) -> FilaDestino {
     match destino {
-        DestinoPermiso::Host(id) => FilaDestino {
+        DestinoModo::Host(id) => FilaDestino {
             tipo: "host",
-            nombre: hosts
-                .get(id)
-                .map_or_else(|| format!("#{id}"), |nombre| limpio(nombre)),
+            nombre: Some(
+                hosts
+                    .get(id)
+                    .map_or_else(|| format!("#{id}"), |nombre| limpio(nombre)),
+            ),
         },
-        DestinoPermiso::Grupo(id) => FilaDestino {
+        DestinoModo::Grupo(id) => FilaDestino {
             tipo: "grupo",
-            nombre: grupos
-                .get(id)
-                .map_or_else(|| format!("#{id}"), |nombre| limpio(nombre)),
+            nombre: Some(
+                grupos
+                    .get(id)
+                    .map_or_else(|| format!("#{id}"), |nombre| limpio(nombre)),
+            ),
         },
-        DestinoPermiso::Etiqueta(etiqueta) => FilaDestino {
+        DestinoModo::Etiqueta(etiqueta) => FilaDestino {
             tipo: "etiqueta",
-            nombre: limpio(etiqueta),
+            nombre: Some(limpio(etiqueta)),
         },
+        DestinoModo::Todos => FilaDestino {
+            tipo: "todos",
+            nombre: None,
+        },
+    }
+}
+
+fn fila_de_libre(info: &InfoLibreHost) -> FilaLibre {
+    FilaLibre {
+        modo_id: info.modo_id,
+        host: limpio(&info.host),
+        hasta: info.hasta_epoca,
+        estado: match info.estado {
+            EstadoLibre::Abierta => "abierta",
+            EstadoLibre::Suspendida => "suspendida",
+            EstadoLibre::Cerrando => "cerrando",
+        },
+        sudo: match info.sudo {
+            SudoLibre::PidePermiso => "pide_permiso",
+            SudoLibre::Permitido => "permitido",
+        },
+    }
+}
+
+fn fila_de_conectado(info: &InfoAgenteConectado) -> FilaConectado {
+    FilaConectado {
+        nombre: limpio(&info.nombre),
+        cliente: match info.cliente {
+            ClientePuerta::Mcp => "mcp",
+            ClientePuerta::Cli => "cli",
+        },
+        pid: info.pid,
+        desde: info.desde_epoca,
+        ultima_llamada: info.ultima_llamada_epoca,
+        peticiones_vivas: info.peticiones_vivas,
     }
 }
 
@@ -454,8 +595,7 @@ fn fila_de_peticion(info: &InfoPeticionAgente) -> FilaPeticion {
         agente: limpio(&info.agente),
         host: limpio(&info.host),
         herramienta: limpio(&info.herramienta),
-        // CONTRATO-S1-C: la columna pasa a ser `modo`.
-        nivel: limpio(&info.modo),
+        modo: limpio(&info.modo),
         estado: match info.estado {
             EstadoPeticion::EnCurso => "en_curso",
             // Una lista de peticiones solo trae pendientes y en curso; lo
@@ -472,6 +612,8 @@ fn fila_de_peticion(info: &InfoPeticionAgente) -> FilaPeticion {
             NecesidadSudo::SinClave => "sin_clave",
             NecesidadSudo::ConClave => "con_clave",
         },
+        libre: info.libre,
+        sudo_libre: info.sudo_libre,
     }
 }
 
@@ -526,14 +668,22 @@ fn fecha_corta(segundos: Option<i64>) -> String {
         )
 }
 
-/// Cómo se escribe un destino en la tabla: «web-01», «grupo produccion» o
-/// «etiq. staging».
+/// Cómo se escribe un destino en la tabla: «web-01», «grupo produccion»,
+/// «etiq. staging» o «todos los hosts».
 fn destino_en_texto(destino: &FilaDestino) -> String {
+    let nombre = destino.nombre.clone().unwrap_or_default();
     match destino.tipo {
-        "grupo" => format!("grupo {}", destino.nombre),
-        "etiqueta" => format!("etiq. {}", destino.nombre),
-        _ => destino.nombre.clone(),
+        "grupo" => format!("grupo {nombre}"),
+        "etiqueta" => format!("etiq. {nombre}"),
+        "todos" => "todos los hosts".to_string(),
+        _ => nombre,
     }
+}
+
+/// Cómo se dice un modo a la persona: «mirar», «con aprobación» o «libre».
+fn modo_en_texto(modo: &str) -> String {
+    ModoAgente::desde_texto(modo)
+        .map_or_else(|| modo.to_string(), |modo| modo.para_persona().to_string())
 }
 
 /// Recorta un texto a `ancho` caracteres, con puntos suspensivos.
@@ -583,64 +733,64 @@ fn tabla(cabecera: &[&str], filas: &[Vec<String>]) -> String {
     texto
 }
 
-/// La salida de texto de `magi agentes`: tres bloques (agentes, permisos
-/// vigentes y peticiones), sin colores ni secuencias de escape. `ahora` es la
-/// hora de este equipo en segundos Unix, para decir cuánto falta.
-#[must_use]
-pub fn texto(vista: &Vista, ahora: i64) -> String {
-    let mut salida = String::new();
-
-    // Agentes.
-    let activos = vista
-        .agentes
-        .iter()
-        .filter(|fila| fila.estado == "activo")
-        .count();
-    let retirados = vista.agentes.len() - activos;
-    if vista.agentes.is_empty() {
-        salida.push_str("Agentes: 0\n");
-        salida.push_str("  sin agentes: crea uno desde la TUI (F11, n), que te da su clave\n");
-    } else {
-        salida.push_str(&format!(
-            "Agentes: {} ({}, {})\n",
-            vista.agentes.len(),
-            plural(activos, "activo", "activos"),
-            plural(retirados, "retirado", "retirados"),
-        ));
-        let filas: Vec<Vec<String>> = vista
-            .agentes
-            .iter()
-            .map(|fila| {
-                vec![
-                    fila.nombre.clone(),
-                    fila.estado.to_string(),
-                    fila.prefijo.clone(),
-                    fecha_corta(fila.creada_en),
-                    fila.nota.clone(),
-                ]
-            })
-            .collect();
-        salida.push_str(&tabla(
-            &["AGENTE", "ESTADO", "CLAVE", "CREADA", "NOTA"],
-            &filas,
+/// La línea de la clave en la salida de texto, y su aviso si el fichero no
+/// está bien.
+fn texto_de_clave(clave: &FilaClave) -> String {
+    let Some(prefijo) = &clave.prefijo else {
+        return "Clave: sin clave de agentes\n  créala con «magi agentes config claude» o en la \
+                vista Agentes (F11, c)\n"
+            .to_string();
+    };
+    let mut texto = format!(
+        "Clave: {prefijo}… (la de todos tus agentes, desde {}) · {}\n",
+        fecha_corta(clave.cambiada_en),
+        clave.ruta
+    );
+    let aviso = match clave.fichero {
+        "bien" => None,
+        "falta" => Some("agentes.clave no existe".to_string()),
+        "no_coincide" => Some("agentes.clave no es la clave de MAGI".to_string()),
+        _ => Some(
+            clave
+                .motivo
+                .clone()
+                .unwrap_or_else(|| "agentes.clave no es seguro".to_string()),
+        ),
+    };
+    if let Some(aviso) = aviso {
+        texto.push_str(&format!(
+            "  {aviso}: «magi mcp» no podrá leerla; rehazla con «magi agentes config claude \
+             --rehacer» o con R en la vista Agentes\n"
         ));
     }
+    texto
+}
 
-    // Permisos vigentes.
+/// La salida de texto de `magi agentes`: cinco bloques (clave, modos vigentes,
+/// vías libres, conectados y peticiones), sin colores ni secuencias de escape.
+/// `ahora` es la hora de este equipo en segundos Unix, para decir cuánto falta.
+#[must_use]
+pub fn texto(vista: &Vista, ahora: i64) -> String {
+    let mut salida = texto_de_clave(&vista.clave);
+    let sin_servidor = vista
+        .motivo_sin_servidor
+        .clone()
+        .unwrap_or_else(|| SIN_SERVIDOR.to_string());
+
+    // Modos vigentes.
     salida.push('\n');
-    salida.push_str(&format!("Permisos vigentes: {}\n", vista.permisos.len()));
-    if vista.permisos.is_empty() {
-        salida.push_str("  sin permisos vigentes: da uno desde la TUI (F11, p)\n");
+    salida.push_str(&format!("Modos vigentes: {}\n", vista.modos.len()));
+    if vista.modos.is_empty() {
+        salida.push_str("  sin modos vigentes: da uno desde la TUI (F11, m)\n");
     } else {
         let filas: Vec<Vec<String>> = vista
-            .permisos
+            .modos
             .iter()
             .map(|fila| {
                 vec![
-                    fila.agente.clone(),
-                    fila.nivel.clone(),
+                    fila.id.to_string(),
+                    modo_en_texto(fila.modo),
                     format!("en {}", duracion(fila.falta_seg)),
-                    if fila.sensibles { "sí" } else { "no" }.to_string(),
                     if fila.destinos.is_empty() {
                         "sin destinos".to_string()
                     } else {
@@ -653,10 +803,65 @@ pub fn texto(vista: &Vista, ahora: i64) -> String {
                 ]
             })
             .collect();
-        salida.push_str(&tabla(
-            &["AGENTE", "NIVEL", "CADUCA", "SENSIBLES", "DESTINOS"],
-            &filas,
-        ));
+        salida.push_str(&tabla(&["ID", "MODO", "CADUCA", "DESTINOS"], &filas));
+    }
+
+    // Vías libres.
+    salida.push('\n');
+    match &vista.libres {
+        None => salida.push_str("Vías libres: sin comprobar\n"),
+        Some(libres) if libres.is_empty() => {
+            salida.push_str("Vías libres: 0\n  sin vías libres abiertas\n");
+        }
+        Some(libres) => {
+            salida.push_str(&format!("Vías libres: {}\n", libres.len()));
+            let filas: Vec<Vec<String>> = libres
+                .iter()
+                .map(|fila| {
+                    vec![
+                        fila.host.clone(),
+                        format!("en {}", duracion(fila.hasta.saturating_sub(ahora))),
+                        fila.estado.to_string(),
+                        match fila.sudo {
+                            "permitido" => "permitido hasta el final",
+                            _ => "pide permiso",
+                        }
+                        .to_string(),
+                    ]
+                })
+                .collect();
+            salida.push_str(&tabla(&["HOST", "ACABA", "ESTADO", "SUDO"], &filas));
+        }
+    }
+
+    // Conectados.
+    salida.push('\n');
+    match &vista.conectados {
+        None => salida.push_str("Conectados: sin comprobar\n"),
+        Some(conectados) if conectados.is_empty() => {
+            salida.push_str("Conectados: 0\n  ningún agente conectado ahora\n");
+        }
+        Some(conectados) => {
+            salida.push_str(&format!("Conectados: {}\n", conectados.len()));
+            let filas: Vec<Vec<String>> = conectados
+                .iter()
+                .map(|fila| {
+                    vec![
+                        fila.nombre.clone(),
+                        fila.cliente.to_string(),
+                        fila.pid
+                            .map_or_else(|| "—".to_string(), |pid| pid.to_string()),
+                        fecha_corta(Some(fila.desde)),
+                        fecha_corta(fila.ultima_llamada),
+                        fila.peticiones_vivas.to_string(),
+                    ]
+                })
+                .collect();
+            salida.push_str(&tabla(
+                &["AGENTE", "CLIENTE", "PID", "DESDE", "ÚLTIMA", "VIVAS"],
+                &filas,
+            ));
+        }
     }
 
     // Peticiones.
@@ -664,13 +869,7 @@ pub fn texto(vista: &Vista, ahora: i64) -> String {
     match &vista.peticiones {
         None => {
             salida.push_str("Peticiones: sin comprobar\n");
-            salida.push_str(&format!(
-                "  {}\n",
-                vista
-                    .motivo_sin_peticiones
-                    .as_deref()
-                    .unwrap_or(SIN_SERVIDOR)
-            ));
+            salida.push_str(&format!("  {sin_servidor}\n"));
         }
         Some(peticiones) => {
             let pendientes = peticiones
@@ -690,6 +889,9 @@ pub fn texto(vista: &Vista, ahora: i64) -> String {
                     .iter()
                     .map(|fila| {
                         let mut notas = Vec::new();
+                        if fila.libre {
+                            notas.push("libre");
+                        }
                         if fila.delibera {
                             notas.push("deliberación");
                         }
@@ -697,6 +899,9 @@ pub fn texto(vista: &Vista, ahora: i64) -> String {
                             "sin_clave" => notas.push("sudo"),
                             "con_clave" => notas.push("sudo con clave"),
                             _ => {}
+                        }
+                        if fila.sudo_libre {
+                            notas.push("permiso de sudo");
                         }
                         vec![
                             fila.id.to_string(),
@@ -709,7 +914,7 @@ pub fn texto(vista: &Vista, ahora: i64) -> String {
                             fila.agente.clone(),
                             fila.host.clone(),
                             fila.herramienta.clone(),
-                            fila.nivel.clone(),
+                            modo_en_texto(&fila.modo),
                             if fila.estado == "pendiente" {
                                 format!("en {}", duracion(fila.caduca_en.saturating_sub(ahora)))
                             } else {
@@ -727,7 +932,7 @@ pub fn texto(vista: &Vista, ahora: i64) -> String {
                         "AGENTE",
                         "HOST",
                         "HERRAMIENTA",
-                        "NIVEL",
+                        "MODO",
                         "CADUCA",
                         "NOTAS",
                         "RESUMEN",
@@ -754,8 +959,16 @@ pub enum Contestacion<T> {
     NoContesta(String),
 }
 
+/// Lo que cortó el servidor: pendientes, en curso y vías libres.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CorteServidor {
+    pub pendientes: u32,
+    pub en_curso: u32,
+    pub libres: u32,
+}
+
 /// Lo que pasó al cortar en el servidor.
-pub type ResultadoCorte = Contestacion<(u32, u32)>;
+pub type ResultadoCorte = Contestacion<CorteServidor>;
 
 /// Una conexión ya saludada con el servidor, con la lista de peticiones que
 /// trajo la `Bienvenida`.
@@ -892,22 +1105,40 @@ async fn cerrar(mut conexion: Conexion) {
     let _ = tokio::time::timeout(Duration::from_secs(1), conexion.escritura.shutdown()).await;
 }
 
-/// Las peticiones de agente que tiene el servidor, sin arrancarlo.
-pub async fn consultar_peticiones(rutas: &Rutas) -> Contestacion<Vec<InfoPeticionAgente>> {
+/// Lo que el servidor sabe de los agentes, sin arrancarlo: las peticiones de
+/// la `Bienvenida` y los conectados de `AgentesConectados`, que va justo
+/// detrás (lo que llegue entre medias se salta, salvo las vías libres). Si
+/// `AgentesConectados` no llega en el plazo, los conectados quedan sin
+/// comprobar, pero las peticiones valen.
+pub async fn consultar(rutas: &Rutas) -> Contestacion<DelServidor> {
     let fin = Instant::now() + PLAZO_SERVIDOR;
-    match conectar(rutas, fin).await {
-        Contestacion::Hecho(mut conexion) => {
-            let peticiones = std::mem::take(&mut conexion.peticiones);
-            cerrar(conexion).await;
-            Contestacion::Hecho(peticiones)
+    let mut conexion = match conectar(rutas, fin).await {
+        Contestacion::Hecho(conexion) => conexion,
+        Contestacion::SinServidor => return Contestacion::SinServidor,
+        Contestacion::NoContesta(motivo) => return Contestacion::NoContesta(motivo),
+    };
+    let mut del_servidor = DelServidor {
+        peticiones: std::mem::take(&mut conexion.peticiones),
+        conectados: None,
+        libres: Vec::new(),
+    };
+    while let Ok(Some(Ok(linea))) = tokio::time::timeout_at(fin, conexion.lector.next()).await {
+        match protocolo::decodificar::<MensajeServidor>(&linea) {
+            Ok(MensajeServidor::AgentesConectados { lista }) => {
+                del_servidor.conectados = Some(lista);
+                break;
+            }
+            Ok(MensajeServidor::LibreAgentes { lista }) => del_servidor.libres = lista,
+            _ => {}
         }
-        Contestacion::SinServidor => Contestacion::SinServidor,
-        Contestacion::NoContesta(motivo) => Contestacion::NoContesta(motivo),
     }
+    cerrar(conexion).await;
+    Contestacion::Hecho(del_servidor)
 }
 
 /// Manda `CortarAgentes` al servidor, sin arrancarlo, y espera
-/// `AgentesCortados`: cuántas pendientes y cuántas en curso cortó.
+/// `AgentesCortados`: cuántas pendientes, cuántas en curso y cuántas vías
+/// libres cortó. Después avisa de que los modos cambiaron (`ModosCambiados`).
 pub async fn cortar_en_servidor(rutas: &Rutas) -> ResultadoCorte {
     let fin = Instant::now() + PLAZO_SERVIDOR;
     let mut conexion = match conectar(rutas, fin).await {
@@ -934,15 +1165,17 @@ pub async fn cortar_en_servidor(rutas: &Rutas) -> ResultadoCorte {
                 // Lo que no se entiende (una difusión de otra cosa) no es el
                 // corte: se salta, y el plazo manda.
                 match protocolo::decodificar::<MensajeServidor>(&linea) {
-                    // CONTRATO-S1-C: «Cortado: 2 modos (1 vía libre), …», con
-                    // los modos quitados y `libres`.
                     Ok(MensajeServidor::AgentesCortados {
                         peticion_id,
                         pendientes,
                         en_curso,
-                        ..
+                        libres,
                     }) if peticion_id == PETICION_CORTE => {
-                        break Contestacion::Hecho((pendientes, en_curso));
+                        break Contestacion::Hecho(CorteServidor {
+                            pendientes,
+                            en_curso,
+                            libres,
+                        });
                     }
                     Ok(MensajeServidor::Error {
                         mensaje,
@@ -973,45 +1206,71 @@ pub async fn cortar_en_servidor(rutas: &Rutas) -> ResultadoCorte {
             }
         }
     };
+    if matches!(resultado, Contestacion::Hecho(_)) {
+        // Como la vista con X: el servidor relee los modos (y, con la vía
+        // libre, cierra lo que quede). No tiene respuesta; si no sale, el
+        // servidor los relee igual en su siguiente petición.
+        let _ = tokio::time::timeout_at(
+            fin,
+            escribir(&mut conexion.escritura, &MensajeCliente::ModosCambiados),
+        )
+        .await;
+    }
     cerrar(conexion).await;
     resultado
 }
 
 // ----------------------------------------------------------------- el corte
 
-/// Lo que se retiró en `magi.db`: cuántos permisos, o por qué no se pudo.
-pub type PermisosRetirados = Result<usize, String>;
+/// Lo que se quitó en `magi.db`: cuántos modos (y cuántos libres), o por qué no
+/// se pudo.
+pub type ModosQuitados = Result<CorteModos, String>;
 
-/// La línea de lo que se cortó, para la salida estándar: «Cortado: 3
-/// permisos, 2 pendientes, 1 en curso». Sin servidor o sin respuesta, solo lo
-/// que se retiró (el motivo va a la salida de errores).
+/// «2 modos (1 vía libre)», o «2 modos» sin vías libres.
+fn texto_de_modos(corte: &CorteModos) -> String {
+    let modos = plural(corte.modos, "modo", "modos");
+    if corte.libres == 0 {
+        modos
+    } else {
+        format!(
+            "{modos} ({})",
+            plural(corte.libres, "vía libre", "vías libres")
+        )
+    }
+}
+
+/// La línea de lo que se cortó, para la salida estándar: «Cortado: 2 modos (1
+/// vía libre), 1 pendiente, 1 en curso». Sin servidor o sin respuesta, solo lo
+/// que se quitó (el motivo va a la salida de errores).
 ///
-/// Si **no se pudieron retirar los permisos**, la línea empieza por «NO se
-/// retiraron los permisos: <motivo>», como dice la vista con `X`: quien solo
-/// mira la salida estándar (o redirige la de errores) no debe creer que el
-/// freno de emergencia funcionó cuando los permisos siguen vigentes. Lo que sí
-/// se cortó en el servidor va aparte, detrás.
+/// Si **no se pudieron quitar los modos**, la línea empieza por «NO se quitaron
+/// los modos: <motivo>», como dice la vista con `X`: quien solo mira la salida
+/// estándar (o redirige la de errores) no debe creer que el freno de
+/// emergencia funcionó cuando los modos siguen vigentes. Lo que sí se cortó en
+/// el servidor va aparte, detrás.
 #[must_use]
-pub fn texto_del_corte(retirados: &PermisosRetirados, servidor: &ResultadoCorte) -> String {
-    match retirados {
-        Ok(permisos) => {
-            let permisos = plural(*permisos, "permiso", "permisos");
+pub fn texto_del_corte(quitados: &ModosQuitados, servidor: &ResultadoCorte) -> String {
+    match quitados {
+        Ok(corte) => {
+            let modos = texto_de_modos(corte);
             match servidor {
-                Contestacion::Hecho((pendientes, en_curso)) => format!(
-                    "Cortado: {permisos}, {}, {en_curso} en curso",
-                    plural(*pendientes as usize, "pendiente", "pendientes"),
+                Contestacion::Hecho(cortado) => format!(
+                    "Cortado: {modos}, {}, {} en curso",
+                    plural(cortado.pendientes as usize, "pendiente", "pendientes"),
+                    cortado.en_curso
                 ),
                 Contestacion::SinServidor | Contestacion::NoContesta(_) => {
-                    format!("Cortado: {permisos}")
+                    format!("Cortado: {modos}")
                 }
             }
         }
         Err(motivo) => {
-            let primera = format!("NO se retiraron los permisos: {}", limpio(motivo));
+            let primera = format!("NO se quitaron los modos: {}", limpio(motivo));
             match servidor {
-                Contestacion::Hecho((pendientes, en_curso)) => format!(
-                    "{primera} · cortado en el servidor: {}, {en_curso} en curso",
-                    plural(*pendientes as usize, "pendiente", "pendientes"),
+                Contestacion::Hecho(cortado) => format!(
+                    "{primera} · cortado en el servidor: {}, {} en curso",
+                    plural(cortado.pendientes as usize, "pendiente", "pendientes"),
+                    cortado.en_curso
                 ),
                 Contestacion::SinServidor | Contestacion::NoContesta(_) => primera,
             }
@@ -1020,41 +1279,52 @@ pub fn texto_del_corte(retirados: &PermisosRetirados, servidor: &ResultadoCorte)
 }
 
 /// Lo que se avisa en la salida de errores de un corte que no fue completo:
-/// los permisos que no se pudieron retirar y lo que el servidor no contestó.
+/// los modos que no se pudieron quitar y lo que el servidor no contestó.
 #[must_use]
-pub fn avisos_del_corte(retirados: &PermisosRetirados, servidor: &ResultadoCorte) -> Vec<String> {
+pub fn avisos_del_corte(quitados: &ModosQuitados, servidor: &ResultadoCorte) -> Vec<String> {
     let mut avisos = Vec::new();
-    if let Err(motivo) = retirados {
-        avisos.push(format!("no se pudieron retirar los permisos: {motivo}"));
+    if let Err(motivo) = quitados {
+        avisos.push(format!("no se pudieron quitar los modos: {motivo}"));
     }
     match servidor {
         Contestacion::Hecho(_) => {}
         Contestacion::SinServidor => avisos.push(
-            "el servidor no está arrancado: no hay peticiones pendientes ni órdenes en curso que cortar."
+            "el servidor no está arrancado: no hay peticiones pendientes, órdenes en curso ni vías libres que cortar."
                 .to_string(),
         ),
         Contestacion::NoContesta(motivo) => avisos.push(format!(
-            "no se pudo cortar en el servidor: {motivo}. Los permisos retirados ya no valen para ninguna petición nueva; para cortar lo que corre, ciérralo con «magi servidor parar»."
+            "no se pudo cortar en el servidor: {motivo}. Los modos quitados ya no valen para ninguna petición nueva; para cortar lo que corre, ciérralo con «magi servidor parar»."
         )),
     }
     avisos
 }
 
 /// La fila de REGISTRO `agentes_cortados` y su resultado: lo mismo que anota
-/// la vista con `X`, con el recuento de permisos retirados, de pendientes y de
-/// en curso. Se anota con el efecto ya producido.
+/// la vista con `X`, con el recuento de modos quitados (y vías libres), de
+/// pendientes y de en curso. Se anota con el efecto ya producido.
 #[must_use]
 pub fn detalle_del_registro(
-    retirados: &PermisosRetirados,
+    quitados: &ModosQuitados,
     servidor: &ResultadoCorte,
 ) -> (String, ResultadoRegistro) {
-    let permisos = match retirados {
-        Ok(permisos) => format!("{permisos} permisos retirados"),
-        Err(motivo) => format!("no se pudieron retirar los permisos: {}", limpio(motivo)),
+    let modos = match quitados {
+        Ok(corte) => format!(
+            "{} {}",
+            texto_de_modos(corte),
+            if corte.modos == 1 {
+                "quitado"
+            } else {
+                "quitados"
+            }
+        ),
+        Err(motivo) => format!("no se pudieron quitar los modos: {}", limpio(motivo)),
     };
     let (parte_servidor, resultado) = match servidor {
-        Contestacion::Hecho((pendientes, en_curso)) => (
-            format!("{pendientes} pendientes y {en_curso} en curso cortadas"),
+        Contestacion::Hecho(cortado) => (
+            format!(
+                "{} pendientes y {} en curso cortadas",
+                cortado.pendientes, cortado.en_curso
+            ),
             ResultadoRegistro::Ok,
         ),
         Contestacion::SinServidor => (
@@ -1069,34 +1339,32 @@ pub fn detalle_del_registro(
             ResultadoRegistro::Error,
         ),
     };
-    let resultado = if retirados.is_err() {
+    let resultado = if quitados.is_err() {
         ResultadoRegistro::Error
     } else {
         resultado
     };
-    (format!("{permisos} · {parte_servidor}"), resultado)
+    (format!("{modos} · {parte_servidor}"), resultado)
 }
 
 // ----------------------------------------------------------------- las órdenes
 
-/// Lee de `magi.db` lo que enseña `magi agentes`, sin escribir nada.
+/// Lee de `magi.db` (y del fichero de la clave) lo que enseña `magi agentes`,
+/// sin escribir nada.
 pub fn leer_almacen(rutas: &Rutas) -> anyhow::Result<LecturaAlmacen> {
     let almacen = crate::almacen::abrir(&rutas.base_datos())?;
-    let mut fichas = Vec::new();
-    for agente in almacen.listar_agentes()? {
-        // Los permisos de una ficha retirada ya están retirados: no se leen.
-        let permisos = if agente.esta_retirada() {
-            Vec::new()
-        } else {
-            almacen.listar_permisos_agente(agente.id)?
-        };
-        fichas.push(FichaConPermisos { agente, permisos });
-    }
+    let clave = almacen.clave_agentes()?;
+    let modos = almacen.modos_vigentes_agentes()?;
     let hosts = almacen.listar_hosts()?;
     let grupos = almacen.listar_grupos()?;
     almacen.cerrar()?;
+    let ruta_clave = clave::ruta(rutas);
+    let fichero = clave::estado(clave.as_ref(), &ruta_clave);
     Ok(LecturaAlmacen {
-        fichas,
+        clave,
+        ruta_clave,
+        fichero,
+        modos,
         hosts,
         grupos,
     })
@@ -1110,7 +1378,8 @@ fn imprimir(texto: &str) {
     let _ = salida.flush();
 }
 
-/// Ejecuta `magi agentes [cortar] [--json]` y devuelve su código de salida.
+/// Ejecuta `magi agentes [cortar|config …] [--json]` y devuelve su código de
+/// salida.
 pub async fn ejecutar(
     rutas: &Rutas,
     orden: Option<OrdenAgentes>,
@@ -1119,9 +1388,9 @@ pub async fn ejecutar(
     match orden {
         None => listar(rutas, json_pedido).await,
         Some(OrdenAgentes::Cortar) => Ok(cortar(rutas).await),
-        // Sin red: solo la base de datos y el terminal. Lo que espera a la
-        // persona (la respuesta) bloquea este hilo, y no hay nada más que
-        // atender.
+        // Sin red: solo la base de datos, el fichero de la clave y el
+        // terminal. Lo que espera a la persona (la respuesta) bloquea este
+        // hilo, y no hay nada más que atender.
         Some(OrdenAgentes::Config { para }) => Ok(escribir_config(rutas, &para)),
     }
 }
@@ -1129,8 +1398,8 @@ pub async fn ejecutar(
 /// `magi agentes [--json]`.
 async fn listar(rutas: &Rutas, json_pedido: bool) -> anyhow::Result<i32> {
     let lectura = leer_almacen(rutas)?;
-    let (peticiones, motivo, codigo) = match consultar_peticiones(rutas).await {
-        Contestacion::Hecho(lista) => (Some(lista), None, 0),
+    let (servidor, motivo, codigo) = match consultar(rutas).await {
+        Contestacion::Hecho(del_servidor) => (Some(del_servidor), None, 0),
         Contestacion::SinServidor => (None, Some(SIN_SERVIDOR.to_string()), 0),
         Contestacion::NoContesta(motivo) => {
             eprintln!("{}", limpio(&motivo));
@@ -1138,42 +1407,48 @@ async fn listar(rutas: &Rutas, json_pedido: bool) -> anyhow::Result<i32> {
         }
     };
     let ahora = crate::modelo::fecha_ahora();
-    let vista = armar(&lectura, peticiones.as_deref(), motivo.as_deref(), &ahora);
+    let vista = armar(&lectura, servidor.as_ref(), motivo.as_deref(), &ahora);
     if json_pedido {
         imprimir(&json(&vista));
     } else {
+        let mut vista = vista;
+        vista.clave.ruta = crate::diagnostico::ruta_legible(&lectura.ruta_clave, &rutas.hogar);
         imprimir(&texto(&vista, epoca(&ahora).unwrap_or_default()));
     }
     Ok(codigo)
 }
 
 /// `magi agentes cortar`: el freno de emergencia, sin confirmación. Se intenta
-/// todo aunque algo falle: si no se pueden retirar los permisos, se corta en
-/// el servidor igualmente (y viceversa).
+/// todo aunque algo falle: si no se pueden quitar los modos, se corta en el
+/// servidor igualmente (y viceversa).
 async fn cortar(rutas: &Rutas) -> i32 {
-    // (a) Los permisos primero: desde aquí, ninguna petición nueva (o por
+    // (a) Los modos primero: desde aquí, ninguna petición nueva (o por
     // aprobar) vale, y lo que corre se corta justo después.
     let almacen = crate::almacen::abrir(&rutas.base_datos());
-    let retirados: PermisosRetirados = match &almacen {
+    let quitados: ModosQuitados = match &almacen {
         Ok(almacen) => almacen
-            .cortar_permisos_agentes()
+            .cortar_modos_agentes()
             .map_err(|error| limpio(&error.to_string())),
         Err(error) => Err(limpio(&format!("{error:#}"))),
     };
-    // (b) Lo pendiente y lo que corre, en el servidor si lo hay.
+    // (b) Lo pendiente, lo que corre y las vías libres, en el servidor si lo
+    // hay.
     let servidor = cortar_en_servidor(rutas).await;
 
-    imprimir(&format!("{}\n", texto_del_corte(&retirados, &servidor)));
-    for aviso in avisos_del_corte(&retirados, &servidor) {
+    imprimir(&format!("{}\n", texto_del_corte(&quitados, &servidor)));
+    for aviso in avisos_del_corte(&quitados, &servidor) {
         eprintln!("{aviso}");
     }
 
-    // (c) REGISTRO, con el efecto ya producido. Si no se pudieron retirar los
-    // permisos y el servidor no cortó nada, no hubo efecto que anotar.
-    let hubo_efecto =
-        retirados.is_ok() || matches!(servidor, Contestacion::Hecho((p, c)) if p + c > 0);
+    // (c) REGISTRO, con el efecto ya producido. Si no se pudieron quitar los
+    // modos y el servidor no cortó nada, no hubo efecto que anotar.
+    let hubo_efecto = quitados.is_ok()
+        || matches!(
+            &servidor,
+            Contestacion::Hecho(c) if c.pendientes > 0 || c.en_curso > 0 || c.libres > 0
+        );
     if let (Ok(almacen), true) = (almacen, hubo_efecto) {
-        let (detalle, resultado) = detalle_del_registro(&retirados, &servidor);
+        let (detalle, resultado) = detalle_del_registro(&quitados, &servidor);
         if let Err(error) = registro::anotar(
             almacen.conexion(),
             registro::AGENTES_CORTADOS,
@@ -1188,7 +1463,7 @@ async fn cortar(rutas: &Rutas) -> i32 {
         // corte si la base está ocupada.
         let _ = almacen.cerrar();
     }
-    i32::from(retirados.is_err())
+    i32::from(quitados.is_err())
 }
 
 // ----------------------------------------------------------------- la config
@@ -1200,18 +1475,12 @@ fn es_afirmativa(respuesta: &str) -> bool {
     matches!(respuesta.trim().to_lowercase().as_str(), "s" | "si" | "sí")
 }
 
-/// Un nombre que llega de fuera, listo para un mensaje: saneado y recortado
-/// (puede ser cualquier cosa que alguien haya escrito en la línea de órdenes).
-fn nombre_para_mensaje(nombre: &str) -> String {
-    recortar(&limpio(nombre), 40)
-}
-
 /// La salida estándar como un `File` sobre un duplicado de su descriptor, y
 /// solo si se puede escribir en ella. La `Stdout` de Rust da por buena (en
 /// silencio) cualquier escritura que falle con «descriptor no válido»: una
-/// salida abierta solo para leer (`1<&0`) se tragaría la clave sin ningún error,
-/// y la clave no se vuelve a ver. Con el `File` el fallo es real, y mirar el
-/// modo de acceso antes evita rehacer la clave para nada.
+/// salida abierta solo para leer (`1<&0`) se tragaría el bloque sin ningún
+/// error. Con el `File` el fallo es real, y mirar el modo de acceso antes
+/// evita crear o rehacer la clave para nada.
 fn salida_estandar() -> Result<std::fs::File, String> {
     use nix::fcntl::{fcntl, FcntlArg, OFlag};
     use std::os::fd::{AsFd as _, AsRawFd as _};
@@ -1228,11 +1497,13 @@ fn salida_estandar() -> Result<std::fs::File, String> {
     Ok(std::fs::File::from(duplicado))
 }
 
-/// `magi agentes config claude|generica <nombre> [--si]` con el terminal, la
-/// salida estándar, el entorno y el generador de claves del proceso.
+/// `magi agentes config claude|generica [--nombre N] [--rehacer] [--si]` con el
+/// terminal, la salida estándar, el entorno, el generador de claves y el
+/// lector de `agentes.clave` del proceso.
 fn escribir_config(rutas: &Rutas, para: &ParaConfig) -> i32 {
     let mut consola = ConsolaTerminal;
-    // Antes de rehacer nada: una clave que no tiene dónde salir no se rehace.
+    // Antes de crear o rehacer nada: un bloque que no tiene dónde salir no
+    // cambia la clave.
     let mut salida = match salida_estandar() {
         Ok(salida) => salida,
         Err(motivo) => {
@@ -1249,108 +1520,85 @@ fn escribir_config(rutas: &Rutas, para: &ParaConfig) -> i32 {
         &entorno,
         &mut consola,
         &mut salida,
-        &claves::generar,
+        claves::generar,
+        &clave::leer,
     )
+}
+
+/// Lo que se dice de una clave recién creada o rehecha (nunca la clave).
+fn texto_de_clave_escrita(escrita: &ClaveEscrita, ruta: &std::path::Path) -> String {
+    match escrita.cambio {
+        crate::almacen::agentes::CambioClave::Creada => format!(
+            "Clave de agentes creada ({}…): MAGI la guarda en {} y vale para todos tus agentes",
+            escrita.prefijo,
+            ruta.display()
+        ),
+        crate::almacen::agentes::CambioClave::Cambiada => format!(
+            "Clave de agentes rehecha ({}…): la anterior ya no vale para ningún agente; «magi \
+             mcp» relee la nueva solo",
+            escrita.prefijo
+        ),
+    }
 }
 
 /// El corazón de `magi agentes config`, con todo lo de fuera inyectado para
 /// probarlo sin un terminal de verdad: la `consola` (la pregunta, por la
 /// salida de errores, y los avisos), la `salida` donde va el bloque (la
 /// estándar, que puede estar redirigida a un fichero), el `entorno` de la
-/// plataforma y el `generador` de claves. Devuelve el código de salida: 0 si
-/// escribió el bloque, 1 en cualquier otro caso.
+/// plataforma, el `generador` de claves y el `lector` de `agentes.clave`.
+/// Devuelve el código de salida: 0 si escribió el bloque, 1 en cualquier otro
+/// caso.
 ///
 /// El orden, que importa:
 ///
-/// 1. El nombre se valida antes de abrir nada, y la ficha se busca en la base
-///    (sin crearla si no existe): inexistente o retirada, error sin tocar nada.
-/// 2. Sin `--si`, se pregunta en el terminal; sin terminal, es un error de uso
-///    y no se cambia nada. Solo «s» o «si» siguen adelante.
-/// 3. Se genera la clave y se cambia en una transacción, por el `id` de la
-///    ficha que se miró antes de preguntar: si entre tanto se retiró, no se
-///    cambia nada. Si falla, no hay clave nueva ni se dice que la haya.
-/// 4. Con la clave ya cambiada, se anota `agente_clave_cambiada` en REGISTRO
-///    (solo el prefijo, nunca la clave ni su huella). Si no se puede anotar, se
-///    avisa y se sigue: la clave ya cambió y hay que entregarla.
-/// 5. El bloque, con la clave, sale por `salida` y nada más que por ahí. Si no
-///    se puede escribir, la clave YA cambió: se dice con todas las letras, y se
-///    sale con 1.
+/// 1. Con `--rehacer` y sin `--si`, se pregunta en el terminal; sin terminal,
+///    es un error de uso y no se cambia nada. Solo «s» o «si» siguen.
+/// 2. Se abre la base (la crea si no existe) y se crea la clave si no hay
+///    ninguna (`clave::asegurar`), o se rehace con `--rehacer`
+///    (`clave::rehacer`): temporal 600, transacción y `rename`, bajo un
+///    cerrojo. Si falla, no queda nada a medias.
+/// 3. Con la clave ya escrita, se anota `clave_agentes_creada` o
+///    `clave_agentes_cambiada` en REGISTRO (solo el prefijo). Si no se puede
+///    anotar, se avisa y se sigue: la clave ya cambió.
+/// 4. El bloque, con el nombre del agente, sale por `salida` y nada más que
+///    por ahí. Solo el de macOS lleva la clave, leída de `agentes.clave`; si no
+///    se puede leer, error. Si no se puede escribir el bloque y la clave se
+///    creó o se rehízo, se dice con todas las letras.
+/// 5. Los avisos: el fichero de la clave si no está bien, los del bloque y lo
+///    que pasó con la clave.
 pub fn config_con(
     rutas: &Rutas,
     para: &ParaConfig,
     entorno: &EntornoConfig,
     consola: &mut dyn Consola,
     salida: &mut dyn std::io::Write,
-    generador: &dyn Fn() -> Result<ClaveGenerada, String>,
+    generador: Generador,
+    lector: &dyn Fn(&std::path::Path) -> Result<Secreto, MotivoSinClave>,
 ) -> i32 {
-    let (generica, argumentos) = match para {
-        ParaConfig::Claude(argumentos) => (false, argumentos),
-        ParaConfig::Generica(argumentos) => (true, argumentos),
+    let (cliente, argumentos) = match para {
+        ParaConfig::Claude(argumentos) => (ClienteBloque::Claude, argumentos),
+        ParaConfig::Generica(argumentos) => (ClienteBloque::Generico, argumentos),
     };
-    let nombre = argumentos.nombre.as_str();
-    let visible = nombre_para_mensaje(nombre);
+    let nombre = argumentos
+        .nombre
+        .clone()
+        .unwrap_or_else(|| cliente.nombre_por_defecto().to_string());
 
-    // (1) El nombre y la ficha.
-    if let Err(error) = crate::almacen::agentes::validar_nombre(nombre) {
-        consola.avisar(&format!(
-            "«{visible}» no es un nombre de agente válido: {}",
-            limpio(&error.to_string())
-        ));
-        return 1;
-    }
-    let base = rutas.base_datos();
-    if !base.exists() {
-        // Sin base de datos no hay agentes; abrirla la crearía.
-        consola.avisar(&format!(
-            "no hay ningún agente llamado «{visible}»: todavía no hay ninguna ficha. Crea uno desde la TUI (F11, n)"
-        ));
-        return 1;
-    }
-    let almacen = match crate::almacen::abrir(&base) {
-        Ok(almacen) => almacen,
-        Err(error) => {
-            consola.avisar(&format!(
-                "no se pudo abrir la base de datos: {}",
-                limpio(&format!("{error:#}"))
-            ));
-            return 1;
-        }
-    };
-    let ficha = match almacen.agente_por_nombre(nombre) {
-        Ok(Some(ficha)) => ficha,
-        Ok(None) => {
-            consola.avisar(&format!(
-                "no hay ningún agente llamado «{visible}»: «magi agentes» enseña los que hay"
-            ));
-            return 1;
-        }
-        Err(error) => {
-            consola.avisar(&format!(
-                "no se pudo leer la ficha de «{visible}»: {}",
-                limpio(&format!("{error:#}"))
-            ));
-            return 1;
-        }
-    };
-    if ficha.esta_retirada() {
-        consola.avisar(&format!(
-            "«{visible}» está retirado: su ficha no se reactiva y no se le rehace la clave. Crea otro agente desde la TUI (F11, n)"
-        ));
-        return 1;
-    }
-
-    // (2) La confirmación.
-    if !argumentos.si {
+    // (1) La confirmación, antes de abrir nada.
+    if argumentos.rehacer && !argumentos.si {
         if !consola.es_interactiva() {
-            consola.avisar(&format!(
-                "esto rehace la clave de «{visible}» y la anterior deja de valer al momento: hay que confirmarlo y aquí no hay un terminal con el que preguntar. No se ha cambiado nada. Repite la orden con --si para rehacerla sin preguntar"
-            ));
+            consola.avisar(
+                "esto rehace la clave de agentes y la anterior deja de valer al momento para \
+                 todos los agentes: hay que confirmarlo y aquí no hay un terminal con el que \
+                 preguntar. No se ha cambiado nada. Repite la orden con --si para rehacerla sin \
+                 preguntar",
+            );
             return 1;
         }
-        let pregunta = format!(
-            "Esto rehace la clave de «{visible}»: la anterior deja de valer al momento. ¿Seguir? [s/N] "
-        );
-        match consola.leer_linea(&pregunta) {
+        let pregunta = "Esto rehace la clave de agentes: la anterior deja de valer al momento \
+                        para todos los agentes («magi mcp» relee la nueva solo; un agente con \
+                        la clave copiada a mano habrá que reconfigurarlo). ¿Seguir? [s/N] ";
+        match consola.leer_linea(pregunta) {
             Ok(respuesta) if es_afirmativa(&respuesta) => {}
             Ok(_) | Err(ErrorEntrada::Cancelada) => {
                 consola.avisar("Cancelado: no se ha cambiado nada.");
@@ -1366,126 +1614,140 @@ pub fn config_con(
         }
     }
 
-    // (3) La clave nueva, en la base.
-    let nueva = match generador() {
-        Ok(nueva) => nueva,
-        Err(motivo) => {
-            consola.avisar(&format!(
-                "no se pudo generar la clave: {}. No se ha cambiado nada",
-                limpio(&motivo)
-            ));
-            return 1;
-        }
-    };
-    match almacen.cambiar_clave_agente(ficha.id, &nueva.hash, &nueva.prefijo) {
-        Ok(true) => {}
-        Ok(false) => {
-            consola.avisar(&format!(
-                "«{visible}» se ha retirado mientras tanto: no se ha cambiado nada"
-            ));
-            return 1;
-        }
+    // (2) La clave: se crea si no hay, o se rehace.
+    let almacen = match crate::almacen::abrir(&rutas.base_datos()) {
+        Ok(almacen) => almacen,
         Err(error) => {
             consola.avisar(&format!(
-                "no se pudo cambiar la clave de «{visible}»: {}. No se ha cambiado nada",
+                "no se pudo abrir la base de datos: {}. No se ha cambiado nada",
                 limpio(&format!("{error:#}"))
             ));
             return 1;
         }
-    }
+    };
+    let escrita = if argumentos.rehacer {
+        clave::rehacer(&almacen, rutas, generador).map(Some)
+    } else {
+        clave::asegurar(&almacen, rutas, generador)
+    };
+    let escrita = match escrita {
+        Ok(escrita) => escrita,
+        Err(error) => {
+            consola.avisar(&format!(
+                "no se pudo {} la clave de agentes: {}. No se ha cambiado nada",
+                if argumentos.rehacer {
+                    "rehacer"
+                } else {
+                    "crear"
+                },
+                limpio(&format!("{error:#}"))
+            ));
+            return 1;
+        }
+    };
 
-    // (4) REGISTRO, con el efecto ya producido y sin la clave.
-    if let Err(error) = registro::anotar(
-        almacen.conexion(),
-        registro::AGENTE_CLAVE_CAMBIADA,
-        None,
-        None,
-        &format!("{} · clave nueva {}", ficha.nombre, nueva.prefijo),
-        ResultadoRegistro::Ok,
-    ) {
-        consola.avisar(&format!(
-            "la clave ya está cambiada, pero no se pudo anotar en el registro: {}",
-            limpio(&format!("{error:#}"))
-        ));
+    // (3) REGISTRO, con el efecto ya producido y sin la clave.
+    if let Some(escrita) = &escrita {
+        let (tipo, detalle) = escrita.para_registro();
+        if let Err(error) = registro::anotar(
+            almacen.conexion(),
+            tipo,
+            None,
+            None,
+            &detalle,
+            ResultadoRegistro::Ok,
+        ) {
+            consola.avisar(&format!(
+                "la clave ya está escrita, pero no se pudo anotar en el registro: {}",
+                limpio(&format!("{error:#}"))
+            ));
+        }
     }
+    let guardada = almacen.clave_agentes().ok().flatten();
     // El punto de control del WAL es un lujo: no retrasa ni estropea nada.
     let _ = almacen.cerrar();
+    let ruta = clave::ruta(rutas);
+    let dicho_de_la_clave = escrita
+        .as_ref()
+        .map(|escrita| texto_de_clave_escrita(escrita, &ruta));
 
-    // (5) El bloque, con la clave, solo por la salida estándar.
-    let bloque = Zeroizing::new(if generica {
-        config_claude::bloque_generico_con(&ficha.nombre, &nueva.clave, rutas, entorno)
-    } else {
-        config_claude::bloque_claude_con(&ficha.nombre, &nueva.clave, rutas, entorno)
-    });
+    // (4) El bloque, solo por la salida estándar.
+    let bloque = match config_claude::bloque_con(cliente, &nombre, rutas, entorno, lector) {
+        Ok(bloque) => bloque,
+        Err(motivo) => {
+            if let Some(dicho) = &dicho_de_la_clave {
+                consola.avisar(dicho);
+            }
+            consola.avisar(&format!(
+                "no se puede dar el bloque: lleva la clave y {}. Rehazla con «magi agentes \
+                 config claude --rehacer»",
+                motivo.texto()
+            ));
+            return 1;
+        }
+    };
     if let Err(error) = salida
         .write_all(bloque.as_bytes())
         .and_then(|()| salida.flush())
     {
+        if let Some(dicho) = &dicho_de_la_clave {
+            consola.avisar(dicho);
+        }
         consola.avisar(&format!(
-            "la clave de «{visible}» YA se ha rehecho (la anterior ya no vale) pero no se pudo escribir el bloque en la salida estándar: {}. La clave nueva no se ha guardado en ningún sitio: repite la orden para rehacerla otra vez",
+            "no se pudo escribir el bloque en la salida estándar: {}. Repite la orden (sin \
+             --rehacer: la clave ya está en su sitio)",
             limpio(&error.to_string())
         ));
         return 1;
     }
-    if generica {
-        for linea in CONSEJO_GENERICO {
-            consola.avisar(linea);
-        }
-    } else {
-        // Un bloque generado sin la variable del bus puede dejar el llavero al
-        // alcance del agente: se dice aquí, donde la persona lo lee junto al
-        // bloque que va a pegar.
-        for aviso in config_claude::avisos_del_bloque(rutas, entorno) {
-            consola.avisar(&aviso);
+
+    // (5) Los avisos.
+    match clave::estado(guardada.as_ref(), &ruta) {
+        EstadoFichero::Bien => {}
+        otro => {
+            let (_, motivo) = texto_de_fichero(&otro);
+            let problema = match (&otro, motivo) {
+                (EstadoFichero::Falta, _) => "agentes.clave no existe".to_string(),
+                (EstadoFichero::NoCoincide, _) => {
+                    "agentes.clave no es la clave de MAGI".to_string()
+                }
+                (_, Some(motivo)) => motivo.texto().to_string(),
+                (_, None) => "agentes.clave no es seguro".to_string(),
+            };
+            consola.avisar(&format!(
+                "AVISO: {problema}: «magi mcp» no podrá leer la clave. Rehazla con «magi agentes \
+                 config claude --rehacer» (o con R en la vista Agentes)"
+            ));
         }
     }
-    consola.avisar(&format!(
-        "Clave de «{visible}» rehecha ({}…): la anterior ya no vale. MAGI no guarda la clave y no se puede volver a ver: guarda este bloque",
-        nueva.prefijo
-    ));
+    match cliente {
+        ClienteBloque::Generico => {
+            for linea in CONSEJO_GENERICO {
+                consola.avisar(linea);
+            }
+        }
+        ClienteBloque::Claude => {
+            // Un bloque generado sin la variable del bus puede dejar el
+            // llavero al alcance del agente: se dice aquí, donde la persona lo
+            // lee junto al bloque que va a pegar.
+            for aviso in config_claude::avisos_del_bloque(rutas, entorno) {
+                consola.avisar(&aviso);
+            }
+        }
+    }
+    if let Some(dicho) = dicho_de_la_clave {
+        consola.avisar(&dicho);
+    }
     0
 }
 
 #[cfg(test)]
 mod pruebas {
     use super::*;
-    use crate::almacen::agentes::NivelAgente;
+    use crate::almacen::agentes::CambioClave;
+    use zeroize::Zeroizing;
 
     const AHORA: &str = "2026-12-06T12:00:00+00:00";
-
-    fn ficha(id: i64, nombre: &str, retirada: bool) -> Agente {
-        Agente {
-            id,
-            nombre: nombre.to_string(),
-            nota: "Claude Code del portátil".to_string(),
-            clave_hash: "f".repeat(64),
-            clave_prefijo: "magi_ag_AbCd".to_string(),
-            clave_cambiada_en: "2026-12-01T10:15:00+00:00".to_string(),
-            creado_en: "2026-12-01T10:15:00+00:00".to_string(),
-            retirado_en: retirada.then(|| "2026-12-05T09:00:00+00:00".to_string()),
-        }
-    }
-
-    fn permiso(
-        id: i64,
-        agente_id: i64,
-        caduca_en: &str,
-        retirado: bool,
-        destinos: Vec<DestinoPermiso>,
-    ) -> PermisoAgente {
-        PermisoAgente {
-            id,
-            agente_id,
-            nivel: NivelAgente::Operar,
-            sensibles: false,
-            creado_en: "2026-12-06T08:00:00+00:00".to_string(),
-            caduca_en: caduca_en.to_string(),
-            renovado_en: None,
-            retirado_en: retirado.then(|| "2026-12-06T09:00:00+00:00".to_string()),
-            retirado_por: retirado.then(|| "usuario".to_string()),
-            destinos,
-        }
-    }
 
     fn host(id: i64, nombre: &str) -> Host {
         Host {
@@ -1505,54 +1767,58 @@ mod pruebas {
         }
     }
 
+    fn modo(id: i64, modo: ModoAgente, caduca_en: &str, destinos: Vec<DestinoModo>) -> ModoDado {
+        ModoDado {
+            id,
+            modo,
+            creado_en: "2026-12-06T08:00:00+00:00".to_string(),
+            caduca_en: caduca_en.to_string(),
+            renovado_en: None,
+            quitado_en: None,
+            quitado_por: None,
+            destinos,
+        }
+    }
+
+    fn clave_guardada() -> ClaveAgentes {
+        ClaveAgentes {
+            clave_hash: "f".repeat(64),
+            clave_prefijo: "magi_ag_AbCd".to_string(),
+            creada_en: "2026-12-01T10:15:00+00:00".to_string(),
+            cambiada_en: "2026-12-02T10:15:00+00:00".to_string(),
+        }
+    }
+
     fn lectura() -> LecturaAlmacen {
         LecturaAlmacen {
-            fichas: vec![
-                FichaConPermisos {
-                    agente: ficha(1, "claude", false),
-                    permisos: vec![
-                        // Vigente, en dos destinos.
-                        permiso(
-                            10,
-                            1,
-                            "2026-12-06T19:59:00+00:00",
-                            false,
-                            vec![
-                                DestinoPermiso::Host(7),
-                                DestinoPermiso::Etiqueta("prod".into()),
-                            ],
-                        ),
-                        // Caducado.
-                        permiso(
-                            11,
-                            1,
-                            "2026-12-06T11:00:00+00:00",
-                            false,
-                            vec![DestinoPermiso::Host(7)],
-                        ),
-                        // Retirado.
-                        permiso(
-                            12,
-                            1,
-                            "2026-12-07T11:00:00+00:00",
-                            true,
-                            vec![DestinoPermiso::Host(7)],
-                        ),
-                        // Vigente, sin destinos (se borró el grupo).
-                        permiso(13, 1, "2026-12-13T12:00:00+00:00", false, vec![]),
-                    ],
-                },
-                FichaConPermisos {
-                    agente: ficha(2, "viejo", true),
-                    // Un permiso vigente de una ficha retirada no sale.
-                    permisos: vec![permiso(
-                        20,
-                        2,
-                        "2026-12-07T11:00:00+00:00",
-                        false,
-                        vec![DestinoPermiso::Host(7)],
-                    )],
-                },
+            clave: Some(clave_guardada()),
+            ruta_clave: "/home/usuario/.local/share/magi/agentes.clave".into(),
+            fichero: EstadoFichero::Bien,
+            modos: vec![
+                // Vigente, en dos destinos.
+                modo(
+                    10,
+                    ModoAgente::ConAprobacion,
+                    "2026-12-06T19:59:00+00:00",
+                    vec![DestinoModo::Host(7), DestinoModo::Etiqueta("prod".into())],
+                ),
+                // Caducado (la lectura del almacén ya no lo traería, pero no
+                // se fía).
+                modo(
+                    11,
+                    ModoAgente::Mirar,
+                    "2026-12-06T11:00:00+00:00",
+                    vec![DestinoModo::Host(7)],
+                ),
+                // Vigente, sin destinos (se borró el grupo).
+                modo(13, ModoAgente::Mirar, "2026-12-13T12:00:00+00:00", vec![]),
+                // Vigente, en todos los hosts.
+                modo(
+                    14,
+                    ModoAgente::Mirar,
+                    "2026-12-06T13:00:00+00:00",
+                    vec![DestinoModo::Todos],
+                ),
             ],
             hosts: vec![host(7, "web-01")],
             grupos: vec![grupo(3, "produccion")],
@@ -1562,11 +1828,11 @@ mod pruebas {
     fn peticion(id: u64, estado: EstadoPeticion, resumen: &str) -> InfoPeticionAgente {
         InfoPeticionAgente {
             id,
-            agente: "claude".to_string(),
+            agente: "claude-code".to_string(),
             host_id: 7,
             host: "web-01".to_string(),
             herramienta: "ejecutar".to_string(),
-            modo: "shell".to_string(),
+            modo: "con_aprobacion".to_string(),
             resumen: resumen.to_string(),
             creada_epoca: 1_796_558_000,
             caduca_epoca: 1_796_558_600,
@@ -1576,6 +1842,26 @@ mod pruebas {
             libre: false,
             sudo_libre: false,
             aviso_arranque: None,
+        }
+    }
+
+    fn conectado(puerta_id: u32, nombre: &str, desde: i64) -> InfoAgenteConectado {
+        InfoAgenteConectado {
+            puerta_id,
+            nombre: nombre.to_string(),
+            cliente: ClientePuerta::Mcp,
+            pid: Some(4242),
+            desde_epoca: desde,
+            ultima_llamada_epoca: Some(desde + 60),
+            peticiones_vivas: 1,
+        }
+    }
+
+    fn servidor(peticiones: Vec<InfoPeticionAgente>) -> DelServidor {
+        DelServidor {
+            peticiones,
+            conectados: Some(vec![conectado(2, "claude-code", 1_796_557_000)]),
+            libres: Vec::new(),
         }
     }
 
@@ -1616,46 +1902,98 @@ mod pruebas {
     }
 
     #[test]
-    fn las_fichas_salen_con_el_prefijo_y_sin_la_huella() {
+    fn la_clave_sale_con_su_prefijo_y_su_fichero_y_nunca_la_huella() {
         let vista = armar(&lectura(), None, None, AHORA);
-        assert_eq!(vista.agentes.len(), 2);
-        assert_eq!(vista.agentes[0].nombre, "claude");
-        assert_eq!(vista.agentes[0].prefijo, "magi_ag_AbCd");
-        assert_eq!(vista.agentes[0].estado, "activo");
-        assert_eq!(vista.agentes[0].retirada_en, None);
-        assert_eq!(vista.agentes[1].estado, "retirado");
-        assert!(vista.agentes[1].retirada_en.is_some());
+        assert_eq!(vista.clave.prefijo.as_deref(), Some("magi_ag_AbCd"));
+        assert_eq!(vista.clave.fichero, "bien");
+        assert_eq!(vista.clave.motivo, None);
+        assert_eq!(
+            vista.clave.ruta,
+            "/home/usuario/.local/share/magi/agentes.clave"
+        );
+        assert_eq!(vista.clave.cambiada_en, epoca("2026-12-02T10:15:00+00:00"));
         let todo = format!("{}{}", json(&vista), texto(&vista, 0));
         assert!(!todo.contains(&"f".repeat(64)), "la huella no sale: {todo}");
         assert!(!todo.contains("clave_hash"));
+        assert!(todo.contains("Clave: magi_ag_AbCd… (la de todos tus agentes"));
     }
 
     #[test]
-    fn solo_salen_los_permisos_vigentes_de_fichas_activas() {
+    fn un_fichero_de_clave_que_no_esta_bien_se_dice_con_su_motivo() {
+        for (estado, fichero, motivo, aviso) in [
+            (
+                EstadoFichero::Falta,
+                "falta",
+                None,
+                "agentes.clave no existe",
+            ),
+            (
+                EstadoFichero::NoCoincide,
+                "no_coincide",
+                None,
+                "no es la clave de MAGI",
+            ),
+            (
+                EstadoFichero::NoSeguro(MotivoSinClave::PermisosAbiertos),
+                "no_seguro",
+                Some(MotivoSinClave::PermisosAbiertos.texto()),
+                "debe ser 600",
+            ),
+        ] {
+            let mut lectura = lectura();
+            lectura.fichero = estado;
+            let vista = armar(&lectura, None, None, AHORA);
+            assert_eq!(vista.clave.fichero, fichero);
+            assert_eq!(vista.clave.motivo.as_deref(), motivo);
+            let salida = texto(&vista, 0);
+            assert!(salida.contains(aviso), "{salida}");
+            assert!(salida.contains("--rehacer"), "{salida}");
+        }
+        // Sin clave, lo dice y cómo crearla.
+        let mut sin = lectura();
+        sin.clave = None;
+        sin.fichero = EstadoFichero::Falta;
+        let vista = armar(&sin, None, None, AHORA);
+        assert_eq!(vista.clave.prefijo, None);
+        let salida = texto(&vista, 0);
+        assert!(salida.contains("sin clave de agentes"), "{salida}");
+        assert!(salida.contains("magi agentes config claude"), "{salida}");
+    }
+
+    #[test]
+    fn solo_salen_los_modos_vigentes() {
         let vista = armar(&lectura(), None, None, AHORA);
-        let ids: Vec<(&str, i64)> = vista
-            .permisos
+        let ids: Vec<(i64, &str, i64)> = vista
+            .modos
             .iter()
-            .map(|p| (p.agente.as_str(), p.falta_seg))
+            .map(|m| (m.id, m.modo, m.falta_seg))
             .collect();
-        // Vigente (7 h 59 min) y el de sin destinos (7 días); no el caducado,
-        // ni el retirado, ni el de la ficha retirada.
+        // Vigente (7 h 59 min), el de sin destinos (7 días) y el de todos (1
+        // h); no el caducado.
         assert_eq!(
             ids,
-            [("claude", 7 * 3600 + 59 * 60), ("claude", 7 * 86_400)]
+            [
+                (10, "con_aprobacion", 7 * 3600 + 59 * 60),
+                (13, "mirar", 7 * 86_400),
+                (14, "mirar", 3600)
+            ]
         );
-        assert_eq!(vista.permisos[0].destinos.len(), 2);
-        assert!(vista.permisos[1].destinos.is_empty());
+        assert_eq!(vista.modos[0].destinos.len(), 2);
+        assert!(vista.modos[1].destinos.is_empty());
+        // Un `ahora` que no se entiende no deja ninguno.
+        assert!(armar(&lectura(), None, None, "ayer por la tarde")
+            .modos
+            .is_empty());
     }
 
     #[test]
     fn los_destinos_se_escriben_como_en_la_vista() {
         let mut lectura = lectura();
-        lectura.fichas[0].permisos[0].destinos = vec![
-            DestinoPermiso::Host(7),
-            DestinoPermiso::Grupo(3),
-            DestinoPermiso::Etiqueta("staging".into()),
-            DestinoPermiso::Host(99),
+        lectura.modos[0].destinos = vec![
+            DestinoModo::Host(7),
+            DestinoModo::Grupo(3),
+            DestinoModo::Etiqueta("staging".into()),
+            DestinoModo::Host(99),
         ];
         let vista = armar(&lectura, None, None, AHORA);
         let texto = texto(&vista, 0);
@@ -1664,14 +2002,20 @@ mod pruebas {
             "{texto}"
         );
         assert!(texto.contains("sin destinos"), "{texto}");
-        let tipos: Vec<&str> = vista.permisos[0].destinos.iter().map(|d| d.tipo).collect();
+        assert!(texto.contains("todos los hosts"), "{texto}");
+        assert!(
+            texto.contains("con aprobación"),
+            "el modo para la persona: {texto}"
+        );
+        let tipos: Vec<&str> = vista.modos[0].destinos.iter().map(|d| d.tipo).collect();
         assert_eq!(tipos, ["host", "grupo", "etiqueta", "host"]);
-    }
-
-    #[test]
-    fn un_ahora_que_no_se_entiende_no_deja_ningun_permiso_vigente() {
-        let vista = armar(&lectura(), None, None, "ayer por la tarde");
-        assert!(vista.permisos.is_empty());
+        assert_eq!(
+            vista.modos[2].destinos,
+            [FilaDestino {
+                tipo: "todos",
+                nombre: None
+            }]
+        );
     }
 
     /// Comprueba que `claves` aparecen en `bruto` en ese orden a partir de
@@ -1689,40 +2033,74 @@ mod pruebas {
 
     #[test]
     fn el_json_lleva_los_campos_de_siempre_en_su_orden() {
-        let lista = [peticion(
+        let mut del_servidor = servidor(vec![peticion(
             1 << 50,
             EstadoPeticion::Pendiente,
             "systemctl restart nginx",
-        )];
-        let vista = armar(&lectura(), Some(&lista), None, AHORA);
+        )]);
+        del_servidor.libres = vec![InfoLibreHost {
+            modo_id: 20,
+            host_id: 7,
+            host: "web-01".into(),
+            hasta_epoca: 1_796_560_000,
+            estado: EstadoLibre::Abierta,
+            preparado: true,
+            aviso_fin: false,
+            bloqueo: None,
+            sudo: SudoLibre::Permitido,
+            avisos: Vec::new(),
+            recuentos: Default::default(),
+            agentes: vec!["claude-code".into()],
+        }];
+        let vista = armar(&lectura(), Some(&del_servidor), None, AHORA);
         let bruto = json(&vista);
         assert!(bruto.ends_with("}\n"), "{bruto}");
         let valor: serde_json::Value = serde_json::from_str(&bruto).expect("JSON válido");
-        orden_de_claves(&bruto, "{", &["agentes", "permisos", "peticiones"]);
         orden_de_claves(
             &bruto,
-            "\"agentes\"",
+            "{",
+            &["clave", "modos", "libres", "conectados", "peticiones"],
+        );
+        orden_de_claves(
+            &bruto,
+            "\"clave\"",
             &[
-                "nombre",
-                "nota",
                 "prefijo",
-                "estado",
+                "ruta",
+                "fichero",
+                "motivo",
                 "creada_en",
-                "retirada_en",
+                "cambiada_en",
             ],
         );
         orden_de_claves(
             &bruto,
-            "\"permisos\"",
+            "\"modos\"",
             &[
-                "agente",
-                "nivel",
+                "id",
+                "modo",
                 "destinos",
                 "tipo",
                 "nombre",
-                "sensibles",
                 "caduca_en",
                 "falta_seg",
+            ],
+        );
+        orden_de_claves(
+            &bruto,
+            "\"libres\"",
+            &["modo_id", "host", "hasta", "estado", "sudo"],
+        );
+        orden_de_claves(
+            &bruto,
+            "\"conectados\"",
+            &[
+                "nombre",
+                "cliente",
+                "pid",
+                "desde",
+                "ultima_llamada",
+                "peticiones_vivas",
             ],
         );
         orden_de_claves(
@@ -1733,48 +2111,60 @@ mod pruebas {
                 "agente",
                 "host",
                 "herramienta",
-                "nivel",
+                "modo",
                 "estado",
                 "resumen",
                 "creada_en",
                 "caduca_en",
                 "delibera",
                 "sudo",
+                "libre",
+                "sudo_libre",
             ],
         );
         // Ni más ni menos campos de los documentados.
-        assert_eq!(valor.as_object().unwrap().len(), 3);
-        assert_eq!(valor["agentes"][0].as_object().unwrap().len(), 6);
-        assert_eq!(valor["permisos"][0].as_object().unwrap().len(), 6);
+        assert_eq!(valor.as_object().unwrap().len(), 5);
+        assert_eq!(valor["clave"].as_object().unwrap().len(), 6);
+        assert_eq!(valor["modos"][0].as_object().unwrap().len(), 5);
         assert_eq!(
-            valor["permisos"][0]["destinos"][0]
-                .as_object()
-                .unwrap()
-                .len(),
+            valor["modos"][0]["destinos"][0].as_object().unwrap().len(),
             2
         );
-        assert_eq!(valor["peticiones"][0].as_object().unwrap().len(), 11);
+        assert_eq!(valor["libres"][0].as_object().unwrap().len(), 5);
+        assert_eq!(valor["conectados"][0].as_object().unwrap().len(), 6);
+        assert_eq!(valor["peticiones"][0].as_object().unwrap().len(), 13);
         assert_eq!(valor["peticiones"][0]["estado"], "pendiente");
         assert_eq!(valor["peticiones"][0]["sudo"], "con_clave");
+        assert_eq!(valor["peticiones"][0]["modo"], "con_aprobacion");
         assert_eq!(valor["peticiones"][0]["id"], 1u64 << 50);
-        assert_eq!(
-            valor["agentes"][0]["creada_en"],
-            epoca("2026-12-01T10:15:00+00:00").unwrap()
-        );
+        assert_eq!(valor["conectados"][0]["nombre"], "claude-code");
+        assert_eq!(valor["conectados"][0]["cliente"], "mcp");
+        assert_eq!(valor["libres"][0]["sudo"], "permitido");
+        assert_eq!(valor["modos"][2]["destinos"][0]["tipo"], "todos");
+        assert!(valor["modos"][2]["destinos"][0]["nombre"].is_null());
     }
 
     #[test]
-    fn sin_peticiones_conocidas_sale_null_y_nunca_una_lista_vacia() {
+    fn sin_servidor_lo_suyo_sale_null_y_nunca_una_lista_vacia() {
         let vista = armar(&lectura(), None, Some(SIN_SERVIDOR), AHORA);
         let valor: serde_json::Value = serde_json::from_str(&json(&vista)).unwrap();
-        assert!(valor["peticiones"].is_null());
+        for campo in ["libres", "conectados", "peticiones"] {
+            assert!(valor[campo].is_null(), "{campo}");
+        }
         assert!(
-            !json(&vista).contains("motivo"),
+            !json(&vista).contains("motivo_sin"),
             "el motivo no se serializa"
         );
-        let vacia = armar(&lectura(), Some(&[]), None, AHORA);
+        let vacio = DelServidor::default();
+        let vacia = armar(&lectura(), Some(&vacio), None, AHORA);
         let valor: serde_json::Value = serde_json::from_str(&json(&vacia)).unwrap();
         assert_eq!(valor["peticiones"], serde_json::json!([]));
+        assert_eq!(valor["libres"], serde_json::json!([]));
+        // Sin `AgentesConectados` a tiempo, los conectados quedan sin comprobar.
+        assert!(valor["conectados"].is_null());
+        let salida = texto(&vacia, 0);
+        assert!(salida.contains("Conectados: sin comprobar"), "{salida}");
+        assert!(salida.contains("sin vías libres abiertas"), "{salida}");
     }
 
     #[test]
@@ -1787,7 +2177,9 @@ mod pruebas {
         hostil.agente = "cla\u{7}ude".into();
         hostil.host = "web\u{0}-01".into();
         hostil.herramienta = "e".repeat(10_000);
-        let vista = armar(&lectura(), Some(&[hostil]), None, AHORA);
+        let mut del_servidor = servidor(vec![hostil]);
+        del_servidor.conectados = Some(vec![conectado(1, "ma\u{1b}]52;c;eA==\u{7}lo", 1)]);
+        let vista = armar(&lectura(), Some(&del_servidor), None, AHORA);
         let todo = format!("{}{}", json(&vista), texto(&vista, 0));
         for malo in ['\u{1b}', '\u{7}', '\u{0}', '\u{202E}'] {
             assert!(!todo.contains(malo), "salió {malo:?}: {todo:?}");
@@ -1798,12 +2190,37 @@ mod pruebas {
     }
 
     #[test]
-    fn nunca_salen_mas_peticiones_que_el_tope() {
-        let lista: Vec<InfoPeticionAgente> = (0..TOPE_PETICIONES as u64 + 50)
+    fn nunca_salen_mas_filas_que_el_tope() {
+        let lista: Vec<InfoPeticionAgente> = (0..TOPE_FILAS as u64 + 50)
             .map(|n| peticion((1 << 50) + n, EstadoPeticion::Pendiente, "x"))
             .collect();
-        let vista = armar(&lectura(), Some(&lista), None, AHORA);
-        assert_eq!(vista.peticiones.unwrap().len(), TOPE_PETICIONES);
+        let mut del_servidor = servidor(lista);
+        del_servidor.conectados = Some(
+            (0..TOPE_FILAS as u32 + 5)
+                .map(|n| conectado(n, "a", i64::from(n)))
+                .collect(),
+        );
+        let vista = armar(&lectura(), Some(&del_servidor), None, AHORA);
+        assert_eq!(vista.peticiones.unwrap().len(), TOPE_FILAS);
+        assert_eq!(vista.conectados.unwrap().len(), TOPE_FILAS);
+    }
+
+    #[test]
+    fn los_conectados_salen_por_antiguedad() {
+        let mut del_servidor = servidor(Vec::new());
+        del_servidor.conectados = Some(vec![
+            conectado(3, "nuevo", 300),
+            conectado(1, "viejo", 100),
+            conectado(2, "medio", 200),
+        ]);
+        let vista = armar(&lectura(), Some(&del_servidor), None, AHORA);
+        let nombres: Vec<String> = vista
+            .conectados
+            .unwrap()
+            .into_iter()
+            .map(|fila| fila.nombre)
+            .collect();
+        assert_eq!(nombres, ["viejo", "medio", "nuevo"]);
     }
 
     #[test]
@@ -1820,28 +2237,35 @@ mod pruebas {
 
     #[test]
     fn la_tabla_de_texto_no_lleva_colores_ni_escapes() {
-        let lista = [
+        let mut libre = peticion((1 << 50) + 2, EstadoPeticion::Pendiente, "apt install");
+        libre.libre = true;
+        libre.sudo_libre = true;
+        libre.delibera = false;
+        let lista = vec![
             peticion(
                 1 << 50,
                 EstadoPeticion::Pendiente,
                 "systemctl restart nginx",
             ),
             peticion((1 << 50) + 1, EstadoPeticion::EnCurso, &"larga ".repeat(40)),
+            libre,
         ];
-        let vista = armar(&lectura(), Some(&lista), None, AHORA);
+        let vista = armar(&lectura(), Some(&servidor(lista)), None, AHORA);
         let salida = texto(&vista, 1_796_558_100);
         assert!(!salida.contains('\u{1b}'), "{salida:?}");
-        assert!(
-            salida.contains("Agentes: 2 (1 activo, 1 retirado)"),
-            "{salida}"
-        );
-        assert!(salida.contains("Permisos vigentes: 2"), "{salida}");
+        assert!(salida.contains("Modos vigentes: 3"), "{salida}");
         assert!(salida.contains("en 7 h 59 min"), "{salida}");
+        assert!(salida.contains("Conectados: 1"), "{salida}");
+        assert!(salida.contains("claude-code"), "{salida}");
         assert!(
-            salida.contains("Peticiones: 2 (1 pendiente, 1 en curso)"),
+            salida.contains("Peticiones: 3 (2 pendientes, 1 en curso)"),
             "{salida}"
         );
         assert!(salida.contains("deliberación + sudo con clave"), "{salida}");
+        assert!(
+            salida.contains("libre + sudo con clave + permiso de sudo"),
+            "{salida}"
+        );
         assert!(salida.contains("en 8 min"), "faltan 500 s: {salida}");
         // El resumen largo se recorta con puntos suspensivos.
         assert!(salida.contains('…'), "{salida}");
@@ -1851,105 +2275,128 @@ mod pruebas {
     #[test]
     fn sin_nada_la_salida_dice_que_hacer() {
         let vacia = LecturaAlmacen {
-            fichas: vec![],
+            clave: None,
+            ruta_clave: "/x/agentes.clave".into(),
+            fichero: EstadoFichero::Falta,
+            modos: vec![],
             hosts: vec![],
             grupos: vec![],
         };
         let vista = armar(&vacia, None, Some(SIN_SERVIDOR), AHORA);
         let salida = texto(&vista, 0);
-        assert!(
-            salida.contains("sin agentes: crea uno desde la TUI"),
-            "{salida}"
-        );
-        assert!(salida.contains("sin permisos vigentes"), "{salida}");
+        assert!(salida.contains("sin clave de agentes"), "{salida}");
+        assert!(salida.contains("sin modos vigentes"), "{salida}");
+        assert!(salida.contains("Vías libres: sin comprobar"), "{salida}");
         assert!(salida.contains(SIN_SERVIDOR), "{salida}");
-        let con_servidor = armar(&vacia, Some(&[]), None, AHORA);
-        assert!(texto(&con_servidor, 0).contains("sin peticiones"));
+        let vacio = DelServidor {
+            conectados: Some(Vec::new()),
+            ..DelServidor::default()
+        };
+        let con_servidor = armar(&vacia, Some(&vacio), None, AHORA);
+        let salida = texto(&con_servidor, 0);
+        assert!(salida.contains("sin peticiones"), "{salida}");
+        assert!(salida.contains("ningún agente conectado"), "{salida}");
+    }
+
+    fn corte(pendientes: u32, en_curso: u32) -> ResultadoCorte {
+        Contestacion::Hecho(CorteServidor {
+            pendientes,
+            en_curso,
+            libres: 0,
+        })
+    }
+
+    fn quitados(modos: usize, libres: usize) -> ModosQuitados {
+        Ok(CorteModos { modos, libres })
     }
 
     #[test]
     fn el_texto_del_corte_cuenta_lo_que_se_hizo() {
-        let ok = Ok(3);
+        // El del informe (§5.5).
         assert_eq!(
-            texto_del_corte(&ok, &Contestacion::Hecho((2, 1))),
-            "Cortado: 3 permisos, 2 pendientes, 1 en curso"
+            texto_del_corte(&quitados(2, 1), &corte(1, 1)),
+            "Cortado: 2 modos (1 vía libre), 1 pendiente, 1 en curso"
         );
         assert_eq!(
-            texto_del_corte(&Ok(1), &Contestacion::Hecho((1, 0))),
-            "Cortado: 1 permiso, 1 pendiente, 0 en curso"
+            texto_del_corte(&quitados(3, 2), &corte(2, 0)),
+            "Cortado: 3 modos (2 vías libres), 2 pendientes, 0 en curso"
         );
         assert_eq!(
-            texto_del_corte(&Ok(0), &Contestacion::SinServidor),
-            "Cortado: 0 permisos"
+            texto_del_corte(&quitados(1, 0), &corte(1, 0)),
+            "Cortado: 1 modo, 1 pendiente, 0 en curso"
         );
         assert_eq!(
-            texto_del_corte(&ok, &Contestacion::NoContesta("x".into())),
-            "Cortado: 3 permisos"
-        );
-        // Con los permisos sin retirar, lo primero es lo que falló (como `X`
-        // en la vista): nunca «Cortado: 0 permisos», que se leería como «no
-        // había ninguno vigentes».
-        assert_eq!(
-            texto_del_corte(&Err("ocupada".into()), &Contestacion::Hecho((1, 1))),
-            "NO se retiraron los permisos: ocupada · cortado en el servidor: 1 pendiente, 1 en curso"
+            texto_del_corte(&quitados(0, 0), &Contestacion::SinServidor),
+            "Cortado: 0 modos"
         );
         assert_eq!(
-            texto_del_corte(&Err("disco lleno".into()), &Contestacion::Hecho((2, 1))),
-            "NO se retiraron los permisos: disco lleno · cortado en el servidor: 2 pendientes, 1 en curso"
+            texto_del_corte(&quitados(3, 0), &Contestacion::NoContesta("x".into())),
+            "Cortado: 3 modos"
+        );
+        // Con los modos sin quitar, lo primero es lo que falló (como `X` en la
+        // vista): nunca «Cortado: 0 modos», que se leería como «no había
+        // ninguno vigente».
+        assert_eq!(
+            texto_del_corte(&Err("ocupada".into()), &corte(1, 1)),
+            "NO se quitaron los modos: ocupada · cortado en el servidor: 1 pendiente, 1 en curso"
         );
         assert_eq!(
             texto_del_corte(&Err("ocupada".into()), &Contestacion::SinServidor),
-            "NO se retiraron los permisos: ocupada"
+            "NO se quitaron los modos: ocupada"
         );
         assert_eq!(
             texto_del_corte(
                 &Err("ocupada".into()),
                 &Contestacion::NoContesta("x".into())
             ),
-            "NO se retiraron los permisos: ocupada"
+            "NO se quitaron los modos: ocupada"
         );
     }
 
     #[test]
     fn los_avisos_del_corte_dicen_lo_que_no_se_hizo() {
-        assert!(avisos_del_corte(&Ok(2), &Contestacion::Hecho((0, 0))).is_empty());
-        let sin = avisos_del_corte(&Ok(2), &Contestacion::SinServidor);
+        assert!(avisos_del_corte(&quitados(2, 0), &corte(0, 0)).is_empty());
+        let sin = avisos_del_corte(&quitados(2, 0), &Contestacion::SinServidor);
         assert_eq!(sin.len(), 1);
         assert!(sin[0].contains("no está arrancado"), "{sin:?}");
-        let mudo = avisos_del_corte(&Ok(2), &Contestacion::NoContesta("no contestó".into()));
+        let mudo = avisos_del_corte(
+            &quitados(2, 0),
+            &Contestacion::NoContesta("no contestó".into()),
+        );
         assert!(
             mudo[0].contains("no se pudo cortar en el servidor"),
             "{mudo:?}"
         );
         assert!(mudo[0].contains("magi servidor parar"), "{mudo:?}");
         let fallo = avisos_del_corte(&Err("ocupada".into()), &Contestacion::SinServidor);
-        assert!(fallo[0].contains("no se pudieron retirar los permisos: ocupada"));
+        assert!(fallo[0].contains("no se pudieron quitar los modos: ocupada"));
     }
 
     #[test]
     fn el_registro_lleva_el_recuento_y_el_resultado() {
-        let (detalle, resultado) = detalle_del_registro(&Ok(3), &Contestacion::Hecho((2, 1)));
+        let (detalle, resultado) = detalle_del_registro(&quitados(3, 1), &corte(2, 1));
         assert_eq!(
             detalle,
-            "3 permisos retirados · 2 pendientes y 1 en curso cortadas"
+            "3 modos (1 vía libre) quitados · 2 pendientes y 1 en curso cortadas"
         );
         assert_eq!(resultado, ResultadoRegistro::Ok);
-        let (detalle, resultado) = detalle_del_registro(&Ok(0), &Contestacion::SinServidor);
+        let (detalle, resultado) =
+            detalle_del_registro(&quitados(0, 0), &Contestacion::SinServidor);
+        assert_eq!(detalle, "0 modos quitados · sin conexión con el servidor");
         assert_eq!(
-            detalle,
-            "0 permisos retirados · sin conexión con el servidor"
+            detalle_del_registro(&quitados(1, 1), &corte(0, 0)).0,
+            "1 modo (1 vía libre) quitado · 0 pendientes y 0 en curso cortadas"
         );
         assert_eq!(resultado, ResultadoRegistro::Ok);
         let (detalle, resultado) = detalle_del_registro(
-            &Ok(2),
+            &quitados(2, 0),
             &Contestacion::NoContesta("no contestó\u{1b}[2J".into()),
         );
-        assert!(detalle.starts_with("2 permisos retirados · el servidor no pudo cortar"));
+        assert!(detalle.starts_with("2 modos quitados · el servidor no pudo cortar"));
         assert!(!detalle.contains('\u{1b}'), "{detalle:?}");
         assert_eq!(resultado, ResultadoRegistro::Error);
-        let (detalle, resultado) =
-            detalle_del_registro(&Err("ocupada".into()), &Contestacion::Hecho((1, 0)));
-        assert!(detalle.starts_with("no se pudieron retirar los permisos: ocupada"));
+        let (detalle, resultado) = detalle_del_registro(&Err("ocupada".into()), &corte(1, 0));
+        assert!(detalle.starts_with("no se pudieron quitar los modos: ocupada"));
         assert_eq!(resultado, ResultadoRegistro::Error);
     }
 
@@ -1966,14 +2413,15 @@ mod pruebas {
 
     #[test]
     fn recortar_respeta_el_ancho() {
-        assert_eq!(recortar("abc", 3), "abc");
-        assert_eq!(recortar("abcdef", 4), "abc…");
-        assert_eq!(recortar("ñandú largo", 5).chars().count(), 5);
+        assert_eq!(recortar("abc", 5), "abc");
+        assert_eq!(recortar("abcdef", 5), "abcd…");
+        assert_eq!(recortar("ñandúes", 4).chars().count(), 4);
     }
 
     // ------------------------------------------------------------- config
 
-    #[derive(clap::Parser)]
+    /// Las subórdenes como las entiende `magi agentes`.
+    #[derive(clap::Parser, Debug)]
     struct Analizador {
         #[command(subcommand)]
         orden: OrdenAgentes,
@@ -1998,17 +2446,25 @@ mod pruebas {
     }
 
     #[test]
-    fn config_se_analiza_con_su_destino_su_nombre_y_el_si() {
-        let (generica, argumentos) = config_de(&["config", "claude", "web-01"]);
+    fn config_se_analiza_con_su_destino_su_nombre_y_sus_opciones() {
+        let (generica, argumentos) = config_de(&["config", "claude"]);
         assert!(!generica);
-        assert_eq!(argumentos.nombre, "web-01");
-        assert!(!argumentos.si);
-        let (generica, argumentos) = config_de(&["config", "generica", "otro", "--si"]);
+        assert_eq!(argumentos.nombre, None);
+        assert!(!argumentos.rehacer && !argumentos.si);
+        let (generica, argumentos) = config_de(&[
+            "config",
+            "generica",
+            "--nombre",
+            "otro",
+            "--rehacer",
+            "--si",
+        ]);
         assert!(generica);
-        assert_eq!((argumentos.nombre.as_str(), argumentos.si), ("otro", true));
-        // `--si` también antes del nombre.
-        let (_, argumentos) = config_de(&["config", "claude", "--si", "otro"]);
-        assert_eq!((argumentos.nombre.as_str(), argumentos.si), ("otro", true));
+        assert_eq!(argumentos.nombre.as_deref(), Some("otro"));
+        assert!(argumentos.rehacer && argumentos.si);
+        // Las opciones, en cualquier orden.
+        let (_, argumentos) = config_de(&["config", "claude", "--si", "--rehacer"]);
+        assert!(argumentos.rehacer && argumentos.si);
         // `cortar` sigue siendo `cortar`.
         assert_eq!(analizar(&["cortar"]).unwrap(), OrdenAgentes::Cortar);
     }
@@ -2017,12 +2473,13 @@ mod pruebas {
     fn config_rechaza_lo_que_le_falta_o_le_sobra() {
         for mala in [
             &["config"][..],
-            &["config", "claude"],
-            &["config", "generica"],
-            &["config", "otra", "x"],
-            &["config", "claude", "a", "b"],
-            &["config", "claude", "x", "--yes"],
-            &["config", "claude", "x", "--si=1"],
+            &["config", "otra"],
+            &["config", "claude", "claude"],
+            &["config", "claude", "--nombre"],
+            &["config", "claude", "--yes"],
+            &["config", "claude", "--rehacer=1"],
+            // `--si` sin `--rehacer` no hace nada: mejor decirlo.
+            &["config", "claude", "--si"],
         ] {
             assert!(analizar(mala).is_err(), "{mala:?} no debería entenderse");
         }
@@ -2031,8 +2488,8 @@ mod pruebas {
     #[test]
     fn la_ayuda_de_config_esta_en_castellano_y_dice_lo_importante() {
         use clap::CommandFactory as _;
-        let mut orden = Analizador::command();
-        let ayuda = |orden: &mut clap::Command, camino: &[&str]| {
+        let orden = Analizador::command();
+        let ayuda = |camino: &[&str]| {
             let mut actual = orden.clone();
             for nombre in camino {
                 actual = actual
@@ -2042,25 +2499,35 @@ mod pruebas {
             }
             actual.render_long_help().to_string()
         };
-        let config = ayuda(&mut orden, &["config"]);
+        let config = ayuda(&["config"]);
         for debe in [
-            "Rehace la clave",
-            "la anterior deja de valer",
-            "--si",
-            "agente_clave_cambiada",
+            "crea la",
+            "agentes.clave",
+            "--rehacer",
+            "deja de valer",
+            "clave_agentes_creada",
+            "clave_agentes_cambiada",
             "Códigos de salida",
             "claude",
             "generica",
         ] {
             assert!(config.contains(debe), "falta «{debe}» en:\n{config}");
         }
-        let claude = ayuda(&mut orden, &["config", "claude"]);
-        assert!(claude.contains("claude mcp add"), "{claude}");
-        assert!(claude.contains("NOMBRE"), "{claude}");
-        assert!(claude.contains("No preguntar"), "{claude}");
-        let generica = ayuda(&mut orden, &["config", "generica"]);
+        let claude = ayuda(&["config", "claude"]);
+        for debe in [
+            "claude mcp add",
+            "MAGI_AGENTE_NOMBRE",
+            "--nombre",
+            "--rehacer",
+            "No preguntar",
+        ] {
+            assert!(claude.contains(debe), "falta «{debe}» en:\n{claude}");
+        }
+        let generica = ayuda(&["config", "generica"]);
         assert!(generica.contains("mcpServers"), "{generica}");
         assert!(generica.contains("salida de errores"), "{generica}");
+        let cortar = ayuda(&["cortar"]);
+        assert!(cortar.contains("vía libre"), "{cortar}");
     }
 
     #[test]
@@ -2090,14 +2557,6 @@ mod pruebas {
         ] {
             assert!(!es_afirmativa(no), "{no:?}");
         }
-    }
-
-    #[test]
-    fn un_nombre_hostil_sale_saneado_y_corto_en_los_mensajes() {
-        let visible = nombre_para_mensaje("a\u{1b}[2J\u{202E}b\n");
-        assert!(!visible.contains('\u{1b}') && !visible.contains('\u{202E}'));
-        assert!(!visible.contains('\n'));
-        assert_eq!(nombre_para_mensaje(&"x".repeat(5000)).chars().count(), 40);
     }
 
     /// Una consola de pruebas: responde con lo que se le da y apunta lo que se
@@ -2134,16 +2593,15 @@ mod pruebas {
                 .unwrap_or(Err(ErrorEntrada::Cancelada))
         }
         fn decir(&mut self, _: &str) {
-            panic!("config no usa `decir`: la clave solo sale por la salida estándar");
+            panic!("config no usa `decir`: el bloque solo sale por la salida estándar");
         }
         fn avisar(&mut self, texto: &str) {
             self.avisos.push(texto.to_string());
         }
     }
 
-    /// Un entorno aislado con la ficha `claude` sembrada. Devuelve la clave
-    /// sembrada.
-    fn montar() -> (tempfile::TempDir, Rutas, String) {
+    /// Un entorno aislado, sin base de datos ni clave.
+    fn montar() -> (tempfile::TempDir, Rutas) {
         let temporal = tempfile::tempdir().unwrap();
         let raiz = temporal.path();
         let rutas = Rutas {
@@ -2153,142 +2611,366 @@ mod pruebas {
             hogar: raiz.join("hogar"),
             runtime: raiz.join("run").join("magi"),
         };
+        (temporal, rutas)
+    }
+
+    /// La clave que tiene MAGI (su huella) y lo que hay en `agentes.clave`.
+    fn clave_de(rutas: &Rutas) -> (Option<String>, Option<String>) {
+        let hash = crate::almacen::abrir(&rutas.base_datos())
+            .ok()
+            .and_then(|almacen| almacen.clave_agentes().ok().flatten())
+            .map(|clave| clave.clave_hash);
+        let fichero = clave::leer(&clave::ruta(rutas))
+            .ok()
+            .map(|secreto| secreto.como_str().to_string());
+        (hash, fichero)
+    }
+
+    fn tipos_del_registro(rutas: &Rutas) -> Vec<(String, String)> {
         let almacen = crate::almacen::abrir(&rutas.base_datos()).unwrap();
-        let sembrada = claves::generar().unwrap();
-        almacen
-            .crear_agente("claude", "", &sembrada.hash, &sembrada.prefijo)
+        let mut sentencia = almacen
+            .conexion()
+            .prepare(
+                "SELECT tipo, detalle FROM REGISTRO WHERE tipo LIKE 'clave_agentes%' ORDER BY id",
+            )
             .unwrap();
-        almacen.cerrar().unwrap();
-        (temporal, rutas, sembrada.hash.clone())
+        let filas = sentencia
+            .query_map([], |fila| Ok((fila.get(0)?, fila.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        filas
     }
 
-    fn hash_guardado(rutas: &Rutas) -> String {
-        let almacen = crate::almacen::abrir(&rutas.base_datos()).unwrap();
-        let hash = almacen
-            .agente_por_nombre("claude")
-            .unwrap()
-            .unwrap()
-            .clave_hash;
-        almacen.cerrar().unwrap();
-        hash
-    }
-
-    fn orden_claude(si: bool) -> ParaConfig {
+    fn orden(rehacer: bool, si: bool, nombre: Option<&str>) -> ParaConfig {
         ParaConfig::Claude(ArgumentosConfig {
-            nombre: "claude".into(),
+            nombre: nombre.map(str::to_string),
+            rehacer,
             si,
         })
     }
 
+    fn linux() -> EntornoConfig {
+        EntornoConfig::vacio(config_claude::Plataforma::Linux)
+    }
+
+    fn sin_lector(_: &std::path::Path) -> Result<Secreto, MotivoSinClave> {
+        panic!("en Linux el bloque no lee la clave")
+    }
+
     #[test]
-    fn config_con_si_rehace_la_clave_y_solo_la_da_por_la_salida() {
-        let (_temporal, rutas, hash_viejo) = montar();
+    fn config_sin_clave_la_crea_y_da_el_bloque_sin_ella() {
+        let (_temporal, rutas) = montar();
         let mut consola = ConsolaDePrueba::nueva(false, vec![]);
         let mut salida = Vec::new();
         let codigo = config_con(
             &rutas,
-            &orden_claude(true),
-            &EntornoConfig::vacio(config_claude::Plataforma::Linux),
+            &orden(false, false, None),
+            &linux(),
             &mut consola,
             &mut salida,
-            &claves::generar,
+            claves::generar,
+            &sin_lector,
         );
         assert_eq!(codigo, 0, "{:?}", consola.avisos);
+        let (hash, fichero) = clave_de(&rutas);
+        let fichero = fichero.expect("agentes.clave escrito");
+        assert_eq!(hash.as_deref(), Some(claves::hash_de(&fichero).as_str()));
         let bloque = String::from_utf8(salida).unwrap();
-        let clave_nueva = bloque
-            .split(['=', ' ', '\n'])
-            .find(|trozo| claves::tiene_formato(trozo))
-            .expect("la clave nueva sale en el bloque")
-            .to_string();
-        assert_eq!(hash_guardado(&rutas), claves::hash_de(&clave_nueva));
-        assert_ne!(hash_guardado(&rutas), hash_viejo);
-        assert!(consola.preguntas.is_empty(), "con --si no se pregunta");
+        assert!(
+            !bloque.contains(&fichero),
+            "en Linux no va la clave: {bloque}"
+        );
+        assert!(
+            bloque.contains("--env MAGI_AGENTE_NOMBRE=claude "),
+            "{bloque}"
+        );
+        assert!(consola.preguntas.is_empty(), "crear no pregunta");
         let avisos = consola.avisos.join("\n");
-        assert!(!avisos.contains(&clave_nueva), "{avisos}");
-        assert!(avisos.contains("rehecha"), "{avisos}");
+        assert!(!avisos.contains(&fichero), "{avisos}");
+        assert!(avisos.contains("Clave de agentes creada"), "{avisos}");
+        let registro = tipos_del_registro(&rutas);
+        assert_eq!(registro.len(), 1, "{registro:?}");
+        assert_eq!(registro[0].0, crate::registro::CLAVE_AGENTES_CREADA);
+        assert_eq!(registro[0].1, format!("prefijo {}", &fichero[..12]));
+        // El fichero, 600.
+        use std::os::unix::fs::PermissionsExt as _;
+        let modo = std::fs::metadata(clave::ruta(&rutas))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(modo & 0o777, 0o600);
     }
 
     #[test]
-    fn config_con_pregunta_y_solo_una_s_o_un_si_siguen_adelante() {
+    fn config_con_clave_no_la_rehace_ni_anota_nada() {
+        let (_temporal, rutas) = montar();
+        let mut consola = ConsolaDePrueba::nueva(false, vec![]);
+        let primera = config_con(
+            &rutas,
+            &orden(false, false, Some("Claude Code")),
+            &linux(),
+            &mut consola,
+            &mut Vec::new(),
+            claves::generar,
+            &sin_lector,
+        );
+        assert_eq!(primera, 0);
+        let antes = clave_de(&rutas);
+        let mut consola = ConsolaDePrueba::nueva(false, vec![]);
+        let mut salida = Vec::new();
+        let segunda = config_con(
+            &rutas,
+            &ParaConfig::Generica(ArgumentosConfig {
+                nombre: None,
+                rehacer: false,
+                si: false,
+            }),
+            &linux(),
+            &mut consola,
+            &mut salida,
+            claves::generar,
+            &sin_lector,
+        );
+        assert_eq!(segunda, 0, "{:?}", consola.avisos);
+        assert_eq!(clave_de(&rutas), antes, "no se rehace sin --rehacer");
+        assert_eq!(tipos_del_registro(&rutas).len(), 1, "solo la creación");
+        let bloque = String::from_utf8(salida).unwrap();
+        let valor: serde_json::Value = serde_json::from_str(&bloque).unwrap();
+        assert_eq!(
+            valor["mcpServers"]["magi"]["env"]["MAGI_AGENTE_NOMBRE"],
+            "agente"
+        );
+        assert!(!consola
+            .avisos
+            .iter()
+            .any(|aviso| aviso.contains("Clave de agentes")));
+        // Los consejos del genérico, por la salida de errores.
+        assert!(consola.avisos.join("\n").contains("magi agente comprobar"));
+    }
+
+    #[test]
+    fn config_con_rehacer_y_si_cambia_la_clave_y_lo_anota() {
+        let (_temporal, rutas) = montar();
+        let mut consola = ConsolaDePrueba::nueva(false, vec![]);
+        assert_eq!(
+            config_con(
+                &rutas,
+                &orden(false, false, None),
+                &linux(),
+                &mut consola,
+                &mut Vec::new(),
+                claves::generar,
+                &sin_lector,
+            ),
+            0
+        );
+        let (hash_viejo, _) = clave_de(&rutas);
+        let mut consola = ConsolaDePrueba::nueva(false, vec![]);
+        let codigo = config_con(
+            &rutas,
+            &orden(true, true, None),
+            &linux(),
+            &mut consola,
+            &mut Vec::new(),
+            claves::generar,
+            &sin_lector,
+        );
+        assert_eq!(codigo, 0, "{:?}", consola.avisos);
+        assert!(consola.preguntas.is_empty(), "con --si no se pregunta");
+        let (hash, fichero) = clave_de(&rutas);
+        assert_ne!(hash, hash_viejo);
+        assert_eq!(
+            hash.as_deref(),
+            Some(claves::hash_de(&fichero.clone().unwrap()).as_str())
+        );
+        let registro = tipos_del_registro(&rutas);
+        assert_eq!(registro.len(), 2, "{registro:?}");
+        assert_eq!(registro[1].0, crate::registro::CLAVE_AGENTES_CAMBIADA);
+        assert!(consola.avisos.join("\n").contains("rehecha"));
+    }
+
+    #[test]
+    fn config_con_rehacer_pregunta_y_solo_una_s_o_un_si_siguen_adelante() {
         for (respuesta, sigue) in [
             (Ok("s\n".to_string()), true),
             (Ok("SI\n".to_string()), true),
             (Ok("\n".to_string()), false),
             (Ok("n\n".to_string()), false),
-            (Ok("no\n".to_string()), false),
             (Ok("quizá\n".to_string()), false),
             (Err(ErrorEntrada::Cancelada), false),
             (Err(ErrorEntrada::Terminal("roto".into())), false),
         ] {
-            let (_temporal, rutas, hash_viejo) = montar();
+            let (_temporal, rutas) = montar();
+            let mut consola = ConsolaDePrueba::nueva(false, vec![]);
+            config_con(
+                &rutas,
+                &orden(false, false, None),
+                &linux(),
+                &mut consola,
+                &mut Vec::new(),
+                claves::generar,
+                &sin_lector,
+            );
+            let antes = clave_de(&rutas);
             let mut consola = ConsolaDePrueba::nueva(true, vec![respuesta.clone()]);
             let mut salida = Vec::new();
             let codigo = config_con(
                 &rutas,
-                &orden_claude(false),
-                &EntornoConfig::vacio(config_claude::Plataforma::Linux),
+                &orden(true, false, None),
+                &linux(),
                 &mut consola,
                 &mut salida,
-                &claves::generar,
+                claves::generar,
+                &sin_lector,
             );
             assert_eq!(consola.preguntas.len(), 1, "{respuesta:?}");
             assert!(
-                consola.preguntas[0].contains("«claude»")
-                    && consola.preguntas[0].contains("[s/N]")
-                    && consola.preguntas[0].contains("deja de valer"),
+                consola.preguntas[0].contains("[s/N]")
+                    && consola.preguntas[0].contains("deja de valer")
+                    && consola.preguntas[0].contains("todos los agentes"),
                 "{:?}",
                 consola.preguntas
             );
             if sigue {
                 assert_eq!(codigo, 0, "{respuesta:?}");
-                assert_ne!(hash_guardado(&rutas), hash_viejo);
+                assert_ne!(clave_de(&rutas), antes);
                 assert!(!salida.is_empty());
             } else {
                 assert_eq!(codigo, 1, "{respuesta:?}");
-                assert_eq!(hash_guardado(&rutas), hash_viejo, "{respuesta:?}");
-                assert!(salida.is_empty(), "sin clave nueva no sale ningún bloque");
+                assert_eq!(clave_de(&rutas), antes, "{respuesta:?}");
+                assert!(salida.is_empty(), "sin confirmar no sale ningún bloque");
             }
         }
     }
 
     #[test]
-    fn config_con_sin_terminal_y_sin_si_no_pregunta_ni_cambia_nada() {
-        let (_temporal, rutas, hash_viejo) = montar();
+    fn config_con_rehacer_sin_terminal_y_sin_si_no_pregunta_ni_crea_nada() {
+        let (_temporal, rutas) = montar();
         let mut consola = ConsolaDePrueba::nueva(false, vec![Ok("s\n".into())]);
         let mut salida = Vec::new();
         let codigo = config_con(
             &rutas,
-            &orden_claude(false),
-            &EntornoConfig::vacio(config_claude::Plataforma::Linux),
+            &orden(true, false, None),
+            &linux(),
             &mut consola,
             &mut salida,
-            &claves::generar,
+            claves::generar,
+            &sin_lector,
         );
         assert_eq!(codigo, 1);
         assert!(consola.preguntas.is_empty());
         assert!(salida.is_empty());
-        assert_eq!(hash_guardado(&rutas), hash_viejo);
+        assert!(!rutas.base_datos().exists(), "ni se abre la base");
+        assert_eq!(clave_de(&rutas), (None, None));
         let avisos = consola.avisos.join("\n");
         assert!(avisos.contains("--si"), "{avisos}");
         assert!(avisos.contains("No se ha cambiado nada"), "{avisos}");
     }
 
     #[test]
-    fn config_con_un_fallo_del_generador_no_cambia_nada() {
-        let (_temporal, rutas, hash_viejo) = montar();
+    fn config_con_un_fallo_del_generador_no_deja_nada() {
+        let (_temporal, rutas) = montar();
         let mut consola = ConsolaDePrueba::nueva(false, vec![]);
         let mut salida = Vec::new();
         let codigo = config_con(
             &rutas,
-            &orden_claude(true),
-            &EntornoConfig::vacio(config_claude::Plataforma::Linux),
+            &orden(false, false, None),
+            &linux(),
             &mut consola,
             &mut salida,
-            &|| Err("sin aleatoriedad".to_string()),
+            || Err("sin aleatoriedad".to_string()),
+            &sin_lector,
         );
         assert_eq!(codigo, 1);
         assert!(salida.is_empty());
-        assert_eq!(hash_guardado(&rutas), hash_viejo);
+        assert_eq!(clave_de(&rutas), (None, None));
         assert!(consola.avisos.join("\n").contains("sin aleatoriedad"));
+    }
+
+    #[test]
+    fn en_macos_el_bloque_lleva_la_clave_del_fichero_o_falla_con_su_motivo() {
+        let (_temporal, rutas) = montar();
+        let macos = EntornoConfig::vacio(config_claude::Plataforma::MacOs);
+        let mut consola = ConsolaDePrueba::nueva(false, vec![]);
+        let mut salida = Vec::new();
+        let codigo = config_con(
+            &rutas,
+            &orden(false, false, None),
+            &macos,
+            &mut consola,
+            &mut salida,
+            claves::generar,
+            &clave::leer,
+        );
+        assert_eq!(codigo, 0, "{:?}", consola.avisos);
+        let (_, fichero) = clave_de(&rutas);
+        let bloque = String::from_utf8(salida).unwrap();
+        assert_eq!(bloque.matches(&fichero.unwrap()).count(), 1, "{bloque}");
+        // Un fichero que no se puede leer: error con el motivo y sin bloque.
+        let mut consola = ConsolaDePrueba::nueva(false, vec![]);
+        let mut salida = Vec::new();
+        let codigo = config_con(
+            &rutas,
+            &orden(false, false, None),
+            &macos,
+            &mut consola,
+            &mut salida,
+            claves::generar,
+            &|_| Err(MotivoSinClave::PermisosAbiertos),
+        );
+        assert_eq!(codigo, 1);
+        assert!(salida.is_empty());
+        let avisos = consola.avisos.join("\n");
+        assert!(avisos.contains("debe ser 600"), "{avisos}");
+        assert!(avisos.contains("--rehacer"), "{avisos}");
+    }
+
+    #[test]
+    fn un_fichero_de_clave_que_falta_se_avisa_aunque_el_bloque_no_la_lleve() {
+        let (_temporal, rutas) = montar();
+        let mut consola = ConsolaDePrueba::nueva(false, vec![]);
+        config_con(
+            &rutas,
+            &orden(false, false, None),
+            &linux(),
+            &mut consola,
+            &mut Vec::new(),
+            claves::generar,
+            &sin_lector,
+        );
+        std::fs::remove_file(clave::ruta(&rutas)).unwrap();
+        let mut consola = ConsolaDePrueba::nueva(false, vec![]);
+        let codigo = config_con(
+            &rutas,
+            &orden(false, false, None),
+            &linux(),
+            &mut consola,
+            &mut Vec::new(),
+            claves::generar,
+            &sin_lector,
+        );
+        assert_eq!(codigo, 0);
+        let avisos = consola.avisos.join("\n");
+        assert!(
+            avisos.contains("agentes.clave no existe") && avisos.contains("--rehacer"),
+            "{avisos}"
+        );
+    }
+
+    #[test]
+    fn la_clave_escrita_se_dice_sin_la_clave() {
+        let creada = ClaveEscrita {
+            prefijo: "magi_ag_AbCd".into(),
+            cambio: CambioClave::Creada,
+        };
+        let texto = texto_de_clave_escrita(&creada, std::path::Path::new("/x/agentes.clave"));
+        assert!(texto.contains("creada (magi_ag_AbCd…)") && texto.contains("/x/agentes.clave"));
+        let cambiada = ClaveEscrita {
+            prefijo: "magi_ag_EfGh".into(),
+            cambio: CambioClave::Cambiada,
+        };
+        let texto = texto_de_clave_escrita(&cambiada, std::path::Path::new("/x"));
+        assert!(texto.contains("rehecha (magi_ag_EfGh…)") && texto.contains("ya no vale"));
     }
 }

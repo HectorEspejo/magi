@@ -1,14 +1,14 @@
 //! Pruebas de `magi agentes` y `magi agentes cortar` (Fase 18, informe §4.5 y
-//! §5.5): el binario real contra un entorno aislado.
+//! §5.5; Fase 18b, §5.5): el binario real contra un entorno aislado.
 //!
-//! Sin servidor, lo que sale de `magi.db` (fichas, permisos vigentes y la
-//! retirada de `cortar`). Con servidor, contra el servidor de sesiones real en
-//! proceso y el servidor SSH de pruebas de `tests/comun` (sin red externa, en
-//! `127.0.0.1`), con una petición pendiente y otra en curso. Con servidores
-//! falsos que escuchan en el socket de siempre: uno mudo, uno de otra versión,
-//! uno hostil y uno que se cierra a mitad del corte. Los datos son de ejemplo
-//! (`web-01`, `192.0.2.x`, el usuario `usuario`) y las claves, huellas y
-//! marcadores se construyen por concatenación.
+//! Sin servidor, lo que sale de `magi.db` y de `agentes.clave` (la clave, los
+//! modos vigentes y lo que quita `cortar`). Con servidor, contra el servidor de
+//! sesiones real en proceso y el servidor SSH de pruebas de `tests/comun` (sin
+//! red externa, en `127.0.0.1`), con una petición pendiente, otra en curso y un
+//! agente conectado. Con servidores falsos que escuchan en el socket de
+//! siempre: uno mudo, uno de otra versión, uno hostil y uno que se cierra a
+//! mitad del corte. Los datos son de ejemplo (`web-01`, `192.0.2.x`, el usuario
+//! `usuario`) y las claves se generan en cada prueba.
 
 mod comun;
 
@@ -31,7 +31,7 @@ use magi::agentes::protocolo::{
     ClientePuerta, CodigoError, EstadoPeticion, MensajePuertaCliente, MensajePuertaServidor,
     VERSION_PUERTA,
 };
-use magi::almacen::agentes::{DestinoPermiso, NivelAgente};
+use magi::almacen::agentes::{DestinoModo, ModoAgente};
 use magi::config::{Config, Rutas};
 use magi::modelo::{DatosHost, IdentidadRef, Origen};
 use magi::protocolo::{MensajeCliente, MensajeServidor, Secreto, VERSION_PROTOCOLO};
@@ -161,39 +161,24 @@ impl Aislado {
         self.con_almacen(|almacen| almacen.crear_grupo(nombre).expect("creando el grupo"))
     }
 
-    /// Una ficha de agente con una clave recién generada.
-    fn agente(&self, nombre: &str, nota: &str) -> Sembrado {
-        let generada = claves::generar().expect("generando la clave");
-        let id = self.con_almacen(|almacen| {
-            almacen
-                .crear_agente(nombre, nota, &generada.hash, &generada.prefijo)
-                .expect("creando la ficha")
-        });
+    /// La clave de agentes del equipo, como la deja `magi agentes config`: su
+    /// fila y `agentes.clave` (600).
+    fn clave(&self) -> Sembrado {
+        let clave = comun::agentes::sembrar_clave_y_fichero(&self.rutas);
         Sembrado {
-            id,
-            clave: generada.clave.to_string(),
-            hash: generada.hash.clone(),
-            prefijo: generada.prefijo.clone(),
+            hash: claves::hash_de(&clave),
+            prefijo: clave[..claves::LONGITUD_PREFIJO].to_string(),
+            clave,
         }
     }
 
-    fn permiso(
-        &self,
-        agente_id: i64,
-        nivel: NivelAgente,
-        sensibles: bool,
-        destinos: &[DestinoPermiso],
-        horas: u32,
-    ) -> i64 {
-        self.con_almacen(|almacen| {
-            almacen
-                .dar_permiso_agente(agente_id, nivel, sensibles, destinos, horas)
-                .expect("dando el permiso")
-        })
+    /// Da un modo (8 h, o 60 min si es libre).
+    fn modo(&self, modo: ModoAgente, destinos: &[DestinoModo]) -> i64 {
+        comun::agentes::dar_modo(&self.rutas, modo, destinos)
     }
 
-    /// Hace caducar un permiso: su caducidad pasa a hace una hora.
-    fn caducar(&self, permiso_id: i64) {
+    /// Hace caducar un modo: su caducidad pasa a hace una hora.
+    fn caducar(&self, modo_id: i64) {
         let hace_una_hora = (chrono::Local::now() - chrono::TimeDelta::hours(1))
             .format("%Y-%m-%dT%H:%M:%S%:z")
             .to_string();
@@ -201,19 +186,19 @@ impl Aislado {
             almacen
                 .conexion()
                 .execute(
-                    "UPDATE PERMISOS_AGENTE SET caduca_en = ?1 WHERE id = ?2",
-                    rusqlite::params![hace_una_hora, permiso_id],
+                    "UPDATE MODOS_AGENTES SET caduca_en = ?1 WHERE id = ?2",
+                    rusqlite::params![hace_una_hora, modo_id],
                 )
-                .expect("caducando el permiso");
+                .expect("caducando el modo");
         });
     }
 
-    /// Todos los permisos: id, `retirado_en` y `retirado_por`.
-    fn permisos_en_la_base(&self) -> Vec<(i64, Option<String>, Option<String>)> {
+    /// Todos los modos: id, `quitado_en` y `quitado_por`.
+    fn modos_en_la_base(&self) -> Vec<(i64, Option<String>, Option<String>)> {
         self.con_almacen(|almacen| {
             let mut sentencia = almacen
                 .conexion()
-                .prepare("SELECT id, retirado_en, retirado_por FROM PERMISOS_AGENTE ORDER BY id")
+                .prepare("SELECT id, quitado_en, quitado_por FROM MODOS_AGENTES ORDER BY id")
                 .unwrap();
             sentencia
                 .query_map([], |fila| Ok((fila.get(0)?, fila.get(1)?, fila.get(2)?)))
@@ -268,10 +253,9 @@ impl Aislado {
     }
 }
 
-/// Lo que se sembró de un agente: la clave entera (que MAGI no guarda) para
-/// comprobar que nunca sale, su huella y su prefijo.
+/// La clave de agentes sembrada: la clave entera (para comprobar que nunca
+/// sale), su huella y su prefijo.
 struct Sembrado {
-    id: i64,
     clave: String,
     hash: String,
     prefijo: String,
@@ -314,11 +298,11 @@ fn sin_secretos(donde: &str, salidas: &[&str], sembrados: &[&Sembrado], marcador
         for sembrado in sembrados {
             assert!(
                 !salida.contains(&sembrado.clave),
-                "la clave de un agente salió por {donde}: {salida}"
+                "la clave de agentes salió por {donde}: {salida}"
             );
             assert!(
                 !salida.contains(&sembrado.hash),
-                "la huella de la clave de un agente salió por {donde}: {salida}"
+                "la huella de la clave de agentes salió por {donde}: {salida}"
             );
         }
         for marcador in marcadores {
@@ -353,15 +337,18 @@ fn esperar_hijo(mut hijo: std::process::Child, plazo: Duration) -> Output {
 // ------------------------------------------------------ magi agentes, sin servidor
 
 #[test]
-fn sin_agentes_lo_dice_en_texto_y_en_json_y_no_arranca_ningun_servidor() {
+fn sin_clave_ni_modos_lo_dice_en_texto_y_en_json_y_no_arranca_ningun_servidor() {
     let entorno = Aislado::nuevo();
 
     let salida = entorno.ejecutar(&["agentes"]);
     assert_eq!(salida.status.code(), Some(0), "{salida:?}");
     let tabla = texto(&salida.stdout);
-    assert!(tabla.contains("Agentes: 0"), "{tabla}");
-    assert!(tabla.contains("sin agentes"), "{tabla}");
-    assert!(tabla.contains("Permisos vigentes: 0"), "{tabla}");
+    assert!(tabla.contains("Clave: sin clave de agentes"), "{tabla}");
+    assert!(tabla.contains("magi agentes config claude"), "{tabla}");
+    assert!(tabla.contains("Modos vigentes: 0"), "{tabla}");
+    assert!(tabla.contains("sin modos vigentes"), "{tabla}");
+    assert!(tabla.contains("Vías libres: sin comprobar"), "{tabla}");
+    assert!(tabla.contains("Conectados: sin comprobar"), "{tabla}");
     // Sin servidor no es un error: se dice y se sigue.
     assert!(tabla.contains(SIN_SERVIDOR), "{tabla}");
     assert_eq!(texto(&salida.stderr), "", "no es un error");
@@ -369,12 +356,24 @@ fn sin_agentes_lo_dice_en_texto_y_en_json_y_no_arranca_ningun_servidor() {
     let salida = entorno.ejecutar(&["agentes", "--json"]);
     assert_eq!(salida.status.code(), Some(0), "{salida:?}");
     let valor = json_de(&salida);
-    assert_eq!(valor["agentes"], serde_json::json!([]));
-    assert_eq!(valor["permisos"], serde_json::json!([]));
-    assert!(
-        valor["peticiones"].is_null(),
-        "sin servidor no se sabe, y no se dice «ninguna»: {valor}"
+    assert!(valor["clave"]["prefijo"].is_null(), "{valor}");
+    assert_eq!(valor["clave"]["fichero"], "falta");
+    assert_eq!(
+        valor["clave"]["ruta"],
+        entorno
+            .rutas
+            .datos
+            .join("agentes.clave")
+            .display()
+            .to_string()
     );
+    assert_eq!(valor["modos"], serde_json::json!([]));
+    for campo in ["libres", "conectados", "peticiones"] {
+        assert!(
+            valor[campo].is_null(),
+            "sin servidor no se sabe, y no se dice «ninguna»: {valor}"
+        );
+    }
     assert_eq!(texto(&salida.stderr), "");
     assert!(
         !ruta_socket(&entorno).exists(),
@@ -383,170 +382,139 @@ fn sin_agentes_lo_dice_en_texto_y_en_json_y_no_arranca_ningun_servidor() {
 }
 
 #[test]
-fn con_fichas_y_permisos_enseña_lo_vigente_y_nunca_la_clave_ni_su_huella() {
+fn con_la_clave_y_los_modos_enseña_lo_vigente_y_nunca_la_clave_ni_su_huella() {
     let entorno = Aislado::nuevo();
     let web = entorno.host("web-01", "192.0.2.10", 2222, "usuario-privado");
     let db = entorno.host("db-01", "192.0.2.11", 2223, "usuario-privado");
     let produccion = entorno.grupo("produccion");
+    let clave = entorno.clave();
 
-    let claude = entorno.agente("claude", "Claude Code del portátil");
-    let otro = entorno.agente("otro", "");
-    let viejo = entorno.agente("viejo", "ya no se usa");
-    // El vigente de claude: shell con sensibles en tres tipos de destino.
-    entorno.permiso(
-        claude.id,
-        NivelAgente::Shell,
-        true,
+    // Con aprobación en tres tipos de destino.
+    let con_aprobacion = entorno.modo(
+        ModoAgente::ConAprobacion,
         &[
-            DestinoPermiso::Host(web),
-            DestinoPermiso::Grupo(produccion),
-            DestinoPermiso::Etiqueta("staging".into()),
+            DestinoModo::Host(web),
+            DestinoModo::Grupo(produccion),
+            DestinoModo::Etiqueta("staging".into()),
         ],
-        8,
     );
+    // Mirar en todos.
+    let todos = entorno.modo(ModoAgente::Mirar, &[DestinoModo::Todos]);
     // Uno que caducó: no sale como vigente.
-    let caducado = entorno.permiso(
-        claude.id,
-        NivelAgente::Operar,
-        false,
-        &[DestinoPermiso::Host(db)],
-        1,
-    );
+    let caducado = entorno.modo(ModoAgente::Mirar, &[DestinoModo::Host(db)]);
     entorno.caducar(caducado);
-    // Uno retirado a mano: tampoco.
-    let retirado = entorno.permiso(
-        claude.id,
-        NivelAgente::Mirar,
-        false,
-        &[DestinoPermiso::Host(db)],
-        24,
-    );
-    entorno.con_almacen(|almacen| {
-        assert!(almacen.retirar_permiso_agente(retirado).unwrap());
-    });
-    // El vigente del otro agente.
-    entorno.permiso(
-        otro.id,
-        NivelAgente::Mirar,
-        false,
-        &[DestinoPermiso::Etiqueta("prod".into())],
-        168,
-    );
-    // Una ficha retirada: sale como retirada y sin permisos.
-    entorno.permiso(
-        viejo.id,
-        NivelAgente::Shell,
-        false,
-        &[DestinoPermiso::Host(web)],
-        8,
-    );
-    entorno.con_almacen(|almacen| assert!(almacen.retirar_agente(viejo.id).unwrap()));
+    // Uno quitado: tampoco.
+    let quitado = entorno.modo(ModoAgente::Mirar, &[DestinoModo::Host(db)]);
+    comun::agentes::quitar_modo(&entorno.rutas, quitado);
+    // Una vía libre en web-01.
+    let libre = entorno.modo(ModoAgente::Libre, &[DestinoModo::Host(web)]);
 
-    // Listar solo lee: ni los permisos ni el registro cambian.
-    let permisos_antes = entorno.permisos_en_la_base();
+    // Listar solo lee: ni los modos ni el registro cambian.
+    let modos_antes = entorno.modos_en_la_base();
     let registro_antes = entorno.registro_entero();
 
-    // Aunque el entorno lleve la clave de un agente (como el de un agente),
-    // esta orden no la lee ni la usa.
+    // Aunque el entorno lleve la clave (como el de un agente), esta orden no
+    // la lee ni la usa.
     let salida = entorno.ejecutar_con(
         &["agentes", "--json"],
-        &[("MAGI_AGENTE_CLAVE", claude.clave.as_str())],
+        &[("MAGI_AGENTE_CLAVE", clave.clave.as_str())],
     );
     assert_eq!(salida.status.code(), Some(0), "{salida:?}");
     let bruto = texto(&salida.stdout);
     let valor = json_de(&salida);
 
     // Los campos, y su orden, son los documentados.
-    orden_de_claves(&bruto, "{", &["agentes", "permisos", "peticiones"]);
     orden_de_claves(
         &bruto,
-        "\"agentes\"",
+        "{",
+        &["clave", "modos", "libres", "conectados", "peticiones"],
+    );
+    orden_de_claves(
+        &bruto,
+        "\"clave\"",
         &[
-            "nombre",
-            "nota",
             "prefijo",
-            "estado",
+            "ruta",
+            "fichero",
+            "motivo",
             "creada_en",
-            "retirada_en",
+            "cambiada_en",
         ],
     );
     orden_de_claves(
         &bruto,
-        "\"permisos\"",
+        "\"modos\"",
         &[
-            "agente",
-            "nivel",
+            "id",
+            "modo",
             "destinos",
             "tipo",
             "nombre",
-            "sensibles",
             "caduca_en",
             "falta_seg",
         ],
     );
 
-    let agentes = valor["agentes"].as_array().unwrap();
-    let nombres: Vec<&str> = agentes
-        .iter()
-        .map(|fila| fila["nombre"].as_str().unwrap())
-        .collect();
-    assert_eq!(nombres, ["claude", "otro", "viejo"], "{bruto}");
-    assert_eq!(agentes[0]["estado"], "activo");
-    assert_eq!(agentes[0]["prefijo"], claude.prefijo);
-    assert_eq!(agentes[0]["nota"], "Claude Code del portátil");
-    assert!(agentes[0]["creada_en"].as_i64().unwrap() > 0);
-    assert!(agentes[0]["retirada_en"].is_null());
-    assert_eq!(agentes[2]["estado"], "retirado");
-    assert!(agentes[2]["retirada_en"].as_i64().unwrap() > 0);
-    for fila in agentes {
-        assert_eq!(fila.as_object().unwrap().len(), 6, "{fila}");
-    }
+    assert_eq!(valor["clave"]["prefijo"], clave.prefijo);
+    assert_eq!(valor["clave"]["fichero"], "bien");
+    assert!(valor["clave"]["motivo"].is_null());
+    assert!(valor["clave"]["creada_en"].as_i64().unwrap() > 0);
+    assert!(valor["clave"]["cambiada_en"].as_i64().unwrap() > 0);
+    assert_eq!(valor["clave"].as_object().unwrap().len(), 6);
 
-    // Solo dos vigentes: ni el caducado, ni el retirado, ni el de la ficha
-    // retirada.
-    let permisos = valor["permisos"].as_array().unwrap();
-    assert_eq!(permisos.len(), 2, "{bruto}");
-    assert_eq!(permisos[0]["agente"], "claude");
-    assert_eq!(permisos[0]["nivel"], "shell");
-    assert_eq!(permisos[0]["sensibles"], true);
+    // Solo los tres vigentes: ni el caducado ni el quitado.
+    let modos = valor["modos"].as_array().unwrap();
+    let ids: Vec<i64> = modos.iter().map(|m| m["id"].as_i64().unwrap()).collect();
+    assert_eq!(ids, [con_aprobacion, todos, libre], "{bruto}");
+    assert_eq!(modos[0]["modo"], "con_aprobacion");
     assert_eq!(
-        permisos[0]["destinos"],
+        modos[0]["destinos"],
         serde_json::json!([
             {"tipo": "host", "nombre": "web-01"},
             {"tipo": "grupo", "nombre": "produccion"},
             {"tipo": "etiqueta", "nombre": "staging"},
         ])
     );
-    let falta = permisos[0]["falta_seg"].as_i64().unwrap();
+    let falta = modos[0]["falta_seg"].as_i64().unwrap();
     assert!(
         (7 * 3600 + 59 * 60..=8 * 3600).contains(&falta),
         "faltan unas 8 h: {falta}"
     );
-    assert!(permisos[0]["caduca_en"].as_i64().unwrap() > 0);
-    assert_eq!(permisos[1]["agente"], "otro");
-    assert_eq!(permisos[1]["nivel"], "mirar");
-    assert_eq!(permisos[1]["sensibles"], false);
-    assert!(valor["peticiones"].is_null());
+    assert_eq!(modos[1]["modo"], "mirar");
+    assert_eq!(
+        modos[1]["destinos"],
+        serde_json::json!([{"tipo": "todos", "nombre": null}])
+    );
+    assert_eq!(modos[2]["modo"], "libre");
+    let falta = modos[2]["falta_seg"].as_i64().unwrap();
+    assert!((59 * 60..=3600).contains(&falta), "una hora: {falta}");
+    for modo in modos {
+        assert_eq!(modo.as_object().unwrap().len(), 5, "{modo}");
+    }
+    for campo in ["libres", "conectados", "peticiones"] {
+        assert!(valor[campo].is_null(), "{campo}: {valor}");
+    }
 
     // El texto, para la persona.
-    let salida_texto = entorno.ejecutar_con(
-        &["agentes"],
-        &[("MAGI_AGENTE_CLAVE", claude.clave.as_str())],
-    );
+    let salida_texto =
+        entorno.ejecutar_con(&["agentes"], &[("MAGI_AGENTE_CLAVE", clave.clave.as_str())]);
     assert_eq!(salida_texto.status.code(), Some(0), "{salida_texto:?}");
     let tabla = texto(&salida_texto.stdout);
     assert!(
-        tabla.contains("Agentes: 3 (2 activos, 1 retirado)"),
+        tabla.contains(&format!(
+            "Clave: {}… (la de todos tus agentes",
+            clave.prefijo
+        )),
         "{tabla}"
     );
-    assert!(tabla.contains(&claude.prefijo), "{tabla}");
-    assert!(tabla.contains("Claude Code del portátil"), "{tabla}");
-    assert!(tabla.contains("Permisos vigentes: 2"), "{tabla}");
+    assert!(tabla.contains("Modos vigentes: 3"), "{tabla}");
     assert!(
         tabla.contains("web-01, grupo produccion, etiq. staging"),
         "{tabla}"
     );
-    assert!(tabla.contains("etiq. prod"), "{tabla}");
+    assert!(tabla.contains("todos los hosts"), "{tabla}");
+    assert!(tabla.contains("con aprobación"), "{tabla}");
+    assert!(tabla.contains("libre"), "{tabla}");
     assert!(
         tabla.contains("en 7 h 59 min") || tabla.contains("en 8 h"),
         "{tabla}"
@@ -570,43 +538,67 @@ fn con_fichas_y_permisos_enseña_lo_vigente_y_nunca_la_clave_ni_su_huella() {
             &texto(&salida_texto.stderr),
             &log,
         ],
-        &[&claude, &otro, &viejo],
+        &[&clave],
         &["192.0.2.1", "usuario-privado", "2222", "2223"],
     );
     assert!(
         !ruta_socket(&entorno).exists(),
         "listar nunca arranca un servidor"
     );
-    assert_eq!(entorno.permisos_en_la_base(), permisos_antes);
+    assert_eq!(entorno.modos_en_la_base(), modos_antes);
     assert_eq!(entorno.registro_entero(), registro_antes);
+}
+
+#[test]
+fn un_fichero_de_la_clave_que_no_esta_bien_se_dice_con_su_motivo() {
+    let entorno = Aislado::nuevo();
+    let clave = entorno.clave();
+    let ruta = entorno.rutas.datos.join("agentes.clave");
+
+    std::fs::set_permissions(&ruta, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let salida = entorno.ejecutar(&["agentes", "--json"]);
+    assert_eq!(salida.status.code(), Some(0), "{salida:?}");
+    let valor = json_de(&salida);
+    assert_eq!(valor["clave"]["prefijo"], clave.prefijo);
+    assert_eq!(valor["clave"]["fichero"], "no_seguro");
+    assert!(
+        valor["clave"]["motivo"]
+            .as_str()
+            .unwrap()
+            .contains("debe ser 600"),
+        "{valor}"
+    );
+    let tabla = texto(&entorno.ejecutar(&["agentes"]).stdout);
+    assert!(tabla.contains("debe ser 600"), "{tabla}");
+    assert!(tabla.contains("--rehacer"), "{tabla}");
+
+    std::fs::remove_file(&ruta).unwrap();
+    let valor = json_de(&entorno.ejecutar(&["agentes", "--json"]));
+    assert_eq!(valor["clave"]["fichero"], "falta");
+    assert!(valor["clave"]["motivo"].is_null());
+
+    let otra = claves::generar().unwrap();
+    std::fs::write(&ruta, format!("{}\n", otra.clave.as_str())).unwrap();
+    std::fs::set_permissions(&ruta, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let salida = entorno.ejecutar(&["agentes", "--json"]);
+    let valor = json_de(&salida);
+    assert_eq!(valor["clave"]["fichero"], "no_coincide");
+    assert!(!texto(&salida.stdout).contains(otra.clave.as_str()));
 }
 
 #[test]
 fn lo_que_trae_la_base_se_sanea_antes_de_pintarse() {
     let entorno = Aislado::nuevo();
     let web = entorno.host("web-01", "192.0.2.10", 22, "usuario");
-    let claude = entorno.agente("claude", "nota normal");
-    entorno.permiso(
-        claude.id,
-        NivelAgente::Mirar,
-        false,
-        &[DestinoPermiso::Host(web)],
-        8,
-    );
+    entorno.clave();
+    entorno.modo(ModoAgente::Mirar, &[DestinoModo::Host(web)]);
     // Otro proceso (o una mano) ha escrito esto en la base.
     entorno.con_almacen(|almacen| {
         almacen
             .conexion()
             .execute(
-                "UPDATE AGENTES SET nota = ?1 WHERE id = ?2",
-                rusqlite::params!["nota\u{1b}[2J\u{1b}]52;c;AAAA\u{7}\u{202E}rota", claude.id],
-            )
-            .unwrap();
-        almacen
-            .conexion()
-            .execute(
                 "UPDATE HOSTS SET nombre = ?1 WHERE id = ?2",
-                rusqlite::params!["web\u{1b}[31m-01\u{9b}2J", web],
+                rusqlite::params!["web\u{1b}[31m-01\u{9b}2J\u{202E}", web],
             )
             .unwrap();
     });
@@ -624,7 +616,7 @@ fn lo_que_trae_la_base_se_sanea_antes_de_pintarse() {
 #[test]
 fn un_socket_rancio_no_es_un_servidor_ni_un_error() {
     let entorno = Aislado::nuevo();
-    entorno.agente("claude", "");
+    entorno.clave();
     // Un socket que quedó de un servidor muerto: existe y nadie lo atiende.
     std::fs::create_dir_all(&entorno.rutas.runtime).unwrap();
     std::fs::set_permissions(
@@ -642,73 +634,40 @@ fn un_socket_rancio_no_es_un_servidor_ni_un_error() {
     // `cortar` tampoco se asusta.
     let salida = entorno.ejecutar(&["agentes", "cortar"]);
     assert_eq!(salida.status.code(), Some(0), "{salida:?}");
-    assert!(texto(&salida.stdout).starts_with("Cortado: 0 permisos"));
+    assert!(texto(&salida.stdout).starts_with("Cortado: 0 modos"));
 }
 
 // --------------------------------------------------- magi agentes cortar, sin servidor
 
-/// Dos agentes con tres permisos vigentes, uno caducado y uno retirado a mano.
+/// La clave, tres modos vigentes (uno libre), uno caducado y uno quitado a mano.
 struct Escenario {
-    claude: Sembrado,
-    otro: Sembrado,
+    clave: Sembrado,
     vigentes: Vec<i64>,
     caducado: i64,
-    retirado: i64,
+    quitado: i64,
 }
 
 fn escenario_de_corte(entorno: &Aislado) -> Escenario {
     let web = entorno.host("web-01", "192.0.2.10", 22, "usuario");
     let db = entorno.host("db-01", "192.0.2.11", 22, "usuario");
-    let claude = entorno.agente("claude", "");
-    let otro = entorno.agente("otro", "");
-    let v1 = entorno.permiso(
-        claude.id,
-        NivelAgente::Shell,
-        false,
-        &[DestinoPermiso::Host(web)],
-        8,
-    );
-    let v2 = entorno.permiso(
-        claude.id,
-        NivelAgente::Mirar,
-        false,
-        &[DestinoPermiso::Host(db)],
-        24,
-    );
-    let v3 = entorno.permiso(
-        otro.id,
-        NivelAgente::Operar,
-        false,
-        &[DestinoPermiso::Etiqueta("prod".into())],
-        168,
-    );
-    let caducado = entorno.permiso(
-        otro.id,
-        NivelAgente::Mirar,
-        false,
-        &[DestinoPermiso::Host(web)],
-        1,
-    );
+    let clave = entorno.clave();
+    let v1 = entorno.modo(ModoAgente::ConAprobacion, &[DestinoModo::Host(web)]);
+    let v2 = entorno.modo(ModoAgente::Mirar, &[DestinoModo::Host(db)]);
+    let v3 = entorno.modo(ModoAgente::Libre, &[DestinoModo::Etiqueta("prod".into())]);
+    let caducado = entorno.modo(ModoAgente::Mirar, &[DestinoModo::Host(web)]);
     entorno.caducar(caducado);
-    let retirado = entorno.permiso(
-        otro.id,
-        NivelAgente::Mirar,
-        false,
-        &[DestinoPermiso::Host(db)],
-        8,
-    );
-    entorno.con_almacen(|almacen| assert!(almacen.retirar_permiso_agente(retirado).unwrap()));
+    let quitado = entorno.modo(ModoAgente::Mirar, &[DestinoModo::Host(db)]);
+    comun::agentes::quitar_modo(&entorno.rutas, quitado);
     Escenario {
-        claude,
-        otro,
+        clave,
         vigentes: vec![v1, v2, v3],
         caducado,
-        retirado,
+        quitado,
     }
 }
 
 #[test]
-fn cortar_sin_servidor_retira_los_permisos_vigentes_lo_anota_y_no_pide_confirmacion() {
+fn cortar_sin_servidor_quita_los_modos_vigentes_lo_anota_y_no_pide_confirmacion() {
     let entorno = Aislado::nuevo();
     let esc = escenario_de_corte(&entorno);
 
@@ -717,7 +676,7 @@ fn cortar_sin_servidor_retira_los_permisos_vigentes_lo_anota_y_no_pide_confirmac
     let hijo = entorno
         .comando(
             &["agentes", "cortar"],
-            &[("MAGI_AGENTE_CLAVE", esc.claude.clave.as_str())],
+            &[("MAGI_AGENTE_CLAVE", esc.clave.clave.as_str())],
         )
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -732,62 +691,63 @@ fn cortar_sin_servidor_retira_los_permisos_vigentes_lo_anota_y_no_pide_confirmac
         inicio.elapsed()
     );
     assert_eq!(salida.status.code(), Some(0), "{salida:?}");
-    assert_eq!(texto(&salida.stdout), "Cortado: 3 permisos\n");
+    assert_eq!(texto(&salida.stdout), "Cortado: 3 modos (1 vía libre)\n");
     assert!(
         texto(&salida.stderr).contains("el servidor no está arrancado"),
         "{}",
         texto(&salida.stderr)
     );
 
-    // Los tres vigentes, retirados por un corte; el caducado sigue sin tocar y
-    // el retirado a mano conserva quién lo retiró.
-    let filas = entorno.permisos_en_la_base();
-    for (id, retirado_en, retirado_por) in &filas {
+    // Los tres vigentes, quitados por un corte; el caducado sigue sin tocar y
+    // el quitado a mano conserva quién lo quitó.
+    let filas = entorno.modos_en_la_base();
+    for (id, quitado_en, quitado_por) in &filas {
         if esc.vigentes.contains(id) {
-            assert!(retirado_en.is_some(), "permiso {id} sin retirar");
-            assert_eq!(retirado_por.as_deref(), Some("corte"), "permiso {id}");
+            assert!(quitado_en.is_some(), "modo {id} sin quitar");
+            assert_eq!(quitado_por.as_deref(), Some("corte"), "modo {id}");
         } else if *id == esc.caducado {
-            assert!(retirado_en.is_none(), "el caducado no se toca");
-            assert!(retirado_por.is_none());
-        } else if *id == esc.retirado {
-            assert!(retirado_en.is_some());
-            assert_eq!(retirado_por.as_deref(), Some("usuario"), "no se re-retira");
+            assert!(quitado_en.is_none(), "el caducado no se toca");
+            assert!(quitado_por.is_none());
+        } else if *id == esc.quitado {
+            assert!(quitado_en.is_some());
+            assert_eq!(quitado_por.as_deref(), Some("usuario"), "no se re-quita");
         }
     }
-    // Las fichas siguen: cortar solo quita acceso.
+    // La clave sigue: cortar solo quita acceso.
     entorno.con_almacen(|almacen| {
-        let fichas = almacen.listar_agentes().unwrap();
-        assert_eq!(fichas.len(), 2);
-        assert!(fichas.iter().all(|ficha| !ficha.esta_retirada()));
+        let guardada = almacen.clave_agentes().unwrap().expect("la clave sigue");
+        assert_eq!(guardada.clave_hash, esc.clave.hash);
     });
     // REGISTRO, con el efecto ya producido.
     let anotado = entorno.registro("agentes_cortados");
     assert_eq!(
         anotado,
         [(
-            "3 permisos retirados · sin conexión con el servidor".to_string(),
+            "3 modos (1 vía libre) quitados · sin conexión con el servidor".to_string(),
             "ok".to_string()
         )],
         "{}",
         entorno.registro_entero()
     );
-    // La orden de listar ya no ve permisos vigentes.
+    // La orden de listar ya no ve modos vigentes.
     let listado = entorno.ejecutar(&["agentes", "--json"]);
-    assert_eq!(json_de(&listado)["permisos"], serde_json::json!([]));
-    assert_eq!(json_de(&listado)["agentes"].as_array().unwrap().len(), 2);
+    assert_eq!(json_de(&listado)["modos"], serde_json::json!([]));
 
-    // Idempotente: repetirlo no retira nada, no falla y deja su fila.
+    // Idempotente: repetirlo no quita nada, no falla y deja su fila.
     let segunda = entorno.ejecutar(&["agentes", "cortar"]);
     assert_eq!(segunda.status.code(), Some(0), "{segunda:?}");
-    assert_eq!(texto(&segunda.stdout), "Cortado: 0 permisos\n");
+    assert_eq!(texto(&segunda.stdout), "Cortado: 0 modos\n");
     let anotado = entorno.registro("agentes_cortados");
     assert_eq!(anotado.len(), 2, "{anotado:?}");
     assert_eq!(
         anotado[1].0,
-        "0 permisos retirados · sin conexión con el servidor"
+        "0 modos quitados · sin conexión con el servidor"
     );
-    let filas_despues = entorno.permisos_en_la_base();
-    assert_eq!(filas, filas_despues, "la segunda vez no cambia nada");
+    assert_eq!(
+        filas,
+        entorno.modos_en_la_base(),
+        "la segunda vez no cambia nada"
+    );
 
     // Ni la clave ni su huella, en ningún sitio.
     sin_secretos(
@@ -798,22 +758,22 @@ fn cortar_sin_servidor_retira_los_permisos_vigentes_lo_anota_y_no_pide_confirmac
             &entorno.registro_entero(),
             &entorno.logs(),
         ],
-        &[&esc.claude, &esc.otro],
+        &[&esc.clave],
         &["192.0.2.1", "usuario"],
     );
 }
 
 #[test]
-fn cortar_sin_nada_que_retirar_sale_con_cero_y_lo_dice() {
+fn cortar_sin_nada_que_quitar_sale_con_cero_y_lo_dice() {
     let entorno = Aislado::nuevo();
     let salida = entorno.ejecutar(&["agentes", "cortar"]);
     assert_eq!(salida.status.code(), Some(0), "{salida:?}");
-    assert_eq!(texto(&salida.stdout), "Cortado: 0 permisos\n");
+    assert_eq!(texto(&salida.stdout), "Cortado: 0 modos\n");
     assert_eq!(entorno.registro("agentes_cortados").len(), 1);
 }
 
 #[test]
-fn dos_cortes_a_la_vez_retiran_cada_permiso_una_sola_vez() {
+fn dos_cortes_a_la_vez_quitan_cada_modo_una_sola_vez() {
     let entorno = Aislado::nuevo();
     let esc = escenario_de_corte(&entorno);
     let lanzar = || {
@@ -840,7 +800,7 @@ fn dos_cortes_a_la_vez_retiran_cada_permiso_una_sola_vez() {
             .unwrap_or_else(|| panic!("línea inesperada: {linea}"));
         total += numero;
     }
-    assert_eq!(total, esc.vigentes.len(), "cada permiso, una sola vez");
+    assert_eq!(total, esc.vigentes.len(), "cada modo, una sola vez");
     assert_eq!(entorno.registro("agentes_cortados").len(), 2);
 }
 
@@ -848,7 +808,7 @@ fn dos_cortes_a_la_vez_retiran_cada_permiso_una_sola_vez() {
 fn si_la_base_esta_ocupada_cortar_falla_con_uno_sin_dejar_nada_a_medias() {
     let entorno = Aislado::nuevo();
     let esc = escenario_de_corte(&entorno);
-    let antes = entorno.permisos_en_la_base();
+    let antes = entorno.modos_en_la_base();
 
     // Otro proceso tiene el cerrojo de escritura más de lo que espera `cortar`.
     let bloqueo = rusqlite::Connection::open(entorno.rutas.base_datos()).unwrap();
@@ -857,15 +817,14 @@ fn si_la_base_esta_ocupada_cortar_falla_con_uno_sin_dejar_nada_a_medias() {
     assert_eq!(salida.status.code(), Some(1), "{salida:?}");
     let errores = texto(&salida.stderr);
     assert!(
-        errores.contains("no se pudieron retirar los permisos"),
+        errores.contains("no se pudieron quitar los modos"),
         "{errores}"
     );
-    // La salida estándar dice lo que falló, no «Cortado: 0 permisos» (que se
-    // leería como «no había ninguno vigente» cuando siguen vigentes): quien
-    // redirige la de errores también lo ve.
+    // La salida estándar dice lo que falló, no «Cortado: 0 modos» (que se
+    // leería como «no había ninguno vigente» cuando siguen vigentes).
     let salida_estandar = texto(&salida.stdout);
     assert!(
-        salida_estandar.starts_with("NO se retiraron los permisos: "),
+        salida_estandar.starts_with("NO se quitaron los modos: "),
         "{salida_estandar}"
     );
     assert!(!salida_estandar.contains("Cortado"), "{salida_estandar}");
@@ -873,9 +832,9 @@ fn si_la_base_esta_ocupada_cortar_falla_con_uno_sin_dejar_nada_a_medias() {
     bloqueo.execute_batch("ROLLBACK").unwrap();
     drop(bloqueo);
 
-    // Nada a medias: ningún permiso se retiró y no hay fila de un efecto que
-    // no se produjo.
-    assert_eq!(entorno.permisos_en_la_base(), antes);
+    // Nada a medias: ningún modo se quitó y no hay fila de un efecto que no se
+    // produjo.
+    assert_eq!(entorno.modos_en_la_base(), antes);
     assert!(
         entorno.registro("agentes_cortados").is_empty(),
         "{}",
@@ -885,18 +844,18 @@ fn si_la_base_esta_ocupada_cortar_falla_con_uno_sin_dejar_nada_a_medias() {
     // Y en cuanto se libera, funciona.
     let salida = entorno.ejecutar(&["agentes", "cortar"]);
     assert_eq!(salida.status.code(), Some(0), "{salida:?}");
-    assert_eq!(texto(&salida.stdout), "Cortado: 3 permisos\n");
+    assert_eq!(texto(&salida.stdout), "Cortado: 3 modos (1 vía libre)\n");
     assert_eq!(esc.vigentes.len(), 3);
 }
 
-/// Regresión (revisión de cierre, cliente[4]): con la base ocupada y un servidor
-/// que sí corta, la salida estándar dice primero que NO se retiraron los
-/// permisos (como `X` en la vista) y, aparte, lo que se cortó en el servidor.
+/// Regresión (revisión de cierre de la F18, cliente[4]): con la base ocupada y
+/// un servidor que sí corta, la salida estándar dice primero que NO se quitaron
+/// los modos (como `X` en la vista) y, aparte, lo que se cortó en el servidor.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn con_la_base_ocupada_y_un_servidor_que_corta_la_salida_empieza_por_lo_que_fallo() {
     let entorno = Aislado::nuevo();
     let esc = escenario_de_corte(&entorno);
-    let antes = entorno.permisos_en_la_base();
+    let antes = entorno.modos_en_la_base();
     let _falso = servidor_falso(&entorno, Falso::Hostil);
 
     let bloqueo = rusqlite::Connection::open(entorno.rutas.base_datos()).unwrap();
@@ -905,7 +864,7 @@ async fn con_la_base_ocupada_y_un_servidor_que_corta_la_salida_empieza_por_lo_qu
     assert_eq!(salida.status.code(), Some(1), "{salida:?}");
     let estandar = texto(&salida.stdout);
     assert!(
-        estandar.starts_with("NO se retiraron los permisos: "),
+        estandar.starts_with("NO se quitaron los modos: "),
         "{estandar}"
     );
     assert!(
@@ -914,18 +873,18 @@ async fn con_la_base_ocupada_y_un_servidor_que_corta_la_salida_empieza_por_lo_qu
             .ends_with("· cortado en el servidor: 2 pendientes, 1 en curso"),
         "lo que sí se cortó en el servidor va aparte: {estandar}"
     );
-    assert!(!estandar.contains("Cortado: 0 permisos"), "{estandar}");
+    assert!(!estandar.contains("Cortado: 0 modos"), "{estandar}");
     bloqueo.execute_batch("ROLLBACK").unwrap();
     drop(bloqueo);
-    // Los permisos siguen vigentes: lo que dice la salida es verdad.
-    assert_eq!(entorno.permisos_en_la_base(), antes);
+    // Los modos siguen vigentes: lo que dice la salida es verdad.
+    assert_eq!(entorno.modos_en_la_base(), antes);
     assert_eq!(esc.vigentes.len(), 3);
 }
 
 #[test]
 fn una_base_de_una_version_mas_nueva_no_se_toca_y_cortar_sale_con_uno() {
     let entorno = Aislado::nuevo();
-    entorno.agente("claude", "");
+    entorno.clave();
     // Una base de otra versión de MAGI, más nueva que la de este binario.
     {
         let conexion = rusqlite::Connection::open(entorno.rutas.base_datos()).unwrap();
@@ -947,24 +906,42 @@ fn una_base_de_una_version_mas_nueva_no_se_toca_y_cortar_sale_con_uno() {
 #[test]
 fn la_estructura_de_la_orden_y_su_ayuda_salen_en_castellano() {
     let entorno = Aislado::nuevo();
+    // Con los blancos (y los saltos de línea del ajuste de clap) como un solo
+    // espacio, para buscar frases enteras.
+    let plano = |salida: &Output| {
+        texto(&salida.stdout)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
     let ayuda = entorno.ejecutar(&["agentes", "--help"]);
     assert_eq!(ayuda.status.code(), Some(0));
-    let texto_ayuda = texto(&ayuda.stdout);
-    assert!(texto_ayuda.contains("freno de emergencia"), "{texto_ayuda}");
-    assert!(texto_ayuda.contains("cortar"), "{texto_ayuda}");
-    assert!(texto_ayuda.contains("--json"), "{texto_ayuda}");
-    assert!(
-        texto_ayuda.contains("nunca la clave") || texto_ayuda.contains("nunca aquí"),
-        "{texto_ayuda}"
-    );
+    let texto_ayuda = plano(&ayuda);
+    for debe in [
+        "freno de emergencia",
+        "cortar",
+        "config",
+        "--json",
+        "modos vigentes",
+        "vías libres",
+        "conectados",
+        "nunca la clave",
+    ] {
+        assert!(
+            texto_ayuda.contains(debe),
+            "falta «{debe}» en {texto_ayuda}"
+        );
+    }
 
     let ayuda = entorno.ejecutar(&["agentes", "cortar", "--help"]);
     assert_eq!(ayuda.status.code(), Some(0));
-    let texto_ayuda = texto(&ayuda.stdout);
-    assert!(
-        texto_ayuda.contains("sin pedir confirmación"),
-        "{texto_ayuda}"
-    );
+    let texto_ayuda = plano(&ayuda);
+    for debe in ["sin pedir confirmación", "también los libres", "Cortado: 2"] {
+        assert!(
+            texto_ayuda.contains(debe),
+            "falta «{debe}» en {texto_ayuda}"
+        );
+    }
 
     // `--json` solo es de la lista: con `cortar` es un error de uso, no se
     // ignora en silencio.
@@ -989,7 +966,8 @@ enum Falso {
     /// Contesta al saludo con `VersionIncompatible` de esa versión y cierra.
     OtraVersion(u64),
     /// Bienvenida con peticiones hostiles (controles, marcas, textos enormes y
-    /// de más) y, si le piden cortar, contesta con ruido antes del resultado.
+    /// de más), conectados hostiles y, si le piden cortar, contesta con ruido
+    /// antes del resultado.
     Hostil,
     /// Bienvenida normal; lee la orden de cortar y cierra sin contestar.
     CierraAlCortar,
@@ -1024,7 +1002,7 @@ fn peticion_falsa(id: u64, resumen: &str, estado: &str) -> Value {
         "host_id": 1,
         "host": "web\u{1b}[2J-01",
         "herramienta": "ejecutar",
-        "nivel": "shell",
+        "modo": "con_aprobacion",
         "resumen": resumen,
         "creada_epoca": 1_796_558_000_i64,
         "caduca_epoca": 4_000_000_000_i64,
@@ -1115,6 +1093,30 @@ fn servidor_falso(entorno: &Aislado, modo: Falso) -> tokio::task::JoinHandle<()>
                         }
                         let linea = format!("{}\n", bienvenida_falsa(lista));
                         let _ = escritura.write_all(linea.as_bytes()).await;
+                        // Ruido y, detrás, los conectados (hostiles y de más).
+                        let mut conectados: Vec<Value> = vec![serde_json::json!({
+                            "puerta_id": 1,
+                            "nombre": "ma\u{1b}]52;c;AAAA\u{7}\u{202E}lo",
+                            "cliente": "mcp",
+                            "pid": 4242,
+                            "desde_epoca": 1_796_558_000_i64,
+                            "ultima_llamada_epoca": null,
+                            "peticiones_vivas": 1,
+                        })];
+                        for n in 0..1500_u32 {
+                            conectados.push(serde_json::json!({
+                                "puerta_id": n + 2,
+                                "nombre": "x",
+                                "cliente": "cli",
+                                "desde_epoca": 1_796_558_001_i64,
+                                "peticiones_vivas": 0,
+                            }));
+                        }
+                        let linea = format!(
+                            "{{\"tipo\":\"QueNoExiste\"}}\n{}\n",
+                            serde_json::json!({"tipo": "AgentesConectados", "lista": conectados})
+                        );
+                        let _ = escritura.write_all(linea.as_bytes()).await;
                         let mut orden = String::new();
                         if lector.read_line(&mut orden).await.unwrap_or(0) > 0 {
                             let id = serde_json::from_str::<Value>(&orden)
@@ -1163,11 +1165,10 @@ fn servidor_falso(entorno: &Aislado, modo: Falso) -> tokio::task::JoinHandle<()>
 // -------------------------------------------- magi agentes, con servidores falsos
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn un_servidor_mudo_hace_salir_con_uno_a_los_cinco_segundos_y_peticiones_null() {
+async fn un_servidor_mudo_hace_salir_con_uno_a_los_cinco_segundos_y_lo_del_servidor_null() {
     let entorno = Aislado::nuevo();
-    let claude = entorno.agente("claude", "");
+    let clave = entorno.clave();
     let _falso = servidor_falso(&entorno, Falso::Mudo);
-
     let inicio = Instant::now();
     let salida = entorno.ejecutar_async(&["agentes", "--json"]).await;
     let tardo = inicio.elapsed();
@@ -1177,12 +1178,11 @@ async fn un_servidor_mudo_hace_salir_con_uno_a_los_cinco_segundos_y_peticiones_n
         "esperó {tardo:?}: debería ser el plazo de 5 s"
     );
     let valor = json_de(&salida);
-    assert!(
-        valor["peticiones"].is_null(),
-        "no se dice «ninguna»: {valor}"
-    );
+    for campo in ["libres", "conectados", "peticiones"] {
+        assert!(valor[campo].is_null(), "no se dice «ninguna»: {valor}");
+    }
     assert_eq!(
-        valor["agentes"][0]["nombre"], "claude",
+        valor["clave"]["prefijo"], clave.prefijo,
         "lo del almacén sale"
     );
     assert!(
@@ -1190,11 +1190,11 @@ async fn un_servidor_mudo_hace_salir_con_uno_a_los_cinco_segundos_y_peticiones_n
         "{}",
         texto(&salida.stderr)
     );
-    sin_secretos("la salida", &[&texto(&salida.stdout)], &[&claude], &[]);
+    sin_secretos("la salida", &[&texto(&salida.stdout)], &[&clave], &[]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn cortar_con_un_servidor_mudo_retira_los_permisos_lo_dice_y_anota_el_error() {
+async fn cortar_con_un_servidor_mudo_quita_los_modos_lo_dice_y_anota_el_error() {
     let entorno = Aislado::nuevo();
     let esc = escenario_de_corte(&entorno);
     let _falso = servidor_falso(&entorno, Falso::Mudo);
@@ -1202,31 +1202,31 @@ async fn cortar_con_un_servidor_mudo_retira_los_permisos_lo_dice_y_anota_el_erro
     let inicio = Instant::now();
     let salida = entorno.ejecutar_async(&["agentes", "cortar"]).await;
     let tardo = inicio.elapsed();
-    // Los permisos sí se retiraron: el código es 0.
+    // Los modos sí se quitaron: el código es 0.
     assert_eq!(salida.status.code(), Some(0), "{salida:?}");
     assert!(
         tardo >= Duration::from_secs(4) && tardo < Duration::from_secs(15),
         "esperó {tardo:?}"
     );
-    assert_eq!(texto(&salida.stdout), "Cortado: 3 permisos\n");
+    assert_eq!(texto(&salida.stdout), "Cortado: 3 modos (1 vía libre)\n");
     let errores = texto(&salida.stderr);
     assert!(
         errores.contains("no se pudo cortar en el servidor"),
         "{errores}"
     );
     assert!(errores.contains("no contestó en 5 s"), "{errores}");
-    for (id, retirado_en, retirado_por) in entorno.permisos_en_la_base() {
+    for (id, quitado_en, quitado_por) in entorno.modos_en_la_base() {
         if esc.vigentes.contains(&id) {
-            assert!(retirado_en.is_some());
-            assert_eq!(retirado_por.as_deref(), Some("corte"));
+            assert!(quitado_en.is_some());
+            assert_eq!(quitado_por.as_deref(), Some("corte"));
         }
     }
     let anotado = entorno.registro("agentes_cortados");
     assert_eq!(anotado.len(), 1, "{anotado:?}");
     assert!(
-        anotado[0]
-            .0
-            .starts_with("3 permisos retirados · el servidor no pudo cortar lo pendiente"),
+        anotado[0].0.starts_with(
+            "3 modos (1 vía libre) quitados · el servidor no pudo cortar lo pendiente"
+        ),
         "{anotado:?}"
     );
     assert_eq!(anotado[0].1, "error");
@@ -1246,16 +1246,16 @@ async fn si_el_servidor_recibe_la_orden_y_no_contesta_no_se_afirma_que_se_cortar
         tardo >= Duration::from_secs(4) && tardo < Duration::from_secs(15),
         "esperó {tardo:?}"
     );
-    // En la salida estándar, solo lo que sí se sabe: los permisos.
-    assert_eq!(texto(&salida.stdout), "Cortado: 3 permisos\n");
+    // En la salida estándar, solo lo que sí se sabe: los modos.
+    assert_eq!(texto(&salida.stdout), "Cortado: 3 modos (1 vía libre)\n");
     let errores = texto(&salida.stderr);
     assert!(
         errores.contains("no se sabe si se cortó lo pendiente y lo que corre"),
         "{errores}"
     );
-    for (id, retirado_en, _) in entorno.permisos_en_la_base() {
+    for (id, quitado_en, _) in entorno.modos_en_la_base() {
         if esc.vigentes.contains(&id) {
-            assert!(retirado_en.is_some());
+            assert!(quitado_en.is_some());
         }
     }
     let anotado = entorno.registro("agentes_cortados");
@@ -1268,7 +1268,7 @@ async fn si_el_servidor_recibe_la_orden_y_no_contesta_no_se_afirma_que_se_cortar
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn si_se_mata_la_orden_mientras_espera_al_servidor_los_permisos_ya_estaban_retirados() {
+async fn si_se_mata_la_orden_mientras_espera_al_servidor_los_modos_ya_estaban_quitados() {
     let entorno = Aislado::nuevo();
     let esc = escenario_de_corte(&entorno);
     let _falso = servidor_falso(&entorno, Falso::MudoAlCortar);
@@ -1279,36 +1279,33 @@ async fn si_se_mata_la_orden_mientras_espera_al_servidor_los_permisos_ya_estaban
         .stderr(Stdio::piped())
         .spawn()
         .expect("arrancando magi agentes cortar");
-    // Los permisos se retiran antes de hablar con el servidor: en cuanto la
-    // orden está esperando su respuesta, ya están retirados.
+    // Los modos se quitan antes de hablar con el servidor: en cuanto la orden
+    // está esperando su respuesta, ya están quitados.
     let fin = Instant::now() + Duration::from_secs(15);
     loop {
-        let retirados = entorno
-            .permisos_en_la_base()
+        let quitados = entorno
+            .modos_en_la_base()
             .iter()
-            .filter(|(id, retirado_en, _)| esc.vigentes.contains(id) && retirado_en.is_some())
+            .filter(|(id, quitado_en, _)| esc.vigentes.contains(id) && quitado_en.is_some())
             .count();
-        if retirados == esc.vigentes.len() {
+        if quitados == esc.vigentes.len() {
             break;
         }
-        assert!(Instant::now() < fin, "los permisos no se retiraron");
+        assert!(Instant::now() < fin, "los modos no se quitaron");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     hijo.kill().expect("matando la orden");
     let _ = hijo.wait();
-    for (id, retirado_en, retirado_por) in entorno.permisos_en_la_base() {
+    for (id, quitado_en, quitado_por) in entorno.modos_en_la_base() {
         if esc.vigentes.contains(&id) {
-            assert!(retirado_en.is_some());
-            assert_eq!(retirado_por.as_deref(), Some("corte"));
+            assert!(quitado_en.is_some());
+            assert_eq!(quitado_por.as_deref(), Some("corte"));
         }
     }
-    // Y la base no quedó rota: la orden siguiente funciona y no retira nada
-    // más.
+    // Y la base no quedó rota: la orden siguiente funciona.
     let salida = entorno.ejecutar(&["agentes", "--json"]);
     assert_eq!(salida.status.code(), Some(0), "{salida:?}");
-    let valor = json_de(&salida);
-    assert_eq!(valor["permisos"], serde_json::json!([]));
-    assert_eq!(valor["agentes"].as_array().unwrap().len(), 2);
+    assert_eq!(json_de(&salida)["modos"], serde_json::json!([]));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1334,15 +1331,15 @@ async fn un_servidor_de_otra_version_se_explica_y_no_impide_cortar() {
 
         let salida = entorno.ejecutar_async(&["agentes", "cortar"]).await;
         assert_eq!(salida.status.code(), Some(0), "{salida:?}");
-        assert_eq!(texto(&salida.stdout), "Cortado: 3 permisos\n");
+        assert_eq!(texto(&salida.stdout), "Cortado: 3 modos (1 vía libre)\n");
         assert!(
             texto(&salida.stderr).contains(instruccion),
             "{}",
             texto(&salida.stderr)
         );
-        for (id, retirado_en, _) in entorno.permisos_en_la_base() {
+        for (id, quitado_en, _) in entorno.modos_en_la_base() {
             if esc.vigentes.contains(&id) {
-                assert!(retirado_en.is_some());
+                assert!(quitado_en.is_some());
             }
         }
     }
@@ -1352,7 +1349,7 @@ async fn un_servidor_de_otra_version_se_explica_y_no_impide_cortar() {
 async fn lo_que_manda_un_servidor_roto_no_cuelga_ni_hace_panico_y_no_se_pinta() {
     for modo in [Falso::Basura, Falso::LineaGigante] {
         let entorno = Aislado::nuevo();
-        entorno.agente("claude", "");
+        entorno.clave();
         let _falso = servidor_falso(&entorno, modo);
         for argumentos in [&["agentes", "--json"][..], &["agentes", "cortar"][..]] {
             let inicio = Instant::now();
@@ -1381,7 +1378,7 @@ async fn lo_que_manda_un_servidor_roto_no_cuelga_ni_hace_panico_y_no_se_pinta() 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn un_servidor_hostil_no_consigue_pintar_controles_ni_pasarse_del_tope() {
     let entorno = Aislado::nuevo();
-    let claude = entorno.agente("claude", "");
+    let clave = entorno.clave();
     let _falso = servidor_falso(&entorno, Falso::Hostil);
 
     for argumentos in [&["agentes", "--json"][..], &["agentes"][..]] {
@@ -1403,6 +1400,14 @@ async fn un_servidor_hostil_no_consigue_pintar_controles_ni_pasarse_del_tope() {
             assert_eq!(peticiones.len(), 1000);
             assert!(peticiones[1]["resumen"].as_str().unwrap().chars().count() <= 1000);
             assert!(peticiones[0]["host"].as_str().unwrap().contains('\u{FFFD}'));
+            assert_eq!(peticiones[0]["modo"], "con_aprobacion");
+            // Los conectados llegaron detrás del ruido, saneados y con tope.
+            let conectados = valor["conectados"].as_array().unwrap();
+            assert_eq!(conectados.len(), 1000);
+            assert!(conectados[0]["nombre"]
+                .as_str()
+                .unwrap()
+                .contains('\u{FFFD}'));
         }
     }
 
@@ -1412,21 +1417,21 @@ async fn un_servidor_hostil_no_consigue_pintar_controles_ni_pasarse_del_tope() {
     assert_eq!(salida.status.code(), Some(0), "{salida:?}");
     assert_eq!(
         texto(&salida.stdout),
-        "Cortado: 0 permisos, 2 pendientes, 1 en curso\n"
+        "Cortado: 0 modos, 2 pendientes, 1 en curso\n"
     );
     let anotado = entorno.registro("agentes_cortados");
     assert_eq!(
         anotado,
         [(
-            "0 permisos retirados · 2 pendientes y 1 en curso cortadas".to_string(),
+            "0 modos quitados · 2 pendientes y 1 en curso cortadas".to_string(),
             "ok".to_string()
         )]
     );
-    sin_secretos("la salida", &[&entorno.logs()], &[&claude], &[]);
+    sin_secretos("la salida", &[&entorno.logs()], &[&clave], &[]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn si_el_servidor_se_cierra_a_mitad_del_corte_los_permisos_ya_estan_retirados() {
+async fn si_el_servidor_se_cierra_a_mitad_del_corte_los_modos_ya_estan_quitados() {
     for modo in [Falso::CierraAlCortar, Falso::ErrorAlCortar] {
         let entorno = Aislado::nuevo();
         let esc = escenario_de_corte(&entorno);
@@ -1434,7 +1439,7 @@ async fn si_el_servidor_se_cierra_a_mitad_del_corte_los_permisos_ya_estan_retira
 
         let salida = entorno.ejecutar_async(&["agentes", "cortar"]).await;
         assert_eq!(salida.status.code(), Some(0), "{salida:?}");
-        assert_eq!(texto(&salida.stdout), "Cortado: 3 permisos\n");
+        assert_eq!(texto(&salida.stdout), "Cortado: 3 modos (1 vía libre)\n");
         let errores = texto(&salida.stderr);
         assert!(!errores.contains('\u{1b}'), "{errores:?}");
         match modo {
@@ -1444,10 +1449,10 @@ async fn si_el_servidor_se_cierra_a_mitad_del_corte_los_permisos_ya_estan_retira
             ),
             _ => assert!(errores.contains("no puedo cortar"), "{errores}"),
         }
-        for (id, retirado_en, retirado_por) in entorno.permisos_en_la_base() {
+        for (id, quitado_en, quitado_por) in entorno.modos_en_la_base() {
             if esc.vigentes.contains(&id) {
-                assert!(retirado_en.is_some(), "permiso {id}");
-                assert_eq!(retirado_por.as_deref(), Some("corte"));
+                assert!(quitado_en.is_some(), "modo {id}");
+                assert_eq!(quitado_por.as_deref(), Some("corte"));
             }
         }
         // Se anota con el resultado de error y sin controles.
@@ -1602,7 +1607,7 @@ struct Puerta {
 }
 
 impl Puerta {
-    async fn conectada(rutas: &Rutas, clave: &str) -> Puerta {
+    async fn conectada(rutas: &Rutas, clave: &str, nombre: Option<&str>) -> Puerta {
         let flujo = UnixStream::connect(puerta::ruta_puerta(rutas))
             .await
             .expect("conectando a la puerta");
@@ -1619,7 +1624,7 @@ impl Puerta {
                 cliente: ClientePuerta::Mcp,
                 version_app: Some("1.7.0".into()),
                 pid: Some(4242),
-                nombre: None,
+                nombre: nombre.map(str::to_string),
             })
             .await;
         let respuesta = puerta.leer().await.expect("respuesta al Hola");
@@ -1816,58 +1821,55 @@ async fn leer_cuando_exista(ruta: &Path) -> String {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn con_servidor_y_sin_peticiones_la_lista_sale_vacia_y_no_null() {
+async fn con_servidor_y_sin_peticiones_las_listas_salen_vacias_y_no_null() {
     let mut montaje = Montaje::nuevo().await;
     let host = montaje.host("prueba-1");
-    let claude = montaje.entorno.agente("claude", "");
-    montaje.entorno.permiso(
-        claude.id,
-        NivelAgente::Shell,
-        false,
-        &[DestinoPermiso::Host(host)],
-        8,
-    );
+    let clave = montaje.entorno.clave();
+    montaje
+        .entorno
+        .modo(ModoAgente::ConAprobacion, &[DestinoModo::Host(host)]);
     montaje.arrancar_servidor().await;
     // Ni `magi agentes` ni `cortar` pasan por la puerta de los agentes: sin su
-    // socket, con la clave de un agente en el entorno, funcionan igual.
+    // socket, con la clave en el entorno, funcionan igual.
     std::fs::remove_file(puerta::ruta_puerta(&montaje.entorno.rutas)).unwrap();
 
     let salida = montaje.entorno.ejecutar_async(&["agentes", "--json"]).await;
     assert_eq!(salida.status.code(), Some(0), "{salida:?}");
     let valor = json_de(&salida);
     assert_eq!(valor["peticiones"], serde_json::json!([]), "{valor}");
-    assert_eq!(valor["permisos"].as_array().unwrap().len(), 1);
+    assert_eq!(valor["conectados"], serde_json::json!([]), "{valor}");
+    assert_eq!(valor["libres"], serde_json::json!([]), "{valor}");
+    assert_eq!(valor["modos"].as_array().unwrap().len(), 1);
+    assert_eq!(valor["clave"]["prefijo"], clave.prefijo);
     assert_eq!(texto(&salida.stderr), "");
 
     let salida = montaje.entorno.ejecutar_async(&["agentes"]).await;
     assert_eq!(salida.status.code(), Some(0), "{salida:?}");
     let tabla = texto(&salida.stdout);
     assert!(tabla.contains("Peticiones: 0"), "{tabla}");
+    assert!(tabla.contains("Conectados: 0"), "{tabla}");
     assert!(!tabla.contains(SIN_SERVIDOR), "{tabla}");
 
     let salida = montaje.entorno.ejecutar_async(&["agentes", "cortar"]).await;
     assert_eq!(salida.status.code(), Some(0), "{salida:?}");
     assert_eq!(
         texto(&salida.stdout),
-        "Cortado: 1 permiso, 0 pendientes, 0 en curso\n"
+        "Cortado: 1 modo, 0 pendientes, 0 en curso\n"
     );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn con_peticiones_pendientes_y_en_curso_las_enseña_sin_nada_del_inventario_ni_aprobar() {
+async fn con_peticiones_y_un_agente_conectado_lo_enseña_sin_nada_del_inventario_ni_aprobar() {
     let mut montaje = Montaje::nuevo().await;
     let host = montaje.host("prueba-1");
-    let claude = montaje.entorno.agente("claude", "");
-    montaje.entorno.permiso(
-        claude.id,
-        NivelAgente::Shell,
-        false,
-        &[DestinoPermiso::Host(host)],
-        8,
-    );
+    let clave = montaje.entorno.clave();
+    montaje
+        .entorno
+        .modo(ModoAgente::ConAprobacion, &[DestinoModo::Host(host)]);
     montaje.arrancar_servidor().await;
     let rutas = montaje.entorno.rutas.clone();
-    let mut puerta = Puerta::conectada(&rutas, &claude.clave).await;
+    // El agente se presenta como «Claude Code» (lo que da su cliente MCP).
+    let mut puerta = Puerta::conectada(&rutas, &clave.clave, Some("Claude Code")).await;
     let carpeta = tempfile::tempdir().unwrap();
     let pid = carpeta.path().join("pid");
     let en_curso = puerta
@@ -1878,8 +1880,6 @@ async fn con_peticiones_pendientes_y_en_curso_las_enseña_sin_nada_del_inventari
     assert_eq!(ventana.aprobar(en_curso).await, EstadoPeticion::EnCurso);
     leer_cuando_exista(&pid).await;
 
-    // Con una clave que no vale para nada puesta en el entorno: la orden no va
-    // por la puerta y no la usa.
     let salida = montaje.entorno.ejecutar_async(&["agentes", "--json"]).await;
     assert_eq!(salida.status.code(), Some(0), "{salida:?}");
     let bruto = texto(&salida.stdout);
@@ -1892,13 +1892,15 @@ async fn con_peticiones_pendientes_y_en_curso_las_enseña_sin_nada_del_inventari
             "agente",
             "host",
             "herramienta",
-            "nivel",
+            "modo",
             "estado",
             "resumen",
             "creada_en",
             "caduca_en",
             "delibera",
             "sudo",
+            "libre",
+            "sudo_libre",
         ],
     );
     let peticiones = valor["peticiones"].as_array().unwrap();
@@ -1906,12 +1908,14 @@ async fn con_peticiones_pendientes_y_en_curso_las_enseña_sin_nada_del_inventari
     let de = |id: u64| peticiones.iter().find(|fila| fila["id"] == id).unwrap();
     assert_eq!(de(en_curso)["estado"], "en_curso");
     assert_eq!(de(pendiente)["estado"], "pendiente");
-    assert_eq!(de(pendiente)["agente"], "claude");
+    // El nombre declarado, normalizado por el servidor.
+    assert_eq!(de(pendiente)["agente"], "claude-code");
     assert_eq!(de(pendiente)["host"], "prueba-1");
     assert_eq!(de(pendiente)["herramienta"], "ejecutar");
-    assert_eq!(de(pendiente)["nivel"], "shell");
+    assert_eq!(de(pendiente)["modo"], "con_aprobacion");
     assert_eq!(de(pendiente)["sudo"], "no");
     assert_eq!(de(pendiente)["delibera"], false);
+    assert_eq!(de(pendiente)["libre"], false);
     assert!(
         de(pendiente)["resumen"]
             .as_str()
@@ -1925,11 +1929,33 @@ async fn con_peticiones_pendientes_y_en_curso_las_enseña_sin_nada_del_inventari
     // Orden de la más antigua a la más nueva.
     assert_eq!(peticiones[0]["id"], en_curso);
 
+    // El agente conectado, por su nombre declarado (el AC de la 18b).
+    orden_de_claves(
+        &bruto,
+        "\"conectados\"",
+        &[
+            "nombre",
+            "cliente",
+            "pid",
+            "desde",
+            "ultima_llamada",
+            "peticiones_vivas",
+        ],
+    );
+    let conectados = valor["conectados"].as_array().unwrap();
+    assert_eq!(conectados.len(), 1, "{bruto}");
+    assert_eq!(conectados[0]["nombre"], "claude-code");
+    assert_eq!(conectados[0]["cliente"], "mcp");
+    assert_eq!(conectados[0]["pid"], 4242);
+    assert!(conectados[0]["desde"].as_i64().unwrap() > 0);
+
     let tabla = texto(&montaje.entorno.ejecutar_async(&["agentes"]).await.stdout);
     assert!(
         tabla.contains("Peticiones: 2 (1 pendiente, 1 en curso)"),
         "{tabla}"
     );
+    assert!(tabla.contains("Conectados: 1"), "{tabla}");
+    assert!(tabla.contains("claude-code"), "{tabla}");
     assert!(tabla.contains("prueba-1"), "{tabla}");
     assert!(tabla.contains("marca-pendiente"), "{tabla}");
     assert!(tabla.contains(&pendiente.to_string()), "{tabla}");
@@ -1943,7 +1969,7 @@ async fn con_peticiones_pendientes_y_en_curso_las_enseña_sin_nada_del_inventari
             &texto(&salida.stderr),
             &montaje.entorno.logs(),
         ],
-        &[&claude],
+        &[&clave],
         &["127.0.0.1", "usuario1", &montaje.puerto_ssh.to_string()],
     );
     // Listar no aprueba nada: la pendiente sigue sin ejecutarse.
@@ -1958,17 +1984,13 @@ async fn con_peticiones_pendientes_y_en_curso_las_enseña_sin_nada_del_inventari
 async fn cortar_con_servidor_corta_la_pendiente_y_la_que_corre_y_el_proceso_remoto_desaparece() {
     let mut montaje = Montaje::nuevo().await;
     let host = montaje.host("prueba-1");
-    let claude = montaje.entorno.agente("claude", "");
-    montaje.entorno.permiso(
-        claude.id,
-        NivelAgente::Shell,
-        false,
-        &[DestinoPermiso::Host(host)],
-        8,
-    );
+    let clave = montaje.entorno.clave();
+    montaje
+        .entorno
+        .modo(ModoAgente::ConAprobacion, &[DestinoModo::Host(host)]);
     montaje.arrancar_servidor().await;
     let rutas = montaje.entorno.rutas.clone();
-    let mut puerta = Puerta::conectada(&rutas, &claude.clave).await;
+    let mut puerta = Puerta::conectada(&rutas, &clave.clave, None).await;
 
     let carpeta = tempfile::tempdir().unwrap();
     let pid_fichero = carpeta.path().join("pid");
@@ -1989,7 +2011,7 @@ async fn cortar_con_servidor_corta_la_pendiente_y_la_que_corre_y_el_proceso_remo
         .entorno
         .comando(
             &["agentes", "cortar"],
-            &[("MAGI_AGENTE_CLAVE", claude.clave.as_str())],
+            &[("MAGI_AGENTE_CLAVE", clave.clave.as_str())],
         )
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -2002,7 +2024,7 @@ async fn cortar_con_servidor_corta_la_pendiente_y_la_que_corre_y_el_proceso_remo
     assert_eq!(salida.status.code(), Some(0), "{salida:?}");
     assert_eq!(
         texto(&salida.stdout),
-        "Cortado: 1 permiso, 1 pendiente, 1 en curso\n",
+        "Cortado: 1 modo, 1 pendiente, 1 en curso\n",
         "{}",
         texto(&salida.stderr)
     );
@@ -2038,18 +2060,18 @@ async fn cortar_con_servidor_corta_la_pendiente_y_la_que_corre_y_el_proceso_remo
     assert_eq!(
         anotado,
         [(
-            "1 permisos retirados · 1 pendientes y 1 en curso cortadas".to_string(),
+            "1 modo quitado · 1 pendientes y 1 en curso cortadas".to_string(),
             "ok".to_string()
         )],
         "{}",
         montaje.entorno.registro_entero()
     );
-    for (_, retirado_en, retirado_por) in montaje.entorno.permisos_en_la_base() {
-        assert!(retirado_en.is_some());
-        assert_eq!(retirado_por.as_deref(), Some("corte"));
+    for (_, quitado_en, quitado_por) in montaje.entorno.modos_en_la_base() {
+        assert!(quitado_en.is_some());
+        assert_eq!(quitado_por.as_deref(), Some("corte"));
     }
 
-    // Lo que llegue después, sin permiso.
+    // Lo que llegue después, sin modo.
     match puerta
         .pedir(|id| MensajePuertaCliente::Ejecutar {
             id,
@@ -2071,20 +2093,20 @@ async fn cortar_con_servidor_corta_la_pendiente_y_la_que_corre_y_el_proceso_remo
     assert_eq!(salida.status.code(), Some(0), "{salida:?}");
     assert_eq!(
         texto(&salida.stdout),
-        "Cortado: 0 permisos, 0 pendientes, 0 en curso\n"
+        "Cortado: 0 modos, 0 pendientes, 0 en curso\n"
     );
     assert_eq!(montaje.entorno.registro("agentes_cortados").len(), 2);
 
-    // Y la lista ya no ve nada pendiente ni permisos vigentes.
+    // Y la lista ya no ve nada pendiente ni modos vigentes.
     let salida = montaje.entorno.ejecutar_async(&["agentes", "--json"]).await;
     let valor = json_de(&salida);
-    assert_eq!(valor["permisos"], serde_json::json!([]));
+    assert_eq!(valor["modos"], serde_json::json!([]));
     assert_eq!(valor["peticiones"], serde_json::json!([]));
 
     sin_secretos(
         "registro o log",
         &[&montaje.entorno.registro_entero(), &montaje.entorno.logs()],
-        &[&claude],
+        &[&clave],
         &[],
     );
 }

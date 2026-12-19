@@ -1,6 +1,8 @@
-//! Pruebas de `magi mcp` (Fase 18, informe §5.1, §5.2, §7.9 y §7.10): el
-//! binario real hablando JSON-RPC 2.0 por stdin y stdout contra una puerta de
-//! agentes de mentira (protocolo v1, respuestas enlatadas).
+//! Pruebas de `magi mcp` (Fase 18, informe §5.1, §5.2, §7.9 y §7.10; Fase 18b,
+//! §5.2, §5.5 y §7.9): el binario real hablando JSON-RPC 2.0 por stdin y stdout
+//! contra una puerta de agentes de mentira (protocolo de la puerta v2,
+//! respuestas enlatadas): la clave de `MAGI_AGENTE_CLAVE` o de
+//! `agentes.clave`, su relectura tras rehacerla y el nombre declarado.
 //!
 //! Sin red, sin servidor de sesiones y sin el llavero del sistema: la puerta
 //! falsa no pide nunca la contraseña de un host (la resolución de
@@ -70,6 +72,24 @@ impl ProcesoMcp {
 
     fn sin_saludo(entorno: &Entorno, clave: Option<&str>) -> Self {
         Self::lanzar_comando(entorno.comando(&["mcp"], clave), clave)
+    }
+
+    /// Arranca `magi mcp` con este comando y hace el saludo de MCP
+    /// presentándose como `cliente` (`clientInfo.name`). `secreta` es la clave
+    /// que no debe salir por ninguna parte.
+    fn arrancar_como(comando: Command, secreta: Option<&str>, cliente: &str) -> Self {
+        let mut proceso = Self::lanzar_comando(comando, secreta);
+        let inicio = proceso.peticion(
+            "initialize",
+            json!({
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": {"name": cliente, "version": "0"}
+            }),
+        );
+        assert_eq!(inicio["serverInfo"]["name"], "magi", "{inicio}");
+        proceso.notificar("notifications/initialized");
+        proceso
     }
 
     /// Como [`Self::arrancar`], con un comando ya preparado (otro `PATH`, el
@@ -367,7 +387,12 @@ fn sin_clave_sale_con_1_y_dice_como_configurarlo_sin_tocar_el_socket() {
             .unwrap();
         assert_eq!(estado.code(), Some(1), "{clave:?}: {errores}");
         assert_eq!(salida, "", "stdout es solo JSON-RPC: nada sin servidor MCP");
-        assert!(errores.contains("MAGI_AGENTE_CLAVE"), "{errores}");
+        assert!(errores.contains("sin_clave"), "{errores}");
+        // Sin la variable ni `agentes.clave`: lo dice y cómo arreglarlo.
+        assert!(
+            errores.contains("MAGI_AGENTE_CLAVE no está definida y no existe agentes.clave"),
+            "{errores}"
+        );
         assert!(errores.contains("magi agentes config"), "{errores}");
         assert_eq!(puerta.conexiones(), 0, "no tocó el socket");
     }
@@ -507,10 +532,11 @@ fn una_llamada_hecha_lleva_el_texto_y_el_contenido_estructurado() {
             cliente,
             version_app,
             pid,
-            // CONTRATO-S1-C: el nombre del cliente MCP (`clientInfo.name`).
-            nombre: _,
+            nombre,
         } => {
             assert_eq!(*version, 2);
+            // Sin `MAGI_AGENTE_NOMBRE`, el del cliente MCP (`clientInfo.name`).
+            assert_eq!(nombre.as_deref(), Some("prueba"));
             assert_eq!(clave.como_str(), CLAVE);
             assert_eq!(format!("{cliente:?}"), "Mcp");
             assert_eq!(version_app.as_deref(), Some(env!("CARGO_PKG_VERSION")));
@@ -1404,5 +1430,210 @@ fn el_servidor_que_se_lanza_y_sale_no_deja_zombis() {
     );
     let zombis = zombis_de(mcp.hijo.id());
     assert!(zombis.is_empty(), "hijos sin recoger: {zombis:?}");
+    mcp.terminar();
+}
+
+// ------------------------------------- la clave del fichero y el nombre (18b)
+
+/// Una clave de formato válido, distinta para cada `numero`.
+fn clave_k(numero: u8) -> String {
+    format!(
+        "magi_ag_{}",
+        char::from(b'a' + numero).to_string().repeat(43)
+    )
+}
+
+/// Contesta `hosts` con una lista.
+fn responde_hosts() -> Manejador {
+    Arc::new(|mensaje| match mensaje {
+        MensajePuertaCliente::Hosts { id } => {
+            vec![Reaccion::Enviar(MensajePuertaServidor::ListaHosts {
+                id: *id,
+                texto: "<datos-del-host>web-01 · mirar</datos-del-host>".into(),
+                datos: json!({"hosts": [{"nombre": "web-01", "modo": "mirar"}]}),
+            })]
+        }
+        _ => Vec::new(),
+    })
+}
+
+/// La clave y el nombre de cada `Hola` que vio la puerta.
+fn saludos_de(puerta: &PuertaFalsa) -> Vec<(String, Option<String>)> {
+    puerta
+        .saludos()
+        .iter()
+        .map(|hola| match hola {
+            MensajePuertaCliente::Hola { clave, nombre, .. } => {
+                (clave.como_str().to_string(), nombre.clone())
+            }
+            otro => panic!("no es un Hola: {otro:?}"),
+        })
+        .collect()
+}
+
+/// `magi mcp` sin clave usable: sale con 1 y devuelve su salida de errores.
+fn mcp_que_no_arranca(entorno: &Entorno) -> String {
+    let salida = entorno
+        .comando(&["mcp"], None)
+        .stdin(Stdio::null())
+        .output()
+        .expect("ejecutando magi mcp");
+    assert_eq!(salida.status.code(), Some(1), "{salida:?}");
+    assert!(salida.stdout.is_empty(), "stdout es solo JSON-RPC");
+    String::from_utf8_lossy(&salida.stderr).to_string()
+}
+
+/// El AC de la 18b: con `agentes.clave` en 644, `magi mcp` da `sin_clave` con
+/// el motivo, no presenta la clave a la puerta y no la dice. Lo mismo con un
+/// enlace o un fichero sin formato.
+#[test]
+fn con_agentes_clave_644_da_sin_clave_con_el_motivo_y_no_presenta_la_clave() {
+    let entorno = Entorno::nuevo();
+    let puerta = PuertaFalsa::arrancar(&entorno, bienvenida(), responde_hosts());
+    let clave = clave_k(1);
+
+    entorno.escribir_clave(&clave, 0o644);
+    let errores = mcp_que_no_arranca(&entorno);
+    assert!(errores.contains("sin_clave"), "{errores}");
+    assert!(
+        errores.contains("agentes.clave tiene permisos para el grupo u otros usuarios"),
+        "{errores}"
+    );
+    assert!(errores.contains("debe ser 600"), "{errores}");
+    assert!(!errores.contains(&clave), "la clave salió: {errores}");
+
+    // Un enlace a un fichero 600: tampoco se sigue.
+    let real = entorno.raiz.join("clave-real");
+    std::fs::write(&real, format!("{clave}\n")).unwrap();
+    std::fs::set_permissions(&real, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+    std::fs::remove_file(entorno.ruta_clave()).unwrap();
+    std::os::unix::fs::symlink(&real, entorno.ruta_clave()).unwrap();
+    let errores = mcp_que_no_arranca(&entorno);
+    assert!(errores.contains("enlace simbólico"), "{errores}");
+    assert!(!errores.contains(&clave), "{errores}");
+
+    // Algo que no es una clave.
+    std::fs::remove_file(entorno.ruta_clave()).unwrap();
+    entorno.escribir_clave("no es una clave", 0o600);
+    let errores = mcp_que_no_arranca(&entorno);
+    assert!(errores.contains("no contiene una clave"), "{errores}");
+
+    assert_eq!(puerta.conexiones(), 0, "no se presentó ninguna clave");
+}
+
+#[test]
+fn sin_la_variable_la_clave_sale_de_agentes_clave() {
+    let entorno = Entorno::nuevo();
+    let clave = clave_k(2);
+    entorno.escribir_clave(&clave, 0o600);
+    let puerta = PuertaFalsa::arrancar(&entorno, bienvenida(), responde_hosts());
+    let mut mcp =
+        ProcesoMcp::arrancar_como(entorno.comando(&["mcp"], None), Some(&clave), "prueba");
+    let hosts = mcp.herramienta("hosts", json!({}));
+    assert_eq!(hosts["isError"], false, "{hosts}");
+    assert_eq!(
+        saludos_de(&puerta),
+        [(clave.clone(), Some("prueba".to_string()))]
+    );
+    mcp.terminar();
+}
+
+/// El AC del nombre, del lado del cliente: un cliente MCP que se presenta como
+/// «Claude Code» y sin `MAGI_AGENTE_NOMBRE` manda ese nombre en el `Hola` (el
+/// servidor lo normaliza a `claude-code`); con la variable, manda la variable.
+#[test]
+fn el_nombre_es_el_de_magi_agente_nombre_o_el_del_cliente_mcp() {
+    let entorno = Entorno::nuevo();
+    let puerta = PuertaFalsa::arrancar(&entorno, bienvenida(), responde_hosts());
+
+    let mut mcp = ProcesoMcp::arrancar_como(
+        entorno.comando(&["mcp"], Some(CLAVE)),
+        Some(CLAVE),
+        "Claude Code",
+    );
+    assert_eq!(mcp.herramienta("hosts", json!({}))["isError"], false);
+    mcp.terminar();
+
+    let mut comando = entorno.comando(&["mcp"], Some(CLAVE));
+    comando.env("MAGI_AGENTE_NOMBRE", "revisor");
+    let mut mcp = ProcesoMcp::arrancar_como(comando, Some(CLAVE), "Claude Code");
+    assert_eq!(mcp.herramienta("hosts", json!({}))["isError"], false);
+    mcp.terminar();
+
+    let nombres: Vec<Option<String>> = saludos_de(&puerta).into_iter().map(|(_, n)| n).collect();
+    assert_eq!(
+        nombres,
+        [Some("Claude Code".to_string()), Some("revisor".to_string())]
+    );
+}
+
+/// El AC de rehacer, del lado de `magi mcp`: tras rehacer la clave (el fichero
+/// cambia y la puerta solo admite la nueva), la siguiente llamada funciona sin
+/// tocar la configuración del agente, y una clave copiada antes da
+/// `clave_no_valida`.
+#[test]
+fn tras_rehacer_la_clave_la_siguiente_llamada_relee_el_fichero_y_sigue() {
+    let entorno = Entorno::nuevo();
+    let (vieja, nueva) = (clave_k(3), clave_k(4));
+    entorno.escribir_clave(&vieja, 0o600);
+    let vigente = Arc::new(Mutex::new(vieja.clone()));
+    let puerta =
+        PuertaFalsa::arrancar_con_clave_vigente(&entorno, Arc::clone(&vigente), responde_hosts());
+    let mut mcp =
+        ProcesoMcp::arrancar_como(entorno.comando(&["mcp"], None), Some(&vieja), "prueba");
+    assert_eq!(mcp.herramienta("hosts", json!({}))["isError"], false);
+
+    // Se rehace: MAGI escribe la nueva y la puerta deja de admitir la vieja.
+    *vigente.lock().unwrap() = nueva.clone();
+    std::fs::remove_file(entorno.ruta_clave()).unwrap();
+    entorno.escribir_clave(&nueva, 0o600);
+    let hosts = mcp.herramienta("hosts", json!({}));
+    assert_eq!(hosts["isError"], false, "{hosts}");
+    assert_eq!(hosts["structuredContent"]["estado"], "hecha");
+    // Un saludo con cada clave: la conexión vieja no se reutiliza.
+    let claves: Vec<String> = saludos_de(&puerta).into_iter().map(|(c, _)| c).collect();
+    assert_eq!(claves, [vieja.clone(), nueva.clone()]);
+    // La petición rechazada se repitió una sola vez.
+    let pedidas = puerta
+        .peticiones()
+        .iter()
+        .filter(|m| matches!(m, MensajePuertaCliente::Hosts { .. }))
+        .count();
+    assert_eq!(pedidas, 3);
+    mcp.terminar();
+
+    // Una clave copiada antes (la de la variable) ya no vale: no se relee.
+    let mut copiada = ProcesoMcp::arrancar_como(
+        entorno.comando(&["mcp"], Some(&vieja)),
+        Some(&vieja),
+        "prueba",
+    );
+    let llamada = copiada.herramienta("hosts", json!({}));
+    assert_eq!(llamada["isError"], true, "{llamada}");
+    assert_eq!(llamada["structuredContent"]["codigo"], "clave_no_valida");
+    copiada.terminar();
+    let claves: Vec<String> = saludos_de(&puerta).into_iter().map(|(c, _)| c).collect();
+    assert_eq!(
+        claves.len(),
+        3,
+        "la copiada saludó una vez y no releyó: {claves:?}"
+    );
+}
+
+/// Si el fichero sigue con la misma clave, la llamada da `clave_no_valida`
+/// tras una sola relectura, sin repetirla.
+#[test]
+fn si_el_fichero_trae_la_misma_clave_da_clave_no_valida_sin_repetir() {
+    let entorno = Entorno::nuevo();
+    let (vieja, vigente) = (clave_k(5), clave_k(6));
+    entorno.escribir_clave(&vieja, 0o600);
+    let vigente = Arc::new(Mutex::new(vigente));
+    let puerta = PuertaFalsa::arrancar_con_clave_vigente(&entorno, vigente, responde_hosts());
+    let mut mcp =
+        ProcesoMcp::arrancar_como(entorno.comando(&["mcp"], None), Some(&vieja), "prueba");
+    let llamada = mcp.herramienta("hosts", json!({}));
+    assert_eq!(llamada["isError"], true, "{llamada}");
+    assert_eq!(llamada["structuredContent"]["codigo"], "clave_no_valida");
+    assert_eq!(puerta.saludos().len(), 1, "no se repite con la misma clave");
     mcp.terminar();
 }

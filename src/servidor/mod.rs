@@ -522,6 +522,9 @@ pub async fn arrancar_con(
     tokio::spawn(ejecuciones::revisar(estado.clone()));
     tokio::spawn(escritorios::revisar(estado.clone()));
     tokio::spawn(puerta_peticiones::revisar(estado.clone()));
+    // La puerta (Fase 18b): `AgentesConectados` agrupado y la relectura de los
+    // modos cada 30 s.
+    tokio::spawn(puerta::revisar(estado.clone()));
     if termux.is_some() {
         tokio::spawn(android::reconciliar(estado.clone()));
         // Los avisos de Android de las peticiones de agente (Fase 18).
@@ -1180,6 +1183,7 @@ fn enviar_bienvenida(estado_bloqueado: &mut EstadoServidor, cliente_id: u32) {
     // La actividad de los agentes (Fase 18) se calcula antes de tomar al
     // cliente: poda lo que pasó su hora.
     let actividad_agentes = estado_bloqueado.peticiones_agentes.lista_actividad();
+    let conectados = puerta::conectados(estado_bloqueado);
     let Some(cliente) = estado_bloqueado.clientes.get(&cliente_id) else {
         return;
     };
@@ -1198,10 +1202,15 @@ fn enviar_bienvenida(estado_bloqueado: &mut EstadoServidor, cliente_id: u32) {
         peticiones_agente: estado_bloqueado.peticiones_agentes.lista(),
     };
     difusion::enviar(cliente, mensaje);
-    // CONTRATO-S1-PUERTA: `AgentesConectados` (v12) va siempre detrás de la
-    // Bienvenida, aunque esté vacía, en este mismo bloqueo
-    // (`puerta::conectados`). CONTRATO-S2-LIBRE: después, `LibreAgentes` y los
-    // resúmenes de la vía libre guardados (solo a una ventana interactiva).
+    // Las conexiones de la puerta (v12) van siempre detrás de la Bienvenida,
+    // aunque no haya ninguna, en este mismo bloqueo: quien las espera (la vista
+    // Agentes, `magi agentes`) sabe que llegan y no tiene que adivinar cuándo.
+    // CONTRATO-S2-LIBRE: después, `LibreAgentes` y los resúmenes de la vía
+    // libre guardados (solo a una ventana interactiva).
+    difusion::enviar(
+        cliente,
+        MensajeServidor::AgentesConectados { lista: conectados },
+    );
     // La actividad de los agentes va detrás de la Bienvenida, en el mismo
     // bloqueo, cuando hay alguna (otra difusión completa, T27).
     if !actividad_agentes.is_empty() {

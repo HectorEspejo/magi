@@ -12,9 +12,9 @@ source: tests/redimensionado/arnes.rs
 │                                                                              │
 │ AGENTES                                                                      │
 │  [ ] Nunca para agentes (etiqueta sin-agentes)                               │
-│      claude · shell · por host · quedan 5 h                                  │
-│      claude · mirar · por grupo «produccion» · quedan 2 h                    │
-│      opencode · operar · por etiqueta «web» · sensibles · quedan 1 d         │
+│      con aprobación · por host · quedan 5 h                                  │
+│      mirar · por grupo «produccion» · quedan 2 h                             │
+│      mirar · por etiqueta «web» · quedan 1 d                                 │
 │  Espacio marca · Tab siguiente · Ctrl+S guardar                              │
 │  TÚNELES                                                             n nuevo │
 │      [a] local    127.0.0.1:5432 → 127.0.0.1:5432                    postgres│

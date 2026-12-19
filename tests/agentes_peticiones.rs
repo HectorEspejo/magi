@@ -32,7 +32,7 @@ use magi::agentes::protocolo::{
     VERSION_PUERTA,
 };
 use magi::agentes::salida::bloques_de_datos;
-use magi::almacen::agentes::{DestinoPermiso, NivelAgente};
+use magi::almacen::agentes::{DestinoModo, ModoAgente};
 use magi::config::{AvisoEscritorioAgentes, Config, Rutas};
 use magi::deliberacion::{
     ComprobacionesHost, DatosVerificaciones, NuevaDeliberacion, ResultadoDeliberacion, Veredicto,
@@ -43,6 +43,7 @@ use magi::protocolo::{
 };
 use magi::servidor::puerta::{self, GanchoPruebas};
 
+use comun::agentes::{dar_modo, quitar_modo, sembrar_clave};
 use comun::*;
 
 // ------------------------------------------------------------- el agente
@@ -63,6 +64,17 @@ impl Puerta {
     /// Como `conectada`, con el tipo de cliente que se declara en el `Hola`
     /// (`Cli` es `magi agente`: una conexión por invocación).
     async fn conectada_como(rutas: &Rutas, clave: &str, cliente: ClientePuerta) -> Puerta {
+        Self::conectada_con(rutas, clave, cliente, "claude").await
+    }
+
+    /// Como `conectada_como`, con el nombre que declara el agente (Fase 18b:
+    /// sirve para leer, no da permisos; todo va por la clave).
+    async fn conectada_con(
+        rutas: &Rutas,
+        clave: &str,
+        cliente: ClientePuerta,
+        nombre: &str,
+    ) -> Puerta {
         let stream = UnixStream::connect(puerta::ruta_puerta(rutas))
             .await
             .expect("conectando a la puerta");
@@ -78,7 +90,7 @@ impl Puerta {
                 cliente,
                 version_app: Some("1.7.0".into()),
                 pid: Some(4242),
-                nombre: None,
+                nombre: Some(nombre.into()),
             })
             .await;
         let respuesta = puerta.leer().await.expect("respuesta al Hola");
@@ -199,28 +211,37 @@ fn con_almacen<R>(rutas: &Rutas, trabajo: impl FnOnce(&magi::almacen::Almacen) -
     resultado
 }
 
+/// Lo que se siembra para los agentes (Fase 18b): la clave del equipo y un modo
+/// en los hosts de la prueba.
 struct Agente {
-    id: i64,
     clave: String,
-    permiso_id: i64,
+    /// El prefijo de la clave, el que anota REGISTRO.
+    prefijo: String,
+    modo_id: i64,
 }
 
-fn sembrar(rutas: &Rutas, nombre: &str, nivel: NivelAgente, hosts: &[i64]) -> Agente {
-    let destinos: Vec<DestinoPermiso> = hosts.iter().map(|id| DestinoPermiso::Host(*id)).collect();
-    con_almacen(rutas, |almacen| {
-        let generada = claves::generar().expect("clave");
-        let id = almacen
-            .crear_agente(nombre, "", &generada.hash, &generada.prefijo)
-            .expect("ficha");
-        let permiso_id = almacen
-            .dar_permiso_agente(id, nivel, false, &destinos, 8)
-            .expect("permiso");
-        Agente {
-            id,
-            clave: generada.clave.to_string(),
-            permiso_id,
-        }
-    })
+/// La clave del equipo (la de todos los agentes) y un modo en esos hosts.
+fn sembrar(rutas: &Rutas, modo: ModoAgente, hosts: &[i64]) -> Agente {
+    let clave = sembrar_clave(rutas);
+    let destinos: Vec<DestinoModo> = hosts.iter().map(|id| DestinoModo::Host(*id)).collect();
+    let modo_id = dar_modo(rutas, modo, &destinos);
+    Agente {
+        prefijo: claves::prefijo_si_tiene_formato(&clave).expect("prefijo"),
+        clave,
+        modo_id,
+    }
+}
+
+/// Rehace la clave del equipo (como `R` en la vista Agentes): la anterior deja
+/// de valer desde su siguiente petición. Devuelve la nueva.
+fn rehacer_clave(rutas: &Rutas) -> String {
+    sembrar_clave(rutas)
+}
+
+/// El principio de una fila `agente_accion` de un agente que se presenta como
+/// `nombre` con esa clave por `magi mcp`.
+fn fila_de(agente: &Agente, nombre: &str) -> String {
+    format!("agente {nombre} · clave {} · cliente mcp", agente.prefijo)
 }
 
 fn filas(escenario: &Escenario, tipo: &str) -> Vec<String> {
@@ -269,13 +290,13 @@ fn config_de_pruebas() -> Config {
 }
 
 impl Banco {
-    async fn nuevo(nivel: NivelAgente) -> Banco {
-        Self::con_config(nivel, config_de_pruebas()).await
+    async fn nuevo(modo: ModoAgente) -> Banco {
+        Self::con_config(modo, config_de_pruebas()).await
     }
 
-    async fn con_config(nivel: NivelAgente, config: Config) -> Banco {
+    async fn con_config(modo: ModoAgente, config: Config) -> Banco {
         Self::con_opciones(
-            nivel,
+            modo,
             OpcionesEscenario {
                 hosts: 1,
                 sftp: true,
@@ -286,10 +307,10 @@ impl Banco {
         .await
     }
 
-    async fn con_opciones(nivel: NivelAgente, opciones: OpcionesEscenario) -> Banco {
+    async fn con_opciones(modo: ModoAgente, opciones: OpcionesEscenario) -> Banco {
         let escenario = escenario(opciones).await;
         let rutas = escenario.rutas().clone();
-        let agente = sembrar(&rutas, "claude", nivel, &[escenario.hosts[0]]);
+        let agente = sembrar(&rutas, modo, &[escenario.hosts[0]]);
         let puerta = Puerta::conectada(&rutas, &agente.clave).await;
         // Un tramo corto por defecto: las pruebas no esperan 50 s.
         con_gancho(&escenario, tramo(400));
@@ -348,6 +369,20 @@ impl Banco {
         sudo: Option<&str>,
         deliberacion: Option<DeliberacionLanzada>,
     ) -> ResolucionAgente {
+        self.resolver_con(peticion, decision, motivo, sudo, deliberacion, false)
+            .await
+    }
+
+    /// Como `resolver`, con «hasta que acabe la ventana» (v12) si se pide.
+    async fn resolver_con(
+        &mut self,
+        peticion: u64,
+        decision: DecisionAgente,
+        motivo: Option<&str>,
+        sudo: Option<&str>,
+        deliberacion: Option<DeliberacionLanzada>,
+        sudo_hasta_fin: bool,
+    ) -> ResolucionAgente {
         let peticion_id = self.siguiente_ventana();
         self.escenario
             .enviar(&MensajeCliente::ResolverPeticionAgente {
@@ -357,7 +392,7 @@ impl Banco {
                 motivo: motivo.map(str::to_string),
                 sudo: sudo.map(Secreto::nuevo),
                 deliberacion,
-                sudo_hasta_fin: false,
+                sudo_hasta_fin,
             })
             .await;
         let respuesta = self
@@ -508,7 +543,8 @@ fn ultima_actividad(escenario: &Escenario) -> Vec<InfoActividadAgente> {
 }
 
 /// Una ventana nueva y lo primero que le llega (la `Bienvenida` y, si hay,
-/// la actividad).
+/// la actividad). Desde la Fase 18b, detrás de la `Bienvenida` van siempre los
+/// agentes conectados (`AgentesConectados`): no cuentan aquí.
 async fn ventana_nueva(rutas: &Rutas) -> (Ventana, MensajeServidor, Option<MensajeServidor>) {
     let mut stream = UnixStream::connect(magi::servidor::ruta_socket(rutas))
         .await
@@ -529,13 +565,18 @@ async fn ventana_nueva(rutas: &Rutas) -> (Ventana, MensajeServidor, Option<Mensa
         panic!("se esperaba Bienvenida y llegó {bienvenida:?}");
     };
     let cliente_id = *cliente_id;
-    // Lo que va pegado a la Bienvenida: la actividad, si hay.
-    let siguiente = tokio::time::timeout(
-        Duration::from_millis(300),
-        siguiente_framed::<MensajeServidor, _>(&mut lector),
-    )
-    .await
-    .ok();
+    // Lo que va pegado a la Bienvenida: la actividad, si hay, detrás de los
+    // agentes conectados.
+    let mut siguiente = None;
+    let fin = tokio::time::Instant::now() + Duration::from_millis(300);
+    while let Ok(mensaje) =
+        tokio::time::timeout_at(fin, siguiente_framed::<MensajeServidor, _>(&mut lector)).await
+    {
+        if !matches!(mensaje, MensajeServidor::AgentesConectados { .. }) {
+            siguiente = Some(mensaje);
+            break;
+        }
+    }
     (
         Ventana {
             cliente_id,
@@ -566,7 +607,7 @@ async fn sin_ventana(escenario: &mut Escenario) {
 
 #[tokio::test]
 async fn una_orden_libre_queda_pendiente_se_aprueba_y_el_agente_recibe_la_salida() {
-    let mut banco = Banco::nuevo(NivelAgente::Shell).await;
+    let mut banco = Banco::nuevo(ModoAgente::ConAprobacion).await;
     let orden = "echo salida-$((6*7))";
     let peticion = banco.pendiente(orden).await;
     assert!(peticion >= 1 << 50, "el id vive en su rango (2^50)");
@@ -645,9 +686,10 @@ async fn una_orden_libre_queda_pendiente_se_aprueba_y_el_agente_recibe_la_salida
     assert_eq!(acciones.len(), 1, "{acciones:?}");
     let fila = &acciones[0];
     assert!(
-        fila.starts_with(
-            "agente claude · ejecutar · nivel shell · aprobación aprobada · hecha · código 0"
-        ),
+        fila.starts_with(&format!(
+            "{} · ejecutar · modo con_aprobacion · aprobación aprobada · hecha · código 0",
+            fila_de(&banco.agente, "claude")
+        )),
         "{fila}"
     );
     assert!(fila.contains("sudo no"), "{fila}");
@@ -702,7 +744,7 @@ async fn una_orden_libre_queda_pendiente_se_aprueba_y_el_agente_recibe_la_salida
 
 #[tokio::test]
 async fn rechazar_con_motivo_se_lo_dice_al_agente_y_sin_motivo_tambien() {
-    let mut banco = Banco::nuevo(NivelAgente::Shell).await;
+    let mut banco = Banco::nuevo(ModoAgente::ConAprobacion).await;
     let peticion = banco.pendiente("systemctl restart nginx").await;
     let resolucion = banco
         .resolver(
@@ -760,7 +802,7 @@ async fn rechazar_con_motivo_se_lo_dice_al_agente_y_sin_motivo_tambien() {
 
 #[tokio::test]
 async fn una_pendiente_caduca_y_el_agente_recibe_caducada() {
-    let mut banco = Banco::nuevo(NivelAgente::Shell).await;
+    let mut banco = Banco::nuevo(ModoAgente::ConAprobacion).await;
     con_gancho(
         &banco.escenario,
         GanchoPruebas {
@@ -800,7 +842,7 @@ async fn una_pendiente_caduca_y_el_agente_recibe_caducada() {
 async fn la_caducidad_sale_de_la_configuracion_y_se_cuenta_desde_que_queda_pendiente() {
     let mut config = config_de_pruebas();
     config.agentes.espera_aprobacion_min = 7;
-    let mut banco = Banco::con_config(NivelAgente::Shell, config).await;
+    let mut banco = Banco::con_config(ModoAgente::ConAprobacion, config).await;
     let peticion = banco.pendiente("echo nunca").await;
     let lista = banco.lista_con(1).await;
     let espera = lista[0].caduca_epoca - lista[0].creada_epoca;
@@ -810,7 +852,7 @@ async fn la_caducidad_sale_de_la_configuracion_y_se_cuenta_desde_que_queda_pendi
 
 #[tokio::test]
 async fn esperar_dos_veces_devuelve_pendiente_y_al_aprobar_el_resultado() {
-    let mut banco = Banco::nuevo(NivelAgente::Shell).await;
+    let mut banco = Banco::nuevo(ModoAgente::ConAprobacion).await;
     let peticion = banco.pendiente("echo despues-de-esperar").await;
     for ronda in 0..2 {
         let inicio = Instant::now();
@@ -864,33 +906,29 @@ async fn esperar_dos_veces_devuelve_pendiente_y_al_aprobar_el_resultado() {
     }
 }
 
+/// Fase 18b: `esperar` y `cancelar` van por clave. Otro agente con la misma
+/// clave (otra conexión, otro nombre) sigue y cancela las peticiones de la clave;
+/// con la clave rehecha, lo pedido con la anterior ya no lo alcanza nadie.
 #[tokio::test]
-async fn cancelar_solo_cancela_una_pendiente_propia() {
-    let mut banco = Banco::nuevo(NivelAgente::Shell).await;
-    let otro = sembrar(
-        banco.escenario.rutas(),
-        "otro-agente",
-        NivelAgente::Shell,
-        &[banco.escenario.hosts[0]],
-    );
-    let mut ajena = Puerta::conectada(banco.escenario.rutas(), &otro.clave).await;
+async fn esperar_y_cancelar_van_por_clave_y_no_alcanzan_lo_de_una_clave_anterior() {
+    let mut banco = Banco::nuevo(ModoAgente::ConAprobacion).await;
+    let rutas = banco.escenario.rutas().clone();
+    let mut otro_nombre =
+        Puerta::conectada_con(&rutas, &banco.agente.clave, ClientePuerta::Mcp, "otro").await;
 
     let peticion = banco.pendiente("echo cancelame").await;
     banco.lista_con(1).await;
 
-    // Otro agente no ve la petición: ni esperar ni cancelar.
-    for mensaje in [
-        esperar_peticion(1, peticion),
-        cancelar_peticion(2, peticion),
-    ] {
-        match ajena.pedir(mensaje).await {
-            MensajePuertaServidor::Error { codigo, .. } => {
-                assert_eq!(codigo, CodigoError::PeticionDesconocida);
-            }
-            otro => panic!("{otro:?}"),
-        }
+    // Otro agente con la misma clave la ve: es de la clave, no del nombre.
+    match otro_nombre.pedir(esperar_peticion(1, peticion)).await {
+        MensajePuertaServidor::Pendiente {
+            peticion: p,
+            estado,
+            ..
+        } => assert_eq!((p, estado), (peticion, EstadoPeticion::Pendiente)),
+        otro => panic!("{otro:?}"),
     }
-    // Un id que no existe, tampoco.
+    // Un id que no existe, no.
     match banco
         .puerta
         .pedir(cancelar_peticion(900, (1 << 50) + 123_456))
@@ -903,8 +941,8 @@ async fn cancelar_solo_cancela_una_pendiente_propia() {
     }
     banco.lista_con(1).await;
 
-    // La suya sí: pasa a cancelada y se difunde.
-    match banco.puerta.pedir(cancelar_peticion(901, peticion)).await {
+    // La cancela el otro: pasa a cancelada y se difunde.
+    match otro_nombre.pedir(cancelar_peticion(2, peticion)).await {
         MensajePuertaServidor::Resultado {
             estado,
             peticion: p,
@@ -915,7 +953,8 @@ async fn cancelar_solo_cancela_una_pendiente_propia() {
         otro => panic!("{otro:?}"),
     }
     banco.lista_con(0).await;
-    // Cancelar de nuevo da el mismo resultado; esperar, también.
+    // Cancelar de nuevo da el mismo resultado; esperar, también, desde la
+    // conexión que la pidió.
     assert!(matches!(
         banco.puerta.pedir(cancelar_peticion(902, peticion)).await,
         MensajePuertaServidor::Resultado {
@@ -941,21 +980,57 @@ async fn cancelar_solo_cancela_una_pendiente_propia() {
         "{}",
         acciones[0]
     );
+    // La fila es de quien la pidió, con su nombre y el prefijo de la clave.
+    assert!(
+        acciones[0].starts_with(&fila_de(&banco.agente, "claude")),
+        "{}",
+        acciones[0]
+    );
+
+    // Con la clave rehecha, lo pedido con la anterior es de otra clave: la nueva
+    // no lo alcanza, y la anterior ya no vale para nada.
+    let anterior = banco.pendiente("echo de-la-anterior").await;
+    banco.lista_con(1).await;
+    let nueva = rehacer_clave(&rutas);
+    let mut con_la_nueva = Puerta::conectada(&rutas, &nueva).await;
+    for mensaje in [
+        esperar_peticion(1, anterior),
+        cancelar_peticion(2, anterior),
+    ] {
+        match con_la_nueva.pedir(mensaje).await {
+            MensajePuertaServidor::Error { codigo, .. } => {
+                assert_eq!(codigo, CodigoError::PeticionDesconocida);
+            }
+            otro => panic!("{otro:?}"),
+        }
+    }
+    for conexion in [&mut banco.puerta, &mut otro_nombre] {
+        match conexion.pedir(esperar_peticion(904, anterior)).await {
+            MensajePuertaServidor::Error { codigo, .. } => {
+                assert_eq!(codigo, CodigoError::ClaveNoValida);
+            }
+            otro => panic!("{otro:?}"),
+        }
+    }
+    // Y aprobarla la deniega: la clave de su sesión ya no es la vigente.
+    let resolucion = banco.aprobar(anterior).await;
+    assert_eq!(resolucion.estado, EstadoPeticion::Denegada);
+    assert_eq!(resolucion.codigo, Some(CodigoError::ClaveNoValida));
+    assert_eq!(banco.ejecuciones_con("de-la-anterior"), 0);
 }
 
+/// Fase 18b: las ocho pendientes son de la clave, para todos los agentes juntos
+/// (sea cual sea el nombre que declare cada conexión).
 #[tokio::test]
-async fn la_novena_pendiente_de_un_agente_recibe_ocupado() {
-    let mut banco = Banco::nuevo(NivelAgente::Shell).await;
+async fn la_novena_pendiente_de_la_clave_recibe_ocupado_sea_cual_sea_el_nombre() {
+    let mut banco = Banco::nuevo(ModoAgente::ConAprobacion).await;
     con_gancho(&banco.escenario, tramo(60));
-    let otro = sembrar(
-        banco.escenario.rutas(),
-        "otro-agente",
-        NivelAgente::Shell,
-        &[banco.escenario.hosts[0]],
-    );
-    let mut ajena = Puerta::conectada(banco.escenario.rutas(), &otro.clave).await;
-    // Dos conexiones del mismo agente suman sus pendientes.
-    let mut segunda = Puerta::conectada(banco.escenario.rutas(), &banco.agente.clave).await;
+    let rutas = banco.escenario.rutas().clone();
+    // Otro agente con la misma clave y otro nombre: no tiene ocho propias.
+    let mut ajena =
+        Puerta::conectada_con(&rutas, &banco.agente.clave, ClientePuerta::Mcp, "otro").await;
+    // Dos conexiones con la misma clave suman sus pendientes.
+    let mut segunda = Puerta::conectada(&rutas, &banco.agente.clave).await;
     let mut pendientes = Vec::new();
     for numero in 0..8 {
         let id = banco.siguiente_id();
@@ -982,11 +1057,10 @@ async fn la_novena_pendiente_de_un_agente_recibe_ocupado() {
             otro => panic!("{otro:?}"),
         }
     }
-    // Otro agente tiene sus propias ocho.
-    assert!(matches!(
-        ajena.pedir(libre(1, "prueba-1", "echo de-otro")).await,
-        MensajePuertaServidor::Pendiente { .. }
-    ));
+    match ajena.pedir(libre(1, "prueba-1", "echo de-otro")).await {
+        MensajePuertaServidor::Error { codigo, .. } => assert_eq!(codigo, CodigoError::Ocupado),
+        otro => panic!("{otro:?}"),
+    }
     // Al resolver una, vuelve a caber una.
     let resolucion = banco
         .resolver(pendientes[0], DecisionAgente::Rechazar, None, None, None)
@@ -1007,7 +1081,7 @@ async fn la_novena_pendiente_de_un_agente_recibe_ocupado() {
 async fn una_pendiente_no_ocupa_hueco_de_los_que_se_ejecutan() {
     let mut config = config_de_pruebas();
     config.agentes.simultaneas = 1;
-    let mut banco = Banco::con_config(NivelAgente::Shell, config).await;
+    let mut banco = Banco::con_config(ModoAgente::ConAprobacion, config).await;
     // Seis pendientes con un solo hueco de ejecución.
     let mut pendientes = Vec::new();
     for numero in 0..6 {
@@ -1052,7 +1126,7 @@ async fn una_pendiente_no_ocupa_hueco_de_los_que_se_ejecutan() {
 /// la conexión sus pendientes se cancelan (D502 no lo cambia).
 #[tokio::test]
 async fn al_cerrarse_la_conexion_de_mcp_las_pendientes_se_cancelan_y_lo_aprobado_sigue() {
-    let mut banco = Banco::nuevo(NivelAgente::Shell).await;
+    let mut banco = Banco::nuevo(ModoAgente::ConAprobacion).await;
     let _pendiente = banco.pendiente("echo pendiente-que-se-va").await;
     let corre = banco.pendiente("sleep 2; echo termina-solo").await;
     assert_eq!(banco.aprobar(corre).await.estado, EstadoPeticion::EnCurso);
@@ -1120,7 +1194,7 @@ async fn pendiente_desde(puerta: &mut Puerta, id: u64, orden: &str) -> u64 {
 /// `esperar` o las cancela con `cancelar`.
 #[tokio::test]
 async fn las_pendientes_de_la_linea_de_ordenes_sobreviven_a_su_proceso_y_las_sigue_otro() {
-    let mut banco = Banco::nuevo(NivelAgente::Shell).await;
+    let mut banco = Banco::nuevo(ModoAgente::ConAprobacion).await;
     let rutas = banco.escenario.rutas().clone();
     let clave = banco.agente.clave.clone();
     // `magi agente ejecutar`, dos veces, cada una en su proceso: las dos salen
@@ -1190,24 +1264,19 @@ async fn las_pendientes_de_la_linea_de_ordenes_sobreviven_a_su_proceso_y_las_sig
     );
 }
 
-/// Otro agente (otra clave) no puede seguir ni cancelar las pendientes que dejó
-/// una invocación de `magi agente` de otro.
+/// Lo que dejó una invocación de `magi agente` con una clave que ya se rehízo es
+/// de esa clave: la nueva no puede seguirlo ni cancelarlo (Fase 18b).
 #[tokio::test]
-async fn las_pendientes_huerfanas_de_un_agente_no_las_sigue_otro_agente() {
-    let mut banco = Banco::nuevo(NivelAgente::Shell).await;
+async fn las_pendientes_huerfanas_de_una_clave_anterior_no_las_sigue_la_nueva() {
+    let mut banco = Banco::nuevo(ModoAgente::ConAprobacion).await;
     let rutas = banco.escenario.rutas().clone();
     let clave = banco.agente.clave.clone();
     let mut primera = Puerta::conectada_como(&rutas, &clave, ClientePuerta::Cli).await;
     let peticion = pendiente_desde(&mut primera, 1, "echo ajena").await;
     drop(primera);
     banco.escenario.escuchar(Duration::from_millis(300)).await;
-    let otro = sembrar(
-        &rutas,
-        "otro",
-        NivelAgente::Shell,
-        &[banco.escenario.hosts[0]],
-    );
-    let mut ajena = Puerta::conectada_como(&rutas, &otro.clave, ClientePuerta::Cli).await;
+    let nueva = rehacer_clave(&rutas);
+    let mut ajena = Puerta::conectada_como(&rutas, &nueva, ClientePuerta::Cli).await;
     for mensaje in [
         esperar_peticion(1, peticion),
         cancelar_peticion(2, peticion),
@@ -1233,7 +1302,7 @@ async fn las_pendientes_huerfanas_de_un_agente_no_las_sigue_otro_agente() {
 #[tokio::test]
 async fn una_pendiente_de_la_linea_de_ordenes_cuyo_proceso_muere_antes_de_la_respuesta_se_cancela()
 {
-    let mut banco = Banco::nuevo(NivelAgente::Shell).await;
+    let mut banco = Banco::nuevo(ModoAgente::ConAprobacion).await;
     // Un tramo largo: el `Pendiente` no sale antes de que el proceso muera.
     con_gancho(&banco.escenario, tramo(20_000));
     let rutas = banco.escenario.rutas().clone();
@@ -1290,7 +1359,7 @@ async fn hasta_la_respuesta(puerta: &mut Puerta, id: u64) -> Vec<MensajePuertaSe
 /// número de petición; lo que no se registra (`hosts`) no lo manda.
 #[tokio::test]
 async fn el_acuse_llega_antes_que_la_respuesta_y_con_el_numero_de_la_peticion() {
-    let mut banco = Banco::nuevo(NivelAgente::Shell).await;
+    let mut banco = Banco::nuevo(ModoAgente::ConAprobacion).await;
     // Pide aprobación: Aceptada y luego Pendiente.
     banco
         .puerta
@@ -1348,7 +1417,7 @@ async fn el_acuse_llega_antes_que_la_respuesta_y_con_el_numero_de_la_peticion() 
 
 #[tokio::test]
 async fn dos_ventanas_que_resuelven_a_la_vez_dejan_ganar_a_una_sola() {
-    let mut banco = Banco::nuevo(NivelAgente::Shell).await;
+    let mut banco = Banco::nuevo(ModoAgente::ConAprobacion).await;
     let mut segunda = banco.escenario.otra_ventana().await;
     let peticion = banco.pendiente("echo carrera-$((5+5))").await;
     banco.lista_con(1).await;
@@ -1463,15 +1532,12 @@ fn mensaje_para(peticion_id: u64, peticion: u64) -> MensajeCliente {
 }
 
 #[tokio::test]
-async fn si_el_permiso_se_retira_con_la_peticion_pendiente_aprobar_la_deniega_y_no_ejecuta() {
-    let mut banco = Banco::nuevo(NivelAgente::Shell).await;
+async fn si_el_modo_se_quita_con_la_peticion_pendiente_aprobar_la_deniega_y_no_ejecuta() {
+    let mut banco = Banco::nuevo(ModoAgente::ConAprobacion).await;
     let peticion = banco.pendiente("echo no-debe-salir").await;
     banco.lista_con(1).await;
     let rutas = banco.escenario.rutas().clone();
-    let permiso = banco.agente.permiso_id;
-    con_almacen(&rutas, |almacen| {
-        assert!(almacen.retirar_permiso_agente(permiso).unwrap());
-    });
+    quitar_modo(&rutas, banco.agente.modo_id);
     let resolucion = banco.aprobar(peticion).await;
     assert_eq!(resolucion.estado, EstadoPeticion::Denegada);
     assert_eq!(resolucion.codigo, Some(CodigoError::SinPermiso));
@@ -1490,10 +1556,65 @@ async fn si_el_permiso_se_retira_con_la_peticion_pendiente_aprobar_la_deniega_y_
     );
 }
 
+/// §7.11: «hasta que acabe la ventana» solo vale para el permiso de sudo de una
+/// vía libre (`sudo_libre`). Una resolución que lo trae para otra petición está
+/// mal formada: `peticion_invalida`, no ejecuta ni rechaza nada y la petición
+/// sigue pendiente.
 #[tokio::test]
-async fn aprobar_recomprueba_ficha_clave_host_nivel_y_etiqueta_sin_agentes() {
+async fn sudo_hasta_fin_sin_via_libre_da_peticion_invalida_y_la_peticion_sigue_pendiente() {
+    let mut banco = Banco::nuevo(ModoAgente::ConAprobacion).await;
+    let peticion = banco.pendiente("echo hasta-fin").await;
+    let lista = banco.lista_con(1).await;
+    assert!(!lista[0].sudo_libre);
+    for decision in [DecisionAgente::Aprobar, DecisionAgente::Rechazar] {
+        let resolucion = banco
+            .resolver_con(peticion, decision, None, None, None, true)
+            .await;
+        assert_eq!(resolucion.estado, EstadoPeticion::Pendiente, "{decision:?}");
+        assert_eq!(
+            resolucion.codigo,
+            Some(CodigoError::PeticionInvalida),
+            "{decision:?}"
+        );
+        assert!(
+            resolucion
+                .mensaje
+                .as_deref()
+                .is_some_and(|mensaje| mensaje.contains("vía libre")),
+            "{resolucion:?}"
+        );
+    }
+    assert_eq!(banco.ejecuciones_con("hasta-fin"), 0);
+    let lista = banco.lista_con(1).await;
+    assert_eq!(lista[0].estado, EstadoPeticion::Pendiente);
+    assert!(acciones_con(&banco.escenario, "hasta-fin").is_empty());
+
+    // Sin él, se aprueba como siempre.
+    assert_eq!(
+        banco.aprobar(peticion).await.estado,
+        EstadoPeticion::EnCurso
+    );
+    assert!(matches!(
+        banco.hasta_el_final(peticion).await,
+        MensajePuertaServidor::Resultado {
+            estado: EstadoPeticion::Hecha,
+            ..
+        }
+    ));
+    let filas = acciones_con(&banco.escenario, "hasta-fin");
+    assert_eq!(filas.len(), 1, "{filas:?}");
+    assert!(
+        filas[0].contains("aprobación aprobada · hecha"),
+        "{}",
+        filas[0]
+    );
+    assert!(filas[0].contains("sudo no ·"), "{}", filas[0]);
+}
+
+#[tokio::test]
+async fn aprobar_recomprueba_clave_host_modo_y_etiqueta_sin_agentes() {
     // sin-agentes puesto a mitad.
-    let mut banco = Banco::nuevo(NivelAgente::Shell).await;
+    let mut banco = Banco::nuevo(ModoAgente::ConAprobacion).await;
     let host = banco.escenario.hosts[0];
     let peticion = banco.pendiente("echo etiqueta").await;
     poner_etiqueta(banco.escenario.rutas(), host, "sin-agentes");
@@ -1512,56 +1633,50 @@ async fn aprobar_recomprueba_ficha_clave_host_nivel_y_etiqueta_sin_agentes() {
         otro => panic!("{otro:?}"),
     }
 
-    // La ficha se retira.
-    let mut banco = Banco::nuevo(NivelAgente::Shell).await;
-    let peticion = banco.pendiente("echo ficha").await;
-    let agente_id = banco.agente.id;
-    con_almacen(banco.escenario.rutas(), |a| {
-        assert!(a.retirar_agente(agente_id).unwrap());
-    });
-    let resolucion = banco.aprobar(peticion).await;
-    assert_eq!(resolucion.estado, EstadoPeticion::Denegada);
-    // LEGADO-S1: sin fichas en la 18b, una retirada es una clave que no vale.
-    assert_eq!(resolucion.codigo, Some(CodigoError::ClaveNoValida));
-    assert_eq!(banco.ejecuciones_con("echo ficha"), 0);
-
     // La clave se rehace: la sesión que la pidió ya no vale.
-    let mut banco = Banco::nuevo(NivelAgente::Shell).await;
+    let mut banco = Banco::nuevo(ModoAgente::ConAprobacion).await;
     let peticion = banco.pendiente("echo clave").await;
-    let nueva = claves::generar().unwrap();
-    let agente_id = banco.agente.id;
-    con_almacen(banco.escenario.rutas(), |a| {
-        a.cambiar_clave_agente(agente_id, &nueva.hash, &nueva.prefijo)
-            .unwrap();
-    });
+    rehacer_clave(banco.escenario.rutas());
     let resolucion = banco.aprobar(peticion).await;
     assert_eq!(resolucion.estado, EstadoPeticion::Denegada);
     assert_eq!(resolucion.codigo, Some(CodigoError::ClaveNoValida));
     assert_eq!(banco.ejecuciones_con("echo clave"), 0);
 
-    // El nivel baja: el permiso pasa de shell a mirar.
-    let mut banco = Banco::nuevo(NivelAgente::Shell).await;
-    let peticion = banco.pendiente("echo nivel").await;
-    let (permiso, host) = (banco.agente.permiso_id, banco.escenario.hosts[0]);
-    let agente_id = banco.agente.id;
-    con_almacen(banco.escenario.rutas(), |a| {
-        assert!(a.retirar_permiso_agente(permiso).unwrap());
-        a.dar_permiso_agente(
-            agente_id,
-            NivelAgente::Mirar,
-            false,
-            &[DestinoPermiso::Host(host)],
-            8,
-        )
-        .unwrap();
-    });
+    // El modo baja: se quita *con aprobación* y queda *mirar*.
+    let mut banco = Banco::nuevo(ModoAgente::ConAprobacion).await;
+    let peticion = banco.pendiente("echo modo").await;
+    let host = banco.escenario.hosts[0];
+    quitar_modo(banco.escenario.rutas(), banco.agente.modo_id);
+    dar_modo(
+        banco.escenario.rutas(),
+        ModoAgente::Mirar,
+        &[DestinoModo::Host(host)],
+    );
     let resolucion = banco.aprobar(peticion).await;
     assert_eq!(resolucion.estado, EstadoPeticion::Denegada);
     assert_eq!(resolucion.codigo, Some(CodigoError::NivelInsuficiente));
-    assert_eq!(banco.ejecuciones_con("echo nivel"), 0);
+    assert!(
+        resolucion
+            .mensaje
+            .as_deref()
+            .is_some_and(|m| m.contains("modo")),
+        "{resolucion:?}"
+    );
+    assert_eq!(banco.ejecuciones_con("echo modo"), 0);
+
+    // Un modo mayor por otro destino no la deniega: vale el mayor.
+    let mut banco = Banco::nuevo(ModoAgente::Mirar).await;
+    dar_modo(
+        banco.escenario.rutas(),
+        ModoAgente::ConAprobacion,
+        &[DestinoModo::Todos],
+    );
+    let peticion = banco.pendiente("echo por-todos").await;
+    let resolucion = banco.aprobar(peticion).await;
+    assert_eq!(resolucion.estado, EstadoPeticion::EnCurso);
 
     // El host se borra.
-    let mut banco = Banco::nuevo(NivelAgente::Shell).await;
+    let mut banco = Banco::nuevo(ModoAgente::ConAprobacion).await;
     let peticion = banco.pendiente("echo borrado").await;
     let host = banco.escenario.hosts[0];
     con_almacen(banco.escenario.rutas(), |a| {
@@ -1668,7 +1783,7 @@ fn resultado_de_deliberacion(rutas: &Rutas, id: i64) -> Option<String> {
 
 #[tokio::test]
 async fn un_host_con_verificaciones_hace_deliberar_y_la_deliberacion_valida_autoriza_una_vez() {
-    let mut banco = Banco::nuevo(NivelAgente::Shell).await;
+    let mut banco = Banco::nuevo(ModoAgente::ConAprobacion).await;
     let host = banco.escenario.hosts[0];
     let rutas = banco.escenario.rutas().clone();
     con_verificaciones(&rutas, host);
@@ -1873,7 +1988,7 @@ async fn un_host_con_verificaciones_hace_deliberar_y_la_deliberacion_valida_auto
 
 #[tokio::test]
 async fn una_deliberacion_forzada_pide_motivo_y_se_anota_como_forzada() {
-    let mut banco = Banco::nuevo(NivelAgente::Shell).await;
+    let mut banco = Banco::nuevo(ModoAgente::ConAprobacion).await;
     let host = banco.escenario.hosts[0];
     let rutas = banco.escenario.rutas().clone();
     con_verificaciones(&rutas, host);
@@ -1968,7 +2083,7 @@ async fn una_deliberacion_forzada_pide_motivo_y_se_anota_como_forzada() {
 
 #[tokio::test]
 async fn una_orden_deliberada_que_falla_cierra_la_deliberacion_como_error() {
-    let mut banco = Banco::nuevo(NivelAgente::Shell).await;
+    let mut banco = Banco::nuevo(ModoAgente::ConAprobacion).await;
     let host = banco.escenario.hosts[0];
     let rutas = banco.escenario.rutas().clone();
     con_verificaciones(&rutas, host);
@@ -2041,7 +2156,7 @@ async fn aprobar_deliberada(banco: &mut Banco, peticion: u64, id: i64) -> Resolu
 /// DELIBERACIONES queda con el resultado real, que solo él conoce.
 #[tokio::test]
 async fn la_fila_de_la_deliberacion_queda_con_el_resultado_real_aunque_la_ventana_se_vaya() {
-    let mut banco = Banco::nuevo(NivelAgente::Shell).await;
+    let mut banco = Banco::nuevo(ModoAgente::ConAprobacion).await;
     let host = banco.escenario.hosts[0];
     let rutas = banco.escenario.rutas().clone();
     con_verificaciones(&rutas, host);
@@ -2096,7 +2211,7 @@ async fn la_fila_de_la_deliberacion_queda_con_el_resultado_real_aunque_la_ventan
 /// ventana: nadie más la cerraría (la ventana ya no lo hace).
 #[tokio::test]
 async fn una_resolucion_deliberada_que_no_ejecuta_deja_la_deliberacion_cancelada() {
-    let mut banco = Banco::nuevo(NivelAgente::Shell).await;
+    let mut banco = Banco::nuevo(ModoAgente::ConAprobacion).await;
     let host = banco.escenario.hosts[0];
     let rutas = banco.escenario.rutas().clone();
     con_verificaciones(&rutas, host);
@@ -2128,7 +2243,7 @@ async fn una_resolucion_deliberada_que_no_ejecuta_deja_la_deliberacion_cancelada
     );
     con_gancho(&banco.escenario, tramo(400));
 
-    // 2. Denegada al volver a evaluarla: el permiso se retiró.
+    // 2. Denegada al volver a evaluarla: el modo se quitó.
     let denegada = banco.pendiente("echo sin-permiso-ya").await;
     let plan = banco.detalle(denegada).await.unwrap().plan.unwrap();
     let para_denegada = deliberar(
@@ -2138,10 +2253,7 @@ async fn una_resolucion_deliberada_que_no_ejecuta_deja_la_deliberacion_cancelada
         ResultadoDeliberacion::Aprobada,
         None,
     );
-    let permiso = banco.agente.permiso_id;
-    con_almacen(&rutas, |almacen| {
-        assert!(almacen.retirar_permiso_agente(permiso).unwrap());
-    });
+    quitar_modo(&rutas, banco.agente.modo_id);
     let r = aprobar_deliberada(&mut banco, denegada, para_denegada).await;
     assert_eq!(r.estado, EstadoPeticion::Denegada, "{r:?}");
     assert_eq!(
@@ -2179,7 +2291,7 @@ async fn una_resolucion_deliberada_que_no_ejecuta_deja_la_deliberacion_cancelada
 /// `cancelada`, cuando el cerrojo queda libre y nadie la usó.
 #[tokio::test]
 async fn sin_el_cerrojo_la_deliberacion_no_se_cierra_hasta_que_lo_suelta_la_otra_resolucion() {
-    let mut banco = Banco::nuevo(NivelAgente::Shell).await;
+    let mut banco = Banco::nuevo(ModoAgente::ConAprobacion).await;
     let host = banco.escenario.hosts[0];
     let rutas = banco.escenario.rutas().clone();
     con_verificaciones(&rutas, host);
@@ -2282,7 +2394,7 @@ fn buscar_en_ficheros(dir: &Path, marcador: &str, hallados: &mut Vec<PathBuf>) {
 
 #[tokio::test]
 async fn la_contrasena_de_sudo_llega_solo_en_la_resolucion_y_no_queda_en_ningun_sitio() {
-    let mut banco = Banco::nuevo(NivelAgente::Shell).await;
+    let mut banco = Banco::nuevo(ModoAgente::ConAprobacion).await;
     con_gancho(
         &banco.escenario,
         GanchoPruebas {
@@ -2337,7 +2449,7 @@ async fn la_contrasena_de_sudo_llega_solo_en_la_resolucion_y_no_queda_en_ningun_
         assert!(!fila.1.contains(&marcador), "{fila:?}");
     }
     let fila = &acciones_con(&banco.escenario, "con-sudo-")[0];
-    assert!(fila.contains("sudo sí"), "{fila}");
+    assert!(fila.contains("sudo si ·"), "{fila}");
     for mensaje in &banco.escenario.vistos {
         assert!(!format!("{mensaje:?}").contains(&marcador), "{mensaje:?}");
     }
@@ -2356,7 +2468,7 @@ async fn la_contrasena_de_sudo_llega_solo_en_la_resolucion_y_no_queda_en_ningun_
 
 #[tokio::test]
 async fn la_contrasena_de_una_peticion_que_no_la_pide_se_ignora() {
-    let mut banco = Banco::nuevo(NivelAgente::Shell).await;
+    let mut banco = Banco::nuevo(ModoAgente::ConAprobacion).await;
     let peticion = banco.pendiente("echo sin-sudo").await;
     let marcador = marcador_de_sudo();
     let r = banco
@@ -2381,7 +2493,7 @@ async fn la_contrasena_de_una_peticion_que_no_la_pide_se_ignora() {
 
 #[tokio::test]
 async fn cortar_corta_las_pendientes_y_lo_que_corre_y_el_proceso_remoto_desaparece() {
-    let mut banco = Banco::nuevo(NivelAgente::Shell).await;
+    let mut banco = Banco::nuevo(ModoAgente::ConAprobacion).await;
     let carpeta = tempfile::tempdir().unwrap();
     let pid = carpeta.path().join("pid");
     let larga = banco
@@ -2452,7 +2564,7 @@ async fn cortar_corta_las_pendientes_y_lo_que_corre_y_el_proceso_remoto_desapare
 #[tokio::test]
 async fn cortar_sin_nada_corta_cero_y_lo_que_llega_antes_de_que_se_retire_el_permiso_no_queda_pendiente(
 ) {
-    let mut banco = Banco::nuevo(NivelAgente::Shell).await;
+    let mut banco = Banco::nuevo(ModoAgente::ConAprobacion).await;
     assert_eq!(banco.cortar().await, (0, 0));
 }
 
@@ -2460,7 +2572,7 @@ async fn cortar_sin_nada_corta_cero_y_lo_que_llega_antes_de_que_se_retire_el_per
 
 #[tokio::test]
 async fn una_orden_de_lectura_que_pasa_del_tramo_sigue_en_curso_y_esperar_la_recoge() {
-    let mut banco = Banco::nuevo(NivelAgente::Mirar).await;
+    let mut banco = Banco::nuevo(ModoAgente::Mirar).await;
     con_gancho(
         &banco.escenario,
         GanchoPruebas {
@@ -2524,7 +2636,7 @@ async fn una_orden_de_lectura_que_pasa_del_tramo_sigue_en_curso_y_esperar_la_rec
 /// con la conexión (no pidió aprobación).
 #[tokio::test]
 async fn una_orden_de_lectura_en_curso_muere_con_la_conexion_de_mcp() {
-    let mut banco = Banco::nuevo(NivelAgente::Mirar).await;
+    let mut banco = Banco::nuevo(ModoAgente::Mirar).await;
     con_gancho(
         &banco.escenario,
         GanchoPruebas {
@@ -2561,7 +2673,7 @@ async fn una_orden_de_lectura_en_curso_muere_con_la_conexion_de_mcp() {
 /// proceso con la misma clave lo recoge con `esperar`.
 #[tokio::test]
 async fn una_orden_de_lectura_larga_de_la_linea_de_ordenes_sigue_tras_su_proceso() {
-    let mut banco = Banco::nuevo(NivelAgente::Mirar).await;
+    let mut banco = Banco::nuevo(ModoAgente::Mirar).await;
     con_gancho(
         &banco.escenario,
         GanchoPruebas {
@@ -2623,7 +2735,7 @@ fn contrasena_de_prueba() -> String {
 /// Un banco cuyo host pide la contraseña del llavero.
 async fn banco_con_llavero(gancho: GanchoPruebas) -> Banco {
     let banco = Banco::con_opciones(
-        NivelAgente::Shell,
+        ModoAgente::ConAprobacion,
         OpcionesEscenario {
             hosts: 1,
             sftp: false,
@@ -3060,7 +3172,7 @@ fn gancho_de_avisos() -> GanchoPruebas {
 
 #[tokio::test]
 async fn sin_ventanas_sale_un_aviso_con_solo_el_agente_y_el_host_una_vez_por_rafaga() {
-    let mut banco = Banco::nuevo(NivelAgente::Shell).await;
+    let mut banco = Banco::nuevo(ModoAgente::ConAprobacion).await;
     let dir = tempfile::tempdir().unwrap();
     let nota = notify_send_falso(dir.path());
     avisos_path(banco.escenario.rutas(), dir.path());
@@ -3113,7 +3225,7 @@ async fn con_una_ventana_conectada_no_sale_aviso_salvo_con_siempre_y_nunca_con_n
     ] {
         let mut config = config_de_pruebas();
         config.agentes.aviso_escritorio = politica;
-        let mut banco = Banco::con_config(NivelAgente::Shell, config).await;
+        let mut banco = Banco::con_config(ModoAgente::ConAprobacion, config).await;
         let dir = tempfile::tempdir().unwrap();
         let nota = notify_send_falso(dir.path());
         avisos_path(banco.escenario.rutas(), dir.path());
@@ -3137,7 +3249,7 @@ async fn con_una_ventana_conectada_no_sale_aviso_salvo_con_siempre_y_nunca_con_n
     // Nunca, tampoco sin ventanas.
     let mut config = config_de_pruebas();
     config.agentes.aviso_escritorio = AvisoEscritorioAgentes::Nunca;
-    let mut banco = Banco::con_config(NivelAgente::Shell, config).await;
+    let mut banco = Banco::con_config(ModoAgente::ConAprobacion, config).await;
     let dir = tempfile::tempdir().unwrap();
     let nota = notify_send_falso(dir.path());
     avisos_path(banco.escenario.rutas(), dir.path());
@@ -3150,7 +3262,7 @@ async fn con_una_ventana_conectada_no_sale_aviso_salvo_con_siempre_y_nunca_con_n
 
 #[tokio::test]
 async fn si_ya_no_esta_pendiente_al_acabar_la_rafaga_no_sale_aviso() {
-    let mut banco = Banco::nuevo(NivelAgente::Shell).await;
+    let mut banco = Banco::nuevo(ModoAgente::ConAprobacion).await;
     let dir = tempfile::tempdir().unwrap();
     let nota = notify_send_falso(dir.path());
     avisos_path(banco.escenario.rutas(), dir.path());
@@ -3170,7 +3282,7 @@ async fn si_ya_no_esta_pendiente_al_acabar_la_rafaga_no_sale_aviso() {
 
 #[tokio::test]
 async fn sin_herramienta_de_avisos_no_pasa_nada() {
-    let mut banco = Banco::nuevo(NivelAgente::Shell).await;
+    let mut banco = Banco::nuevo(ModoAgente::ConAprobacion).await;
     let vacio = tempfile::tempdir().unwrap();
     avisos_path(banco.escenario.rutas(), vacio.path());
     con_gancho(&banco.escenario, gancho_de_avisos());
@@ -3219,7 +3331,7 @@ async fn trabajo_de_agentes(rutas: &Rutas) -> u32 {
 
 #[tokio::test]
 async fn un_servidor_con_peticiones_de_agentes_cuenta_como_trabajo_y_no_se_apaga_solo() {
-    let mut banco = Banco::nuevo(NivelAgente::Shell).await;
+    let mut banco = Banco::nuevo(ModoAgente::ConAprobacion).await;
     let peticion = banco.pendiente("echo trabajo").await;
     banco.lista_con(1).await;
     let rutas = banco.escenario.rutas().clone();
@@ -3257,7 +3369,7 @@ async fn un_servidor_con_peticiones_de_agentes_cuenta_como_trabajo_y_no_se_apaga
 #[tokio::test]
 async fn el_resultado_guardado_para_esperar_mantiene_vivo_al_servidor_mientras_el_agente_siga_conectado(
 ) {
-    let mut banco = Banco::nuevo(NivelAgente::Shell).await;
+    let mut banco = Banco::nuevo(ModoAgente::ConAprobacion).await;
     let peticion = banco.pendiente("echo resultado-guardado").await;
     banco.lista_con(1).await;
     // La persona la aprueba y, cuando termina, cierra MAGI: el agente aún no ha
@@ -3307,7 +3419,7 @@ async fn el_resultado_guardado_para_esperar_mantiene_vivo_al_servidor_mientras_e
 /// cuanto se recoge, el servidor vuelve a apagarse a su gracia.
 #[tokio::test]
 async fn el_resultado_de_la_linea_de_ordenes_sin_recoger_mantiene_vivo_al_servidor() {
-    let mut banco = Banco::nuevo(NivelAgente::Shell).await;
+    let mut banco = Banco::nuevo(ModoAgente::ConAprobacion).await;
     let rutas = banco.escenario.rutas().clone();
     let clave = banco.agente.clave.clone();
     let mut cli = Puerta::conectada_como(&rutas, &clave, ClientePuerta::Cli).await;
@@ -3371,11 +3483,12 @@ async fn el_resultado_de_la_linea_de_ordenes_sin_recoger_mantiene_vivo_al_servid
     );
 }
 
-/// Lo guardado para `Esperar` es de un agente (solo él puede pedirlo): otro agente
-/// conectado no mantiene vivo al servidor por un resultado que no es suyo.
+/// Lo guardado para `Esperar` es de una clave (solo ella puede pedirlo): con la
+/// clave rehecha, un agente conectado con la nueva no mantiene vivo al servidor
+/// por un resultado que no puede pedir.
 #[tokio::test]
-async fn el_resultado_guardado_de_un_agente_no_mantiene_vivo_al_servidor_por_otro_agente() {
-    let mut banco = Banco::nuevo(NivelAgente::Shell).await;
+async fn el_resultado_guardado_de_una_clave_no_mantiene_vivo_al_servidor_por_otra_clave() {
+    let mut banco = Banco::nuevo(ModoAgente::ConAprobacion).await;
     let peticion = banco.pendiente("echo resultado-ajeno").await;
     banco.lista_con(1).await;
     assert_eq!(
@@ -3383,22 +3496,18 @@ async fn el_resultado_guardado_de_un_agente_no_mantiene_vivo_al_servidor_por_otr
         EstadoPeticion::EnCurso
     );
     banco.lista_con(0).await;
-    // El agente dueño del resultado se va; se conecta otro, sin nada guardado.
+    // La clave se rehace y el agente se va; se conecta otro con la nueva, sin
+    // nada guardado.
     let rutas = banco.escenario.rutas().clone();
-    let otro = sembrar(
-        &rutas,
-        "otro",
-        NivelAgente::Mirar,
-        &[banco.escenario.hosts[0]],
-    );
-    let _otra_puerta = Puerta::conectada(&rutas, &otro.clave).await;
+    let nueva = rehacer_clave(&rutas);
+    let _otra_puerta = Puerta::conectada(&rutas, &nueva).await;
     drop(banco.puerta);
     sin_ventana(&mut banco.escenario).await;
 
     let fin = tokio::time::timeout(Duration::from_secs(12), &mut banco.escenario.tarea_magi).await;
     assert!(
         fin.is_ok(),
-        "el resultado de otro agente no debía mantener vivo al servidor"
+        "el resultado de otra clave no debía mantener vivo al servidor"
     );
 }
 
@@ -3411,7 +3520,7 @@ async fn si_el_trabajo_de_una_peticion_entra_en_panico_la_peticion_termina_falli
 ) {
     let mut config = config_de_pruebas();
     config.agentes.simultaneas = 1;
-    let mut banco = Banco::con_config(NivelAgente::Shell, config).await;
+    let mut banco = Banco::con_config(ModoAgente::ConAprobacion, config).await;
     let primera = banco.pendiente("echo panico-uno").await;
     let segunda = banco.pendiente("echo despues-del-panico").await;
     banco.lista_con(2).await;
@@ -3468,7 +3577,7 @@ async fn si_el_trabajo_de_una_peticion_entra_en_panico_la_peticion_termina_falli
 
 #[tokio::test]
 async fn la_actividad_guarda_lo_que_vio_el_agente_tapado_con_marcas_y_se_pide_aparte() {
-    let mut banco = Banco::nuevo(NivelAgente::Shell).await;
+    let mut banco = Banco::nuevo(ModoAgente::ConAprobacion).await;
     let secreto = format!("ghp_{}", "a".repeat(36));
     // Aprobada: su salida lleva un token de GitHub.
     let peticion = banco.pendiente(&format!("echo token-{secreto}")).await;
@@ -3510,7 +3619,7 @@ async fn la_actividad_guarda_lo_que_vio_el_agente_tapado_con_marcas_y_se_pide_ap
 
 #[tokio::test]
 async fn las_herramientas_de_lectura_tambien_dejan_su_fila_en_la_actividad() {
-    let mut banco = Banco::nuevo(NivelAgente::Mirar).await;
+    let mut banco = Banco::nuevo(ModoAgente::Mirar).await;
     let id = banco.siguiente_id();
     let respuesta = banco.puerta.pedir(MensajePuertaCliente::Hosts { id }).await;
     assert!(matches!(
@@ -3558,7 +3667,7 @@ async fn las_herramientas_de_lectura_tambien_dejan_su_fila_en_la_actividad() {
 
 #[tokio::test]
 async fn el_detalle_enseña_lo_raro_y_la_lista_lo_tapa_y_lo_pone_en_una_linea() {
-    let mut banco = Banco::nuevo(NivelAgente::Shell).await;
+    let mut banco = Banco::nuevo(ModoAgente::ConAprobacion).await;
     let peticion = banco
         .pendiente("echo uno\necho dos\u{1b}[31m\u{202e}fin")
         .await;
@@ -3578,7 +3687,7 @@ async fn el_detalle_enseña_lo_raro_y_la_lista_lo_tapa_y_lo_pone_en_una_linea() 
 
 #[tokio::test]
 async fn pedir_el_detalle_o_resolver_lo_que_no_existe_no_rompe_nada() {
-    let mut banco = Banco::nuevo(NivelAgente::Shell).await;
+    let mut banco = Banco::nuevo(ModoAgente::ConAprobacion).await;
     assert!(banco.detalle((1 << 50) + 31_337).await.is_none());
     assert!(banco.detalle(0).await.is_none());
     assert!(banco.detalle(u64::MAX).await.is_none());
@@ -3599,7 +3708,7 @@ async fn pedir_el_detalle_o_resolver_lo_que_no_existe_no_rompe_nada() {
 
 #[tokio::test]
 async fn una_orden_con_secretos_se_anota_tapada_y_el_agente_no_aprueba_nada_por_su_cuenta() {
-    let mut banco = Banco::nuevo(NivelAgente::Shell).await;
+    let mut banco = Banco::nuevo(ModoAgente::ConAprobacion).await;
     let secreto = format!("ghp_{}", "b".repeat(36));
     let peticion = banco
         .pendiente(&format!("echo curl -H 'Authorization: {secreto}'"))
@@ -3617,7 +3726,7 @@ async fn una_orden_con_secretos_se_anota_tapada_y_el_agente_no_aprueba_nada_por_
 
 #[tokio::test]
 async fn los_ids_de_las_peticiones_viven_en_su_rango_y_no_se_repiten() {
-    let mut banco = Banco::nuevo(NivelAgente::Shell).await;
+    let mut banco = Banco::nuevo(ModoAgente::ConAprobacion).await;
     let mut vistos = std::collections::HashSet::new();
     for numero in 0..5 {
         let peticion = banco.pendiente(&format!("echo id-{numero}")).await;
@@ -3628,7 +3737,7 @@ async fn los_ids_de_las_peticiones_viven_en_su_rango_y_no_se_repiten() {
 
 #[tokio::test]
 async fn apagar_el_servidor_cancela_y_anota_lo_pendiente_y_lo_que_corre() {
-    let mut banco = Banco::nuevo(NivelAgente::Shell).await;
+    let mut banco = Banco::nuevo(ModoAgente::ConAprobacion).await;
     let pendiente = banco.pendiente("echo pendiente-al-apagar").await;
     let corre = banco.pendiente("exec sleep 30 # corre-al-apagar").await;
     assert_eq!(banco.aprobar(corre).await.estado, EstadoPeticion::EnCurso);
@@ -3660,7 +3769,7 @@ async fn apagar_el_servidor_cancela_y_anota_lo_pendiente_y_lo_que_corre() {
 
 #[tokio::test]
 async fn cada_peticion_hostil_del_agente_da_su_error_sin_dejar_nada_a_medias() {
-    let mut banco = Banco::nuevo(NivelAgente::Shell).await;
+    let mut banco = Banco::nuevo(ModoAgente::ConAprobacion).await;
     // Argumentos mal formados: no llegan a ser peticiones.
     for mensaje in [
         MensajePuertaCliente::AccionServicio {
@@ -3713,7 +3822,7 @@ async fn cada_peticion_hostil_del_agente_da_su_error_sin_dejar_nada_a_medias() {
 async fn muchas_ventanas_y_peticiones_a_la_vez_no_pierden_ni_duplican_nada() {
     let mut config = config_de_pruebas();
     config.agentes.simultaneas = 8;
-    let mut banco = Banco::con_config(NivelAgente::Shell, config).await;
+    let mut banco = Banco::con_config(ModoAgente::ConAprobacion, config).await;
     con_gancho(&banco.escenario, tramo(60));
     let mut peticiones = Vec::new();
     for numero in 0..6 {
@@ -3812,7 +3921,7 @@ async fn en_termux_cada_peticion_pendiente_publica_su_aviso_de_android_y_se_reti
     std::fs::create_dir_all(&termux).unwrap();
     let dobles = dobles::Dobles::nuevos(&termux);
     let mut banco = Banco::con_opciones(
-        NivelAgente::Shell,
+        ModoAgente::ConAprobacion,
         OpcionesEscenario {
             hosts: 1,
             sftp: true,
@@ -3898,7 +4007,7 @@ async fn en_termux_con_una_ventana_o_con_la_api_apagada_no_sale_aviso() {
     std::fs::create_dir_all(&termux).unwrap();
     let dobles = dobles::Dobles::nuevos(&termux);
     let mut banco = Banco::con_opciones(
-        NivelAgente::Shell,
+        ModoAgente::ConAprobacion,
         OpcionesEscenario {
             hosts: 1,
             sftp: true,
@@ -3951,7 +4060,7 @@ fn sudo_lento(espera_seg: &str) -> tempfile::TempDir {
 async fn una_llamada_con_aprobacion_no_espera_mas_que_su_tramo_aunque_la_preparacion_tarde() {
     let falsos = sudo_lento("1.5");
     let mut banco = Banco::con_opciones(
-        NivelAgente::Shell,
+        ModoAgente::ConAprobacion,
         OpcionesEscenario {
             hosts: 1,
             sftp: true,
@@ -4029,7 +4138,7 @@ async fn conectar_pedir_y_cerrar(banco: &mut Banco, ciclos: usize, por_conexion:
 /// que de verdad se ejecuta se anota siempre.
 #[tokio::test]
 async fn conectar_pedir_ocho_y_cerrar_en_bucle_no_inunda_registro() {
-    let mut banco = Banco::nuevo(NivelAgente::Shell).await;
+    let mut banco = Banco::nuevo(ModoAgente::ConAprobacion).await;
     con_gancho(&banco.escenario, tramo(60));
     // 12 ciclos de 8 son 96 pendientes canceladas: sin límite, 96 filas.
     conectar_pedir_y_cerrar(&mut banco, 12, 8).await;
@@ -4074,7 +4183,7 @@ async fn conectar_pedir_ocho_y_cerrar_en_bucle_no_inunda_registro() {
 /// anotar de una en una.
 #[tokio::test]
 async fn lo_que_no_llego_a_ejecutarse_y_pasa_del_limite_sale_en_un_resumen_con_su_recuento() {
-    let mut banco = Banco::nuevo(NivelAgente::Shell).await;
+    let mut banco = Banco::nuevo(ModoAgente::ConAprobacion).await;
     con_gancho(
         &banco.escenario,
         GanchoPruebas {
@@ -4093,7 +4202,11 @@ async fn lo_que_no_llego_a_ejecutarse_y_pasa_del_limite_sale_en_un_resumen_con_s
         .await;
     assert!(con_resumen, "{:?}", banco.escenario.registro());
     let resumen = &acciones_con(&banco.escenario, "resumen de peticiones sin ejecutar")[0];
-    assert!(resumen.starts_with("agente claude · "), "{resumen}");
+    // Se cuenta por clave: el resumen lleva su prefijo, no el nombre.
+    assert!(
+        resumen.starts_with(&format!("clave {} · ", banco.agente.prefijo)),
+        "{resumen}"
+    );
     assert!(resumen.contains("10 filas más suprimidas"), "{resumen}");
     assert_eq!(
         acciones_con(&banco.escenario, "aprobación cancelada").len(),
@@ -4129,7 +4242,7 @@ impl Drop for EntradaNula {
 /// apaga el servidor ni cancela nada.
 #[tokio::test]
 async fn parar_el_servidor_con_peticiones_de_agente_vivas_pregunta_y_sin_respuesta_no_lo_apaga() {
-    let mut banco = Banco::nuevo(NivelAgente::Shell).await;
+    let mut banco = Banco::nuevo(ModoAgente::ConAprobacion).await;
     let peticion = banco.pendiente("echo sigue-pendiente").await;
     banco.lista_con(1).await;
     let rutas = banco.escenario.rutas().clone();
@@ -4171,7 +4284,7 @@ async fn parar_el_servidor_con_peticiones_de_agente_vivas_pregunta_y_sin_respues
 #[tokio::test]
 async fn la_consulta_de_sincronizar_cuenta_las_peticiones_de_agente_de_cada_host() {
     use magi::servidor::{consultar_trabajo, ConsultaServidor};
-    let mut banco = Banco::nuevo(NivelAgente::Shell).await;
+    let mut banco = Banco::nuevo(ModoAgente::ConAprobacion).await;
     let host = banco.escenario.hosts[0];
     let rutas = banco.escenario.rutas().clone();
     let plazo = Duration::from_secs(5);
@@ -4218,7 +4331,7 @@ async fn la_consulta_de_sincronizar_cuenta_las_peticiones_de_agente_de_cada_host
 #[tokio::test]
 async fn una_orden_de_lectura_en_marcha_impide_decir_que_no_hay_trabajo() {
     use magi::servidor::{consultar_trabajo, ConsultaServidor};
-    let mut banco = Banco::nuevo(NivelAgente::Mirar).await;
+    let mut banco = Banco::nuevo(ModoAgente::Mirar).await;
     con_gancho(
         &banco.escenario,
         GanchoPruebas {
@@ -4249,7 +4362,7 @@ async fn una_orden_de_lectura_en_marcha_impide_decir_que_no_hay_trabajo() {
 /// recibe el contenido tras el corte, recibe `cortada`, y enseguida.
 #[tokio::test]
 async fn x_corta_una_lectura_en_vuelo_y_el_agente_no_recibe_su_resultado() {
-    let mut banco = Banco::nuevo(NivelAgente::Mirar).await;
+    let mut banco = Banco::nuevo(ModoAgente::Mirar).await;
     con_gancho(
         &banco.escenario,
         GanchoPruebas {
@@ -4314,7 +4427,7 @@ async fn x_corta_una_lectura_en_vuelo_y_el_agente_no_recibe_su_resultado() {
 /// el agente hizo en un host.
 #[tokio::test]
 async fn las_consultas_de_inventario_no_desplazan_la_actividad_real() {
-    let mut banco = Banco::nuevo(NivelAgente::Mirar).await;
+    let mut banco = Banco::nuevo(ModoAgente::Mirar).await;
     // Algo real primero: una lectura en el host.
     let id = banco.siguiente_id();
     let respuesta = banco
