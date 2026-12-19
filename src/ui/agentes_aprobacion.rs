@@ -1922,6 +1922,7 @@ mod pruebas {
                 cambio(ClaseCambio::Borrado, "~/bin/x\u{202e}y"),
             ],
             mas: 1,
+            ..AvisoArranque::default()
         };
         let lineas = lineas_del_aviso_arranque(&aviso, "web\u{1b}-01");
         assert_eq!(

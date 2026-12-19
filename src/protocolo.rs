@@ -1245,6 +1245,11 @@ pub enum MensajeCliente {
         /// ventana» (si no, «solo esta orden»). Solo con `sudo_libre`.
         #[serde(default)]
         sudo_hasta_fin: bool,
+        /// v12: el número (`AvisoArranque.n`) del aviso del arranque que la
+        /// persona tenía a la vista al aprobar; `None` si no había aviso.
+        // CONTRATO-S2-DEC: lo manda la pista U y lo comprueba la pista V.
+        #[serde(default)]
+        aviso_n: Option<u32>,
     },
     /// Pide lo que vio el agente en una petición terminada (en memoria, ya
     /// tapado). Contesta `SalidaAgente`.
@@ -3608,6 +3613,7 @@ mod pruebas {
                 motivo: None,
             }),
             sudo_hasta_fin: false,
+            aviso_n: None,
         });
         ida_y_vuelta_cliente(MensajeCliente::ResolverPeticionAgente {
             peticion_id: ESPERAS + 3,
@@ -3617,6 +3623,7 @@ mod pruebas {
             sudo: None,
             deliberacion: None,
             sudo_hasta_fin: false,
+            aviso_n: None,
         });
         ida_y_vuelta_cliente(MensajeCliente::PedirSalidaAgente {
             peticion_id: ESPERAS + 4,
@@ -3702,6 +3709,7 @@ mod pruebas {
             sudo: Some(Secreto::nuevo("secreta")),
             deliberacion: None,
             sudo_hasta_fin: true,
+            aviso_n: None,
         });
         let mut info = info_peticion_de_prueba();
         info.modo = "libre".into();

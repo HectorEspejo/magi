@@ -1169,6 +1169,7 @@ pub fn aviso_de_arranque(comparacion: Option<&Comparacion>) -> AvisoArranque {
         no_comprobado: !comparacion.grupos_sin_comprobar.is_empty(),
         mas: u32::try_from(comparacion.cambios.len() - cambios.len()).unwrap_or(u32::MAX),
         cambios,
+        ..AvisoArranque::default()
     }
 }
 

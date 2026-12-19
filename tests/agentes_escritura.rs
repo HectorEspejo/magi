@@ -484,6 +484,7 @@ impl Banco {
                 sudo: sudo.map(Secreto::nuevo),
                 deliberacion,
                 sudo_hasta_fin: false,
+                aviso_n: None,
             })
             .await;
         let respuesta = self

@@ -393,6 +393,7 @@ impl Banco {
                 sudo: sudo.map(Secreto::nuevo),
                 deliberacion,
                 sudo_hasta_fin,
+                aviso_n: None,
             })
             .await;
         let respuesta = self
@@ -1443,6 +1444,7 @@ async fn dos_ventanas_que_resuelven_a_la_vez_dejan_ganar_a_una_sola() {
         sudo: None,
         deliberacion: None,
         sudo_hasta_fin: false,
+        aviso_n: None,
     };
     let mia = banco.siguiente_ventana();
     banco.escenario.enviar(&mensaje(mia)).await;
@@ -1496,6 +1498,7 @@ async fn dos_ventanas_que_resuelven_a_la_vez_dejan_ganar_a_una_sola() {
         sudo: None,
         deliberacion: None,
         sudo_hasta_fin: false,
+        aviso_n: None,
     };
     let mia = banco.siguiente_ventana();
     banco.escenario.enviar(&mensaje_para(mia, otra)).await;
@@ -1540,6 +1543,7 @@ fn mensaje_para(peticion_id: u64, peticion: u64) -> MensajeCliente {
         sudo: None,
         deliberacion: None,
         sudo_hasta_fin: false,
+        aviso_n: None,
     }
 }
 
@@ -2196,6 +2200,7 @@ async fn la_fila_de_la_deliberacion_queda_con_el_resultado_real_aunque_la_ventan
                 motivo: None,
             }),
             sudo_hasta_fin: false,
+            aviso_n: None,
         })
         .await;
     drop(ventana);
@@ -4031,6 +4036,7 @@ async fn en_termux_cada_peticion_pendiente_publica_su_aviso_de_android_y_se_reti
             sudo: None,
             deliberacion: None,
             sudo_hasta_fin: false,
+            aviso_n: None,
         })
         .await;
     esperar_llamadas(&dobles, "termux-notification-remove", 2).await;

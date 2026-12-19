@@ -3566,6 +3566,10 @@ pub(super) struct Resolucion {
     /// (v12). Solo en una petición con `sudo_libre`: en otra, la resolución da
     /// `peticion_invalida` y la petición sigue pendiente (§7.11).
     pub sudo_hasta_fin: bool,
+    /// El número del aviso del arranque que la persona tenía a la vista (v12).
+    // CONTRATO-S2-DEC: lo comprueba la pista V en `aprobar`.
+    #[allow(dead_code)]
+    pub aviso_n: Option<u32>,
 }
 
 fn resolucion(
@@ -3835,6 +3839,7 @@ async fn resolver_con_cerrojo(
         sudo,
         deliberacion,
         sudo_hasta_fin,
+        aviso_n: _,
     } = resolucion_pedida;
 
     // Lo que hay ahora, ya con el cerrojo.

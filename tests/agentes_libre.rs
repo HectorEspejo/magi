@@ -52,6 +52,9 @@ mod script;
 #[path = "agentes_libre/correcciones.rs"]
 mod correcciones;
 
+#[path = "agentes_libre/lecturas.rs"]
+mod lecturas;
+
 mod comun;
 
 #[path = "../crates/magi-nucleo/tests/fijos/servicios/binarios.rs"]
@@ -623,6 +626,7 @@ impl Banco {
                 sudo: clave.map(Secreto::nuevo),
                 deliberacion: None,
                 sudo_hasta_fin: hasta_fin,
+                aviso_n: None,
             })
             .await;
         match self

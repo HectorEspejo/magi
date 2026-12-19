@@ -1990,6 +1990,7 @@ async fn manejar_mensaje(
             sudo,
             deliberacion,
             sudo_hasta_fin,
+            aviso_n,
         } => {
             let estado_tarea = estado.clone();
             tokio::spawn(async move {
@@ -2002,6 +2003,7 @@ async fn manejar_mensaje(
                         sudo,
                         deliberacion,
                         sudo_hasta_fin,
+                        aviso_n,
                     },
                 )
                 .await;

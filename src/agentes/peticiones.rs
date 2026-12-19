@@ -385,6 +385,24 @@ pub struct AvisoArranque {
     /// Los cambios que no caben en la lista.
     #[serde(default)]
     pub mas: u32,
+    /// Los procesos del usuario que empezaron durante la vía libre y siguen
+    /// vivos (salvo los de la propia foto), que la persona no ha visto aún: 20
+    /// como mucho, con los argumentos tapados y recortados (decisión de Hector
+    /// del 19 dic 2026: un proceso vivo puede leer la contraseña por `/proc`).
+    // CONTRATO-S2-DEC: lo rellena la pista V y lo pinta la pista U.
+    #[serde(default)]
+    pub procesos: Vec<ProcesoVivo>,
+    /// Los procesos que no caben en la lista o que el host no llegó a mirar.
+    #[serde(default)]
+    pub procesos_mas: u32,
+    /// El host no pudo dar sus procesos.
+    #[serde(default)]
+    pub procesos_sin_comprobar: bool,
+    /// El número de este aviso en su petición (1, 2…): la ventana lo devuelve
+    /// al aprobar (`ResolverPeticionAgente.aviso_n`) y el servidor no manda la
+    /// contraseña si no es el del aviso vigente.
+    #[serde(default)]
+    pub n: u32,
 }
 
 /// Por qué acabó una vía libre.
@@ -645,6 +663,14 @@ mod pruebas {
             no_comprobado: false,
             cambios: vec![cambio.clone()],
             mas: 0,
+            procesos: vec![ProcesoVivo {
+                pid: 4242,
+                inicio_epoca: Some(1_700_000_100),
+                argumentos: "sleep 600".into(),
+            }],
+            procesos_mas: 1,
+            procesos_sin_comprobar: false,
+            n: 2,
         });
         ida_y_vuelta(&ResumenLibre {
             modo_id: 4,

@@ -197,6 +197,7 @@ fn sudo_libre_con_aviso() -> DetallePeticionAgente {
                 cambio(ClaseCambio::Nuevo, "~/.local/bin/copia.sh"),
             ],
             mas: 0,
+            ..AvisoArranque::default()
         }),
         ..sudo_libre()
     }

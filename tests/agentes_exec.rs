@@ -3100,6 +3100,7 @@ mod sudo_con_aprobacion {
                     sudo: clave.map(Secreto::nuevo),
                     deliberacion: None,
                     sudo_hasta_fin: false,
+                    aviso_n: None,
                 })
                 .await;
             match self

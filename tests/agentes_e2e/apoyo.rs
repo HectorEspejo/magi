@@ -1241,6 +1241,7 @@ impl Banco {
                 sudo: sudo.map(Secreto::nuevo),
                 deliberacion,
                 sudo_hasta_fin: false,
+                aviso_n: None,
             })
             .await;
         let respuesta = self
@@ -1295,6 +1296,7 @@ impl Banco {
                 sudo: Some(Secreto::nuevo(clave)),
                 deliberacion: None,
                 sudo_hasta_fin: hasta_fin,
+                aviso_n: None,
             })
             .await;
         match self

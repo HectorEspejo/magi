@@ -3931,6 +3931,7 @@ fn aviso_bashrc() -> AvisoArranque {
             },
         ],
         mas: 3,
+        ..AvisoArranque::default()
     }
 }
 

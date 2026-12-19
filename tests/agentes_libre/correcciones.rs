@@ -32,6 +32,7 @@ async fn aprobar_con_plazo(
             sudo: clave.map(Secreto::nuevo),
             deliberacion: None,
             sudo_hasta_fin: hasta_fin,
+            aviso_n: None,
         })
         .await;
     let buscar = |escenario: &Escenario| {

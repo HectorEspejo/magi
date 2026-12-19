@@ -1958,6 +1958,7 @@ impl Ventana {
                 sudo: None,
                 deliberacion: None,
                 sudo_hasta_fin: false,
+                aviso_n: None,
             },
         )
         .await;

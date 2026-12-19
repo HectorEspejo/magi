@@ -2908,6 +2908,22 @@ pub(super) async fn turno_libre(
     }
 }
 
+/// Para una orden de lectura en un host con vía libre (decisión de Hector del
+/// 19 dic 2026): el bloqueo con el que debe correr y el turno de lectura del
+/// cerrojo de sudo del host, que quien lo recibe conserva hasta que acaba su
+/// `exec`. `None`: el host no tiene vía libre con bloqueo y la lectura va como
+/// siempre. `Err`: el cerrojo no llegó a tiempo (`ocupado`).
+// CONTRATO-S2-DEC: lo completa la pista V; lo usa `puerta_herramientas` (pista L).
+#[allow(dead_code)]
+pub(super) async fn lectura_con_bloqueo(
+    estado: &Estado,
+    host_id: i64,
+    host: &str,
+) -> Result<Option<(Bloqueo, TurnoLibre)>, ErrorPuerta> {
+    let _ = (estado, host_id, host);
+    Ok(None)
+}
+
 impl Libres {
     /// Con qué comparar el arranque de un host antes de mandarle la contraseña
     /// de sudo por un camino que no es el de su vía abierta: la base (o `None`

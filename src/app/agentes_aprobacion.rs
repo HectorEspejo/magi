@@ -1057,6 +1057,7 @@ impl App {
                 // Con vía libre nada delibera: lo deliberado es siempre «solo
                 // esta orden».
                 sudo_hasta_fin: false,
+                aviso_n: None,
             });
         let mut dialogo = DialogoAprobacion::resolviendo(*plan.detalle, espera);
         dialogo.sudo.necesidad = dialogo
@@ -1427,6 +1428,7 @@ impl App {
                     .map(|(contrasena, _)| Secreto::nuevo(contrasena.as_str())),
                 deliberacion: None,
                 sudo_hasta_fin,
+                aviso_n: None,
             });
         dialogo.fase = FaseAprobacion::Aprobando;
         dialogo.espera = Some(espera);
@@ -1458,6 +1460,7 @@ impl App {
                 sudo: None,
                 deliberacion: None,
                 sudo_hasta_fin: false,
+                aviso_n: None,
             });
         dialogo.fase = FaseAprobacion::Rechazando;
         dialogo.espera = Some(espera);
