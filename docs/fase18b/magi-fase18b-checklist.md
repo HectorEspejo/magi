@@ -123,7 +123,7 @@
 - [x] Pruebas de integración con el servidor SSH de prueba (`agentes_modos` y `agentes_libre`): modos y destinos, «todos», las cinco clases al preparar, bloqueo con `setpriv`, con `python3` y sin él, NOPASSWD bloqueado, sudo por host con sus dos opciones, arranque cambiado, foto con procesos, cierre tras reiniciar el servidor y `X`
 - [ ] Pruebas de interfaz e instantáneas (40×12, 80×24 y 200×60) del panel, la vista, el diálogo de modo con PREPARADO, el de configurar y el resumen, y una prueba de que ninguna tecla se cuela entre el panel y el terminal (`agentes_panel_ui`)
 - [x] `agentes_e2e` con un cliente MCP de prueba: clave del fichero, nombre declarado, un modo, una orden libre y una con sudo hasta que acabe la ventana
-- [ ] `agentes.sh` con `preparar_libre`, `foto` y `ejecutar_libre` pasa `shellcheck` y `shellcheck -s dash`, y sus pruebas corren con `dash`, `bash` y el `sh` de BusyBox
+- [x] `agentes.sh` con `preparar_libre`, `foto` y `ejecutar_libre` pasa `shellcheck` y `shellcheck -s dash`, y sus pruebas corren con `dash`, `bash` y el `sh` de BusyBox
 - [ ] Manual: `agentes.md` rehecho (modos, una clave, vía libre, sudo, foto y resumen, panel de la pestaña), `atajos.md`, `pestanas-y-terminal.md`, `seguridad.md` (qué protege la vía libre y qué no) y `estado.md`
 - [ ] CHANGELOG `[1.7.0]` con la 18b y su resumen en inglés, y el README si cambia lo que cuenta de los agentes
 - [ ] Revisión adversarial de cierre de la 18b con su informe (`docs/fase18b/magi-fase18b-revision-adversarial.md`), centrada en la vía libre, el bloqueo de sudo, la contraseña y el panel de la pestaña
@@ -134,6 +134,6 @@
 
 ---
 
-**Progreso Fase 18b:** 61 / 82 funcionalidades
+**Progreso Fase 18b:** 62 / 82 funcionalidades
 
-**Total MAGI (Fases 1-18, 9b, 9c y 18b):** 1598 / 1708 funcionalidades
+**Total MAGI (Fases 1-18, 9b, 9c y 18b):** 1599 / 1708 funcionalidades
