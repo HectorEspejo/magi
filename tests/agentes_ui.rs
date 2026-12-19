@@ -535,6 +535,7 @@ fn preparacion(bloqueo: Bloqueo, sudo: SudoPreparado) -> puerta_libre::Preparaci
         sudo,
         calculadora: Calculadora::Sha256sum,
         procesos: FuenteProcesos::Proc,
+        escribibles: Vec::new(),
     }
 }
 

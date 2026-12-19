@@ -664,6 +664,7 @@ fn preparacion_verde() -> puerta_libre::Preparacion {
         sudo: SudoPreparado::ConClave,
         calculadora: Calculadora::Sha256sum,
         procesos: FuenteProcesos::Proc,
+        escribibles: Vec::new(),
     }
 }
 

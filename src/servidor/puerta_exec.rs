@@ -1922,6 +1922,8 @@ pub(super) fn leer_preparacion(salida: &[u8]) -> Result<Preparacion, &'static st
         sudo: sudo.ok_or("falta sudo")?,
         calculadora: calculadora.ok_or("falta hash")?,
         procesos: procesos.ok_or("faltan los procesos")?,
+        // CONTRATO-S3-COR: las líneas `escribible <carpeta>` (pista R).
+        escribibles: Vec::new(),
     })
 }
 
@@ -4634,6 +4636,7 @@ mod pruebas {
                 sudo: SudoPreparado::SinClave,
                 calculadora: Calculadora::Sha256sum,
                 procesos: FuenteProcesos::Proc,
+                escribibles: Vec::new(),
             }
         );
         // Las claves, en cualquier orden; sin salto tras FIN también vale.

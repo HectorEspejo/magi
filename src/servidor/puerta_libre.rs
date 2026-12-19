@@ -2262,6 +2262,12 @@ pub enum SudoPreparado {
     /// NOPASSWD que necesita una terminal (`requiretty`): sin contraseña para
     /// quien se la dé (`script`, `ssh -t`).
     NecesitaTty,
+    /// `sudo -n true` pide contraseña (o no deja), pero `sudo -n -l` lista sin
+    /// ella: hay alguna regla NOPASSWD acotada a unas órdenes (revisión de
+    /// cierre, L1). Puede ser root si esas órdenes escriben como root.
+    // CONTRATO-S3-COR: el script lo escribe (pista R) y la clasificación y sus
+    // textos los hace la pista S.
+    Parcial,
 }
 
 impl SudoPreparado {
@@ -2276,6 +2282,7 @@ impl SudoPreparado {
             SudoPreparado::Root => "root",
             SudoPreparado::Desconocido => "desconocido",
             SudoPreparado::NecesitaTty => "necesita_tty",
+            SudoPreparado::Parcial => "parcial",
         }
     }
 
@@ -2290,6 +2297,7 @@ impl SudoPreparado {
             "root" => SudoPreparado::Root,
             "desconocido" => SudoPreparado::Desconocido,
             "necesita_tty" => SudoPreparado::NecesitaTty,
+            "parcial" => SudoPreparado::Parcial,
             _ => return None,
         })
     }
@@ -2305,6 +2313,7 @@ impl SudoPreparado {
                 | SudoPreparado::Plazo
                 | SudoPreparado::Desconocido
                 | SudoPreparado::NecesitaTty
+                | SudoPreparado::Parcial
         )
     }
 }
@@ -2353,6 +2362,12 @@ pub struct Preparacion {
     pub sudo: SudoPreparado,
     pub calculadora: Calculadora,
     pub procesos: FuenteProcesos,
+    /// Las carpetas de `RUTA_SISTEMA` que el usuario puede escribir (revisión
+    /// de cierre, R4): un `sudo` o un `sh` dejados ahí recibirían la
+    /// contraseña.
+    // CONTRATO-S3-COR: el script las lista (pista R) y la clasificación las
+    // pone en rojo (pista S).
+    pub escribibles: Vec<String>,
 }
 
 /// El texto de un bloqueo en las filas de PREPARADO.
@@ -4844,6 +4859,7 @@ mod pruebas {
             sudo,
             calculadora: Calculadora::Sha256sum,
             procesos: FuenteProcesos::Proc,
+            escribibles: Vec::new(),
         }
     }
 

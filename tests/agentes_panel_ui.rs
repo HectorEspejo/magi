@@ -691,6 +691,7 @@ fn verde(host_id: i64, host: &str) -> HostPreparado {
             sudo: SudoPreparado::ConClave,
             calculadora: Calculadora::Sha256sum,
             procesos: FuenteProcesos::Proc,
+            escribibles: Vec::new(),
         }),
     )
 }

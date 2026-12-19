@@ -624,6 +624,7 @@ fn preparacion(
         sudo,
         calculadora: Calculadora::Sha256sum,
         procesos: FuenteProcesos::Proc,
+        escribibles: Vec::new(),
     }
 }
 
