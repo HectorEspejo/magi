@@ -16,8 +16,10 @@
 //!   `acciones::exige_deliberacion`) sale con la bandera de deliberación, y también
 //!   cualquier acción sobre una unidad que apaga, reinicia o suspende el host
 //!   (`UNIDADES_QUE_TOCAN_EL_HOST`). El privilegio del host sale de
-//!   `privilegio_del_host`, que falla si no lo averigua: una pista inventada no se
-//!   guarda nunca en la caché compartida con la vista.
+//!   `privilegio_del_host`, que falla si no puede preguntarlo: una pista
+//!   inventada no se guarda nunca en la caché compartida con la vista. Si el
+//!   host lo dice «desconocido», la acción pide la contraseña al aprobar, como
+//!   con `sudo_con_clave` (D504).
 //! - **`ejecutar_servicio`** (tras aprobar y volver a evaluar): anota la acción
 //!   entre las acciones en curso del servidor (`servicios.acciones`: cuenta como
 //!   `TrabajoServidor.acciones_servicio`, la vista Servicios la ve y nadie lanza
@@ -43,17 +45,25 @@
 //!   no puede llevar ningún carácter de control (un salto de línea rompe el
 //!   escapado dentro de un comentario o de un heredoc literal) ni empezar por `-`
 //!   (la herramienta del snippet lo leería como una opción): es más estricto que el
-//!   escritorio a propósito, porque un snippet no crítico corre sin que nadie vea
-//!   el comando. El comando queda
+//!   escritorio a propósito, porque con la vía libre un snippet corre sin que
+//!   nadie vea el comando. El comando queda
 //!   **ya resuelto** en el plan: la ejecución usa ESTO y no relee `SNIPPETS`.
-//!   Un snippet que no es crítico y está en un host sin verificaciones no pide
-//!   aprobación; uno crítico o en un host con verificaciones delibera.
+//!   Si pide aprobación lo decide el modo (Fase 18b, D510): en *con aprobación*
+//!   todo snippet espera el `Ctrl+K` de la persona, y uno crítico o en un host
+//!   con verificaciones, además, delibera.
 //! - **`ejecutar_snippet`**: `exec` por una conexión del pool sin diálogos, como
 //!   una ejecución del escritorio (`ejecuciones::ejecutar_exec`), con el plazo
 //!   del snippet y cancelable. Una ejecución de la puerta cuenta como trabajo del
 //!   servidor por el registro de peticiones de agente (`TrabajoServidor.agentes`),
 //!   no por `estado.ejecuciones`, que es lo que enseña la vista Snippets a la
 //!   persona.
+//! - **Con vía libre** (Fase 18b, §7.5): un snippet cuyo comando lleva sudo
+//!   (`modos::snippet_lleva_sudo`, sobre el comando de la persona antes de poner
+//!   las variables) pide el permiso de sudo del host y corre como siempre, sin
+//!   bloqueo; los demás corren con el shell de acceso bajo el bloqueo de sudo
+//!   del host (`agentes.sh ejecutar_libre`, como una orden libre), y por eso su
+//!   comando ya resuelto no puede pasar de 16 KiB (desviación H3). Nada delibera
+//!   con vía libre, tampoco un snippet crítico.
 //!
 //! # Entrada no fiable
 //!
@@ -79,9 +89,13 @@ use tracing::{debug, warn};
 
 use magi_nucleo::servicios as nucleo;
 use magi_nucleo::servicios::acciones;
+use magi_nucleo::servicios::lectura::PrivilegioLeido;
 
 use crate::agentes::herramientas::{ErrorPuerta, PeticionRemota, RespuestaHerramienta};
-use crate::agentes::peticiones::{DetallePeticionAgente, NecesidadSudo, PlanDeliberacionAgente};
+use crate::agentes::modos;
+use crate::agentes::peticiones::{
+    Bloqueo, DetallePeticionAgente, NecesidadSudo, PlanDeliberacionAgente,
+};
 use crate::agentes::protocolo::CodigoError;
 use crate::agentes::salida::{salida_para_agente, tratar_texto_libre, Origen};
 use crate::modelo::{servicios_de, Grupo, Host};
@@ -97,7 +111,7 @@ use super::puerta::{invalida, leer_propia, nueva_peticion_id};
 use super::puerta_acciones::{
     PeticionPreparada, PlanPeticion, PlanServicio, PlanSnippet, Solicitud,
 };
-use super::puerta_exec::privilegio_del_host;
+use super::puerta_exec::{ejecutar_libre_texto, privilegio_del_host, MAX_ORDEN_LIBRE};
 use super::puerta_herramientas::{
     acotar_respuesta, clasificar_error_conexion, tomar_conexion, Estado, MENSAJE_FALLO_CONEXION,
     MENSAJE_INALCANZABLE,
@@ -137,6 +151,11 @@ const MENSAJE_SIN_EXEC: &str = "El host no admitió ejecutar la orden de MAGI po
      restringida o un servidor que no deja ejecutar órdenes?).";
 const MENSAJE_INTERRUMPIDA: &str =
     "La tarea de MAGI que ejecutaba la petición se interrumpió. Avisa a la persona.";
+/// Con vía libre, un snippet sin sudo va en la línea de órdenes del host
+/// (desviación H3).
+const MENSAJE_SNIPPET_LARGO_PARA_LIBRE: &str = "Con vía libre, el comando de este \
+     snippet (ya con sus variables) no puede pasar de 16 KiB: va en la línea de órdenes del host. \
+     No se ejecutó nada; pide a la persona que lo lance ella o que lo acorte.";
 
 /// Lo que lee un agente cuando el script sale con `ERROR sin_privilegio`: la vista
 /// dice «dale la contraseña de sudo con «!»», que es una instrucción para la
@@ -180,15 +199,19 @@ pub(super) async fn preparar(
 }
 
 /// El detalle del diálogo de aprobación sin nada puesto: lo que rellena cada
-/// herramienta, y el ciclo de vida lo demás (agente, host, nivel y fechas).
-fn detalle_base(peticion: &PeticionRemota, herramienta: &str) -> DetallePeticionAgente {
+/// herramienta, y el ciclo de vida lo demás (agente, host, modo y fechas).
+pub(super) fn detalle_base(peticion: &PeticionRemota, herramienta: &str) -> DetallePeticionAgente {
     DetallePeticionAgente {
+        ruta_real: None,
         peticion: 0,
         agente: String::new(),
         host_id: peticion.host.id,
         host: peticion.host.nombre.clone(),
         herramienta: herramienta.to_string(),
-        nivel: String::new(),
+        modo: String::new(),
+        libre: false,
+        sudo_libre: false,
+        aviso_arranque: None,
         creada_epoca: 0,
         caduca_epoca: 0,
         sudo: NecesidadSudo::No,
@@ -212,18 +235,18 @@ fn detalle_base(peticion: &PeticionRemota, herramienta: &str) -> DetallePeticion
 
 /// El objetivo es válido (las reglas de la vista) y la acción vale para su tipo.
 fn comprobar_forma(objetivo: &Objetivo, accion: Accion) -> Result<(), ErrorPuerta> {
-    nucleo::orden::validar_objetivo(objetivo).map_err(invalida)?;
-    // Lo que escribe un agente no es de fiar: el nombre de una unidad llega a
-    // `systemctl` como un argumento, y uno que empiece por «-» sería una opción
-    // (`-H.service` es «`-H` con el host `.service`»). Ninguna unidad ni timer
-    // legítimos empiezan así, y la vista lo admite solo porque es la persona
-    // quien escribe.
+    // El nombre de una unidad llega a `systemctl` como un argumento, y uno que
+    // empiece por «-» sería una opción (`-H.service` es «`-H` con el host
+    // `.service`»). Desde el cierre de la F18 lo rechaza el núcleo
+    // (`validar_objetivo`, para la vista, el móvil y la puerta; D504): aquí se
+    // mira antes solo para darle al agente el motivo claro.
     if objetivo.nombre.starts_with('-') {
         return Err(invalida(
             "El nombre del objetivo no puede empezar por «-»: una unidad, un contenedor o un \
              proyecto no se llaman así.",
         ));
     }
+    nucleo::orden::validar_objetivo(objetivo).map_err(invalida)?;
     if !servicios::accion_valida(objetivo.tipo, accion) {
         return Err(invalida(format!(
             "«{}» no admite {}. Los timers solo admiten lanzar; las unidades, arrancar, parar, \
@@ -430,7 +453,7 @@ fn plan_de_deliberacion(
 ) -> PlanDeliberacionAgente {
     PlanDeliberacionAgente {
         accion: accion_de_deliberacion(
-            &peticion.agente,
+            &peticion.identidad.nombre,
             herramienta,
             resumen,
             &peticion.host.nombre,
@@ -456,11 +479,15 @@ async fn preparar_accion(
     // con qué privilegio se usa.
     //
     // El `MAGI_PRIV` del listado es solo el eco de la pista con la que se lanzó el
-    // script: no se guarda en la caché de privilegios (si esa pista fue un
-    // `sin_sudo` por defecto, quedaría envenenada hasta reiniciar el servidor).
-    // Quien averigua el privilegio de verdad es `privilegio_del_host`, que falla
-    // si no puede.
-    let listado = listar_para_accion(estado, peticion).await?;
+    // script: ni se guarda en la caché de privilegios (si esa pista fue un
+    // `sin_sudo` por defecto, quedaría envenenada hasta reiniciar el servidor) ni
+    // decide el sudo. Quien averigua el privilegio de verdad es
+    // `privilegio_del_host`, que falla si no puede preguntarlo y lo dice
+    // «desconocido»: ese es el que se usa. Si el host lo dice desconocido, la
+    // acción pide la contraseña al aprobar, como con `sudo_con_clave` (nunca «no
+    // puede usar sudo»; D504).
+    let (listado, privilegio) = listar_para_accion(estado, peticion).await?;
+    let privilegio = privilegio.para_actuar();
     let Some(permitidas) = acciones_del_objetivo(&listado, objetivo) else {
         if listado.incompleto {
             // Un fallo de lectura nunca se parece a una ausencia.
@@ -491,7 +518,7 @@ async fn preparar_accion(
         return Err(invalida(format!("{motivo}.")));
     }
     let motor = listado.motor.disponible().map(|motor| motor.nombre);
-    let sudo = necesidad_de_sudo(objetivo, listado.privilegio, motor)?;
+    let sudo = necesidad_de_sudo(objetivo, privilegio, motor)?;
 
     let resumen = resumen_de_accion(objetivo, accion);
     let mut detalle = detalle_base(peticion, "accion_servicio");
@@ -510,7 +537,6 @@ async fn preparar_accion(
         detalle,
         sudo,
         deliberacion,
-        sin_aprobacion: false,
     })
 }
 
@@ -545,11 +571,12 @@ fn error_de_canal(motivo: &str) -> ErrorPuerta {
 }
 
 /// Lee el listado del host con `servicios.sh`, sin diálogos y sin sudo con
-/// contraseña, soltando la conexión en todas las ramas.
+/// contraseña, soltando la conexión en todas las ramas. Con el privilegio que
+/// leyó `privilegio_del_host`.
 async fn listar_para_accion(
     estado: &Estado,
     peticion: &PeticionRemota,
-) -> Result<nucleo::Listado, ErrorPuerta> {
+) -> Result<(nucleo::Listado, PrivilegioLeido), ErrorPuerta> {
     let motores = {
         let bloqueado = estado.lock().await;
         motores_configurados(&bloqueado.config.servicios.contenedores)
@@ -567,11 +594,12 @@ async fn leer_listado(
     host: &Host,
     motores: String,
     vigiladas: &[String],
-) -> Result<nucleo::Listado, ErrorPuerta> {
+) -> Result<(nucleo::Listado, PrivilegioLeido), ErrorPuerta> {
     // La pista de privilegio va dentro del comando del script: se averigua antes
-    // y, si no se logra, se falla (como la vista Servicios): listar con una pista
-    // inventada daría un `MAGI_PRIV` que solo es su eco.
-    privilegio_del_host(estado, tomada, host).await?;
+    // y, si no se puede preguntar, se falla con un error que lo dice
+    // «desconocido»: listar con una pista inventada daría un `MAGI_PRIV` que
+    // solo es su eco. Un desconocido del host lista sin sudo (D504).
+    let privilegio = privilegio_del_host(estado, tomada, host).await?;
     let suborden = nucleo::orden::Suborden::Listar { motores };
     let salida = servicios::ejecutar_suborden_en(
         tomada,
@@ -598,7 +626,7 @@ async fn leer_listado(
             if salida.truncada {
                 listado.incompleto = true;
             }
-            Ok(listado)
+            Ok((listado, privilegio))
         }
         Err(_) if salida.codigo.is_none() => Err(ErrorPuerta::nuevo(
             CodigoError::HostInalcanzable,
@@ -756,8 +784,9 @@ async fn correr_servicio(
         tomada = tomar_conexion(estado, peticion, UsoCanal::Servicios) => tomada?,
     };
     // La pista de privilegio va dentro del comando del script (ya se averiguó
-    // al preparar; aquí solo se repite si se perdió). Si no se logra averiguar,
-    // no se ejecuta nada con una pista inventada.
+    // al preparar; aquí solo se repite si se perdió). Si no se puede preguntar,
+    // no se ejecuta nada con una pista inventada; si el host lo dice
+    // desconocido, `correr_accion` usa la contraseña aprobada (D504).
     let privilegio = tokio::select! {
         biased;
         () = cancelar.cancelled() => {
@@ -1081,8 +1110,8 @@ async fn preparar_snippet(
     };
     let comando = resolver_comando(&snippet, variables)?;
 
-    // Un snippet crítico, o en un host con verificaciones, delibera; el resto no
-    // pide aprobación y se ejecuta al momento.
+    // Un snippet crítico, o en un host con verificaciones, delibera. Si los
+    // demás piden la aprobación de la persona lo decide el modo (D510), no esto.
     let delibera = snippet.critico || lectura.verificaciones;
     let mut detalle = detalle_base(peticion, "lanzar_snippet");
     detalle.snippet = Some(snippet.nombre.clone());
@@ -1103,13 +1132,15 @@ async fn preparar_snippet(
             comando,
             critico: snippet.critico,
             timeout_seg: snippet.timeout_seg,
+            // El comando de la persona, antes de poner las variables (D517).
+            lleva_sudo: modos::snippet_lleva_sudo(&snippet.comando),
+            bloqueo: None,
         }),
         herramienta: "lanzar_snippet",
         resumen: snippet.nombre,
         detalle,
         sudo: NecesidadSudo::No,
         deliberacion,
-        sin_aprobacion: !delibera,
     })
 }
 
@@ -1157,6 +1188,9 @@ async fn trabajo_snippet(
         return Err(invalida(MENSAJE_SNIPPET_INVALIDO));
     }
     let plazo = plazo_de_snippet(plan.timeout_seg);
+    if let Some(bloqueo) = plan.bloqueo {
+        return trabajo_snippet_libre(estado, peticion, plan, plazo, bloqueo, cancelar).await;
+    }
     // Si la cancelación está lista a la vez que la conexión, gana ella (`biased;`).
     let tomada = tokio::select! {
         biased;
@@ -1205,6 +1239,84 @@ async fn trabajo_snippet(
         FinExec::Cancelado => Err(cortada()),
         FinExec::Fallo(motivo) => Err(error_de_exec(&motivo)),
     }
+}
+
+/// Un snippet sin sudo por la vía libre (Fase 18b, §7.5 y la desviación H3): el
+/// comando ya resuelto corre con el shell de acceso del usuario bajo el bloqueo
+/// de sudo del host (`agentes.sh ejecutar_libre`, el mismo camino que una orden
+/// libre), con el plazo del snippet. Va en la línea de órdenes del host: un
+/// comando de más de 16 KiB da `peticion_invalida` sin ejecutar nada (lo
+/// comprueba antes el ciclo de vida, y aquí otra vez). La salida 90 con su marca
+/// (el bloqueo ya no está) sale con la causa `BloqueoPerdido`. La respuesta lleva
+/// la forma de la de un snippet.
+async fn trabajo_snippet_libre(
+    estado: &Estado,
+    peticion: &PeticionRemota,
+    plan: &PlanSnippet,
+    plazo: Duration,
+    bloqueo: Bloqueo,
+    cancelar: &CancellationToken,
+) -> Result<RespuestaHerramienta, ErrorPuerta> {
+    comprobar_snippet_libre(plan)?;
+    if cancelar.is_cancelled() {
+        return Err(cortada());
+    }
+    let inicio = Instant::now();
+    let resultado = tokio::select! {
+        biased;
+        () = cancelar.cancelled() => Err(cortada()),
+        resultado = ejecutar_libre_texto(estado, peticion, &plan.comando, plazo, bloqueo) => resultado,
+    };
+    debug!(
+        snippet_id = plan.snippet_id,
+        critico = plan.critico,
+        ms = u64::try_from(inicio.elapsed().as_millis()).unwrap_or(u64::MAX),
+        "snippet de la puerta terminado por la vía libre"
+    );
+    resultado.map(|respuesta| como_respuesta_de_snippet(respuesta, plan))
+}
+
+/// ¿Cabe el snippet por la vía libre? Con bloqueo, su comando ya resuelto va en
+/// la línea de órdenes del host: 16 KiB como mucho (desviación H3); si no,
+/// `peticion_invalida` sin ejecutar nada. Sin bloqueo no hay tope nuevo.
+pub(super) fn comprobar_snippet_libre(plan: &PlanSnippet) -> Result<(), ErrorPuerta> {
+    if plan.bloqueo.is_some() && plan.comando.len() > MAX_ORDEN_LIBRE {
+        return Err(invalida(MENSAJE_SNIPPET_LARGO_PARA_LIBRE));
+    }
+    Ok(())
+}
+
+/// La respuesta de una orden libre (`puerta_exec`) con la forma de la de un
+/// snippet: la primera línea nombra el snippet y `datos` lleva su nombre. El
+/// resto (los dos flujos entre las marcas, la línea de ayuda del bloqueo y los
+/// topes) es el de la orden. El nombre es texto de una persona: va como texto
+/// libre (una línea, tapado y acotado).
+fn como_respuesta_de_snippet(
+    mut respuesta: RespuestaHerramienta,
+    plan: &PlanSnippet,
+) -> RespuestaHerramienta {
+    let nombre = tratar_texto_libre(&plan.nombre);
+    let texto = std::mem::take(&mut respuesta.texto);
+    let (primera, resto) = match texto.split_once('\n') {
+        Some((primera, resto)) => (primera, Some(resto)),
+        None => (texto.as_str(), None),
+    };
+    let primera = if let Some(cola) = primera.strip_prefix("la orden terminó") {
+        format!("el snippet «{nombre}» terminó{cola}")
+    } else if let Some(cola) = primera.strip_prefix("MAGI cortó la lectura de la orden") {
+        format!("MAGI cortó la lectura del snippet «{nombre}»{cola}")
+    } else {
+        primera.to_string()
+    };
+    respuesta.texto = match resto {
+        Some(resto) => format!("{primera}\n{resto}"),
+        None => primera,
+    };
+    respuesta.bytes_devueltos = respuesta.texto.len();
+    if let serde_json::Value::Object(datos) = &mut respuesta.datos {
+        datos.insert("snippet".to_string(), json!(nombre));
+    }
+    respuesta
 }
 
 /// El error de un `exec` que falló, con mensajes constantes (el texto original
@@ -1341,10 +1453,15 @@ mod pruebas {
         host.nombre = "web-01".to_string();
         PeticionRemota {
             puerta_id: 1,
-            agente: "claude".to_string(),
+            identidad: crate::agentes::nombre::IdentidadAgente {
+                nombre: "claude".to_string(),
+                prefijo_clave: "magi_ag_AbCd".to_string(),
+                cliente: crate::agentes::protocolo::ClientePuerta::Mcp,
+            },
             host,
             hosts: std::collections::HashMap::new(),
             config: crate::config::SeccionAgentes::default(),
+            modo: crate::almacen::agentes::ModoAgente::ConAprobacion,
             sensibles: false,
             patrones_sensibles: Vec::new(),
         }
@@ -1961,6 +2078,74 @@ mod pruebas {
     }
 
     #[test]
+    fn la_respuesta_de_una_orden_libre_se_ve_como_la_de_un_snippet() {
+        let plan = PlanSnippet {
+            snippet_id: 7,
+            nombre: "limpiar\ncaché".to_string(),
+            comando: "rm -rf ~/.cache/x".to_string(),
+            critico: false,
+            timeout_seg: 30,
+            lleva_sudo: false,
+            bloqueo: Some(Bloqueo::Setpriv),
+        };
+        let orden = RespuestaHerramienta {
+            texto: "la orden terminó con código 1 en 20 ms\nCon vía libre…\nsalida:\nx".into(),
+            datos: json!({ "salida": "x", "codigo": 1, "aviso": "Con vía libre…" }),
+            bytes_devueltos: 0,
+            tapados: 0,
+            codigo_salida: Some(1),
+        };
+        let snippet = como_respuesta_de_snippet(orden, &plan);
+        let mut lineas = snippet.texto.lines();
+        assert_eq!(
+            lineas.next(),
+            Some("el snippet «limpiar caché» terminó con código 1 en 20 ms")
+        );
+        // La línea de ayuda del bloqueo y los flujos siguen como en la orden.
+        assert_eq!(lineas.next(), Some("Con vía libre…"));
+        assert_eq!(snippet.datos["snippet"], "limpiar caché");
+        assert_eq!(snippet.datos["aviso"], "Con vía libre…");
+        assert_eq!(snippet.codigo_salida, Some(1));
+        assert_eq!(snippet.bytes_devueltos, snippet.texto.len());
+        // Cortada por el tope de lectura.
+        let cortada = RespuestaHerramienta {
+            texto: "MAGI cortó la lectura de la orden a los 9 ms".into(),
+            datos: json!({}),
+            bytes_devueltos: 0,
+            tapados: 0,
+            codigo_salida: None,
+        };
+        assert_eq!(
+            como_respuesta_de_snippet(cortada, &plan).texto,
+            "MAGI cortó la lectura del snippet «limpiar caché» a los 9 ms"
+        );
+    }
+
+    #[test]
+    fn un_snippet_libre_de_mas_de_16_kib_no_vale_y_con_sudo_no_lleva_tope() {
+        let mut plan = PlanSnippet {
+            snippet_id: 7,
+            nombre: "largo".to_string(),
+            comando: format!("echo {}", "x".repeat(MAX_ORDEN_LIBRE)),
+            critico: false,
+            timeout_seg: 30,
+            lleva_sudo: false,
+            bloqueo: Some(Bloqueo::Setpriv),
+        };
+        let error = comprobar_snippet_libre(&plan).unwrap_err();
+        assert_eq!(error.codigo, CodigoError::PeticionInvalida);
+        assert_eq!(error.mensaje, MENSAJE_SNIPPET_LARGO_PARA_LIBRE);
+        // Justo en el tope, vale.
+        plan.comando = "x".repeat(MAX_ORDEN_LIBRE);
+        assert!(comprobar_snippet_libre(&plan).is_ok());
+        // Sin bloqueo (fuera de la vía libre, o con sudo) va por `exec`, con su
+        // tope de siempre.
+        plan.comando = "x".repeat(MAX_ORDEN_LIBRE + 1);
+        plan.bloqueo = None;
+        assert!(comprobar_snippet_libre(&plan).is_ok());
+    }
+
+    #[test]
     fn la_respuesta_de_un_snippet_marca_tapa_y_separa_los_flujos() {
         let peticion = peticion();
         let plan = PlanSnippet {
@@ -1969,6 +2154,8 @@ mod pruebas {
             comando: "uptime".to_string(),
             critico: false,
             timeout_seg: 30,
+            lleva_sudo: false,
+            bloqueo: None,
         };
         let secreto = format!("{}{}", "ghp_", "A1b2C3d4".repeat(5));
         let salida = format!("hecho\u{1b}[2J {secreto}\n");

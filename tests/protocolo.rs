@@ -31,6 +31,7 @@ fn hola_tiene_una_forma_json_estable() {
     let mensaje = MensajeCliente::Hola {
         version: VERSION_PROTOCOLO,
         pid: 123,
+        interactiva: false,
     };
     assert_eq!(
         serde_json::to_value(&mensaje).unwrap(),

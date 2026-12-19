@@ -1,10 +1,11 @@
 //! Órdenes de lectura: lo único que `ejecutar` deja correr sin aprobación en
-//! el nivel *mirar* (informe de la Fase 18, §7.3).
+//! el modo *mirar* (informe de la Fase 18, §7.3, y de la Fase 18b, §7.1).
 //!
 //! Una orden de `ejecutar` es **de lectura** si cumple las tres reglas del
-//! informe; si no, es una orden de shell (en *mirar* y *operar*,
-//! `nivel_insuficiente`; en *shell*, pide aprobación). Ante la duda, no es de
-//! lectura: aquí solo se acepta lo que el informe admite expresamente.
+//! informe; si no, es una orden de shell (en *mirar*, `nivel_insuficiente`; en
+//! *con aprobación*, pide aprobación; con vía libre, corre sin preguntar). Ante
+//! la duda, no es de lectura: aquí solo se acepta lo que el informe admite
+//! expresamente.
 //!
 //! 1. Texto de 512 caracteres como mucho y 32 palabras separadas por espacios.
 //! 2. Solo letras ASCII, cifras y `. _ / = : , + @ % -` (y el espacio como
@@ -30,7 +31,23 @@
 //! generosa al rechazar: una opción larga cuyo nombre sea prefijo de una
 //! prohibida (o la empiece) se rechaza aunque fuese ambigua para el programa,
 //! y una opción corta se rechaza si su letra aparece en cualquier punto de un
-//! grupo (`-tK`), aunque fuese el valor de otra.
+//! grupo (`-tK`), aunque fuese el valor de otra (así `journalctl -oshort-iso`
+//! cae por la `i` de `-i`; con el valor aparte, `-o short-iso`, pasa).
+//!
+//! # De dónde se lee y en qué hosts (cierre de la Fase 18, D504)
+//!
+//! - `journalctl` no admite las opciones que cambian de dónde se lee el
+//!   diario: `-i`/`--file`, `-D`/`--directory`, `--root`, `--image` (y, por
+//!   prefijo, `--image-policy`) y `-M`/`--machine`. Con ellas leería cualquier
+//!   fichero o árbol que se le diga, o el diario de un contenedor local, no el
+//!   del host.
+//! - `systemctl` tampoco admite `--root` ni `--image` (ni detrás del verbo
+//!   como `--opcion=valor`): leería las unidades de otro árbol.
+//! - `ps` nunca con `-E`, en ningún grupo con guion (`-E`, `-eE`, `-Ef`), y
+//!   solo en hosts Linux: en macOS y BSD, `-e` o `-E` enseñan el entorno de los
+//!   procesos. Esta función no sabe qué host es; [`requiere_linux`] lo dice, y
+//!   la puerta la corre con `agentes.sh ejecutar_linux`, que sale con 91 sin
+//!   ejecutar nada si `uname -s` no es exactamente `Linux`.
 //!
 //! # Restricciones propias (más estrictas que el informe)
 //!
@@ -60,7 +77,8 @@
 //!   saber siempre cuál es el verbo y cuántas unidades se piden. Antes del verbo
 //!   solo caben las de esa lista (`-t`, `--state`, `-n`, `-o`, `-p`, `-P`,
 //!   `--failed` y las banderas sin valor); detrás, además, `--opcion=valor` de
-//!   cualquier otra salvo las que conectan con otra máquina. No se admiten
+//!   cualquier otra salvo las que conectan con otra máquina o cambian el árbol
+//!   del que se lee (`--root` e `--image`, D504). No se admiten
 //!   `-H`/`--host`, `-M`/`--machine` ni `-C`/`--capsule` (conectan con otro
 //!   gestor), una unidad no puede llevar `/` (`systemctl cat
 //!   /ruta/de/un/fichero` lee ficheros) y `show` y `cat` exigen al menos una
@@ -177,9 +195,13 @@ const SS: Prohibidas = Prohibidas {
 };
 
 /// `journalctl`: seguimiento continuo y todo lo que escribe o cambia el
-/// diario (§7.3), más `--cursor-file`, que escribe en un fichero.
+/// diario (§7.3), más `--cursor-file`, que escribe en un fichero. Desde el
+/// cierre (D504), tampoco lo que cambia de dónde se lee: `-i`/`--file`,
+/// `-D`/`--directory`, `--root` e `--image` (`--image-policy` empieza por
+/// `image` y cae con ella), ni `-M`/`--machine`, que lee el diario de la raíz
+/// de un contenedor local (como `systemctl -M`).
 const JOURNALCTL: Prohibidas = Prohibidas {
-    cortas: &['f'],
+    cortas: &['f', 'i', 'D', 'M'],
     largas: &[
         "follow",
         "vacuum",
@@ -195,16 +217,23 @@ const JOURNALCTL: Prohibidas = Prohibidas {
         "update-catalog",
         "new-id128",
         "cursor-file",
+        "file",
+        "directory",
+        "root",
+        "image",
+        "machine",
     ],
     seguras: &["cursor"],
 };
 
-/// `systemctl`: conectar con otra máquina, contenedor o cápsula (solo se
-/// consulta para las opciones desconocidas que llegan como `--opcion=valor`
-/// detrás del verbo; las conocidas van por sus listas).
+/// `systemctl`: conectar con otra máquina, contenedor o cápsula y, desde el
+/// cierre (D504), leer las unidades de otro árbol (`--root`, `--image`). Solo
+/// se consulta para las opciones desconocidas que llegan como `--opcion=valor`
+/// detrás del verbo; las conocidas van por sus listas, y delante del verbo no
+/// cabe ninguna desconocida.
 const SYSTEMCTL: Prohibidas = Prohibidas {
     cortas: &['H', 'M', 'C'],
-    largas: &["host", "machine", "capsule"],
+    largas: &["host", "machine", "capsule", "root", "image"],
     seguras: &[],
 };
 
@@ -216,7 +245,8 @@ enum Regla {
     Libre,
     /// Cualquier opción y argumento salvo las prohibidas.
     SinOpciones(&'static Prohibidas),
-    /// Cualquier opción salvo las de estilo BSD con `e` (entorno).
+    /// Cualquier opción salvo las de estilo BSD con `e` y los grupos con guion
+    /// con `E` (entorno). Solo en hosts Linux ([`requiere_linux`]).
     Ps,
     /// Solo `-u`, `-I` y `-R`.
     Fecha,
@@ -263,8 +293,24 @@ pub fn nombres_de_ordenes() -> impl Iterator<Item = &'static str> {
     TABLA.iter().map(|(nombre, _)| *nombre)
 }
 
+/// ¿Es una orden de lectura que solo vale en un host Linux? Hoy, `ps`: en
+/// macOS y BSD `-e` o `-E` enseñan el entorno de los procesos (D504), así que
+/// `agentes.sh` la corre con `ejecutar_linux`, que sale con
+/// `SALIDA_NO_ES_LINUX` sin ejecutar nada si el host no es Linux.
+///
+/// Solo es cierto para las órdenes que [`es_orden_de_lectura`] admite: lo que
+/// no es de lectura no corre sin aprobación, y lo que la persona aprueba corre
+/// tal cual, en cualquier host. Nunca entra en pánico, sea cual sea el texto.
+pub fn requiere_linux(orden: &str) -> bool {
+    let nombre = orden.split(' ').find(|palabra| !palabra.is_empty());
+    let es_ps = TABLA
+        .iter()
+        .any(|(conocido, regla)| Some(*conocido) == nombre && matches!(regla, Regla::Ps));
+    es_ps && es_orden_de_lectura(orden)
+}
+
 /// `true` si `texto` es una orden de lectura (§7.3): se puede ejecutar sin
-/// aprobación en cualquier nivel. Nunca entra en pánico, sea cual sea el
+/// aprobación en cualquier modo. Nunca entra en pánico, sea cual sea el
 /// texto.
 ///
 /// Los espacios sobrantes (al principio, al final o repetidos) no cuentan
@@ -351,12 +397,22 @@ fn separar_grupo<'a>(grupo: &'a str, con_valor: &str) -> (&'a str, bool) {
 }
 
 /// `ps` admite cualquier opción salvo las de estilo BSD (sin guion) que
-/// llevan `e`, que enseñan el entorno de los procesos. Se vigila también el
-/// formato `environ`, que enseña lo mismo.
+/// llevan `e`, que enseñan el entorno de los procesos, y los grupos con guion
+/// que llevan `E` en cualquier punto (`-E`, `-eE`, `-Ef`, `-uE`), que lo enseñan
+/// en macOS y BSD (D504; además, la orden solo corre en hosts Linux). Se vigila
+/// también el formato `environ`, que enseña lo mismo.
 fn es_ps(argumentos: &[&str]) -> bool {
     let mut siguiente_es_valor = false;
     for palabra in argumentos {
         if palabra.to_ascii_lowercase().contains("environ") {
+            return false;
+        }
+        // Un grupo con guion y `E`, también donde iría el valor de la opción
+        // anterior (`ps -u -E`): ante la duda, no es de lectura.
+        if palabra
+            .strip_prefix('-')
+            .is_some_and(|grupo| !grupo.starts_with('-') && grupo.contains('E'))
+        {
             return false;
         }
         if siguiente_es_valor {
@@ -1207,6 +1263,85 @@ mod pruebas {
         ]);
     }
 
+    #[test]
+    fn ps_rechaza_la_e_mayuscula_en_cualquier_grupo_con_guion() {
+        // D504: en macOS y BSD, `-E` enseña el entorno de los procesos.
+        todas_no(&[
+            "ps -E",
+            "ps -eE",
+            "ps -Ee",
+            "ps -Ef",
+            "ps -efE",
+            "ps -AE",
+            "ps aux -E",
+            "ps -E aux",
+            "ps -ef -E",
+            "ps -A -E",
+            "ps -p 1 -E",
+            "ps -E -p 1",
+            "ps -o pid -E",
+            "ps --forest -E",
+            "ps -eoE",
+            "ps -uE",
+            // También donde iría el valor de la opción anterior.
+            "ps -u -E",
+            "ps -o -E",
+            "ps --sort -E",
+            "ps p 1 -E",
+        ]);
+        // La minúscula y la mayúscula sin guion o en un valor aparte siguen como
+        // estaban.
+        todas_si(&[
+            "ps -e",
+            "ps -ef",
+            "ps -eF",
+            "ps -U usuario",
+            "ps -u Edgar",
+            "ps -C Exim",
+            "ps -o pid,ETIME",
+            "ps --sort=-etime",
+            "ps --sort -etime",
+        ]);
+    }
+
+    #[test]
+    fn requiere_linux_es_cierto_solo_para_las_ordenes_ps_que_se_admiten() {
+        todas_si(&["ps", "ps aux", "  ps   -ef  ", "ps -eo pid,etime,cmd"]);
+        for orden in ["ps", "ps aux", "  ps   -ef  ", "ps -eo pid,etime,cmd"] {
+            assert!(requiere_linux(orden), "{orden:?}");
+        }
+        // De cada orden de la tabla, solo la de ps.
+        for ejemplo in EJEMPLOS {
+            assert_eq!(
+                requiere_linux(ejemplo),
+                ejemplo.split(' ').next() == Some("ps"),
+                "{ejemplo:?}"
+            );
+        }
+        // Lo que no es de lectura no corre sin aprobación: no es cosa suya.
+        for orden in [
+            "ps e",
+            "ps -E",
+            "ps -eo pid,environ",
+            "ps aux; id",
+            "ps\taux",
+            "/bin/ps aux",
+            "PS aux",
+            "ps2",
+            "docker ps",
+            "podman ps -a",
+            "ls ps",
+            "",
+            " ",
+        ] {
+            assert!(!requiere_linux(orden), "{orden:?}");
+        }
+        // Nunca entra en pánico.
+        let _ = requiere_linux(&"ps ".repeat(1_000_000));
+        let _ = requiere_linux(&" ".repeat(10_000_000));
+        let _ = requiere_linux("é");
+    }
+
     // ----- Regla 3: date y hostname -----
 
     #[test]
@@ -1968,6 +2103,40 @@ mod pruebas {
         ]);
     }
 
+    #[test]
+    fn systemctl_rechaza_root_e_image_en_todas_sus_formas() {
+        // D504: leerían las unidades de otro árbol. Detrás del verbo, como
+        // `--opcion=valor`, pasaban por desconocidas.
+        todas_no(&[
+            "systemctl status --root=/mnt nginx",
+            "systemctl status nginx --root=/mnt",
+            "systemctl cat --root=/mnt nginx",
+            "systemctl show --root=/mnt -p MainPID nginx",
+            "systemctl list-units --root=/mnt",
+            "systemctl list-unit-files --root=/mnt --state=enabled",
+            "systemctl is-enabled --root=/mnt nginx",
+            "systemctl status --roo=/mnt nginx",
+            "systemctl status --ro=/mnt nginx",
+            "systemctl status --image=/srv/disco.raw nginx",
+            "systemctl cat nginx --image=/srv/disco.raw",
+            "systemctl status --ima=/srv/disco.raw nginx",
+            "systemctl status --im=x nginx",
+            "systemctl status --image-policy=root=verity nginx",
+            // Con el valor aparte o delante del verbo ya no pasaban.
+            "systemctl status --root /mnt nginx",
+            "systemctl --root=/mnt status nginx",
+            "systemctl --root /mnt status nginx",
+            "systemctl --image=/srv/disco.raw status nginx",
+        ]);
+        // Las unidades con esos nombres no son opciones.
+        todas_si(&[
+            "systemctl status root.mount",
+            "systemctl status image.service",
+            "systemctl cat root-fs.mount",
+            "systemctl status --no-pager root.mount",
+        ]);
+    }
+
     // ----- Regla 3: journalctl -----
 
     #[test]
@@ -1992,7 +2161,7 @@ mod pruebas {
             "journalctl -o json",
             "journalctl -o json-pretty -n 5",
             "journalctl --output=short-iso",
-            "journalctl -oshort-iso",
+            "journalctl -o short-iso",
             "journalctl --unit=nginx",
             "journalctl --user",
             "journalctl --system",
@@ -2010,8 +2179,6 @@ mod pruebas {
             "journalctl --fields",
             "journalctl -F _SYSTEMD_UNIT",
             "journalctl --field=_SYSTEMD_UNIT",
-            "journalctl --file=/var/log/journal/x.journal",
-            "journalctl --directory=/var/log/journal",
             "journalctl --namespace=x",
             "journalctl --merge",
             "journalctl --quiet",
@@ -2171,8 +2338,100 @@ mod pruebas {
             "journalctl --cursor=abc",
             "journalctl --after=abc",
             "journalctl --no-p",
-            "journalctl --file=/x",
             "journalctl --fie",
+        ]);
+    }
+
+    #[test]
+    fn journalctl_rechaza_las_opciones_que_cambian_de_donde_se_lee() {
+        // D504: con ellas, journalctl lee el fichero, el directorio o el árbol
+        // que se le diga, no el diario del host.
+        todas_no(&[
+            // El criterio de aceptación del cierre.
+            "journalctl --root=/mnt -u x",
+            // --file y su corta, -i.
+            "journalctl --file=/var/log/journal/x.journal",
+            "journalctl --file /var/log/journal/x.journal",
+            "journalctl --file=/home/usuario/.ssh/id_ed25519",
+            "journalctl -i /etc/shadow",
+            "journalctl -i/etc/shadow",
+            "journalctl --fil=/x",
+            "journalctl --fi=/x",
+            "journalctl --file",
+            // --directory y su corta, -D.
+            "journalctl --directory=/var/log/journal",
+            "journalctl --directory /mnt/x",
+            "journalctl -D /mnt/x",
+            "journalctl -D/mnt/x",
+            "journalctl --dir=/x",
+            "journalctl --direc /x",
+            "journalctl --di=/x",
+            "journalctl --d=/x",
+            // --root.
+            "journalctl --root=/mnt",
+            "journalctl --root /mnt -u x",
+            "journalctl -u x --root=/mnt",
+            "journalctl --roo=/mnt",
+            "journalctl --root",
+            // --image (y --image-policy, que empieza por ella).
+            "journalctl --image=/srv/disco.raw",
+            "journalctl --image /srv/disco.raw",
+            "journalctl --ima=/srv/disco.raw",
+            "journalctl --im=x",
+            "journalctl --i=x",
+            "journalctl --image-policy=root=verity",
+            // Agrupadas con otras cortas, en cualquier punto del grupo.
+            "journalctl -nD /x",
+            "journalctl -nD/x",
+            "journalctl -Dn 5 /x",
+            "journalctl -xi /x",
+            "journalctl -ri /x",
+            "journalctl -bi /x",
+            "journalctl -u x -D /y",
+            "journalctl -n 5 -i /x",
+            // La regla generosa: la letra cuenta también dentro de un valor
+            // pegado (con el valor aparte, `-o short-iso`, sí pasa).
+            "journalctl -oshort-iso",
+            "journalctl -oshort-precise",
+            "journalctl -uDocker",
+            // --machine y su corta, -M: el diario de la raíz de un
+            // contenedor local (también por prefijo, «--m…»).
+            "journalctl -M web",
+            "journalctl -Mweb",
+            "journalctl --machine=web",
+            "journalctl --machine web -u x",
+            "journalctl --mach=web",
+            "journalctl --ma=web",
+            "journalctl --m=web",
+            "journalctl -nM web",
+            "journalctl -u x -M web",
+            "journalctl -uMiServicio",
+            // Detrás del fin de opciones también se vigilan.
+            "journalctl -- --root=/x",
+            "journalctl -- -D /x",
+            "journalctl -- -M web",
+        ]);
+        // Las que se parecen y no lo son.
+        todas_si(&[
+            "journalctl -o short-iso",
+            "journalctl -o short-precise",
+            "journalctl -u Docker",
+            "journalctl -u image.service",
+            "journalctl -u root-fs.mount",
+            "journalctl -u nginx-i",
+            "journalctl -t file-indexer",
+            "journalctl _SYSTEMD_UNIT=root.mount",
+            "journalctl /usr/bin/image-tool",
+            "journalctl --identifier=init",
+            "journalctl --dmesg",
+            "journalctl --disk-usage",
+            "journalctl --fields",
+            "journalctl --field=_PID",
+            "journalctl --reverse",
+            "journalctl -m",
+            "journalctl --merge",
+            "journalctl -u machine.slice",
+            "journalctl -u Mi-servicio",
         ]);
     }
 

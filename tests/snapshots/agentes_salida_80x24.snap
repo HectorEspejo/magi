@@ -24,4 +24,4 @@ source: tests/redimensionado/vistas_r.rs
 ││                                                                            ││
 ││  ↑↓ PgUp PgDn desplazar   esc cerrar                                       ││
 └└─────────────────────────────────────────────────────────────────── ↑↓ 1/28 ┘┘
- ⚠ 2 peticiones de agentes · F11  ↵ lo que vio  n nuevo  X cortar  ? más
+ ⚠ 2 peticiones de agentes · F11  ↵ lo que vio  m modo  X cortar  ? más

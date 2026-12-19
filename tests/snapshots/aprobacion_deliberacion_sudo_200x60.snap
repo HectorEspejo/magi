@@ -27,13 +27,13 @@ source: tests/redimensionado/arnes.rs
 │                                                              │                                                                                                                                       │
 │                                                 ┌ APROBAR · claude · accion_servicio ──────────────────────────────────────────────────────────────┐                                                 │
 │                                                 │                                                                                                  │                                                 │
-│                                                 │  Host    web-01                      Nivel   operar                                              │                                                 │
+│                                                 │  Host    web-01                      Modo    con aprobación                                      │                                                 │
 │                                                 │  Acción  reiniciar                                                                               │                                                 │
 │                                                 │  Sobre   unidad nginx.service                                                                    │                                                 │
 │                                                 │  Esta petición delibera (MAGI) y antes hace falta la contraseña de sudo de web-01.               │                                                 │
 │                                                 │  Contraseña de sudo  [ •••••••••••••••┃ ]  (no la verá el agente)                                │                                                 │
 │                                                 │  Pedida hace 1 min · caduca en 9 min                                                             │                                                 │
-│                                                 │  ↵ comprobar y deliberar   Esc más tarde                                                         │                                                 │
+│                                                 │  ↵ deliberar   Esc más tarde                                                                     │                                                 │
 │                                                 │                                                                                                  │                                                 │
 │                                                 └──────────────────────────────────────────────────────────────────────────────────────────────────┘                                                 │
 │                                                              │                                                                                                                                       │

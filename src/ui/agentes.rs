@@ -1,21 +1,24 @@
-//! Pintado de la vista Agentes (informe de la Fase 18, §6.1): las peticiones
-//! que esperan tu aprobación, las fichas con los permisos del agente elegido y
-//! la actividad en vivo.
+//! Pintado de la vista Agentes (informe de la Fase 18, §6.1; de la 18b, §6.3):
+//! las peticiones que esperan tu aprobación, los modos para agentes, los
+//! agentes conectados y la actividad en vivo.
 //!
 //! Disposición adaptable (Fase 7, T45), derivada del área en cada pintado:
 //!
-//! - con `ESTRECHO_AGENTES` columnas o más, los tres bloques a la vez:
-//!   PETICIONES arriba (siempre visible, aunque esté vacía), AGENTES con sus
-//!   PERMISOS al lado y ACTIVIDAD debajo, con lo que sobre;
+//! - con `ESTRECHO_AGENTES` columnas o más, los cuatro bloques a la vez:
+//!   PETICIONES arriba (siempre visible, aunque esté vacía), MODOS con
+//!   CONECTADOS al lado y ACTIVIDAD debajo, con lo que sobre;
 //! - por debajo, un bloque cada vez: `Tab` pasa al siguiente y la cabecera dice
 //!   cuál es (`⇥ 2/4`). La barra global sigue diciendo «⚠ 2 · F11» en todas las
 //!   vistas;
 //! - las columnas secundarias de cada tabla se ocultan por prioridad.
 //!
-//! Todo lo que llega del servidor se pinta ya saneado (`app::agentes::limpiar`)
-//! y los glifos pasan por `disposicion::adaptar`, el único degradador ASCII.
+//! Las vías libres (y lo que hicieron) salen en rojo y siempre con su texto,
+//! también en ASCII (T5). Todo lo que llega del servidor se pinta ya saneado
+//! (`app::agentes::limpiar`) y los glifos pasan por `disposicion::adaptar`, el
+//! único degradador ASCII.
 
 mod dialogos;
+pub(crate) mod fin_libre;
 
 pub use dialogos::{dibujar_dialogo, minimo};
 
@@ -25,10 +28,15 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::Frame;
 
-use crate::agentes::peticiones::{InfoActividadAgente, InfoPeticionAgente};
+use crate::agentes::clave::EstadoFichero;
+use crate::agentes::peticiones::{
+    EstadoLibre, InfoActividadAgente, InfoAgenteConectado, InfoLibreHost, InfoPeticionAgente,
+    SudoLibre,
+};
 use crate::agentes::protocolo::EstadoPeticion;
-use crate::almacen::agentes::{Agente, DestinoPermiso, PermisoAgente};
-use crate::app::agentes::{texto_de_fecha, BloqueAgentes};
+use crate::almacen::agentes::{ModoAgente, ModoDado};
+use crate::app::agentes::{texto_de_cliente, texto_de_destinos, texto_de_fecha, BloqueAgentes};
+use crate::app::ficha_agentes::texto_de_restante;
 use crate::app::persistentes::hace;
 use crate::app::App;
 use crate::tema::Tema;
@@ -41,13 +49,11 @@ use crate::ui::persistentes::cabecera_de_bloque;
 /// Lo que ocupa delante de cada fila: la marca de selección, el glifo y un
 /// espacio.
 const PREFIJO: u16 = 3;
-/// Delante de una fila de permisos: la marca de selección y un espacio.
-const PREFIJO_PERMISOS: u16 = 2;
 /// Filas que pide cada bloque antes de repartir lo que sobra a la actividad.
 const FILAS_PETICIONES: usize = 5;
-const FILAS_AGENTES: usize = 6;
-/// Lo mínimo de la actividad en la disposición de tres bloques (cabecera y
-/// tres filas) y de los otros dos (cabecera y una fila).
+const FILAS_MODOS: usize = 6;
+/// Lo mínimo de la actividad en la disposición de los cuatro bloques
+/// (cabecera y tres filas) y de los otros (cabecera y una fila).
 const ALTO_MINIMO_ACTIVIDAD: u16 = 4;
 const ALTO_MINIMO_BLOQUE: u16 = 2;
 
@@ -63,28 +69,35 @@ const PLANTILLA_PETICIONES: [PlantillaColumna; 5] = [
     (Columna::fija(9, 2), 9),
 ];
 
-const PLANTILLA_AGENTES: [PlantillaColumna; 5] = [
-    (Columna::fija(6, 1), 32),
-    (Columna::fija(12, 1), 12),
-    (Columna::fija(6, 2), 6),
-    (Columna::fija(12, 3), 12),
-    (Columna::flexible(10, 4), 0),
-];
-
-const PLANTILLA_PERMISOS: [PlantillaColumna; 4] = [
-    (Columna::fija(6, 1), 6),
+/// El modo, los destinos, lo que queda y, en las vías libres de las que el
+/// servidor ha dicho algo (`LibreAgentes`), su sudo y cuántos hosts tiene
+/// suspendidos (o si se está cerrando). Las dos últimas se ocultan si ninguna
+/// fila las usa y, sin sitio, primero la de los suspendidos (la línea del modo
+/// elegido lo dice entero).
+const PLANTILLA_MODOS: [PlantillaColumna; 5] = [
+    (Columna::fija(5, 1), 14),
     (Columna::flexible(8, 1), 0),
-    (Columna::fija(5, 3), 5),
-    (Columna::fija(8, 1), 17),
+    (Columna::fija(5, 1), 11),
+    (Columna::fija(18, 2), 18),
+    (Columna::fija(8, 2), 14),
 ];
 
-const PLANTILLA_ACTIVIDAD: [PlantillaColumna; 7] = [
+const PLANTILLA_CONECTADOS: [PlantillaColumna; 5] = [
+    (Columna::fija(6, 1), 32),
+    (Columna::fija(3, 3), 3),
+    (Columna::fija(11, 2), 17),
+    (Columna::fija(8, 1), 14),
+    (Columna::fija(7, 4), 10),
+];
+
+const PLANTILLA_ACTIVIDAD: [PlantillaColumna; 8] = [
     (Columna::fija(8, 4).desde(60), 8),
     (Columna::fija(5, 3), 12),
     (Columna::fija(6, 2), 14),
     (Columna::fija(7, 3), 16),
     (Columna::flexible(10, 1), 0),
     (Columna::fija(8, 1), 16),
+    (Columna::fija(5, 2), 5),
     (Columna::fija(7, 5).desde(110), 7),
 ];
 
@@ -168,7 +181,7 @@ pub fn dibujar(marco: &mut Frame, area: Rect, app: &App, disp: &mut Disposicion)
     if area.width < ESTRECHO_AGENTES {
         dibujar_un_bloque(marco, interior, app, disp, &ahora);
     } else {
-        dibujar_tres_bloques(marco, interior, app, disp, &ahora);
+        dibujar_cuatro_bloques(marco, interior, app, disp, &ahora);
     }
 }
 
@@ -198,83 +211,105 @@ fn dibujar_un_bloque(
 ) {
     match app.agentes.bloque {
         BloqueAgentes::Peticiones => bloque_peticiones(marco, area, app, disp, ahora, true),
-        BloqueAgentes::Agentes => bloque_fichas(marco, area, app, disp, ahora, true),
-        BloqueAgentes::Permisos => bloque_permisos(marco, area, app, disp, ahora, true),
+        BloqueAgentes::Modos => bloque_modos(marco, area, app, disp, ahora, true),
+        BloqueAgentes::Conectados => bloque_conectados(marco, area, app, disp, ahora, true),
         BloqueAgentes::Actividad => bloque_actividad(marco, area, app, disp, true),
     }
 }
 
-/// Peticiones, agentes con sus permisos y actividad, apilados.
-fn dibujar_tres_bloques(
+/// Peticiones, modos con los conectados al lado y actividad, apilados.
+fn dibujar_cuatro_bloques(
     marco: &mut Frame,
     area: Rect,
     app: &App,
     disp: &mut Disposicion,
     ahora: &Ahora,
 ) {
+    // MODOS a la izquierda (con algo más de sitio: sus destinos son lo que
+    // más se lee) y CONECTADOS a la derecha.
+    let izquierda = (area.width * 58 / 100)
+        .max(40)
+        .min(area.width.saturating_sub(30));
+    let derecha = area.width.saturating_sub(izquierda + 1);
     let peticiones = app.agentes.peticiones_visibles().len();
-    let fichas = app.agentes.fichas_visibles().len();
-    let permisos = app.agentes.permisos_visibles(&ahora.texto).len();
-    let (alto_peticiones, alto_agentes) =
-        repartir_alto(area.height, peticiones, fichas.max(permisos));
-    let alto_actividad = area.height.saturating_sub(alto_peticiones + alto_agentes);
+    let modos = filas_de_modos(app, izquierda, ahora);
+    let conectados = filas_de_conectados(app, derecha);
+    let (alto_peticiones, alto_medio) =
+        repartir_alto(area.height, peticiones, modos.max(conectados));
+    let alto_actividad = area.height.saturating_sub(alto_peticiones + alto_medio);
     let peticiones_area = Rect::new(area.x, area.y, area.width, alto_peticiones);
-    let agentes_area = Rect::new(area.x, area.y + alto_peticiones, area.width, alto_agentes);
+    let medio = Rect::new(area.x, area.y + alto_peticiones, area.width, alto_medio);
     let actividad_area = Rect::new(
         area.x,
-        area.y + alto_peticiones + alto_agentes,
+        area.y + alto_peticiones + alto_medio,
         area.width,
         alto_actividad,
     );
     bloque_peticiones(marco, peticiones_area, app, disp, ahora, false);
 
-    // AGENTES a la izquierda y los PERMISOS del elegido a la derecha.
-    let izquierda = (area.width * 45 / 100)
-        .max(36)
-        .min(area.width.saturating_sub(30));
-    let derecha = area.width.saturating_sub(izquierda + 1);
-    let fichas_area = Rect::new(
-        agentes_area.x,
-        agentes_area.y,
-        izquierda,
-        agentes_area.height,
-    );
-    let separador_area = Rect::new(
-        agentes_area.x + izquierda,
-        agentes_area.y,
-        1,
-        agentes_area.height,
-    );
-    let permisos_area = Rect::new(
-        agentes_area.x + izquierda + 1,
-        agentes_area.y,
-        derecha,
-        agentes_area.height,
-    );
-    bloque_fichas(marco, fichas_area, app, disp, ahora, false);
+    let modos_area = Rect::new(medio.x, medio.y, izquierda, medio.height);
+    let separador_area = Rect::new(medio.x + izquierda, medio.y, 1, medio.height);
+    let conectados_area = Rect::new(medio.x + izquierda + 1, medio.y, derecha, medio.height);
+    bloque_modos(marco, modos_area, app, disp, ahora, false);
     separador_vertical(marco, separador_area, &app.tema);
-    bloque_permisos(marco, permisos_area, app, disp, ahora, false);
+    bloque_conectados(marco, conectados_area, app, disp, ahora, false);
 
     bloque_actividad(marco, actividad_area, app, disp, false);
 }
 
-/// El alto de PETICIONES y de AGENTES (cabecera incluida): lo que piden, y lo
-/// que haga falta menos para que a la actividad le queden su cabecera y tres
-/// filas.
-fn repartir_alto(total: u16, peticiones: usize, agentes: usize) -> (u16, u16) {
+/// Las filas que pide MODOS con `ancho` columnas: las de la lista (y, con el
+/// foco en el bloque, las de la línea con el modo elegido entero) o las de su
+/// texto de vacío, partido.
+fn filas_de_modos(app: &App, ancho: u16, ahora: &Ahora) -> usize {
+    let visibles = app
+        .agentes
+        .modos_visibles(&app.hosts, &app.grupos, &ahora.texto);
+    if visibles.is_empty() {
+        return partir_vacio(texto_vacio_modos(app), ancho).len();
+    }
+    let linea = if app.agentes.bloque == BloqueAgentes::Modos {
+        let ids: Vec<i64> = visibles.iter().map(|m| m.id).collect();
+        visibles
+            .get(app.agentes.cursor_modos.posicion(&ids))
+            .map_or(0, |modo| {
+                lineas_del_modo_elegido(app, modo, ancho, ahora).len()
+            })
+    } else {
+        0
+    };
+    visibles.len() + linea
+}
+
+/// Las filas que pide CONECTADOS con `ancho` columnas: el aviso de la clave, si
+/// lo hay, y las de la lista o las de su texto de vacío, partidos.
+fn filas_de_conectados(app: &App, ancho: u16) -> usize {
+    let aviso = aviso_de_clave(app).map_or(0, |aviso| partir_vacio(&aviso, ancho).len());
+    let visibles = app.agentes.conectados_visibles().len();
+    let lista = if visibles > 0 {
+        visibles
+    } else {
+        partir_vacio(texto_vacio_conectados(app), ancho).len()
+    };
+    aviso + lista
+}
+
+/// El alto de PETICIONES y del bloque del medio (MODOS y CONECTADOS),
+/// cabecera incluida: lo que piden, y lo que haga falta menos para que a la
+/// actividad le queden su cabecera y tres filas.
+fn repartir_alto(total: u16, peticiones: usize, medio: usize) -> (u16, u16) {
     let pide = |filas: usize, tope: usize| 1 + u16::try_from(filas.clamp(1, tope)).unwrap_or(1);
     let mut alto_peticiones = pide(peticiones, FILAS_PETICIONES);
-    let mut alto_agentes = pide(agentes, FILAS_AGENTES);
-    while alto_peticiones + alto_agentes + ALTO_MINIMO_ACTIVIDAD > total {
-        if alto_agentes > ALTO_MINIMO_BLOQUE {
-            alto_agentes -= 1;
+    let mut alto_medio = pide(medio, FILAS_MODOS);
+    while alto_peticiones + alto_medio + ALTO_MINIMO_ACTIVIDAD > total {
+        if alto_medio > ALTO_MINIMO_BLOQUE {
+            alto_medio -= 1;
         } else if alto_peticiones > ALTO_MINIMO_BLOQUE {
             alto_peticiones -= 1;
         } else {
             break;
         }
     }
-    (alto_peticiones, alto_agentes)
+    (alto_peticiones, alto_medio)
 }
 
 fn separador_vertical(marco: &mut Frame, area: Rect, tema: &Tema) {
@@ -374,19 +409,45 @@ fn pintar_filas(
     marco.render_widget(Paragraph::new(lineas), area);
 }
 
-/// Una línea de texto tenue para un bloque vacío (con sangría de dos).
-fn vacio(texto: &str, area: Rect, tema: &Tema) -> Line<'static> {
-    Line::from(Span::styled(
-        format!(
-            "  {}",
-            disposicion::recortar(
-                &adaptar(texto, tema),
-                usize::from(area.width).saturating_sub(2),
-                tema.ascii
-            )
-        ),
-        tenue(tema),
-    ))
+/// Una lista vacía: se registra sin filas y se pinta su texto.
+fn lista_vacia(
+    marco: &mut Frame,
+    area: Rect,
+    lineas: Vec<Line<'static>>,
+    lista: Lista,
+    disp: &mut Disposicion,
+) {
+    disp.registrar(
+        lista,
+        VentanaLista {
+            inicio: 0,
+            filas: usize::from(area.height),
+            total: 0,
+        },
+    );
+    if area.height > 0 {
+        marco.render_widget(Paragraph::new(lineas), area);
+    }
+}
+
+/// Un texto suelto de un bloque (el de vacío o un aviso) partido por palabras
+/// en renglones del ancho del bloque, con sangría de dos.
+fn partir_vacio(texto: &str, ancho: u16) -> Vec<String> {
+    crate::ui::snippets::partir(texto, usize::from(ancho).saturating_sub(2))
+}
+
+/// Un texto suelto de un bloque, partido y con su estilo: cabe entero si el
+/// bloque tiene las filas (las pide al repartir el alto).
+fn lineas_sueltas(texto: &str, area: Rect, estilo: Style, tema: &Tema) -> Vec<Line<'static>> {
+    partir_vacio(&adaptar(texto, tema), area.width)
+        .into_iter()
+        .map(|renglon| Line::from(Span::styled(format!("  {renglon}"), estilo)))
+        .collect()
+}
+
+/// Las líneas tenues de un bloque vacío.
+fn vacio(texto: &str, area: Rect, tema: &Tema) -> Vec<Line<'static>> {
+    lineas_sueltas(texto, area, tenue(tema), tema)
 }
 
 fn marca_de_seleccion(elegida: bool, tema: &Tema) -> &'static str {
@@ -418,6 +479,20 @@ fn partir_cabecera(area: Rect) -> (Rect, Rect) {
     (cabecera, resto)
 }
 
+fn servidor_vivo(app: &App) -> bool {
+    app.servidor_de_agentes_vivo()
+}
+
+/// La derecha de una cabecera cuando no hay servidor: lo dice en rojo.
+fn sin_servidor_a_la_derecha(app: &App) -> Option<(String, Color)> {
+    (!servidor_vivo(app)).then(|| {
+        (
+            "sin conexión con el servidor".to_string(),
+            app.tema.paleta.critico,
+        )
+    })
+}
+
 // --------------------------------------------------------------- PETICIONES
 
 fn bloque_peticiones(
@@ -440,16 +515,10 @@ fn bloque_peticiones(
         app,
         BloqueAgentes::Peticiones,
     );
-    let derecha = (!servidor_vivo(app)).then(|| {
-        (
-            "sin conexión con el servidor".to_string(),
-            tema.paleta.critico,
-        )
-    });
     marco.render_widget(
         Paragraph::new(cabecera(
             titulo,
-            derecha,
+            sin_servidor_a_la_derecha(app),
             BloqueAgentes::Peticiones,
             zona_cabecera,
             app,
@@ -466,17 +535,13 @@ fn bloque_peticiones(
         } else {
             "sin peticiones"
         };
-        disp.registrar(
+        lista_vacia(
+            marco,
+            zona_filas,
+            vacio(texto, zona_filas, tema),
             Lista::AgentesPeticiones,
-            VentanaLista {
-                inicio: 0,
-                filas: usize::from(zona_filas.height),
-                total: 0,
-            },
+            disp,
         );
-        if zona_filas.height > 0 {
-            marco.render_widget(Paragraph::new(vacio(texto, zona_filas, tema)), zona_filas);
-        }
         return;
     }
     let ids: Vec<u64> = visibles.iter().map(|p| p.id).collect();
@@ -496,10 +561,6 @@ fn bloque_peticiones(
         Lista::AgentesPeticiones,
         disp,
     );
-}
-
-fn servidor_vivo(app: &App) -> bool {
-    app.servidor_de_agentes_vivo()
 }
 
 fn fila_de_peticion(
@@ -533,9 +594,9 @@ fn fila_de_peticion(
     )
 }
 
-// ----------------------------------------------------------------- AGENTES
+// -------------------------------------------------------------------- MODOS
 
-fn bloque_fichas(
+fn bloque_modos(
     marco: &mut Frame,
     area: Rect,
     app: &App,
@@ -549,31 +610,20 @@ fn bloque_fichas(
     let tema = &app.tema;
     let punto = tema.glifos.punto_medio;
     let (zona_cabecera, zona_filas) = partir_cabecera(area);
-    let visibles = app.agentes.fichas_visibles();
-    let activas = app
+    let visibles = app
         .agentes
-        .fichas
-        .iter()
-        .filter(|ficha| !ficha.esta_retirada())
-        .count();
-    let mut titulo = format!("AGENTES {punto} {activas}");
-    let retiradas = app.agentes.fichas_retiradas();
-    if retiradas > 0 {
-        titulo.push_str(&format!(
-            " {punto} {retiradas} {}",
-            if retiradas == 1 {
-                "retirada"
-            } else {
-                "retiradas"
-            }
-        ));
-    }
-    let titulo = titulo_con_filtro(titulo, app, BloqueAgentes::Agentes);
+        .modos_visibles(&app.hosts, &app.grupos, &ahora.texto);
+    let vigentes = app.agentes.modos_vigentes(&ahora.texto);
+    let titulo = titulo_con_filtro(
+        format!("MODOS {punto} {vigentes}"),
+        app,
+        BloqueAgentes::Modos,
+    );
     marco.render_widget(
         Paragraph::new(cabecera(
             titulo,
             None,
-            BloqueAgentes::Agentes,
+            BloqueAgentes::Modos,
             zona_cabecera,
             app,
             solo,
@@ -581,87 +631,282 @@ fn bloque_fichas(
         zona_cabecera,
     );
     if visibles.is_empty() {
-        let texto = if activas > 0 {
-            "ningún agente coincide con el filtro"
-        } else {
-            "sin agentes: n crea uno y te da su clave"
-        };
-        disp.registrar(
-            Lista::AgentesFichas,
-            VentanaLista {
-                inicio: 0,
-                filas: usize::from(zona_filas.height),
-                total: 0,
-            },
+        lista_vacia(
+            marco,
+            zona_filas,
+            vacio(texto_vacio_modos(app), zona_filas, tema),
+            Lista::AgentesModos,
+            disp,
         );
-        if zona_filas.height > 0 {
-            marco.render_widget(Paragraph::new(vacio(texto, zona_filas, tema)), zona_filas);
-        }
         return;
     }
-    let ids: Vec<i64> = visibles.iter().map(|f| f.id).collect();
-    let elegida = app.agentes.cursor_fichas.posicion(&ids);
-    let ancho = zona_filas.width.saturating_sub(PREFIJO);
+    let ids: Vec<i64> = visibles.iter().map(|m| m.id).collect();
+    let elegida = app.agentes.cursor_modos.posicion(&ids);
+    // Con el foco en MODOS, bajo la lista y siempre a la vista, el modo
+    // elegido entero: en la fila los destinos se recortan, y `r` y `x` actúan
+    // sobre él. La lista conserva al menos una fila.
+    let mut zona_lista = zona_filas;
+    if app.agentes.bloque == BloqueAgentes::Modos && zona_filas.height > 1 {
+        if let Some(modo) = visibles.get(elegida) {
+            let lineas = lineas_del_modo_elegido(app, modo, zona_filas.width, ahora);
+            let alto = u16::try_from(lineas.len())
+                .unwrap_or(u16::MAX)
+                .min(zona_filas.height - 1);
+            // Justo debajo de la última fila (o del hueco que deja la lista
+            // si no caben todas).
+            let filas_lista = u16::try_from(visibles.len())
+                .unwrap_or(u16::MAX)
+                .clamp(1, zona_filas.height - alto);
+            zona_lista.height = filas_lista;
+            let zona_linea = Rect::new(
+                zona_filas.x,
+                zona_filas.y + filas_lista,
+                zona_filas.width,
+                alto,
+            );
+            marco.render_widget(Paragraph::new(lineas), zona_linea);
+        }
+    }
+    let ancho = zona_lista.width.saturating_sub(PREFIJO);
     let filas: Vec<FilaTabla> = visibles
         .iter()
         .enumerate()
-        .map(|(indice, ficha)| fila_de_ficha(app, ficha, indice == elegida, ahora))
+        .map(|(indice, modo)| fila_de_modo(app, modo, indice == elegida, ahora))
         .collect();
     pintar_filas(
         marco,
-        zona_filas,
-        lineas_de(filas, &PLANTILLA_AGENTES, ancho, 0, tema),
+        zona_lista,
+        lineas_de(filas, &PLANTILLA_MODOS, ancho, 1, tema),
         elegida,
-        app.agentes.cursor_fichas.inicio,
-        Lista::AgentesFichas,
+        app.agentes.cursor_modos.inicio,
+        Lista::AgentesModos,
         disp,
     );
 }
 
-fn fila_de_ficha(app: &App, ficha: &Agente, elegida: bool, ahora: &Ahora) -> FilaTabla {
-    let tema = &app.tema;
-    let texto = estilo_fila(elegida, tema);
-    let vigentes = app.agentes.vigentes_de(ficha.id, &ahora.texto);
-    let (glifo, color) = if vigentes > 0 {
-        (tema.glifos.conectado, tema.paleta.correcto)
+/// El modo entero, como lo dice la línea bajo MODOS: «mirar · grupo
+/// produccion-eu, etiqueta web · hasta 21:10». La vía libre dice lo que le
+/// queda («quedan 42 min»), como en su fila.
+fn texto_del_modo_entero(app: &App, modo: &ModoDado, ahora: &Ahora) -> String {
+    let punto = app.tema.glifos.punto_medio;
+    let cuando = if !modo.vigente(&ahora.texto) {
+        "caducado".to_string()
+    } else if modo.modo == ModoAgente::Libre {
+        format!("quedan {}", texto_de_caducidad(modo, ahora))
     } else {
+        format!("hasta {}", texto_de_caducidad(modo, ahora))
+    };
+    format!(
+        "{} {punto} {} {punto} {cuando}",
+        modo.modo.para_persona(),
+        texto_de_destinos(&modo.destinos, &app.hosts, &app.grupos)
+    )
+}
+
+/// La línea fija bajo MODOS con el modo elegido entero, partida en renglones
+/// por columnas (nada se recorta: las continuaciones van sangradas).
+fn lineas_del_modo_elegido(
+    app: &App,
+    modo: &ModoDado,
+    ancho: u16,
+    ahora: &Ahora,
+) -> Vec<Line<'static>> {
+    let tema = &app.tema;
+    let estilo = if !modo.vigente(&ahora.texto) {
+        tenue(tema)
+    } else if modo.modo == ModoAgente::Libre {
+        Style::default().fg(tema.paleta.critico)
+    } else {
+        Style::default().fg(tema.paleta.texto)
+    };
+    let linea = Line::from(vec![
+        Span::styled(format!("  {} ", tema.glifos.seleccion), tenue(tema)),
+        Span::styled(
+            adaptar(&texto_del_modo_entero(app, modo, ahora), tema),
+            estilo.add_modifier(Modifier::BOLD),
+        ),
+    ]);
+    let mut lineas = crate::ui::dialogos::envolver(&linea, usize::from(ancho), 4);
+    // De una vía libre vigente, cada host con lo que dice el servidor: su
+    // sudo (`s` lo olvida) y, si está suspendido, por qué (`a` lo acepta).
+    if modo.modo == ModoAgente::Libre && modo.vigente(&ahora.texto) {
+        for libre in app.agentes.libres_del_modo(modo.id) {
+            let linea = Line::from(vec![
+                Span::raw("    "),
+                Span::styled(
+                    adaptar(&texto_del_host_libre(libre, tema), tema),
+                    Style::default().fg(tema.paleta.critico),
+                ),
+            ]);
+            lineas.extend(crate::ui::dialogos::envolver(&linea, usize::from(ancho), 6));
+        }
+    }
+    lineas
+}
+
+/// Lo que se dice de un host de una vía libre bajo MODOS: «web-01 · sudo:
+/// hasta el fin (s lo olvida)» o «web-05 · suspendida: grupo docker: … (a la
+/// acepta)».
+fn texto_del_host_libre(libre: &InfoLibreHost, tema: &Tema) -> String {
+    let punto = tema.glifos.punto_medio;
+    let estado = match libre.estado {
+        EstadoLibre::Abierta => match libre.sudo {
+            SudoLibre::Permitido => "sudo: hasta el fin (s lo olvida)".to_string(),
+            SudoLibre::PidePermiso => "sudo: pide permiso".to_string(),
+        },
+        EstadoLibre::Suspendida => {
+            let motivo = libre.avisos.join(&format!(" {punto} "));
+            if motivo.is_empty() {
+                "suspendida (a la acepta)".to_string()
+            } else {
+                format!("suspendida: {motivo} (a la acepta)")
+            }
+        }
+        EstadoLibre::Cerrando => "cerrando: mirando lo que cambió".to_string(),
+    };
+    format!("{} {punto} {estado}", libre.host)
+}
+
+/// Las columnas de una vía libre en su fila de MODOS: su sudo («sudo: hasta
+/// el fin» si algún host lo tiene, «sudo: pide permiso» si no) y cuántos hosts
+/// tiene suspendidos (o «cerrando»). Vacías si el servidor no ha dicho nada de
+/// ella: no se afirma lo que no se sabe.
+fn columnas_de_la_via_libre(app: &App, modo: &ModoDado, ahora: &Ahora) -> (String, String) {
+    if modo.modo != ModoAgente::Libre || !modo.vigente(&ahora.texto) {
+        return (String::new(), String::new());
+    }
+    let hosts = app.agentes.libres_del_modo(modo.id);
+    if hosts.is_empty() {
+        return (String::new(), String::new());
+    }
+    let sudo = if hosts.iter().any(|libre| libre.sudo == SudoLibre::Permitido) {
+        "sudo: hasta el fin"
+    } else {
+        "sudo: pide permiso"
+    };
+    let suspendidas = hosts
+        .iter()
+        .filter(|libre| libre.estado == EstadoLibre::Suspendida)
+        .count();
+    let estado = if hosts
+        .iter()
+        .any(|libre| libre.estado == EstadoLibre::Cerrando)
+    {
+        "cerrando".to_string()
+    } else {
+        match suspendidas {
+            0 => String::new(),
+            1 => "1 suspendida".to_string(),
+            n => format!("{n} suspendidas"),
+        }
+    };
+    (sudo.to_string(), estado)
+}
+
+/// Lo que dice MODOS sin filas.
+fn texto_vacio_modos(app: &App) -> &'static str {
+    if app.agentes.modos.iter().any(|modo| !modo.esta_quitado()) {
+        "ningún modo coincide con el filtro"
+    } else {
+        "sin modos: los agentes no ven ningún host (m da uno)"
+    }
+}
+
+/// Hasta cuándo vale un modo vigente: lo que le queda en la vía libre («42
+/// min»: dura poco y se mira el reloj) y la hora en los demás («21:10», o «01/01
+/// 18:00» si es otro día); «caducado» si ya no vale.
+fn texto_de_caducidad(modo: &ModoDado, ahora: &Ahora) -> String {
+    if !modo.vigente(&ahora.texto) {
+        return "caducado".to_string();
+    }
+    if modo.modo == ModoAgente::Libre {
+        let restante = chrono::DateTime::parse_from_rfc3339(&modo.caduca_en)
+            .ok()
+            .map(|caduca| caduca.timestamp() - ahora.epoca)
+            .unwrap_or(0);
+        let minutos = u64::try_from(restante).unwrap_or(0).div_ceil(60);
+        return texto_de_restante(minutos);
+    }
+    texto_de_fecha(&modo.caduca_en).unwrap_or_else(|| "?".to_string())
+}
+
+fn fila_de_modo(app: &App, modo: &ModoDado, elegida: bool, ahora: &Ahora) -> FilaTabla {
+    let tema = &app.tema;
+    let vigente = modo.vigente(&ahora.texto);
+    // La vía libre, en rojo (y siempre con su nombre: el color no es lo único
+    // que lo dice).
+    let base = if !vigente {
+        tenue(tema)
+    } else if modo.modo == ModoAgente::Libre {
+        Style::default().fg(tema.paleta.critico)
+    } else {
+        Style::default().fg(tema.paleta.texto)
+    };
+    let base = if elegida {
+        base.add_modifier(Modifier::BOLD)
+    } else {
+        base
+    };
+    let (glifo, color) = if !vigente {
         (tema.glifos.desconectado, tema.paleta.inactivo)
+    } else if modo.modo == ModoAgente::Libre {
+        (tema.glifos.conectado, tema.paleta.critico)
+    } else {
+        (tema.glifos.conectado, tema.paleta.correcto)
     };
-    let permisos = match vigentes {
-        0 => "sin permisos".to_string(),
-        1 => "1 permiso".to_string(),
-        n => format!("{n} permisos"),
-    };
-    let actividad = app
-        .agentes
-        .ultima_actividad_de(&ficha.nombre)
-        .map(|epoca| compacto(&hace(ahora.epoca - epoca)))
-        .unwrap_or_else(|| "—".to_string());
     let prefijo = vec![
-        Span::styled(marca_de_seleccion(elegida, tema).to_string(), texto),
+        Span::styled(marca_de_seleccion(elegida, tema).to_string(), base),
         Span::styled(glifo.to_string(), Style::default().fg(color)),
         Span::raw(" "),
     ];
+    let (sudo, estado) = columnas_de_la_via_libre(app, modo, ahora);
     (
         prefijo,
         vec![
-            (ficha.nombre.clone(), texto),
-            (permisos, if vigentes > 0 { texto } else { tenue(tema) }),
-            (adaptar(&actividad, tema), tenue(tema)),
-            (ficha.clave_prefijo.clone(), tenue(tema)),
-            (ficha.nota.clone(), tenue(tema)),
+            (modo.modo.para_persona().to_string(), base),
+            (
+                texto_de_destinos(&modo.destinos, &app.hosts, &app.grupos),
+                base,
+            ),
+            (
+                texto_de_caducidad(modo, ahora),
+                if vigente { tenue(tema) } else { base },
+            ),
+            (sudo, base),
+            (estado, base),
         ],
     )
 }
 
-/// «hace 20 s» sin el «hace»: «20 s».
-fn compacto(texto: &str) -> String {
-    texto.strip_prefix("hace ").unwrap_or(texto).to_string()
+// --------------------------------------------------------------- CONECTADOS
+
+/// Lo que hay que decir de `agentes.clave` si no está bien (el servidor no lo
+/// lee nunca, pero sin él `magi mcp` no se conecta).
+fn aviso_de_clave(app: &App) -> Option<String> {
+    match app.agentes.fichero.as_ref()? {
+        EstadoFichero::Bien => None,
+        EstadoFichero::Falta => Some("falta agentes.clave: R la rehace".to_string()),
+        EstadoFichero::NoSeguro(motivo) => Some(format!("{}: R la rehace", motivo.texto())),
+        EstadoFichero::NoCoincide => {
+            Some("agentes.clave no es la clave guardada: R la rehace".to_string())
+        }
+    }
 }
 
-// ---------------------------------------------------------------- PERMISOS
+/// Lo que dice CONECTADOS sin filas.
+fn texto_vacio_conectados(app: &App) -> &'static str {
+    if app.agentes.clave.is_none() {
+        "Sin clave: pulsa c para configurar un agente"
+    } else if !servidor_vivo(app) {
+        "sin conexión con el servidor de sesiones"
+    } else if !app.agentes.conectados.is_empty() {
+        "ninguno coincide con el filtro"
+    } else {
+        "ningún agente conectado: c configura uno"
+    }
+}
 
-fn bloque_permisos(
+fn bloque_conectados(
     marco: &mut Frame,
     area: Rect,
     app: &App,
@@ -673,125 +918,148 @@ fn bloque_permisos(
         return;
     }
     let tema = &app.tema;
-    let (zona_cabecera, zona_filas) = partir_cabecera(area);
-    let ficha = app.agentes.ficha_actual();
-    let titulo = match ficha {
-        Some(ficha) => format!("PERMISOS DE {}", ficha.nombre),
-        None => "PERMISOS".to_string(),
-    };
+    let punto = tema.glifos.punto_medio;
+    let (zona_cabecera, mut zona_filas) = partir_cabecera(area);
+    let visibles = app.agentes.conectados_visibles();
+    let titulo = titulo_con_filtro(
+        format!("CONECTADOS {punto} {}", app.agentes.conectados.len()),
+        app,
+        BloqueAgentes::Conectados,
+    );
+    // A la derecha, la clave por su prefijo (o que no hay servidor); sin
+    // sitio para «clave», el prefijo solo, que ya dice lo que es.
+    let derecha = sin_servidor_a_la_derecha(app).or_else(|| {
+        app.agentes.clave.as_ref().map(|clave| {
+            let largo = format!("clave {}", clave.clave_prefijo);
+            let cabe = titulo.chars().count() + largo.chars().count() + 5
+                <= usize::from(zona_cabecera.width);
+            (
+                if cabe {
+                    largo
+                } else {
+                    clave.clave_prefijo.clone()
+                },
+                tema.paleta.inactivo,
+            )
+        })
+    });
     marco.render_widget(
         Paragraph::new(cabecera(
             titulo,
-            None,
-            BloqueAgentes::Permisos,
+            derecha,
+            BloqueAgentes::Conectados,
             zona_cabecera,
             app,
             solo,
         )),
         zona_cabecera,
     );
-    let permisos = app.agentes.permisos_visibles(&ahora.texto);
-    if permisos.is_empty() {
-        let texto = if ficha.is_some() {
-            "sin permisos: p da uno"
-        } else {
-            "elige un agente"
-        };
-        disp.registrar(
-            Lista::AgentesPermisos,
-            VentanaLista {
-                inicio: 0,
-                filas: usize::from(zona_filas.height),
-                total: 0,
-            },
+    // Lo que falla en `agentes.clave`, encima de la lista y en rojo.
+    if let Some(aviso) = aviso_de_clave(app) {
+        let lineas = lineas_sueltas(
+            &format!("{} {aviso}", tema.glifos.error),
+            zona_filas,
+            Style::default().fg(tema.paleta.critico),
+            tema,
         );
-        if zona_filas.height > 0 {
-            marco.render_widget(Paragraph::new(vacio(texto, zona_filas, tema)), zona_filas);
+        let alto = u16::try_from(lineas.len())
+            .unwrap_or(u16::MAX)
+            .min(zona_filas.height);
+        if alto > 0 {
+            let zona_aviso = Rect::new(zona_filas.x, zona_filas.y, zona_filas.width, alto);
+            marco.render_widget(Paragraph::new(lineas), zona_aviso);
+            zona_filas = Rect::new(
+                zona_filas.x,
+                zona_filas.y + alto,
+                zona_filas.width,
+                zona_filas.height - alto,
+            );
         }
+    }
+    if visibles.is_empty() {
+        let texto = texto_vacio_conectados(app);
+        let lineas = if app.agentes.clave.is_none() {
+            lineas_sueltas(
+                texto,
+                zona_filas,
+                Style::default().fg(tema.paleta.acento),
+                tema,
+            )
+        } else {
+            vacio(texto, zona_filas, tema)
+        };
+        lista_vacia(marco, zona_filas, lineas, Lista::AgentesConectados, disp);
         return;
     }
-    let ids: Vec<i64> = permisos.iter().map(|p| p.id).collect();
-    let elegida = app.agentes.cursor_permisos.posicion(&ids);
-    let ancho = zona_filas.width.saturating_sub(PREFIJO_PERMISOS);
-    let filas: Vec<FilaTabla> = permisos
+    let ids: Vec<u32> = visibles.iter().map(|c| c.puerta_id).collect();
+    let elegida = app.agentes.cursor_conectados.posicion(&ids);
+    let ancho = zona_filas.width.saturating_sub(PREFIJO);
+    let filas: Vec<FilaTabla> = visibles
         .iter()
         .enumerate()
-        .map(|(indice, permiso)| fila_de_permiso(app, permiso, indice == elegida, ahora))
+        .map(|(indice, conectado)| fila_de_conectado(app, conectado, indice == elegida, ahora))
         .collect();
     pintar_filas(
         marco,
         zona_filas,
-        lineas_de(filas, &PLANTILLA_PERMISOS, ancho, 1, tema),
+        lineas_de(filas, &PLANTILLA_CONECTADOS, ancho, 2, tema),
         elegida,
-        app.agentes.cursor_permisos.inicio,
-        Lista::AgentesPermisos,
+        app.agentes.cursor_conectados.inicio,
+        Lista::AgentesConectados,
         disp,
     );
 }
 
-/// Los destinos de un permiso en una fila: «web-01, grupo produccion, etiq.
-/// staging». Sin destinos (se borró el host o el grupo), «sin destinos».
-fn destinos_en_fila(app: &App, destinos: &[DestinoPermiso]) -> String {
-    if destinos.is_empty() {
-        return "sin destinos".to_string();
-    }
-    destinos
-        .iter()
-        .map(|destino| match destino {
-            DestinoPermiso::Host(id) => app
-                .hosts
-                .iter()
-                .find(|host| host.id == *id)
-                .map_or_else(|| format!("host #{id}"), |host| host.nombre.clone()),
-            DestinoPermiso::Grupo(id) => {
-                app.grupos.iter().find(|grupo| grupo.id == *id).map_or_else(
-                    || format!("grupo #{id}"),
-                    |grupo| format!("grupo {}", grupo.nombre),
-                )
+/// «14:02:11» o, si es de otro día, «07/12 14:02».
+fn desde_cuando(epoca: i64) -> String {
+    chrono::DateTime::from_timestamp(epoca, 0)
+        .map(|momento| {
+            let local = momento.with_timezone(&chrono::Local);
+            if local.date_naive() == chrono::Local::now().date_naive() {
+                local.format("%H:%M").to_string()
+            } else {
+                local.format("%d/%m %H:%M").to_string()
             }
-            DestinoPermiso::Etiqueta(etiqueta) => format!("etiq. {etiqueta}"),
         })
-        .collect::<Vec<_>>()
-        .join(", ")
+        .unwrap_or_default()
 }
 
-fn fila_de_permiso(app: &App, permiso: &PermisoAgente, elegida: bool, ahora: &Ahora) -> FilaTabla {
+fn fila_de_conectado(
+    app: &App,
+    conectado: &InfoAgenteConectado,
+    elegida: bool,
+    ahora: &Ahora,
+) -> FilaTabla {
     let tema = &app.tema;
-    let vigente = permiso.vigente(&ahora.texto);
-    let base = if vigente {
-        estilo_fila(elegida, tema)
-    } else {
-        tenue(tema).add_modifier(if elegida {
-            Modifier::BOLD
-        } else {
-            Modifier::empty()
-        })
-    };
-    let caduca = if vigente {
-        texto_de_fecha(&permiso.caduca_en)
-            .map(|fecha| format!("hasta {fecha}"))
-            .unwrap_or_else(|| "hasta ?".to_string())
-    } else {
-        "caducado".to_string()
+    let texto = estilo_fila(elegida, tema);
+    let ultima = conectado.ultima_llamada_epoca.map_or_else(
+        || "sin llamadas".to_string(),
+        |epoca| hace(ahora.epoca - epoca),
+    );
+    let vivas = match conectado.peticiones_vivas {
+        0 => String::new(),
+        1 => "1 viva".to_string(),
+        n => format!("{n} vivas"),
     };
     let prefijo = vec![
-        Span::styled(marca_de_seleccion(elegida, tema).to_string(), base),
+        Span::styled(marca_de_seleccion(elegida, tema).to_string(), texto),
+        Span::styled(
+            tema.glifos.conectado.to_string(),
+            Style::default().fg(tema.paleta.correcto),
+        ),
         Span::raw(" "),
     ];
     (
         prefijo,
         vec![
-            (permiso.nivel.como_texto().to_string(), base),
-            (destinos_en_fila(app, &permiso.destinos), base),
+            (conectado.nombre.clone(), texto),
+            (texto_de_cliente(conectado.cliente).to_string(), tenue(tema)),
             (
-                if permiso.sensibles {
-                    "sens.".to_string()
-                } else {
-                    String::new()
-                },
-                Style::default().fg(tema.paleta.acento),
+                format!("desde {}", desde_cuando(conectado.desde_epoca)),
+                tenue(tema),
             ),
-            (caduca, if vigente { tenue(tema) } else { base }),
+            (ultima, tenue(tema)),
+            (vivas, Style::default().fg(tema.paleta.acento)),
         ],
     )
 }
@@ -814,16 +1082,10 @@ fn bloque_actividad(marco: &mut Frame, area: Rect, app: &App, disp: &mut Disposi
         app,
         BloqueAgentes::Actividad,
     );
-    let derecha = (!servidor_vivo(app)).then(|| {
-        (
-            "sin conexión con el servidor".to_string(),
-            tema.paleta.critico,
-        )
-    });
     marco.render_widget(
         Paragraph::new(cabecera(
             titulo,
-            derecha,
+            sin_servidor_a_la_derecha(app),
             BloqueAgentes::Actividad,
             zona_cabecera,
             app,
@@ -839,17 +1101,13 @@ fn bloque_actividad(marco: &mut Frame, area: Rect, app: &App, disp: &mut Disposi
         } else {
             "sin actividad: lo que hagan los agentes sale aquí"
         };
-        disp.registrar(
+        lista_vacia(
+            marco,
+            zona_filas,
+            vacio(texto, zona_filas, tema),
             Lista::AgentesActividad,
-            VentanaLista {
-                inicio: 0,
-                filas: usize::from(zona_filas.height),
-                total: 0,
-            },
+            disp,
         );
-        if zona_filas.height > 0 {
-            marco.render_widget(Paragraph::new(vacio(texto, zona_filas, tema)), zona_filas);
-        }
         return;
     }
     let ids: Vec<u64> = visibles.iter().map(|a| a.id).collect();
@@ -871,8 +1129,10 @@ fn bloque_actividad(marco: &mut Frame, area: Rect, app: &App, disp: &mut Disposi
     );
 }
 
-/// El glifo de un estado y su color.
-fn glifo_de_estado(estado: EstadoPeticion, tema: &Tema) -> (&'static str, Color) {
+/// El glifo de un estado y su color, para ACTIVIDAD (aquí) y para ÚLTIMO (el
+/// panel de agentes de la pestaña). En ASCII, `texto_ascii` degrada `✓` a `+`;
+/// el panel dice `ok`, como PREPARADO.
+pub(crate) fn glifo_de_estado(estado: EstadoPeticion, tema: &Tema) -> (&'static str, Color) {
     match estado {
         EstadoPeticion::Hecha => ("✓", tema.paleta.correcto),
         EstadoPeticion::Pendiente => ("⚠", tema.paleta.acento),
@@ -886,9 +1146,10 @@ fn glifo_de_estado(estado: EstadoPeticion, tema: &Tema) -> (&'static str, Color)
     }
 }
 
-/// Lo que dice la fila de su estado: lo que mandó el servidor y, si no mandó
-/// nada, la palabra del estado.
-fn palabra_de_estado(fila: &InfoActividadAgente) -> String {
+/// Lo que dice una fila de ACTIVIDAD (o de ÚLTIMO, en el panel de agentes de la
+/// pestaña) de su estado: lo que mandó el servidor («0», «3,1 KiB»…) y, si no
+/// mandó nada, la palabra del estado.
+pub(crate) fn palabra_de_estado(fila: &InfoActividadAgente) -> String {
     let palabra = match fila.estado {
         EstadoPeticion::Hecha => "hecha",
         EstadoPeticion::Pendiente => "pendiente",
@@ -953,6 +1214,15 @@ fn fila_de_actividad(app: &App, fila: &InfoActividadAgente, elegida: bool) -> Fi
             (fila.herramienta.clone(), tenue(tema)),
             (fila.objetivo.clone(), texto),
             (estado, Style::default().fg(color)),
+            // Lo hecho por la vía libre, marcado (en rojo y con su palabra).
+            (
+                if fila.libre {
+                    "libre".to_string()
+                } else {
+                    String::new()
+                },
+                Style::default().fg(tema.paleta.critico),
+            ),
             (duracion, tenue(tema)),
         ],
     )
@@ -981,26 +1251,44 @@ pub fn atajos(app: &App, disp: &Disposicion) -> Vec<Atajo> {
     match app.agentes.bloque {
         BloqueAgentes::Peticiones => atajos.extend([
             Atajo::new(intro, "revisar", 1),
-            Atajo::new("n", "nuevo", 2),
-            Atajo::new("p", "permiso", 2),
+            Atajo::new("m", "modo", 2),
+            Atajo::new("c", "configurar", 2),
         ]),
-        BloqueAgentes::Agentes => atajos.extend([
-            Atajo::new("n", "nuevo", 1),
-            Atajo::new("p", "permiso", 1),
+        BloqueAgentes::Modos => {
+            atajos.extend([
+                Atajo::new("m", "modo", 1),
+                Atajo::new("r", "renovar", 1),
+                Atajo::new("x", "quitar", 1),
+            ]);
+            // De la vía libre elegida, lo que se puede hacer con sus hosts.
+            let ahora = crate::modelo::fecha_ahora();
+            if let Some(modo) = app
+                .agentes
+                .modo_actual(&app.hosts, &app.grupos, &ahora)
+                .filter(|modo| modo.modo == ModoAgente::Libre && modo.vigente(&ahora))
+            {
+                let hosts = app.agentes.libres_del_modo(modo.id);
+                if hosts
+                    .iter()
+                    .any(|libre| libre.estado == EstadoLibre::Suspendida)
+                {
+                    atajos.push(Atajo::new("a", "aceptar", 1));
+                }
+                if hosts.iter().any(|libre| libre.sudo == SudoLibre::Permitido) {
+                    atajos.push(Atajo::new("s", "olvidar sudo", 1));
+                }
+            }
+            atajos.push(Atajo::new("c", "configurar", 3));
+        }
+        BloqueAgentes::Conectados => atajos.extend([
+            Atajo::new("c", "configurar", 1),
             Atajo::new("R", "rehacer clave", 2),
-            Atajo::new("D", "retirar", 3),
-            Atajo::new(intro, "permisos", 3),
-        ]),
-        BloqueAgentes::Permisos => atajos.extend([
-            Atajo::new("r", "renovar", 1),
-            Atajo::new("x", "retirar", 1),
-            Atajo::new("p", "permiso", 2),
-            Atajo::new("n", "nuevo", 3),
+            Atajo::new("m", "modo", 2),
         ]),
         BloqueAgentes::Actividad => atajos.extend([
             Atajo::new(intro, "lo que vio", 1),
-            Atajo::new("n", "nuevo", 3),
-            Atajo::new("p", "permiso", 3),
+            Atajo::new("m", "modo", 3),
+            Atajo::new("c", "configurar", 3),
         ]),
     }
     atajos.extend([
@@ -1032,20 +1320,20 @@ mod pruebas {
         // (la pantalla más baja, 40×12, deja 9).
         for total in 8..=60u16 {
             for peticiones in [0, 1, 3, 50] {
-                for agentes in [0, 1, 4, 50] {
-                    let (alto_peticiones, alto_agentes) = repartir_alto(total, peticiones, agentes);
+                for medio in [0, 1, 4, 50] {
+                    let (alto_peticiones, alto_medio) = repartir_alto(total, peticiones, medio);
                     assert!(alto_peticiones >= ALTO_MINIMO_BLOQUE, "{total}");
-                    assert!(alto_agentes >= ALTO_MINIMO_BLOQUE, "{total}");
+                    assert!(alto_medio >= ALTO_MINIMO_BLOQUE, "{total}");
                     assert!(
-                        alto_peticiones + alto_agentes + ALTO_MINIMO_ACTIVIDAD <= total,
-                        "{total} {peticiones} {agentes}: {alto_peticiones}+{alto_agentes}"
+                        alto_peticiones + alto_medio + ALTO_MINIMO_ACTIVIDAD <= total,
+                        "{total} {peticiones} {medio}: {alto_peticiones}+{alto_medio}"
                     );
                 }
             }
         }
         // Con sitio de sobra, cada uno pide lo suyo.
         assert_eq!(repartir_alto(60, 2, 2), (3, 3));
-        // Hasta cinco peticiones y seis agentes, aunque haya más.
+        // Hasta cinco peticiones y seis modos, aunque haya más.
         assert_eq!(repartir_alto(60, 50, 50), (1 + 5, 1 + 6));
     }
 

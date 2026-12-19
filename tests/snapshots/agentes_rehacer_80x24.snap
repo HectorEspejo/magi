@@ -4,16 +4,16 @@ source: tests/redimensionado/vistas_r.rs
 ┌ MAGI · AGENTES ──────────────────────────────────────────────────────────────┐
 │ PETICIONES · 0 ──────────────────────────────────────────────────────────────│
 │  sin peticiones                                                              │
-│ AGENTES · 2 ───────────────────────│ PERMISOS DE claude ─────────────────────│
-│▸● claude   2 permisos   —          │▸ shell  web-01         hasta 01/01 18:00│
-│ ○ opencode sin permisos —          │  mirar  grupo p… sens. hasta 02/01 10:00│
-│                                    │  operar etiq. s…       caducado         │
-│ ACTIV┌ REHACER LA CLAVE ──────────────────────────────────────────────┐──────│
-│  sin │                                                                │      │
-│      │  ¿Rehacer la clave de «claude»?                                │      │
-│      │  La anterior deja de valer al momento: lo que la use fallará   │      │
-│      │  en su siguiente llamada.                                      │      │
-│      │  La nueva se enseña una sola vez.                              │      │
+│ MODOS · 3 ──────────────────────────────────│ CONECTADOS · 0 ── magi_ag_EJEM │
+│▸● libre          etiqueta stagi… 4 h        │  ningún agente conectado: c    │
+│ ● con aprobación web-01          01/01 18:00│  configura uno                 │
+│ ● mirar          grupo producci… 02/01 10:00│                                │
+│ ○ mir┌ REHACER LA CLAVE ──────────────────────────────────────────────┐      │
+│ ACTIV│                                                                │──────│
+│  sin │  ¿Rehacer la clave de agentes (magi_ag_EJEM…)?                 │      │
+│      │  La anterior deja de valer al momento para todos los agentes.  │      │
+│      │  magi mcp lee la nueva solo; lo que tenga la clave copiada     │      │
+│      │  fallará en su siguiente llamada.                              │      │
 │      │                                                                │      │
 │      │  s confirmar   n / esc cancelar                                │      │
 │      │                                                                │      │
@@ -24,4 +24,4 @@ source: tests/redimensionado/vistas_r.rs
 │                                                                              │
 │                                                                              │
 └──────────────────────────────────────────────────────────────────────────────┘
- n nuevo  p permiso  R rehacer clave  D retirar  ↵ permisos  X cortar  ? más
+ ↵ revisar  m modo  c configurar  X cortar  / filtrar  q volver  ? más

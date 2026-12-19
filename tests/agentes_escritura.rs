@@ -4,10 +4,12 @@
 //! misma máquina: los `exec` corren con `sh -c` y los ficheros se escriben de
 //! verdad en directorios temporales).
 //!
-//! El sudo del host es falso (`SUDO_FALSO`): valida la contraseña como el de la
-//! Fase 13, apunta cada llamada con un argumento por línea (para ver que nada se
-//! parte ni se une y que nunca va `sudo sh -c`) y, como las pruebas no corren
-//! como root, a `install` le quita `-o` y `-g` (pero los apunta). Para que el
+//! El sudo del host es falso (`falsos/sudo_agentes` de los binarios falsos
+//! compartidos, con sus marcadores explicados en su cabecera): valida la
+//! contraseña como el de la Fase 13, apunta cada llamada con un argumento por
+//! línea (para ver que nada se parte ni se une y que nunca va `sudo sh -c`) y,
+//! como las pruebas no corren como root, a `install` le quita `-o` y `-g` (pero
+//! los apunta). Para que el
 //! usuario con el que MAGI entra no sea el dueño de los ficheros (y la
 //! escritura pida sudo), el host de prueba entra como otro usuario del
 //! `/etc/passwd` local; con `root`, MAGI ve que no necesita sudo.
@@ -35,24 +37,24 @@ use tokio::net::UnixStream;
 use tokio_stream::StreamExt as _;
 use tokio_util::codec::FramedRead;
 
-use magi::agentes::claves;
 use magi::agentes::peticiones::{
-    DecisionAgente, DetallePeticionAgente, NecesidadSudo, ResolucionAgente,
+    DecisionAgente, DetallePeticionAgente, NecesidadSudo, ResolucionAgente, MENSAJE_SUDO_NO_VALE,
 };
 use magi::agentes::protocolo::{
     ClientePuerta, CodigoError, EstadoPeticion, MensajePuertaCliente, MensajePuertaServidor,
     VERSION_PUERTA,
 };
-use magi::almacen::agentes::{DestinoPermiso, NivelAgente};
+use magi::almacen::agentes::{DestinoModo, ModoAgente};
 use magi::config::{Config, Rutas};
 use magi::deliberacion::{
     ComprobacionesHost, DatosVerificaciones, NuevaDeliberacion, ResultadoDeliberacion, Veredicto,
 };
 use magi::protocolo::{DeliberacionLanzada, MensajeCliente, MensajeServidor, Secreto};
 use magi::servidor::puerta::{self, GanchoPruebas};
-use magi::servidor::puerta_exec::{ARRANQUE_CON_ENTRADA, SCRIPT_AGENTES};
+use magi::servidor::puerta_exec::{script_agentes_con_ruta_sistema, ARRANQUE_CON_ENTRADA};
 
 use binarios::BinariosFalsos;
+use comun::agentes::{dar_modo, sembrar_clave};
 use comun::*;
 
 // ------------------------------------------------------------- la puerta
@@ -82,6 +84,9 @@ impl Puerta {
                 cliente: ClientePuerta::Mcp,
                 version_app: Some("1.7.0".into()),
                 pid: Some(4242),
+                // El nombre que declara el agente (Fase 18b): sale en REGISTRO, en
+                // la deliberación y en los avisos.
+                nombre: Some("claude".into()),
             })
             .await;
         let respuesta = puerta.leer().await.expect("respuesta al Hola");
@@ -184,20 +189,13 @@ struct Agente {
     clave: String,
 }
 
-fn sembrar(rutas: &Rutas, nivel: NivelAgente, sensibles: bool, hosts: &[i64]) -> Agente {
-    let destinos: Vec<DestinoPermiso> = hosts.iter().map(|id| DestinoPermiso::Host(*id)).collect();
-    con_almacen(rutas, |almacen| {
-        let generada = claves::generar().expect("clave");
-        let id = almacen
-            .crear_agente("claude", "", &generada.hash, &generada.prefijo)
-            .expect("ficha");
-        almacen
-            .dar_permiso_agente(id, nivel, sensibles, &destinos, 8)
-            .expect("permiso");
-        Agente {
-            clave: generada.clave.to_string(),
-        }
-    })
+/// La clave del equipo y un modo en esos hosts (Fase 18b: los sensibles los
+/// decide el modo).
+fn sembrar(rutas: &Rutas, modo: ModoAgente, hosts: &[i64]) -> Agente {
+    let clave = sembrar_clave(rutas);
+    let destinos: Vec<DestinoModo> = hosts.iter().map(|id| DestinoModo::Host(*id)).collect();
+    dar_modo(rutas, modo, &destinos);
+    Agente { clave }
 }
 
 fn cambiar_usuario_del_host(rutas: &Rutas, host_id: i64, usuario: &str) {
@@ -269,156 +267,6 @@ fn instalar(ruta: &Path, contenido: &str) {
 
 // ----------------------------------------------------- binarios falsos
 
-/// El sudo falso del host de prueba. `@DIR@` lo pone el banco.
-///
-/// Modela lo que importa del sudo de verdad:
-///
-/// - `$ESTADO/sudo_modo`: `sin_clave` (nunca pide contraseña), `con_clave` o
-///   `sin_sudo`; `$ESTADO/sudo_clave`, la contraseña buena.
-/// - Con `con_clave`, solo lee la contraseña (la primera línea de su entrada,
-///   con `-S`) si hace falta autenticar: no hace falta si la orden está en
-///   `$ESTADO/nopasswd` (los nombres, separados por espacios: la regla
-///   `NOPASSWD` de un sudoers que casa con la orden) o si hay una credencial
-///   vigente. Si no hace falta, NO toca su entrada estándar: la orden la hereda,
-///   como con el sudo de verdad.
-/// - La credencial vigente se ata al pid del padre de sudo
-///   (`$ESTADO/cred_$PPID`), como hace sudo sin terminal; con
-///   `$ESTADO/sudo_sin_cache` (un `timestamp_timeout=0`) nunca queda ninguna, y
-///   con `$ESTADO/credencial_global` (un `timestamp_type=global` ya autenticado)
-///   siempre hay una.
-///   Con `-n`, si hace falta contraseña, falla con «a password is required» y
-///   sin leer nada.
-/// - `llamadas`: una línea por llamada; `sudo_args`, `LLAMADA LC_ALL=…` y un
-///   `ARG …` por argumento; `sudo_entorno`, el entorno de cada llamada.
-/// - `install_espera` (segundos) y `install_falla`/`mv_falla`: para provocar
-///   la espera o el fallo de esas órdenes. `install` pierde `-o` y `-g` (no
-///   corre como root) tras apuntarlos.
-/// - `espera_antes_de_leer` («orden segundos»; `validar` para `sudo -v`): esa
-///   llamada con `-S` apunta su pid en `sudo_pid` y espera ANTES de leer la
-///   contraseña (lo que tarda un sudo de verdad en arrancar y llegar a PAM): la
-///   contraseña espera en la tubería de su entrada.
-/// - `mv_desprendido` (segundos): el `mv` se hace pasado ese tiempo desde una
-///   sesión nueva (`setsid`) y el sudo falso se queda esperando: como un `mv` ya
-///   arrancado en un host de verdad, que sigue aunque se cierre el canal (el
-///   servidor de pruebas mata el grupo del `exec`, pero no una sesión nueva).
-///   Cuando lo ha desprendido deja `mv_desprendido_lanzado`.
-/// - `sha_espera` (segundos): espera al llegar a `sha256sum`, con lo instalado
-///   ya junto al destino (la ventana en la que otro puede tocar el destino);
-///   `modo_al_calcular` apunta, por cada `sha256sum`, «modo ruta» del fichero en
-///   ese momento.
-const SUDO_FALSO: &str = r#"#!/bin/sh
-ESTADO="@DIR@"
-printf 'sudo %s\n' "$*" >> "$ESTADO/llamadas"
-{ printf 'LLAMADA LC_ALL=%s\n' "${LC_ALL:-}"; for a in "$@"; do printf 'ARG %s\n' "$a"; done; } >> "$ESTADO/sudo_args"
-env >> "$ESTADO/sudo_entorno"
-modo=$(cat "$ESTADO/sudo_modo" 2>/dev/null || echo sin_clave)
-clave=$(cat "$ESTADO/sudo_clave" 2>/dev/null || echo secreta)
-leer=no
-validar=no
-sin_pedir=no
-while [ "$#" -gt 0 ]; do
-  case $1 in
-    -n) sin_pedir=si; shift ;;
-    -S) leer=si; shift ;;
-    -p) shift; [ "$#" -gt 0 ] && shift ;;
-    -v) validar=si; shift ;;
-    --) shift; break ;;
-    -*) shift ;;
-    *) break ;;
-  esac
-done
-if [ "$modo" = sin_sudo ]; then
-  echo "usuario1 is not in the sudoers file.  This incident will be reported." >&2
-  exit 1
-fi
-hace_falta=no
-if [ "$modo" = con_clave ]; then
-  hace_falta=si
-  if [ "$validar" = no ] && [ "$#" -gt 0 ]; then
-    for permitida in $(cat "$ESTADO/nopasswd" 2>/dev/null); do
-      [ "$permitida" = "$1" ] && hace_falta=no
-    done
-  fi
-  [ -f "$ESTADO/cred_$PPID" ] && hace_falta=no
-  [ -f "$ESTADO/credencial_global" ] && hace_falta=no
-fi
-if [ "$hace_falta" = si ]; then
-  if [ "$sin_pedir" = si ] || [ "$leer" = no ]; then
-    echo "sudo: a password is required" >&2
-    exit 1
-  fi
-  if [ -f "$ESTADO/espera_antes_de_leer" ]; then
-    read -r orden_espera segundos_espera < "$ESTADO/espera_antes_de_leer"
-    if [ "$validar" = si ]; then orden_actual=validar; else orden_actual=$1; fi
-    if [ "$orden_actual" = "$orden_espera" ]; then
-      echo $$ >> "$ESTADO/sudo_pid"
-      sleep "$segundos_espera"
-    fi
-  fi
-  IFS= read -r intento || intento=
-  if [ "$intento" != "$clave" ]; then
-    echo "Sorry, try again." >&2
-    echo "sudo: 1 incorrect password attempt" >&2
-    exit 1
-  fi
-  [ -f "$ESTADO/sudo_sin_cache" ] || : > "$ESTADO/cred_$PPID"
-fi
-if [ "$validar" = si ]; then
-  exit 0
-fi
-if [ "$1" = sha256sum ]; then
-  ultimo=
-  for a in "$@"; do ultimo=$a; done
-  printf '%s %s\n' "$(stat -c '%a' -- "$ultimo" 2>/dev/null)" "$ultimo" >> "$ESTADO/modo_al_calcular"
-  if [ -f "$ESTADO/sha_espera" ]; then
-    sleep "$(cat "$ESTADO/sha_espera")"
-  fi
-fi
-if [ "$1" = install ]; then
-  if [ -f "$ESTADO/install_espera" ]; then
-    sleep "$(cat "$ESTADO/install_espera")"
-  fi
-  if [ -f "$ESTADO/install_cambia" ]; then
-    # Como un proceso que cambia el temporal del usuario justo antes de que root
-    # lo copie: el penúltimo argumento de install es el temporal.
-    penultimo=
-    ultimo=
-    for a in "$@"; do
-      penultimo=$ultimo
-      ultimo=$a
-    done
-    echo "contenido de otro, no el aprobado" > "$penultimo"
-  fi
-  if [ -f "$ESTADO/install_falla" ]; then
-    echo "install: cannot create regular file: No space left on device" >&2
-    exit 1
-  fi
-  shift
-  n=$#
-  while [ "$n" -gt 0 ]; do
-    a=$1
-    shift
-    n=$((n - 1))
-    case $a in
-      -o|-g) shift; n=$((n - 1)) ;;
-      *) set -- "$@" "$a" ;;
-    esac
-  done
-  exec install "$@"
-fi
-if [ "$1" = mv ] && [ -f "$ESTADO/mv_falla" ]; then
-  echo "mv: cannot move: Input/output error" >&2
-  exit 1
-fi
-if [ "$1" = mv ] && [ -f "$ESTADO/mv_desprendido" ]; then
-  setsid sh -c 'sleep "$1"; shift; exec "$@"' sh "$(cat "$ESTADO/mv_desprendido")" "$@" </dev/null >/dev/null 2>&1 &
-  echo $! > "$ESTADO/mv_desprendido_lanzado"
-  sleep 60
-  exit 0
-fi
-exec "$@"
-"#;
-
 /// Un `timeout` que no sirve (no admite `-k` ni la forma `N orden`): el script
 /// usa su vigilante.
 const TIMEOUT_QUE_NO_SIRVE: &str = "#!/bin/sh\necho 'timeout: opción desconocida' >&2\nexit 125\n";
@@ -446,8 +294,7 @@ struct OpcionesBanco {
     /// corre las pruebas).
     usuario: Option<String>,
     sudo: &'static str,
-    sensibles: bool,
-    nivel: NivelAgente,
+    modo: ModoAgente,
     binarios: Vec<(&'static str, &'static str)>,
 }
 
@@ -456,8 +303,7 @@ impl Default for OpcionesBanco {
         Self {
             usuario: None,
             sudo: "sin_clave",
-            sensibles: false,
-            nivel: NivelAgente::Shell,
+            modo: ModoAgente::ConAprobacion,
             binarios: Vec::new(),
         }
     }
@@ -480,10 +326,7 @@ async fn montar(opciones: OpcionesBanco) -> Option<Banco> {
     let _ = hogar();
     let binarios = BinariosFalsos::nuevos();
     binarios.preparar_estado();
-    instalar(
-        &binarios.ruta().join("sudo"),
-        &SUDO_FALSO.replace("@DIR@", &binarios.estado().to_string_lossy()),
-    );
+    binarios.instalar_sudo_de_agentes();
     binarios.escribir("sudo_modo", opciones.sudo);
     binarios.escribir("sudo_clave", &clave_de_sudo());
     for (nombre, contenido) in &opciones.binarios {
@@ -504,7 +347,7 @@ async fn montar(opciones: OpcionesBanco) -> Option<Banco> {
     if let Some(usuario) = &opciones.usuario {
         cambiar_usuario_del_host(&rutas, host, usuario);
     }
-    let agente = sembrar(&rutas, opciones.nivel, opciones.sensibles, &[host]);
+    let agente = sembrar(&rutas, opciones.modo, &[host]);
     let puerta = Puerta::conectada(&rutas, &agente.clave).await;
     puerta::fijar_gancho_de_pruebas(
         &rutas,
@@ -640,6 +483,8 @@ impl Banco {
                 motivo: None,
                 sudo: sudo.map(Secreto::nuevo),
                 deliberacion,
+                sudo_hasta_fin: false,
+                aviso_n: None,
             })
             .await;
         let respuesta = self
@@ -1023,6 +868,8 @@ async fn un_fichero_nuevo_se_crea_con_su_diff_entero_y_deja_su_registro() {
     assert_eq!(datos["sha256"], sha256_hex(contenido.as_bytes()));
     assert_eq!(datos["con_sudo"], false);
     assert_eq!(datos["creado"], true);
+    // Puerta v2: el resultado de un host lleva su modo.
+    assert_eq!(datos["modo"], "con_aprobacion", "{datos}");
     assert!(texto.contains(&sha256_hex(contenido.as_bytes())), "{texto}");
     assert_eq!(sobrantes(banco.remoto.path()), Vec::<String>::new());
 
@@ -1271,14 +1118,21 @@ async fn sin_crear_y_sin_fichero_o_sin_el_directorio_da_no_existe_y_no_crea_dire
 }
 
 #[tokio::test]
-async fn las_rutas_protegidas_no_se_escriben_ni_con_permiso_de_sensibles_ni_a_traves_de_un_enlace()
-{
-    let Some(mut banco) = montar(OpcionesBanco {
-        sensibles: true,
+async fn las_rutas_protegidas_no_se_escriben_en_ningun_modo_ni_a_traves_de_un_enlace() {
+    // En *mirar* tampoco: el código es el de la ruta, no el del modo.
+    let Some(mut mirar) = montar(OpcionesBanco {
+        modo: ModoAgente::Mirar,
         ..OpcionesBanco::default()
     })
     .await
     else {
+        return;
+    };
+    let (codigo, _) = mal(mirar.escribir("/etc/sudoers", "x\n", false).await);
+    assert_eq!(codigo, CodigoError::RutaProtegida);
+    drop(mirar);
+
+    let Some(mut banco) = montar(OpcionesBanco::default()).await else {
         return;
     };
     // La ruta pedida.
@@ -1329,34 +1183,39 @@ async fn las_rutas_protegidas_no_se_escriben_ni_con_permiso_de_sensibles_ni_a_tr
         .all(|fila| !fila.contains("escritos")));
 }
 
+/// Fase 18b (§7.3): en *mirar* un sensible ni se escribe (`fichero_sensible`);
+/// en *con aprobación* se escribe como cualquier otro fichero, con su diff y el
+/// `Ctrl+K` de la persona, también a través de un enlace.
 #[tokio::test]
-async fn un_fichero_sensible_pide_el_permiso_y_con_el_se_escribe_tambien_a_traves_de_un_enlace() {
-    // Sin el permiso de «sensibles».
-    let Some(mut sin) = montar(OpcionesBanco::default()).await else {
-        return;
-    };
-    let ruta = sin.ruta(".env");
-    let (codigo, _) = mal(sin.escribir(&ruta, "A=1\n", true).await);
-    assert_eq!(codigo, CodigoError::FicheroSensible);
-    // Un enlace inocente a un .pem: la ruta real es sensible.
-    std::fs::write(sin.camino("clave.pem"), "x\n").unwrap();
-    symlink(sin.camino("clave.pem"), sin.camino("ok.txt")).unwrap();
-    let ruta = sin.ruta("ok.txt");
-    let (codigo, _) = mal(sin.escribir(&ruta, "y\n", false).await);
-    assert_eq!(codigo, CodigoError::FicheroSensible);
-    assert_eq!(
-        std::fs::read_to_string(sin.camino("clave.pem")).unwrap(),
-        "x\n"
-    );
-    drop(sin);
-
-    // Con el permiso, se escribe como cualquier otro (con aprobación).
-    let Some(mut con) = montar(OpcionesBanco {
-        sensibles: true,
+async fn un_fichero_sensible_en_mirar_no_se_escribe_y_en_con_aprobacion_va_con_su_diff() {
+    let Some(mut mirar) = montar(OpcionesBanco {
+        modo: ModoAgente::Mirar,
         ..OpcionesBanco::default()
     })
     .await
     else {
+        return;
+    };
+    let ruta = mirar.ruta(".env");
+    let (codigo, mensaje) = mal(mirar.escribir(&ruta, "A=1\n", true).await);
+    assert_eq!(codigo, CodigoError::FicheroSensible);
+    assert!(mensaje.contains("«mirar»"), "{mensaje}");
+    // Un enlace inocente a un .pem: en *mirar* no se escribe nada (no es una
+    // lectura), sea cual sea su ruta real.
+    std::fs::write(mirar.camino("clave.pem"), "x\n").unwrap();
+    symlink(mirar.camino("clave.pem"), mirar.camino("ok.txt")).unwrap();
+    let ruta = mirar.ruta("ok.txt");
+    let (codigo, _) = mal(mirar.escribir(&ruta, "y\n", false).await);
+    assert_eq!(codigo, CodigoError::NivelInsuficiente);
+    assert_eq!(
+        std::fs::read_to_string(mirar.camino("clave.pem")).unwrap(),
+        "x\n"
+    );
+    assert!(!mirar.camino(".env").exists());
+    drop(mirar);
+
+    // En *con aprobación*, se escribe como cualquier otro (con su diff).
+    let Some(mut con) = montar(OpcionesBanco::default()).await else {
         return;
     };
     let ruta = con.ruta(".env");
@@ -1366,6 +1225,19 @@ async fn un_fichero_sensible_pide_el_permiso_y_con_el_se_escribe_tambien_a_trave
     assert_eq!(
         std::fs::read_to_string(con.camino(".env")).unwrap(),
         "A=1\n"
+    );
+    // Y a través de un enlace a un .pem: la persona ve el diff del destino real.
+    std::fs::write(con.camino("clave.pem"), "x\n").unwrap();
+    symlink(con.camino("clave.pem"), con.camino("ok.txt")).unwrap();
+    let ruta = con.ruta("ok.txt");
+    let peticion = con.escribir_pendiente(&ruta, "y\n", false).await;
+    let detalle = con.detalle(peticion).await;
+    let diff = detalle.diff.expect("diff");
+    assert!(diff.contains("-x") && diff.contains("+y"), "{diff}");
+    let _ = con.aprobar_y_esperar_hecha(peticion).await;
+    assert_eq!(
+        std::fs::read_to_string(con.camino("clave.pem")).unwrap(),
+        "y\n"
     );
 }
 
@@ -1863,12 +1735,13 @@ async fn con_sudo_y_contrasena_buena_se_instala_con_install_y_mv_orden_a_orden()
     assert_eq!(resumenes.len(), 2, "{llamadas:?}");
     assert_eq!(resumenes[0][2], instalacion[9]);
     assert_eq!(resumenes[1][2], ruta);
-    // La contraseña se probó una vez antes de tocar nada.
+    // La contraseña se probó al aprobar (antes de subir nada) y otra vez en el
+    // script, antes de tocar nada.
     let validaciones = llamadas
         .iter()
         .filter(|(_, argumentos)| argumentos.iter().any(|a| a == "-v"))
         .count();
-    assert_eq!(validaciones, 1);
+    assert_eq!(validaciones, 2, "{llamadas:?}");
 
     // Al calcular el SHA de lo instalado, nadie podía leerlo (escritura[2]): 0600.
     let modos = std::fs::read_to_string(banco.binarios.estado().join("modo_al_calcular"))
@@ -1889,7 +1762,7 @@ async fn con_sudo_y_contrasena_buena_se_instala_con_install_y_mv_orden_a_orden()
 
     // REGISTRO: con sudo, la ruta, los bytes y el SHA-256; nada de la contraseña.
     let fila = banco.acciones().pop().unwrap();
-    assert!(fila.contains("sudo sí"), "{fila}");
+    assert!(fila.contains("sudo si ·"), "{fila}");
     assert!(fila.contains("escritos 10 B"), "{fila}");
     assert!(fila.contains(&sha256_hex(b"worker 4;\n")), "{fila}");
 
@@ -1915,13 +1788,12 @@ async fn con_sudo_y_contrasena_mala_no_toca_nada_ni_deja_temporales() {
     std::fs::write(banco.camino("f.conf"), "original\n").unwrap();
     let ruta = banco.ruta("f.conf");
     let peticion = banco.escribir_pendiente(&ruta, "nuevo\n", false).await;
+    // sudo la rechaza al aprobar, antes de subir nada: la petición sigue
+    // pendiente, para escribirla otra vez.
     let r = banco.aprobar_con_sudo(peticion, &mala).await;
-    assert_eq!(r.estado, EstadoPeticion::EnCurso);
-    let respuesta = banco.hasta_el_final(peticion).await;
-    let (codigo, mensaje) = mal(respuesta.clone());
-    assert_eq!(codigo, CodigoError::FalloRemoto, "{mensaje}");
-    assert!(mensaje.contains("rechazó la contraseña"), "{mensaje}");
-    assert!(mensaje.contains("no reintenta"), "{mensaje}");
+    assert_eq!(r.estado, EstadoPeticion::Pendiente, "{r:?}");
+    assert_eq!(r.codigo, Some(CodigoError::NecesitaSudo), "{r:?}");
+    assert_eq!(r.mensaje.as_deref(), Some(MENSAJE_SUDO_NO_VALE));
 
     // El original intacto y ninguna sobra.
     assert_eq!(
@@ -1939,17 +1811,28 @@ async fn con_sudo_y_contrasena_mala_no_toca_nada_ni_deja_temporales() {
     assert!(con_clave[0].1.iter().any(|a| a == "-v"));
     assert!(banco.llamadas_de("install").is_empty());
     assert!(banco.llamadas_de("mv").is_empty());
-    // El temporal propio (en /tmp) se borró: no se llegó a nombrar en sudo, pero
-    // `sudo_validar` ya falló; el script lo borra con su trampa de salida y MAGI,
-    // por SFTP. No queda ninguno de esta prueba.
-    let fila = banco.acciones().pop().unwrap();
-    assert!(fila.contains("fallida"), "{fila}");
-    assert!(!fila.contains("escritos"), "{fila}");
-    for texto in [format!("{respuesta:?}"), fila.clone()] {
-        assert!(!texto.contains(&mala), "{texto}");
-    }
-    comprobar_que_la_clave_no_esta_en_ningun_sitio(&banco, &mala, &[format!("{respuesta:?}")])
+    // Rechazada después, no se escribió nada y la contraseña no está en ningún
+    // sitio.
+    let r = banco
+        .resolver(peticion, DecisionAgente::Rechazar, None, None)
         .await;
+    assert_eq!(r.estado, EstadoPeticion::Rechazada);
+    let respuesta = banco.hasta_el_final(peticion).await;
+    assert_eq!(
+        std::fs::read_to_string(banco.camino("f.conf")).unwrap(),
+        "original\n"
+    );
+    assert!(banco.llamadas_de("install").is_empty());
+    for fila in banco.acciones() {
+        assert!(!fila.contains("escritos"), "{fila}");
+        assert!(!fila.contains(&mala), "{fila}");
+    }
+    comprobar_que_la_clave_no_esta_en_ningun_sitio(
+        &banco,
+        &mala,
+        &[format!("{respuesta:?}"), format!("{r:?}")],
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -2286,8 +2169,8 @@ async fn ejecutar_con_sudo_pasa_los_argumentos_tal_cual_con_la_contrasena_por_la
         .collect();
     assert_eq!(
         autenticaciones.len(),
-        2,
-        "una previa (sudo_validar) y la del propio guion: {llamadas:?}"
+        3,
+        "la de la aprobación, una previa (sudo_validar) y la del propio guion: {llamadas:?}"
     );
     // Nunca `sudo sh -c`, ni en esta llamada ni en las demás.
     for (_, argumentos) in &llamadas {
@@ -2309,7 +2192,7 @@ async fn ejecutar_con_sudo_pasa_los_argumentos_tal_cual_con_la_contrasena_por_la
     // El fichero de la orden quedó como pedía el agente, y REGISTRO lo anota con
     // sudo y la orden con sudo delante, sin la salida.
     let fila = banco.acciones().pop().unwrap();
-    assert!(fila.contains("sudo sí"), "{fila}");
+    assert!(fila.contains("sudo si ·"), "{fila}");
     assert!(fila.contains("sudo -- echo"), "{fila}");
     assert!(!fila.contains("hola mundo a;b $(x) it's\n"), "{fila}");
     comprobar_que_la_clave_no_esta_en_ningun_sitio(
@@ -2437,11 +2320,12 @@ async fn ejecutar_con_sudo_y_contrasena_mala_no_ejecuta_nada_y_no_reintenta() {
     let orden = format!("touch {}", marca.display());
     let argv = ["sh", "-c", orden.as_str()];
     let peticion = banco.ejecutar_pendiente(&argv, true, 30).await;
+    // sudo la rechaza al aprobar: la petición sigue pendiente y no se ejecuta
+    // nada.
     let r = banco.aprobar_con_sudo(peticion, "esta-no-es").await;
-    assert_eq!(r.estado, EstadoPeticion::EnCurso);
-    let (codigo, mensaje) = mal(banco.hasta_el_final(peticion).await);
-    assert_eq!(codigo, CodigoError::FalloRemoto, "{mensaje}");
-    assert!(mensaje.contains("rechazó la contraseña"), "{mensaje}");
+    assert_eq!(r.estado, EstadoPeticion::Pendiente, "{r:?}");
+    assert_eq!(r.codigo, Some(CodigoError::NecesitaSudo), "{r:?}");
+    assert_eq!(r.mensaje.as_deref(), Some(MENSAJE_SUDO_NO_VALE));
     assert!(!marca.exists(), "la orden no se ejecutó");
     let llamadas = banco.llamadas_de_sudo();
     let con_clave = llamadas
@@ -3018,12 +2902,7 @@ impl Drop for LimpiezaDelHogar {
 /// o un `rc` que se ejecuta al entrar por SSH.
 #[tokio::test]
 async fn escribir_por_la_ruta_real_de_un_directorio_protegido_enlazado_es_protegido() {
-    let Some(mut banco) = montar(OpcionesBanco {
-        sensibles: true,
-        ..OpcionesBanco::default()
-    })
-    .await
-    else {
+    let Some(mut banco) = montar(OpcionesBanco::default()).await else {
         return;
     };
     let nombre = format!("magi-dotfiles-{}", std::process::id());
@@ -3137,6 +3016,80 @@ async fn si_el_destino_ya_se_sustituyo_cuando_llega_el_corte_registro_lo_anota()
     assert_eq!(sobrantes(banco.remoto.path()), Vec::<String>::new());
 }
 
+/// Quita la retención de pruebas de la escritura de ese destino al terminar (solo
+/// la suya: las pruebas que corren a la vez conservan las de las demás).
+struct RetencionDeLaEscritura(&'static str);
+
+impl Drop for RetencionDeLaEscritura {
+    fn drop(&mut self) {
+        magi::servidor::puerta_escritura::fijar_retencion_de_pruebas(self.0, None);
+    }
+}
+
+/// El AC del cierre de la Fase 18 (D505): una escritura aprobada que ya subió su
+/// temporal (con el contenido nuevo) cuando se apaga el servidor no lo deja en el
+/// host. El borrado en segundo plano tarda, como en un host lento: el apagado lo
+/// espera antes de cerrar el canal SFTP y las conexiones (sin esperarlo, el
+/// servidor salía antes y el temporal se quedaba).
+#[tokio::test]
+async fn al_apagarse_el_servidor_una_escritura_a_medias_no_deja_su_temporal() {
+    let Some(mut banco) = montar(OpcionesBanco::default()).await else {
+        return;
+    };
+    let nombre = "apagado-a-medias.conf";
+    let _retencion = RetencionDeLaEscritura(nombre);
+    magi::servidor::puerta_escritura::fijar_retencion_de_pruebas(
+        nombre,
+        Some(magi::servidor::puerta_escritura::RetencionDePruebas {
+            // La escritura se queda parada con el temporal ya subido.
+            tras_subir: Duration::from_secs(120),
+            limpieza_lenta: Duration::from_millis(600),
+        }),
+    );
+    let destino = banco.camino(nombre);
+    std::fs::write(&destino, "original\n").unwrap();
+    let ruta = banco.ruta(nombre);
+    let peticion = banco
+        .escribir_pendiente(&ruta, "contenido nuevo\n", false)
+        .await;
+    assert_eq!(
+        banco.aprobar(peticion).await.estado,
+        EstadoPeticion::EnCurso
+    );
+    // El temporal está en el host.
+    let dir = banco.remoto.path().to_path_buf();
+    let subido = hasta(Duration::from_secs(15), || {
+        sobrantes(&dir)
+            .iter()
+            .any(|resto| resto.contains(".magi-nuevo-"))
+    })
+    .await;
+    assert!(
+        subido,
+        "el temporal no llegó a subirse: {:?}",
+        sobrantes(&dir)
+    );
+
+    // Se apaga el servidor con la escritura a medias.
+    banco.escenario.enviar(&MensajeCliente::Parar).await;
+    let tarea = std::mem::replace(
+        &mut banco.escenario.tarea_magi,
+        tokio::spawn(async { Ok(()) }),
+    );
+    let inicio = Instant::now();
+    let salida = tokio::time::timeout(Duration::from_secs(20), tarea).await;
+    assert!(salida.is_ok(), "el servidor no se paró");
+    // Con el tope del apagado, no más: la espera es de 2 s como mucho.
+    assert!(
+        inicio.elapsed() < Duration::from_secs(14),
+        "{:?}",
+        inicio.elapsed()
+    );
+    // Nada en el host: ni el temporal ni otro resto, y el original intacto.
+    assert_eq!(sobrantes(&dir), Vec::<String>::new());
+    assert_eq!(std::fs::read_to_string(&destino).unwrap(), "original\n");
+}
+
 // ===================================================================
 // agentes.sh: pruebas de caja de las subórdenes nuevas
 // ===================================================================
@@ -3163,6 +3116,9 @@ struct ScriptEnMarcha {
     /// Lo leído de la salida estándar, sin la marca del principio.
     leido: Vec<u8>,
     marca_vista: bool,
+    /// El `PATH` del hijo, que es también su `RUTA_SISTEMA` (T166): las
+    /// subórdenes con sudo nunca llegan al `sudo` real.
+    path: String,
 }
 
 impl ScriptEnMarcha {
@@ -3207,6 +3163,7 @@ impl ScriptEnMarcha {
             errores: Some(errores),
             leido: Vec::new(),
             marca_vista: false,
+            path: path.to_string(),
         }
     }
 
@@ -3214,7 +3171,10 @@ impl ScriptEnMarcha {
     fn enviar_script(&mut self) {
         let mut tuberia = self.entrada.take().expect("entrada del script");
         // El script acaba en su marca y en un solo salto de línea.
-        let script = format!("{}\n", SCRIPT_AGENTES.trim_end_matches('\n'));
+        let script = format!(
+            "{}\n",
+            script_agentes_con_ruta_sistema(&self.path).trim_end_matches('\n')
+        );
         self.escritor = Some(std::thread::spawn(move || {
             let _ = tuberia.write_all(script.as_bytes());
             tuberia
@@ -3319,10 +3279,7 @@ fn path_de(binarios: &BinariosFalsos) -> String {
 fn binarios_con_sudo(modo: &str) -> BinariosFalsos {
     let binarios = BinariosFalsos::nuevos();
     binarios.preparar_estado();
-    instalar(
-        &binarios.ruta().join("sudo"),
-        &SUDO_FALSO.replace("@DIR@", &binarios.estado().to_string_lossy()),
-    );
+    binarios.instalar_sudo_de_agentes();
     binarios.escribir("sudo_modo", modo);
     binarios.escribir("sudo_clave", "secreta");
     binarios
@@ -4552,7 +4509,7 @@ async fn una_escritura_con_sudo_cortada_con_el_mv_ya_lanzado_se_anota_cuando_se_
     assert!(fila.contains("escritos 6 B"), "{fila}");
     assert!(fila.contains(&sha256_hex(b"nuevo\n")), "{fila}");
     assert!(fila.contains("escribir_fichero"), "{fila}");
-    assert!(fila.contains("sudo sí"), "{fila}");
+    assert!(fila.contains("sudo si ·"), "{fila}");
     assert_eq!(sobrantes(banco.remoto.path()), Vec::<String>::new());
 }
 

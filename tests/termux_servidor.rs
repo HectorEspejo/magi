@@ -1822,6 +1822,7 @@ async fn reiniciar_servidor(esc: &mut Escenario, termux: OpcionesTermux, config:
         &MensajeCliente::Hola {
             version: VERSION_PROTOCOLO,
             pid: 42,
+            interactiva: false,
         },
     )
     .await;

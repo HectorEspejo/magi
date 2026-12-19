@@ -1,0 +1,26 @@
+---
+source: tests/redimensionado/vistas_r.rs
+---
+ MAGI · SESIÓN ──────────────────────────────────────────────────────── web-01 ─
+▸● 1 web-01 │ +
+▸● web-01───────────────────────────────────────────────────────────────────────
+█  ┌ MODO PARA AGENTES · web-01 ────────────────────────────────────────────┐
+   │                                                                        │
+   │  Modo      (•) mirar   ( ) con aprobación   ( ) libre                  │
+   │  Destino   web-01 (este host)                                          │
+   │            también lo cubre: grupo produccion (se cambia en la vista   │
+   │            Agentes, ^] a)                                              │
+   │            Dar este modo sustituye al que tiene; x lo quita sin dar    │
+   │            otro.                                                       │
+   │  Duración  ( ) 1 h  (•) 8 h  ( ) 24 h  ( ) 7 días                      │
+   │                                                                        │
+   │  Lee ficheros, logs, servicios y estado, y órdenes de lectura. No      │
+   │  cambia nada ni lee ficheros sensibles.                                │
+   │  Lo que lea sale hacia el proveedor de su modelo.                      │
+   │                                                                        │
+   │  ⇥ campo   ↵ dar   x quitar el suyo   esc cancelar                     │
+   │                                                                        │
+   └────────────────────────────────────────────────────────────────────────┘
+
+
+ ● 1/1 · web-01 · N h N m · clave · 1 ventana · ^] ?

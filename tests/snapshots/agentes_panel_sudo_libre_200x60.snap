@@ -1,0 +1,63 @@
+---
+source: tests/redimensionado/vistas_r.rs
+---
+ MAGI · SESIÓN ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── web-01 ─
+▸● web-01 │ + nueva                               ┌ AGENTES · web-01 ───────────────────────────────────────────────────────── libre · quedan 42 min ┐
+▸● web-01─────────────────────────────────────────│  sudo: pide permiso · órdenes libres con sudo bloqueado (setpriv)                                │──────────────────────────────────────────────────
+█                                                 │  también por grupo produccion                                                                    │
+                                                  │  PENDIENTE · 2                                                                                   │
+                                                  │  ▸ claude · sudo · sudo -- apt install -y fail2ban                                     hace NN m  │
+                                                  │    claude · escribir · /etc/nginx/conf.d/app.conf                                      hace NN m  │
+                                                  │  ──────────────────────────────────────────────────────────────────────────────────────────────  │
+                                                  │    Host    web-01                      Modo    libre                                             │
+                                                  │    sudo    sí · pide contraseña        Plazo   120 s                                             │
+                                                  │    Orden:                                                                                        │
+                                                  │      sudo -- apt install -y fail2ban                                                             │
+                                                  │                                                                                                  │
+                                                  │                                                                                                  │
+                                                  │    Permiso  ( ) solo esta orden   (•) hasta que acabe la ventana                                 │
+                                                  │    Con vía libre, sudo pide permiso una vez por host: «hasta que acabe la ventana» deja correr   │
+                                                  │    sin preguntar las siguientes con sudo en web-01 (s en MODOS lo olvida).                       │
+                                                  │    Contraseña de sudo  [ •••••••••••••••• ]  (no la verá el agente)                              │
+                                                  │    Pedida hace 5 min · caduca en 4 min                                                           │
+                                                  │  ──────────────────────────────────────────────────────────────────────────────────────────────  │
+                                                  │  ÚLTIMO                                                                                          │
+                                                  │    14:05  ejecutar          systemctl status nginx                                  ✓ 0 · libre  │
+                                                  │    14:09  leer_fichero      /etc/nginx/nginx.conf                                     ✓ 3,1 KiB  │
+                                                  │    14:12  ejecutar          df -h                                                   ✓ 0 · libre  │
+                                                  │    14:14  leer_fichero      /srv/app/.env                                            ✕ sensible  │
+                                                  │    14:17  escribir_fichero  /etc/nginx/conf.d/app.conf                              ✕ rechazada  │
+                                                  │                                                                                                  │
+                                                  │                                                                                                  │
+                                                  │                                                                                                  │
+                                                  │                                                                                                  │
+                                                  │                                                                                                  │
+                                                  │                                                                                                  │
+                                                  │                                                                                                  │
+                                                  │                                                                                                  │
+                                                  │                                                                                                  │
+                                                  │                                                                                                  │
+                                                  │                                                                                                  │
+                                                  │                                                                                                  │
+                                                  │                                                                                                  │
+                                                  │                                                                                                  │
+                                                  │                                                                                                  │
+                                                  │                                                                                                  │
+                                                  │                                                                                                  │
+                                                  │                                                                                                  │
+                                                  │                                                                                                  │
+                                                  │                                                                                                  │
+                                                  │                                                                                                  │
+                                                  │                                                                                                  │
+                                                  │                                                                                                  │
+                                                  │                                                                                                  │
+                                                  │                                                                                                  │
+                                                  │                                                                                                  │
+                                                  │                                                                                                  │
+                                                  │                                                                                                  │
+                                                  │                                                                                                  │
+                                                  │                                                                                                  │
+                                                  ├──────────────────────────────────────────────────────────────────────────────────────────────────┤
+                                                  │  Ctrl+K aprobar · x rechazar · ←→ permiso · ⇥ contraseña · ↑↓ elegir · m modo · Esc volver       │
+ ● 1/1 · web-01 · conectado N h N m · clave · 1 v└──────────────────────────────────────────────────────────────────────────────────────────────────┘
+ ⚠ 3 peticiones · claude pide sudo en web-01 · ^] k                                                                                                                                           LIBRE 42m

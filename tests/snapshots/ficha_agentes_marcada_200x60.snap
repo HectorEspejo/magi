@@ -38,10 +38,10 @@ source: tests/redimensionado/arnes.rs
 │                                        AGENTES                                                                                                                                                       │
 │                                         [x] Nunca para agentes (etiqueta sin-agentes)                                                                                                                │
 │                                             ningún agente verá este host (sin-agentes)                                                                                                               │
-│                                             sus permisos no valen mientras la lleve:                                                                                                                 │
-│                                             claude · shell · por host · quedan 5 h                                                                                                                   │
-│                                             claude · mirar · por grupo «produccion» · quedan 2 h                                                                                                     │
-│                                             opencode · operar · por etiqueta «web» · sensibles · quedan 1 d                                                                                          │
+│                                             sus modos no valen mientras la lleve:                                                                                                                    │
+│                                             con aprobación · por host · quedan 5 h                                                                                                                   │
+│                                             mirar · por grupo «produccion» · quedan 2 h                                                                                                              │
+│                                             mirar · por etiqueta «web» · quedan 1 d                                                                                                                  │
 │                                         Espacio marca · Tab siguiente · Ctrl+S guardar                                                                                                               │
 │                                                                                                                                                                                                      │
 │                                         TÚNELES                                                                                                       n nuevo                                        │

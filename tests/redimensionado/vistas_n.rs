@@ -63,6 +63,9 @@ fn instantanea(prueba: &AppPrueba, nombre: &str) {
     ajustes.set_omit_expression(true);
     ajustes.add_filter(r"/tmp/magi[A-Za-z0-9]{6}", "[tmp]");
     ajustes.add_filter(r"se cierra en \d+ s", "se cierra en NN s");
+    // La pestaña estrecha dice la gracia que queda: sigue al reloj, y con la
+    // máquina cargada pasa algún segundo entre abrirla y pintarla.
+    ajustes.add_filter(r"sin visor · \d+ s", "sin visor · NN s");
     ajustes.add_filter(r"hace \d+ ([sm])", "hace NN $1");
     ajustes.bind(|| insta::assert_snapshot!(nombre, texto));
 }

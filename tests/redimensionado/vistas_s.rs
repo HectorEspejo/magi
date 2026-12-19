@@ -1,8 +1,11 @@
-//! Fase 18, grupo S: los diálogos de aprobación de las peticiones de agente a
+//! Fase 18 (con la 18b), grupo S: los diálogos de aprobación de las peticiones de agente a
 //! 40×12, 80×24 y 200×60 (T45): la orden (sin y con contraseña de sudo), la
 //! escritura con un diff largo desplazado, la acción de servicio, el snippet,
 //! la contraseña rechazada, el motivo del rechazo, «aprobando…», la
-//! deliberación MAGI de una petición de agente y su detalle con `v`.
+//! deliberación MAGI de una petición de agente y su detalle con `v`. Desde el
+//! Sprint 2 de la 18b, el permiso de sudo de una vía libre con sus dos opciones
+//! y el aviso del arranque cambiado, también con los procesos que siguen vivos
+//! desde la vía libre.
 //!
 //! Todo con datos de ejemplo (`web-01`, `ejemplo.org`, `/etc/nginx/...`). Las
 //! horas son relativas (la petición se pidió hace 1 min y caduca en 9) y están
@@ -14,10 +17,13 @@ use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyModifiers};
 
+use magi::agentes::foto::{Aspectos, CambioFoto, ClaseCambio, Grupo, ProcesoVivo};
+use magi::agentes::peticiones::MENSAJE_SUDO_NO_VALE;
+use magi::agentes::protocolo::{CodigoError, EstadoPeticion};
 use magi::app::Dialogo;
 use magi::protocolo::{
-    ComprobacionSudo, DetallePeticionAgente, MensajeCliente, MensajeServidor, NecesidadSudo,
-    PlanDeliberacionAgente, RANGO_AGENTES,
+    AvisoArranque, DetallePeticionAgente, MensajeCliente, MensajeServidor, NecesidadSudo,
+    PlanDeliberacionAgente, ResolucionAgente, RANGO_AGENTES,
 };
 
 use crate::arnes::{self, AppPrueba};
@@ -36,12 +42,13 @@ fn clave() -> String {
 
 fn base(peticion: u64, herramienta: &str, sudo: NecesidadSudo) -> DetallePeticionAgente {
     DetallePeticionAgente {
+        ruta_real: None,
         peticion,
         agente: "claude".to_string(),
         host_id: 1,
         host: "web-01".to_string(),
         herramienta: herramienta.to_string(),
-        nivel: "shell".to_string(),
+        modo: "con_aprobacion".to_string(),
         // Hace 1 min y caduca en 9: a mitad de su minuto.
         creada_epoca: ahora() - 90,
         caduca_epoca: ahora() + 570,
@@ -59,6 +66,9 @@ fn base(peticion: u64, herramienta: &str, sudo: NecesidadSudo) -> DetallePeticio
         snippet: None,
         comando: None,
         plan: None,
+        libre: false,
+        sudo_libre: false,
+        aviso_arranque: None,
     }
 }
 
@@ -100,7 +110,7 @@ fn escritura() -> DetallePeticionAgente {
         sha256_actual: Some(
             "4f9c0a1b2c3d4e5f60718293a4b5c6d7e8f9a0b1c2d3e4f5061728394a5be21a".to_string(),
         ),
-        nivel: "operar".to_string(),
+        modo: "con_aprobacion".to_string(),
         ..base(
             RANGO_AGENTES + 2,
             "escribir_fichero",
@@ -113,7 +123,7 @@ fn servicio() -> DetallePeticionAgente {
     DetallePeticionAgente {
         objetivo: Some("unidad nginx.service".to_string()),
         accion: Some("reiniciar".to_string()),
-        nivel: "operar".to_string(),
+        modo: "con_aprobacion".to_string(),
         ..base(
             RANGO_AGENTES + 3,
             "accion_servicio",
@@ -126,9 +136,94 @@ fn snippet() -> DetallePeticionAgente {
     DetallePeticionAgente {
         snippet: Some("limpiar-logs".to_string()),
         comando: Some("journalctl --vacuum-time=7d && docker system prune -f".to_string()),
-        nivel: "operar".to_string(),
+        modo: "con_aprobacion".to_string(),
         ..base(RANGO_AGENTES + 4, "lanzar_snippet", NecesidadSudo::No)
     }
+}
+
+/// Leer un fichero sensible en *con aprobación* (Fase 18b, §7.3).
+fn lectura_sensible() -> DetallePeticionAgente {
+    DetallePeticionAgente {
+        ruta: Some("/srv/app/.env".to_string()),
+        host: "db-01".to_string(),
+        ..base(RANGO_AGENTES + 5, "leer_fichero", NecesidadSudo::No)
+    }
+}
+
+/// La misma lectura, pero la ruta es un enlace (revisión del Sprint 1 de la
+/// 18b): el destino va en `ruta_real` y la cabecera dice el tamaño y desde qué
+/// byte se lee, como la arma el servidor.
+fn lectura_por_enlace() -> DetallePeticionAgente {
+    DetallePeticionAgente {
+        ruta_real: Some("/home/usuario/.aws/credentials".to_string()),
+        cabecera: Some(
+            "fichero sensible: lo leído sale hacia el proveedor del modelo · 2048 B · desde el \
+             byte 100"
+                .to_string(),
+        ),
+        ..lectura_sensible()
+    }
+}
+
+/// Una orden con sudo por una vía libre (con contraseña): pide el permiso de
+/// sudo del host, con sus dos opciones.
+fn sudo_libre() -> DetallePeticionAgente {
+    DetallePeticionAgente {
+        orden: Some("sudo -- apt install -y fail2ban".to_string()),
+        plazo_seg: Some(120),
+        modo: "libre".to_string(),
+        libre: true,
+        sudo_libre: true,
+        ..base(RANGO_AGENTES + 8, "ejecutar", NecesidadSudo::ConClave)
+    }
+}
+
+/// La misma, con el arranque de web-01 cambiado desde la foto de antes.
+fn sudo_libre_con_aviso() -> DetallePeticionAgente {
+    let cambio = |clase, ruta: &str| CambioFoto {
+        clase,
+        grupo: Grupo::B,
+        ruta: ruta.to_string(),
+        aspectos: Aspectos {
+            contenido: true,
+            ..Aspectos::default()
+        },
+    };
+    DetallePeticionAgente {
+        aviso_arranque: Some(AvisoArranque {
+            sin_foto_de_antes: false,
+            no_comprobado: false,
+            cambios: vec![
+                cambio(ClaseCambio::Cambiado, "~/.bashrc"),
+                cambio(ClaseCambio::Nuevo, "~/.local/bin/copia.sh"),
+            ],
+            mas: 0,
+            ..AvisoArranque::default()
+        }),
+        ..sudo_libre()
+    }
+}
+
+/// La misma, con procesos que siguen vivos desde la vía libre (decisión de
+/// Hector del 19 dic 2026: cuentan como un cambio del arranque). La hora de
+/// inicio es fija y nunca de hoy, para que la instantánea no cambie con el
+/// reloj.
+fn sudo_libre_con_procesos() -> DetallePeticionAgente {
+    let proceso = |pid, argumentos: &str| ProcesoVivo {
+        pid,
+        inicio_epoca: Some(1_700_000_100),
+        argumentos: argumentos.to_string(),
+    };
+    let mut detalle = sudo_libre_con_aviso();
+    if let Some(aviso) = detalle.aviso_arranque.as_mut() {
+        aviso.procesos = vec![
+            proceso(4242, "sleep 600"),
+            proceso(4250, "python3 -m http.server 8000"),
+        ];
+        aviso.procesos_mas = 1;
+        aviso.n = 2;
+    }
+    detalle
 }
 
 fn con_plan(mut detalle: DetallePeticionAgente, accion: &str) -> DetallePeticionAgente {
@@ -206,45 +301,36 @@ fn instantaneas_de_la_orden_con_la_clave_de_sudo() {
     });
 }
 
+/// La contraseña que sudo rechazó al aprobar (el servidor deja la petición
+/// pendiente con `necesita_sudo`): el diálogo vuelve a pedirla con el error.
+/// Desde las correcciones del Sprint 2 de la 18b ya no hay «comprobada»: la
+/// ventana no la comprueba aparte.
 #[test]
 fn instantaneas_de_la_clave_rechazada() {
     por_tamano("sudo_rechazada", |cols, filas| {
         let mut prueba = con_detalle(cols, filas, orden(NecesidadSudo::ConClave));
         escribir(&mut prueba, &clave());
-        prueba.tecla(KeyCode::Enter);
-        let espera = prueba
+        ctrl_k(&mut prueba);
+        let (espera, peticion) = prueba
             .enviados()
             .into_iter()
             .find_map(|mensaje| match mensaje {
-                MensajeCliente::ComprobarSudo { peticion_id, .. } => Some(peticion_id),
+                MensajeCliente::ResolverPeticionAgente {
+                    peticion_id,
+                    peticion,
+                    ..
+                } => Some((peticion_id, peticion)),
                 _ => None,
             })
-            .expect("pidió comprobar la clave");
-        prueba.servidor(MensajeServidor::SudoComprobado {
+            .expect("aprobó con la clave");
+        prueba.servidor(MensajeServidor::PeticionAgenteResuelta {
             peticion_id: espera,
-            resultado: ComprobacionSudo::Rechazada,
-        });
-        prueba
-    });
-}
-
-#[test]
-fn instantaneas_de_la_clave_comprobada() {
-    por_tamano("sudo_comprobada", |cols, filas| {
-        let mut prueba = con_detalle(cols, filas, orden(NecesidadSudo::ConClave));
-        escribir(&mut prueba, &clave());
-        prueba.tecla(KeyCode::Enter);
-        let espera = prueba
-            .enviados()
-            .into_iter()
-            .find_map(|mensaje| match mensaje {
-                MensajeCliente::ComprobarSudo { peticion_id, .. } => Some(peticion_id),
-                _ => None,
-            })
-            .expect("pidió comprobar la clave");
-        prueba.servidor(MensajeServidor::SudoComprobado {
-            peticion_id: espera,
-            resultado: ComprobacionSudo::Ok,
+            peticion,
+            resolucion: ResolucionAgente {
+                estado: EstadoPeticion::Pendiente,
+                codigo: Some(CodigoError::NecesitaSudo),
+                mensaje: Some(MENSAJE_SUDO_NO_VALE.to_string()),
+            },
         });
         prueba
     });
@@ -284,6 +370,22 @@ fn instantaneas_de_la_accion_de_servicio() {
 #[test]
 fn instantaneas_del_snippet() {
     por_tamano("snippet", |cols, filas| con_detalle(cols, filas, snippet()));
+}
+
+// ------------------------------------------- leer un sensible (Fase 18b)
+
+#[test]
+fn instantaneas_de_la_lectura_de_un_sensible() {
+    por_tamano("lectura_sensible", |cols, filas| {
+        con_detalle(cols, filas, lectura_sensible())
+    });
+}
+
+#[test]
+fn instantaneas_de_la_lectura_por_un_enlace() {
+    por_tamano("lectura_enlace", |cols, filas| {
+        con_detalle(cols, filas, lectura_por_enlace())
+    });
 }
 
 // -------------------------------------------------- motivo y esperas
@@ -401,6 +503,77 @@ fn instantaneas_de_la_clave_antes_de_deliberar() {
     });
 }
 
+// ------------------------------------------------- sudo con vía libre
+
+#[test]
+fn instantaneas_del_sudo_con_via_libre_y_sus_dos_opciones() {
+    por_tamano("sudo_libre", |cols, filas| {
+        let mut prueba = con_detalle(cols, filas, sudo_libre());
+        // Fuera del campo de la contraseña, «hasta que acabe la ventana».
+        prueba.tecla(KeyCode::Tab);
+        prueba.tecla(KeyCode::Right);
+        prueba
+    });
+}
+
+#[test]
+fn instantaneas_del_sudo_con_via_libre_y_el_arranque_cambiado() {
+    por_tamano("sudo_libre_aviso", |cols, filas| {
+        let mut prueba = con_detalle(cols, filas, sudo_libre_con_aviso());
+        // Fuera del campo de la contraseña, al final de lo que se aprueba: el
+        // aviso en rojo.
+        prueba.tecla(KeyCode::Tab);
+        prueba.tecla(KeyCode::End);
+        prueba
+    });
+}
+
+/// El aviso con los procesos que siguen vivos desde la vía libre, al final
+/// de lo que se aprueba (en rojo, detrás de los cambios del arranque). Se baja
+/// hasta el final y se sube hasta su encabezado, para que la instantánea
+/// enseñe los procesos también donde no cabe todo.
+#[test]
+fn instantaneas_del_aviso_con_procesos_vivos() {
+    for (cols, filas) in TAMANOS {
+        let mut prueba = con_detalle(cols, filas, sudo_libre_con_procesos());
+        prueba.tecla(KeyCode::Tab);
+        prueba.tecla(KeyCode::End);
+        let texto = prueba.texto();
+        assert!(
+            texto.contains("si los"),
+            "el final del aviso a {cols}×{filas}:\n{texto}"
+        );
+        for _ in 0..40 {
+            if prueba.texto().contains("PROCESOS VIVOS") {
+                break;
+            }
+            prueba.tecla(KeyCode::Up);
+        }
+        let texto = prueba.texto();
+        assert!(
+            texto.contains("PROCESOS VIVOS"),
+            "el encabezado a {cols}×{filas}:\n{texto}"
+        );
+        prueba.instantanea(&format!("aprobacion_arranque_procesos_{cols}x{filas}"));
+    }
+}
+
+#[test]
+fn el_sudo_con_via_libre_tambien_se_ve_en_ascii() {
+    for detalle in [sudo_libre_con_aviso, sudo_libre_con_procesos] {
+        for (cols, filas) in TAMANOS {
+            let mut prueba = con_detalle_y_tema(cols, filas, detalle(), arnes::tema_ascii());
+            prueba.tecla(KeyCode::Tab);
+            prueba.tecla(KeyCode::End);
+            let texto = prueba.texto();
+            assert!(
+                texto.chars().all(|c| c.is_ascii() || c.is_alphabetic()),
+                "sudo con vía libre en ASCII a {cols}×{filas}:\n{texto}"
+            );
+        }
+    }
+}
+
 // ------------------------------------------------- red de seguridad
 
 /// Los diálogos de aprobación, hechos a mano, para el barrido de tamaños de
@@ -420,6 +593,10 @@ pub(crate) fn dialogos() -> Vec<(&'static str, FabricaDialogo)> {
         ("DETALLE", Box::new(|| abierto(escritura()))),
         ("DETALLE", Box::new(|| abierto(servicio()))),
         ("DETALLE", Box::new(|| abierto(snippet()))),
+        ("DETALLE", Box::new(|| abierto(lectura_sensible()))),
+        ("DETALLE", Box::new(|| abierto(lectura_por_enlace()))),
+        ("DETALLE", Box::new(|| abierto(sudo_libre_con_aviso()))),
+        ("DETALLE", Box::new(|| abierto(sudo_libre_con_procesos()))),
     ]
 }
 

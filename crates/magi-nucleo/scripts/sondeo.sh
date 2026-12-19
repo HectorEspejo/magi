@@ -12,10 +12,11 @@
 motores=${1:-}
 shift 2>/dev/null || true
 
-# Una unidad válida: [A-Za-z0-9@._-]+ y 256 caracteres como mucho (F2).
+# Una unidad válida: [A-Za-z0-9@._-]+ y 256 caracteres como mucho (F2), nunca
+# con «-» delante: systemctl lo leería como una opción (D504).
 es_unidad() {
   case $1 in
-    ''|*[!A-Za-z0-9@._-]*) return 1 ;;
+    ''|-*|*[!A-Za-z0-9@._-]*) return 1 ;;
   esac
   [ "${#1}" -le 256 ]
 }

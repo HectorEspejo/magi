@@ -96,11 +96,31 @@ use crate::archivos::{Entrada, Propietario, TipoEntrada};
 /// `CortarAgentes` → `AgentesCortados`. `Bienvenida` gana `peticiones_agente`
 /// y `TrabajoServidor`, `agentes`. La puerta de los agentes habla otro
 /// protocolo, el suyo (`agentes::protocolo`, `VERSION_PUERTA`).
-pub const VERSION_PROTOCOLO: u32 = 11;
+///
+/// v12 (Fase 18b): modos, una clave y la vía libre. `InfoPeticionAgente` y
+/// `DetallePeticionAgente` llevan `modo` en lugar de `nivel` (cambia la
+/// semántica) y ganan `libre`, `sudo_libre` y `aviso_arranque`;
+/// `InfoActividadAgente` gana `libre`; `ResolverPeticionAgente` gana
+/// `sudo_hasta_fin` y `AgentesCortados`, `libres`. Nuevos: `ModosCambiados` (la
+/// ventana escribió MODOS_AGENTES), `AgentesConectados{lista}` (siempre detrás
+/// de la `Bienvenida`), `PrepararLibre` → `LibrePreparado`, `AceptarLibre` →
+/// `LibreAceptada`, `LibreAgentes{lista}`, `ResumenLibre`,
+/// `ReintentarComprobacion` → `ResumenLibre` y `OlvidarSudoLibre` →
+/// `SudoLibreOlvidado`, con sus `peticion_id` en [`RANGO_LIBRE`]. `Hola` gana
+/// `interactiva` (opcional: la TUI, no una orden de línea de órdenes). Ni
+/// `Bienvenida` ni `TrabajoServidor` cambian: las vías libres con actividad
+/// cuentan dentro de `agentes`. Mientras la v12 no se publique, solo se le
+/// añaden campos con `#[serde(default)]`.
+pub const VERSION_PROTOCOLO: u32 = 12;
 
 /// Los `peticion_id` de las peticiones de agente (Fase 18) viven desde 2^50,
 /// por encima de todo lo demás. Los asigna el servidor.
 pub const RANGO_AGENTES: u64 = 1 << 50;
+
+/// Los `peticion_id` de la vía libre (Fase 18b: `PrepararLibre`,
+/// `AceptarLibre`, `ReintentarComprobacion` y `OlvidarSudoLibre`), que genera
+/// la ventana, viven en el subrango 2^50 + 2^47, junto a los de la F18 (D498).
+pub const RANGO_LIBRE: u64 = RANGO_AGENTES + (1 << 47);
 
 /// Los `peticion_id` del terminal (capturas, tmux y túneles temporales) viven
 /// desde 2^49, por encima de todo lo demás (Fase 15).
@@ -183,11 +203,14 @@ impl<'de> Deserialize<'de> for Secreto {
     }
 }
 
-// ---------------------------------------------------------------- agentes (v11)
+// ---------------------------------------------------------------- agentes (v11, v12)
 
+pub use crate::agentes::foto::{CambioFoto, ClaseCambio, ProcesoVivo};
 pub use crate::agentes::peticiones::{
-    DecisionAgente, DetallePeticionAgente, InfoActividadAgente, InfoPeticionAgente, NecesidadSudo,
-    PlanDeliberacionAgente, ResolucionAgente,
+    AvisoArranque, Bloqueo, ClasePreparado, Comprobacion, DecisionAgente, DetallePeticionAgente,
+    EstadoLibre, HostPreparado, InfoActividadAgente, InfoAgenteConectado, InfoLibreHost,
+    InfoPeticionAgente, MotivoFin, NecesidadSudo, PlanDeliberacionAgente, RecuentosLibre,
+    ResolucionAgente, ResumenHostLibre, ResumenLibre, SudoLibre, SudoRegistro,
 };
 
 // ---------------------------------------------------------------- escritorios
@@ -932,6 +955,11 @@ pub enum MensajeCliente {
     Hola {
         version: u32,
         pid: u32,
+        /// Es una ventana de la TUI (v12), no una orden de línea de órdenes
+        /// (`magi agentes`, `magi sesiones`...): solo a ella se entrega un
+        /// resumen de la vía libre guardado. Opcional: sin él, `false`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        interactiva: bool,
     },
     AbrirSesion {
         host_id: i64,
@@ -1198,8 +1226,8 @@ pub enum MensajeCliente {
         peticion_id: u64,
         peticion: u64,
     },
-    /// Aprueba o rechaza una petición de agente. El servidor recomprueba ficha,
-    /// permiso, nivel y que siga pendiente, y contesta `PeticionAgenteResuelta`.
+    /// Aprueba o rechaza una petición de agente. El servidor recomprueba la
+    /// clave, el modo y que siga pendiente, y contesta `PeticionAgenteResuelta`.
     /// `sudo` va en `Zeroizing` y solo si hace falta; nunca llega al agente.
     ResolverPeticionAgente {
         peticion_id: u64,
@@ -1213,6 +1241,14 @@ pub enum MensajeCliente {
         /// La deliberación MAGI, si la petición delibera.
         #[serde(default)]
         deliberacion: Option<DeliberacionLanzada>,
+        /// v12: el permiso de sudo de una vía libre vale «hasta que acabe la
+        /// ventana» (si no, «solo esta orden»). Solo con `sudo_libre`.
+        #[serde(default)]
+        sudo_hasta_fin: bool,
+        /// v12: el número (`AvisoArranque.n`) del aviso del arranque que la
+        /// persona tenía a la vista al aprobar; `None` si no había aviso.
+        #[serde(default)]
+        aviso_n: Option<u32>,
     },
     /// Pide lo que vio el agente en una petición terminada (en memoria, ya
     /// tapado). Contesta `SalidaAgente`.
@@ -1220,10 +1256,39 @@ pub enum MensajeCliente {
         peticion_id: u64,
         peticion: u64,
     },
-    /// El freno de emergencia: corta las peticiones pendientes y lo que corre.
-    /// Contesta `AgentesCortados`. Retirar los permisos es cosa del cliente.
+    /// El freno de emergencia: corta las peticiones pendientes y lo que corre
+    /// (y, desde la v12, las vías libres). Contesta `AgentesCortados`. Quitar los
+    /// modos es cosa del cliente.
     CortarAgentes {
         peticion_id: u64,
+    },
+    /// La ventana escribió MODOS_AGENTES (v12): el servidor relee los modos y
+    /// abre, cierra o rearma las vías libres. No tiene respuesta.
+    ModosCambiados,
+    /// Prepara la vía libre en esos hosts sin cambiar nada en ellos (v12).
+    /// Contesta `LibrePreparado` solo a esta ventana.
+    PrepararLibre {
+        peticion_id: u64,
+        hosts: Vec<i64>,
+    },
+    /// Acepta, con `Ctrl+K`, un host suspendido de una vía libre (v12).
+    /// Contesta `LibreAceptada`.
+    AceptarLibre {
+        peticion_id: u64,
+        host_id: i64,
+    },
+    /// Vuelve a comprobar un host «sin comprobar» de una vía libre acabada
+    /// (v12). Contesta con un `ResumenLibre` nuevo.
+    ReintentarComprobacion {
+        peticion_id: u64,
+        modo_id: i64,
+        host_id: i64,
+    },
+    /// Olvida el permiso y la contraseña de sudo de la vía libre de un host
+    /// (v12). Contesta `SudoLibreOlvidado`.
+    OlvidarSudoLibre {
+        peticion_id: u64,
+        host_id: i64,
     },
     /// Ejecuta una acción sobre un servicio, un timer, un contenedor o un
     /// proyecto. Contesta `AccionServicioHecha` con el mismo `peticion_id`.
@@ -1894,6 +1959,37 @@ pub enum MensajeServidor {
         peticion_id: u64,
         pendientes: u32,
         en_curso: u32,
+        /// Vías libres cortadas (v12).
+        #[serde(default)]
+        libres: u32,
+    },
+    /// Difusión de las conexiones de la puerta (v12), como lista completa en
+    /// cada cambio (T27). Va siempre detrás de la `Bienvenida`, aunque esté
+    /// vacía, en el mismo bloqueo.
+    AgentesConectados {
+        lista: Vec<InfoAgenteConectado>,
+    },
+    /// Resultado de `PrepararLibre` (v12), solo para la ventana que lo pidió.
+    LibrePreparado {
+        peticion_id: u64,
+        hosts: Vec<HostPreparado>,
+    },
+    /// Resultado de `AceptarLibre` (v12).
+    LibreAceptada {
+        peticion_id: u64,
+        host_id: i64,
+    },
+    /// Difusión de los hosts con vía libre (v12), como lista completa (T27).
+    LibreAgentes {
+        lista: Vec<InfoLibreHost>,
+    },
+    /// El resumen de una vía libre que acaba (v12): a las ventanas, o guardado
+    /// hasta que se conecte una. También responde a `ReintentarComprobacion`.
+    ResumenLibre(ResumenLibre),
+    /// Resultado de `OlvidarSudoLibre` (v12).
+    SudoLibreOlvidado {
+        peticion_id: u64,
+        host_id: i64,
     },
     Error {
         mensaje: String,
@@ -1938,6 +2034,12 @@ mod pruebas {
         ida_y_vuelta_cliente(MensajeCliente::Hola {
             version: 1,
             pid: 4321,
+            interactiva: false,
+        });
+        ida_y_vuelta_cliente(MensajeCliente::Hola {
+            version: VERSION_PROTOCOLO,
+            pid: 4321,
+            interactiva: true,
         });
         ida_y_vuelta_cliente(MensajeCliente::AbrirSesion {
             host_id: 7,
@@ -2310,8 +2412,8 @@ mod pruebas {
     }
 
     #[test]
-    fn la_version_del_protocolo_es_la_diez() {
-        assert_eq!(VERSION_PROTOCOLO, 11);
+    fn la_version_del_protocolo_es_la_doce() {
+        assert_eq!(VERSION_PROTOCOLO, 12);
     }
 
     /// Un servidor anterior a la v4 no manda su pid: se lee como ninguno.
@@ -2876,6 +2978,7 @@ mod pruebas {
         let linea = codificar(&MensajeCliente::Hola {
             version: 99,
             pid: 1,
+            interactiva: false,
         })
         .unwrap();
         match decodificar::<MensajeCliente>(&linea).unwrap() {
@@ -3421,13 +3524,18 @@ mod pruebas {
     /// Los `peticion_id` que genera el cliente para esperar una respuesta.
     const ESPERAS: u64 = 1 << 48;
 
-    /// v11 (Fase 18): los agentes estrenan el rango 2^50 y el protocolo 11.
+    /// v11 (Fase 18): los agentes estrenan el rango 2^50; v12 (Fase 18b), el
+    /// subrango de la vía libre, 2^50 + 2^47, por encima de los que reparte la
+    /// puerta a las peticiones.
     #[test]
-    fn los_agentes_estrenan_su_rango_y_la_version_11() {
+    fn los_agentes_estrenan_su_rango_y_la_version_12() {
         assert_eq!(RANGO_AGENTES, 1 << 50);
-        assert_eq!(VERSION_PROTOCOLO, 11);
+        assert_eq!(RANGO_LIBRE, (1 << 50) + (1 << 47));
+        assert_eq!(VERSION_PROTOCOLO, 12);
         const {
             assert!(RANGO_AGENTES > RANGO_TERMINAL);
+            assert!(RANGO_LIBRE > RANGO_AGENTES);
+            assert!(RANGO_LIBRE < 1 << 51);
         }
     }
 
@@ -3472,13 +3580,16 @@ mod pruebas {
             host_id: 7,
             host: "web-01".into(),
             herramienta: "ejecutar".into(),
-            nivel: "shell".into(),
+            modo: "con_aprobacion".into(),
             resumen: "systemctl restart nginx".into(),
             creada_epoca: 1_700_000_000,
             caduca_epoca: 1_700_000_600,
             delibera: true,
             sudo: NecesidadSudo::ConClave,
             estado: crate::agentes::protocolo::EstadoPeticion::Pendiente,
+            libre: false,
+            sudo_libre: false,
+            aviso_arranque: None,
         }
     }
 
@@ -3500,6 +3611,8 @@ mod pruebas {
                 forzada: false,
                 motivo: None,
             }),
+            sudo_hasta_fin: false,
+            aviso_n: None,
         });
         ida_y_vuelta_cliente(MensajeCliente::ResolverPeticionAgente {
             peticion_id: ESPERAS + 3,
@@ -3508,6 +3621,8 @@ mod pruebas {
             motivo: Some("usa reload".into()),
             sudo: None,
             deliberacion: None,
+            sudo_hasta_fin: false,
+            aviso_n: None,
         });
         ida_y_vuelta_cliente(MensajeCliente::PedirSalidaAgente {
             peticion_id: ESPERAS + 4,
@@ -3531,6 +3646,7 @@ mod pruebas {
                 estado: EstadoPeticion::Hecha,
                 duracion_ms: Some(120),
                 resumen: "3,1 KiB".into(),
+                libre: false,
             }],
         });
         ida_y_vuelta_servidor(MensajeServidor::DetallePeticion {
@@ -3543,7 +3659,7 @@ mod pruebas {
             resolucion: ResolucionAgente {
                 estado: EstadoPeticion::Denegada,
                 codigo: Some(CodigoError::SinPermiso),
-                mensaje: Some("el permiso se retiró".into()),
+                mensaje: Some("el modo se quitó".into()),
             },
         });
         ida_y_vuelta_servidor(MensajeServidor::SalidaAgente {
@@ -3557,6 +3673,169 @@ mod pruebas {
             peticion_id: ESPERAS + 5,
             pendientes: 2,
             en_curso: 1,
+            libres: 0,
         });
+    }
+
+    /// v12 (Fase 18b): los mensajes nuevos hacen ida y vuelta, y lo que manda un
+    /// cliente o un servidor de la v11 se sigue leyendo (los campos nuevos son
+    /// opcionales).
+    #[test]
+    fn los_mensajes_de_la_v12_hacen_ida_y_vuelta() {
+        ida_y_vuelta_cliente(MensajeCliente::ModosCambiados);
+        ida_y_vuelta_cliente(MensajeCliente::PrepararLibre {
+            peticion_id: RANGO_LIBRE + 1,
+            hosts: vec![7, 9],
+        });
+        ida_y_vuelta_cliente(MensajeCliente::AceptarLibre {
+            peticion_id: RANGO_LIBRE + 2,
+            host_id: 7,
+        });
+        ida_y_vuelta_cliente(MensajeCliente::ReintentarComprobacion {
+            peticion_id: RANGO_LIBRE + 3,
+            modo_id: 4,
+            host_id: 7,
+        });
+        ida_y_vuelta_cliente(MensajeCliente::OlvidarSudoLibre {
+            peticion_id: RANGO_LIBRE + 4,
+            host_id: 7,
+        });
+        ida_y_vuelta_cliente(MensajeCliente::ResolverPeticionAgente {
+            peticion_id: ESPERAS + 6,
+            peticion: RANGO_AGENTES + 1,
+            decision: DecisionAgente::Aprobar,
+            motivo: None,
+            sudo: Some(Secreto::nuevo("secreta")),
+            deliberacion: None,
+            sudo_hasta_fin: true,
+            aviso_n: None,
+        });
+        let mut info = info_peticion_de_prueba();
+        info.modo = "libre".into();
+        info.libre = true;
+        info.sudo_libre = true;
+        info.aviso_arranque = Some(AvisoArranque {
+            sin_foto_de_antes: true,
+            ..AvisoArranque::default()
+        });
+        ida_y_vuelta_servidor(MensajeServidor::PeticionesAgente { lista: vec![info] });
+        ida_y_vuelta_servidor(MensajeServidor::AgentesConectados {
+            lista: vec![InfoAgenteConectado {
+                puerta_id: 3,
+                nombre: "claude-code".into(),
+                cliente: crate::agentes::protocolo::ClientePuerta::Mcp,
+                pid: Some(4242),
+                desde_epoca: 1_700_000_000,
+                ultima_llamada_epoca: Some(1_700_000_100),
+                peticiones_vivas: 1,
+            }],
+        });
+        ida_y_vuelta_servidor(MensajeServidor::AgentesConectados { lista: vec![] });
+        ida_y_vuelta_servidor(MensajeServidor::LibrePreparado {
+            peticion_id: RANGO_LIBRE + 1,
+            hosts: vec![HostPreparado {
+                host_id: 7,
+                host: "web-01".into(),
+                clase: ClasePreparado::Rojo,
+                texto: "grupo docker: con vía libre puede ser root".into(),
+                alcanzable: true,
+                root: false,
+                bloqueo: Some(Bloqueo::Setpriv),
+                sudo_sin_clave: false,
+                grupos_root: vec!["docker".into()],
+                verificaciones: false,
+                foto_posible: true,
+                error: None,
+            }],
+        });
+        ida_y_vuelta_servidor(MensajeServidor::LibreAceptada {
+            peticion_id: RANGO_LIBRE + 2,
+            host_id: 7,
+        });
+        ida_y_vuelta_servidor(MensajeServidor::LibreAgentes {
+            lista: vec![InfoLibreHost {
+                modo_id: 4,
+                host_id: 7,
+                host: "web-01".into(),
+                hasta_epoca: 1_700_003_600,
+                estado: EstadoLibre::Abierta,
+                preparado: true,
+                aviso_fin: false,
+                bloqueo: Some(Bloqueo::Python3),
+                sudo: SudoLibre::Permitido,
+                avisos: vec![],
+                recuentos: RecuentosLibre::default(),
+                agentes: vec!["claude-code".into()],
+            }],
+        });
+        ida_y_vuelta_servidor(MensajeServidor::ResumenLibre(ResumenLibre {
+            modo_id: 4,
+            desde_epoca: 1_700_000_000,
+            hasta_epoca: 1_700_003_600,
+            motivo: MotivoFin::Cortado,
+            agentes: vec!["claude-code".into()],
+            hosts: vec![],
+            generado_epoca: 1_700_003_601,
+        }));
+        ida_y_vuelta_servidor(MensajeServidor::SudoLibreOlvidado {
+            peticion_id: RANGO_LIBRE + 4,
+            host_id: 7,
+        });
+        ida_y_vuelta_servidor(MensajeServidor::AgentesCortados {
+            peticion_id: ESPERAS + 5,
+            pendientes: 2,
+            en_curso: 1,
+            libres: 1,
+        });
+
+        // El resumen va plano, con su tipo, como los demás mensajes.
+        let linea = codificar(&MensajeServidor::ResumenLibre(ResumenLibre {
+            modo_id: 4,
+            desde_epoca: 1,
+            hasta_epoca: 2,
+            motivo: MotivoFin::Caducado,
+            agentes: vec![],
+            hosts: vec![],
+            generado_epoca: 3,
+        }))
+        .unwrap();
+        assert!(
+            linea.starts_with(r#"{"tipo":"ResumenLibre","modo_id":4,"#),
+            "{linea}"
+        );
+
+        // Lo de la v11, sin los campos nuevos, se sigue leyendo.
+        let linea = r#"{"tipo":"AgentesCortados","peticion_id":5,"pendientes":1,"en_curso":0}"#;
+        match decodificar::<MensajeServidor>(linea).unwrap() {
+            MensajeServidor::AgentesCortados { libres, .. } => assert_eq!(libres, 0),
+            otro => panic!("{otro:?}"),
+        }
+        let linea = r#"{"tipo":"ResolverPeticionAgente","peticion_id":5,"peticion":1125899906842625,"decision":"aprobar"}"#;
+        match decodificar::<MensajeCliente>(linea).unwrap() {
+            MensajeCliente::ResolverPeticionAgente { sudo_hasta_fin, .. } => {
+                assert!(!sudo_hasta_fin);
+            }
+            otro => panic!("{otro:?}"),
+        }
+        // Hola sin `interactiva` (el de la v11 y las órdenes de línea de
+        // órdenes): la forma JSON de siempre.
+        let linea = r#"{"tipo":"Hola","version":11,"pid":7}"#;
+        assert_eq!(
+            decodificar::<MensajeCliente>(linea).unwrap(),
+            MensajeCliente::Hola {
+                version: 11,
+                pid: 7,
+                interactiva: false,
+            }
+        );
+        assert_eq!(
+            codificar(&MensajeCliente::Hola {
+                version: 12,
+                pid: 7,
+                interactiva: false,
+            })
+            .unwrap(),
+            r#"{"tipo":"Hola","version":12,"pid":7}"#
+        );
     }
 }

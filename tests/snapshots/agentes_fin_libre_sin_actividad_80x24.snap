@@ -1,0 +1,27 @@
+---
+source: tests/redimensionado/vistas_r.rs
+---
+┌ MAGI · FLOTA ────────────────────────── 4 hosts · 1 escritorios · 0 nominal ─┐
+│  HOSTS                                                            ⇥ detalle  │
+│  ──────────────────────────────────────────────────────────────────────────  │
+│▸ ○ db-01           FRÍA                                                      │
+│  ○ demo-escritorio SIN SONDEO                                                │
+│  ○ web-01          FRÍA                                                      │
+│  ○ web-02          FRÍA                                                      │
+│┌ FIN DE LA VÍA LIBRE · claude ──────────────────────────────────────────────┐│
+││                                                                            ││
+││  se quitó · de 01/01 13:20 a 01/01 14:20                                   ││
+││  ▸ web-01  solo lectura                                                    ││
+││    db-01   nada                                                            ││
+││                                                                            ││
+││  ↑↓ elegir   esc cerrar                                                    ││
+││                                                                            ││
+│└────────────────────────────────────────────────────────────────────────────┘│
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
+ ↵ ssh  r sondear  ⇥ detalle  R todos  a auto  e editar  / filtrar  ? más

@@ -1,0 +1,63 @@
+---
+source: tests/redimensionado/vistas_r.rs
+---
+┌ MAGI · AGENTES ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
+│ PETICIONES · 0 ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────│
+│  sin peticiones                                                                                                                                                                                      │
+│ MODOS · 3 ───────────────────────────────────────────────────────────────────────────────────────────────────────│ CONECTADOS · 0 ─────────────────────────────────────────────── clave magi_ag_EJEM │
+│▸● libre          etiqueta staging                                                                     4 h        │  ningún agente conectado: c configura uno                                         │
+│ ● con aprobación web-01                                                                               01/01 18:00│                                                                                   │
+│ ● mirar          grupo produccion                                                                     02/01 10:00│                                                                                   │
+│ ○ mirar          todos los hosts                                                                      caducado   │                                                                                   │
+│ ACTIVIDAD · 0 ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────│
+│  sin actividad: lo que hagan los agentes sale aquí                                                                                                                                                   │
+│                                                                                                                                                                                                      │
+│                                                                                                                                                                                                      │
+│                                                                                                                                                                                                      │
+│                                                              ┌ MODO PARA AGENTES ─────────────────────────────────────────────────────┐                                                              │
+│                                                              │                                                                        │                                                              │
+│                                                              │  Modo      ( ) mirar   ( ) con aprobación   (•) libre                  │                                                              │
+│                                                              │  Destinos  [ buscar host, grupo o etiqueta ]  1 marcado                │                                                              │
+│                                                              │            [ ] app-01            host                                  │                                                              │
+│                                                              │            [ ] app-02            host                                  │                                                              │
+│                                                              │            [ ] db-01             host                                  │                                                              │
+│                                                              │            [ ] db-02             host                                  │                                                              │
+│                                                              │            [ ] web-01            host                                  │                                                              │
+│                                                              │            1/9 (↑↓)                                                    │                                                              │
+│                                                              │  Duración  ( ) 15 min  (•) 1 h  ( ) 4 h                                │                                                              │
+│                                                              │                                                                        │                                                              │
+│                                                              │  Nada pide permiso salvo sudo, una vez por host. El agente puede       │                                                              │
+│                                                              │  hacer todo lo que puede tu usuario en estos hosts, y lo que cambie    │                                                              │
+│                                                              │  puede durar. Al acabar verás qué hizo y si cambió algo.               │                                                              │
+│                                                              │                                                                        │                                                              │
+│                                                              │  PREPARADO · 6 hosts · 3 marcados                                      │                                                              │
+│                                                              │  Un host en rojo sin marcar queda suspendido («con aprobación») hasta  │                                                              │
+│                                                              │  que lo aceptes (a en MODOS).                                          │                                                              │
+│                                                              │  ▸ [ ] ⚠ app-01  grupo docker: con vía libre puede ser root            │                                                              │
+│                                                              │    [x] ⚠ app-02                                                        │                                                              │
+│                                                              │    sin bloqueo de sudo, pero sudo pide contraseña y el agente no la    │                                                              │
+│                                                              │    tiene                                                               │                                                              │
+│                                                              │    [ ] ⚠ db-01                                                         │                                                              │
+│                                                              │    sudo bloqueado (python3), pero con sudo sin contraseña, la vía      │                                                              │
+│                                                              │    libre puede ser root                                                │                                                              │
+│                                                              │        ✕ db-02   verificaciones previas: queda con aprobación          │                                                              │
+│                                                              │    [x] ✓ web-01  sudo bloqueado (setpriv) · sudo pide contraseña       │                                                              │
+│                                                              │    [x] · web-05  no responde: se prepara en su primera acción          │                                                              │
+│                                                              │                                                                        │                                                              │
+│                                                              │  Ctrl+K abrir la vía libre   espacio marcar   ⇥ campo                  │                                                              │
+│                                                              │  ↵ preparar otra vez   esc cancelar                                    │                                                              │
+│                                                              │                                                                        │                                                              │
+│                                                              └────────────────────────────────────────────────────────────────────────┘                                                              │
+│                                                                                                                                                                                                      │
+│                                                                                                                                                                                                      │
+│                                                                                                                                                                                                      │
+│                                                                                                                                                                                                      │
+│                                                                                                                                                                                                      │
+│                                                                                                                                                                                                      │
+│                                                                                                                                                                                                      │
+│                                                                                                                                                                                                      │
+│                                                                                                                                                                                                      │
+│                                                                                                                                                                                                      │
+│                                                                                                                                                                                                      │
+└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+ ↵ revisar  m modo  c configurar  X cortar  / filtrar  ↓↑ mover  q volver  ? ayuda

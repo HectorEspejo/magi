@@ -1,0 +1,27 @@
+---
+source: tests/redimensionado/vistas_r.rs
+---
+┌ MAGI · FLOTA ────────────────────────── 4 hosts · 1 escritorios · 0 nominal ─┐
+│  HOSTS                                                            ⇥ detalle  │
+│  ──────────────────────────────────────────────────────────────────────────  │
+│▸ ○ db-01           FRÍA                                                      │
+│  ○ demo-escritorio SIN SONDEO                                                │
+│  ○ web-01          FRÍA                                                      │
+│  ○ web-02          FRÍA                                                      │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
+ LIBRE · web-01, db-01 · quedan 42 min  ↵ ssh  r sondear  ? más       LIBRE 42m

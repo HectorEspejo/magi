@@ -57,6 +57,10 @@ pub struct ClienteRemoto {
     pub id: u32,
     pub version: u32,
     pub pid: u32,
+    /// Es una ventana de la TUI (`Hola.interactiva`, v12), no una orden de línea
+    /// de órdenes: solo a ella se le entregan los resúmenes de la vía libre
+    /// guardados.
+    pub interactiva: bool,
     /// Sesiones a las que está adjunto y el tamaño que reportó para cada una.
     pub adjunto_a: HashMap<u32, Tamano>,
     /// Cola hacia la tarea que escribe en su socket.
@@ -70,6 +74,7 @@ impl ClienteRemoto {
         id: u32,
         version: u32,
         pid: u32,
+        interactiva: bool,
         tx: mpsc::UnboundedSender<MensajeServidor>,
         pendientes: Pendientes,
     ) -> Self {
@@ -77,6 +82,7 @@ impl ClienteRemoto {
             id,
             version,
             pid,
+            interactiva,
             adjunto_a: HashMap::new(),
             tx,
             pendientes,

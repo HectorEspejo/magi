@@ -391,9 +391,12 @@ async fn saludar(
     let pid_par = servidor::pid_del_par(&stream);
     let (lectura, escritura) = stream.into_split();
     let mut salida = FramedWrite::new(escritura, crate::protocolo::codec());
+    // La TUI es la única ventana interactiva (v12): solo a ella se le entrega
+    // un resumen de la vía libre guardado.
     let saludo = MensajeCliente::Hola {
         version: VERSION_PROTOCOLO,
         pid: std::process::id(),
+        interactiva: true,
     };
     let linea =
         codificar(&saludo).map_err(|error| FalloConexion::Inaccesible(error.to_string()))?;

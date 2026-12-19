@@ -1,0 +1,27 @@
+---
+source: tests/redimensionado/vistas_r.rs
+---
+┌ MAGI · AGENTES ──────────────────────────────────────────────────────────────┐
+│ PETICIONES · 0 ──────────────────────────────────────────────────────────────│
+│  sin peticiones                                                              │
+│ MODOS · 3 ──────────────────────────────────│ CONECTADOS · 0 ── magi_ag_EJEM │
+│▸● l┌ ACEPTAR LA VÍA LIBRE ──────────────────────────────────────────────┐    │
+│ ● c│                                                                    │    │
+│  ▸ │  Host      app-01                                                  │    │
+│    │  Vía libre etiqueta staging                                        │    │
+│    │                                                                    │    │
+│    │  Está suspendida («con aprobación») porque:                        │    │
+│ ACT│  ⚠ grupo docker: con vía libre puede ser root                      │────│
+│  si│                                                                    │    │
+│    │  Si la aceptas, el agente puede hacer en app-01 todo lo que puede  │    │
+│    │  tu usuario sin pedir permiso (salvo sudo, que va por MAGI) hasta  │    │
+│    │  que acabe la vía libre.                                           │    │
+│    │                                                                    │    │
+│    │  Ctrl+K aceptar   ↑↓ desplazar   esc cerrar                        │    │
+│    │                                                                    │    │
+│    └────────────────────────────────────────────────────────────────────┘    │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
+ m modo  r renovar  x quitar  a aceptar  s olvidar sudo  ? más       LIBRE 240m

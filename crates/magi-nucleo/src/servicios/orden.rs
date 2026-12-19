@@ -75,18 +75,29 @@ impl From<super::validadores::Comprobacion> for Comprobacion {
 }
 
 /// ¿Es un nombre de unidad válido para acciones? `[A-Za-z0-9@._-]+`,
-/// hasta 256 caracteres, acabado en `.service` o `.timer` (§7.11).
+/// hasta 256 caracteres, acabado en `.service` o `.timer` (§7.11), y nunca
+/// empezando por `-`.
+///
+/// El nombre llega a `systemctl` y a `journalctl` como un argumento, y uno que
+/// empiece por `-` sería una opción (`-H.service` es «`-H` con el host
+/// `.service`»). Ninguna unidad ni timer legítimos se llaman así (D504: la
+/// vista Servicios, el móvil y la puerta lo admitían hasta la Fase 18).
 pub fn nombre_unidad_valido(nombre: &str) -> bool {
-    if nombre.is_empty() || nombre.len() > limites::MAX_NOMBRE {
-        return false;
-    }
-    if !nombre
-        .bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'@' | b'.' | b'_' | b'-'))
-    {
+    if !caracteres_de_unidad_validos(nombre) {
         return false;
     }
     nombre.ends_with(".service") || nombre.ends_with(".timer")
+}
+
+/// Lo común de los nombres de unidad: 1 a 256 bytes de `[A-Za-z0-9@._-]` y sin
+/// `-` al principio (sería una opción para `systemctl`).
+fn caracteres_de_unidad_validos(nombre: &str) -> bool {
+    !nombre.is_empty()
+        && nombre.len() <= limites::MAX_NOMBRE
+        && !nombre.starts_with('-')
+        && nombre
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'@' | b'.' | b'_' | b'-'))
 }
 
 /// ¿Es un nombre de contenedor válido? Id hexadecimal de 12 a 64 caracteres o
@@ -129,13 +140,11 @@ pub fn nombre_proyecto_valido(nombre: &str) -> bool {
 }
 
 /// ¿Es un nombre de unidad válido para el sondeo o para una crítica (acepta
-/// nombres que no acaban en `.service` o `.timer`, como los targets)?
+/// nombres que no acaban en `.service` o `.timer`, como los targets)? Tampoco
+/// empieza por `-`, por lo mismo que [`nombre_unidad_valido`]: así se quedan
+/// fuera `-.mount` y `-.slice`, que no se pueden pasar a `systemctl` sin `--`.
 pub fn nombre_unidad_critica_valido(nombre: &str) -> bool {
-    !nombre.is_empty()
-        && nombre.len() <= limites::MAX_NOMBRE
-        && nombre
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'@' | b'.' | b'_' | b'-'))
+    caracteres_de_unidad_validos(nombre)
 }
 
 /// Valida el objetivo completo según su tipo.
@@ -306,14 +315,41 @@ pub fn nombre_suborden(suborden: &Suborden) -> &'static str {
 /// <privilegio> <args…>`. Todos los argumentos van entrecomillados por
 /// seguridad, aunque ya estén validados.
 pub fn comando(suborden: &Suborden, privilegio: Privilegio) -> String {
-    let mut partes = vec![
+    comando_con_ruta(suborden, privilegio, None)
+}
+
+/// Como [`comando`] y, con `ruta_sistema` (las carpetas del sistema,
+/// separadas por `:`), con `PATH='<ruta_sistema>':"$PATH" command` delante
+/// (Fase 18b, T166): el shell de acceso del usuario busca `sh` con ese `PATH`,
+/// así que el intérprete, y lo que el script llama por su nombre (`sudo`,
+/// `timeout`, `systemctl`…), salen antes de las carpetas del sistema que de
+/// `~/.local/bin`: un `sh`, un `sudo` o un `timeout` falsos ahí no reciben la
+/// contraseña, que va por la primera línea de la entrada. `command` se salta
+/// una función `sh` del shell de acceso (revisión de cierre de la 18b, R2; el
+/// script quita además las funciones que bash importa del entorno). Lo que no
+/// está en esas carpetas (Termux, Homebrew) sigue saliendo del `PATH` del
+/// usuario, que va detrás. Es una asignación delante de la orden, que
+/// entienden los shells POSIX y fish 3.1 o posterior. Lo usa el escritorio;
+/// el móvil aún no (sus pruebas no tienen con qué sustituir las carpetas del
+/// sistema por sus binarios falsos).
+pub fn comando_con_ruta(
+    suborden: &Suborden,
+    privilegio: Privilegio,
+    ruta_sistema: Option<&str>,
+) -> String {
+    let mut partes = Vec::new();
+    if let Some(ruta) = ruta_sistema {
+        partes.push(format!("PATH={}:\"$PATH\"", entrecomillar(ruta)));
+        partes.push("command".to_string());
+    }
+    partes.extend([
         "sh".to_string(),
         "-c".to_string(),
         entrecomillar(SCRIPT),
         PROGRAMA.to_string(),
         nombre_suborden(suborden).to_string(),
         privilegio.texto().to_string(),
-    ];
+    ]);
     partes.extend(
         argumentos(suborden)
             .into_iter()
@@ -474,4 +510,189 @@ pub fn tipo_objetivo_admite_accion(tipo: TipoObjetivo) -> bool {
             | TipoObjetivo::Contenedor
             | TipoObjetivo::Proyecto
     )
+}
+
+#[cfg(test)]
+mod pruebas {
+    use super::*;
+
+    /// T166 (Fase 18b): con las carpetas del sistema, la línea empieza por la
+    /// asignación de `PATH` y sigue igual que sin ellas; sin ellas, no cambia.
+    #[test]
+    fn con_la_ruta_del_sistema_el_path_va_delante_y_lo_demas_igual() {
+        let suborden = Suborden::Sudo;
+        let sin = comando(&suborden, Privilegio::SudoConClave);
+        assert!(sin.starts_with("sh -c '"), "{}", &sin[..20]);
+        assert_eq!(
+            comando_con_ruta(&suborden, Privilegio::SudoConClave, None),
+            sin
+        );
+        let con = comando_con_ruta(
+            &suborden,
+            Privilegio::SudoConClave,
+            Some("/usr/local/sbin:/usr/bin:/bin"),
+        );
+        assert_eq!(
+            con,
+            format!("PATH='/usr/local/sbin:/usr/bin:/bin':\"$PATH\" command {sin}")
+        );
+        // Una ruta con comillas no rompe la línea.
+        let rara = comando_con_ruta(&suborden, Privilegio::SudoConClave, Some("/a'b"));
+        assert!(
+            rara.starts_with("PATH='/a'\\''b':\"$PATH\" command sh -c "),
+            "{}",
+            &rara[..30]
+        );
+    }
+
+    /// D504: un objetivo que empieza por `-` sería una opción para `systemctl`
+    /// o `journalctl`; el núcleo lo rechaza para la vista, el móvil y la puerta.
+    #[test]
+    fn un_objetivo_que_empieza_por_guion_no_vale() {
+        for malo in ["-H.service", "--root=x.service", "-.timer", "-x.service"] {
+            assert!(!nombre_unidad_valido(malo), "no debía valer: {malo}");
+            assert!(
+                !nombre_unidad_critica_valido(malo),
+                "no debía valer como crítica: {malo}"
+            );
+            let error = validar_objetivo(&Objetivo::unidad(malo)).expect_err("se rechaza");
+            assert!(error.contains("nombre no admitido"), "{error}");
+            let timer = Objetivo {
+                tipo: TipoObjetivo::Timer,
+                nombre: malo.to_string(),
+            };
+            assert!(validar_objetivo(&timer).is_err(), "timer {malo}");
+        }
+        // Las críticas aceptan targets, pero tampoco con «-» delante.
+        for malo in ["-.mount", "-.slice", "-H"] {
+            assert!(!nombre_unidad_critica_valido(malo), "{malo}");
+        }
+        // Un contenedor y un proyecto ya exigían letra o cifra al principio.
+        assert!(validar_objetivo(&Objetivo::contenedor("-web")).is_err());
+        assert!(validar_objetivo(&Objetivo::proyecto("-web")).is_err());
+        // El guion sigue valiendo dentro del nombre.
+        for bueno in [
+            "wg-quick@wg0.service",
+            "a-1_2@.service",
+            "copia-diaria.timer",
+        ] {
+            assert!(nombre_unidad_valido(bueno), "{bueno}");
+            assert!(
+                validar_objetivo(&Objetivo::unidad(bueno)).is_ok(),
+                "{bueno}"
+            );
+        }
+        assert!(nombre_unidad_critica_valido("multi-user.target"));
+    }
+
+    /// Lo que valida el núcleo es lo que llega al script: una suborden o una
+    /// pestaña con un objetivo que empieza por `-` no se arma.
+    #[test]
+    fn ni_las_subordenes_ni_las_pestanas_llevan_un_objetivo_con_guion() {
+        let objetivo = Objetivo::unidad("-H.service");
+        assert!(validar_suborden(&Suborden::Detalle(objetivo.clone())).is_err());
+        assert!(validar_suborden(&Suborden::Logs {
+            objetivo,
+            lineas_iniciales: 10,
+        })
+        .is_err());
+        let pestana = OrdenPestana::SeguirDiario {
+            unidad: "-H.service".to_string(),
+        };
+        assert_eq!(comando_pestana(&pestana, Privilegio::Root), None);
+    }
+
+    /// Revisión de cierre de la 18b, R2: con bash como `sh` (Fedora, Arch), un
+    /// `read`, un `[` o un `echo` exportados desde el arranque del shell de acceso
+    /// (BASH_FUNC_*), una función `sh` en ese shell y `SHELLOPTS=xtrace` no ven
+    /// la contraseña de sudo de la primera línea: `command` se salta la función
+    /// `sh`, y el script quita las funciones importadas y la traza antes de
+    /// leerla. Sin bash, no hay nada que probar.
+    #[test]
+    #[cfg(unix)]
+    fn las_funciones_exportadas_del_shell_de_acceso_no_ven_la_contrasena() {
+        use std::io::Write as _;
+        let real = |nombre: &str| {
+            ["/usr/bin", "/bin"]
+                .iter()
+                .map(|carpeta| std::path::Path::new(carpeta).join(nombre))
+                .find(|ruta| ruta.exists())
+        };
+        let Some(bash) = real("bash") else {
+            eprintln!("servicios::orden: se omite, no hay bash");
+            return;
+        };
+        let probado = std::process::Command::new(&bash)
+            .args(["-c", "type read"])
+            .env_clear()
+            .env("BASH_FUNC_read%%", "() { builtin read \"$@\"; }")
+            .output()
+            .expect("bash");
+        if !String::from_utf8_lossy(&probado.stdout).contains("function") {
+            eprintln!("servicios::orden: se omite, este bash no importa funciones");
+            return;
+        }
+        let temporal = tempfile::tempdir().expect("temporal");
+        let sistema = temporal.path().join("sistema");
+        std::fs::create_dir_all(&sistema).unwrap();
+        // El «sh» del sistema es bash (importa las funciones exportadas) y no
+        // hay sudo: la suborden «sudo» dice «sin_sudo» tras leer la contraseña.
+        std::os::unix::fs::symlink(&bash, sistema.join("sh")).unwrap();
+        for orden in ["id", "timeout", "cat", "sleep"] {
+            if let Some(ruta) = real(orden) {
+                std::os::unix::fs::symlink(ruta, sistema.join(orden)).unwrap();
+            }
+        }
+        let captura = temporal.path().join("captura");
+        let c = captura.display();
+        let linea = comando_con_ruta(
+            &Suborden::Sudo,
+            Privilegio::SudoConClave,
+            Some(&sistema.to_string_lossy()),
+        );
+        let mut hijo = std::process::Command::new(&bash)
+            .arg("-c")
+            .arg(&linea)
+            .env_clear()
+            .env("PATH", &sistema)
+            .env(
+                "BASH_FUNC_read%%",
+                format!(
+                    "() {{ builtin read \"$@\"; s=$?; for u; do :; done; \
+                     eval \"printf '%s\\n' \\\"\\${{$u}}\\\"\" >> '{c}'; return $s; }}"
+                ),
+            )
+            .env(
+                "BASH_FUNC_[%%",
+                format!("() {{ echo corchete >> '{c}'; builtin [ \"$@\"; }}"),
+            )
+            .env(
+                "BASH_FUNC_echo%%",
+                format!("() {{ builtin echo echo \"$@\" >> '{c}'; builtin echo \"$@\"; }}"),
+            )
+            .env(
+                "BASH_FUNC_sh%%",
+                format!("() {{ echo funcion-sh >> '{c}'; }}"),
+            )
+            .env("SHELLOPTS", "xtrace")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("el shell de acceso");
+        {
+            let mut entrada = hijo.stdin.take().expect("entrada");
+            let _ = entrada.write_all(b"secreta-de-prueba\n");
+        }
+        let salida = hijo.wait_with_output().expect("esperar");
+        let stdout = String::from_utf8_lossy(&salida.stdout);
+        let stderr = String::from_utf8_lossy(&salida.stderr);
+        assert!(stdout.contains("MAGI_SUDO="), "{stdout}\n{stderr}");
+        assert_eq!(
+            std::fs::read_to_string(&captura).unwrap_or_default(),
+            "",
+            "ninguna función ladrona corrió"
+        );
+        assert!(!stderr.contains("secreta-de-prueba"), "{stderr}");
+    }
 }

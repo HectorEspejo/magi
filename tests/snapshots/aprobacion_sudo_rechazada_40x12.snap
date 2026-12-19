@@ -3,13 +3,13 @@ source: tests/redimensionado/arnes.rs
 ---
 ┌ MAGI · FLOTA ── 0 hosts · 0 nominal ─┐
 │┌ APROBAR · claude · ejecutar ───────┐│
-││ web-01 · shell · sudo sí · 60 s    ││
+││ web-01 · con aprobación · sudo sí  ││
+││ · 60 s                             ││
 ││   sudo -- systemctl restart nginx  ││
-││                                    ││
 ││ Clave sudo [ ┃ ]                   ││
 ││ contraseña rechazada (intento 1 de ││
 ││ 3)                                 ││
 ││ Ctrl+K aprobar   x rechazar        ││
-││ ↑↓ mover   ↵ comprobar   Esc luego ││
+││ ↑↓ mover   Tab salir   Esc luego   ││
 └└────────────────────────────────────┘┘
- ↵ ssh  r sondear  ⇥ detalle  ? más
+ ✕ claude en web-01: la contraseña de s…

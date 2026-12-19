@@ -1,31 +1,28 @@
-//! Pruebas de la ficha de host de la Fase 18: la casilla «Nunca para agentes» y
-//! el bloque AGENTES, sin hilos, red ni servidor (`App::de_prueba` y el bucle
-//! real sobre un `TestBackend`).
+//! Pruebas de la ficha de host de la Fase 18 (con los modos de la 18b): la
+//! casilla «Nunca para agentes» y el bloque AGENTES, sin hilos, red ni servidor
+//! (`App::de_prueba` y el bucle real sobre un `TestBackend`).
 //!
 //! Cubren que la casilla pone y quita `sin-agentes` en las etiquetas (y que lo
 //! escrito a mano la mueve), que se guarda con el guardado de siempre de la
 //! ficha (sube la versión y no añade nada más que la etiqueta), que con ella el
-//! servidor deja de ver el host, el bloque de permisos por host, grupo y
-//! etiqueta contra el formulario sin guardar, caducados, retirados, hosts que no
-//! son `ssh`, almacén ilegible, ficha nueva, el foco a la vista a todos los
-//! tamaños, que nada secreto llega a la pantalla y, aparte, que el diálogo de
-//! nuevo agente sigue copiando la configuración con la clave.
+//! servidor deja de ver el host, el bloque de modos (modo, por qué destino y
+//! cuánto queda) por host, grupo, etiqueta y «todos» contra el formulario sin
+//! guardar, caducados, quitados, hosts que no son `ssh`, almacén ilegible, ficha
+//! nueva, el foco a la vista a todos los tamaños y que nada secreto llega a la
+//! pantalla.
 //!
 //! Las pruebas de pintado corren con `TZ=UTC`.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::backend::TestBackend;
 use ratatui::Terminal;
-use zeroize::Zeroizing;
 
-use magi::agentes::claves::{self, ClaveGenerada};
-use magi::agentes::config_claude;
-use magi::agentes::permisos;
+use magi::agentes::claves;
+use magi::agentes::modos::{self, CondicionesHost};
 use magi::agentes::protocolo::CodigoError;
-use magi::almacen::agentes::{DestinoPermiso, NivelAgente};
+use magi::almacen::agentes::{DestinoModo, ModoAgente};
 use magi::app::{App, CampoFicha, Evento, Ficha, ORDEN_CAMPOS};
 use magi::config::{Config, Rutas};
 use magi::escritorio::TipoHost;
@@ -78,24 +75,9 @@ struct Sembrado {
 struct Prueba {
     app: App,
     terminal: Terminal<TestBackend>,
-    _enviados: tokio::sync::mpsc::UnboundedReceiver<MensajeCliente>,
+    enviados: tokio::sync::mpsc::UnboundedReceiver<MensajeCliente>,
     sembrado: Sembrado,
     _entorno: Entorno,
-}
-
-/// Una clave de ejemplo (sin ningún valor real) que cambia en cada llamada,
-/// construida por concatenación: nada que parezca un secreto literal.
-fn generar_de_prueba() -> Result<ClaveGenerada, String> {
-    static CONTADOR: AtomicUsize = AtomicUsize::new(1);
-    let n = CONTADOR.fetch_add(1, Ordering::Relaxed);
-    let clave = ["magi_ag_", "EJEMPLO", &format!("{n:036}")].concat();
-    let hash = claves::hash_de(&clave);
-    let prefijo: String = clave.chars().take(12).collect();
-    Ok(ClaveGenerada {
-        clave: Zeroizing::new(clave),
-        hash,
-        prefijo,
-    })
 }
 
 impl Prueba {
@@ -148,13 +130,12 @@ impl Prueba {
             almacen,
         )
         .expect("app de prueba");
-        app.agentes.generador = generar_de_prueba;
         let mut terminal = Terminal::new(TestBackend::new(cols, filas)).expect("terminal");
         app.iniciar_pintado(&mut terminal).expect("pintado");
         Self {
             app,
             terminal,
-            _enviados: enviados,
+            enviados,
             sembrado,
             _entorno: entorno,
         }
@@ -184,6 +165,15 @@ impl Prueba {
 
     fn guardar(&mut self) {
         self.tecla_con(KeyCode::Char('s'), KeyModifiers::CONTROL);
+    }
+
+    /// Cuántos `ModosCambiados` se mandaron al servidor desde la última vez.
+    fn modos_cambiados(&mut self) -> usize {
+        let mut cuantos = 0;
+        while let Ok(mensaje) = self.enviados.try_recv() {
+            cuantos += usize::from(matches!(mensaje, MensajeCliente::ModosCambiados));
+        }
+        cuantos
     }
 
     fn redimensionar(&mut self, cols: u16, filas: u16) {
@@ -259,28 +249,12 @@ impl Prueba {
         panic!("no se llega a {campo:?} con Tab");
     }
 
-    /// Crea una ficha de agente como lo haría `n` y devuelve su id.
-    fn sembrar_agente(&self, nombre: &str) -> i64 {
-        let clave = generar_de_prueba().unwrap();
+    /// Da un modo por `horas` desde ahora y devuelve su id.
+    fn dar(&self, modo: ModoAgente, destinos: &[DestinoModo], horas: u32) -> i64 {
         self.app
             .almacen
-            .crear_agente(nombre, "", &clave.hash, &clave.prefijo)
-            .expect("agente de prueba")
-    }
-
-    /// Da un permiso por `horas` desde ahora y devuelve su id.
-    fn dar(
-        &self,
-        agente: i64,
-        nivel: NivelAgente,
-        sensibles: bool,
-        destinos: &[DestinoPermiso],
-        horas: u32,
-    ) -> i64 {
-        self.app
-            .almacen
-            .dar_permiso_agente(agente, nivel, sensibles, destinos, horas)
-            .expect("permiso de prueba")
+            .dar_modo_agentes(modo, destinos, horas * 60)
+            .expect("modo de prueba")
     }
 
     /// Versión y vector de sincronización del host, tal como están en `magi.db`.
@@ -338,13 +312,16 @@ impl Prueba {
 
 /// Lo que dice el servidor de un host con lo que hay en el almacén, con la
 /// misma función que usa la puerta.
-fn cobertura_del_servidor(prueba: &Prueba, agente: i64, nombre: &str) -> Result<(), CodigoError> {
+fn cobertura_del_servidor(prueba: &Prueba, nombre: &str) -> Result<(), CodigoError> {
     let hosts = prueba.app.almacen.listar_hosts().unwrap();
-    let permisos = prueba.app.almacen.listar_permisos_agente(agente).unwrap();
-    permisos::cobertura_en_host(&permisos, &hosts, nombre, &fecha_ahora()).map(|_| ())
+    let modos = prueba.app.almacen.listar_modos_agentes().unwrap();
+    modos::cobertura_en_host(&modos, &hosts, nombre, &fecha_ahora(), |_| {
+        CondicionesHost::default()
+    })
+    .map(|_| ())
 }
 
-/// «quedan 5 h»: con un permiso de 5 h recién dado cuenta «5 h» y, si la
+/// «quedan 5 h»: con un modo de 5 h recién dado cuenta «5 h» y, si la
 /// prueba tarda más de un minuto, «4 h 59 min».
 fn dice_cinco_horas(linea: &str) -> bool {
     linea.contains("quedan 5 h") || linea.contains("quedan 4 h 59 min")
@@ -443,10 +420,11 @@ fn guardar_persiste_la_etiqueta_sube_la_version_y_no_cambia_nada_mas() {
     let id = prueba.sembrado.web01;
     let antes = prueba.app.almacen.obtener_host(id).unwrap();
     let (version_antes, vector_antes) = prueba.version(id);
+    prueba.dar(ModoAgente::Mirar, &[DestinoModo::Todos], 8);
     let agentes_antes = (
-        prueba.contar("AGENTES"),
-        prueba.contar("PERMISOS_AGENTE"),
-        prueba.contar("PERMISO_DESTINOS"),
+        prueba.contar("CLAVE_AGENTES"),
+        prueba.contar("MODOS_AGENTES"),
+        prueba.contar("MODO_DESTINOS"),
     );
     // `sin-agentes` ya existe en la tabla (la lleva web-02).
     let etiquetas_antes = prueba.etiquetas_existentes();
@@ -484,9 +462,9 @@ fn guardar_persiste_la_etiqueta_sube_la_version_y_no_cambia_nada_mas() {
     assert_eq!(prueba.etiquetas_existentes(), etiquetas_antes);
     assert_eq!(
         (
-            prueba.contar("AGENTES"),
-            prueba.contar("PERMISOS_AGENTE"),
-            prueba.contar("PERMISO_DESTINOS"),
+            prueba.contar("CLAVE_AGENTES"),
+            prueba.contar("MODOS_AGENTES"),
+            prueba.contar("MODO_DESTINOS"),
         ),
         agentes_antes
     );
@@ -524,97 +502,117 @@ fn guardar_sin_tocar_la_casilla_no_sube_la_version() {
     );
 }
 
+/// Regresión (revisión del Sprint 1, interfaz[6]): guardar la ficha con
+/// «Nunca para agentes», otras etiquetas u otro grupo cambia a qué hosts llega
+/// un modo, y el servidor no se enteraba hasta su relectura (30 s). Ahora la
+/// ventana le manda `ModosCambiados` al guardar; si lo guardado no cambia la
+/// cobertura, no.
+#[test]
+fn guardar_la_ficha_con_otra_cobertura_avisa_al_servidor() {
+    let mut prueba = Prueba::nueva();
+    prueba.modos_cambiados();
+    // La casilla.
+    prueba.editar("web-01");
+    prueba.ir_a(CampoFicha::SinAgentes);
+    prueba.tecla(KeyCode::Char(' '));
+    prueba.guardar();
+    assert_eq!(prueba.app.vista, Vista::Hosts, "{}", prueba.texto());
+    assert_eq!(prueba.modos_cambiados(), 1);
+    // Guardar sin cambiar nada de lo que cubre un modo.
+    prueba.editar("web-01");
+    prueba.ir_a(CampoFicha::SinAgentes);
+    prueba.tecla(KeyCode::Tab);
+    prueba.guardar();
+    assert_eq!(prueba.app.vista, Vista::Hosts, "{}", prueba.texto());
+    assert_eq!(prueba.modos_cambiados(), 0);
+    // Una etiqueta más, escrita a mano.
+    prueba.editar("db-01");
+    prueba.ir_a(CampoFicha::Etiquetas);
+    prueba.escribir("web");
+    prueba.guardar();
+    assert_eq!(prueba.app.vista, Vista::Hosts, "{}", prueba.texto());
+    assert_eq!(prueba.etiquetas_en_bd(prueba.sembrado.db01), ["web"]);
+    assert_eq!(prueba.modos_cambiados(), 1);
+}
+
 #[test]
 fn con_la_casilla_guardada_el_servidor_deja_de_ver_el_host_y_al_quitarla_vuelve() {
     let mut prueba = Prueba::nueva();
-    let claude = prueba.sembrar_agente("claude");
+    // Por host y por «todos»: `sin-agentes` gana a los dos.
     prueba.dar(
-        claude,
-        NivelAgente::Operar,
-        false,
-        &[DestinoPermiso::Host(prueba.sembrado.web01)],
+        ModoAgente::ConAprobacion,
+        &[DestinoModo::Host(prueba.sembrado.web01)],
         8,
     );
+    prueba.dar(ModoAgente::Mirar, &[DestinoModo::Todos], 8);
     // Antes: lo ve (con la lógica del servidor).
-    assert_eq!(cobertura_del_servidor(&prueba, claude, "web-01"), Ok(()));
+    assert_eq!(cobertura_del_servidor(&prueba, "web-01"), Ok(()));
     prueba.editar("web-01");
     prueba.ir_a(CampoFicha::SinAgentes);
     prueba.tecla(KeyCode::Char(' '));
     prueba.guardar();
     assert_eq!(
-        cobertura_del_servidor(&prueba, claude, "web-01"),
+        cobertura_del_servidor(&prueba, "web-01"),
         Err(CodigoError::HostNoDisponible),
         "con `sin-agentes` el host no existe para el agente"
     );
-    // Al quitarla vuelve, y el permiso nunca se tocó.
+    // Al quitarla vuelve, y los modos nunca se tocaron.
     prueba.editar("web-01");
     prueba.ir_a(CampoFicha::SinAgentes);
     prueba.tecla(KeyCode::Char(' '));
     prueba.guardar();
-    assert_eq!(cobertura_del_servidor(&prueba, claude, "web-01"), Ok(()));
-    assert_eq!(prueba.contar("PERMISOS_AGENTE"), 1);
+    assert_eq!(cobertura_del_servidor(&prueba, "web-01"), Ok(()));
+    assert_eq!(prueba.contar("MODOS_AGENTES"), 2);
 }
 
 // --------------------------------------------------------------- el bloque
 
-/// Dos agentes con permisos por host, grupo y etiqueta que cubren `web-01`, y
-/// uno que no.
-fn con_permisos_en_web01(prueba: &Prueba) -> (i64, i64) {
-    let claude = prueba.sembrar_agente("claude");
-    let opencode = prueba.sembrar_agente("opencode");
+/// Modos por host, grupo y etiqueta que cubren `web-01`, y uno que no.
+fn con_modos_en_web01(prueba: &Prueba) {
     prueba.dar(
-        claude,
-        NivelAgente::Shell,
-        false,
-        &[DestinoPermiso::Host(prueba.sembrado.web01)],
+        ModoAgente::ConAprobacion,
+        &[DestinoModo::Host(prueba.sembrado.web01)],
         5,
     );
     prueba.dar(
-        claude,
-        NivelAgente::Mirar,
-        true,
-        &[DestinoPermiso::Grupo(prueba.sembrado.produccion)],
+        ModoAgente::Mirar,
+        &[DestinoModo::Grupo(prueba.sembrado.produccion)],
         2,
     );
     prueba.dar(
-        opencode,
-        NivelAgente::Operar,
-        false,
-        &[DestinoPermiso::Etiqueta("staging".to_string())],
+        ModoAgente::Mirar,
+        &[DestinoModo::Etiqueta("staging".to_string())],
         24,
     );
     // Otro host y otra etiqueta: no cubren `web-01`.
     prueba.dar(
-        opencode,
-        NivelAgente::Shell,
-        false,
+        ModoAgente::ConAprobacion,
         &[
-            DestinoPermiso::Host(prueba.sembrado.db01),
-            DestinoPermiso::Etiqueta("web".to_string()),
+            DestinoModo::Host(prueba.sembrado.db01),
+            DestinoModo::Etiqueta("web".to_string()),
         ],
         8,
     );
-    (claude, opencode)
 }
 
 #[test]
-fn el_bloque_enseña_los_permisos_por_host_grupo_y_etiqueta() {
+fn el_bloque_enseña_los_modos_por_host_grupo_y_etiqueta() {
     let mut prueba = Prueba::nueva();
-    con_permisos_en_web01(&prueba);
+    con_modos_en_web01(&prueba);
     prueba.editar("web-01");
     let texto = prueba.texto();
     assert!(texto.contains(" AGENTES"), "{texto}");
-    let claude_shell = prueba.lineas_con("claude · shell · por host");
-    assert_eq!(claude_shell.len(), 1, "{texto}");
-    assert!(dice_cinco_horas(&claude_shell[0]), "{}", claude_shell[0]);
-    let grupo = prueba.lineas_con("claude · mirar · por grupo «produccion» · sensibles");
+    let por_host = prueba.lineas_con("con aprobación · por host");
+    assert_eq!(por_host.len(), 1, "{texto}");
+    assert!(dice_cinco_horas(&por_host[0]), "{}", por_host[0]);
+    let grupo = prueba.lineas_con("mirar · por grupo «produccion»");
     assert_eq!(grupo.len(), 1, "{texto}");
     assert!(
         grupo[0].contains("quedan 2 h") || grupo[0].contains("quedan 1 h 59 min"),
         "{}",
         grupo[0]
     );
-    let etiqueta = prueba.lineas_con("opencode · operar · por etiqueta «staging»");
+    let etiqueta = prueba.lineas_con("mirar · por etiqueta «staging»");
     assert_eq!(etiqueta.len(), 1, "{texto}");
     assert!(
         etiqueta[0].contains("quedan 1 d") || etiqueta[0].contains("quedan 23 h 59 min"),
@@ -622,43 +620,67 @@ fn el_bloque_enseña_los_permisos_por_host_grupo_y_etiqueta() {
         etiqueta[0]
     );
     // El que no cubre este host no sale, y el aviso de «ninguno» tampoco.
-    assert!(!texto.contains("opencode · shell"), "{texto}");
-    assert!(!texto.contains("ningún agente tiene permiso"), "{texto}");
-    // Ni una sola línea de más: tres permisos cubren este host.
+    assert!(!texto.contains("por etiqueta «web»"), "{texto}");
+    assert!(!texto.contains("ningún modo para agentes"), "{texto}");
+    // Ni una sola línea de más: tres modos cubren este host, del mayor al
+    // menor.
+    let filas: Vec<&str> = texto
+        .lines()
+        .filter(|linea| linea.contains("quedan"))
+        .collect();
+    assert_eq!(filas.len(), 3, "{texto}");
+    assert!(filas[0].contains("con aprobación"), "{texto}");
+}
+
+#[test]
+fn el_bloque_dice_por_todos_los_hosts_y_cubre_tambien_a_los_nuevos() {
+    let mut prueba = Prueba::nueva();
+    prueba.dar(ModoAgente::Mirar, &[DestinoModo::Todos], 8);
+    prueba.editar("dev-01");
+    let lineas = prueba.lineas_con("mirar · por todos los hosts");
+    assert_eq!(lineas.len(), 1, "{}", prueba.texto());
+    // Una ficha nueva, sin grupo ni etiquetas: también la cubre.
+    prueba.tecla(KeyCode::Esc);
+    prueba.nuevo();
     assert_eq!(
-        texto
-            .lines()
-            .filter(|linea| linea.contains("quedan"))
-            .count(),
-        3,
-        "{texto}"
+        prueba.lineas_con("mirar · por todos los hosts").len(),
+        1,
+        "{}",
+        prueba.texto()
     );
 }
 
 #[test]
-fn sin_permisos_el_bloque_dice_que_ningun_agente_tiene_permiso() {
+fn sin_modos_el_bloque_dice_que_ninguno_lo_cubre() {
     let mut prueba = Prueba::nueva();
     prueba.editar("web-01");
     let texto = prueba.texto();
     assert!(
-        texto.contains("ningún agente tiene permiso sobre este host"),
+        texto.contains("ningún modo para agentes cubre este host"),
         "{texto}"
     );
-    // Con fichas de agente pero sin permisos, lo mismo.
+    // Con clave pero sin modos, lo mismo.
     prueba.tecla(KeyCode::Esc);
-    prueba.sembrar_agente("claude");
+    prueba
+        .app
+        .almacen
+        .fijar_clave_agentes(
+            &claves::hash_de(&["magi_ag_", "EJEMPLO", &"1".repeat(36)].concat()),
+            "magi_ag_EJEM",
+        )
+        .unwrap();
     prueba.editar("web-01");
     assert!(prueba
         .texto()
-        .contains("ningún agente tiene permiso sobre este host"));
+        .contains("ningún modo para agentes cubre este host"));
 }
 
 #[test]
-fn con_la_casilla_marcada_el_bloque_dice_que_los_permisos_no_valen_sin_guardar() {
+fn con_la_casilla_marcada_el_bloque_dice_que_los_modos_no_valen_sin_guardar() {
     let mut prueba = Prueba::nueva();
-    con_permisos_en_web01(&prueba);
+    con_modos_en_web01(&prueba);
     prueba.editar("web-01");
-    assert!(prueba.texto().contains("claude · shell · por host"));
+    assert!(prueba.texto().contains("con aprobación · por host"));
     prueba.ir_a(CampoFicha::SinAgentes);
     prueba.tecla(KeyCode::Char(' '));
     let texto = prueba.texto();
@@ -667,35 +689,32 @@ fn con_la_casilla_marcada_el_bloque_dice_que_los_permisos_no_valen_sin_guardar()
         "{texto}"
     );
     assert!(
-        texto.contains("sus permisos no valen mientras la lleve:"),
+        texto.contains("sus modos no valen mientras la lleve:"),
         "{texto}"
     );
-    // Los permisos siguen a la vista, pero como lo que no vale.
-    assert!(texto.contains("claude · shell · por host"), "{texto}");
-    assert!(!texto.contains("ningún agente tiene permiso"), "{texto}");
+    // Los modos siguen a la vista, pero como lo que no vale.
+    assert!(texto.contains("con aprobación · por host"), "{texto}");
+    assert!(!texto.contains("ningún modo para agentes"), "{texto}");
     // Nada de esto se ha guardado: el almacén sigue sin la etiqueta.
     assert_eq!(prueba.etiquetas_en_bd(prueba.sembrado.web01), ["staging"]);
     // Al desmarcarla vuelve el bloque de siempre.
     prueba.tecla(KeyCode::Char(' '));
     let texto = prueba.texto();
     assert!(!texto.contains("ningún agente verá este host"), "{texto}");
-    assert!(texto.contains("claude · shell · por host"));
+    assert!(texto.contains("con aprobación · por host"));
 }
 
 #[test]
 fn un_host_que_ya_lleva_la_etiqueta_sale_marcado_y_sin_agentes_que_lo_vean() {
     let mut prueba = Prueba::nueva();
-    let claude = prueba.sembrar_agente("claude");
     prueba.dar(
-        claude,
-        NivelAgente::Mirar,
-        false,
-        &[DestinoPermiso::Grupo(prueba.sembrado.produccion)],
+        ModoAgente::Mirar,
+        &[DestinoModo::Grupo(prueba.sembrado.produccion)],
         8,
     );
     // web-02 está en `produccion` pero lleva `sin-agentes`: el grupo no lo mete.
     assert_eq!(
-        cobertura_del_servidor(&prueba, claude, "web-02"),
+        cobertura_del_servidor(&prueba, "web-02"),
         Err(CodigoError::HostNoDisponible)
     );
     prueba.editar("web-02");
@@ -706,8 +725,8 @@ fn un_host_que_ya_lleva_la_etiqueta_sale_marcado_y_sin_agentes_que_lo_vean() {
         "{texto}"
     );
     assert!(
-        texto.contains("claude · mirar · por grupo «produccion»"),
-        "el permiso por grupo existe pero no vale: {texto}"
+        texto.contains("mirar · por grupo «produccion»"),
+        "el modo por grupo existe pero no vale: {texto}"
     );
     // Quitarla a mano, sin guardar, lo cubre otra vez el grupo.
     prueba.ir_a(CampoFicha::SinAgentes);
@@ -715,38 +734,33 @@ fn un_host_que_ya_lleva_la_etiqueta_sale_marcado_y_sin_agentes_que_lo_vean() {
     let texto = prueba.texto();
     assert!(texto.contains("[ ] Nunca para agentes"), "{texto}");
     assert!(!texto.contains("ningún agente verá este host"), "{texto}");
-    assert!(texto.contains("claude · mirar · por grupo «produccion»"));
+    assert!(texto.contains("mirar · por grupo «produccion»"));
 }
 
 #[test]
 fn el_bloque_sigue_al_formulario_cuando_cambian_la_etiqueta_o_el_grupo() {
     let mut prueba = Prueba::nueva();
-    let claude = prueba.sembrar_agente("claude");
     prueba.dar(
-        claude,
-        NivelAgente::Operar,
-        false,
-        &[DestinoPermiso::Etiqueta("canario".to_string())],
+        ModoAgente::ConAprobacion,
+        &[DestinoModo::Etiqueta("canario".to_string())],
         8,
     );
     prueba.dar(
-        claude,
-        NivelAgente::Mirar,
-        false,
-        &[DestinoPermiso::Grupo(prueba.sembrado.produccion)],
+        ModoAgente::Mirar,
+        &[DestinoModo::Grupo(prueba.sembrado.produccion)],
         8,
     );
-    // dev-01 no tiene grupo ni la etiqueta: nadie lo cubre.
+    // dev-01 no tiene grupo ni la etiqueta: nada lo cubre.
     prueba.editar("dev-01");
     assert!(prueba
         .texto()
-        .contains("ningún agente tiene permiso sobre este host"));
+        .contains("ningún modo para agentes cubre este host"));
     // Escribe la etiqueta, sin guardar: el bloque la ve.
     prueba.ir_a(CampoFicha::Etiquetas);
     prueba.escribir(" canario");
     let texto = prueba.texto();
     assert!(
-        texto.contains("claude · operar · por etiqueta «canario»"),
+        texto.contains("con aprobación · por etiqueta «canario»"),
         "{texto}"
     );
     // Elige el grupo en el desplegable: también.
@@ -756,11 +770,8 @@ fn el_bloque_sigue_al_formulario_cuando_cambian_la_etiqueta_o_el_grupo() {
     prueba.tecla(KeyCode::Enter);
     assert_eq!(prueba.ficha().desplegable_abierto, None);
     let texto = prueba.texto();
-    assert!(
-        texto.contains("claude · mirar · por grupo «produccion»"),
-        "{texto}"
-    );
-    assert!(texto.contains("claude · operar · por etiqueta «canario»"));
+    assert!(texto.contains("mirar · por grupo «produccion»"), "{texto}");
+    assert!(texto.contains("con aprobación · por etiqueta «canario»"));
     // Nada de esto se guardó.
     assert_eq!(
         prueba.etiquetas_en_bd(prueba.sembrado.dev01),
@@ -769,51 +780,31 @@ fn el_bloque_sigue_al_formulario_cuando_cambian_la_etiqueta_o_el_grupo() {
 }
 
 #[test]
-fn caducados_retirados_y_fichas_retiradas_no_salen() {
+fn caducados_y_quitados_no_salen() {
     let mut prueba = Prueba::nueva();
-    let claude = prueba.sembrar_agente("claude");
-    let viejo = prueba.sembrar_agente("viejo");
-    let web01 = DestinoPermiso::Host(prueba.sembrado.web01);
+    let web01 = DestinoModo::Host(prueba.sembrado.web01);
     // Vigente.
-    prueba.dar(
-        claude,
-        NivelAgente::Operar,
-        false,
-        std::slice::from_ref(&web01),
-        8,
-    );
+    prueba.dar(ModoAgente::ConAprobacion, std::slice::from_ref(&web01), 8);
     // Caducado: se dio hace 3 h por 1 h.
     let hace_tres_horas = (chrono::Local::now() - chrono::Duration::hours(3))
         .format("%Y-%m-%dT%H:%M:%S%:z")
         .to_string();
-    magi::almacen::agentes::dar_permiso(
+    magi::almacen::agentes::dar_modo(
         prueba.app.almacen.conexion(),
-        claude,
-        NivelAgente::Shell,
-        false,
+        ModoAgente::Libre,
         std::slice::from_ref(&web01),
-        1,
+        60,
         &hace_tres_horas,
     )
     .unwrap();
-    // Retirado por el usuario.
-    let retirado = prueba.dar(
-        claude,
-        NivelAgente::Mirar,
-        true,
-        std::slice::from_ref(&web01),
-        8,
-    );
-    assert!(prueba.app.almacen.retirar_permiso_agente(retirado).unwrap());
-    // La ficha de otro agente, retirada con su permiso.
-    prueba.dar(
-        viejo,
-        NivelAgente::Shell,
-        false,
-        std::slice::from_ref(&web01),
-        8,
-    );
-    prueba.app.almacen.retirar_agente(viejo).unwrap();
+    // Quitado por la persona.
+    let quitado = prueba.dar(ModoAgente::Mirar, std::slice::from_ref(&web01), 8);
+    assert!(prueba.app.almacen.quitar_modo_agentes(quitado).unwrap());
+    // Cortado con `X`.
+    prueba.dar(ModoAgente::Mirar, &[DestinoModo::Todos], 8);
+    let corte = prueba.app.almacen.cortar_modos_agentes().unwrap();
+    assert_eq!(corte.modos, 2, "el vigente y el de «todos»");
+    prueba.dar(ModoAgente::ConAprobacion, std::slice::from_ref(&web01), 8);
 
     prueba.editar("web-01");
     let texto = prueba.texto();
@@ -823,40 +814,31 @@ fn caducados_retirados_y_fichas_retiradas_no_salen() {
             .filter(|linea| linea.contains("quedan"))
             .count(),
         1,
-        "solo el vigente de una ficha activa:\n{texto}"
+        "solo el vigente:\n{texto}"
     );
-    assert!(texto.contains("claude · operar · por host"), "{texto}");
-    assert!(!texto.contains("claude · shell"), "{texto}");
-    assert!(!texto.contains("claude · mirar"), "{texto}");
-    assert!(!texto.contains("viejo"), "{texto}");
-    assert!(!texto.contains("sensibles"), "{texto}");
+    assert!(texto.contains("con aprobación · por host"), "{texto}");
+    assert!(!texto.contains("libre"), "{texto}");
+    assert!(!texto.contains("mirar"), "{texto}");
 }
 
 #[test]
 fn una_ficha_nueva_se_cubre_por_grupo_o_etiqueta_con_lo_que_hay_en_el_formulario() {
     let mut prueba = Prueba::nueva();
-    let claude = prueba.sembrar_agente("claude");
-    // Un permiso por host (el id de otro host no cubre uno que no existe)...
+    // Un modo por host (el id de otro host no cubre uno que no existe)...
     prueba.dar(
-        claude,
-        NivelAgente::Shell,
-        false,
-        &[DestinoPermiso::Host(prueba.sembrado.web01)],
+        ModoAgente::ConAprobacion,
+        &[DestinoModo::Host(prueba.sembrado.web01)],
         8,
     );
     // ...uno por grupo y uno por etiqueta.
     prueba.dar(
-        claude,
-        NivelAgente::Mirar,
-        false,
-        &[DestinoPermiso::Grupo(prueba.sembrado.produccion)],
+        ModoAgente::Mirar,
+        &[DestinoModo::Grupo(prueba.sembrado.produccion)],
         8,
     );
     prueba.dar(
-        claude,
-        NivelAgente::Operar,
-        false,
-        &[DestinoPermiso::Etiqueta("canario".to_string())],
+        ModoAgente::ConAprobacion,
+        &[DestinoModo::Etiqueta("canario".to_string())],
         8,
     );
     // En Hosts con el cursor en un host de `produccion`: la ficha nace en ese
@@ -867,10 +849,7 @@ fn una_ficha_nueva_se_cubre_por_grupo_o_etiqueta_con_lo_que_hay_en_el_formulario
     assert_eq!(prueba.app.vista, Vista::Ficha);
     assert_eq!(prueba.ficha().host_id, None);
     let texto = prueba.texto();
-    assert!(
-        texto.contains("claude · mirar · por grupo «produccion»"),
-        "{texto}"
-    );
+    assert!(texto.contains("mirar · por grupo «produccion»"), "{texto}");
     assert!(!texto.contains("por host"), "{texto}");
     assert!(!texto.contains("canario"), "{texto}");
     // Con la etiqueta escrita, también por etiqueta.
@@ -878,7 +857,7 @@ fn una_ficha_nueva_se_cubre_por_grupo_o_etiqueta_con_lo_que_hay_en_el_formulario
     prueba.escribir("canario");
     assert!(prueba
         .texto()
-        .contains("claude · operar · por etiqueta «canario»"));
+        .contains("con aprobación · por etiqueta «canario»"));
     // Y se puede crear el host con la casilla marcada: la etiqueta se guarda.
     prueba.ir_a(CampoFicha::SinAgentes);
     prueba.tecla(KeyCode::Char(' '));
@@ -894,7 +873,7 @@ fn una_ficha_nueva_se_cubre_por_grupo_o_etiqueta_con_lo_que_hay_en_el_formulario
     let id = prueba.host_id("web-09");
     assert_eq!(prueba.etiquetas_en_bd(id), ["canario", "sin-agentes"]);
     assert_eq!(
-        cobertura_del_servidor(&prueba, claude, "web-09"),
+        cobertura_del_servidor(&prueba, "web-09"),
         Err(CodigoError::HostNoDisponible)
     );
 }
@@ -902,7 +881,8 @@ fn una_ficha_nueva_se_cubre_por_grupo_o_etiqueta_con_lo_que_hay_en_el_formulario
 #[test]
 fn los_hosts_de_escritorio_no_tienen_casilla_ni_bloque() {
     let mut prueba = Prueba::nueva();
-    con_permisos_en_web01(&prueba);
+    con_modos_en_web01(&prueba);
+    prueba.dar(ModoAgente::Mirar, &[DestinoModo::Todos], 8);
     prueba.editar("demo-escritorio");
     assert_eq!(prueba.ficha().tipo, TipoHost::Rdp);
     let texto = prueba.texto();
@@ -934,20 +914,20 @@ fn los_hosts_de_escritorio_no_tienen_casilla_ni_bloque() {
 #[test]
 fn si_el_almacen_de_agentes_no_se_lee_el_bloque_dice_sin_datos_y_la_ficha_sigue() {
     let mut prueba = Prueba::nueva();
-    con_permisos_en_web01(&prueba);
+    con_modos_en_web01(&prueba);
     prueba
         .app
         .almacen
         .conexion()
-        .execute_batch("DROP TABLE PERMISO_DESTINOS; DROP TABLE PERMISOS_AGENTE;")
+        .execute_batch("DROP TABLE MODO_DESTINOS; DROP TABLE MODOS_AGENTES;")
         .unwrap();
     prueba.editar("web-01");
     let texto = prueba.texto();
     assert!(
-        texto.contains("sin datos: no se pudieron leer los permisos de los agentes"),
+        texto.contains("sin datos: no se pudieron leer los modos de los agentes"),
         "{texto}"
     );
-    assert!(!texto.contains("ningún agente tiene permiso"), "{texto}");
+    assert!(!texto.contains("ningún modo para agentes"), "{texto}");
     // La casilla y el guardado siguen funcionando.
     prueba.ir_a(CampoFicha::SinAgentes);
     prueba.tecla(KeyCode::Char(' '));
@@ -967,7 +947,7 @@ fn si_el_almacen_de_agentes_no_se_lee_el_bloque_dice_sin_datos_y_la_ficha_sigue(
 fn la_casilla_se_ve_con_el_foco_a_cualquier_tamano_y_las_letras_no_escriben() {
     for (cols, filas) in [(50, 14), (60, 20), (80, 16), (80, 24), (120, 40), (200, 60)] {
         let mut prueba = Prueba::con_tamano(cols, filas);
-        con_permisos_en_web01(&prueba);
+        con_modos_en_web01(&prueba);
         prueba.editar("web-01");
         prueba.ir_a(CampoFicha::SinAgentes);
         let texto = prueba.texto();
@@ -1012,17 +992,16 @@ fn el_recorrido_de_foco_pasa_por_la_casilla_entre_las_opciones_y_los_tuneles() {
 #[test]
 fn la_ficha_nunca_enseña_claves_huellas_ni_prefijos() {
     let mut prueba = Prueba::nueva();
-    let clave = generar_de_prueba().unwrap();
-    let id = prueba
+    let clave = ["magi_ag_", "EJEMPLO", &"7".repeat(36)].concat();
+    let hash = claves::hash_de(&clave);
+    prueba
         .app
         .almacen
-        .crear_agente("claude", "una nota", &clave.hash, &clave.prefijo)
+        .fijar_clave_agentes(&hash, &clave[..12])
         .unwrap();
     prueba.dar(
-        id,
-        NivelAgente::Shell,
-        true,
-        &[DestinoPermiso::Host(prueba.sembrado.web01)],
+        ModoAgente::ConAprobacion,
+        &[DestinoModo::Host(prueba.sembrado.web01)],
         8,
     );
     for (cols, filas) in [(200, 60), (80, 24), (50, 14)] {
@@ -1032,31 +1011,27 @@ fn la_ficha_nunca_enseña_claves_huellas_ni_prefijos() {
             prueba.ir_a(campo);
             let texto = prueba.texto();
             assert!(!texto.contains("magi_ag_"), "{cols}x{filas}:\n{texto}");
-            assert!(!texto.contains(&clave.hash), "{texto}");
-            assert!(!texto.contains(&clave.hash[..16]), "{texto}");
-            assert!(!texto.contains("una nota"), "{texto}");
+            assert!(!texto.contains(&hash), "{texto}");
+            assert!(!texto.contains(&hash[..16]), "{texto}");
         }
         prueba.tecla(KeyCode::Esc);
     }
     // Ni en lo que guarda la ficha.
     prueba.editar("web-01");
     let guardado = format!("{:?}", prueba.ficha().agentes);
-    assert!(!guardado.contains(&clave.hash), "{guardado}");
+    assert!(!guardado.contains(&hash), "{guardado}");
     assert!(!guardado.contains("magi_ag_"), "{guardado}");
 }
 
 #[test]
 fn los_caracteres_de_control_de_un_nombre_no_llegan_a_la_pantalla() {
     let mut prueba = Prueba::nueva();
-    let claude = prueba.sembrar_agente("claude");
     // Una etiqueta de destino con un escape y un host que la lleva (la base es
     // entrada no fiable: otro equipo puede haberla escrito).
     let hostil = "x\u{1b}[2Jy";
     prueba.dar(
-        claude,
-        NivelAgente::Mirar,
-        false,
-        &[DestinoPermiso::Etiqueta(hostil.to_string())],
+        ModoAgente::Mirar,
+        &[DestinoModo::Etiqueta(hostil.to_string())],
         8,
     );
     let mut datos = prueba
@@ -1079,7 +1054,7 @@ fn los_caracteres_de_control_de_un_nombre_no_llegan_a_la_pantalla() {
         .actualizar_host(prueba.sembrado.db01, &editado)
         .unwrap();
     prueba.editar("db-01");
-    let lineas = prueba.lineas_con("claude · mirar");
+    let lineas = prueba.lineas_con("mirar · por etiqueta");
     assert_eq!(lineas.len(), 1, "{}", prueba.texto());
     assert!(!lineas[0].contains('\u{1b}'), "{:?}", lineas[0]);
     // (La base guarda las etiquetas en minúsculas.)
@@ -1088,58 +1063,4 @@ fn los_caracteres_de_control_de_un_nombre_no_llegan_a_la_pantalla() {
         "{:?}",
         lineas[0]
     );
-}
-
-// ----------------------------------------- «Nuevo agente»: copiar la configuración
-
-#[test]
-fn nuevo_agente_sigue_copiando_la_configuracion_con_la_clave() {
-    let mut prueba = Prueba::nueva();
-    prueba.tecla(KeyCode::F(11));
-    assert_eq!(prueba.app.vista, Vista::Agentes);
-    prueba.tecla(KeyCode::Char('n'));
-    prueba.escribir("claude");
-    prueba.tecla(KeyCode::Enter);
-    let texto = prueba.texto();
-    assert!(texto.contains("solo se enseña ahora"), "{texto}");
-    // La clave entera (la lista de agentes enseña solo su prefijo).
-    let inicio = texto.find("magi_ag_EJEMPLO").expect("la clave a la vista");
-    let clave: String = texto[inicio..].chars().take(51).collect();
-    assert_eq!(clave.chars().count(), 51, "{texto}");
-
-    // Lo que se copia con `c` y con `g` (los bloques que arma el sprint de
-    // configuración con esta misma clave) no está vacío y lleva la clave.
-    let rutas = prueba.app.rutas.clone();
-    for (tecla, bloque, dicho) in [
-        (
-            'c',
-            config_claude::bloque_claude("claude", &clave, &rutas),
-            "bloque de Claude Code copiado",
-        ),
-        (
-            'g',
-            config_claude::bloque_generico("claude", &clave, &rutas),
-            "genérico",
-        ),
-    ] {
-        assert!(
-            !bloque.trim().is_empty(),
-            "el bloque de «{tecla}» está vacío"
-        );
-        assert!(bloque.contains(&clave), "el bloque de «{tecla}» sin clave");
-        // La acción del diálogo copia ese texto: no dice «no hay nada que
-        // copiar», dice que lo copió, y el diálogo sigue abierto con la clave.
-        prueba.tecla(KeyCode::Char(tecla));
-        let barra = prueba.barra();
-        assert!(barra.contains(dicho), "{tecla}: {barra}");
-        assert!(!barra.contains("nada que copiar"), "{tecla}: {barra}");
-        assert!(prueba.texto().contains(&clave), "sigue a la vista");
-    }
-    // La clave no se guarda: el almacén solo tiene el hash.
-    let fichas = prueba.app.almacen.listar_agentes().unwrap();
-    assert_eq!(fichas.len(), 1);
-    assert_eq!(fichas[0].clave_hash, claves::hash_de(&clave));
-    // Y, como siempre, `Esc` la cierra y no vuelve.
-    prueba.tecla(KeyCode::Esc);
-    assert!(!prueba.texto().contains(&clave));
 }

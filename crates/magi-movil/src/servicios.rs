@@ -26,6 +26,7 @@ use magi_nucleo::almacen::movil as movil_bd;
 use magi_nucleo::deliberacion::EjecucionResultado;
 use magi_nucleo::modelo::{self, Host};
 use magi_nucleo::registro::{self, ResultadoRegistro};
+use magi_nucleo::servicios::lectura::PrivilegioLeido;
 use magi_nucleo::servicios::{
     acciones as nucleo_acciones, lectura, limites, orden as nucleo_orden, validadores, Accion,
     EstadoArranque, EstadoContenedor, FaseAccion, Listado, MotorEstado, MotorNombre, Objetivo,
@@ -389,8 +390,21 @@ fn guardar_privilegio(estado: &EstadoNucleo, host_uuid: &str, privilegio: Privil
     }
 }
 
-/// El privilegio ya averiguado del host o, si no se conoce, el que diga ahora
-/// el host (servicios.sh privilegio, §7.3).
+fn olvidar_privilegio(estado: &EstadoNucleo, host_uuid: &str) {
+    if let Ok(mut privilegios) = estado.privilegios_servicios.lock() {
+        privilegios.remove(host_uuid);
+    }
+}
+
+/// El aviso del listado cuando el host no pudo comprobar sudo: el listado sale
+/// igual, tratado como «pide contraseña», nunca «sin sudo» (D504).
+const AVISO_PRIVILEGIO_DESCONOCIDO: &str = "privilegio desconocido: no se pudo comprobar sudo en \
+     el host; se pide la contraseña para actuar (se vuelve a comprobar al refrescar)";
+
+/// La pista para una orden del script: el privilegio ya averiguado del host o,
+/// si no se conoce, el que diga ahora el host (servicios.sh privilegio, §7.3).
+/// Si el host lo dice desconocido, «pide contraseña» con la contraseña de sudo
+/// en memoria y `sin_sudo` sin ella (D504).
 pub(crate) async fn privilegio_de(
     estado: &EstadoNucleo,
     uso: &UsoConexion,
@@ -399,18 +413,20 @@ pub(crate) async fn privilegio_de(
     if let Some(privilegio) = privilegio_cacheado(estado, host_uuid) {
         return Ok(privilegio);
     }
-    averiguar_privilegio(estado, uso, host_uuid).await
+    let leido = averiguar_privilegio(estado, uso, host_uuid).await?;
+    Ok(leido.pista(sudo_en_memoria(estado, host_uuid).is_some()))
 }
 
 /// Ejecuta la suborden privilegio y guarda lo que diga el host, sin mirar la
 /// caché: el listado lo hace en cada refresco porque el privilegio puede
 /// cambiar en el host (por ejemplo, tras dar la contraseña de sudo) y de él
-/// dependen los botones y la contraseña que se pide.
+/// dependen los botones y la contraseña que se pide. Un privilegio desconocido
+/// no se guarda (y olvida el de antes): se vuelve a preguntar (D504).
 pub(crate) async fn averiguar_privilegio(
     estado: &EstadoNucleo,
     uso: &UsoConexion,
     host_uuid: &str,
-) -> Result<Privilegio, ErrorNucleo> {
+) -> Result<PrivilegioLeido, ErrorNucleo> {
     let suborden = nucleo_orden::Suborden::Privilegio;
     let comando = nucleo_orden::comando(&suborden, Privilegio::SinSudo);
     let salida = conexiones::ejecutar_remoto(
@@ -425,11 +441,14 @@ pub(crate) async fn averiguar_privilegio(
         return Err(error_de_salida(&salida));
     }
     let texto = String::from_utf8_lossy(&salida.stdout);
-    let (_, privilegio) = lectura::privilegio(&texto).map_err(|error| ErrorNucleo::General {
+    let (_, leido) = lectura::privilegio_leido(&texto).map_err(|error| ErrorNucleo::General {
         detalle: format!("no se pudo leer el privilegio en el host: {error}"),
     })?;
-    guardar_privilegio(estado, host_uuid, privilegio);
-    Ok(privilegio)
+    match leido {
+        PrivilegioLeido::Conocido(privilegio) => guardar_privilegio(estado, host_uuid, privilegio),
+        PrivilegioLeido::Desconocido => olvidar_privilegio(estado, host_uuid),
+    }
+    Ok(leido)
 }
 
 // ===========================================================================
@@ -679,14 +698,16 @@ async fn ejecutar_listado(
     } else {
         conexiones::conexion_interactiva(estado, host_uuid).await?
     };
-    let privilegio = averiguar_privilegio(estado, &uso, host_uuid).await?;
+    // Un privilegio desconocido no tumba el listado (D504): sale igual, con lo
+    // que se lea, y se trata como «pide contraseña».
+    let leido = averiguar_privilegio(estado, &uso, host_uuid).await?;
     let suborden = nucleo_orden::Suborden::Listar {
         motores: motores_para_listar(estado),
     };
     nucleo_orden::validar_suborden(&suborden)
         .map_err(|motivo| ErrorNucleo::General { detalle: motivo })?;
-    let comando = nucleo_orden::comando(&suborden, privilegio);
     let password = password_para(estado, host_uuid, false);
+    let comando = nucleo_orden::comando(&suborden, leido.pista(password.is_some()));
     let entrada = entrada_con_password(&password);
     let salida = conexiones::ejecutar_remoto(
         &uso,
@@ -707,12 +728,22 @@ async fn ejecutar_listado(
         // lista queda incompleta y la marque (§8 de la Fase 13).
         texto.push_str("MAGI_FIN\n");
     }
-    let listado = lectura::listado(&texto, &modelo::servicios_de(&host)).map_err(|error| {
+    let mut listado = lectura::listado(&texto, &modelo::servicios_de(&host)).map_err(|error| {
         ErrorNucleo::General {
             detalle: format!("no se pudo leer el listado de servicios: {error}"),
         }
     })?;
-    guardar_privilegio(estado, host_uuid, listado.privilegio);
+    match leido {
+        PrivilegioLeido::Conocido(_) => guardar_privilegio(estado, host_uuid, listado.privilegio),
+        PrivilegioLeido::Desconocido => {
+            // El `MAGI_PRIV` del listado es solo el eco de la pista: la app ve el
+            // privilegio con el que se actúa (pide la contraseña) y el aviso.
+            listado.privilegio = leido.para_actuar();
+            listado
+                .avisos
+                .push(AVISO_PRIVILEGIO_DESCONOCIDO.to_string());
+        }
+    }
     let hora = Some(chrono::Utc::now().timestamp());
     let sudo = sudo_en_memoria(estado, host_uuid).is_some();
     let vista = listado_a_vista(&listado, sudo, hora);

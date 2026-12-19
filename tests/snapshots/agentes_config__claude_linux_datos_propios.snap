@@ -1,0 +1,42 @@
+---
+source: tests/agentes_config.rs
+expression: bloque
+---
+# 1) El servidor MCP de MAGI en Claude Code, para todos tus proyectos.
+#    La clave no va aquí: magi mcp la lee de la carpeta de MAGI.
+claude mcp add --env MAGI_AGENTE_NOMBRE=claude --env XDG_DATA_HOME=/home/usuario/datos --env XDG_RUNTIME_DIR=/run/user/1000 \
+  --scope user --transport stdio magi -- magi mcp
+
+# 2) Fusiona esto con tu ~/.claude/settings.json:
+{
+  "sandbox": {
+    "enabled": true,
+    "failIfUnavailable": true,
+    "allowUnsandboxedCommands": false,
+    "credentials": {
+      "files": [
+        {
+          "path": "~/.ssh",
+          "mode": "deny"
+        }
+      ]
+    },
+    "filesystem": {
+      "denyRead": [
+        "/home/usuario/datos/magi",
+        "/home/usuario/.config/magi",
+        "/home/usuario/.local/state/magi",
+        "/run/user/1000/magi",
+        "/run/user/1000/bus",
+        "/run/user/1000/keyring",
+        "/run/user/1000/ssh-agent.socket"
+      ]
+    }
+  }
+}
+
+# En Linux, el filtro seccomp del sandbox es opcional y es el que bloquea los sockets Unix:
+#   npm install -g @anthropic-ai/sandbox-runtime
+
+# 3) Reinicia Claude Code: /mcp debe enseñar «magi». Pide al agente que ejecute
+#    «magi agente comprobar» en su terminal y que te diga lo que sale.

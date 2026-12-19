@@ -1,0 +1,62 @@
+---
+source: tests/redimensionado/vistas_r.rs
+---
+ MAGI · SESIÓN ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── web-01 ─
+▸● web-01 │ + nueva
+▸● web-01───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+█
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+                                                               ┌ MODO PARA AGENTES · web-01 ────────────────────────────────────────────┐
+                                                               │                                                                        │
+                                                               │  Modo      ( ) mirar   ( ) con aprobación   (•) libre                  │
+                                                               │  Destino   web-01 (este host)                                          │
+                                                               │            también lo cubre: grupo produccion (se cambia en la vista   │
+                                                               │            Agentes, ^] a)                                              │
+                                                               │            Dar este modo sustituye al que tiene; x lo quita sin dar    │
+                                                               │            otro.                                                       │
+                                                               │  Duración  ( ) 15 min  (•) 1 h  ( ) 4 h                                │
+                                                               │                                                                        │
+                                                               │  Nada pide permiso salvo sudo, una vez por host. El agente puede       │
+                                                               │  hacer todo lo que puede tu usuario en estos hosts, y lo que cambie    │
+                                                               │  puede durar. Al acabar verás qué hizo y si cambió algo.               │
+                                                               │                                                                        │
+                                                               │  PREPARADO · 1 host · 1 marcado                                        │
+                                                               │  ▸ [x] ✓ web-01  sudo bloqueado (setpriv) · sudo pide contraseña       │
+                                                               │                                                                        │
+                                                               │  Ctrl+K abrir la vía libre   espacio marcar   ⇥ campo                  │
+                                                               │  ↵ preparar otra vez   x quitar el suyo   esc cancelar                 │
+                                                               │                                                                        │
+                                                               └────────────────────────────────────────────────────────────────────────┘
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ ● 1/1 · web-01 · conectado N h N m · clave · 1 ventana · Ctrl+] ? ayuda

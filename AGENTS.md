@@ -15,6 +15,7 @@ Desde la Fase 16 hay sesiones persistentes: viven en un tmux propio de MAGI en e
 Desde la Fase 17 MAGI corre también en Android, dentro de Termux: el mismo binario compilado para `aarch64-linux-android`, con lo propio de Termux en `src/termux/`, publicado como `.deb` en cada release y con receta para TUR; allí el llavero es un fichero `age` con frase maestra.
 Desde la Fase 9c tiene web propia, `https://magi.erratia.com`: GitHub Pages desde `web/`, con el generador `crates/magi-web` y el manual en mdBook.
 Desde la Fase 18 los agentes de IA usan los hosts por una puerta del servidor de sesiones: `magi mcp` (MCP por stdio, con `rmcp`) y `magi agente`, con permisos que caducan, aprobaciones en la vista Agentes (`F11`) y sin ver nunca una credencial.
+Desde la Fase 18b los permisos son tres modos (*mirar*, *con aprobación* y *libre*), hay una sola clave para todos los agentes y una vía libre con plazo en la que las órdenes libres no pueden subir privilegios; lo pendiente se aprueba también desde la pestaña del host (`prefijo k`).
 
 ## Documentación del proyecto
 
@@ -158,7 +159,9 @@ coméntalo con el desarrollador.
   remoto en el servidor sobre el pool; la cola es FIFO con una transferencia
   en curso por host; nunca preguntes desde el servidor: el cliente decide
   conflictos y avisos antes de `Transferir` y tú aplicas la política. Ninguna
-  ruta pasa por un shell.
+  ruta pasa por un shell. Desde la Fase 18, todo cliente SFTP del servidor va
+  con `FlujoAcotado` (paquetes de 4 MiB como mucho) y lee hasta el fin de
+  fichero, no hasta el tamaño del `stat`.
 - Toda espera de red en el servidor lleva plazo (10 s DNS/TCP/saludos de
   subsistema, 60 s por bloque de transferencia); solo los diálogos con el
   usuario esperan 5 min. `request_subsystem` devuelve `Ok` aunque el host
@@ -194,7 +197,7 @@ coméntalo con el desarrollador.
 - `peticion_id` por rangos: Archivos (panel) desde 0, túneles 2^40,
   operaciones de Archivos en la `App` (edición, permisos, sincronización) 2^42,
   ejecuciones 2^44, servicios 2^45 (desde la Fase 13), escritorios 2^46 y
-  diálogos que el servidor inicia desde el visor 2^47 (desde la Fase 12), peticiones esperables del cliente 2^48 y terminal (capturas, tmux, túneles temporales y, desde la Fase 16, sesiones persistentes) 2^49 (desde la Fase 15) y peticiones de agente 2^50 (desde la Fase 18). El contador del
+  diálogos que el servidor inicia desde el visor 2^47 (desde la Fase 12), peticiones esperables del cliente 2^48 y terminal (capturas, tmux, túneles temporales y, desde la Fase 16, sesiones persistentes) 2^49 (desde la Fase 15) y peticiones de agente 2^50 (desde la Fase 18; dentro, la vista 2^50 + 2^44, las aprobaciones 2^50 + 2^45, `magi agentes cortar` 2^50 + 2^46 y, desde la Fase 18b, la vía libre 2^50 + 2^47). El contador del
   panel se reinicia al cambiar de host: lo que deba sobrevivir a eso vive en la
   `App` y usa su propio rango. Un `Hecho` que implica filas de
   `REGISTRO` se envía después de `OrdenBd::Barrera`.
@@ -252,8 +255,8 @@ coméntalo con el desarrollador.
   los sentidos. Para una acción nueva, añade una variante a `PlanDeliberado`.
   Desde la Fase 14 hay dos: el del núcleo (`Snippet` y `Servicio`, el que usa el
   móvil) y el del escritorio, que añade `Sincronizacion` y, desde la Fase 15,
-  `EscrituraVarios` y, desde la Fase 18, `Agente`; cambia los dos a la vez
-  (R135).
+  `EscrituraVarios` y, desde la Fase 18, `Agente` (solo en el del escritorio);
+  las variantes que comparten se cambian en los dos a la vez (R135).
 - Tests aislados: `directories` resuelve el home por uid, así que fija
   `XDG_DATA_HOME`, `XDG_CONFIG_HOME`, `XDG_STATE_HOME` y `XDG_RUNTIME_DIR`,
   no solo `HOME`. La ruta de `XDG_RUNTIME_DIR` debe ser corta: el socket no
@@ -318,7 +321,11 @@ coméntalo con el desarrollador.
   17, `libz-sys` va en 1.1.33 (RUSTSEC-2026-0544) y RUSTSEC-2026-0543 (`chrono`
   sin mantener, sin vulnerabilidad descrita) tiene una excepción sin fecha:
   cambiar `chrono` por `jiff` o `time` toca núcleo, escritorio y móvil, y va en
-  una fase de dependencias. La fecha de la página man es la de la versión (la
+  una fase de dependencias. Desde la Fase 18 hay otra con fecha,
+  RUSTSEC-2026-0620 (`curve25519-dalek`, su código para AVX-512, que llega por
+  picky/IronRDP y por `age`), que caduca el 5 jun 2027: ninguna compilación de
+  MAGI activa AVX-512; revísala al subir IronRDP o `age`. La fecha de la página
+  man es la de la versión (la
   constante `FECHA_DE_VERSION` de `src/lib.rs`): cámbiala al cambiar `version`,
   regenera `assets/` y compruébalo con `cargo test -p magi-ssh --test recursos`.
   Al cambiar `version`, actualiza también la DA2 que espera
@@ -1104,28 +1111,59 @@ coméntalo con el desarrollador.
   demás vive en `src/agentes/` (permisos, órdenes de lectura, rutas, tapado,
   salida, MCP, CLI, configuración generada, comprobar y avisos); la vista, en
   `src/ui/agentes.rs`, y el almacén, en `crates/magi-nucleo/src/almacen/agentes.rs`.
-  AGENTES, PERMISOS_AGENTE y PERMISO_DESTINOS son propias del equipo: no viajan,
-  no suben versión y solo las escribe el cliente.
+  Desde la Fase 18b, CLAVE_AGENTES, MODOS_AGENTES y MODO_DESTINOS (migración 13,
+  que quitó AGENTES, PERMISOS_AGENTE y PERMISO_DESTINOS) son propias del equipo:
+  no viajan, no suben versión y solo las escribe el cliente. La vía libre vive
+  en `src/servidor/puerta_libre.rs`, y la foto, en `src/agentes/foto.rs`.
 - Un agente nunca ve claves, contraseñas, frases ni la contraseña de sudo: nada
   secreto va del servidor al cliente de la puerta. Las contraseñas del llavero
   las pide el servidor con `PideLlavero` y solo las resuelve `magi mcp`; la de
   sudo la da la ventana que aprueba, dentro de `ResolverPeticionAgente`. El
   agente ve nombres de host, nunca direcciones, usuarios, puertos ni
   identidades.
-- La clave de un agente no se guarda: solo su SHA-256 y su prefijo, comparados
-  en tiempo constante; nunca va al log ni a REGISTRO (solo el prefijo). Cada
-  petición recompara el hash, así que rehacer la clave deja sin valor la
-  anterior desde su siguiente petición.
+- Desde la Fase 18b hay una sola clave de agentes por equipo. MAGI la guarda en
+  `agentes.clave` (600, carpeta de datos), que leen `magi mcp` y `magi agente`
+  (si no hay `MAGI_AGENTE_CLAVE`) tras comprobar con `lstat` que es del usuario,
+  sin enlaces ni permisos de grupo u otros. El servidor no lee nunca ese
+  fichero: compara el SHA-256 de CLAVE_AGENTES en tiempo constante (T167). La
+  clave nunca va al log ni a REGISTRO (solo el prefijo). Cada petición recompara
+  el hash: rehacer la clave deja sin valor la anterior, y `magi mcp` relee el
+  fichero una vez ante `clave_no_valida`. El nombre del agente es el que declara
+  (`MAGI_AGENTE_NOMBRE` o su cliente MCP): sirve para leer, no da permisos.
 - Cada petición de un agente se evalúa entera en el servidor, leyendo las
-  tablas en el momento (ficha, permiso vigente, host `ssh` cubierto,
-  `sin-agentes` y nivel), y otra vez al aprobarla. Un host que el agente no ve
+  tablas en el momento (clave, modo vigente, host `ssh` cubierto, `sin-agentes`
+  y modo del host), y otra vez al aprobarla. Un host que el agente no ve
   da `host_no_disponible`, igual que uno que no existe. Los códigos de error de
   la puerta son contrato (`docs/manual/agentes.md`): no los renombres ni los
-  quites.
-- Las aprobaciones se dan solo en MAGI, con `Ctrl+K`, nunca por la puerta. Lo
+  quites. Son 26 desde la Fase 18b (salió `agente_retirado`, porque ya no hay
+  fichas), y `servidor_no_disponible` lo dan solo los clientes;
+  `nivel_insuficiente` conserva el nombre aunque ahora haya modos.
+- Modos (desde la Fase 18b): *mirar*, *con aprobación* y *libre*, por host,
+  grupo, etiqueta o todos («todos», nunca con *libre*); vale el mayor de los que
+  cubren el host. La vía libre no entra en hosts con verificaciones previas ni
+  en los suspendidos: para ellos cuenta como *con aprobación*. Los sensibles los
+  decide el modo (no hay casilla).
+- Vía libre: se prepara antes (`agentes.sh preparar_libre`) y se abre con
+  `Ctrl+K`; los hosts en rojo quedan sin marcar. Las órdenes libres corren con
+  `agentes.sh ejecutar_libre` y la bandera *no new privileges* (`setpriv
+  --no-new-privs` o `python3`): no quites ese bloqueo ni lo hagas opcional. sudo
+  va solo por el camino de MAGI y con el permiso de sudo del host; antes de
+  mandar una contraseña a un host con vía libre se compara su arranque con la
+  foto de antes, y las subórdenes con sudo de `agentes.sh` fijan `PATH` a las
+  carpetas del sistema (T166). La foto es una lista fija y no guarda contenido;
+  los argumentos de procesos se tapan antes de enseñarlos o anotarlos (T165).
+- Las aprobaciones se dan solo en MAGI, con `Ctrl+K`, nunca por la puerta: en la
+  vista Agentes o, desde la Fase 18b, en el panel de agentes de la pestaña
+  (`prefijo k`), que es la misma cola. Nada que pida la atención de la persona
+  se abre solo encima de un terminal (T164): aviso en la barra y una tecla con
+  el prefijo. Lo
   que ya delibera (snippet crítico, acción de servicio que deja algo parado,
   host con verificaciones) va por `PlanDeliberado::Agente`. Una petición se
-  resuelve una sola vez.
+  resuelve una sola vez. `Ctrl+K` no aprueba lo que no se ha abierto (`v`) y
+  pintado entero, medido por columnas; un diálogo con texto a medias no se
+  cierra por un evento externo (queda «YA NO PENDIENTE») y una guarda se traga
+  las teclas tras un cierre que la persona no pidió. Vale para toda aprobación
+  nueva.
 - Órdenes de lectura: solo las de la tabla fija de
   `src/agentes/ordenes_lectura.rs`, enteras y sin caracteres de shell; lo que no
   case es una orden de shell. No añadas órdenes que lean el contenido de
@@ -1138,32 +1176,63 @@ coméntalo con el desarrollador.
   tope, saneado, tapado (antes de recortar), topes y marcas de datos del host.
   Nada de eso va al log ni a REGISTRO; la actividad vive en la memoria del
   servidor (200 entradas, 16 MiB, una hora), y REGISTRO lleva el objetivo
-  tapado y recortado, nunca la salida.
+  tapado y recortado, nunca la salida. Lo estructurado (`datos`) pasa por
+  `tratar_texto_libre`, y los invisibles de Unicode se neutralizan con una sola
+  lista, `es_marca_peligrosa`, que usan también la vista, el diálogo y
+  `magi agentes`. Lo que la puerta anota sin tocar un host (denegaciones,
+  consultas de inventario y lo que no llegó a ejecutarse) tiene tope: 30 filas
+  por agente y minuto, con una de resumen; lo que toca un host se anota siempre.
 - Escrituras de agentes: diff en el servidor, comprobación de que el fichero no
   cambió antes de escribir, renombrador de `sftp.rs` y permisos conservados.
   Con sudo, `crates/magi-nucleo/scripts/agentes.sh` por la entrada estándar con
   su marca (`#MAGI-FIN`): `install` junto al destino y `mv`, orden a orden.
-  `ejecutar` con sudo exige `argv`: nunca `sudo sh -c`.
+  `ejecutar` con sudo exige `argv`: nunca `sudo sh -c`. La contraseña de sudo
+  va al host solo cuando el script escribe `MAGI-LISTO`, nunca junto al script;
+  con ella, `sudo -S -p '' -v` y la orden con `sudo -n` y la entrada vacía.
 - Ninguna llamada de la puerta espera más de 50 s: devuelve `Pendiente` y el
   agente sigue con `Esperar`.
+- Clientes de la puerta: antes de hablar, comprueban con `lstat` y `peer_cred`
+  que la carpeta y el socket son del usuario, sin enlaces ni permisos de grupo u
+  otros; `PideLlavero` solo va a conexiones `mcp`. Lo que MAGI arranca de fondo
+  (el servidor desde `magi mcp`, `secret-tool`) no hereda descriptores, entorno
+  ni entrada estándar, y lleva plazo. La puerta lee con su propia conexión
+  (`puerta::leer_propia`), nunca con `estado.lectura`, y tiene topes de
+  conexiones (16 sin saludar, 32 en total y, desde la Fase 18b, 16 por clave) y
+  de cola (16 MiB por conexión).
 - La configuración que escribe `magi agentes config` vive en
   `src/agentes/config_claude.rs`, con su instantánea. MAGI no escribe la
   configuración de Claude Code ni la de otras aplicaciones: da el bloque. En
   Linux no abre sockets Unix al sandbox (`allowAllUnixSockets` reabriría el
-  socket de siempre); el agente usa MCP.
+  socket de siempre); el agente usa MCP. Desde la Fase 18b, el bloque de Linux
+  no lleva la clave (la lee `magi mcp`) y sí `MAGI_AGENTE_NOMBRE`, y `config`
+  no rehace la clave salvo con `--rehacer`.
 - Avisos del escritorio (desde la Fase 18): sin shell, con plazo y solo con el
   agente y el host; en macOS, el texto va como argumento de `osascript` (`on run
   argv`), nunca dentro del script.
 - `rmcp` está fijado con `=`: súbelo con `agentes_e2e` en verde y revisa
   `cargo deny`. La puerta y `magi mcp` van solo por socket Unix y stdio: nunca
-  por HTTP ni TCP.
+  por HTTP ni TCP. Va sin las features por defecto (`server`, `macros` y
+  `transport-io`): no añadas HTTP ni OAuth. `magi mcp` no abre log, porque con
+  depuración volcaría datos de los hosts a disco.
 - Pruebas de los agentes (sin red externa ni Claude Code real): las unitarias,
-  en sus módulos (`cargo test -p magi-ssh --lib agentes::`); las de
-  integración, con `TZ=UTC cargo test -p magi-ssh --test agentes_servidor --test
-  agentes_ui --test agentes_e2e --test redimensionado`, con el servidor SSH de
-  prueba y un cliente MCP de prueba. Lo que necesita Claude Code real va al
-  guion del informe de implementación. Si tocas `agentes.sh`, pásale
-  `shellcheck`.
+  en sus módulos (`cargo test -p magi-ssh --lib -- agentes:: servidor::puerta`);
+  el almacén, con `cargo test -p magi-nucleo --test agentes_almacen`; las de
+  integración, con `TZ=UTC cargo test -p magi-ssh --test agentes_servidor
+  --test agentes_peticiones --test agentes_exec --test agentes_escritura --test
+  agentes_servicio --test agentes_cli_gestion --test agentes_mcp --test
+  agentes_cli --test agentes_ui --test agentes_aprobacion_ui --test
+  agentes_config --test agentes_comprobar --test agentes_ficha --test
+  agentes_modos --test agentes_libre --test agentes_panel_ui --test
+  agentes_e2e --test redimensionado` (`agentes_servicio` tarda unos 110 s a
+  propósito), con el servidor SSH de prueba y los binarios reales de `magi mcp`
+  y `magi agente`. Variables solo de depuración, que una compilación de release
+  ignora: `MAGI_AGENTE_SIN_ARRANQUE` y `MAGI_AGENTE_PLAZO_ENTRADA_MS`, y
+  `MAGI_PRUEBAS_HOGAR_UID` y `MAGI_PRUEBAS_RUNTIME_UID`, para que `magi agente
+  comprobar` no mire el `~/.ssh` ni el socket reales de quien corre las pruebas
+  (`MAGI_PRUEBAS_HOGAR_UID=-`). Lo que necesita Claude Code real va al guion
+  del informe de implementación. Si tocas `agentes.sh`, pásale `shellcheck` y
+  `shellcheck -s dash`, y prueba sus subórdenes con `dash`, `bash` y el `sh` de
+  BusyBox.
 ## Al terminar una fase (o al pausar la sesión)
 
 1. Busca el archivo markdown que tenga `checklist` en el nombre correspondiente

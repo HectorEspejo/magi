@@ -286,6 +286,13 @@ async fn un_mensaje_mal_formado_cierra_solo_ese_cliente() {
 
     let mut lector = cliente(&servidor::ruta_socket(&rutas), VERSION_PROTOCOLO).await;
     let _bienvenida: MensajeServidor = siguiente(&mut lector).await;
+    // Detrás de la Bienvenida van siempre los agentes conectados a la puerta
+    // (v12), aunque no haya ninguno.
+    let conectados: MensajeServidor = siguiente(&mut lector).await;
+    assert!(
+        matches!(&conectados, MensajeServidor::AgentesConectados { lista } if lista.is_empty()),
+        "{conectados:?}"
+    );
 
     lector
         .get_mut()
@@ -320,6 +327,7 @@ async fn el_apagado_por_orden_borra_socket_y_lock() {
         &MensajeCliente::Hola {
             version: VERSION_PROTOCOLO,
             pid: std::process::id(),
+            interactiva: false,
         },
     )
     .await;
@@ -412,6 +420,7 @@ async fn el_dialogo_de_contrasena_viaja_y_la_respuesta_abre_la_sesion() {
         &MensajeCliente::Hola {
             version: VERSION_PROTOCOLO,
             pid: 42,
+            interactiva: false,
         },
     )
     .await;

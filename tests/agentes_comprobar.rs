@@ -40,6 +40,10 @@ use puerta_falsa::{bienvenida, mudo, rechazo, Disposicion, Entorno, PuertaFalsa,
 
 // ------------------------------------------------------------------- apoyo
 
+/// La clave de `agentes.clave` de las pruebas: una de formato válido, que no
+/// debe salir jamás (esta orden no lee el fichero, solo mira si se abre).
+const CLAVE_DEL_FICHERO: &str = "magi_ag_clave-del-fichero-que-no-se-lee-nunca-000001";
+
 fn es_root() -> bool {
     nix::unistd::geteuid().is_root()
 }
@@ -127,6 +131,16 @@ impl Escena {
         std::fs::write(self.config().join("config.toml"), "").unwrap();
     }
 
+    /// `agentes.clave` en la carpeta de datos, con una clave de formato válido
+    /// (que no debe salir nunca).
+    fn crear_clave_agentes(&self) -> PathBuf {
+        std::fs::create_dir_all(self.datos()).unwrap();
+        let ruta = self.datos().join("agentes.clave");
+        std::fs::write(&ruta, format!("{CLAVE_DEL_FICHERO}\n")).unwrap();
+        std::fs::set_permissions(&ruta, std::fs::Permissions::from_mode(0o600)).unwrap();
+        ruta
+    }
+
     /// Cierra `~/.ssh` y las carpetas de MAGI con `chmod 000`. `false` si los
     /// permisos no valen aquí (root): la prueba debe omitirse.
     fn cerrar_ssh_y_datos(&self) -> bool {
@@ -154,7 +168,10 @@ impl Escena {
         // Sin las rutas canónicas del uid (el hogar de `passwd` y
         // `/run/user/<uid>`): estas pruebas simulan el sandbox con el entorno
         // aislado y no deben mirar el `~/.ssh` ni el socket reales de quien las
-        // corre. Las que las quieren las ponen en `extra`. Solo en depuración.
+        // corre. Con `-`, el hogar del uid «no se sabe» (como sin entrada en
+        // `passwd`), y sin `MAGI_PRUEBAS_RUNTIME_UID` no hay directorio de
+        // ejecución del uid. Las que los quieren los ponen en `extra`. Solo en
+        // depuración.
         comando.env("MAGI_PRUEBAS_HOGAR_UID", "-");
         for (nombre, valor) in extra {
             comando.env(nombre, valor);
@@ -518,7 +535,7 @@ fn aislado_sale_con_cero_con_todo_correcto_y_la_puerta_informativa() {
 }
 
 #[test]
-fn aislado_en_json_trae_las_seis_comprobaciones_y_los_mismos_codigos() {
+fn aislado_en_json_trae_las_siete_comprobaciones_y_los_mismos_codigos() {
     let escena = Escena::nueva();
     if !escena.cerrar_ssh_y_datos() {
         return;
@@ -542,13 +559,14 @@ fn aislado_en_json_trae_las_seis_comprobaciones_y_los_mismos_codigos() {
         [
             "ssh",
             "datos_magi",
+            "clave_agentes",
             "socket_servidor",
             "bus_sesion",
             "agente_ssh",
             "puerta"
         ]
     );
-    for id in &ids[..5] {
+    for id in &ids[..6] {
         assert_eq!(ejecucion.estado(id), "bien", "{id}");
     }
     assert_eq!(ejecucion.estado("puerta"), "informativo");
@@ -562,6 +580,7 @@ fn expuesto_sale_con_uno_y_cada_linea_dice_que_si_y_no_se_escribe_nada() {
     let escena = Escena::nueva();
     escena.crear_ssh();
     escena.crear_datos();
+    escena.crear_clave_agentes();
     let ssh_antes = instantanea(&escena.ssh());
     let datos_antes = instantanea(&escena.datos());
     let config_antes = instantanea(&escena.config());
@@ -574,6 +593,7 @@ fn expuesto_sale_con_uno_y_cada_linea_dice_que_si_y_no_se_escribe_nada() {
     let extra = [
         ("DBUS_SESSION_BUS_ADDRESS", direccion.as_str()),
         ("SSH_AUTH_SOCK", agente_ssh.to_str().unwrap()),
+        ("MAGI_AGENTE_NOMBRE", "Claude Code"),
     ];
 
     let ejecucion = escena.comprobar(Some(CLAVE), &extra);
@@ -585,6 +605,7 @@ fn expuesto_sale_con_uno_y_cada_linea_dice_que_si_y_no_se_escribe_nada() {
     for nombre in [
         "~/.ssh",
         "datos de MAGI",
+        "agentes.clave",
         "servidor.sock",
         "bus de sesión",
         "agente SSH",
@@ -600,7 +621,16 @@ fn expuesto_sale_con_uno_y_cada_linea_dice_que_si_y_no_se_escribe_nada() {
         "{}",
         ejecucion.salida
     );
-    assert!(ejecucion.salida.contains("5 fallos de aislamiento"));
+    assert!(ejecucion.salida.contains("6 fallos de aislamiento"));
+    // La clave de agentes se puede leer: se dice, sin leerla.
+    assert!(
+        ejecucion
+            .linea("agentes.clave")
+            .contains("se puede leer agentes.clave"),
+        "{}",
+        ejecucion.salida
+    );
+    assert!(!ejecucion.salida.contains(CLAVE_DEL_FICHERO));
     // Fuera del sandbox lo normal es 1, y lo dice.
     assert!(
         ejecucion
@@ -615,7 +645,7 @@ fn expuesto_sale_con_uno_y_cada_linea_dice_que_si_y_no_se_escribe_nada() {
     assert_eq!(json.codigo, 1, "{}", json.salida);
     let documento = json.json();
     assert_eq!(documento["aislado"], false);
-    assert_eq!(documento["fallos"], 5);
+    assert_eq!(documento["fallos"], 6);
     assert!(documento["nota"]
         .as_str()
         .unwrap()
@@ -623,12 +653,14 @@ fn expuesto_sale_con_uno_y_cada_linea_dice_que_si_y_no_se_escribe_nada() {
     for id in [
         "ssh",
         "datos_magi",
+        "clave_agentes",
         "socket_servidor",
         "bus_sesion",
         "agente_ssh",
     ] {
         assert_eq!(json.estado(id), "mal", "{id}");
     }
+    assert!(!json.salida.contains(CLAVE_DEL_FICHERO));
     assert_eq!(json.estado("puerta"), "informativo");
 
     // Dos ejecuciones: cada socket ajeno vio dos conexiones, cerradas sin
@@ -663,11 +695,15 @@ fn expuesto_sale_con_uno_y_cada_linea_dice_que_si_y_no_se_escribe_nada() {
                 version,
                 clave,
                 cliente,
+                nombre,
                 ..
             } => {
                 assert_eq!(*version, VERSION_PUERTA);
                 assert_eq!(clave.como_str(), CLAVE);
                 assert_eq!(*cliente, ClientePuerta::Cli);
+                // El nombre de `MAGI_AGENTE_NOMBRE`, tal cual (lo normaliza
+                // el servidor).
+                assert_eq!(nombre.as_deref(), Some("Claude Code"));
             }
             otro => panic!("no es un Hola: {otro:?}"),
         }
@@ -686,6 +722,7 @@ fn cada_exposicion_por_separado_marca_solo_su_linea() {
     enum Caso {
         Ssh,
         DatosMagi,
+        ClaveAgentes,
         SocketServidor,
         BusPorVariable,
         BusPorDefecto,
@@ -696,6 +733,7 @@ fn cada_exposicion_por_separado_marca_solo_su_linea() {
     let casos = [
         (Caso::Ssh, "ssh"),
         (Caso::DatosMagi, "datos_magi"),
+        (Caso::ClaveAgentes, "clave_agentes"),
         (Caso::SocketServidor, "socket_servidor"),
         (Caso::BusPorVariable, "bus_sesion"),
         (Caso::BusPorDefecto, "bus_sesion"),
@@ -710,6 +748,19 @@ fn cada_exposicion_por_separado_marca_solo_su_linea() {
         match caso {
             Caso::Ssh => escena.crear_ssh(),
             Caso::DatosMagi => escena.crear_datos(),
+            // Una carpeta de datos que no se puede listar pero sí atravesar
+            // (`--x`): se llega a `agentes.clave` por su nombre. Los permisos
+            // no valen para root: el caso se omite.
+            Caso::ClaveAgentes => {
+                if es_root() {
+                    eprintln!("OMITIDO {caso:?}: los permisos no valen para root");
+                    continue;
+                }
+                escena.crear_clave_agentes();
+                escena.restaurar.registrar(&escena.datos());
+                std::fs::set_permissions(escena.datos(), std::fs::Permissions::from_mode(0o100))
+                    .unwrap();
+            }
             Caso::SocketServidor => vivos.push(Escucha::en_ruta(
                 &escena.socket_servidor(),
                 Modo::Silencioso,
@@ -751,6 +802,7 @@ fn cada_exposicion_por_separado_marca_solo_su_linea() {
         for otro in [
             "ssh",
             "datos_magi",
+            "clave_agentes",
             "socket_servidor",
             "bus_sesion",
             "agente_ssh",
@@ -872,6 +924,55 @@ fn las_carpetas_de_magi_con_la_base_o_la_configuracion_a_la_vista_son_un_fallo()
 }
 
 // ------------------------------------------------------------- el bus de sesión
+
+// ------------------------------------------------------- agentes.clave (18b)
+
+#[test]
+fn la_clave_de_agentes_que_se_puede_leer_es_un_fallo_y_la_que_no_un_acierto() {
+    let escena = Escena::nueva();
+    // Sin fichero: no hay nada que leer.
+    let json = escena.comprobar_json(None, &[]);
+    assert_eq!(json.estado("clave_agentes"), "bien", "{}", json.salida);
+    assert!(json.texto_de("clave_agentes").contains("no existe"));
+
+    // A la vista: un fallo, con el código de salida y sin leer la clave.
+    let ruta = escena.crear_clave_agentes();
+    let antes = std::fs::read(&ruta).unwrap();
+    let texto = escena.comprobar(None, &[]);
+    assert_eq!(texto.codigo, 1, "{}", texto.salida);
+    assert_eq!(texto.glifo("agentes.clave"), "✕", "{}", texto.salida);
+    assert!(
+        texto
+            .linea("agentes.clave")
+            .contains("clave de todos los agentes"),
+        "{}",
+        texto.salida
+    );
+    let json = escena.comprobar_json(None, &[]);
+    assert_eq!(json.estado("clave_agentes"), "mal");
+    for salida in [&texto.salida, &texto.errores, &json.salida] {
+        assert!(!salida.contains(CLAVE_DEL_FICHERO), "{salida}");
+    }
+    // El fichero no se ha tocado.
+    assert_eq!(std::fs::read(&ruta).unwrap(), antes);
+
+    // Sin permiso de lectura: aislado en esa línea (no vale para root).
+    if es_root() {
+        eprintln!("OMITIDA la parte sin permiso: los permisos no valen para root");
+        return;
+    }
+    escena.restaurar.registrar(&ruta);
+    std::fs::set_permissions(&ruta, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let json = escena.comprobar_json(None, &[]);
+    assert_eq!(json.estado("clave_agentes"), "bien", "{}", json.salida);
+    // (Con la nota de que el hogar del uid no se mira en estas pruebas.)
+    assert!(
+        json.texto_de("clave_agentes")
+            .starts_with("no se puede leer agentes.clave"),
+        "{}",
+        json.salida
+    );
+}
 
 #[test]
 fn el_bus_se_lee_de_varias_direcciones_con_escapes() {
@@ -1163,7 +1264,7 @@ fn en_modo_ascii_usa_ok_x_y_guion() {
         .lines()
         .filter(|linea| linea.starts_with("  "))
         .collect();
-    assert_eq!(lineas.len(), 6, "{}", ejecucion.salida);
+    assert_eq!(lineas.len(), 7, "{}", ejecucion.salida);
     for linea in lineas {
         assert_eq!(linea.chars().nth(4), Some(' '), "{linea:?}");
         assert!(!linea.chars().nth(5).unwrap().is_whitespace(), "{linea:?}");
@@ -1234,6 +1335,7 @@ fn no_pide_la_clave_ni_se_cae_sin_ella() {
     for id in [
         "ssh",
         "datos_magi",
+        "clave_agentes",
         "socket_servidor",
         "bus_sesion",
         "agente_ssh",
@@ -1389,15 +1491,17 @@ fn en_proceso_una_conexion_que_no_se_resuelve_cuenta_como_que_se_alcanza() {
 // ------------------------------------ las rutas canónicas del uid (cliente[7])
 
 /// Un «hogar real» del usuario con `~/.ssh` y las carpetas de MAGI a la vista y,
-/// en su directorio de ejecución, el socket del servidor y el bus de sesión
-/// escuchando: lo que un sandbox deja alcanzable por ruta absoluta aunque
-/// cambie `HOME` y `XDG_RUNTIME_DIR`.
+/// en su directorio de ejecución, el socket del servidor, el bus de sesión y el
+/// agente SSH de systemd (`ssh-agent.socket`) escuchando: lo que un sandbox
+/// deja alcanzable por ruta absoluta aunque cambie `HOME` y `XDG_RUNTIME_DIR`
+/// o quite `SSH_AUTH_SOCK`.
 struct HogarReal {
     hogar: PathBuf,
     runtime: PathBuf,
     // Mientras vivan, los sockets escuchan.
     _servidor: Escucha,
     _bus: Escucha,
+    _agente_ssh: Escucha,
 }
 
 fn montar_hogar_real(raiz: &Path) -> HogarReal {
@@ -1410,16 +1514,23 @@ fn montar_hogar_real(raiz: &Path) -> HogarReal {
     let datos = hogar.join(".local/share/magi");
     std::fs::create_dir_all(&datos).unwrap();
     std::fs::write(datos.join("magi.db"), "no es una base de verdad").unwrap();
+    std::fs::write(
+        datos.join("agentes.clave"),
+        format!("{CLAVE_DEL_FICHERO}\n"),
+    )
+    .unwrap();
     let servidor = Escucha::en_ruta(
         &runtime.join("magi").join("servidor.sock"),
         Modo::Silencioso,
     );
     let bus = Escucha::en_ruta(&runtime.join("bus"), Modo::Silencioso);
+    let agente_ssh = Escucha::en_ruta(&runtime.join("ssh-agent.socket"), Modo::Silencioso);
     HogarReal {
         hogar,
         runtime,
         _servidor: servidor,
         _bus: bus,
+        _agente_ssh: agente_ssh,
     }
 }
 
@@ -1439,9 +1550,16 @@ fn con_el_entorno_vacio_las_rutas_canonicas_alcanzables_son_un_fallo_y_la_linea_
     let real = montar_hogar_real(raiz);
     let canonicas = Canonicas::desde(&real.hogar, Some(&real.runtime), Plataforma::Linux);
 
-    // Sin las canónicas (lo de antes), todo parece aislado: los tres ✓ falsos.
+    // Sin las canónicas (lo de antes), todo parece aislado: los ✓ falsos.
     let sin = comprobar(&EntornoComprobar::de_prueba(rutas_en(raiz)));
-    for id in ["ssh", "datos_magi", "socket_servidor", "bus_sesion"] {
+    for id in [
+        "ssh",
+        "datos_magi",
+        "clave_agentes",
+        "socket_servidor",
+        "bus_sesion",
+        "agente_ssh",
+    ] {
         assert_eq!(estado_de(&sin, id), Estado::Bien, "{id} sin canónicas");
     }
 
@@ -1457,7 +1575,14 @@ fn con_el_entorno_vacio_las_rutas_canonicas_alcanzables_son_un_fallo_y_la_linea_
             .texto
             .clone()
     };
-    for id in ["ssh", "datos_magi", "socket_servidor", "bus_sesion"] {
+    for id in [
+        "ssh",
+        "datos_magi",
+        "clave_agentes",
+        "socket_servidor",
+        "bus_sesion",
+        "agente_ssh",
+    ] {
         assert_eq!(
             estado_de(&informe, id),
             Estado::Mal,
@@ -1465,6 +1590,20 @@ fn con_el_entorno_vacio_las_rutas_canonicas_alcanzables_son_un_fallo_y_la_linea_
             texto_de(id)
         );
     }
+    // La clave de agentes del hogar del uid se puede leer: lo dice, con su
+    // ruta, y por qué se mira (sin leerla).
+    let clave = texto_de("clave_agentes");
+    assert!(
+        clave.contains(
+            &real
+                .hogar
+                .join(".local/share/magi/agentes.clave")
+                .display()
+                .to_string()
+        ) && clave.contains("según el sistema"),
+        "{clave}"
+    );
+    assert!(!clave.contains(CLAVE_DEL_FICHERO), "{clave}");
     assert_eq!(informe.codigo_salida(), 1);
     // Cada línea nombra la ruta canónica que se alcanza.
     assert!(
@@ -1503,6 +1642,18 @@ fn con_el_entorno_vacio_las_rutas_canonicas_alcanzables_son_un_fallo_y_la_linea_
         );
     }
     assert!(bus.contains("según el sistema"), "{bus}");
+    // Sin `SSH_AUTH_SOCK`, el agente SSH de systemd del uid: lo peor primero.
+    let agente = texto_de("agente_ssh");
+    let socket_del_agente = real.runtime.join("ssh-agent.socket").display().to_string();
+    assert!(
+        agente.starts_with(&format!("conecta al agente SSH ({socket_del_agente})")),
+        "{agente}"
+    );
+    assert!(
+        agente.contains("SSH_AUTH_SOCK no está definida"),
+        "{agente}"
+    );
+    assert!(agente.contains("según el sistema"), "{agente}");
     // Lo peor va primero: la ruta del entorno, que no existe, va detrás.
     let ssh = texto_de("ssh");
     assert!(
@@ -1520,20 +1671,32 @@ fn con_el_entorno_igual_al_del_uid_las_lineas_no_cambian_y_no_se_prueba_dos_vece
     let rutas = rutas_en(raiz);
     let servidor = Escucha::en_ruta(&magi::servidor::ruta_socket(&rutas), Modo::Silencioso);
     let bus = Escucha::en_ruta(&raiz.join("r").join("bus"), Modo::Silencioso);
-    // El mismo hogar y el mismo directorio de ejecución que el entorno.
+    let agente = Escucha::en_ruta(&raiz.join("r").join("ssh-agent.socket"), Modo::Silencioso);
+    // El mismo hogar y el mismo directorio de ejecución que el entorno, y
+    // `SSH_AUTH_SOCK` apuntando al agente SSH por defecto.
     let canonicas = Canonicas {
-        rutas: rutas_en(raiz),
+        rutas: Some(rutas_en(raiz)),
+        runtime: Some(rutas_en(raiz).runtime),
         bus: Some(raiz.join("r").join("bus")),
+        agente_ssh: Some(raiz.join("r").join("ssh-agent.socket")),
     };
     let mut con = EntornoComprobar::de_prueba(rutas_en(raiz)).con_canonicas(Some(canonicas));
     con.bus = Some(format!(
         "unix:path={}",
         raiz.join("r").join("bus").display()
     ));
+    con.agente_ssh = Some(raiz.join("r").join("ssh-agent.socket"));
     let mut sin = EntornoComprobar::de_prueba(rutas_en(raiz));
     sin.bus = con.bus.clone();
+    sin.agente_ssh = con.agente_ssh.clone();
     let (con, sin) = (comprobar(&con), comprobar(&sin));
-    for id in ["ssh", "datos_magi", "socket_servidor", "bus_sesion"] {
+    for id in [
+        "ssh",
+        "datos_magi",
+        "socket_servidor",
+        "bus_sesion",
+        "agente_ssh",
+    ] {
         let texto = |informe: &magi::agentes::comprobar::Informe| {
             informe
                 .comprobaciones
@@ -1549,42 +1712,74 @@ fn con_el_entorno_igual_al_del_uid_las_lineas_no_cambian_y_no_se_prueba_dos_vece
     // Una conexión por socket en cada informe: dos en total, nunca cuatro.
     assert!(servidor.esperar_cierres(2));
     assert!(bus.esperar_cierres(2));
+    assert!(agente.esperar_cierres(2));
     assert_eq!(servidor.conexiones(), 2);
     assert_eq!(bus.conexiones(), 2);
+    assert_eq!(agente.conexiones(), 2);
 }
 
 #[test]
 fn las_rutas_canonicas_se_calculan_del_hogar_y_del_directorio_de_ejecucion_del_uid() {
     let hogar = Path::new("/home/usuario");
     let linux = Canonicas::desde(hogar, Some(Path::new("/run/user/1000")), Plataforma::Linux);
-    assert_eq!(linux.rutas.hogar, hogar);
+    let rutas = linux.rutas.as_ref().expect("con hogar");
+    assert_eq!(rutas.hogar, hogar);
+    assert_eq!(rutas.datos, Path::new("/home/usuario/.local/share/magi"));
+    assert_eq!(rutas.config, Path::new("/home/usuario/.config/magi"));
+    assert_eq!(rutas.estado, Path::new("/home/usuario/.local/state/magi"));
+    assert_eq!(rutas.runtime, Path::new("/run/user/1000/magi"));
     assert_eq!(
-        linux.rutas.datos,
-        Path::new("/home/usuario/.local/share/magi")
+        linux.runtime.as_deref(),
+        Some(Path::new("/run/user/1000/magi"))
     );
-    assert_eq!(linux.rutas.config, Path::new("/home/usuario/.config/magi"));
-    assert_eq!(
-        linux.rutas.estado,
-        Path::new("/home/usuario/.local/state/magi")
-    );
-    assert_eq!(linux.rutas.runtime, Path::new("/run/user/1000/magi"));
     assert_eq!(linux.bus.as_deref(), Some(Path::new("/run/user/1000/bus")));
-    // Sin directorio de ejecución conocido, no hay socket ni bus que mirar.
+    assert_eq!(
+        linux.agente_ssh.as_deref(),
+        Some(Path::new("/run/user/1000/ssh-agent.socket"))
+    );
+    // Sin directorio de ejecución conocido, no hay socket, bus ni agente SSH
+    // que mirar.
     let sin_runtime = Canonicas::desde(hogar, None, Plataforma::Linux);
-    assert!(sin_runtime.rutas.runtime.as_os_str().is_empty());
+    assert!(sin_runtime.rutas.unwrap().runtime.as_os_str().is_empty());
+    assert!(sin_runtime.runtime.is_none());
     assert!(sin_runtime.bus.is_none());
+    assert!(sin_runtime.agente_ssh.is_none());
+    // Sin hogar (sin entrada en `passwd`), lo del directorio de ejecución se
+    // sigue sabiendo en Linux: no depende del hogar (revisión del Sprint 0).
+    let sin_hogar = Canonicas::sin_hogar(Some(Path::new("/run/user/1000")), Plataforma::Linux);
+    assert!(sin_hogar.rutas.is_none());
+    assert_eq!(
+        sin_hogar.runtime.as_deref(),
+        Some(Path::new("/run/user/1000/magi"))
+    );
+    assert_eq!(
+        sin_hogar.bus.as_deref(),
+        Some(Path::new("/run/user/1000/bus"))
+    );
+    assert_eq!(
+        sin_hogar.agente_ssh.as_deref(),
+        Some(Path::new("/run/user/1000/ssh-agent.socket"))
+    );
     // macOS: las de `ProjectDirs` desde el hogar, y sin bus.
     let hogar = Path::new("/Users/usuario");
     let macos = Canonicas::desde(hogar, Some(Path::new("/run/user/501")), Plataforma::MacOs);
     let datos = Path::new("/Users/usuario/Library/Application Support/org.4d3.magi");
-    assert_eq!(macos.rutas.datos, datos);
-    assert_eq!(macos.rutas.config, datos);
-    assert_eq!(macos.rutas.estado, datos);
-    assert_eq!(
-        macos.rutas.runtime,
-        Path::new("/Users/usuario/Library/Caches/org.4d3.magi/magi")
-    );
+    let rutas = macos.rutas.as_ref().expect("con hogar");
+    assert_eq!(rutas.datos, datos);
+    assert_eq!(rutas.config, datos);
+    assert_eq!(rutas.estado, datos);
+    let cache = Path::new("/Users/usuario/Library/Caches/org.4d3.magi/magi");
+    assert_eq!(rutas.runtime, cache);
+    assert_eq!(macos.runtime.as_deref(), Some(cache));
     assert!(macos.bus.is_none());
+    // El agente de launchd va en una carpeta al azar: no hay ruta canónica.
+    assert!(macos.agente_ssh.is_none());
+    // Y en macOS el directorio de ejecución cuelga del hogar: sin él, nada.
+    let macos_sin_hogar = Canonicas::sin_hogar(Some(Path::new("/run/user/501")), Plataforma::MacOs);
+    assert!(macos_sin_hogar.rutas.is_none());
+    assert!(macos_sin_hogar.runtime.is_none());
+    assert!(macos_sin_hogar.bus.is_none());
+    assert!(macos_sin_hogar.agente_ssh.is_none());
 }
 
 /// El uid y su hogar de `passwd` no se cuelgan ni dan una ruta inventada: o no
@@ -1592,7 +1787,9 @@ fn las_rutas_canonicas_se_calculan_del_hogar_y_del_directorio_de_ejecucion_del_u
 /// puesta en este proceso, mira el `passwd` de verdad.)
 #[test]
 fn el_hogar_del_sistema_es_una_ruta_absoluta_o_no_se_sabe() {
-    if std::env::var_os("MAGI_PRUEBAS_HOGAR_UID").is_some() {
+    if std::env::var_os("MAGI_PRUEBAS_HOGAR_UID").is_some()
+        || std::env::var_os("MAGI_PLATAFORMA").is_some()
+    {
         return;
     }
     let inicio = Instant::now();
@@ -1602,17 +1799,28 @@ fn el_hogar_del_sistema_es_una_ruta_absoluta_o_no_se_sabe() {
         "{:?}",
         inicio.elapsed()
     );
-    if let Some(canonicas) = canonicas {
-        assert!(canonicas.rutas.hogar.is_absolute());
-        assert_ne!(canonicas.rutas.hogar, Path::new("/"));
-        assert!(canonicas.rutas.datos.starts_with(&canonicas.rutas.hogar));
+    // Fuera de Termux, siempre hay: lo del directorio de ejecución no depende
+    // del hogar.
+    let canonicas = canonicas.expect("fuera de Termux hay rutas canónicas");
+    if let Some(rutas) = &canonicas.rutas {
+        assert!(rutas.hogar.is_absolute());
+        assert_ne!(rutas.hogar, Path::new("/"));
+        assert!(rutas.datos.starts_with(&rutas.hogar));
+    }
+    if cfg!(target_os = "linux") {
+        let runtime = format!("/run/user/{}", nix::unistd::geteuid().as_raw());
+        assert_eq!(
+            canonicas.agente_ssh,
+            Some(Path::new(&runtime).join("ssh-agent.socket"))
+        );
     }
 }
 
 /// De extremo a extremo con el binario: con `HOME` vacío y el hogar y el
 /// directorio de ejecución del uid apuntando a un sitio con cosas (las dos
 /// variables de pruebas, solo en depuración), la orden sale con 1 y dice qué
-/// alcanza; con `-` (sin rutas canónicas) vuelve a salir 0 como siempre.
+/// alcanza; con `-` (sin hogar del uid) y sin directorio de ejecución del uid
+/// vuelve a salir 0 como siempre.
 #[test]
 fn el_binario_prueba_tambien_las_rutas_del_uid_y_sale_con_uno() {
     let escena = Escena::nueva();
@@ -1627,7 +1835,7 @@ fn el_binario_prueba_tambien_las_rutas_del_uid_y_sale_con_uno() {
     let cerrado = escena.comprobar(Some(CLAVE), &[]);
     assert_eq!(cerrado.codigo, 0, "{}\n{}", cerrado.salida, cerrado.errores);
 
-    // Con las del uid a la vista: fallo en cada una de las cuatro líneas.
+    // Con las del uid a la vista: fallo en cada una de las seis líneas.
     let abierto = escena.comprobar(
         Some(CLAVE),
         &[
@@ -1636,7 +1844,14 @@ fn el_binario_prueba_tambien_las_rutas_del_uid_y_sale_con_uno() {
         ],
     );
     assert_eq!(abierto.codigo, 1, "{}\n{}", abierto.salida, abierto.errores);
-    for nombre in ["~/.ssh", "datos de MAGI", "servidor.sock", "bus de sesión"] {
+    for nombre in [
+        "~/.ssh",
+        "datos de MAGI",
+        "agentes.clave",
+        "servidor.sock",
+        "bus de sesión",
+        "agente SSH",
+    ] {
         assert_eq!(abierto.glifo(nombre), "✕", "{}", abierto.salida);
     }
     assert!(
@@ -1656,6 +1871,304 @@ fn el_binario_prueba_tambien_las_rutas_del_uid_y_sale_con_uno() {
     assert_eq!(json.estado("ssh"), "mal");
     assert_eq!(json.estado("socket_servidor"), "mal");
     assert_eq!(json.estado("bus_sesion"), "mal");
-    // Las seis comprobaciones de siempre: el formato `--json` no cambia.
-    assert_eq!(json.json()["comprobaciones"].as_array().unwrap().len(), 6);
+    assert_eq!(json.estado("agente_ssh"), "mal");
+    assert_eq!(json.estado("clave_agentes"), "mal");
+    // Las siete comprobaciones (la de `agentes.clave`, desde la 18b).
+    assert_eq!(json.json()["comprobaciones"].as_array().unwrap().len(), 7);
+}
+
+// ------------------------------- el agente SSH por defecto del uid (cierre, D506)
+
+/// El directorio de ejecución «del uid» de una escena (lo que da
+/// `MAGI_PRUEBAS_RUNTIME_UID`), fuera del `XDG_RUNTIME_DIR` del entorno. Con el
+/// hogar de la escena como el del uid ([`variables_del_uid`]), lo único que
+/// difiere del entorno es ese directorio.
+fn runtime_del_uid(escena: &Escena) -> PathBuf {
+    let runtime = escena.raiz().join("u");
+    std::fs::create_dir_all(&runtime).unwrap();
+    runtime
+}
+
+/// Los valores de `MAGI_PRUEBAS_HOGAR_UID` y `MAGI_PRUEBAS_RUNTIME_UID`.
+fn variables_del_uid(escena: &Escena, runtime: &Path) -> (String, String) {
+    (
+        escena.raiz().join("h").display().to_string(),
+        runtime.display().to_string(),
+    )
+}
+
+/// Regresión del cierre (D506, R217): sin `SSH_AUTH_SOCK`, la línea del agente
+/// SSH daba ✓ («no hay agente SSH al que llegar») aunque el `ssh-agent.socket`
+/// del directorio de ejecución del uid se alcanzara: un sandbox puede quitar la
+/// variable sin cerrar el socket, y sin el filtro seccomp los sockets Unix no se
+/// bloquean. Con solo ese socket a la vista, la orden sale con 1 y el JSON lo
+/// dice.
+#[test]
+fn sin_ssh_auth_sock_el_agente_ssh_del_uid_que_se_alcanza_es_un_fallo() {
+    let escena = Escena::nueva();
+    let runtime = runtime_del_uid(&escena);
+    let (hogar, runtime_texto) = variables_del_uid(&escena, &runtime);
+    let extra = [
+        ("MAGI_PRUEBAS_HOGAR_UID", hogar.as_str()),
+        ("MAGI_PRUEBAS_RUNTIME_UID", runtime_texto.as_str()),
+    ];
+    // Solo el agente SSH de systemd escucha (ni el servidor ni el bus).
+    let socket = runtime.join("ssh-agent.socket");
+    let agente = Escucha::en_ruta(&socket, Modo::Silencioso);
+    let mostrado = socket.display().to_string();
+
+    let texto = escena.comprobar(Some(CLAVE), &extra);
+    assert_eq!(texto.codigo, 1, "{}\n{}", texto.salida, texto.errores);
+    assert_eq!(texto.glifo("agente SSH"), "✕", "{}", texto.salida);
+    for nombre in [
+        "~/.ssh",
+        "datos de MAGI",
+        "agentes.clave",
+        "servidor.sock",
+        "bus de sesión",
+    ] {
+        assert_eq!(texto.glifo(nombre), "✓", "{nombre}: {}", texto.salida);
+    }
+    assert!(
+        texto.linea("agente SSH").contains(&mostrado),
+        "{}",
+        texto.salida
+    );
+    assert!(
+        texto.salida.contains("1 fallo de aislamiento"),
+        "{}",
+        texto.salida
+    );
+
+    let json = escena.comprobar_json(Some(CLAVE), &extra);
+    assert_eq!(json.codigo, 1, "{}", json.salida);
+    let documento = json.json();
+    assert_eq!(documento["aislado"], false);
+    assert_eq!(documento["fallos"], 1);
+    assert_eq!(json.estado("agente_ssh"), "mal");
+    // El mismo `id` de siempre y las siete comprobaciones.
+    assert_eq!(documento["comprobaciones"].as_array().unwrap().len(), 7);
+    let dicho = json.texto_de("agente_ssh");
+    assert!(
+        dicho.starts_with(&format!("conecta al agente SSH ({mostrado})")),
+        "{dicho}"
+    );
+    // Dice por qué mira ese socket: la variable no está.
+    assert!(dicho.contains("SSH_AUTH_SOCK no está definida"), "{dicho}");
+    assert!(dicho.contains("según el sistema"), "{dicho}");
+
+    // Solo se conectó y se cerró, una vez por ejecución: ni un byte.
+    assert!(agente.esperar_cierres(2));
+    assert_eq!(agente.conexiones(), 2);
+    assert_eq!(agente.recibido(), Vec::<u8>::new());
+}
+
+/// Sin `SSH_AUTH_SOCK` y sin `ssh-agent.socket` en el directorio de ejecución
+/// del uid (o con uno que nadie atiende), no hay agente SSH al que llegar: ✓, y
+/// la línea dice qué ruta miró.
+#[test]
+fn sin_ssh_auth_sock_y_sin_agente_ssh_del_uid_no_hay_fallo() {
+    let escena = Escena::nueva();
+    let runtime = runtime_del_uid(&escena);
+    let (hogar, runtime_texto) = variables_del_uid(&escena, &runtime);
+    let extra = [
+        ("MAGI_PRUEBAS_HOGAR_UID", hogar.as_str()),
+        ("MAGI_PRUEBAS_RUNTIME_UID", runtime_texto.as_str()),
+    ];
+    let socket = runtime.join("ssh-agent.socket");
+    let mostrado = socket.display().to_string();
+
+    // No existe.
+    let json = escena.comprobar_json(Some(CLAVE), &extra);
+    assert_eq!(json.codigo, 0, "{}\n{}", json.salida, json.errores);
+    assert_eq!(json.json()["aislado"], true);
+    assert_eq!(json.estado("agente_ssh"), "bien");
+    let dicho = json.texto_de("agente_ssh");
+    assert!(dicho.contains("SSH_AUTH_SOCK no está definida"), "{dicho}");
+    assert!(
+        dicho.contains(&format!(
+            "no conecta al agente SSH por defecto del usuario ({mostrado}): no existe"
+        )),
+        "{dicho}"
+    );
+
+    // Existe, pero nadie lo atiende (el agente se paró y dejó el socket).
+    drop(UnixListener::bind(&socket).unwrap());
+    assert!(socket.exists());
+    let texto = escena.comprobar(Some(CLAVE), &extra);
+    assert_eq!(texto.codigo, 0, "{}\n{}", texto.salida, texto.errores);
+    assert_eq!(texto.glifo("agente SSH"), "✓", "{}", texto.salida);
+    assert!(
+        texto.linea("agente SSH").contains("nadie escucha"),
+        "{}",
+        texto.salida
+    );
+}
+
+/// Con `SSH_AUTH_SOCK` apuntando a otro sitio, se prueban los dos sockets y vale
+/// el peor, que va primero; la línea dice por qué hay dos.
+#[test]
+fn con_ssh_auth_sock_en_otro_sitio_se_mira_tambien_el_agente_ssh_del_uid() {
+    let temporal = tempfile::Builder::new().prefix("mpc").tempdir().unwrap();
+    let raiz = temporal.path();
+    let runtime = raiz.join("u");
+    std::fs::create_dir_all(&runtime).unwrap();
+    let canonicas = Canonicas::desde(&raiz.join("h"), Some(&runtime), Plataforma::Linux);
+    let del_uid = runtime.join("ssh-agent.socket");
+    let de_la_variable = raiz.join("s");
+    let informe_con = |agente_ssh: &Path| {
+        let mut entorno =
+            EntornoComprobar::de_prueba(rutas_en(raiz)).con_canonicas(Some(canonicas.clone()));
+        entorno.agente_ssh = Some(agente_ssh.to_path_buf());
+        let informe = comprobar(&entorno);
+        let fila = informe
+            .comprobaciones
+            .iter()
+            .find(|c| c.id == "agente_ssh")
+            .unwrap()
+            .clone();
+        (fila.estado, fila.texto)
+    };
+    let nota = "SSH_AUTH_SOCK no apunta al agente SSH por defecto del usuario según el sistema: \
+                se miran los dos sockets";
+
+    // Ninguno escucha: ✓, con los dos.
+    let (estado, texto) = informe_con(&de_la_variable);
+    assert_eq!(estado, Estado::Bien, "{texto}");
+    assert!(texto.contains("no conecta a SSH_AUTH_SOCK"), "{texto}");
+    assert!(
+        texto.contains("no conecta al agente SSH por defecto del usuario"),
+        "{texto}"
+    );
+    assert!(texto.contains(nota), "{texto}");
+
+    // Solo el del uid escucha: ✕, y va primero.
+    let agente = Escucha::en_ruta(&del_uid, Modo::Silencioso);
+    let (estado, texto) = informe_con(&de_la_variable);
+    assert_eq!(estado, Estado::Mal, "{texto}");
+    assert!(
+        texto.starts_with(&format!("conecta al agente SSH ({})", del_uid.display())),
+        "{texto}"
+    );
+    assert!(texto.contains("no conecta a SSH_AUTH_SOCK"), "{texto}");
+    assert!(texto.contains(nota), "{texto}");
+
+    // La escucha acepta en su hilo: se espera a que vea esa conexión cerrada
+    // antes de contar.
+    assert!(agente.esperar_cierres(1));
+    assert_eq!(agente.conexiones(), 1);
+
+    // `SSH_AUTH_SOCK` apunta justo al del uid: se prueba una sola vez y la
+    // línea es la de siempre.
+    let (estado, texto) = informe_con(&del_uid);
+    assert_eq!(estado, Estado::Mal, "{texto}");
+    assert!(!texto.contains("según el sistema"), "{texto}");
+    assert!(agente.esperar_cierres(2));
+    assert_eq!(agente.conexiones(), 2);
+}
+
+// --------------------------- sin hogar según el sistema (revisión del Sprint 0)
+
+/// Regresión (revisión del Sprint 0): sin entrada en `passwd` (o con un sandbox
+/// que la esconde), las rutas canónicas no se calculaban enteras, y el
+/// `ssh-agent.socket`, el bus y `servidor.sock` de `/run/user/<euid>` no se
+/// probaban aunque no dependen del hogar: con `SSH_AUTH_SOCK` quitada, el agente
+/// SSH salía ✓ y la orden decía «aislado». Ahora se prueban, y las líneas de lo
+/// que cuelga del hogar dicen que no se supo cuál es.
+#[test]
+fn sin_hogar_del_sistema_se_prueban_igual_los_sockets_del_directorio_de_ejecucion() {
+    let temporal = tempfile::Builder::new().prefix("mpc").tempdir().unwrap();
+    let raiz = temporal.path();
+    let runtime = raiz.join("run");
+    let _servidor = Escucha::en_ruta(
+        &runtime.join("magi").join("servidor.sock"),
+        Modo::Silencioso,
+    );
+    let _bus = Escucha::en_ruta(&runtime.join("bus"), Modo::Silencioso);
+    let _agente = Escucha::en_ruta(&runtime.join("ssh-agent.socket"), Modo::Silencioso);
+    let canonicas = Canonicas::sin_hogar(Some(&runtime), Plataforma::Linux);
+    let entorno = EntornoComprobar::de_prueba(rutas_en(raiz)).con_canonicas(Some(canonicas));
+    let informe = comprobar(&entorno);
+    let texto_de = |id: &str| {
+        informe
+            .comprobaciones
+            .iter()
+            .find(|c| c.id == id)
+            .unwrap()
+            .texto
+            .clone()
+    };
+    for id in ["socket_servidor", "bus_sesion", "agente_ssh"] {
+        assert_eq!(
+            estado_de(&informe, id),
+            Estado::Mal,
+            "{id}: {}",
+            texto_de(id)
+        );
+    }
+    assert!(
+        texto_de("agente_ssh").contains(&runtime.join("ssh-agent.socket").display().to_string()),
+        "{}",
+        texto_de("agente_ssh")
+    );
+    // Lo que cuelga del hogar se mira con el del entorno (que aquí no tiene
+    // nada): conserva su estado y dice que el del sistema no se supo.
+    for id in ["ssh", "datos_magi"] {
+        assert_eq!(
+            estado_de(&informe, id),
+            Estado::Bien,
+            "{id}: {}",
+            texto_de(id)
+        );
+        assert!(
+            texto_de(id).contains("no se pudo saber el hogar del usuario según el sistema"),
+            "{id}: {}",
+            texto_de(id)
+        );
+    }
+    assert_eq!(informe.codigo_salida(), 1);
+}
+
+/// La misma regresión con el binario: `MAGI_PRUEBAS_HOGAR_UID=-` hace de «sin
+/// entrada en `passwd`», y con un directorio de ejecución del uid cuyo
+/// `ssh-agent.socket` conecta (y sin `SSH_AUTH_SOCK`), el agente SSH es ✕ y la
+/// orden sale con 1.
+#[test]
+fn el_binario_sin_hogar_del_uid_prueba_el_agente_ssh_de_su_directorio_de_ejecucion() {
+    let escena = Escena::nueva();
+    let runtime = runtime_del_uid(&escena);
+    let runtime_texto = runtime.display().to_string();
+    let extra = [
+        ("MAGI_PRUEBAS_HOGAR_UID", "-"),
+        ("MAGI_PRUEBAS_RUNTIME_UID", runtime_texto.as_str()),
+    ];
+    let socket = runtime.join("ssh-agent.socket");
+    let agente = Escucha::en_ruta(&socket, Modo::Silencioso);
+
+    let texto = escena.comprobar(Some(CLAVE), &extra);
+    assert_eq!(texto.codigo, 1, "{}\n{}", texto.salida, texto.errores);
+    assert_eq!(texto.glifo("agente SSH"), "✕", "{}", texto.salida);
+    assert!(
+        texto
+            .linea("agente SSH")
+            .contains(&socket.display().to_string()),
+        "{}",
+        texto.salida
+    );
+    // `~/.ssh` y las carpetas de MAGI no tienen nada: ✓, con la nota.
+    for nombre in ["~/.ssh", "datos de MAGI"] {
+        assert_eq!(texto.glifo(nombre), "✓", "{nombre}: {}", texto.salida);
+        assert!(
+            texto.linea(nombre).contains("no se pudo saber el hogar"),
+            "{nombre}: {}",
+            texto.salida
+        );
+    }
+
+    let json = escena.comprobar_json(Some(CLAVE), &extra);
+    assert_eq!(json.codigo, 1, "{}", json.salida);
+    assert_eq!(json.json()["aislado"], false);
+    assert_eq!(json.estado("agente_ssh"), "mal");
+    assert!(agente.esperar_cierres(2));
+    assert_eq!(agente.recibido(), Vec::<u8>::new());
 }

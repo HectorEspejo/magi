@@ -5,7 +5,8 @@
 //!
 //! Este módulo reúne lo común y reexporta las herramientas, que viven en dos
 //! ficheros: `puerta_sftp` (listar y leer) y `puerta_exec` (estado, logs,
-//! servicios y órdenes de lectura).
+//! servicios y órdenes de lectura). Las órdenes de lectura pasan por
+//! [`ejecutar_lectura`], que con vía libre en el host las corre bajo el bloqueo.
 //!
 //! **Lo que ve el agente nunca lleva datos del inventario** (D478): los textos
 //! de error de la conexión incluyen la dirección real del host («huella
@@ -13,7 +14,8 @@
 //! mensajes constantes y nunca se reenvía el texto original.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::future::Future;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -21,25 +23,136 @@ use tokio::sync::Mutex;
 
 use crate::agentes::herramientas::{ErrorPuerta, PeticionRemota, RespuestaHerramienta};
 use crate::agentes::protocolo::{ClientePuerta, CodigoError};
+use crate::modelo::Host;
 
 use super::conexiones::{conexion_para_canal, ConexionTomada, PoliticaConexion, UsoCanal};
 use super::EstadoServidor;
 
-pub(super) use super::puerta_exec::{ejecutar_lectura, estado_host, logs, servicios};
+pub(super) use super::puerta_exec::{estado_host, logs, servicios};
 pub(super) use super::puerta_sftp::{leer_fichero, listar_directorio};
 
 pub(super) type Estado = Arc<Mutex<EstadoServidor>>;
 pub(super) type Resultado = Result<RespuestaHerramienta, ErrorPuerta>;
 
+/// `ejecutar` con una orden de lectura (`puerta_exec::ejecutar_lectura`). Con
+/// vía libre en el host (decisión de Hector del 19 dic 2026), la orden corre
+/// también bajo el bloqueo (`setpriv` o `python3`), como una libre
+/// (`puerta_exec::ejecutar_lectura_con_bloqueo`), y con el turno de lectura del
+/// cerrojo de sudo del host, que se conserva hasta que acaba el `exec`: así
+/// tampoco corre mientras MAGI usa la contraseña de sudo de la persona en el
+/// host. Si el cerrojo no llega a tiempo, `ocupado` sin ejecutar nada. Sin vía
+/// libre con bloqueo, como siempre. Ni REGISTRO, ni la actividad, ni el resto
+/// de la lectura cambian: sigue siendo una lectura. Si el bloqueo ya no está
+/// (salida 90), se le dice a la vía libre como con una orden libre
+/// (`puerta_libre::bloqueo_perdido`: el host queda suspendido y suelta su
+/// permiso de sudo; revisión de cierre de la 18b, L9).
+pub(super) async fn ejecutar_lectura(
+    estado: &Estado,
+    peticion: &PeticionRemota,
+    orden: &str,
+    plazo: Duration,
+) -> Resultado {
+    let host = &peticion.host;
+    match super::puerta_libre::lectura_con_bloqueo(estado, host.id, &host.nombre).await? {
+        Some((bloqueo, turno)) => {
+            let resultado = super::puerta_exec::ejecutar_lectura_con_bloqueo(
+                estado, peticion, orden, plazo, bloqueo,
+            )
+            .await;
+            if let Err(error) = &resultado {
+                if error.causa == Some(crate::agentes::herramientas::CausaError::BloqueoPerdido) {
+                    super::puerta_libre::bloqueo_perdido(&mut *estado.lock().await, host.id);
+                }
+            }
+            // El turno, hasta que acaba el `exec` (y la conexión ya se soltó).
+            drop(turno);
+            resultado
+        }
+        None => super::puerta_exec::ejecutar_lectura(estado, peticion, orden, plazo).await,
+    }
+}
+
 /// Mensajes constantes para el agente: dicen qué puede hacer, sin direcciones,
 /// usuarios, puertos, rutas de claves ni identidades.
 pub(super) const MENSAJE_HUELLA: &str = "La huella de ese host no está aceptada en MAGI, o ha cambiado. Pide a la persona que se conecte una vez al host desde MAGI y la revise.";
 pub(super) const MENSAJE_FRASE: &str = "La clave de ese host necesita su frase y MAGI no puede pedirla desde aquí. Pide a la persona que la cargue en su agente SSH o que se conecte una vez al host desde MAGI.";
-pub(super) const MENSAJE_CREDENCIALES: &str = "MAGI no tiene credenciales válidas para ese host (la contraseña no está en el llavero, no vale, o la línea de órdenes no llega al llavero). Usa las herramientas MCP o pide a la persona que se conecte una vez al host desde MAGI.";
+/// Lo que hay que hacer de verdad sin credenciales (D503): guardar la contraseña
+/// en el llavero o usar una clave. Conectarse desde MAGI solo sirve con
+/// `multiplexar`: sin él, la conexión de una pestaña no entra en el pool.
+pub(super) const MENSAJE_CREDENCIALES: &str = "MAGI no tiene credenciales válidas para ese host (la contraseña no está en el llavero, no vale, o la línea de órdenes no llega al llavero). Usa las herramientas MCP; si no basta, pide a la persona que guarde la contraseña en el llavero o use una clave (conectarse desde MAGI solo sirve con multiplexar).";
 pub(super) const MENSAJE_INALCANZABLE: &str =
     "El host no responde ahora mismo. No insistas: prueba más tarde o avisa a la persona.";
 pub(super) const MENSAJE_FALLO_CONEXION: &str =
     "MAGI no pudo abrir una conexión con ese host. Avisa a la persona.";
+
+// ------------------------------------------- comprobación al conectar (R-1)
+
+/// Lo que comprueba una lectura directa de la puerta (las que no pasan por el
+/// registro de peticiones ni por la aprobación) en cuanto tiene su conexión con
+/// el host y antes de lanzar nada en él (R-1 de la revisión del Sprint 1 de la
+/// 18b): que la clave de la sesión sigue siendo la vigente y el host sigue
+/// cubierto por algún modo y sin `sin-agentes` (`puerta::comprobar_cobertura`).
+/// Conectar puede tardar (el plazo de la conexión, el llavero de `magi mcp`), y
+/// quitar el modo o poner `sin-agentes` mientras tanto vale desde ese momento.
+/// Una sola vez por lectura: en la primera conexión que toma.
+#[derive(Clone)]
+struct ComprobarAlConectar {
+    clave: super::puerta::IdClave,
+    hash_clave: Arc<str>,
+    hecha: Arc<AtomicBool>,
+}
+
+tokio::task_local! {
+    /// La comprobación de la lectura directa que corre en esta tarea, si la hay.
+    /// Solo la ponen las lecturas directas ([`con_comprobacion_al_conectar`]): lo
+    /// aprobado y la preparación de lo que pide aprobación no la llevan (lo
+    /// aprobado se comprueba una vez antes de lanzar su plan, y lo que ya se lanzó
+    /// termina con su plazo).
+    static AL_CONECTAR: ComprobarAlConectar;
+}
+
+/// Corre una lectura directa (`puerta::ejecutar_remota`) con la comprobación de
+/// cobertura en cuanto tome su primera conexión con el host ([`tomar_conexion`]
+/// o el canal SFTP de `puerta_sftp::Contexto::abrir`). Las herramientas no
+/// cambian: lo que validan antes de conectar (y lo que falla sin llegar a
+/// conectar) sigue igual, sin abrir ninguna conexión.
+pub(super) async fn con_comprobacion_al_conectar<F: Future>(
+    clave: super::puerta::IdClave,
+    hash_clave: &str,
+    lectura: F,
+) -> F::Output {
+    let comprobacion = ComprobarAlConectar {
+        clave,
+        hash_clave: Arc::from(hash_clave),
+        hecha: Arc::new(AtomicBool::new(false)),
+    };
+    AL_CONECTAR.scope(comprobacion, lectura).await
+}
+
+/// Si la tarea es una lectura directa que aún no comprobó su cobertura, la
+/// comprueba ahora (con la conexión con `host_id` ya hecha). Fuera de una
+/// lectura directa no hace nada. Solo cuenta como hecha si pasó: una que no pasa
+/// se vuelve a mirar en la siguiente conexión (si la herramienta siguiera).
+pub(super) async fn comprobar_al_conectar(
+    estado: &Estado,
+    host_id: i64,
+) -> Result<(), ErrorPuerta> {
+    let Ok(comprobacion) = AL_CONECTAR.try_with(Clone::clone) else {
+        return Ok(());
+    };
+    if comprobacion.hecha.load(Ordering::SeqCst) {
+        return Ok(());
+    }
+    super::puerta::comprobar_cobertura(
+        estado,
+        comprobacion.clave,
+        &comprobacion.hash_clave,
+        host_id,
+    )
+    .await?;
+    comprobacion.hecha.store(true, Ordering::SeqCst);
+    Ok(())
+}
 
 /// Toma una conexión del pool para una herramienta de la puerta: **sin
 /// diálogos** (política no interactiva con la conexión de la puerta como
@@ -51,39 +164,177 @@ pub(super) const MENSAJE_FALLO_CONEXION: &str =
 /// huella o frase sin aceptar, sin credenciales) no se vuelve a intentar durante
 /// [`TTL_FALLO`]: se devuelve el mismo error al instante (ver
 /// [`fallo_reciente`]).
+///
+/// En una lectura directa, con la conexión ya tomada, comprueba antes de
+/// devolverla que el host sigue cubierto ([`comprobar_al_conectar`]): si no, la
+/// suelta y da el error que daría una petición nueva, sin lanzar nada.
 pub(super) async fn tomar_conexion(
     estado: &Estado,
     peticion: &PeticionRemota,
     uso: UsoCanal,
 ) -> Result<ConexionTomada, ErrorPuerta> {
-    if let Some(error) = fallo_reciente(estado, peticion.host.id).await {
-        return Err(error);
-    }
-    let (rutas, id_solicitud) = {
-        let mut bloqueado = estado.lock().await;
-        let id = bloqueado.siguiente_sesion_id;
-        bloqueado.siguiente_sesion_id += 1;
-        (bloqueado.rutas.clone(), id)
-    };
-    let politica = PoliticaConexion::NoInteractiva {
-        solicitante: Some(peticion.puerta_id),
-        id_solicitud,
-    };
-    let resultado = conexion_para_canal(
+    tomar_conexion_para(
         estado,
         &peticion.host,
         &peticion.hosts,
-        &rutas,
-        politica,
+        Some(peticion.puerta_id),
         uso,
     )
     .await
-    .map_err(|motivo| clasificar_error_conexion(&motivo));
-    match &resultado {
-        Ok(_) => olvidar_fallo(estado, peticion.host.id).await,
-        Err(error) => recordar_fallo(estado, peticion.host.id, error, peticion.puerta_id).await,
+}
+
+/// Como [`tomar_conexion`], para lo que la puerta hace en un host sin una
+/// petición detrás o con otro solicitante (la vía libre, Fase 18b: preparar el
+/// host y las fotos de antes y de después). La conexión es igual de **no
+/// interactiva**: el `solicitante` solo puede recibir `PideLlavero`, que nunca
+/// abre un diálogo (huella, frase y contraseña se descartan). Puede ser:
+///
+/// - una conexión de la puerta (`magi mcp`), como en [`tomar_conexion`]: el
+///   llavero lo resuelve `magi mcp` si tiene una llamada en vuelo
+///   (`puerta::destino_de_dialogo`);
+/// - una ventana (la que prepara la vía libre con `PrepararLibre`): el
+///   llavero lo resuelve ella, sin diálogo, como en una operación masiva;
+/// - nadie (`None`: el cierre sin una conexión `magi mcp` viva), que solo
+///   puede usar el pool o claves.
+///
+/// Comparte la caché de fallos con [`tomar_conexion`] (`sin_credenciales` solo
+/// se recuerda si lo provocó `magi mcp`: ni una ventana ni nadie dicen nada de
+/// lo que haría su llavero) y la comprobación de cobertura de una lectura
+/// directa. Sin plazo propio más allá de los de la conexión no interactiva:
+/// quien necesite uno menor (preparar, 10 s para todo) la envuelve.
+pub(super) async fn tomar_conexion_para(
+    estado: &Estado,
+    host: &Host,
+    hosts: &HashMap<i64, Host>,
+    solicitante: Option<u32>,
+    uso: UsoCanal,
+) -> Result<ConexionTomada, ErrorPuerta> {
+    if let Some(error) = fallo_reciente(estado, host.id).await {
+        return Err(error);
     }
-    resultado
+    let (rutas, id_solicitud, control) = {
+        let mut bloqueado = estado.lock().await;
+        let id = bloqueado.siguiente_sesion_id;
+        bloqueado.siguiente_sesion_id += 1;
+        (
+            bloqueado.rutas.clone(),
+            id,
+            bloqueado.puerta_control.clone(),
+        )
+    };
+    // Registrada solo para saber si el llavero se aplazó (sin agente: muere con
+    // su conexión y no se pregunta a otra).
+    let guarda = control.registrar_llavero(id_solicitud, None);
+    let politica = PoliticaConexion::NoInteractiva {
+        solicitante,
+        id_solicitud,
+    };
+    let resultado = conexion_para_canal(estado, host, hosts, &rutas, politica, uso)
+        .await
+        .map_err(|motivo| clasificar_error_conexion(&motivo));
+    match &resultado {
+        Ok(_) => olvidar_fallo(estado, host.id).await,
+        // `magi mcp` ya no tenía la llamada (la abandonó su anfitrión) o nadie
+        // pudo contestar: «aún no», no «no hay contraseña». No se recuerda: la
+        // siguiente llamada vuelve a preguntar (D503).
+        Err(error) if error.codigo == CodigoError::SinCredenciales && guarda.aplazada() => {}
+        Err(error) => recordar_fallo_de(estado, host.id, error, solicitante).await,
+    }
+    drop(guarda);
+    let tomada = resultado?;
+    if let Err(error) = comprobar_al_conectar(estado, host.id).await {
+        tomada.soltar().await;
+        return Err(error);
+    }
+    Ok(tomada)
+}
+
+/// Lo que espera, como mucho, una petición aprobada a la siguiente llamada del
+/// agente para pedir la contraseña del llavero (D503).
+pub(super) const ESPERA_LLAVERO: Duration = Duration::from_secs(10 * 60);
+
+/// Deja lista en el pool la conexión con el host de una petición que ya corre
+/// sin una llamada del agente detrás (lo aprobado), **antes** de hacer su plan:
+/// así el plan la encuentra hecha y no pide nada.
+///
+/// `magi mcp` solo puede aportar la contraseña del llavero con una llamada en
+/// vuelo, y una persona puede aprobar entre dos llamadas del agente. Si el host
+/// pide la contraseña y ninguna conexión `magi mcp` con su clave (`clave`)
+/// tiene una llamada en vuelo, `sesiones::decidir` no la pide: la marca como
+/// aplazada ([`super::puerta::destino_de_dialogo`]). Lo mismo si se la pide a
+/// una conexión que el servidor aún cuenta con llamada pero que `magi mcp` ya
+/// soltó: contesta `Llavero{aplazar}` y esa conexión deja de contar hasta su
+/// siguiente llamada (`puerta::aplazar_llavero`). Entonces se espera a la
+/// siguiente llamada del agente (como mucho [`ESPERA_LLAVERO`] desde el primer
+/// aplazamiento) y se vuelve a intentar, ya con alguien a quien preguntar. Si no
+/// llega ninguna, `sin_credenciales`, y ese fallo **no se recuerda** (no es que
+/// no haya contraseña: nadie pudo darla). La espera la interrumpen la `X` y el
+/// apagado, que abortan la tarea de la petición. Lo que no se aplaza falla y se
+/// recuerda como en [`tomar_conexion`].
+///
+/// Solo para peticiones de `magi mcp`: la línea de órdenes nunca llega al
+/// llavero (su plan da `sin_credenciales` como siempre).
+pub(super) async fn preconectar(
+    estado: &Estado,
+    peticion: &PeticionRemota,
+    clave: super::puerta::IdClave,
+) -> Result<(), ErrorPuerta> {
+    if let Some(error) = fallo_reciente(estado, peticion.host.id).await {
+        return Err(error);
+    }
+    let espera = {
+        let rutas = estado.lock().await.rutas.clone();
+        super::puerta::gancho_de(&rutas)
+            .map(|gancho| gancho.espera_llavero)
+            .filter(|espera| !espera.is_zero())
+            .unwrap_or(ESPERA_LLAVERO)
+    };
+    let mut limite: Option<tokio::time::Instant> = None;
+    loop {
+        let (rutas, id_solicitud, control) = {
+            let mut bloqueado = estado.lock().await;
+            let id = bloqueado.siguiente_sesion_id;
+            bloqueado.siguiente_sesion_id += 1;
+            (
+                bloqueado.rutas.clone(),
+                id,
+                bloqueado.puerta_control.clone(),
+            )
+        };
+        let guarda = control.registrar_llavero(id_solicitud, Some(clave));
+        let politica = PoliticaConexion::NoInteractiva {
+            solicitante: Some(peticion.puerta_id),
+            id_solicitud,
+        };
+        let resultado = conexion_para_canal(
+            estado,
+            &peticion.host,
+            &peticion.hosts,
+            &rutas,
+            politica,
+            UsoCanal::Subsistema,
+        )
+        .await;
+        let motivo = match resultado {
+            Ok(tomada) => {
+                tomada.soltar().await;
+                olvidar_fallo(estado, peticion.host.id).await;
+                return Ok(());
+            }
+            Err(motivo) => motivo,
+        };
+        let error = clasificar_error_conexion(&motivo);
+        let aplazada = error.codigo == CodigoError::SinCredenciales && guarda.aplazada();
+        drop(guarda);
+        if !aplazada {
+            recordar_fallo(estado, peticion.host.id, &error, peticion.puerta_id).await;
+            return Err(error);
+        }
+        let limite = *limite.get_or_insert_with(|| tokio::time::Instant::now() + espera);
+        if !super::puerta::esperar_llamada_mcp(estado, clave, limite).await {
+            return Err(error);
+        }
+    }
 }
 
 // ------------------------------------------------- caché de fallos de conexión
@@ -196,11 +447,21 @@ pub(super) async fn recordar_fallo(
     error: &ErrorPuerta,
     puerta_id: u32,
 ) {
+    recordar_fallo_de(estado, host_id, error, Some(puerta_id)).await;
+}
+
+/// Como [`recordar_fallo`], con el solicitante de [`tomar_conexion_para`]: una
+/// ventana o nadie cuentan como una conexión de la puerta que ya no está.
+async fn recordar_fallo_de(
+    estado: &Estado,
+    host_id: i64,
+    error: &ErrorPuerta,
+    solicitante: Option<u32>,
+) {
     let mut bloqueado = estado.lock().await;
-    let solicitante = bloqueado
-        .puertas
-        .get(&puerta_id)
-        .map(|conexion| conexion.cliente);
+    let solicitante = solicitante
+        .and_then(|id| bloqueado.puertas.get(&id))
+        .map(|conexion| conexion.identidad.cliente);
     if !se_recuerda_para(error.codigo, solicitante) {
         return;
     }
@@ -411,6 +672,22 @@ mod pruebas {
             assert_eq!(error.mensaje, MENSAJE_CREDENCIALES);
             limpio(&error);
         }
+    }
+
+    /// D503: el mensaje dice qué hacer de verdad. Con `multiplexar` apagado, la
+    /// conexión de una pestaña no entra en el pool: «conéctate desde MAGI» a
+    /// secas no sirve.
+    #[test]
+    fn sin_credenciales_dice_que_hacer_de_verdad() {
+        for trozo in [
+            "Usa las herramientas MCP",
+            "guarde la contraseña en el llavero",
+            "use una clave",
+            "conectarse desde MAGI solo sirve con multiplexar",
+        ] {
+            assert!(MENSAJE_CREDENCIALES.contains(trozo), "{trozo}");
+        }
+        assert!(!MENSAJE_CREDENCIALES.contains("se conecte una vez al host desde MAGI"));
     }
 
     #[test]

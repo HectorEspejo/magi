@@ -11,7 +11,9 @@
 //!    fichero, o sin el directorio, `no_existe` (MAGI no crea directorios).
 //! 2. La ruta pedida, la absoluta y la **real** se clasifican (`rutas::clasificar_ambas`):
 //!    una protegida da `ruta_protegida` (también con aprobación), y una sensible
-//!    sin permiso, `fichero_sensible`. Esto va antes de leer nada.
+//!    en un modo que no la deja escribir (*mirar*), `fichero_sensible`. En *con
+//!    aprobación* un sensible se escribe con su diff, como toda escritura (Fase
+//!    18b, §7.3). Esto va antes de leer nada.
 //! 3. El fichero actual, si existe: solo un fichero normal, de texto UTF-8 y de
 //!    hasta 1 MiB. Se guardan tamaño, fecha, modo, dueño y grupo y su SHA-256.
 //! 4. El diff unificado (`similar`, tres líneas de contexto) se calcula aquí
@@ -82,7 +84,10 @@
 //!
 //! El temporal propio se borra en **todas** las ramas, también si la petición se
 //! corta o pasa su plazo (una guarda lo borra en segundo plano si el futuro se
-//! suelta). Nada de lo que se escribe (contenido, rutas) va al log.
+//! suelta) y si el servidor se apaga a mitad: el apagado espera, como mucho 2 s,
+//! a ese borrado y a una sustitución en marcha antes de cerrar el canal SFTP
+//! (`servidor::limpiezas`, D505). Nada de lo que se escribe (contenido, rutas)
+//! va al log.
 
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
@@ -103,6 +108,7 @@ use crate::agentes::protocolo::CodigoError;
 use crate::agentes::rutas as rutas_agentes;
 use crate::protocolo::Secreto;
 
+use super::limpiezas;
 use super::puerta::{anotar_accion, Registro};
 use super::puerta_acciones::{
     FicheroExistente, PeticionPreparada, PlanEscritura, PlanPeticion, Solicitud,
@@ -209,7 +215,9 @@ impl MarcaSustitucion {
 // ------------------------------------------------------------------ mensajes
 
 const MENSAJE_PROTEGIDA: &str = "Esa ruta está protegida (claves SSH, sudoers, cuentas del sistema): ningún agente la escribe. Pide a la persona que lo haga ella desde MAGI.";
-const MENSAJE_SENSIBLE: &str = "Esa ruta, o el fichero al que apunta, es sensible (claves, secretos, .env…) y tu permiso no incluye «sensibles». Pide a la persona que te dé ese permiso o que lo escriba ella.";
+/// Un sensible en *mirar* (Fase 18b, §7.3): no se escribe. En *con aprobación*
+/// se escribe con su diff, como toda escritura, y con la vía libre también.
+const MENSAJE_SENSIBLE: &str = "Esa ruta, o el fichero al que apunta, es sensible (claves, secretos, .env…): en el modo «mirar» no se escriben ficheros sensibles. Pide a la persona el modo «con aprobación» para este host (verá el diff), o que lo escriba ella.";
 const MENSAJE_CAMBIADO: &str = "El fichero cambió desde que se calculó el diff: MAGI no escribió nada. Vuelve a pedirlo para que la persona vea un diff nuevo.";
 const MENSAJE_CAMBIA_AL_LEER: &str =
     "El fichero está cambiando mientras MAGI lo lee. Espera a que se quede quieto y vuelve a pedirlo.";
@@ -802,12 +810,16 @@ pub(super) async fn preparar(
     let cabecera = cabecera_de(existente_datos, &nombres, con_sudo, enlace_a);
     let sha256_nuevo = sha256_hex(contenido.as_bytes());
     let detalle = DetallePeticionAgente {
+        ruta_real: None,
         peticion: 0,
         agente: String::new(),
         host_id: peticion.host.id,
         host: peticion.host.nombre.clone(),
         herramienta: "escribir_fichero".to_string(),
-        nivel: String::new(),
+        modo: String::new(),
+        libre: false,
+        sudo_libre: false,
+        aviso_arranque: None,
         creada_epoca: 0,
         caduca_epoca: 0,
         sudo: necesidad,
@@ -842,7 +854,6 @@ pub(super) async fn preparar(
         detalle,
         sudo: necesidad,
         deliberacion: None,
-        sin_aprobacion: false,
     })
 }
 
@@ -850,19 +861,33 @@ pub(super) async fn preparar(
 
 /// Borra un temporal remoto por SFTP en todas las ramas: a mano con `borrar` en
 /// el camino normal y, si el futuro se suelta con el temporal a medias
-/// (cancelación, plazo de la herramienta), desde una tarea en segundo plano. El
-/// nombre lleva un identificador aleatorio de 48 bits creado con la guarda: no
-/// puede ser el de un fichero ajeno.
+/// (cancelación, plazo de la herramienta, apagado), desde una tarea en segundo
+/// plano. El nombre lleva un identificador aleatorio de 48 bits creado con la
+/// guarda: no puede ser el de un fichero ajeno.
+///
+/// Mientras está armada cuenta como limpieza pendiente (`limpiezas`): el apagado
+/// espera, como mucho `PLAZO_LIMPIEZAS`, a que el temporal se borre o se
+/// renombre, y no cierra antes el canal SFTP que hace falta para borrarlo.
 struct GuardaTemporal {
     sesion: Arc<SftpSession>,
     ruta: Option<String>,
+    pendiente: Option<limpiezas::Pendiente>,
+    /// Solo en las pruebas (`RetencionDePruebas::limpieza_lenta`): lo que tarda
+    /// el borrado en segundo plano, como en un host lento.
+    retardo_de_pruebas: Duration,
 }
 
 impl GuardaTemporal {
     fn nueva(sesion: Arc<SftpSession>, ruta: String) -> Self {
+        Self::con_retardo(sesion, ruta, Duration::ZERO)
+    }
+
+    fn con_retardo(sesion: Arc<SftpSession>, ruta: String, retardo_de_pruebas: Duration) -> Self {
         Self {
             sesion,
             ruta: Some(ruta),
+            pendiente: Some(limpiezas::apuntar()),
+            retardo_de_pruebas,
         }
     }
 
@@ -881,17 +906,62 @@ impl GuardaTemporal {
 
 impl Drop for GuardaTemporal {
     fn drop(&mut self) {
+        // Lo pendiente se suelta al terminar la limpieza (o aquí, si no queda
+        // nada que borrar).
+        let pendiente = self.pendiente.take();
         let Some(ruta) = self.ruta.take() else {
             return;
         };
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            return;
-        };
         let sesion = self.sesion.clone();
-        runtime.spawn(async move {
+        let retardo = self.retardo_de_pruebas;
+        limpiezas::lanzar(async move {
+            let _pendiente = pendiente;
+            if !retardo.is_zero() {
+                tokio::time::sleep(retardo).await;
+            }
             let _ = timeout(PLAZO_BORRAR, sesion.remove_file(ruta)).await;
         });
     }
+}
+
+/// Solo para las pruebas: con un destino de ese nombre, la escritura sin sudo
+/// se queda parada `tras_subir`, con el temporal ya en el host (la ventana en la
+/// que el servidor puede apagarse a mitad), y su borrado en segundo plano tarda
+/// `limpieza_lenta` antes de mandarse, como en un host lento.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RetencionDePruebas {
+    pub tras_subir: Duration,
+    pub limpieza_lenta: Duration,
+}
+
+/// Una entrada por nombre de destino: las pruebas que corren a la vez no se
+/// pisan.
+static RETENCION_DE_PRUEBAS: Mutex<Vec<(String, RetencionDePruebas)>> = Mutex::new(Vec::new());
+
+/// Fija la retención de pruebas de los destinos que se llamen `nombre` (o la
+/// quita, con `None`). Solo para tests.
+#[doc(hidden)]
+pub fn fijar_retencion_de_pruebas(nombre: &str, retencion: Option<RetencionDePruebas>) {
+    if let Ok(mut guardado) = RETENCION_DE_PRUEBAS.lock() {
+        guardado.retain(|(otro, _)| otro != nombre);
+        if let Some(retencion) = retencion {
+            guardado.push((nombre.to_string(), retencion));
+        }
+    }
+}
+
+fn retencion_de_pruebas(real: &str) -> RetencionDePruebas {
+    RETENCION_DE_PRUEBAS
+        .lock()
+        .ok()
+        .and_then(|guardado| {
+            guardado
+                .iter()
+                .find(|(nombre, _)| nombre == nombre_de(real))
+                .map(|(_, retencion)| *retencion)
+        })
+        .unwrap_or_default()
 }
 
 /// Sube el contenido a `ruta`: creada en exclusiva (si existe, falla: nunca
@@ -940,20 +1010,21 @@ pub(super) async fn ejecutar(
     if cancelar.is_cancelled() {
         return Err(ErrorPuerta::nuevo(CodigoError::Cortada, MENSAJE_CORTADA));
     }
-    if plan.con_sudo {
+    let apartado = if plan.con_sudo {
         escribir_con_sudo(&contexto, estado, peticion, plan, sudo.as_ref(), cancelar).await?;
+        None
     } else {
-        escribir_por_sftp(&contexto, peticion, plan, cancelar).await?;
-    }
+        escribir_por_sftp(&contexto, peticion, plan, cancelar).await?
+    };
     // La contraseña, si la hubo, se suelta aquí en todas las ramas.
     drop(sudo);
-    Ok(respuesta_de_escritura(plan))
+    Ok(respuesta_de_escritura(plan, apartado.as_deref()))
 }
 
 /// Repite lo de `preparar` con lo que hay ahora en el host y lo compara con el
 /// plan: si el destino, el fichero (tamaño, fecha, SHA-256, modo, dueño) o su
 /// existencia no son los mismos, `cambiado` y no se escribe nada. La
-/// clasificación de la ruta se vuelve a hacer con el permiso de ahora.
+/// clasificación de la ruta se vuelve a hacer con el modo de ahora.
 async fn verificar_sin_cambios(
     contexto: &Contexto<'_>,
     peticion: &PeticionRemota,
@@ -1103,19 +1174,19 @@ async fn anotar_escritura_tras_el_corte(
         herramienta: "escribir_fichero",
         host: Some(peticion.host.nombre.clone()),
         objetivo: ruta,
-        nivel: None,
+        modo: None,
         aprobacion: "aprobada",
         estado: "hecha_tras_corte",
         codigo: "-".to_string(),
         ms: 0,
         bytes: 0,
         tapados: 0,
-        sudo: Some(con_sudo),
+        sudo: Some(crate::agentes::peticiones::SudoRegistro::segun(con_sudo)),
         escritura: Some((bytes, sha256)),
     };
     anotar_accion(
         estado,
-        &peticion.agente,
+        &peticion.identidad,
         Some(peticion.host.id),
         true,
         registro,
@@ -1124,26 +1195,35 @@ async fn anotar_escritura_tras_el_corte(
 }
 
 /// Sin sudo: temporal junto al destino, modo y dueño del original y el
-/// renombrador de `sftp.rs`.
+/// renombrador de `sftp.rs`. Devuelve el original apartado que no se pudo
+/// borrar tras sustituirlo, si lo hay (ver [`sftp::Sustitucion`]).
 async fn escribir_por_sftp(
     contexto: &Contexto<'_>,
     peticion: &PeticionRemota,
     plan: &PlanEscritura,
     cancelar: &CancellationToken,
-) -> Result<(), ErrorPuerta> {
+) -> Result<Option<String>, ErrorPuerta> {
     let auxiliares = contexto
         .auxiliares()
         .await
         .ok_or_else(|| fallo_remoto(MENSAJE_CANAL_PERDIDO))?;
     let temporal =
         nombre_temporal(&plan.real, &nuevo_id()).ok_or_else(|| invalida(MENSAJE_NOMBRE_LARGO))?;
-    let guarda = GuardaTemporal::nueva(contexto.sesion.clone(), temporal.clone());
+    let retencion = retencion_de_pruebas(&plan.real);
+    let guarda = GuardaTemporal::con_retardo(
+        contexto.sesion.clone(),
+        temporal.clone(),
+        retencion.limpieza_lenta,
+    );
 
     let resultado = async {
         // Nace en 600 si hay original (el contenido nunca está más abierto de lo
         // que estaba); un fichero nuevo, con el modo por defecto del usuario.
         let permisos = plan.existente.as_ref().map(|_| 0o600);
         subir(contexto, &temporal, plan.contenido.as_bytes(), permisos).await?;
+        if !retencion.tras_subir.is_zero() {
+            tokio::time::sleep(retencion.tras_subir).await;
+        }
         if let Some(existente) = &plan.existente {
             // El dueño primero (cambiarlo puede quitar los bits setuid), el modo
             // después. El dueño es el mismo (si no, se habría ido por sudo); el
@@ -1201,14 +1281,21 @@ async fn escribir_por_sftp(
         let sha256 = plan.sha256_nuevo.clone();
         let cancelar_tarea = cancelar.clone();
         let marca = plan.marca.clone();
-        let tarea = tokio::spawn(async move {
+        // La tarea cuenta como limpieza pendiente: el apagado la espera (con su
+        // tope) antes de cerrar el canal, para no dejar el original apartado.
+        let tarea = limpiezas::lanzar_trabajo(async move {
             // Un fichero nuevo va con el `rename` de siempre, que no pisa nada
             // (en OpenSSH es `link()` + `unlink()`); uno existente, con el
             // renombrador que sustituye.
             let hecho = if es_nuevo {
-                sftp::renombrar(&sesion, &origen, &real).await
+                sftp::renombrar(&sesion, &origen, &real)
+                    .await
+                    .map(|()| None)
             } else {
-                renombrador.renombrar_sobre(&sesion, &origen, &real).await
+                renombrador
+                    .renombrar_sobre(&sesion, &origen, &real)
+                    .await
+                    .map(|sustitucion| sustitucion.apartado_sin_borrar)
             };
             if hecho.is_err() {
                 let _ = timeout(PLAZO_BORRAR, sesion.remove_file(origen)).await;
@@ -1245,23 +1332,49 @@ async fn escribir_por_sftp(
             (hecho, existe_ahora)
         });
         match tarea.await {
-            Ok((Ok(()), _)) => Ok(()),
+            Ok((Ok(apartado), _)) => Ok(apartado),
             Ok((Err(_), true)) => Err(cambiado()),
-            Ok((Err(motivo), false)) => Err(clasificar_error_remoto(&motivo)),
+            Ok((Err(motivo), false)) => Err(con_el_original_apartado(
+                clasificar_error_remoto(&motivo),
+                &motivo,
+            )),
             Err(_) => Err(fallo_remoto(MENSAJE_CANAL_PERDIDO)),
         }
     }
     .await;
     match resultado {
-        Ok(()) => {
+        Ok(apartado) => {
             guarda.desarmar();
-            Ok(())
+            Ok(apartado)
         }
         Err(error) => {
             guarda.borrar().await;
             Err(error)
         }
     }
+}
+
+/// Si la sustitución falló con el original apartado sin poder volver a su sitio
+/// (lo dice el error del renombrador en tres pasos: [`sftp::original_apartado`]),
+/// el agente lo sabe por el mensaje: es el contenido anterior de su fichero,
+/// junto a él, y nadie más conoce su nombre. Del motivo no pasa nada más.
+fn con_el_original_apartado(mut error: ErrorPuerta, motivo: &str) -> ErrorPuerta {
+    match sftp::original_apartado(motivo) {
+        Some((true, apartado)) => {
+            error.mensaje = format!(
+                "{} El contenido anterior del fichero quedó en {apartado}.",
+                error.mensaje
+            );
+        }
+        Some((false, apartado)) => {
+            error.mensaje = format!(
+                "{} Puede que el contenido anterior del fichero quedara en {apartado}.",
+                error.mensaje
+            );
+        }
+        None => {}
+    }
+    error
 }
 
 /// Cuánto se sigue mirando el destino, tras un corte con `agentes.sh escribir` ya
@@ -1547,24 +1660,36 @@ async fn escribir_con_sudo(
 }
 
 /// La respuesta al agente: ruta, bytes, SHA-256 y si fue con sudo.
-fn respuesta_de_escritura(plan: &PlanEscritura) -> RespuestaHerramienta {
+fn respuesta_de_escritura(plan: &PlanEscritura, apartado: Option<&str>) -> RespuestaHerramienta {
     let bytes = plan.contenido.len();
     let creado = plan.existente.is_none();
-    let texto = format!(
+    let mut texto = format!(
         "fichero {}: {} · {bytes} bytes · SHA-256 {}{}\n",
         if creado { "creado" } else { "escrito" },
         plan.ruta,
         plan.sha256_nuevo,
         if plan.con_sudo { " · con sudo" } else { "" },
     );
+    // El original apartado que no se pudo borrar (en tres pasos): guarda el
+    // contenido anterior del fichero del agente, junto a él, y nadie más sabe
+    // su nombre. Va aquí y no al log.
+    if let Some(apartado) = apartado {
+        texto.push_str(&format!(
+            "aviso: el contenido anterior quedó en {apartado} (no se pudo borrar)\n"
+        ));
+    }
+    let mut datos = json!({
+        "ruta": plan.ruta,
+        "bytes": bytes,
+        "sha256": plan.sha256_nuevo,
+        "con_sudo": plan.con_sudo,
+        "creado": creado,
+    });
+    if let Some(apartado) = apartado {
+        datos["apartado_sin_borrar"] = json!(apartado);
+    }
     RespuestaHerramienta {
-        datos: json!({
-            "ruta": plan.ruta,
-            "bytes": bytes,
-            "sha256": plan.sha256_nuevo,
-            "con_sudo": plan.con_sudo,
-            "creado": creado,
-        }),
+        datos,
         bytes_devueltos: texto.len(),
         tapados: 0,
         texto,
@@ -1951,16 +2076,88 @@ mod pruebas {
             sha256_nuevo: sha256_hex(b"hola\n"),
             marca: MarcaSustitucion::default(),
         };
-        let respuesta = respuesta_de_escritura(&plan);
+        let respuesta = respuesta_de_escritura(&plan, None);
         assert_eq!(respuesta.datos["ruta"], "/etc/app.conf");
         assert_eq!(respuesta.datos["bytes"], 5);
         assert_eq!(respuesta.datos["sha256"], sha256_hex(b"hola\n"));
         assert_eq!(respuesta.datos["con_sudo"], true);
         assert_eq!(respuesta.datos["creado"], true);
+        assert!(respuesta.datos.get("apartado_sin_borrar").is_none());
         assert!(respuesta.texto.contains("fichero creado: /etc/app.conf"));
         assert!(respuesta.texto.contains("con sudo"));
+        assert!(!respuesta.texto.contains("aviso"));
         assert_eq!(respuesta.bytes_devueltos, respuesta.texto.len());
         assert_eq!(respuesta.tapados, 0);
         assert_eq!(respuesta.codigo_salida, None);
+    }
+
+    /// D505: si la sustitución falla con el original apartado sin poder volver,
+    /// el mensaje del agente dice dónde quedó; el resto del motivo, no.
+    #[test]
+    fn el_error_dice_donde_quedo_el_original_apartado() {
+        let apartado = "/srv/app/app.conf.magi-viejo-0123456789ab";
+        let base = || {
+            ErrorPuerta::nuevo(
+                CodigoError::FalloRemoto,
+                "El host devolvió un fallo y MAGI no pudo completar la petición.",
+            )
+        };
+        let error = con_el_original_apartado(
+            base(),
+            &format!("Failure: detalle del host; el original quedó en {apartado}"),
+        );
+        assert_eq!(error.codigo, CodigoError::FalloRemoto);
+        assert!(
+            error.mensaje.ends_with(&format!(
+                "El contenido anterior del fichero quedó en {apartado}."
+            )),
+            "{}",
+            error.mensaje
+        );
+        assert!(!error.mensaje.contains("detalle del host"));
+        let error = con_el_original_apartado(
+            base(),
+            &format!("Failure; puede que el original quedara en {apartado}"),
+        );
+        assert!(
+            error.mensaje.ends_with(&format!(
+                "Puede que el contenido anterior del fichero quedara en {apartado}."
+            )),
+            "{}",
+            error.mensaje
+        );
+        assert_eq!(
+            con_el_original_apartado(base(), "Failure: otra cosa"),
+            base()
+        );
+    }
+
+    /// D505: el original apartado que no se pudo borrar tras sustituirlo (en
+    /// tres pasos) guarda el contenido anterior con un nombre que nadie más
+    /// conoce: el agente que escribió lo sabe por su resultado.
+    #[test]
+    fn la_respuesta_dice_el_original_apartado_que_no_se_pudo_borrar() {
+        let apartado = "/srv/app/app.conf.magi-viejo-0123456789ab";
+        let plan = PlanEscritura {
+            ruta: "/srv/app/app.conf".into(),
+            real: "/srv/app/app.conf".into(),
+            contenido: "nuevo\n".into(),
+            crear: false,
+            existente: Some(existente(0o644, 1000, 1000)),
+            con_sudo: false,
+            sha256_nuevo: sha256_hex(b"nuevo\n"),
+            marca: MarcaSustitucion::default(),
+        };
+        let respuesta = respuesta_de_escritura(&plan, Some(apartado));
+        assert_eq!(respuesta.datos["apartado_sin_borrar"], apartado);
+        assert_eq!(respuesta.datos["creado"], false);
+        assert!(
+            respuesta.texto.contains(&format!(
+                "aviso: el contenido anterior quedó en {apartado} (no se pudo borrar)"
+            )),
+            "{}",
+            respuesta.texto
+        );
+        assert_eq!(respuesta.bytes_devueltos, respuesta.texto.len());
     }
 }

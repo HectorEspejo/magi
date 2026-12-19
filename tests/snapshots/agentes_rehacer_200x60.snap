@@ -4,10 +4,11 @@ source: tests/redimensionado/vistas_r.rs
 ┌ MAGI · AGENTES ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
 │ PETICIONES · 0 ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────│
 │  sin peticiones                                                                                                                                                                                      │
-│ AGENTES · 2 ────────────────────────────────────────────────────────────────────────────│ PERMISOS DE claude ────────────────────────────────────────────────────────────────────────────────────────│
-│▸● claude   2 permisos   —      magi_ag_AAAA Claude Code en el portátil                  │▸ shell  web-01                                                                            hasta 01/01 18:00│
-│ ○ opencode sin permisos —      magi_ag_BBBB                                             │  mirar  grupo produccion                                                            sens. hasta 02/01 10:00│
-│                                                                                         │  operar etiq. staging                                                                     caducado         │
+│ MODOS · 3 ───────────────────────────────────────────────────────────────────────────────────────────────────────│ CONECTADOS · 0 ─────────────────────────────────────────────── clave magi_ag_EJEM │
+│▸● libre          etiqueta staging                                                                     4 h        │  ningún agente conectado: c configura uno                                         │
+│ ● con aprobación web-01                                                                               01/01 18:00│                                                                                   │
+│ ● mirar          grupo produccion                                                                     02/01 10:00│                                                                                   │
+│ ○ mirar          todos los hosts                                                                      caducado   │                                                                                   │
 │ ACTIVIDAD · 0 ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────│
 │  sin actividad: lo que hagan los agentes sale aquí                                                                                                                                                   │
 │                                                                                                                                                                                                      │
@@ -25,13 +26,12 @@ source: tests/redimensionado/vistas_r.rs
 │                                                                                                                                                                                                      │
 │                                                                                                                                                                                                      │
 │                                                                                                                                                                                                      │
-│                                                                                                                                                                                                      │
 │                                                                  ┌ REHACER LA CLAVE ──────────────────────────────────────────────┐                                                                  │
 │                                                                  │                                                                │                                                                  │
-│                                                                  │  ¿Rehacer la clave de «claude»?                                │                                                                  │
-│                                                                  │  La anterior deja de valer al momento: lo que la use fallará   │                                                                  │
-│                                                                  │  en su siguiente llamada.                                      │                                                                  │
-│                                                                  │  La nueva se enseña una sola vez.                              │                                                                  │
+│                                                                  │  ¿Rehacer la clave de agentes (magi_ag_EJEM…)?                 │                                                                  │
+│                                                                  │  La anterior deja de valer al momento para todos los agentes.  │                                                                  │
+│                                                                  │  magi mcp lee la nueva solo; lo que tenga la clave copiada     │                                                                  │
+│                                                                  │  fallará en su siguiente llamada.                              │                                                                  │
 │                                                                  │                                                                │                                                                  │
 │                                                                  │  s confirmar   n / esc cancelar                                │                                                                  │
 │                                                                  │                                                                │                                                                  │
@@ -60,4 +60,4 @@ source: tests/redimensionado/vistas_r.rs
 │                                                                                                                                                                                                      │
 │                                                                                                                                                                                                      │
 └──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
- n nuevo  p permiso  R rehacer clave  D retirar  ↵ permisos  X cortar  / filtrar  ↓↑ mover  q volver  ? ayuda
+ ↵ revisar  m modo  c configurar  X cortar  / filtrar  ↓↑ mover  q volver  ? ayuda

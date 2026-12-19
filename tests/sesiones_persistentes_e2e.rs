@@ -537,6 +537,7 @@ impl Ven {
             &MensajeCliente::Hola {
                 version: VERSION_PROTOCOLO,
                 pid: 44,
+                interactiva: false,
             },
         )
         .await;

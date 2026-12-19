@@ -112,6 +112,107 @@ pub fn escribir_atomico_con(
     Ok(permisos_ignorados)
 }
 
+/// Un temporal ya escrito junto a su destino, a la espera de colocarse (Fase
+/// 18b, la clave de agentes): primero se escribe el temporal, después se hace lo
+/// que tenga que ir en medio (la transacción de `CLAVE_AGENTES`) y solo si eso
+/// sale bien se renombra encima del destino. Si no se coloca, al soltarlo se
+/// borra: nunca queda un temporal a medias ni un destino con un contenido que
+/// no casa con lo demás.
+#[derive(Debug)]
+pub struct TemporalPreparado {
+    /// El temporal, en el mismo directorio que el destino.
+    temporal: std::path::PathBuf,
+    /// Dónde se coloca.
+    destino: std::path::PathBuf,
+    /// El directorio de los dos, para sincronizarlo tras el `rename`.
+    directorio: std::path::PathBuf,
+    /// Ya se colocó: al soltarlo no se borra nada.
+    colocado: bool,
+}
+
+/// Distingue los temporales que un mismo proceso crea en el mismo nanosegundo
+/// (dos hilos que preparan a la vez): sin él, el segundo `create_new` fallaría.
+static TEMPORALES_PREPARADOS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Escribe `contenido` en un temporal nuevo junto a `ruta`, con `modo`, sin
+/// tocar `ruta` todavía. El temporal se crea con `create_new` (un enlace
+/// plantado en su nombre no se sigue), se le fija `modo` sobre el descriptor
+/// (la umask solo podría quitar bits) y se sincroniza antes de devolverlo. Si
+/// algo falla después de crearlo, se borra. Crea los directorios padre si
+/// faltan, como [`escribir_atomico`].
+pub fn preparar_temporal(ruta: &Path, contenido: &[u8], modo: u32) -> Result<TemporalPreparado> {
+    let directorio = ruta
+        .parent()
+        .with_context(|| format!("la ruta {} no tiene directorio padre", ruta.display()))?;
+    fs::create_dir_all(directorio).with_context(|| format!("creando {}", directorio.display()))?;
+    let nombre = ruta
+        .file_name()
+        .and_then(|n| n.to_str())
+        .context("nombre de fichero no válido")?;
+    let marca = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duracion| duracion.as_nanos())
+        .unwrap_or(0);
+    let orden = TEMPORALES_PREPARADOS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let temporal = directorio.join(format!(
+        ".{nombre}.{}.{marca}.{orden}.tmp",
+        std::process::id()
+    ));
+    let mut fichero = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(modo)
+        .open(&temporal)
+        .with_context(|| format!("creando {}", temporal.display()))?;
+    // Desde aquí el temporal existe: si algo falla, al soltar `preparado` se
+    // borra.
+    let preparado = TemporalPreparado {
+        temporal,
+        destino: ruta.to_path_buf(),
+        directorio: directorio.to_path_buf(),
+        colocado: false,
+    };
+    fichero
+        .set_permissions(fs::Permissions::from_mode(modo))
+        .with_context(|| format!("ajustando permisos de {}", preparado.temporal.display()))?;
+    fichero
+        .write_all(contenido)
+        .with_context(|| format!("escribiendo {}", preparado.temporal.display()))?;
+    fichero
+        .sync_all()
+        .with_context(|| format!("sincronizando {}", preparado.temporal.display()))?;
+    Ok(preparado)
+}
+
+impl TemporalPreparado {
+    /// Renombra el temporal encima del destino y sincroniza el directorio. Si
+    /// el `rename` falla, el temporal se borra y el destino queda como estaba.
+    /// La sincronización del directorio es la de [`escribir_atomico`]: si
+    /// falla, el `rename` ya está hecho y no se dice que no.
+    pub fn colocar(mut self) -> Result<()> {
+        fs::rename(&self.temporal, &self.destino).with_context(|| {
+            format!(
+                "renombrando {} → {}",
+                self.temporal.display(),
+                self.destino.display()
+            )
+        })?;
+        self.colocado = true;
+        if let Ok(directorio) = fs::File::open(&self.directorio) {
+            let _ = directorio.sync_all();
+        }
+        Ok(())
+    }
+}
+
+impl Drop for TemporalPreparado {
+    fn drop(&mut self) {
+        if !self.colocado {
+            let _ = fs::remove_file(&self.temporal);
+        }
+    }
+}
+
 /// Ajusta los permisos de un fichero existente.
 pub fn asegurar_permisos(ruta: &Path, modo: u32) -> Result<()> {
     if ruta.exists() {
@@ -218,6 +319,128 @@ mod pruebas {
         let ruta = dir.path().join("dato.bin");
         assert!(!escribir_atomico_tolerante(&ruta, b"a", 0o600).unwrap());
         assert_eq!(fs::metadata(&ruta).unwrap().mode() & 0o777, 0o600);
+    }
+
+    /// Los temporales que quedan en `directorio` (empiezan por punto y acaban
+    /// en `.tmp`).
+    fn temporales(directorio: &Path) -> Vec<String> {
+        nombres(directorio)
+            .into_iter()
+            .filter(|nombre| nombre.starts_with('.') && nombre.ends_with(".tmp"))
+            .collect()
+    }
+
+    #[test]
+    fn el_temporal_preparado_no_toca_el_destino_hasta_colocarlo() {
+        let dir = tempfile::tempdir().unwrap();
+        let ruta = dir.path().join("agentes.clave");
+        fs::write(&ruta, b"vieja").unwrap();
+        let preparado = preparar_temporal(&ruta, b"nueva", 0o600).unwrap();
+        // El temporal ya está escrito, con su modo, junto al destino.
+        let en_espera = temporales(dir.path());
+        assert_eq!(en_espera.len(), 1, "{en_espera:?}");
+        let temporal = dir.path().join(&en_espera[0]);
+        assert_eq!(temporal, preparado.temporal);
+        assert_eq!(fs::read(&temporal).unwrap(), b"nueva");
+        assert_eq!(fs::metadata(&temporal).unwrap().mode() & 0o777, 0o600);
+        assert_eq!(fs::read(&ruta).unwrap(), b"vieja", "el destino no se toca");
+
+        preparado.colocar().unwrap();
+        assert_eq!(fs::read(&ruta).unwrap(), b"nueva");
+        assert_eq!(fs::metadata(&ruta).unwrap().mode() & 0o777, 0o600);
+        assert_eq!(nombres(dir.path()), vec!["agentes.clave"], "sin temporales");
+    }
+
+    #[test]
+    fn el_temporal_que_no_se_coloca_se_borra_al_soltarlo() {
+        let dir = tempfile::tempdir().unwrap();
+        let ruta = dir.path().join("dato.bin");
+        fs::write(&ruta, b"vieja").unwrap();
+        let preparado = preparar_temporal(&ruta, b"nueva", 0o600).unwrap();
+        assert_eq!(temporales(dir.path()).len(), 1);
+        drop(preparado);
+        assert_eq!(nombres(dir.path()), vec!["dato.bin"], "sin temporales");
+        assert_eq!(fs::read(&ruta).unwrap(), b"vieja", "el destino no se toca");
+
+        // Sin destino previo tampoco queda nada.
+        let otra = dir.path().join("otra.bin");
+        drop(preparar_temporal(&otra, b"x", 0o600).unwrap());
+        assert_eq!(nombres(dir.path()), vec!["dato.bin"]);
+    }
+
+    #[test]
+    fn si_colocar_falla_se_borra_el_temporal_y_el_destino_sigue_igual() {
+        let dir = tempfile::tempdir().unwrap();
+        // El destino es un directorio con algo dentro: rename(fichero,
+        // directorio) falla.
+        let destino = dir.path().join("destino");
+        fs::create_dir(&destino).unwrap();
+        fs::write(destino.join("dentro"), b"x").unwrap();
+        let preparado = preparar_temporal(&destino, b"contenido", 0o600).unwrap();
+        let error = preparado.colocar().unwrap_err();
+        assert!(
+            format!("{error:#}").contains("renombrando"),
+            "el error dice qué falló: {error:#}"
+        );
+        assert_eq!(nombres(dir.path()), vec!["destino"], "sin temporales");
+        assert_eq!(nombres(&destino), vec!["dentro"], "el destino no se toca");
+    }
+
+    #[test]
+    fn preparar_crea_la_carpeta_y_aplica_el_modo_pedido() {
+        let dir = tempfile::tempdir().unwrap();
+        let ruta = dir.path().join("a").join("b").join("dato.bin");
+        let preparado = preparar_temporal(&ruta, b"x", 0o640).unwrap();
+        preparado.colocar().unwrap();
+        assert_eq!(fs::metadata(&ruta).unwrap().mode() & 0o777, 0o640);
+        assert_eq!(nombres(&dir.path().join("a").join("b")), vec!["dato.bin"]);
+    }
+
+    #[test]
+    fn dos_temporales_del_mismo_destino_no_chocan() {
+        let dir = tempfile::tempdir().unwrap();
+        let ruta = dir.path().join("dato.bin");
+        // Muchos a la vez y desde varios hilos: cada uno tiene su nombre.
+        let preparados: Vec<TemporalPreparado> = std::thread::scope(|ambito| {
+            let hilos: Vec<_> = (0..8)
+                .map(|n| {
+                    let ruta = &ruta;
+                    ambito.spawn(move || preparar_temporal(ruta, &[n], 0o600).unwrap())
+                })
+                .collect();
+            hilos.into_iter().map(|hilo| hilo.join().unwrap()).collect()
+        });
+        assert_eq!(temporales(dir.path()).len(), 8);
+        // Se coloca uno y los demás se sueltan: queda el colocado y nada más.
+        let mut preparados = preparados.into_iter();
+        let primero = preparados.next().unwrap();
+        let contenido = fs::read(&primero.temporal).unwrap();
+        primero.colocar().unwrap();
+        drop(preparados);
+        assert_eq!(nombres(dir.path()), vec!["dato.bin"]);
+        assert_eq!(fs::read(&ruta).unwrap(), contenido);
+    }
+
+    #[test]
+    fn un_temporal_no_sigue_un_enlace_plantado_en_la_carpeta() {
+        let dir = tempfile::tempdir().unwrap();
+        let fuera = tempfile::tempdir().unwrap();
+        let victima = fuera.path().join("victima");
+        fs::write(&victima, b"intacta").unwrap();
+        // El destino es un enlace: se sustituye el enlace, nunca se escribe en
+        // lo que apunta.
+        let ruta = dir.path().join("dato.bin");
+        std::os::unix::fs::symlink(&victima, &ruta).unwrap();
+        preparar_temporal(&ruta, b"nueva", 0o600)
+            .unwrap()
+            .colocar()
+            .unwrap();
+        assert_eq!(fs::read(&victima).unwrap(), b"intacta");
+        assert!(!fs::symlink_metadata(&ruta)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read(&ruta).unwrap(), b"nueva");
     }
 
     #[test]

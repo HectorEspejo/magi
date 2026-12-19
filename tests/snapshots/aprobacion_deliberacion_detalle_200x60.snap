@@ -26,7 +26,7 @@ source: tests/redimensionado/arnes.rs
 │                                                 │                                                                                                  │                                                 │
 │                                                 ┌ DETALLE · claude · ejecutar ─────────────────────────────────────────────────────────────────────┐                                                 │
 │                                                 │                                                                                                  │                                                 │
-│                                                 │  Host    web-01                      Nivel   shell                                               │                                                 │
+│                                                 │  Host    web-01                      Modo    con aprobación                                      │                                                 │
 │                                                 │  sudo    no                          Plazo   60 s                                                │                                                 │
 │                                                 │  ──────────────────────────────────────────────────────────────────────────────────────────────  │                                                 │
 │                                                 │  Orden:                                                                                          │                                                 │

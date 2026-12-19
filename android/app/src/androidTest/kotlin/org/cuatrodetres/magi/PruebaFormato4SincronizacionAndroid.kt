@@ -91,10 +91,11 @@ class PruebaFormato4SincronizacionAndroid {
             ),
         )
 
-        // El núcleo declara el formato máximo 4 (Fase 16) y la migración 11.
+        // El núcleo declara el formato máximo 4 (Fase 16) y la migración 13 (Fase
+        // 18b).
         val version = nucleo!!.version()
         assertEquals(4, version.formato.toInt())
-        assertEquals(12, version.userVersion.toInt())
+        assertEquals(13, version.userVersion.toInt())
 
         // Importa la fixture del formato 4 (lleva un host marcado y una ficha de
         // sesión persistente).

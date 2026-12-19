@@ -3,8 +3,8 @@ source: tests/redimensionado/vistas_r.rs
 ---
 ┌ MAGI · AGENTES ──────────────────────┐
 │ PETICIONES · 0 ─────────────── ⇥ 1/4 │
-│  sin conexión con el servidor de ses…│
-│                                      │
+│  sin conexión con el servidor de     │
+│  sesiones: no se sabe de peticiones  │
 │                                      │
 │                                      │
 │                                      │

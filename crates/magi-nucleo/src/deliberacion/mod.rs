@@ -314,6 +314,13 @@ pub struct RegistroDeliberacion {
 }
 
 impl RegistroDeliberacion {
+    /// ¿Es la deliberación de una petición de agente (Fase 18)? Su fila la
+    /// cierra solo el servidor de sesiones (D505): sin resultado, no se sabe si
+    /// lo aprobado llegó a ejecutarse. Ver [`es_accion_de_agente`].
+    pub fn es_de_agente(&self) -> bool {
+        es_accion_de_agente(&self.accion)
+    }
+
     /// «N / M»: comprobaciones activas que aprobaron sobre las activas.
     pub fn consenso(&self) -> (usize, usize) {
         let celdas = self.comprobaciones.iter().flat_map(|host| {
@@ -360,6 +367,27 @@ pub fn detalle_registro(
     detalle
 }
 
+/// ¿Es `accion` la de una deliberación de una petición de agente? El servidor
+/// la escribe con un formato fijo (`accion_de_deliberacion` de la puerta):
+/// «agente <nombre>: <herramienta> <resumen> → <host> (#<petición>)». Las de
+/// los snippets, los servicios y las sincronizaciones no empiezan así ni
+/// acaban con el número de la petición.
+pub fn es_accion_de_agente(accion: &str) -> bool {
+    let Some(resto) = accion.strip_prefix("agente ") else {
+        return false;
+    };
+    let Some((cuerpo, numero)) = resto
+        .strip_suffix(')')
+        .and_then(|sin_cierre| sin_cierre.rsplit_once(" (#"))
+    else {
+        return false;
+    };
+    !numero.is_empty()
+        && numero.bytes().all(|byte| byte.is_ascii_digit())
+        && cuerpo.contains(": ")
+        && cuerpo.contains(" → ")
+}
+
 /// Id de la deliberación en el detalle de una anotación `deliberacion_*`.
 pub fn id_en_detalle(detalle: &str) -> Option<i64> {
     let resto = detalle.strip_prefix(PREFIJO_DETALLE)?;
@@ -404,6 +432,9 @@ pub fn lineas_detalle(deliberacion: &RegistroDeliberacion, ancho: usize) -> Vec<
     let ejecucion = match (deliberacion.resultado, deliberacion.ejecucion_resultado) {
         (ResultadoDeliberacion::Cancelada, _) => "no se ejecutó",
         (_, Some(resultado)) => resultado.como_texto(),
+        // La de un agente la cierra solo el servidor (D505): sin resultado, no
+        // se sabe si se ejecutó (la ventana perdió la conexión «aprobando…»).
+        (_, None) if deliberacion.es_de_agente() => "sin confirmar",
         (_, None) => "sin resultado aún",
     };
     lineas.push(format!("Ejecución: {ejecucion}"));
@@ -423,4 +454,86 @@ pub fn lineas_detalle(deliberacion: &RegistroDeliberacion, ancho: usize) -> Vec<
         }
     }
     lineas
+}
+
+#[cfg(test)]
+mod pruebas {
+    use super::*;
+
+    fn fila(accion: &str, ejecucion: Option<EjecucionResultado>) -> RegistroDeliberacion {
+        RegistroDeliberacion {
+            id: 9,
+            fecha: "2026-12-18T10:00:00+00:00".to_string(),
+            snippet_id: None,
+            accion: accion.to_string(),
+            hosts: vec![(1, "web-01".to_string())],
+            comprobaciones: Vec::new(),
+            resultado: ResultadoDeliberacion::Aprobada,
+            bloqueada: false,
+            motivo: None,
+            usuario: "usuario".to_string(),
+            ejecucion_resultado: ejecucion,
+        }
+    }
+
+    fn ejecucion(fila: &RegistroDeliberacion) -> String {
+        lineas_detalle(fila, 80)
+            .into_iter()
+            .find(|linea| linea.starts_with("Ejecución:"))
+            .expect("línea de ejecución")
+    }
+
+    /// La acción de una petición de agente, como la escribe el servidor.
+    const DE_AGENTE: &str =
+        "agente claude: escribir_fichero /etc/nginx/nginx.conf → web-01 (#1125899906842625)";
+
+    #[test]
+    fn una_deliberacion_de_agente_sin_resultado_esta_sin_confirmar() {
+        let sin_resultado = fila(DE_AGENTE, None);
+        assert!(sin_resultado.es_de_agente());
+        assert_eq!(ejecucion(&sin_resultado), "Ejecución: sin confirmar");
+        // Con el resultado que puso el servidor, el de siempre.
+        assert_eq!(
+            ejecucion(&fila(DE_AGENTE, Some(EjecucionResultado::Ok))),
+            "Ejecución: ok"
+        );
+        // Cancelada en el diálogo MAGI: no se ejecutó.
+        let mut cancelada = fila(DE_AGENTE, None);
+        cancelada.resultado = ResultadoDeliberacion::Cancelada;
+        assert_eq!(ejecucion(&cancelada), "Ejecución: no se ejecutó");
+    }
+
+    #[test]
+    fn las_demas_deliberaciones_siguen_sin_resultado_aun() {
+        for accion in [
+            "reiniciar nginx → web-01, web-02",
+            "limpiar-logs → web-01 (en pestaña)",
+            "reiniciar nginx.service → web-01",
+            // Un snippet que se llama casi como una acción de agente.
+            "agente nuevo → web-01",
+            "agente x: y → web-01 (#)",
+            "agente x: y → web-01 (#12a)",
+            "agente x → web-01 (#12)",
+        ] {
+            let sin_resultado = fila(accion, None);
+            assert!(!sin_resultado.es_de_agente(), "{accion}");
+            assert_eq!(
+                ejecucion(&sin_resultado),
+                "Ejecución: sin resultado aún",
+                "{accion}"
+            );
+        }
+    }
+
+    #[test]
+    fn la_accion_de_agente_se_reconoce_con_cualquier_resumen() {
+        assert!(es_accion_de_agente(
+            "agente otro (dev): ejecutar ls -la (#3) → db-01 (#7)"
+        ));
+        assert!(es_accion_de_agente(
+            "agente a: accion_servicio reiniciar unidad:nginx.service → web-01 (#1)"
+        ));
+        assert!(!es_accion_de_agente("Agente a: b → c (#1)"));
+        assert!(!es_accion_de_agente(""));
+    }
 }

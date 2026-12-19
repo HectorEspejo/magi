@@ -305,18 +305,16 @@ impl Drop for ConexionTomada {
             return;
         }
         // Red de seguridad: quien la tomó no la soltó (una tarea abortada, una
-        // rama de error olvidada). Se suelta en segundo plano.
+        // rama de error olvidada). Se suelta en segundo plano, con una tarea que
+        // el apagado espera (`limpiezas`).
         debug!(
             host_id = self.host_id,
             "conexión tomada sin soltar: se suelta sola"
         );
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            return;
-        };
         let estado = self.estado.clone();
         let host_id = self.host_id;
         let handle = self.handle.clone();
-        runtime.spawn(async move {
+        super::limpiezas::lanzar(async move {
             soltar_origen(&estado, host_id, &handle, Some(origen)).await;
         });
     }

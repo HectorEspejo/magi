@@ -1,7 +1,11 @@
 //! La puerta de agentes de MAGI de mentira (Fase 18): un servidor del protocolo
-//! de la puerta v1 (`magi::agentes::protocolo`) con respuestas enlatadas, para
+//! de la puerta v2 (`magi::agentes::protocolo`) con respuestas enlatadas, para
 //! probar los clientes (`magi mcp` y `magi agente`) con el binario real y sin
-//! servidor de sesiones, sin red y sin el llavero.
+//! servidor de sesiones, sin red y sin el llavero. Con
+//! [`PuertaFalsa::arrancar_con_clave_vigente`] hace lo que la de verdad con la
+//! clave del equipo (18b): solo admite la vigente, que se puede cambiar como al
+//! rehacerla, y contesta `clave_no_valida` a las peticiones de una conexión que
+//! entró con otra.
 //!
 //! Se incluye con `#[path = "fijos/puerta_falsa/mod.rs"] mod puerta_falsa;`
 //! desde `tests/agentes_mcp.rs` y `tests/agentes_cli.rs`.
@@ -170,6 +174,20 @@ impl Entorno {
         comando
     }
 
+    /// `agentes.clave`, donde lo busca el binario (la carpeta de datos).
+    pub fn ruta_clave(&self) -> PathBuf {
+        self.raiz.join("d").join("magi").join("agentes.clave")
+    }
+
+    /// Escribe `agentes.clave` con esa clave y esos permisos (sin pasar por
+    /// MAGI: las pruebas de los clientes no tienen base de datos).
+    pub fn escribir_clave(&self, clave: &str, modo: u32) {
+        let ruta = self.ruta_clave();
+        std::fs::create_dir_all(ruta.parent().unwrap()).unwrap();
+        std::fs::write(&ruta, format!("{clave}\n")).unwrap();
+        std::fs::set_permissions(&ruta, std::fs::Permissions::from_mode(modo)).unwrap();
+    }
+
     /// El lock del servidor, donde lo busca el binario.
     pub fn ruta_lock(&self) -> PathBuf {
         let carpeta = self.raiz.join("r").join("magi");
@@ -218,6 +236,17 @@ pub enum Disposicion {
     SocketEnlazado,
 }
 
+/// Cómo contesta la puerta falsa al `Hola`.
+#[derive(Clone)]
+enum Saludo {
+    /// Siempre lo mismo (una `Bienvenida` o un `Rechazo`).
+    Fijo(MensajePuertaServidor),
+    /// Como la de verdad con la clave del equipo: `Bienvenida` a la vigente y
+    /// `Rechazo{clave_no_valida}` a cualquier otra; y, a las peticiones de una
+    /// conexión cuya clave dejó de ser la vigente, `clave_no_valida`.
+    PorClave(Arc<Mutex<String>>),
+}
+
 /// Lo que la puerta falsa ha visto.
 #[derive(Default)]
 struct Registro {
@@ -246,6 +275,31 @@ impl PuertaFalsa {
     pub fn arrancar_con(
         entorno: &Entorno,
         saludo: MensajePuertaServidor,
+        manejador: Manejador,
+        disposicion: Disposicion,
+    ) -> Self {
+        Self::arrancar_interno(entorno, Saludo::Fijo(saludo), manejador, disposicion)
+    }
+
+    /// Una puerta que solo admite la clave `vigente` (se puede cambiar, como al
+    /// rehacerla) y que, a las peticiones de una conexión que entró con otra,
+    /// contesta `clave_no_valida`; las demás, `manejador`.
+    pub fn arrancar_con_clave_vigente(
+        entorno: &Entorno,
+        vigente: Arc<Mutex<String>>,
+        manejador: Manejador,
+    ) -> Self {
+        Self::arrancar_interno(
+            entorno,
+            Saludo::PorClave(vigente),
+            manejador,
+            Disposicion::Normal,
+        )
+    }
+
+    fn arrancar_interno(
+        entorno: &Entorno,
+        saludo: Saludo,
         manejador: Manejador,
         disposicion: Disposicion,
     ) -> Self {
@@ -375,12 +429,15 @@ fn enviar(flujo: &mut UnixStream, mensaje: &MensajePuertaServidor) -> std::io::R
     flujo.flush()
 }
 
-fn atender(
-    flujo: UnixStream,
-    saludo: &MensajePuertaServidor,
-    manejador: &Manejador,
-    registro: &Registro,
-) {
+/// La clave de un `Hola`.
+fn clave_de(hola: &MensajePuertaCliente) -> String {
+    match hola {
+        MensajePuertaCliente::Hola { clave, .. } => clave.como_str().to_string(),
+        _ => String::new(),
+    }
+}
+
+fn atender(flujo: UnixStream, saludo: &Saludo, manejador: &Manejador, registro: &Registro) {
     flujo.set_nonblocking(false).ok();
     let Ok(copia) = flujo.try_clone() else {
         return;
@@ -395,9 +452,18 @@ fn atender(
     let Ok(hola) = decodificar::<MensajePuertaCliente>(linea.trim_end()) else {
         return;
     };
-    registro.recibidos.lock().unwrap().push(hola);
-    let es_rechazo = matches!(saludo, MensajePuertaServidor::Rechazo { .. });
-    if enviar(&mut escritura, saludo).is_err() || es_rechazo {
+    registro.recibidos.lock().unwrap().push(hola.clone());
+    let clave = clave_de(&hola);
+    let respuesta = match saludo {
+        Saludo::Fijo(mensaje) => mensaje.clone(),
+        Saludo::PorClave(vigente) if *vigente.lock().unwrap() == clave => bienvenida(),
+        Saludo::PorClave(_) => rechazo(
+            CodigoError::ClaveNoValida,
+            "La clave de agentes cambió (o no es la de este MAGI)",
+        ),
+    };
+    let es_rechazo = matches!(respuesta, MensajePuertaServidor::Rechazo { .. });
+    if enviar(&mut escritura, &respuesta).is_err() || es_rechazo {
         return;
     }
     loop {
@@ -410,6 +476,24 @@ fn atender(
             return;
         };
         registro.recibidos.lock().unwrap().push(mensaje.clone());
+        // La de verdad recompara la clave en cada petición.
+        if let Saludo::PorClave(vigente) = saludo {
+            if *vigente.lock().unwrap() != clave {
+                if let Some(id) = id_de(&mensaje) {
+                    let Reaccion::Enviar(error) = error(
+                        id,
+                        CodigoError::ClaveNoValida,
+                        "La clave de agentes cambió (o no es la de este MAGI)",
+                    ) else {
+                        unreachable!()
+                    };
+                    if enviar(&mut escritura, &error).is_err() {
+                        return;
+                    }
+                    continue;
+                }
+            }
+        }
         for reaccion in manejador(&mensaje) {
             match reaccion {
                 Reaccion::Enviar(m) => {

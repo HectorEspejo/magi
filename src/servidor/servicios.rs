@@ -26,6 +26,7 @@ use tracing::{debug, info, warn};
 use zeroize::Zeroizing;
 
 use magi_nucleo::servicios as nucleo;
+use magi_nucleo::servicios::lectura::PrivilegioLeido;
 
 use crate::conexion::cliente::Cliente;
 use crate::escritorio::TipoHost;
@@ -173,6 +174,14 @@ impl Servicios {
     /// El privilegio ya averiguado del host, si se conoce.
     pub fn privilegio_opt(&self, host_id: i64) -> Option<Privilegio> {
         self.privilegios.get(&host_id).copied()
+    }
+
+    /// La pista para una orden del script en ese host: lo averiguado o, si no
+    /// se sabe (el host lo dijo «desconocido»), «pide contraseña» cuando la
+    /// orden lleva contraseña y `sin_sudo` cuando no (D504).
+    pub fn pista(&self, host_id: i64, con_contrasena: bool) -> Privilegio {
+        self.privilegio_opt(host_id)
+            .unwrap_or_else(|| PrivilegioLeido::Desconocido.pista(con_contrasena))
     }
 
     /// Apunta el privilegio averiguado de un host (la puerta de los agentes lo
@@ -823,8 +832,69 @@ impl SalidaCanal {
     }
 }
 
+/// El motivo por el que una contraseña de sudo no debe salir hacia ese host
+/// por Servicios (`F9`), si lo hay: una vía libre de los agentes abierta,
+/// suspendida o cerrándose en él (Fase 18b, §7.6). Este camino no compara el
+/// arranque del host antes de mandarla, así que se queda en la ventana
+/// (`puerta_libre::contrasena_retenida`).
+async fn contrasena_retenida(
+    estado: &Arc<Mutex<EstadoServidor>>,
+    host_id: i64,
+) -> Option<&'static str> {
+    let estado_bloqueado = estado.lock().await;
+    super::puerta_libre::contrasena_retenida(&estado_bloqueado, host_id)
+}
+
+/// La contraseña de una lectura (`sudo_para_lectura` de la vista: listado,
+/// consumo, detalle y logs), o `None` si debe quedarse en la ventana
+/// ([`contrasena_retenida`]): mientras dure la vía libre, esas lecturas van sin
+/// ella (y leen lo que se pueda leer sin sudo).
+async fn contrasena_para_lectura(
+    estado: &Arc<Mutex<EstadoServidor>>,
+    host_id: i64,
+    sudo: Option<Secreto>,
+) -> Option<Secreto> {
+    let sudo = sudo?;
+    if let Some(motivo) = contrasena_retenida(estado, host_id).await {
+        debug!(
+            host_id,
+            motivo, "lectura de servicios sin la contraseña de sudo"
+        );
+        return None;
+    }
+    Some(sudo)
+}
+
+/// La línea del `exec` de una suborden de `servicios.sh` en ese host: con la
+/// pista de privilegio que toque y las carpetas del sistema delante del `PATH`
+/// (Fase 18b, T166: el `sh` que interpreta el script y el `sudo` o el `timeout`
+/// que reciben la contraseña salen antes de ellas que de `~/.local/bin`; en las
+/// pruebas, las del gancho de `puerta_exec`, con sus binarios falsos delante).
+async fn comando_de(
+    estado: &Arc<Mutex<EstadoServidor>>,
+    host: &Host,
+    suborden: &nucleo::orden::Suborden,
+    con_contrasena: bool,
+) -> String {
+    let (privilegio, rutas) = {
+        let estado_bloqueado = estado.lock().await;
+        (
+            estado_bloqueado.servicios.pista(host.id, con_contrasena),
+            estado_bloqueado.rutas.clone(),
+        )
+    };
+    let ruta = super::puerta_exec::ruta_sistema_para(&rutas);
+    nucleo::orden::comando_con_ruta(suborden, privilegio, Some(&ruta))
+}
+
 /// Ejecuta una suborden de `servicios.sh` en el host y devuelve su salida.
 /// La conexión se suelta en todas las ramas (por identidad).
+///
+/// Con contraseña, vuelve a mirar [`contrasena_retenida`] con la conexión ya
+/// tomada, justo antes del `exec` (revisión de cierre de la 18b, P-3): tomarla
+/// puede tardar (diálogos de huella o de frase, o averiguar el privilegio) y
+/// mientras tanto una vía libre puede haber empezado a hacer algo en el host.
+/// Si se retiene, no se lanza nada y el error es el motivo.
 async fn ejecutar_suborden(
     estado: &Arc<Mutex<EstadoServidor>>,
     cliente_id: u32,
@@ -835,8 +905,16 @@ async fn ejecutar_suborden(
     tope: usize,
 ) -> Result<SalidaCanal, String> {
     let tomada = tomar_conexion(estado, cliente_id, host).await?;
-    let resultado =
-        ejecutar_suborden_en(&tomada, estado, host, suborden, contrasena, plazo, tope).await;
+    let retenida = match contrasena {
+        Some(_) => contrasena_retenida(estado, host.id).await,
+        None => None,
+    };
+    let resultado = match retenida {
+        Some(motivo) => Err(motivo.to_string()),
+        None => {
+            ejecutar_suborden_en(&tomada, estado, host, suborden, contrasena, plazo, tope).await
+        }
+    };
     tomada.soltar().await;
     resultado
 }
@@ -854,8 +932,7 @@ pub(super) async fn ejecutar_suborden_en(
     plazo: Duration,
     tope: usize,
 ) -> Result<SalidaCanal, String> {
-    let privilegio = estado.lock().await.servicios.privilegio(host.id);
-    let comando = nucleo::orden::comando(suborden, privilegio);
+    let comando = comando_de(estado, host, suborden, contrasena.is_some()).await;
     let restante = plazo.max(Duration::from_millis(500));
     let mut eventos = lanzar_canal(
         tomada.handle.clone(),
@@ -901,13 +978,18 @@ pub(super) async fn ejecutar_suborden_en(
 /// El privilegio real del host: la primera vez se averigua con la suborden
 /// `privilegio` del script y se guarda como pista para las demás órdenes
 /// (§7.3). Sin diálogos y con el plazo de un listado.
-async fn privilegio_conocido(
+///
+/// Un `MAGI_PRIV=desconocido` no es un error ni se guarda (D504): sale como
+/// [`PrivilegioLeido::Desconocido`], la orden sigue con [`Servicios::pista`]
+/// («pide contraseña» si lleva contraseña) y la próxima vez se vuelve a
+/// preguntar. El error es solo que no se pudo preguntar o no se entiende.
+async fn privilegio_leido(
     estado: &Arc<Mutex<EstadoServidor>>,
     cliente_id: u32,
     host: &Host,
-) -> Result<Privilegio, String> {
+) -> Result<PrivilegioLeido, String> {
     if let Some(privilegio) = estado.lock().await.servicios.privilegio_opt(host.id) {
-        return Ok(privilegio);
+        return Ok(PrivilegioLeido::Conocido(privilegio));
     }
     let salida = ejecutar_suborden(
         estado,
@@ -919,20 +1001,38 @@ async fn privilegio_conocido(
         TOPE_SUDO,
     )
     .await?;
-    let (_, privilegio) = nucleo::lectura::privilegio(&salida.texto()).map_err(|error| {
+    let (_, leido) = nucleo::lectura::privilegio_leido(&salida.texto()).map_err(|error| {
         format!(
             "no se pudo leer el privilegio en «{}»: {error}",
             host.nombre
         )
     })?;
-    estado
-        .lock()
-        .await
-        .servicios
-        .privilegios
-        .insert(host.id, privilegio);
-    Ok(privilegio)
+    match leido {
+        PrivilegioLeido::Conocido(privilegio) => {
+            estado
+                .lock()
+                .await
+                .servicios
+                .privilegios
+                .insert(host.id, privilegio);
+        }
+        PrivilegioLeido::Desconocido => {
+            debug!(
+                host_id = host.id,
+                "el host no pudo comprobar sudo: privilegio desconocido"
+            );
+        }
+    }
+    Ok(leido)
 }
+
+/// El aviso del listado de la vista cuando no se pudo leer el privilegio del
+/// host (plazo, canal o un `MAGI_PRIV=desconocido`): el listado sale con lo que
+/// se lee sin sudo, la vista lo trata como «pide contraseña» (nunca «no puede
+/// usar sudo») y la próxima vez se vuelve a preguntar (D504).
+pub const AVISO_PRIVILEGIO_DESCONOCIDO: &str =
+    "privilegio desconocido: no se pudo comprobar sudo en \
+     el host; ! para dar la contraseña (se reintenta al refrescar)";
 
 /// Lo que dice la vista cuando el script sale con `ERROR sin_privilegio`: está
 /// dirigido a la persona (la tecla `!` es de la vista). Un agente no lo recibe
@@ -995,12 +1095,13 @@ async fn listar(
         }
     };
     // La pista de privilegio del script: se averigua la primera vez y se
-    // guarda por host; el listado la refresca con su `MAGI_PRIV` (§7.3).
-    let privilegio_averiguado = match privilegio_conocido(estado, cliente_id, &host).await {
-        Ok(_) => true,
+    // guarda por host; el listado la refresca con su `MAGI_PRIV` (§7.3). Si no
+    // se sabe, el listado sale igual (D504).
+    let leido = match privilegio_leido(estado, cliente_id, &host).await {
+        Ok(leido) => leido,
         Err(motivo) => {
-            debug!(host_id, %motivo, "sin privilegio averiguado; se lista con sin_sudo");
-            false
+            debug!(host_id, %motivo, "sin privilegio averiguado; se lista sin sudo");
+            PrivilegioLeido::Desconocido
         }
     };
     let motores = {
@@ -1015,6 +1116,7 @@ async fn listar(
     };
     let vigiladas = crate::modelo::servicios_de(&host);
     let suborden = nucleo::orden::Suborden::Listar { motores };
+    let sudo = contrasena_para_lectura(estado, host_id, sudo).await;
     let salida = match ejecutar_suborden(
         estado,
         cliente_id,
@@ -1049,12 +1151,22 @@ async fn listar(
                     .avisos
                     .push("lista incompleta: la salida del host pasó de 2 MiB".to_string());
             }
+            if leido == PrivilegioLeido::Desconocido {
+                // El `MAGI_PRIV` de este listado es solo el eco de la pista: la
+                // vista recibe el privilegio con el que se actúa («pide
+                // contraseña»: deja usar `!` y las acciones con ella) y el aviso
+                // que lo dice «desconocido», nunca «sin sudo» (D504).
+                listado.privilegio = leido.para_actuar();
+                listado
+                    .avisos
+                    .push(AVISO_PRIVILEGIO_DESCONOCIDO.to_string());
+            }
             {
                 let mut estado_bloqueado = estado.lock().await;
-                // El `MAGI_PRIV` del listado es el eco de la pista: si esa pista
-                // fue el `sin_sudo` por defecto (no se averiguó), guardarlo
-                // dejaría el host marcado sin sudo hasta reiniciar el servidor.
-                if privilegio_averiguado {
+                // El `MAGI_PRIV` del listado es el eco de la pista: si no se
+                // averiguó, guardarlo dejaría en la caché una pista inventada
+                // hasta reiniciar el servidor.
+                if let PrivilegioLeido::Conocido(_) = leido {
                     estado_bloqueado
                         .servicios
                         .privilegios
@@ -1123,7 +1235,7 @@ async fn consumo(
             return;
         }
     };
-    if let Err(motivo) = privilegio_conocido(estado, cliente_id, &host).await {
+    if let Err(motivo) = privilegio_leido(estado, cliente_id, &host).await {
         responder_error(estado, cliente_id, motivo, Some(peticion_id)).await;
         return;
     }
@@ -1142,6 +1254,7 @@ async fn consumo(
         return;
     };
     let suborden = nucleo::orden::Suborden::Consumo { motor };
+    let sudo = contrasena_para_lectura(estado, host_id, sudo).await;
     let salida = match ejecutar_suborden(
         estado,
         cliente_id,
@@ -1215,11 +1328,12 @@ async fn detalle(
             return;
         }
     };
-    if let Err(motivo) = privilegio_conocido(estado, cliente_id, &host).await {
+    if let Err(motivo) = privilegio_leido(estado, cliente_id, &host).await {
         responder_error(estado, cliente_id, motivo, Some(peticion_id)).await;
         return;
     }
     let suborden = nucleo::orden::Suborden::Detalle(objetivo.clone());
+    let sudo = contrasena_para_lectura(estado, host_id, sudo).await;
     let salida = match ejecutar_suborden(
         estado,
         cliente_id,
@@ -1288,9 +1402,17 @@ async fn comprobar_sudo(
             return;
         }
     };
-    if let Err(motivo) = privilegio_conocido(estado, cliente_id, &host).await {
+    // Con una vía libre en el host, la contraseña no sale por aquí (este camino
+    // no compara su arranque): un fallo con el motivo, sin tocar el host.
+    if let Some(motivo) = contrasena_retenida(estado, host_id).await {
         responder_error(estado, cliente_id, motivo, Some(peticion_id)).await;
         return;
+    }
+    // Se pregunta el privilegio para no pisar uno que no pide contraseña, pero
+    // la contraseña se prueba igual si no se sabe o no se pudo preguntar: es
+    // justo lo que deja actuar en un host cuyo sudo no se reconoce (D504).
+    if let Err(motivo) = privilegio_leido(estado, cliente_id, &host).await {
+        debug!(host_id, %motivo, "sin privilegio averiguado; se comprueba sudo igual");
     }
     let suborden = nucleo::orden::Suborden::Sudo;
     let salida = match ejecutar_suborden(
@@ -1314,11 +1436,12 @@ async fn comprobar_sudo(
         Ok(resultado) => {
             if resultado == ComprobacionSudo::Ok {
                 // Ya se sabe que la contraseña vale: la pista para las
-                // siguientes órdenes es `sudo_con_clave`, salvo que el
-                // listado ya supiera que no hace falta sudo.
+                // siguientes órdenes es `sudo_con_clave` (también si el
+                // privilegio era desconocido), salvo que ya se supiera que no
+                // hace falta contraseña.
                 let mut estado_bloqueado = estado.lock().await;
-                let actual = estado_bloqueado.servicios.privilegio(host_id);
-                if matches!(actual, Privilegio::SinSudo | Privilegio::SudoConClave) {
+                let actual = estado_bloqueado.servicios.privilegio_opt(host_id);
+                if !matches!(actual, Some(Privilegio::Root | Privilegio::SudoSinClave)) {
                     estado_bloqueado
                         .servicios
                         .privilegios
@@ -1541,7 +1664,7 @@ async fn accion_servicio(
         }
         None => None,
     };
-    if let Err(motivo) = privilegio_conocido(estado, cliente_id, &host).await {
+    if let Err(motivo) = privilegio_leido(estado, cliente_id, &host).await {
         responder_error(estado, cliente_id, motivo, Some(peticion_id)).await;
         return;
     }
@@ -1673,24 +1796,43 @@ async fn ejecutar_accion(
     espera_seg: u64,
     cancelar: tokio_util::sync::CancellationToken,
 ) {
-    let resultado = match tomar_conexion(&estado, cliente_id, &host).await {
-        Ok(tomada) => {
-            let fin = correr_accion(
-                &estado,
-                (cliente_id, peticion_id),
-                &tomada,
-                &host,
-                &suborden,
-                sudo,
-                espera_seg,
-                &cancelar,
-            )
-            .await;
-            // Se suelta la conexión por identidad en todas las ramas (T34).
-            tomada.soltar().await;
-            fin
+    // Con una vía libre en el host, una acción con contraseña falla con el
+    // motivo sin mandarla (este camino no compara el arranque): antes de tomar
+    // la conexión y otra vez justo antes de lanzarla (los diálogos de conexión
+    // pueden tardar).
+    let retenida = || async {
+        match &sudo {
+            Some(_) => contrasena_retenida(&estado, host.id).await,
+            None => None,
         }
-        Err(motivo) => Some(Err(motivo)),
+    };
+    let resultado = if let Some(motivo) = retenida().await {
+        Some(Err(motivo.to_string()))
+    } else {
+        match tomar_conexion(&estado, cliente_id, &host).await {
+            Ok(tomada) => {
+                let fin = match retenida().await {
+                    Some(motivo) => Some(Err(motivo.to_string())),
+                    None => {
+                        correr_accion(
+                            &estado,
+                            (cliente_id, peticion_id),
+                            &tomada,
+                            &host,
+                            &suborden,
+                            sudo.clone(),
+                            espera_seg,
+                            &cancelar,
+                        )
+                        .await
+                    }
+                };
+                // Se suelta la conexión por identidad en todas las ramas (T34).
+                tomada.soltar().await;
+                fin
+            }
+            Err(motivo) => Some(Err(motivo)),
+        }
     };
     let Some(resultado) = resultado else {
         // Cancelada por el apagado: el efecto sigue en el host y REGISTRO no
@@ -1732,8 +1874,7 @@ pub(super) async fn correr_accion(
     }
     let plazo = Duration::from_secs(espera_seg + nucleo::limites::MARGEN_ACCION_SEG);
     let limite = tokio::time::Instant::now() + plazo;
-    let privilegio = estado.lock().await.servicios.privilegio(host.id);
-    let comando = nucleo::orden::comando(suborden, privilegio);
+    let comando = comando_de(estado, host, suborden, sudo.is_some()).await;
     let restante = plazo.max(Duration::from_millis(500));
     let mut eventos = lanzar_canal(
         tomada.handle.clone(),
@@ -2131,7 +2272,7 @@ async fn seguir_log(
             return;
         }
     };
-    if let Err(motivo) = privilegio_conocido(estado, cliente_id, &host).await {
+    if let Err(motivo) = privilegio_leido(estado, cliente_id, &host).await {
         responder_error(estado, cliente_id, motivo, Some(peticion_id)).await;
         return;
     }
@@ -2249,8 +2390,8 @@ async fn ejecutar_log(
             return;
         }
     };
-    let privilegio = estado.lock().await.servicios.privilegio(host.id);
-    let comando = nucleo::orden::comando(&suborden, privilegio);
+    let sudo = contrasena_para_lectura(&estado, host.id, sudo).await;
+    let comando = comando_de(&estado, &host, &suborden, sudo.is_some()).await;
     let handle = tomada.handle.clone();
     // La conexión vive con la suscripción mientras dura el seguimiento: así el
     // canal sigue contado en el pool y su gracia no la cierra (crítico 2 de la

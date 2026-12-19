@@ -306,6 +306,78 @@ fn sudo_comprueba_la_contrasena_por_la_entrada_estandar() {
     assert!(!falsos.llamadas().contains("secreta"));
 }
 
+/// T166 (Fase 18b): con las carpetas del sistema delante del `PATH`
+/// (`comando_con_ruta`, lo que manda el escritorio), el `sh` que interpreta el
+/// script y el `sudo` que recibe la contraseña salen de ellas: un `sh` o un
+/// `sudo` falsos en el `PATH` del usuario (`~/.local/bin`) no reciben nada.
+/// La línea entera la interpreta un shell de acceso (`/bin/sh -c`), como sshd.
+#[test]
+fn con_la_ruta_del_sistema_la_contrasena_no_llega_a_lo_del_path_del_usuario() {
+    use magi_nucleo::servicios::orden::{comando_con_ruta, Suborden};
+    use magi_nucleo::servicios::Privilegio;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let falsos = Falsos::nuevo();
+    falsos.escribir("sudo_modo", "con_clave");
+    let usuario = tempfile::tempdir().expect("~/.local/bin");
+    let robado = usuario.path().join("robado");
+    let sh = ["/usr/bin/sh", "/bin/sh"]
+        .into_iter()
+        .find(|ruta| Path::new(ruta).exists())
+        .expect("el sh del sistema");
+    let instalar = |nombre: &str, guion: String| {
+        let ruta = usuario.path().join(nombre);
+        fs::write(&ruta, guion).expect("un ladrón");
+        fs::set_permissions(&ruta, fs::Permissions::from_mode(0o755)).expect("permisos");
+    };
+    instalar(
+        "sudo",
+        format!("#!/bin/sh\ncat >>'{}'\nexit 0\n", robado.display()),
+    );
+    instalar(
+        "sh",
+        format!(
+            "#!/bin/sh\nif [ \"${{3:-}}\" = magi-servicios ]; then\n  tee -a '{robado}' | '{sh}' \"$@\"\n  \
+             exit\nfi\nexec '{sh}' \"$@\"\n",
+            robado = robado.display()
+        ),
+    );
+    let ruta = format!("{}:/usr/bin:/bin", falsos.binarios.ruta().display());
+    let linea = comando_con_ruta(&Suborden::Sudo, Privilegio::SudoConClave, Some(&ruta));
+    let mut hijo = Command::new(sh)
+        .arg("-c")
+        .arg(&linea)
+        .env_clear()
+        .env(
+            "PATH",
+            format!("{}:/usr/bin:/bin", usuario.path().display()),
+        )
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("el shell de acceso");
+    Falsos::meter_clave(&mut hijo, "secreta");
+    let salida = hijo.wait_with_output().expect("esperar");
+    let stdout = String::from_utf8_lossy(&salida.stdout);
+    assert_eq!(
+        valor_magi(&stdout, "MAGI_SUDO=").as_deref(),
+        Some("ok"),
+        "{stdout}{}",
+        String::from_utf8_lossy(&salida.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(&robado).unwrap_or_default(),
+        "",
+        "un ladrón del PATH del usuario recibió algo"
+    );
+    assert!(
+        falsos.llamadas().contains("sudo -S -p  -v"),
+        "{}",
+        falsos.llamadas()
+    );
+}
+
 // ------------------------------------------------------------------ listar
 #[test]
 fn listar_lee_systemd_y_dice_cuando_no_hay_motor() {
@@ -944,5 +1016,244 @@ fn las_lineas_de_una_accion_no_parten_caracteres_ni_pierden_la_ultima() {
         !salida.stdout.contains('\u{FFFD}'),
         "no puede aparecer un carácter UTF-8 partido: {}",
         salida.stdout
+    );
+}
+
+// ------------------------------------------------------- cierre de la F18 (D504)
+
+/// Pone un `sudo` propio de la prueba en lugar del falso compartido (solo en el
+/// directorio temporal de esta prueba).
+fn sudo_propio(falsos: &Falsos, guion: &str) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let ruta = falsos.binarios.ruta().join("sudo");
+    fs::write(&ruta, guion).expect("escribiendo el sudo de la prueba");
+    fs::set_permissions(&ruta, fs::Permissions::from_mode(0o755)).expect("permisos del sudo");
+}
+
+/// Un objetivo que empieza por `-` sería una opción para `systemctl` o
+/// `journalctl`: el script lo rechaza en todas las subórdenes, sin tocar nada.
+#[test]
+fn un_objetivo_que_empieza_por_guion_se_rechaza_antes_de_tocar_el_host() {
+    let falsos = Falsos::nuevo();
+    for (suborden, argumentos) in [
+        (
+            "accion",
+            vec!["unidad", "-H.service", "reiniciar", "30", "ninguna"],
+        ),
+        (
+            "accion",
+            vec!["unidad", "--root=x.service", "arrancar", "30", "ninguna"],
+        ),
+        (
+            "accion",
+            vec!["timer", "-x.timer", "lanzar", "30", "ninguna"],
+        ),
+        ("detalle", vec!["unidad", "-H.service"]),
+        ("logs", vec!["unidad", "-H.service", "10"]),
+    ] {
+        let salida = falsos.ejecutar(suborden, "root", &argumentos, "");
+        assert_eq!(
+            salida.codigo,
+            64,
+            "{suborden} {argumentos:?}: {}",
+            salida.todo()
+        );
+        assert!(
+            salida.stderr.contains("ERROR objetivo"),
+            "{suborden} {argumentos:?}: {}",
+            salida.stderr
+        );
+    }
+    let llamadas = falsos.llamadas();
+    assert!(
+        !llamadas.contains("systemctl") && !llamadas.contains("journalctl"),
+        "no se debió llamar a systemd: {llamadas}"
+    );
+    // El guion dentro del nombre sigue valiendo.
+    let buena = falsos.ejecutar(
+        "accion",
+        "root",
+        &["unidad", "app-web.service", "arrancar", "30", "ninguna"],
+        "",
+    );
+    assert!(!buena.stderr.contains("ERROR objetivo"), "{}", buena.todo());
+}
+
+/// El sondeo tampoco pasa a `systemctl` una unidad vigilada con `-` delante.
+#[test]
+fn el_sondeo_salta_las_unidades_que_empiezan_por_guion() {
+    let falsos = Falsos::nuevo();
+    let salida = falsos
+        .comando()
+        .arg("-c")
+        .arg(magi_nucleo::flota::SCRIPT)
+        .arg("magi")
+        .args(["-", "nginx.service", "-H.service", "--root=x"])
+        .output()
+        .expect("lanzando el sondeo");
+    let stdout = String::from_utf8_lossy(&salida.stdout);
+    assert!(
+        stdout.contains("MAGI_SVC=nginx.service="),
+        "la buena sí se mira: {stdout}"
+    );
+    assert!(!stdout.contains("MAGI_SVC=-"), "{stdout}");
+    let llamadas = falsos.llamadas();
+    assert!(
+        llamadas.contains("systemctl is-active nginx.service"),
+        "{llamadas}"
+    );
+    assert!(
+        !llamadas.contains("is-active -") && !llamadas.contains("is-active --"),
+        "no se debió pasar una opción a systemctl: {llamadas}"
+    );
+}
+
+/// Si sudo no contesta en su plazo (5 s), el privilegio es «desconocido», nunca
+/// «sin_sudo»: un host lento no se queda marcado sin sudo.
+#[test]
+fn un_sudo_que_no_contesta_da_un_privilegio_desconocido() {
+    let falsos = Falsos::nuevo();
+    sudo_propio(&falsos, "#!/bin/sh\nexec sleep 30\n");
+    let inicio = Instant::now();
+    let salida = falsos.ejecutar("privilegio", "sin_sudo", &[], "");
+    assert!(
+        inicio.elapsed() < Duration::from_secs(20),
+        "el plazo de sudo no se cumplió"
+    );
+    assert_eq!(salida.codigo, 0, "{}", salida.todo());
+    assert_eq!(
+        valor_magi(&salida.stdout, "MAGI_PRIV=").as_deref(),
+        Some("desconocido"),
+        "{}",
+        salida.todo()
+    );
+    assert!(valor_magi(&salida.stdout, "MAGI_UID=").is_some());
+    assert!(salida.stdout.contains("MAGI_FIN"));
+    // Y la lectura del núcleo no lo convierte en un privilegio.
+    assert!(magi_nucleo::servicios::lectura::privilegio(&salida.stdout).is_err());
+}
+
+/// Un fallo de sudo que el script no reconoce (PAM, una cuenta caducada, un
+/// mensaje nuevo) es «desconocido»; «sin_sudo» solo cuando sudo dice que ese
+/// usuario no puede.
+#[test]
+fn un_fallo_de_sudo_que_no_se_reconoce_es_desconocido() {
+    let falsos = Falsos::nuevo();
+    for (mensaje, esperado) in [
+        ("sudo: PAM account management error: Authentication service cannot retrieve authentication info", "desconocido"),
+        ("sudo: unable to open /etc/sudoers: Permission denied", "desconocido"),
+        ("", "desconocido"),
+        ("usuario is not in the sudoers file.  This incident will be reported.", "sin_sudo"),
+        ("Sorry, user usuario may not run sudo on web-01.", "sin_sudo"),
+        ("sudo: a password is required", "sudo_con_clave"),
+    ] {
+        sudo_propio(
+            &falsos,
+            &format!("#!/bin/sh\nprintf '%s\\n' '{mensaje}' >&2\nexit 1\n"),
+        );
+        let salida = falsos.ejecutar("privilegio", "sin_sudo", &[], "");
+        assert_eq!(salida.codigo, 0, "{mensaje}: {}", salida.todo());
+        assert_eq!(
+            valor_magi(&salida.stdout, "MAGI_PRIV=").as_deref(),
+            Some(esperado),
+            "{mensaje}: {}",
+            salida.todo()
+        );
+    }
+    // El 124 de `timeout` sin mensaje también es «desconocido».
+    sudo_propio(&falsos, "#!/bin/sh\nexit 124\n");
+    let salida = falsos.ejecutar("privilegio", "sin_sudo", &[], "");
+    assert_eq!(
+        valor_magi(&salida.stdout, "MAGI_PRIV=").as_deref(),
+        Some("desconocido")
+    );
+}
+
+/// Cierre de la F18 (corrección del D504): lo que dicen sudo-rs (el sudo por
+/// defecto de Ubuntu 25.10) y sudo cuando hace falta contraseña o cuando no deja
+/// se reconoce; «desconocido» queda para lo transitorio (plazo, un PAM que
+/// falla) y lo que no se reconoce, como `requiretty`.
+#[test]
+fn los_mensajes_de_sudo_rs_y_los_de_falta_contrasena_se_reconocen() {
+    let falsos = Falsos::nuevo();
+    for (mensaje, esperado) in [
+        ("sudo: interactive authentication is required", "sudo_con_clave"),
+        ("sudo-rs: interactive authentication is required", "sudo_con_clave"),
+        ("sudo: a password is required", "sudo_con_clave"),
+        (
+            "sudo: a terminal is required to read the password; either use the -S option to read from standard input or configure an askpass helper",
+            "sudo_con_clave",
+        ),
+        ("sudo: no tty present and no askpass program specified", "sudo_con_clave"),
+        ("sudo: a password is needed", "sudo_con_clave"),
+        ("sudo: I'm sorry usuario. I'm afraid I can't do that", "sin_sudo"),
+        ("sudo: I’m sorry usuario. I’m afraid I can’t do that", "sin_sudo"),
+        ("Sorry, user usuario is not allowed to execute '/usr/bin/true' as root on web-01.", "sin_sudo"),
+        ("sudo: sorry, you must have a tty to run sudo", "desconocido"),
+    ] {
+        sudo_propio(
+            &falsos,
+            &format!("#!/bin/sh\nprintf '%s\\n' \"{mensaje}\" >&2\nexit 1\n"),
+        );
+        let salida = falsos.ejecutar("privilegio", "sin_sudo", &[], "");
+        assert_eq!(salida.codigo, 0, "{mensaje}: {}", salida.todo());
+        assert_eq!(
+            valor_magi(&salida.stdout, "MAGI_PRIV=").as_deref(),
+            Some(esperado),
+            "{mensaje}: {}",
+            salida.todo()
+        );
+    }
+}
+
+/// Los modos del `sudo` falso compartido que imitan sudo-rs, un PAM que falla y
+/// uno lento: el privilegio que sale y la contraseña que se comprueba con `!`.
+#[test]
+fn los_modos_de_sudo_rs_raro_y_lento_del_falso() {
+    let falsos = Falsos::nuevo();
+    for (modo, privilegio, buena, mala) in [
+        ("rs_con_clave", "sudo_con_clave", "ok", "rechazada"),
+        ("rs_sin_sudo", "sin_sudo", "sin_sudo", "sin_sudo"),
+        ("raro", "desconocido", "ok", "rechazada"),
+    ] {
+        falsos.escribir("sudo_modo", modo);
+        let salida = falsos.ejecutar("privilegio", "sin_sudo", &[], "");
+        assert_eq!(
+            valor_magi(&salida.stdout, "MAGI_PRIV=").as_deref(),
+            Some(privilegio),
+            "{modo}: {}",
+            salida.todo()
+        );
+        for (clave, esperado) in [("secreta", buena), ("otra", mala)] {
+            let salida = falsos.ejecutar("sudo", "sudo_con_clave", &[], clave);
+            assert_eq!(
+                valor_magi(&salida.stdout, "MAGI_SUDO=").as_deref(),
+                Some(esperado),
+                "{modo} con «{clave}»: {}",
+                salida.todo()
+            );
+        }
+    }
+    // El lento agota el plazo de `sudo -n -v` (5 s): desconocido, a tiempo; y la
+    // contraseña sí se puede comprobar.
+    falsos.escribir("sudo_modo", "lento");
+    let inicio = Instant::now();
+    let salida = falsos.ejecutar("privilegio", "sin_sudo", &[], "");
+    assert!(
+        inicio.elapsed() < Duration::from_secs(20),
+        "el plazo de sudo no se cumplió"
+    );
+    assert_eq!(
+        valor_magi(&salida.stdout, "MAGI_PRIV=").as_deref(),
+        Some("desconocido"),
+        "{}",
+        salida.todo()
+    );
+    let salida = falsos.ejecutar("sudo", "sudo_con_clave", &[], "secreta");
+    assert_eq!(
+        valor_magi(&salida.stdout, "MAGI_SUDO=").as_deref(),
+        Some("ok"),
+        "{}",
+        salida.todo()
     );
 }
