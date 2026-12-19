@@ -719,7 +719,7 @@ pub enum AccionAgentes {
 }
 
 /// «2 modos (1 vía libre)», «1 modo» o «0 modos».
-fn texto_de_modos(corte: CorteModos) -> String {
+fn texto_de_modos(corte: &CorteModos) -> String {
     let modos = if corte.modos == 1 {
         "1 modo".to_string()
     } else {
@@ -733,7 +733,7 @@ fn texto_de_modos(corte: CorteModos) -> String {
 }
 
 /// «2 modos quitados (1 vía libre)» o «1 modo quitado», para REGISTRO.
-fn texto_de_quitados(corte: CorteModos) -> String {
+fn texto_de_quitados(corte: &CorteModos) -> String {
     let modos = if corte.modos == 1 {
         "1 modo quitado".to_string()
     } else {
@@ -757,7 +757,7 @@ fn texto_de_pendientes(pendientes: u32) -> String {
 
 /// «Cortado: 2 modos (1 vía libre), 1 pendiente, 1 en curso».
 #[must_use]
-pub fn texto_del_corte(corte: CorteModos, pendientes: u32, en_curso: u32) -> String {
+pub fn texto_del_corte(corte: &CorteModos, pendientes: u32, en_curso: u32) -> String {
     format!(
         "Cortado: {}, {}, {en_curso} en curso",
         texto_de_modos(corte),
@@ -910,7 +910,7 @@ impl App {
                     &format!(
                         "{} · sin respuesta del servidor: lo pendiente y lo que corría se \
                          cortó con él",
-                        texto_de_quitados(corte)
+                        texto_de_quitados(&corte)
                     ),
                     ResultadoRegistro::Ok,
                 ),
@@ -1179,11 +1179,11 @@ impl App {
                     None,
                     &format!(
                         "{} · {pendientes} pendientes y {en_curso} en curso cortadas",
-                        texto_de_quitados(corte)
+                        texto_de_quitados(&corte)
                     ),
                     ResultadoRegistro::Ok,
                 );
-                self.mensaje(texto_del_corte(corte, pendientes, en_curso), false);
+                self.mensaje(texto_del_corte(&corte, pendientes, en_curso), false);
             }
             Err(motivo) => {
                 // Lo pendiente se cortó, pero los modos siguen vigentes: el
@@ -1224,14 +1224,14 @@ impl App {
                         None,
                         &format!(
                             "{} · el servidor no pudo cortar lo pendiente: {mensaje}",
-                            texto_de_quitados(corte)
+                            texto_de_quitados(&corte)
                         ),
                         ResultadoRegistro::Error,
                     );
                     self.mensaje(
                         format!(
                             "{}, pero el servidor no pudo cortar lo pendiente: {mensaje}",
-                            texto_de_quitados(corte)
+                            texto_de_quitados(&corte)
                         ),
                         true,
                     );
@@ -1846,7 +1846,7 @@ impl App {
                         None,
                         &format!(
                             "{} · sin conexión con el servidor",
-                            texto_de_quitados(corte)
+                            texto_de_quitados(&corte)
                         ),
                         ResultadoRegistro::Ok,
                     );
@@ -1854,7 +1854,7 @@ impl App {
                         format!(
                             "Cortado: {} · sin conexión con el servidor: no hay nada pendiente \
                              que cortar",
-                            texto_de_modos(corte)
+                            texto_de_modos(&corte)
                         ),
                         false,
                     );
@@ -2170,9 +2170,10 @@ mod pruebas {
     fn el_texto_del_corte_dice_lo_que_se_corto() {
         assert_eq!(
             texto_del_corte(
-                CorteModos {
+                &CorteModos {
                     modos: 2,
-                    libres: 1
+                    libres: 1,
+                    ..Default::default()
                 },
                 1,
                 1
@@ -2181,9 +2182,10 @@ mod pruebas {
         );
         assert_eq!(
             texto_del_corte(
-                CorteModos {
+                &CorteModos {
                     modos: 1,
-                    libres: 0
+                    libres: 0,
+                    ..Default::default()
                 },
                 2,
                 0
@@ -2192,9 +2194,10 @@ mod pruebas {
         );
         assert_eq!(
             texto_del_corte(
-                CorteModos {
+                &CorteModos {
                     modos: 3,
-                    libres: 2
+                    libres: 2,
+                    ..Default::default()
                 },
                 0,
                 0

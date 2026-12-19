@@ -3960,6 +3960,7 @@ mod pruebas {
             diff.push_str("+línea \"con\" comillas y\ttabuladores\n");
         }
         let detalle = DetallePeticionAgente {
+            ruta_real: None,
             peticion: 1 << 50,
             agente: "claude".into(),
             host_id: 1,

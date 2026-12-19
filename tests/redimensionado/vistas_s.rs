@@ -36,6 +36,7 @@ fn clave() -> String {
 
 fn base(peticion: u64, herramienta: &str, sudo: NecesidadSudo) -> DetallePeticionAgente {
     DetallePeticionAgente {
+        ruta_real: None,
         peticion,
         agente: "claude".to_string(),
         host_id: 1,

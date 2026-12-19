@@ -2055,7 +2055,8 @@ fn cortar_quita_los_vigentes_con_corte_y_cuenta_las_vias_libres() {
         agentes::cortar_modos(conexion, corte).unwrap(),
         CorteModos {
             modos: 4,
-            libres: 2
+            libres: 2,
+            ..Default::default()
         }
     );
     for id in [mirar, aprobacion, libre_1, libre_2] {
@@ -2126,7 +2127,8 @@ fn el_corte_no_se_cae_por_filas_rotas() {
         agentes::cortar_modos(almacen.conexion(), AHORA).unwrap(),
         CorteModos {
             modos: 3,
-            libres: 1
+            libres: 1,
+            ..Default::default()
         }
     );
     assert!(modo(&almacen, libre).esta_quitado());
@@ -2828,7 +2830,8 @@ fn los_envoltorios_del_almacen_hacen_el_flujo_completo_con_el_reloj_real() {
         almacen.cortar_modos_agentes().unwrap(),
         CorteModos {
             modos: 1,
-            libres: 1
+            libres: 1,
+            ..Default::default()
         }
     );
     assert_eq!(

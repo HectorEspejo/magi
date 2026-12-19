@@ -2307,7 +2307,11 @@ mod pruebas {
     }
 
     fn quitados(modos: usize, libres: usize) -> ModosQuitados {
-        Ok(CorteModos { modos, libres })
+        Ok(CorteModos {
+            modos,
+            libres,
+            quitados: Vec::new(),
+        })
     }
 
     #[test]

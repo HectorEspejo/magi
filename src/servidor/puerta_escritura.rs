@@ -810,6 +810,7 @@ pub(super) async fn preparar(
     let cabecera = cabecera_de(existente_datos, &nombres, con_sudo, enlace_a);
     let sha256_nuevo = sha256_hex(contenido.as_bytes());
     let detalle = DetallePeticionAgente {
+        ruta_real: None,
         peticion: 0,
         agente: String::new(),
         host_id: peticion.host.id,

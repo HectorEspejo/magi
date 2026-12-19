@@ -150,6 +150,31 @@ fn escribir(
     }))
 }
 
+/// La transacción de `CLAVE_AGENTES` se confirmó pero `agentes.clave` no se
+/// pudo colocar ni se pudo volver a la fila anterior: la clave anterior ya no
+/// vale. Va dentro del `anyhow::Error` de [`asegurar`] y [`rehacer`]; quien
+/// llama la saca con `downcast_ref` para anotar REGISTRO con el error.
+// CONTRATO-S1-CORRECCIONES: lo devuelve `escribir` (pista B) y lo tratan la
+// ventana (pista D) y `magi agentes config` (pista B).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaveSinColocar {
+    pub escrita: ClaveEscrita,
+    /// Sin la clave: solo la ruta y el error del sistema.
+    pub motivo: String,
+}
+
+impl std::fmt::Display for ClaveSinColocar {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "la clave de agentes cambió en MAGI ({}), pero no se pudo colocar el fichero: {}",
+            self.escrita.prefijo, self.motivo
+        )
+    }
+}
+
+impl std::error::Error for ClaveSinColocar {}
+
 /// `<ruta>.lock`, el cerrojo de crear y rehacer.
 fn ruta_cerrojo(ruta: &Path) -> PathBuf {
     let mut texto = ruta.as_os_str().to_owned();

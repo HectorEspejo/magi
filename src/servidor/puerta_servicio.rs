@@ -187,6 +187,7 @@ pub(super) async fn preparar(
 /// herramienta, y el ciclo de vida lo demás (agente, host, modo y fechas).
 pub(super) fn detalle_base(peticion: &PeticionRemota, herramienta: &str) -> DetallePeticionAgente {
     DetallePeticionAgente {
+        ruta_real: None,
         peticion: 0,
         agente: String::new(),
         host_id: peticion.host.id,

@@ -937,6 +937,7 @@ mod pruebas {
         plan: Option<PlanDeliberacionAgente>,
     ) -> DetallePeticionAgente {
         DetallePeticionAgente {
+            ruta_real: None,
             peticion: 1 << 50,
             agente: "claude".to_string(),
             host_id: 7,

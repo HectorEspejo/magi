@@ -231,10 +231,14 @@ impl ModoDado {
 
 /// Lo que quitó un corte ([`cortar_modos`]): los modos vigentes y, de ellos,
 /// cuántos eran vías libres.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CorteModos {
     pub modos: usize,
     pub libres: usize,
+    /// Los modos quitados, tal como estaban (con sus destinos), para anotar un
+    /// `modo_agentes_quitado` con «corte» por cada uno.
+    // CONTRATO-S1-CORRECCIONES: lo rellena `cortar_modos` (pista C).
+    pub quitados: Vec<ModoDado>,
 }
 
 // ----------------------------------------------------------------- validación

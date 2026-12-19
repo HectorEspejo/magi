@@ -133,6 +133,11 @@ pub struct DetallePeticionAgente {
     /// sensible en *con aprobación*): la ruta que se leerá.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ruta: Option<String>,
+    /// `leer_fichero`: la ruta real que se leerá, si es otra que `ruta` (un
+    /// enlace): se enseña dentro de lo que se aprueba.
+    // CONTRATO-S1-CORRECCIONES: lo rellena puerta_sftp y lo pinta la aprobación.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ruta_real: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cabecera: Option<String>,
     /// El diff unificado completo (hasta 2 MiB) o, de un fichero nuevo, el
@@ -481,6 +486,7 @@ mod pruebas {
     #[test]
     fn el_detalle_solo_lleva_lo_que_tiene() {
         let detalle = DetallePeticionAgente {
+            ruta_real: None,
             peticion: 1 << 50,
             agente: "claude".into(),
             host_id: 1,

@@ -240,6 +240,7 @@ fn base(
     sudo: NecesidadSudo,
 ) -> DetallePeticionAgente {
     DetallePeticionAgente {
+        ruta_real: None,
         peticion,
         agente: "claude".to_string(),
         host_id,

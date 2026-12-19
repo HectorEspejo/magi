@@ -112,6 +112,7 @@ fn detalle_de_orden(
     sudo: NecesidadSudo,
 ) -> DetallePeticionAgente {
     DetallePeticionAgente {
+        ruta_real: None,
         peticion: 0,
         agente: String::new(),
         host_id: peticion.host.id,
