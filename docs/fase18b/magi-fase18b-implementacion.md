@@ -1,7 +1,7 @@
 # MAGI - Fase 18b: Agentes, Segunda Vuelta - Informe de implementación
 
 > Documento vivo: se actualiza en cada sesión, nunca se regenera desde cero.
-> **Estado al 18 de diciembre de 2026: Sprint 0 (el cierre de la F18) hecho; los sprints 1 a 3 de la 18b, sin empezar.** Checklist de la 18b: 0 / 82 (el cierre cuenta en el de la F18, que queda en 105 / 106).
+> **Estado al 19 de diciembre de 2026: Sprint 0 (el cierre de la F18) y Sprint 1 (modos y una clave) hechos, con su revisión adversarial; los sprints 2 (vía libre) y 3 (la pestaña y el cierre), sin empezar.** Checklist de la 18b: 23 / 82 (el cierre cuenta en el de la F18, que queda en 105 / 106).
 
 ## 1. Resumen de lo implementado
 
@@ -17,7 +17,7 @@ Las 15 funcionalidades del bloque «Cierre» del checklist de la F18 (D502-D506)
 
 ### Sprint 1 — Modos y una clave (18 y 19 dic 2026)
 
-Contrato `c320966`, W1 `2a5bcbb`, W2 `93f35f3` y W3 `bf6a887`, más la revisión adversarial y sus correcciones.
+Contrato `c320966`, W1 `2a5bcbb`, W2 `93f35f3` y W3 `bf6a887`; revisión adversarial, contrato de sus correcciones `d9c24b4` y correcciones `7ec248e`.
 
 - **Almacén y migración 13.** Quita AGENTES, PERMISOS_AGENTE y PERMISO_DESTINOS (las hijas primero) y crea CLAVE_AGENTES (una fila, `id = 1`), MODOS_AGENTES y MODO_DESTINOS (con `todos`, índices únicos parciales). Igual que la 12: idempotente, `IMMEDIATE`, `user_version` releída dentro y recuento por `sqlite_master`; `agentes_migrados` en la misma transacción si había fichas o permisos («se retiraron 2 fichas y 3 permisos de agentes de la Fase 18»). Almacén nuevo en `almacen/agentes.rs` (modos, destinos, clave, duraciones, renovar, quitar, cortar y lectura tolerante de las tres tablas, en la que una fila ilegible nunca concede nada). `VERSION_BD` 13. Ocho tipos nuevos de REGISTRO en `TIPOS` y en el filtro «agentes»; los de la F18 quedan como históricos.
 - **Una clave por equipo** (`src/agentes/clave.rs`). `asegurar` y `rehacer` toman `flock` en `agentes.clave.lock`, escriben un temporal 600 (`TemporalPreparado` de `ficheros.rs`), actualizan CLAVE_AGENTES en una transacción y renombran; `leer` hace `lstat`, `O_NOFOLLOW` y `fstat` (mismo dispositivo e inodo), y exige que el fichero sea del usuario y no tenga permisos de grupo ni de otros; `estado` dice si el fichero falta, no es seguro o no coincide. El servidor compara solo el SHA-256 en tiempo constante y nunca lee el fichero.
@@ -29,6 +29,19 @@ Contrato `c320966`, W1 `2a5bcbb`, W2 `93f35f3` y W3 `bf6a887`, más la revisión
 - **Línea de órdenes.** `magi agentes [--json]` (clave, modos, vías libres —vacías hasta el Sprint 2—, conectados y peticiones), `magi agentes cortar` («Cortado: 2 modos (1 vía libre), …»), `magi agentes config claude|generica [--nombre N] [--rehacer] [--si]`; el bloque de Linux sin la clave y con `MAGI_AGENTE_NOMBRE`, el de macOS con la clave solo en el `env` del sandbox; `magi agente comprobar` con la fila `clave_agentes`; `magi diagnostico` con la clave, los modos y la base 12 («anterior a la Fase 18b: MAGI la migrará al abrirse»); `[agentes]` con `modo_horas`, `libre_min` y `aviso_libre_min` (y `permiso_horas` ignorado con aviso). `assets/` regenerado.
 - **Interfaz.** Vista Agentes con PETICIONES, MODOS, CONECTADOS (con el prefijo de la clave en la cabecera) y ACTIVIDAD; teclas `m` (MODO PARA AGENTES: modo, destinos y duración, con la frase de cada modo; «todos» no se ofrece con *libre*), `r`, `x`, `c` (CONFIGURAR UN AGENTE, que crea la clave si no hay y copia el bloque), `R` (rehacer, con confirmación) y `X`; salen `n`, `p` y `D`. Tras dar, renovar, quitar o cortar, la ventana manda `ModosCambiados`. La ficha del host enseña los modos que lo cubren, por qué destino y cuánto queda. La aprobación de una lectura sensible enseña la ruta como región y el aviso de que lo leído sale hacia el proveedor del modelo.
 - **Retirada de la F18.** Fuera `src/agentes/permisos.rs`, el almacén de fichas y permisos y sus envoltorios; los comentarios hablan de modos. Sin marcas `CONTRATO-S1-*` ni `LEGADO-S1` (las `CONTRATO-S2-*` se quedan para el Sprint 2).
+
+#### Revisión adversarial del Sprint 1 (19 dic 2026)
+
+Cuatro revisores de solo lectura (servidor, clave y clientes, almacén e interfaz), probando cada hallazgo con pruebas temporales que se borraron. 21 hallazgos, 4 de gravedad media y 17 baja (algunos repetidos entre revisores); se corrigieron todos con su prueba de regresión, que falla sin el arreglo:
+
+- **Media — lo ya admitido no se frenaba al quitar el modo o poner `sin-agentes`:** una orden de lectura en curso arrancaba después de quitar el modo y `esperar` entregaba su salida. Ahora `esperar` comprueba que el host de la petición sigue cubierto (si no, contesta lo que contestaría una petición nueva y no entrega lo que salió del host), lo directo y lo aprobado vuelven a comprobar la cobertura después de conectar (y de la espera del llavero) antes de lanzar nada, y las relecturas de los modos cortan las lecturas en curso de los hosts que ya no se cubren.
+- **Media — rehacer la clave con un `rename` que falla:** la base quedaba con una clave perdida y la orden decía «No se ha cambiado nada». Ahora se vuelve a la fila anterior en otra transacción; si eso también falla, el error `ClaveSinColocar` hace que la ventana y `magi agentes config` lo anoten en REGISTRO con el error y avisen. Se limpian los temporales huérfanos de `agentes.clave`.
+- **Media — la aprobación de una lectura sensible no enseñaba el destino de un enlace:** ahora va dentro de lo que se aprueba («(es un enlace a …)», campo `ruta_real`), y `Ctrl+K` exige haberla visto entera.
+- **Media (plausible) — en macOS, `magi mcp` tomaba la clave del `env` de Claude Code** y no la releía tras `R`: ahora prueba una vez `agentes.clave` cuando la puerta rechaza la del entorno (D-22).
+- **Bajas:** la conexión con una clave rehecha se cierra y deja su hueco; `AgentesConectados` se difunde con ritmo también al abrir y cerrar conexiones; una relectura de modos vieja no pisa a una nueva y un fallo se reintenta pronto; el bloque lleva `XDG_DATA_HOME` si no es el de siempre; el bloque de macOS se arma sin copias de la clave fuera de `Zeroizing`; el consejo de `magi diagnostico` para una fila ilegible; la lectura tolerante acota la caducidad a la duración máxima del modo; una vía libre caducada no se renueva (en el almacén); una base que pasa a una versión más nueva mientras se espera para migrar no se abre; MODOS enseña entero el modo elegido; `X` y `magi agentes cortar` anotan un `modo_agentes_quitado` con «corte» por modo; los cambios del inventario que mueven la cobertura mandan `ModosCambiados`.
+- **Además:** el contenido estructurado de todo resultado de un host lleva `modo` (lo pedía el checklist y faltaba), y seis instantáneas de la vista dependían de la hora a la que se generaron (la prueba fija ya los instantes).
+
+Suite completa tras las correcciones (`TZ=UTC cargo test --workspace --locked --no-fail-fast`): 132 suites, 5916 pruebas en verde, 8 ignoradas y 2 fallos de las propias pruebas, ya arreglados. El primero: `agentes_modos` esperaba en orden las respuestas de dos lecturas a la vez y, si acababan al revés, descartaba una (fallaba 1 de cada 4 vueltas con la suite entera). El segundo es anterior a la 18b: la instantánea `pestana_escritorio_40x12` de la F12 sigue a la cuenta atrás de la gracia («45 s» o «44 s» con la máquina cargada) y ahora la filtra. Tras arreglarlos, `agentes_modos` pasa 10 de 10 vueltas y `redimensionado` 377 de 377.
 
 ## 2. Desviaciones respecto a la especificación
 
@@ -53,12 +66,22 @@ Del Sprint 0: D-72 a D-83 del informe de implementación de la F18.
 | D-13 | **El bloque genérico de Linux conserva `XDG_RUNTIME_DIR` en `env`**, aunque el ejemplo de §7.10 no lo ponga; en macOS, si `agentes.clave` no se puede leer, `config` sale con 1 y pide `--rehacer` (ese bloque necesita la clave); en Linux da el bloque y avisa. El nombre del bloque se escribe ya normalizado. | Sin `XDG_RUNTIME_DIR` el agente busca la puerta en otra ruta. |
 | D-14 | **`magi agente comprobar` pasa de 6 a 7 comprobaciones** (la fila `clave_agentes` en `--json`): solo intenta abrir `agentes.clave`, nunca lo lee. | El checklist pide comprobarlo; leerlo sería exponer la clave al agente si lo consigue. |
 | D-15 | **Tras rehacer la clave, `esperar` y `cancelar` de lo pedido con la anterior dan `peticion_desconocida`**; si al releer el fichero ya no es seguro, la llamada da `sin_clave` con el motivo. | Lo pedido con la clave anterior es de otra clave: coherente con «rehacer deja sin valor la anterior». |
-| D-16 | **`r` renueva con la duración con la que se dio el modo** (de `renovado_en` o `creado_en` a `caduca_en`, validada); si no se puede saber, con `modo_horas` o `libre_min`. Una vía libre caducada no se renueva («da otra con `m`», §7.12). `X` anota solo `agentes_cortados` (con los modos quitados y cuántos eran libres), no un `modo_agentes_quitado` por modo. | Interpretación de «la duración elegida». |
+| D-16 | **`r` renueva con la duración con la que se dio el modo** (de `renovado_en` o `creado_en` a `caduca_en`, validada); si no se puede saber, con `modo_horas` o `libre_min`. Una vía libre caducada no se renueva («da otra con `m`», §7.12), y lo impide el propio almacén. `X` y `magi agentes cortar` anotan un `modo_agentes_quitado` «<modo> · <destinos> · corte» por cada modo y después `agentes_cortados`. | Interpretación de «la duración elegida». **Para el analista:** el diagrama de estados dice «Renovar uno ya caducado abre otra» y §7.12 dice «no se renueva»; se siguió §7.12. |
 | D-17 | **Añadidos de la vista que no pide la especificación:** la cabecera de CONECTADOS enseña el prefijo de la clave, y si `agentes.clave` falta, no es seguro o no coincide (mirado al releer el almacén, cada 5 s) sale un aviso rojo «…: R la rehace», también en CONFIGURAR UN AGENTE. La ruta de una lectura sensible se pinta como región del diálogo. | Sin el aviso, un fichero roto solo se vería al fallar un agente; la región hace que `Ctrl+K` cuente la ruta como parte de lo que hay que ver. |
 | D-18 | **Detalles de la clave:** `agentes.clave` lleva la clave y un salto de línea; `leer` acepta cualquier modo sin bits de grupo ni de otros (400, 600, 700), no exige 600; el cerrojo `agentes.clave.lock` queda en la carpeta de datos y espera 10 s como mucho. Si el `rename` falla después de confirmar la transacción (misma carpeta, muy raro), la base tiene la clave nueva y el fichero la vieja: el error lo dice y `R` lo arregla. `nombre::de_entorno` mira solo los 256 primeros caracteres. | El informe pide «sin permisos de grupo ni otros». La transacción ya no se puede deshacer en ese punto. |
 | D-19 | **Almacén:** sobre una fila de CLAVE_AGENTES con `creada_en` ilegible, `fijar_clave` lo rehace; `renovar_modo` da `false` ante cualquier fila ilegible; `dar_modo` y `renovar_modo` fallan si la caducidad pasaría del año 9999. | Correcciones de casos límite: antes una fila rota dejaba la clave ilegible para siempre. |
 | D-20 | **Android:** los tres `assertEquals(12, …)` de `androidTest` pasan a 13, aunque la app no cambia. | `magi-movil` toma `VERSION_BD` del núcleo. |
 | D-21 | **El cliente MCP de las pruebas de extremo a extremo se presenta como «Claude Code»**, y `magi agentes cortar` se prueba con el binario; el banco enlaza la carpeta de datos para que `magi mcp`, `magi agente` y `magi agentes` usen la misma `magi.db` que el servidor en proceso. Dos escenarios de la F18 se invierten por ser por clave: otro agente con la misma clave ve, espera y cancela una pendiente, y comparte las 8 pendientes. | La 18b cuenta por clave, no por ficha. |
+| D-22 | **`magi mcp` con una clave del entorno que la puerta rechaza prueba una vez `agentes.clave`** (con las mismas comprobaciones de `lstat` y permisos) y, si trae otra clave usable, sigue con el fichero; `magi agente` no lo hace. Se aparta de «la clave se relee solo cuando vino del fichero». | Hallazgo de la revisión: en macOS el bloque pone la clave en el `env` de los ajustes de Claude Code, que probablemente heredan también los servidores MCP; sin esto, tras `R` el agente fallaría hasta editar los ajustes, contra el criterio «sigue sin reconfigurar el agente». Queda por comprobar en el guion de macOS. |
+| D-23 | **Quitar un modo o poner `sin-agentes` frena también lo ya pedido:** `esperar` solo retiene lo que salió del host (estado `hecha`); lo rechazado, cortado, caducado o fallido se entrega igual (tras `X`, el agente sigue viendo `cortada`). Una orden de lectura cortada por la cobertura queda como fallida con ese código. Lo aprobado que ya corre termina dentro de su plazo, pero su salida no se entrega. El modo efectivo no se vuelve a exigir (que baje de *con aprobación* a *mirar* después de aprobar no lo frena): solo la cobertura. | El informe dice que quitar un modo vale «desde la siguiente petición»; `esperar` es una petición. Lo que ya corre termina, como decidió Hector para la vía libre. |
+| D-24 | **En la aprobación de una lectura sensible, `Ctrl+K` exige haber visto hasta el último renglón de la región** (la ruta y el destino del enlace); en las órdenes, los diffs y los snippets sigue como en la F18 (D497: «visto» no exige llegar al final). | Una ruta larga escondía el destino del enlace. |
+| D-25 | **Tras contestar `clave_no_valida`, el servidor cierra esa conexión** (deja su hueco y sale de CONECTADOS); una conexión con una clave que ya no vale no recibe `PideLlavero`. | Sin esto, las conexiones de una clave robada seguían ocupando los 32 huecos tras `R`. |
+| D-26 | **La ventana manda `ModosCambiados` también cuando cambia lo que decide la cobertura en el inventario** (hosts `ssh`, su grupo, sus etiquetas y `sin-agentes`, y los grupos): lo detecta una huella en `recargar_inventario`, así que cubre la ficha, borrar, mover, importar y la sincronización; también sale al crear hosts o grupos, sin efecto. | Sin esto el servidor no se enteraba hasta su relectura de 30 s; en el Sprint 2 cierra antes la vía libre de un host que deja de estar cubierto. |
+| D-27 | **Lectura tolerante más estricta:** una fila de MODOS_AGENTES con `creado_en` o `renovado_en` que no son fechas, o cuya caducidad pasa de la duración máxima de su modo (168 h; 240 min la libre) con un minuto de margen, es ilegible y no concede nada. Queda abierto el caso de una fila escrita a mano con la fecha de inicio en el futuro. | Una fila tocada a mano no debe dar un modo, ni una vía libre, durante años. |
+| D-28 | **El contenido estructurado de los resultados lleva `modo` en todos los de un host;** `snippets` no, porque no es de un host. | `hosts` ya da el modo de cada uno. |
+| D-29 | **Con una carpeta de datos que no es la de siempre, el bloque de Linux lleva `--env XDG_DATA_HOME=…`** (antes de `--scope`) y el genérico, `XDG_DATA_HOME` en su `env`. | Un cliente MCP que arranca el servidor con un entorno mínimo no encontraba `agentes.clave`. |
+| D-30 | **Una base que pasa a una versión más nueva mientras otro proceso espera para migrarla no se abre** (en la 12 y en la 13), con el error de siempre. No cambia el SQL de ninguna migración. | «Una `magi.db` con `user_version` mayor que la que conoce el binario no se abre ni se toca». |
+| D-31 | **Con el foco en MODOS, una línea fija enseña entero el modo elegido** («mirar · grupo produccion-eu · hasta 21:10», «quedan N» en una vía libre), y `r` y `x` dicen a qué destinos afectan. | A 40 y 80 columnas dos destinos que solo se diferencian al final salían iguales. |
 
 ## 3. Estructura de archivos creada/modificada
 
@@ -85,11 +108,43 @@ Del Sprint 0: ver el informe de implementación de la F18, §3 («Cierre»).
 
 ## 5. Funcionalidades del checklist completadas
 
-Ninguna todavía (el Sprint 0 se marca en el checklist de la F18).
+El Sprint 0 se marca en el checklist de la F18 (bloque «Cierre», 15 funcionalidades).
+
+### Sprint 1 (23)
+
+- [x] Una sola clave de agentes por equipo: la ventana la crea al configurar el primer agente, guarda su SHA-256 y su prefijo en CLAVE_AGENTES y la clave en `agentes.clave` (600), en la carpeta de datos de MAGI
+- [x] Crear y rehacer la clave escriben un temporal 600, actualizan CLAVE_AGENTES en una transacción y renombran el temporal; si la transacción falla, no queda ni el temporal ni una clave a medias
+- [x] `magi mcp` y `magi agente` leen la clave de `MAGI_AGENTE_CLAVE` o, si no está, de `agentes.clave`, comprobando con `lstat` que es un fichero del usuario, sin enlaces y sin permisos de grupo ni otros
+- [x] Rehacer la clave (`R` con confirmación, o `magi agentes config … --rehacer`) deja sin valor la anterior desde su siguiente petición, y `magi mcp` relee el fichero una vez ante `clave_no_valida` y sigue sin reconfigurar el agente
+- [x] Nombre declarado del agente: `MAGI_AGENTE_NOMBRE`, si no el nombre del cliente MCP, si no `agente` (en `magi agente`, `--nombre` o `cli`), normalizado a minúsculas, cifras y guiones, de 32 caracteres como mucho
+- [x] Topes por clave para todos los agentes juntos (4 operaciones a la vez, 8 pendientes y 16 conexiones), con los globales de la F18
+- [x] Migración 13: quita AGENTES, PERMISOS_AGENTE y PERMISO_DESTINOS, crea CLAVE_AGENTES, MODOS_AGENTES y MODO_DESTINOS, es idempotente como la 12 y anota `agentes_migrados` si había fichas o permisos
+- [x] Destinos por host, grupo, etiqueta o «todos los hosts» (los `ssh` sin `sin-agentes`, también los que se añadan después); «todos» no vale para *libre*
+- [x] Duraciones: *mirar* y *con aprobación*, 1 h, 8 h, 24 h o 7 días (`modo_horas`, 8 por defecto); *libre*, 15 min, 1 h o 4 h (`libre_min`, 1 h por defecto); nada se renueva solo
+- [x] Diálogo MODO PARA AGENTES con tres campos (modo, destinos y duración) y la frase de cada modo, sin la casilla de sensibles
+- [x] En *con aprobación* también piden aprobación los snippets no críticos; deliberan los críticos, las acciones que dejan algo parado y todo lo que se aprueba en un host con verificaciones previas
+- [x] Renovar un modo (`r`) cuenta desde ahora con la duración elegida; quitarlo (`x`) no pide confirmación y no vuelve
+- [x] La ficha del host enseña, junto a «Nunca para agentes», los modos que lo cubren: modo, por qué destino y cuánto queda
+- [x] `c` abre CONFIGURAR UN AGENTE (Claude Code u otro cliente MCP, con su nombre) y copia su bloque; sin clave, la crea; `R` la rehace con confirmación
+- [x] REGISTRO del cliente: `clave_agentes_creada`, `clave_agentes_cambiada`, `modo_agentes_dado`, `modo_agentes_renovado` y `modo_agentes_quitado`, en lugar de los de fichas y permisos
+- [x] `magi agentes config claude|generica [--nombre N] [--rehacer] [--si]`: crea la clave si no hay y no la rehace salvo con `--rehacer`, que pregunta
+- [x] El bloque de Claude Code en Linux no lleva la clave y sí `MAGI_AGENTE_NOMBRE`, con los `--env` antes de `--scope`; el de macOS la lleva solo en el `env` del sandbox; el genérico, sin clave
+- [x] `magi agente comprobar` comprueba también que `agentes.clave` no se puede leer desde donde corre
+- [x] `[agentes]`: `modo_horas` (en lugar de `permiso_horas`), `libre_min` (15, 60 o 240) y `aviso_libre_min` (0 a 30), acotados con aviso
+- [x] Las trece herramientas describen los modos en castellano: qué se aprueba en cada uno y que, con vía libre, sudo va solo con el parámetro `sudo` y se pide una vez por host
+- [x] Errores: 26 códigos (sale `agente_retirado`) y mensajes nuevos para `sin_clave`, `clave_no_valida`, `sin_permiso`, `nivel_insuficiente` y `fichero_sensible`
+- [x] `VERSION_PUERTA` 2: `Hola` con `nombre` (opcional) y `Bienvenida` con el nombre normalizado; un cliente v1 recibe `version_incompatible`
+- [x] `ModosCambiados`, de la ventana al servidor tras escribir MODOS_AGENTES, y el servidor relee los modos cada 30 s por si cambian sin él
+
+Quedan para el Sprint 2, aunque el Sprint 1 ya hizo su parte, las que también hablan de la vía libre: «Tres modos para agentes…» (*libre*), «Sensibles por modo…» (con vía libre), la vista Agentes (vías libres en rojo, su sudo y «libre» en la actividad), el REGISTRO del servidor (`libre`, `si_ventana` y los de la foto), `magi agentes [--json]` y `magi agentes cortar` (las vías libres), `magi diagnostico` (las vías libres), `hosts` y `ListaHosts` (el `sudo` de la vía libre), `VERSION_PROTOCOLO` 12 (lo de la vía libre en `PeticionesAgente`), `LibreAgentes` y las pruebas de `agentes_modos` y `agentes_libre`.
 
 ## 6. Pendientes y bloqueos
 
-- Sprints 1 (modos y una clave), 2 (vía libre) y 3 (la pestaña y el cierre), con la revisión adversarial de cierre.
+- Sprints 2 (vía libre) y 3 (la pestaña y el cierre), con la revisión adversarial de cierre. Para el contrato del Sprint 2 quedan anotadas dos cosas de la revisión del Sprint 1: el orden de `LibreAgentes` respecto a `AgentesConectados` (`magi agentes` deja de leer al llegar el segundo, así que el primero debe ir antes, también a los clientes no interactivos) y que `libres` en `magi agentes --json` sea nulo, no `[]`, si no se pudo saber.
+- **Manual y CHANGELOG del Sprint 1:** van con el Sprint 3, cuando se rehace `agentes.md` (lo pide el checklist): la clave del equipo y `agentes.clave`, el nombre declarado, los tres modos y sus destinos, las teclas nuevas de la vista (`m`, `r`, `x`, `c`, `R`, `X`; salen `n`, `p` y `D`), CONFIGURAR UN AGENTE, el JSON nuevo de `magi agentes --json`, `config [--nombre] [--rehacer] [--si]`, la fila `clave_agentes` de `magi agente comprobar`, `magi agente --nombre`, el bloque AGENTES de `magi diagnostico`, que quitar un modo frena también lo ya pedido, que `magi mcp` prueba `agentes.clave` si la puerta rechaza la clave del entorno, que el bloque lleva `XDG_DATA_HOME` si la carpeta de datos no es la de siempre y que un corte anota un `modo_agentes_quitado` por modo.
+- **Para el analista:** el diagrama de estados y §7.12 se contradicen sobre renovar una vía libre caducada (D-16); y queda abierto que una fila de MODOS_AGENTES escrita a mano con la fecha de inicio en el futuro se lee como vigente (D-27).
+- **Guion de macOS con Claude Code real:** comprobar que el `env` de los ajustes de Claude Code llega también a los servidores MCP (el hallazgo era plausible, no confirmado) y que, tras `R`, `magi mcp` pasa solo al fichero (D-22).
+- No hay prueba de integración de que una conexión con la clave vieja no recibe `PideLlavero` (solo la unitaria `una_clave_que_ya_no_vale_no_es_destino_del_llavero`).
 - `dash` no está instalado en el equipo de desarrollo (BusyBox sí, en `/usr/lib/initcpio/busybox`): hace falta para probar `agentes.sh` con `dash` en el Sprint 2.
 - Del desarrollador: el guion de validación con Claude Code real (§11 del informe) y publicar la 1.7.0.
 
@@ -105,3 +160,17 @@ shellcheck -s dash crates/magi-nucleo/scripts/agentes.sh crates/magi-nucleo/scri
 ```
 
 Si `/tmp` se llena, `TMPDIR="$HOME/.cache/tmp"`. Las pruebas del Sprint 0 están en el informe de implementación de la F18, §7.
+
+**Sprint 1.** La migración 13 se aplica sola al abrir `magi.db` (la ventana, el servidor, `magi agentes` o la lectura propia de la puerta): quita las fichas y permisos de la F18 y anota `agentes_migrados`. Después, en la vista Agentes (`F11`), `c` crea la clave y copia el bloque del agente, y `m` da un modo. Pruebas:
+
+```
+cargo test -p magi-nucleo --test agentes_almacen --test sincronizacion_agentes
+cargo test -p magi-ssh --lib -- agentes:: servidor::puerta app::agentes
+TZ=UTC cargo test -p magi-ssh --test agentes_modos --test agentes_servidor --test agentes_peticiones \
+  --test agentes_exec --test agentes_escritura --test agentes_servicio --test agentes_sftp \
+  --test agentes_sftp_hostil --test agentes_cli_gestion --test agentes_mcp --test agentes_cli \
+  --test agentes_ui --test agentes_aprobacion_ui --test agentes_config --test agentes_comprobar \
+  --test agentes_ficha --test agentes_e2e --test diagnostico --test almacen --test redimensionado
+```
+
+`agentes_modos` es nueva (modos y destinos, «todos», topes por clave, conectados, `ModosCambiados` y la relectura de 30 s, el nombre `claude-code`, rehacer la clave y la cobertura de lo ya pedido); `agentes_e2e` arranca `magi mcp` sin `MAGI_AGENTE_CLAVE` (lee `agentes.clave`) y con un cliente que se presenta como «Claude Code».

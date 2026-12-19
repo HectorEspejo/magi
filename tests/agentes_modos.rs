@@ -140,6 +140,21 @@ impl Puerta {
         }
     }
 
+    /// Las respuestas de varias peticiones ya enviadas, en el orden de `ids`
+    /// aunque lleguen en otro: dos operaciones a la vez pueden acabar al revés.
+    async fn esperar_ids(&mut self, ids: &[u64]) -> Vec<MensajePuertaServidor> {
+        let mut llegadas: Vec<Option<MensajePuertaServidor>> = vec![None; ids.len()];
+        while llegadas.iter().any(Option::is_none) {
+            let respuesta = self.leer().await.expect("la puerta cerró la conexión");
+            if let Some(posicion) = id_de_respuesta(&respuesta)
+                .and_then(|id| ids.iter().position(|esperado| *esperado == id))
+            {
+                llegadas[posicion] = Some(respuesta);
+            }
+        }
+        llegadas.into_iter().flatten().collect()
+    }
+
     /// El código y el texto del `Error` que contesta a la petición.
     async fn error_de(&mut self, mensaje: MensajePuertaCliente) -> (CodigoError, String) {
         match self.pedir(mensaje).await {
@@ -1009,9 +1024,10 @@ async fn las_operaciones_a_la_vez_son_de_la_clave_aunque_cambie_el_nombre() {
     // `hosts` no ocupa hueco: con el máximo en marcha sigue respondiendo.
     assert_eq!(cli.hosts(11).await.len(), 1);
     // Cuando terminan las cuatro, vuelve a caber (para cualquiera de ellos).
-    for id in 1..=2 {
-        assert!(!es_ocupado(&claude.esperar_id(id).await));
-        assert!(!es_ocupado(&revisor.esperar_id(id).await));
+    for puerta in [&mut claude, &mut revisor] {
+        for respuesta in puerta.esperar_ids(&[1, 2]).await {
+            assert!(!es_ocupado(&respuesta), "{respuesta:?}");
+        }
     }
     puerta::fijar_gancho_de_pruebas(&rutas, None);
     let despues = cli.pedir(listar(12, "prueba-1", "/tmp")).await;

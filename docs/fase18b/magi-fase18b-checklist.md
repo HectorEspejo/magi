@@ -3,30 +3,30 @@
 > Antes de esta fase va el cierre de la F18: sus 15 funcionalidades están en `magi-fase18-checklist.md` (bloque «Cierre»), se marcan allí y no cuentan aquí (D509).
 
 ## Clave y nombre del agente
-- [ ] Una sola clave de agentes por equipo: la ventana la crea al configurar el primer agente, guarda su SHA-256 y su prefijo en CLAVE_AGENTES y la clave en `agentes.clave` (600), en la carpeta de datos de MAGI
+- [x] Una sola clave de agentes por equipo: la ventana la crea al configurar el primer agente, guarda su SHA-256 y su prefijo en CLAVE_AGENTES y la clave en `agentes.clave` (600), en la carpeta de datos de MAGI
   - AC: Dado un equipo sin clave, cuando se pulsa `c` en la vista Agentes, entonces existen la fila de CLAVE_AGENTES y el fichero con permisos 600, y REGISTRO anota `clave_agentes_creada` con el prefijo
-- [ ] Crear y rehacer la clave escriben un temporal 600, actualizan CLAVE_AGENTES en una transacción y renombran el temporal; si la transacción falla, no queda ni el temporal ni una clave a medias
-- [ ] `magi mcp` y `magi agente` leen la clave de `MAGI_AGENTE_CLAVE` o, si no está, de `agentes.clave`, comprobando con `lstat` que es un fichero del usuario, sin enlaces y sin permisos de grupo ni otros
+- [x] Crear y rehacer la clave escriben un temporal 600, actualizan CLAVE_AGENTES en una transacción y renombran el temporal; si la transacción falla, no queda ni el temporal ni una clave a medias
+- [x] `magi mcp` y `magi agente` leen la clave de `MAGI_AGENTE_CLAVE` o, si no está, de `agentes.clave`, comprobando con `lstat` que es un fichero del usuario, sin enlaces y sin permisos de grupo ni otros
   - AC: Dado `agentes.clave` con permisos 644, cuando arranca `magi mcp`, entonces da `sin_clave` con el motivo y no presenta la clave
-- [ ] Rehacer la clave (`R` con confirmación, o `magi agentes config … --rehacer`) deja sin valor la anterior desde su siguiente petición, y `magi mcp` relee el fichero una vez ante `clave_no_valida` y sigue sin reconfigurar el agente
+- [x] Rehacer la clave (`R` con confirmación, o `magi agentes config … --rehacer`) deja sin valor la anterior desde su siguiente petición, y `magi mcp` relee el fichero una vez ante `clave_no_valida` y sigue sin reconfigurar el agente
   - AC: Dado Claude Code conectado, cuando se rehace la clave, entonces su siguiente llamada funciona sin tocar su configuración, y una clave copiada antes da `clave_no_valida`
-- [ ] Nombre declarado del agente: `MAGI_AGENTE_NOMBRE`, si no el nombre del cliente MCP, si no `agente` (en `magi agente`, `--nombre` o `cli`), normalizado a minúsculas, cifras y guiones, de 32 caracteres como mucho
+- [x] Nombre declarado del agente: `MAGI_AGENTE_NOMBRE`, si no el nombre del cliente MCP, si no `agente` (en `magi agente`, `--nombre` o `cli`), normalizado a minúsculas, cifras y guiones, de 32 caracteres como mucho
   - AC: Dado un cliente MCP que se presenta como «Claude Code» y sin `MAGI_AGENTE_NOMBRE`, cuando se conecta, entonces sale como `claude-code` en CONECTADOS y en REGISTRO
-- [ ] Topes por clave para todos los agentes juntos (4 operaciones a la vez, 8 pendientes y 16 conexiones), con los globales de la F18
-- [ ] Migración 13: quita AGENTES, PERMISOS_AGENTE y PERMISO_DESTINOS, crea CLAVE_AGENTES, MODOS_AGENTES y MODO_DESTINOS, es idempotente como la 12 y anota `agentes_migrados` si había fichas o permisos
+- [x] Topes por clave para todos los agentes juntos (4 operaciones a la vez, 8 pendientes y 16 conexiones), con los globales de la F18
+- [x] Migración 13: quita AGENTES, PERMISOS_AGENTE y PERMISO_DESTINOS, crea CLAVE_AGENTES, MODOS_AGENTES y MODO_DESTINOS, es idempotente como la 12 y anota `agentes_migrados` si había fichas o permisos
   - AC: Dada una `magi.db` en `user_version` 12 con dos fichas y tres permisos, cuando se abre con la 18b, entonces queda en 13 sin esas tablas y REGISTRO dice que se retiraron dos fichas y tres permisos
 
 ## Modos y destinos
 - [ ] Tres modos para agentes: *mirar* (lectura sin aprobación), *con aprobación* (lo demás, cada cosa con `Ctrl+K`) y *libre* (nada pide aprobación salvo sudo); en un host vale el mayor de los vigentes que lo cubren
   - AC: Dados *mirar* en el grupo «produccion» y *con aprobación* en web-01, cuando el agente pide escribir en web-01, entonces queda pendiente, y en db-01 da `nivel_insuficiente`
-- [ ] Destinos por host, grupo, etiqueta o «todos los hosts» (los `ssh` sin `sin-agentes`, también los que se añadan después); «todos» no vale para *libre*
-- [ ] Duraciones: *mirar* y *con aprobación*, 1 h, 8 h, 24 h o 7 días (`modo_horas`, 8 por defecto); *libre*, 15 min, 1 h o 4 h (`libre_min`, 1 h por defecto); nada se renueva solo
-- [ ] Diálogo MODO PARA AGENTES con tres campos (modo, destinos y duración) y la frase de cada modo, sin la casilla de sensibles
+- [x] Destinos por host, grupo, etiqueta o «todos los hosts» (los `ssh` sin `sin-agentes`, también los que se añadan después); «todos» no vale para *libre*
+- [x] Duraciones: *mirar* y *con aprobación*, 1 h, 8 h, 24 h o 7 días (`modo_horas`, 8 por defecto); *libre*, 15 min, 1 h o 4 h (`libre_min`, 1 h por defecto); nada se renueva solo
+- [x] Diálogo MODO PARA AGENTES con tres campos (modo, destinos y duración) y la frase de cada modo, sin la casilla de sensibles
 - [ ] Sensibles por modo: en *mirar*, `fichero_sensible`; en *con aprobación*, leer uno pide aprobación con la ruta y el aviso de que lo leído sale hacia el proveedor del modelo; con vía libre, se leen sin preguntar y con el tapado
   - AC: Dado *con aprobación* en db-01, cuando el agente pide leer `/srv/app/.env`, entonces queda pendiente y, aprobado, llega tapado
-- [ ] En *con aprobación* también piden aprobación los snippets no críticos; deliberan los críticos, las acciones que dejan algo parado y todo lo que se aprueba en un host con verificaciones previas
-- [ ] Renovar un modo (`r`) cuenta desde ahora con la duración elegida; quitarlo (`x`) no pide confirmación y no vuelve
-- [ ] La ficha del host enseña, junto a «Nunca para agentes», los modos que lo cubren: modo, por qué destino y cuánto queda
+- [x] En *con aprobación* también piden aprobación los snippets no críticos; deliberan los críticos, las acciones que dejan algo parado y todo lo que se aprueba en un host con verificaciones previas
+- [x] Renovar un modo (`r`) cuenta desde ahora con la duración elegida; quitarlo (`x`) no pide confirmación y no vuelve
+- [x] La ficha del host enseña, junto a «Nunca para agentes», los modos que lo cubren: modo, por qué destino y cuánto queda
 
 ## Vía libre
 - [ ] Preparar la vía libre (`agentes.sh preparar_libre`, 16 hosts a la vez, 10 s por host y 32 por apertura) sin cambiar nada: root, grupos que equivalen a root (`docker`, `lxd`, `incus`, `libvirt` y `disk`), bloqueo posible (`setpriv` o `python3`), sudo sin contraseña y si se puede tomar la foto
@@ -82,39 +82,39 @@
 
 ## Vista Agentes, barra y ayuda
 - [ ] Vista Agentes con PETICIONES, MODOS (las vías libres en rojo, con su sudo), CONECTADOS (nombre, cliente, desde cuándo y última llamada) y ACTIVIDAD (lo de la vía libre marcado «libre»)
-- [ ] `c` abre CONFIGURAR UN AGENTE (Claude Code u otro cliente MCP, con su nombre) y copia su bloque; sin clave, la crea; `R` la rehace con confirmación
+- [x] `c` abre CONFIGURAR UN AGENTE (Claude Code u otro cliente MCP, con su nombre) y copia su bloque; sin clave, la crea; `R` la rehace con confirmación
 - [ ] Indicador rojo `LIBRE 42m` a la derecha de la barra en todas las vistas mientras haya vía libre (la que antes acaba) y, si no hay nada más urgente, la línea «LIBRE · web-01, db-01 · claude · quedan 42 min»
 - [ ] Desde la Sesión, los avisos de agentes dicen la tecla que funciona ahí: `^] k` para el host de la pestaña y `^] a` para los demás
 - [ ] La ayuda (`?`) y la paleta (`Ctrl+P`) incluyen `prefijo k`, configurar un agente, dar un modo y terminar la vía libre
 - [ ] Glifo, color y ASCII para lo nuevo (T5), con `LIBRE` siempre como texto, y modo estrecho del panel y de los diálogos
 
 ## Registro
-- [ ] REGISTRO del cliente: `clave_agentes_creada`, `clave_agentes_cambiada`, `modo_agentes_dado`, `modo_agentes_renovado` y `modo_agentes_quitado`, en lugar de los de fichas y permisos
+- [x] REGISTRO del cliente: `clave_agentes_creada`, `clave_agentes_cambiada`, `modo_agentes_dado`, `modo_agentes_renovado` y `modo_agentes_quitado`, en lugar de los de fichas y permisos
 - [ ] REGISTRO del servidor: `agente_accion` con el modo, el nombre declarado, el prefijo de la clave, la aprobación `libre` y sudo `no`, `si` o `si_ventana`; `agente_libre_foto` y `agente_libre_cerrado`
 
 ## Línea de órdenes y configuración
 - [ ] `magi agentes [--json]`: la clave (prefijo, ruta y estado del fichero), los modos vigentes, las vías libres con su sudo, los agentes conectados y las peticiones pendientes
-- [ ] `magi agentes config claude|generica [--nombre N] [--rehacer] [--si]`: crea la clave si no hay y no la rehace salvo con `--rehacer`, que pregunta
-- [ ] El bloque de Claude Code en Linux no lleva la clave y sí `MAGI_AGENTE_NOMBRE`, con los `--env` antes de `--scope`; el de macOS la lleva solo en el `env` del sandbox; el genérico, sin clave
+- [x] `magi agentes config claude|generica [--nombre N] [--rehacer] [--si]`: crea la clave si no hay y no la rehace salvo con `--rehacer`, que pregunta
+- [x] El bloque de Claude Code en Linux no lleva la clave y sí `MAGI_AGENTE_NOMBRE`, con los `--env` antes de `--scope`; el de macOS la lleva solo en el `env` del sandbox; el genérico, sin clave
   - AC: Dada la instantánea del bloque de Linux, cuando se lee, entonces no contiene `magi_ag_` y entre el último `--env` y `magi` hay otra opción
-- [ ] `magi agente comprobar` comprueba también que `agentes.clave` no se puede leer desde donde corre
+- [x] `magi agente comprobar` comprueba también que `agentes.clave` no se puede leer desde donde corre
 - [ ] `magi agentes cortar` quita también los modos libres, cuyas vías se cierran con su resumen, y dice «Cortado: 2 modos (1 vía libre), 1 pendiente, 1 en curso»
-- [ ] `[agentes]`: `modo_horas` (en lugar de `permiso_horas`), `libre_min` (15, 60 o 240) y `aviso_libre_min` (0 a 30), acotados con aviso
+- [x] `[agentes]`: `modo_horas` (en lugar de `permiso_horas`), `libre_min` (15, 60 o 240) y `aviso_libre_min` (0 a 30), acotados con aviso
 - [ ] `magi diagnostico`: el bloque AGENTES con la clave (prefijo, ruta y permisos del fichero), los modos y las vías libres
 
 ## API: herramientas MCP (`magi mcp`)
-- [ ] Las trece herramientas describen los modos en castellano: qué se aprueba en cada uno y que, con vía libre, sudo va solo con el parámetro `sudo` y se pide una vez por host
+- [x] Las trece herramientas describen los modos en castellano: qué se aprueba en cada uno y que, con vía libre, sudo va solo con el parámetro `sudo` y se pide una vez por host
 - [ ] `hosts` da por host `modo`, `libre_hasta` y `sudo`, sin `nivel` ni `sensibles`, y el contenido estructurado de los resultados lleva `modo`
-- [ ] Errores: 26 códigos (sale `agente_retirado`) y mensajes nuevos para `sin_clave`, `clave_no_valida`, `sin_permiso`, `nivel_insuficiente` y `fichero_sensible`
+- [x] Errores: 26 códigos (sale `agente_retirado`) y mensajes nuevos para `sin_clave`, `clave_no_valida`, `sin_permiso`, `nivel_insuficiente` y `fichero_sensible`
 
 ## API: protocolo de la puerta (v2)
-- [ ] `VERSION_PUERTA` 2: `Hola` con `nombre` (opcional) y `Bienvenida` con el nombre normalizado; un cliente v1 recibe `version_incompatible`
+- [x] `VERSION_PUERTA` 2: `Hola` con `nombre` (opcional) y `Bienvenida` con el nombre normalizado; un cliente v1 recibe `version_incompatible`
 - [ ] `ListaHosts` con `modo`, `libre_hasta` y `sudo` en cada host
 
 ## API: protocolo cliente ⇄ servidor (v12)
 - [ ] `VERSION_PROTOCOLO` 12: `PeticionesAgente` con `modo`, `libre`, `sudo_libre` y `aviso_arranque`, y `ResolverPeticionAgente` con `sudo_hasta_fin`
 - [ ] `PrepararLibre` → `LibrePreparado` y `AceptarLibre` → `LibreAceptada`
-- [ ] `ModosCambiados`, de la ventana al servidor tras escribir MODOS_AGENTES, y el servidor relee los modos cada 30 s por si cambian sin él
+- [x] `ModosCambiados`, de la ventana al servidor tras escribir MODOS_AGENTES, y el servidor relee los modos cada 30 s por si cambian sin él
 - [ ] `LibreAgentes{lista}` y `AgentesConectados{lista}`, del servidor a las ventanas
 - [ ] `ResumenLibre`, `ReintentarComprobacion` y `OlvidarSudoLibre` → `SudoLibreOlvidado`
 - [ ] `AgentesCortados` con las vías libres, `TrabajoServidor.agentes` contando las vías libres con actividad y el subrango 2^50 + 2^47 para las peticiones de la vía libre
@@ -134,6 +134,6 @@
 
 ---
 
-**Progreso Fase 18b:** 0 / 82 funcionalidades
+**Progreso Fase 18b:** 23 / 82 funcionalidades
 
-**Total MAGI (Fases 1-18, 9b, 9c y 18b):** 1537 / 1708 funcionalidades
+**Total MAGI (Fases 1-18, 9b, 9c y 18b):** 1560 / 1708 funcionalidades

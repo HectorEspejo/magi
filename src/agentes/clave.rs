@@ -903,7 +903,7 @@ mod pruebas {
         for no in [
             "agentes.clave.1.2.3.tmp",
             ".agentes.clave.1.2.tmp",
-            ".agentes.clave.1.2.3.4.tmp",
+            ".agentes.clave.192.0.2.4.tmp",
             ".agentes.clave.1.x.3.tmp",
             ".agentes.clave.1..3.tmp",
             ".agentes.clave.1.2.3.tmp.otro",
