@@ -125,12 +125,12 @@ no](#qué-protege-la-vía-libre-y-qué-no).
 | El agente se salta la puerta y usa el socket de siempre | El sandbox lo oculta (en Linux, además, el filtro de Claude Code bloquea los sockets Unix); `magi agente comprobar` lo verifica | Sin sandbox, puede |
 | Instrucciones escondidas en un log o un fichero | Modos, aprobación de lo que cambia algo, marcas de datos del host, rutas protegidas, `sin-agentes` y `X` | El agente puede intentar cualquier cosa que su modo permita |
 | Aprobar sin leer | Tres modos claros, una vía libre con plazo para el trabajo largo y sudo una vez por host; la orden y el diff enteros, también en el panel de la pestaña; deliberación donde toca (con `v` obligatorio); rutas que nunca se aprueban y modos que caducan | El cansancio de aprobar; y cada vía libre es un cheque en blanco con plazo |
-| Un panel que salta mientras escribes se queda tu contraseña o aprueba sin querer | Nada se abre solo encima de un terminal: aviso en la barra y `prefijo k`. El panel no se cierra solo con texto a medias, y nada del panel llega al terminal | — |
+| Un panel que salta mientras escribes se queda tu contraseña o aprueba sin querer | Nada se abre solo encima de un terminal: aviso en la barra y `prefijo k`. El panel no se cierra solo con texto a medias, nada del panel llega al terminal, y lo que tecleas donde no hay campo de contraseña no cae en los atajos ni en el motivo de un rechazo | — |
 | Secretos en lo que lee | Ficheros sensibles según el modo y tapado de secretos | Formatos que el tapado no conoce; con vía libre, los sensibles se leen sin preguntar |
 | Darse acceso o privilegios (su clave en `authorized_keys`, el sudoers) | Rutas protegidas: `escribir_fichero` no las escribe nunca; con vía libre, la foto las mira | Una orden aprobada, o con vía libre, puede hacerlo |
-| Con vía libre, hacerse root con sudo dentro de una orden | Las órdenes libres corren sin poder subir privilegios; sudo, solo por MAGI y con permiso por host | Hosts sin bloqueo con sudo sin contraseña, root o grupos que equivalen a root: en rojo, sin marcar y suspendidos hasta que los aceptes |
+| Con vía libre, hacerse root con sudo dentro de una orden | Las órdenes libres corren sin poder subir privilegios; sudo, solo por MAGI y con permiso por host | Hosts con sudo sin contraseña (también solo para algunas órdenes), root o grupos que equivalen a root: en rojo, sin marcar y suspendidos hasta que los aceptes; y los procesos tuyos que ya existían, que no llevan el bloqueo |
 | Con vía libre, dejar una puerta trasera (una clave, un cron, un servicio de usuario, un proceso) | Foto de antes y de después, procesos vivos y resumen en rojo; REGISTRO de cada orden | Lo que quede fuera de la lista; MAGI lo enseña, no lo deshace |
-| Con vía libre, una trampa para la contraseña de sudo (un `sudo` falso en `~/.local/bin`, algo en `~/.bashrc`, un proceso que espera) | Carpetas del sistema primero en el `PATH`; comparar el arranque y los procesos vivos antes de mandar la contraseña; «solo esta orden» por defecto | Una trampa hecha a la medida de MAGI puede engañar la comparación |
+| Con vía libre, una trampa para la contraseña de sudo (un `sudo` falso en `~/.local/bin`, algo en `~/.bashrc`, un proceso que espera) | Carpetas del sistema primero en el `PATH`, y en rojo si tu usuario puede escribir una; `command sh` y sin las funciones que bash importa; comparar el arranque, lo programado y los procesos vivos antes de mandar la contraseña, también tras una vía que no acabó limpia; «solo esta orden» por defecto | Una trampa hecha a la medida de MAGI puede engañar la comparación; la retención tras una vía acabada no sobrevive a un reinicio del servidor |
 | Abrir la vía libre en muchos hosts sin darse cuenta | Sin «todos los hosts»; PREPARADO con cada host y su clase; 4 h como mucho; `X` | Un grupo o una etiqueta grandes |
 | Robo de la clave de agentes | Fichero 600 en la carpeta de datos de MAGI, que el sandbox no deja leer; solo vale en la puerta de tu equipo; `R` la rehace y `magi mcp` sigue solo | Cualquier programa de tu usuario fuera del sandbox puede leerla, y con ella tiene los modos que hayas dado |
 | Abuso de recursos | Por clave, 4 operaciones y 4 lecturas del inventario a la vez, 8 pendientes y 16 conexiones; plazos, topes y un máximo de filas por minuto en REGISTRO; la puerta lee con su propia conexión de base de datos y no frena a las ventanas | — |
@@ -272,23 +272,38 @@ resumen al acabar.
 - **Las órdenes libres no pueden subir privilegios.** Corren con la bandera *no
   new privileges* (`setpriv --no-new-privs` o `python3` con `prctl`), que se
   hereda y no se quita: `sudo`, `su`, `pkexec` y `doas` fallan dentro de ellas,
-  también con `NOPASSWD`. Si el bloqueo desaparece del host, la orden no corre.
+  también con `NOPASSWD`. Corren sin `LD_PRELOAD`, `LD_AUDIT`,
+  `LD_LIBRARY_PATH` (ni sus equivalentes de macOS), `BASH_ENV` ni `ENV`, para
+  que una biblioteca precargada no mienta sobre el bloqueo. Si el bloqueo
+  desaparece del host, la orden no corre y el host queda suspendido (*con
+  aprobación*) hasta que lo aceptas: no se reabre solo sin bloqueo.
 - **sudo, solo por MAGI y con permiso.** Lo que va con sudo pide permiso la
   primera vez en cada host, aunque haya `NOPASSWD`, con «solo esta orden» por
-  defecto.
-- **Antes de mandar una contraseña**, MAGI compara los accesos y el arranque del
-  shell del host (`~/.ssh`, `~/.bashrc` y compañía, `~/bin`, `~/.local/bin`) con
-  la foto de antes y mira los procesos de tu usuario que empezaron durante la vía
-  libre y siguen vivos. Si algo cambió, o hay un proceso que no has visto, no la
-  manda y te lo enseña. Las subórdenes con sudo (y el intérprete que las lanza)
-  buscan sus programas primero en las carpetas del sistema: un `sudo` o un `sh`
-  falsos en `~/.local/bin` no reciben nada. Y nada libre corre en ese host
-  mientras una orden usa la contraseña.
+  defecto. «Hasta que acabe la ventana» solo se guarda con una contraseña que
+  sudo ya aceptó, y el servidor no manda más de tres contraseñas por petición.
+- **Antes de mandar una contraseña**, MAGI compara los accesos, el arranque del
+  shell y lo programado del host (`~/.ssh`, `~/.bashrc` y compañía,
+  `~/.bashrc.d`, `~/bin`, `~/.local/bin`, `crontab -l`, `atq` y las unidades de
+  systemd del usuario, con el destino de los enlaces) con la foto de antes y
+  mira los procesos de tu usuario que empezaron durante la vía libre y siguen
+  vivos. Si algo cambió, o hay un proceso que no has visto, no la manda y te lo
+  enseña. Si la vía acabó sin salir limpia en ese host (procesos de la vía
+  vivos, cambios o «sin comprobar»), lo sigue haciendo después del resumen, la
+  vista Servicios no la manda y una vía nueva en ese host lo hereda. Las
+  subórdenes con sudo (y el `sh` que las interpreta) buscan sus programas
+  primero en las carpetas del sistema: un `sudo` o un `sh` falsos en
+  `~/.local/bin` no reciben nada. El script se lanza con `command sh` y, si ese
+  `sh` es bash, quita antes que nada las funciones que importó del entorno: una
+  función `sh`, `read` o `printf` exportada desde el arranque no se queda la
+  contraseña. Y nada libre corre en ese host mientras una orden usa la
+  contraseña.
 - **Preparar antes.** Ningún host da root sin que lo hayas visto: los que entran
-  como root, con un grupo que equivale a root o con sudo sin contraseña salen en
-  rojo y sin marcar, y quedan suspendidos (*con aprobación*) hasta que los
-  aceptas. Los hosts con verificaciones previas no tienen vía libre, y «todos
-  los hosts» no vale para ella. Dura 4 h como mucho y `X` la corta.
+  como root, con un grupo que equivale a root, con sudo sin contraseña (también
+  si es solo para algunas órdenes) o con una carpeta del sistema que tu usuario
+  puede escribir salen en rojo y sin marcar, y quedan suspendidos (*con
+  aprobación*) hasta que los aceptas. Los hosts con verificaciones previas no
+  tienen vía libre, y «todos los hosts» no vale para ella. Dura 4 h como mucho y
+  `X` la corta.
 - **Saber qué pasó.** Una foto de lo que puede durar antes de la primera acción
   y otra al acabar, con los procesos que siguen vivos; un resumen por host, en
   rojo si algo cambió; y REGISTRO de cada orden.
@@ -303,31 +318,52 @@ resumen al acabar.
   orden con sudo, donde podría cazar la contraseña. La comparación del arranque
   antes de mandar la contraseña lo pone difícil, no imposible: una trampa hecha a
   la medida de MAGI puede engañarla, porque el shell del host arranca antes que el
-  script de MAGI que mira. En un host que vaya a tener vía libre, aprueba sudo
-  con «solo esta orden» y mira el aviso del arranque antes de dar la contraseña.
-  Un `NOPASSWD`, aunque sea para unas pocas órdenes, no lo evita: lo que quede en
-  el arranque podría usarlas sin contraseña.
+  script de MAGI que mira. MAGI lanza ese script con `command sh` y quita las
+  funciones que bash importa del entorno, así que una función `sh`, `read` o
+  `printf` no lo suplanta; pero una función `command` definida en el arranque
+  del bash de acceso le gana a `command`, y eso solo lo ve la foto (el grupo B).
+  En un host que vaya a tener vía libre, aprueba sudo con «solo esta orden» y
+  mira el aviso del arranque antes de dar la contraseña. Un `NOPASSWD`, aunque
+  sea para unas pocas órdenes, tampoco lo evita (lo que quede en el arranque
+  podría usarlas sin contraseña): por eso pone el host en rojo al preparar,
+  siempre que `sudo -n -l` lo deje ver (con `listpw=always` en el `sudoers`, no
+  se ve).
 - **Por qué el bloqueo con sudo sin contraseña sale en rojo.** El bloqueo vale
   para los procesos que nacen de la orden libre. Una orden libre puede pedir a un
   proceso que ya existe y no lo lleva que lance otro (`systemd-run --user`, un
   tmux o un screen ya arrancados), y ese otro sí puede usar `sudo -n`; y lo que
   deje en el arranque del shell corre sin bloqueo en el siguiente `exec`. Con
-  `NOPASSWD` (o un sudo que pide terminal, o que contesta algo que MAGI no
-  entiende), eso es root sin aprobación y sin foto: por eso sale en rojo, sin
-  marcar, y queda suspendido hasta que lo aceptes sabiéndolo. Con contraseña no
-  pasa, porque el agente no la tiene y MAGI mira el arranque antes de mandarla.
+  `NOPASSWD`, también para algunas órdenes (o un sudo que pide terminal, o que
+  contesta algo que MAGI no entiende), eso es root sin aprobación y sin foto: por
+  eso sale en rojo, sin marcar, y queda suspendido hasta que lo aceptes
+  sabiéndolo. Con contraseña es más difícil, porque el agente no la tiene y MAGI
+  mira el arranque antes de mandarla, pero no imposible: un proceso tuyo que ya
+  existía antes de la vía (un tmux o un screen al que la orden mande teclas o,
+  con `kernel.yama.ptrace_scope=0`, cualquiera que tome por `ptrace`) no lleva
+  el bloqueo, MAGI no lo mira y puede cazar la contraseña o usar una credencial
+  de sudo reciente de tu terminal.
 - **Los procesos vivos y la contraseña.** Un proceso vivo de tu usuario en el
   host puede leer la contraseña de sudo mientras viaja (por `/proc`, o tomando el
   descriptor de su shell). Por eso MAGI te enseña los que empezaron durante la
   vía libre antes de mandarla, con sus argumentos tapados: apruébala solo si los
   reconoces. Los que viste quedan aceptados para esa vía y no vuelven a parar los
-  sudo siguientes; los procesos que ya existían antes de abrirla no se miran.
-- **La retención de la contraseña acaba con el resumen.** Mientras la vía libre
-  se cierra, o queda suspendida o «sin comprobar», MAGI compara el arranque antes
-  de mandar una contraseña a ese host, y la vista Servicios no la manda. Cuando
-  sale el resumen, una contraseña posterior sale como siempre, sin comparar: si
-  la vía dejó un proceso vivo, podría leerla entonces. El resumen lo enseña en
-  rojo, pero no lo impide: léelo antes de volver a usar sudo en ese host.
+  sudo siguientes; los procesos que ya existían antes de abrirla no se miran. Con
+  `kernel.yama.ptrace_scope=0` (habitual en Debian y RHEL), una orden libre puede
+  meterse por `ptrace` en uno de esos procesos que ya existían: sale del bloqueo
+  y no aparece como proceso de la vía, ni antes de la contraseña ni en el
+  resumen. Y lo que mira es una muestra de un instante: un proceso que arranque
+  justo después tampoco sale.
+- **La retención de la contraseña vive en la memoria del servidor.** Mientras una
+  vía libre que hizo algo en un host está abierta, suspendida o cerrándose, y
+  después del resumen si su cierre no salió limpio en ese host (procesos de la
+  vía vivos o sin poder mirarlos, cambios en el arranque o en lo programado,
+  «sin comprobar» o sin foto de antes), MAGI compara el arranque antes de mandar
+  una contraseña a ese host, y la vista Servicios no la manda. Esa retención no
+  va a disco: si el servidor se reinicia o se apaga por inactividad, se pierde,
+  y la contraseña vuelve a salir sin comparar. Y si la quitas aprobando con el
+  aviso a la vista, los procesos que aceptaste siguen ahí y podrían leer las
+  contraseñas siguientes. El resumen lo enseña en rojo; léelo antes de volver a
+  usar sudo en ese host.
 - **Las órdenes fijas de MAGI no llevan el bloqueo.** La vista Servicios (`F9`)
   y las herramientas `servicios` y `accion_servicio` usan `servicios.sh`, que
   ejecuta sin bloqueo, también con vía libre en el host, `docker ps` al listar
@@ -335,12 +371,14 @@ resumen al acabar.
   ese corre el plugin de `~/.docker/cli-plugins`, que una orden libre puede
   dejar ahí). `logs`, `estado_host`, el sondeo y las demás lecturas fijas
   tampoco lo llevan. Las órdenes de lectura de `ejecutar` sí, pero un host de la
-  vía que aún no se ha preparado lee sin bloqueo hasta que se prepara.
-- **Lo que no mira la foto.** Es una lista fija: lo que quede fuera no sale. Otro
-  fichero de arranque (`conf.d` de fish, `~/.pam_environment`), un binario
-  sustituido en otra carpeta tuya, un servicio de otro usuario, un cambio en un
-  fichero del sistema fuera de la lista o lo que haga un grupo que equivale a
-  root no salen en el resumen. No guarda contenido, así que dice qué cambió, no
+  vía que aún no se ha preparado lee sin bloqueo hasta que se prepara (uno que
+  perdió el bloqueo, no: sus lecturas no corren hasta que lo aceptas).
+- **Lo que no mira la foto.** Es una lista fija: lo que quede fuera no sale.
+  Otro fichero tuyo que se ejecute solo (un plugin en `~/.docker/cli-plugins`,
+  `~/.tmux.conf`), un binario sustituido en otra carpeta tuya, las unidades
+  `*.scope` transitorias, un servicio de otro usuario, un cambio en un fichero
+  del sistema fuera de la lista o lo que haga un grupo que equivale a root no
+  salen en el resumen. No guarda contenido, así que dice qué cambió, no
   cómo; sin `sha256sum` ni `shasum` compara solo tamaño y fecha; lo que pase de
   400 entradas (o de 200 procesos) queda «sin mirar»; y si no se pudo tomar la
   foto de antes, no hay comparación. Tampoco sabe quién hizo qué: lo que hagas tú

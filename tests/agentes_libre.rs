@@ -58,6 +58,9 @@ mod lecturas;
 #[path = "agentes_libre/decisiones.rs"]
 mod decisiones;
 
+#[path = "agentes_libre/cierre.rs"]
+mod cierre;
+
 mod comun;
 
 #[path = "../crates/magi-nucleo/tests/fijos/servicios/binarios.rs"]
@@ -1083,7 +1086,9 @@ async fn preparar_da_cada_clase_con_su_texto_y_no_cambia_nada_en_el_host() {
     }
 
     // Preparar no cambia nada: el HOME sigue vacío y sudo solo vio «sudo -n»
-    // (nunca una contraseña ni otra orden que «true»).
+    // (nunca una contraseña ni otra orden que «true», salvo la lista sin
+    // contraseña, «sudo -n -l», que desde la revisión de cierre, L1, se
+    // pregunta cuando «true» pide contraseña o no deja).
     let en_el_hogar: Vec<_> = std::fs::read_dir(banco.hogar.path())
         .expect("HOME")
         .flatten()
@@ -1096,7 +1101,7 @@ async fn preparar_da_cada_clase_con_su_texto_y_no_cambia_nada_en_el_host() {
         llamadas
             .lines()
             .filter(|linea| linea.starts_with("sudo "))
-            .all(|linea| linea == "sudo -n -- true"),
+            .all(|linea| linea == "sudo -n -- true" || linea == "sudo -n -l"),
         "{llamadas}"
     );
     // El host con verificaciones no se tocó.
@@ -1252,8 +1257,9 @@ async fn abrir_por_grupo_deja_los_rojos_suspendidos_hasta_aceptarlos() {
 /// orden libre corre con la bandera *no new privileges* y un programa con
 /// setuid (el `su` de verdad, sin contraseña que darle) no gana root; aceptado
 /// sin bloqueo, corre sin ella. Si el bloqueo con el que se preparó desaparece,
-/// la orden no corre (`fallo_remoto` con el motivo) y la siguiente acción
-/// prepara el host otra vez.
+/// la orden no corre (`fallo_remoto` con el motivo) y el host queda suspendido
+/// (*con aprobación*) hasta que la persona lo acepta (revisión de cierre, L8:
+/// no se reabre solo); aceptado, la siguiente acción lo prepara otra vez.
 #[tokio::test]
 async fn el_bloqueo_va_con_setpriv_con_python3_o_sin_el_y_si_se_pierde_no_corre_nada() {
     let prueba = "el_bloqueo_va_con_setpriv_con_python3_o_sin_el_y_si_se_pierde_no_corre_nada";
@@ -1321,15 +1327,26 @@ async fn el_bloqueo_va_con_setpriv_con_python3_o_sin_el_y_si_se_pierde_no_corre_
     assert!(!marca.exists(), "sin el bloqueo no se ejecutó nada");
     let h1 = hosts[0];
     let libres = banco
-        .libres_cuando("prueba-1 sin preparar", |lista| {
-            fila_de(lista, h1).is_some_and(|f| !f.preparado)
+        .libres_cuando("prueba-1 suspendida", |lista| {
+            fila_de(lista, h1).is_some_and(|f| !f.preparado && f.estado == EstadoLibre::Suspendida)
         })
         .await;
     assert!(
-        fila_de(&libres, h1).is_some_and(|f| !f.avisos.is_empty()),
+        fila_de(&libres, h1)
+            .is_some_and(|f| f.avisos[0].contains("el bloqueo de sudo ya no estaba")),
         "{libres:?}"
     );
-    // La siguiente lo prepara otra vez: ahora con python3.
+    // Suspendida, la siguiente va con aprobación (no se prepara sola).
+    let otra = banco.hogar.path().join("marca-1b");
+    pendiente(
+        &puerta
+            .orden("prueba-1", &format!("touch '{}'", otra.display()))
+            .await,
+    );
+    assert!(!otra.exists());
+    // Aceptada (`a` y `Ctrl+K`), la siguiente la prepara otra vez: ahora con
+    // python3.
+    assert!(banco.aceptar(h1).await);
     assert_eq!(hecha(&puerta.orden("prueba-1", ORDEN_NNP).await), "1\n");
     banco
         .libres_cuando("prueba-1 con python3", |lista| {
@@ -2086,9 +2103,10 @@ async fn renovarla_antes_de_que_caduque_conserva_la_foto_los_recuentos_y_el_sudo
         .await;
     let hasta_antes = fila_de(&libres, host).expect("host").hasta_epoca;
     let mut puerta = banco.puerta().await;
-    // Algo que cambia antes de renovar, fuera del arranque (grupo C: el permiso
-    // de sudo sigue valiendo): con una foto nueva al renovar, no saldría en el
-    // resumen.
+    // Algo que cambia antes de renovar, fuera de A y B (grupo C): con una foto
+    // nueva al renovar, no saldría en el resumen. Desde la revisión de cierre
+    // (R5), lo programado también se compara antes de la contraseña: el permiso
+    // se da con su aviso a la vista (y entonces pasa a ser la base).
     hecha(
         &puerta
             .orden(
@@ -2101,6 +2119,18 @@ async fn renovarla_antes_de_que_caduque_conserva_la_foto_los_recuentos_y_el_sudo
     let peticion = pendiente(&puerta.sudo("prueba-1", &["true"]).await);
     assert_eq!(
         banco.aprobar(peticion, Some(&clave), true).await.estado,
+        EstadoPeticion::Pendiente
+    );
+    let aviso = banco
+        .peticion_cuando(peticion, |fila| fila.aviso_arranque.is_some())
+        .await
+        .aviso_arranque
+        .expect("el aviso de lo programado");
+    assert_eq!(
+        banco
+            .aprobar_viendo(peticion, Some(&clave), true, Some(aviso.n))
+            .await
+            .estado,
         EstadoPeticion::EnCurso
     );
     hecha(&puerta.esperar_fin(peticion).await);

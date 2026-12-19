@@ -45,6 +45,16 @@
 //!   la encuentran también ahí (`Sitio::PanelArriba`, `Sitio::PanelPila`), y
 //!   cerrarla no cierra el panel (solo deja de haber elegida, que no se
 //!   sustituye sola por la siguiente).
+//! - Una petición de sudo con contraseña que llega **sin campo donde
+//!   escribirla** (la contraseña está en la memoria de Servicios, o sudo ya la
+//!   rechazó [`INTENTOS_SUDO`] veces) arma la guarda de teclas de su sitio (la
+//!   del panel o la de la vista) al llegar el detalle, y lo mismo si se tecleaba
+//!   mientras cargaba y lo que llega no tiene dónde escribir: quien teclea la
+//!   contraseña de corrido, como se la pidió la barra, no la ve convertida en
+//!   atajos. Cada tecla de escribir que no hace nada la renueva, y con la
+//!   guarda activa `x` no pasa al motivo del rechazo: el resto de la
+//!   contraseña acabaría en el motivo, que llega al agente (revisión de cierre
+//!   de la 18b, C-1 y C-2).
 //!
 //! Los `peticion_id` de lo que manda esta ventana (detalle y resolución) salen
 //! de su propio rango (`RANGO_APROBACIONES`), por
@@ -65,6 +75,7 @@ use crate::protocolo::{DeliberacionLanzada, MensajeCliente, MensajeServidor, Sec
 use crate::ui::componentes::CampoTexto;
 use crate::ui::disposicion::{Disposicion, Lista};
 
+use super::agentes::GuardaDeTeclas;
 use super::dialogo_magi::{PlanAgente, PlanDeliberado};
 use super::servicios::MemoriaSudo;
 use super::{App, Dialogo};
@@ -411,6 +422,9 @@ pub struct DialogoAprobacion {
     /// El `peticion_id` de lo que está en vuelo (el detalle o la resolución).
     espera: Option<u64>,
     enviada_en: Option<Instant>,
+    /// Se tecleó algo de escribir mientras cargaba (se tragó): si lo que llega
+    /// no tiene dónde escribirlo, se arma la guarda de teclas del sitio.
+    tecleado_al_cargar: bool,
 }
 
 fn contar_lineas(detalle: &DetallePeticionAgente) -> usize {
@@ -439,6 +453,7 @@ impl DialogoAprobacion {
             arranque_cambiado: false,
             espera: None,
             enviada_en: None,
+            tecleado_al_cargar: false,
         }
     }
 
@@ -497,6 +512,30 @@ impl DialogoAprobacion {
                 self.fase,
                 FaseAprobacion::Revisando | FaseAprobacion::PideSudo
             ) && self.sudo.campo_visible())
+    }
+
+    /// ¿Necesita la contraseña de sudo sin campo donde escribirla? (Está en la
+    /// memoria de Servicios, o sudo ya la rechazó [`INTENTOS_SUDO`] veces.)
+    /// Es el caso en que quien viene de la barra («pide sudo») teclea su
+    /// contraseña y las letras no tienen campo que las reciba.
+    #[must_use]
+    pub fn sudo_sin_campo(&self) -> bool {
+        self.obsoleta.is_none()
+            && matches!(
+                self.fase,
+                FaseAprobacion::Revisando | FaseAprobacion::PideSudo
+            )
+            && self.sudo.necesidad == NecesidadSudo::ConClave
+            && !self.sudo.campo_visible()
+    }
+
+    /// Recién llegado el detalle: ¿hay que armar la guarda de teclas del sitio?
+    /// Sí si necesita la contraseña de sudo y no hay campo (lo que se teclee de
+    /// corrido caería en los atajos), o si se tecleó mientras cargaba y lo que
+    /// llega no recibe texto. Lo tecleado al cargar se olvida aquí.
+    fn armar_guarda_al_llegar(&mut self) -> bool {
+        let tecleado = std::mem::take(&mut self.tecleado_al_cargar);
+        self.sudo_sin_campo() || (tecleado && !escribe_o_obsoleta(self))
     }
 
     /// ¿Pide el permiso de sudo de una vía libre (las dos opciones)?
@@ -627,6 +666,30 @@ fn tecla_de_bajar(en_panel: bool) -> &'static str {
     }
 }
 
+/// ¿Es una pulsación de escribir? Letras sin `Ctrl`, `↵`, `Esc`, borrar,
+/// suprimir y `⇥`: las que trata la guarda de teclas (`GuardaDeTeclas`, en la
+/// vista Agentes, con la misma lista). Las flechas, las teclas de función y lo
+/// que lleva `Ctrl` no.
+#[must_use]
+pub(crate) fn es_de_escribir(tecla: &KeyEvent) -> bool {
+    super::agentes::GuardaDeTeclas::es_de_escribir(tecla)
+}
+
+/// Lo que dice la barra cuando una petición de sudo sin campo se traga lo que
+/// se teclea (para que quien escribe la contraseña sepa por qué no sale).
+#[must_use]
+pub(crate) fn por_que_no_se_escribe(dialogo: &DialogoAprobacion) -> String {
+    if dialogo.sudo.en_memoria {
+        "la contraseña de sudo está en memoria: no hace falta escribirla (Ctrl+K aprueba)"
+            .to_string()
+    } else {
+        format!(
+            "sudo ya rechazó la contraseña {INTENTOS_SUDO} veces: no se puede aprobar ni hace \
+             falta escribirla"
+        )
+    }
+}
+
 /// ¿Escribe la persona en la petición elegida, o está obsoleta? Entonces sus
 /// teclas son de la elegida (letras incluidas) y no atajos del panel: el motivo
 /// del rechazo, la contraseña de sudo con el foco (en la revisión) o a la
@@ -729,8 +792,13 @@ impl App {
     /// ruta y el fichero al que apunta, que va debajo.
     pub(crate) fn detalle_visto_tras_pintar(&mut self, disposicion: &Disposicion) {
         // La elegida del panel de agentes de arriba: su región se pinta
-        // incrustada y se registra igual (`Lista::Modal`).
+        // incrustada y se registra igual (`Lista::Modal`). Y las filas de su
+        // resumen FIN que se pintaron, que se juntan con las de antes: al
+        // cerrarlo, solo se da por visto el resumen pintado entero.
         if let Some(Dialogo::PanelAgentes(panel)) = self.dialogo.as_mut() {
+            if !disposicion.aviso {
+                panel.apuntar_fin_pintado(&disposicion.fin_pintado);
+            }
             if let (Some(elegida), Some(ventana)) =
                 (panel.elegida.as_mut(), disposicion.lista(Lista::Modal))
             {
@@ -1014,6 +1082,13 @@ impl App {
     /// panel de agentes si era su elegida (el panel sigue abierto y sus atajos
     /// son `t`, `m`, `q`…); si no, la de la vista Agentes.
     fn armar_guarda_tras_cierre(&mut self, sitio: Sitio) {
+        self.armar_guarda_del_sitio(sitio);
+    }
+
+    /// Arma la guarda de teclas del sitio de un diálogo: la del panel de
+    /// agentes si es su elegida; si no, la de la vista Agentes (que también
+    /// mira el diálogo suelto antes de pasar al motivo).
+    fn armar_guarda_del_sitio(&mut self, sitio: Sitio) {
         let ahora = Instant::now();
         if sitio.es_de_panel() {
             if let Some(panel) = self.panel_en_mut(sitio) {
@@ -1148,11 +1223,19 @@ impl App {
             .agentes
             .intentos_sudo(detalle.peticion, detalle.creada_epoca);
         let detalle = detalle.clone();
+        let mut armar = false;
         self.con_aprobacion(sitio, |_, dialogo| {
             dialogo.poner_detalle(detalle, en_memoria);
             dialogo.sudo.con_intentos(intentos);
+            armar = dialogo.armar_guarda_al_llegar();
             Siguiente::Seguir
         });
+        // Sin campo donde escribir la contraseña (en memoria o bloqueada), o con
+        // lo que se tecleaba mientras cargaba y nada que lo reciba: lo que siga
+        // de corrido no cae en los atajos ni en `x` (C-1 y C-2).
+        if armar {
+            self.armar_guarda_del_sitio(sitio);
+        }
         true
     }
 
@@ -1169,12 +1252,17 @@ impl App {
             let intentos = self
                 .agentes
                 .intentos_sudo(detalle.peticion, detalle.creada_epoca);
+            let mut armar = false;
             self.con_aprobacion(sitio, |_, dialogo| {
                 dialogo.poner_detalle(detalle, false);
                 dialogo.fase = FaseAprobacion::PideSudo;
                 dialogo.sudo.con_intentos(intentos);
+                armar = dialogo.armar_guarda_al_llegar();
                 Siguiente::Seguir
             });
+            if armar {
+                self.armar_guarda_del_sitio(sitio);
+            }
             return;
         }
         self.quitar_aprobacion(sitio);
@@ -1891,7 +1979,19 @@ impl App {
         tecla: KeyEvent,
     ) {
         self.sucio = true;
-        if self.manejar_tecla_aprobacion(&mut dialogo, tecla, false) == Siguiente::Seguir {
+        // La guarda del diálogo suelto es la de la vista Agentes (la que se
+        // arma al llegar el detalle sin campo y tras un cierre que no pidió la
+        // persona). Se saca mientras se atiende la tecla y vuelve la que más
+        // dure (por si algo la armara entretanto).
+        let mut guarda = std::mem::take(&mut self.agentes.guarda);
+        let siguiente = self.manejar_tecla_aprobacion(&mut dialogo, tecla, &mut guarda, false);
+        let otra = self.agentes.guarda;
+        self.agentes.guarda = if otra.hasta > guarda.hasta {
+            otra
+        } else {
+            guarda
+        };
+        if siguiente == Siguiente::Seguir {
             self.dialogo = Some(Dialogo::Aprobacion(dialogo));
         }
     }
@@ -1899,14 +1999,20 @@ impl App {
     /// Una tecla de un diálogo de aprobación, suelto o incrustado en el panel
     /// de agentes de la pestaña (`en_panel`: allí `↑` `↓` eligen petición y lo
     /// que manda bajar hasta el final dice `PgDn`). `Cerrar` en el panel no lo
-    /// cierra: lo decide el panel.
+    /// cierra: lo decide el panel. `guarda` es la guarda de teclas de su sitio
+    /// (la del panel o la de la vista): mientras está activa, lo de escribir
+    /// que no va a un campo no hace nada (tampoco `x`, que pasaría al motivo
+    /// del rechazo, que llega al agente) y la renueva; y en una petición de
+    /// sudo sin campo, lo de escribir que no hace nada la vuelve a armar.
     pub(crate) fn manejar_tecla_aprobacion(
         &mut self,
         dialogo: &mut DialogoAprobacion,
         tecla: KeyEvent,
+        guarda: &mut GuardaDeTeclas,
         en_panel: bool,
     ) -> Siguiente {
         let control = tecla.modifiers.contains(KeyModifiers::CONTROL);
+        let ahora = Instant::now();
         // Obsoleto: ya no aprueba, rechaza, comprueba ni escribe. Se puede leer
         // (desplazar) y cerrar con `Esc`, `↵` o `Ctrl+K`, sin más efecto: lo que
         // se teclee mientras tanto (el resto de la contraseña) no hace nada.
@@ -1920,11 +2026,61 @@ impl App {
                 _ => Siguiente::Seguir,
             };
         }
+        // En la revisión y en el paso de la contraseña, sin un campo que
+        // reciba el texto: con la guarda activa, lo de escribir (salvo `Esc`)
+        // no hace nada y la renueva. Así una contraseña tecleada de corrido no
+        // cae en `x` (el motivo del rechazo llega al agente) ni en `␣`.
+        if matches!(
+            dialogo.fase,
+            FaseAprobacion::Revisando | FaseAprobacion::PideSudo
+        ) && !escribe_o_obsoleta(dialogo)
+            && tecla.code != KeyCode::Esc
+            && es_de_escribir(&tecla)
+            && guarda.traga(&tecla, ahora)
+        {
+            if dialogo.sudo_sin_campo() {
+                self.mensaje(por_que_no_se_escribe(dialogo), false);
+            }
+            return Siguiente::Seguir;
+        }
+        let siguiente = self.tecla_de_aprobacion_en_su_fase(dialogo, tecla, en_panel);
+        // Lo de escribir que no hizo nada en una petición de sudo sin campo
+        // (la contraseña tecleada por costumbre) vuelve a armar la guarda: la
+        // `x` que venga detrás no abre el motivo.
+        if siguiente == Siguiente::Seguir
+            && tecla.code != KeyCode::Esc
+            && es_de_escribir(&tecla)
+            && dialogo.sudo_sin_campo()
+            && !guarda.activa(ahora)
+            && dialogo.fase != FaseAprobacion::Motivo
+            && !(tecla.code == KeyCode::Char(' ') && dialogo.pide_permiso_libre())
+        {
+            guarda.armar(ahora);
+            self.mensaje(por_que_no_se_escribe(dialogo), false);
+        }
+        siguiente
+    }
+
+    /// Lo que hace una tecla en la fase en que está el diálogo (ya pasada la
+    /// guarda de su sitio).
+    fn tecla_de_aprobacion_en_su_fase(
+        &mut self,
+        dialogo: &mut DialogoAprobacion,
+        tecla: KeyEvent,
+        en_panel: bool,
+    ) -> Siguiente {
+        let control = tecla.modifiers.contains(KeyModifiers::CONTROL);
         match dialogo.fase {
             FaseAprobacion::Cargando => {
                 if tecla.code == KeyCode::Esc {
                     Siguiente::Cerrar
                 } else {
+                    // Lo que se teclea antes de que llegue el detalle no hace
+                    // nada; si lo que llega no lo recibe, se arma la guarda.
+                    if es_de_escribir(&tecla) {
+                        dialogo.tecleado_al_cargar = true;
+                        self.mensaje("todavía se está cargando la petición", false);
+                    }
                     Siguiente::Seguir
                 }
             }

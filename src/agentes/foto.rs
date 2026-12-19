@@ -85,6 +85,18 @@
 //! entre dos fotos, la comparación lo da como un cambio en B (hallazgo 12 de la
 //! revisión del Sprint 2).
 //!
+//! Desde la revisión de cierre de la 18b (R1, R2 y R5): en A y B, una entrada
+//! que es un enlace lleva además su destino como otra entrada, con la ruta
+//! visible `<ruta>@destino` (un fichero, con su SHA-256; una carpeta, con lo
+//! que hay debajo; ilegible, `?`), así que un `.bashrc` enlazado (stow) cuyo
+//! destino cambia es un cambio; B mira también `~/.bashrc.d` (a un nivel) y
+//! los demás arranques de la lista del script, y C, las unidades de
+//! `systemd --user` (las de `/run/user/<uid>/systemd`, también las
+//! transitorias, y las de `~/.local/share/systemd/user`). Para este módulo son
+//! entradas como las demás (la ruta empieza por `~/` o por `/`): las lee y las
+//! compara sin nada propio. Antes de mandar una contraseña de sudo se comparan
+//! A, B y C ([`Grupos::ANTES_DE_LA_CLAVE`]), no solo el arranque.
+//!
 //! # Lectura (T2: entrada no fiable, nunca pánico)
 //!
 //! [`parsear_salida`]: 2 MiB y 3000 líneas como mucho ([`MAX_SALIDA`],
@@ -435,9 +447,15 @@ impl Grupos {
     const BIT_PROCESOS: u8 = 1 << 5;
     /// Ninguno.
     pub const NINGUNO: Grupos = Grupos(0);
-    /// La foto rápida del arranque (A y B), la que se compara antes de mandar
-    /// una contraseña (informe §7.6).
+    /// El arranque del shell y los accesos (A y B): la foto rápida del informe
+    /// (§7.6).
     pub const ARRANQUE: Grupos = Grupos(0b0011);
+    /// Lo que se compara antes de mandar una contraseña de sudo a un host con
+    /// vía libre (o que acaba de tenerla): A y B y, desde la revisión de cierre
+    /// de la 18b (R5), también C, lo programado (`crontab`, `atq` y las unidades
+    /// de `systemd --user`, también las transitorias): algo programado durante
+    /// la vía no está vivo al mirar los procesos y puede lanzarse justo después.
+    pub const ANTES_DE_LA_CLAVE: Grupos = Grupos(0b0111);
     /// La foto de antes: A a D, sin procesos (los procesos solo al cerrar).
     pub const ANTES: Grupos = Grupos(0b1111);
     /// La de después: A a D y los procesos.
@@ -1147,7 +1165,8 @@ pub fn comparar(antes: &Foto, despues: &Foto, grupos: Grupos) -> Comparacion {
 }
 
 /// El aviso del arranque de una petición de sudo (informe §7.6): lo que cambió
-/// en A y B desde la base, 20 como mucho y cuántos más. Con `comparacion` en
+/// desde la base en los grupos que se comparan antes de la contraseña (A, B y,
+/// desde la revisión de cierre, C), 20 como mucho y cuántos más. Con `comparacion` en
 /// `None` no hay foto con la que comparar (`sin_foto_de_antes`); con grupos sin
 /// comprobar, `no_comprobado`.
 #[must_use]
@@ -2219,7 +2238,12 @@ mod pruebas {
         assert_eq!(Grupos::SUDO.como_argumento(), None);
         assert_eq!(Grupos::NINGUNO.como_argumento(), None);
         assert_eq!(Grupos::ANTES.con(Grupo::E).como_argumento(), None);
-        for grupos in [Grupos::CIERRE, Grupos::ANTES, Grupos::ARRANQUE] {
+        for grupos in [
+            Grupos::CIERRE,
+            Grupos::ANTES,
+            Grupos::ARRANQUE,
+            Grupos::ANTES_DE_LA_CLAVE,
+        ] {
             let argumento = grupos.como_argumento().unwrap();
             assert_eq!(Grupos::de_argumento(&argumento), Some(grupos));
         }
@@ -2228,6 +2252,19 @@ mod pruebas {
         }
         assert!(Grupos::CIERRE.procesos() && !Grupos::ANTES.procesos());
         assert!(Grupos::ARRANQUE.contiene(Grupo::B) && !Grupos::ARRANQUE.contiene(Grupo::C));
+        // Revisión de cierre (R5): antes de la contraseña, también lo
+        // programado (C), y nada del sistema (D) ni de sudo (E).
+        assert_eq!(
+            Grupos::ANTES_DE_LA_CLAVE
+                .con_procesos()
+                .como_argumento()
+                .as_deref(),
+            Some("ABCF")
+        );
+        assert!(
+            !Grupos::ANTES_DE_LA_CLAVE.contiene(Grupo::D)
+                && !Grupos::ANTES_DE_LA_CLAVE.contiene(Grupo::E)
+        );
     }
 
     #[test]
@@ -3083,6 +3120,151 @@ mod pruebas {
                 Grupos::NINGUNO.con(Grupo::B)
             ),
             Comparacion::default()
+        );
+    }
+
+    /// Una foto A, B y C (la de antes de la contraseña, R5) con las líneas
+    /// `E`/`H` de B y C que se le den, leída como la del host.
+    fn foto_antes_de_la_clave(b: &[String], c: &[String]) -> Foto {
+        let mut lineas: Vec<String> = vec![
+            "MAGI-FOTO\t1\t1700000000\tsha256sum".into(),
+            "G\tA\tok\t-".into(),
+            "E\tA\td\t-\t-\t~/.ssh".into(),
+            "G\tB\tok\t-".into(),
+        ];
+        lineas.extend(b.iter().cloned());
+        lineas.push("G\tC\tok\t-".into());
+        lineas.extend(c.iter().cloned());
+        let entradas = lineas
+            .iter()
+            .filter(|linea| linea.starts_with("E\t"))
+            .count();
+        lineas.push(format!("FIN\t{entradas}"));
+        parsear_salida(&salida_de(&lineas), Grupos::ANTES_DE_LA_CLAVE)
+            .expect("una foto de antes de la contraseña")
+            .0
+    }
+
+    /// Lo que cambia entre dos fotos de antes de la contraseña, como lo compara
+    /// la vía libre (A, B y C), en (clase, grupo, ruta).
+    fn cambios_antes_de_la_clave(
+        antes: &Foto,
+        despues: &Foto,
+    ) -> Vec<(ClaseCambio, Grupo, String)> {
+        comparar(antes, despues, Grupos::ANTES_DE_LA_CLAVE)
+            .cambios
+            .into_iter()
+            .map(|cambio| (cambio.clase, cambio.grupo, cambio.ruta))
+            .collect()
+    }
+
+    /// Revisión de cierre de la 18b (R1, R2 y R5), lo que lee y compara la vía
+    /// libre de las entradas nuevas del script: el destino de un enlace de A o
+    /// B como una entrada más (`<ruta>@destino`, y lo que haya debajo si es una
+    /// carpeta), `~/.bashrc.d` en B y las unidades de `systemd --user` (también
+    /// las transitorias, en `/run/user/<uid>/systemd`) en C. Un `.bashrc`
+    /// enlazado (stow) cuyo destino cambia es un cambio aunque el enlace siga
+    /// igual; una entrada nueva en `~/.bashrc.d`, en el destino de
+    /// `~/.local/bin` o en las unidades transitorias, también. Lo de C solo con
+    /// los grupos de antes de la contraseña: con los del arranque (A y B) no se
+    /// ve, que es justo el hueco de R5.
+    #[test]
+    fn los_destinos_de_los_enlaces_bashrc_d_y_lo_programado_cuentan_antes_de_la_clave() {
+        let b_base = |destino_bashrc: &str| -> Vec<String> {
+            vec![
+                // ~/.bashrc -> ~/dotfiles/bashrc: el enlace (su SHA-256 es el de
+                // su texto) y su destino.
+                "E\tB\tl\t16\t1699990000\t~/.bashrc".into(),
+                format!("H\t{SHA_A}\t~/.bashrc"),
+                "E\tB\tf\t3771\t1699990001\t~/.bashrc@destino".into(),
+                format!("H\t{destino_bashrc}\t~/.bashrc@destino"),
+                // ~/.local/bin -> ~/dotfiles/bin, una carpeta: se baja a ella.
+                "E\tB\tl\t14\t1699990000\t~/.local/bin".into(),
+                format!("H\t{SHA_B}\t~/.local/bin"),
+                "E\tB\td\t-\t-\t~/.local/bin@destino".into(),
+                "E\tB\tf\t10\t1699990002\t~/.local/bin@destino/py".into(),
+                format!("H\t{SHA_A}\t~/.local/bin@destino/py"),
+                "E\tB\td\t-\t-\t~/.bashrc.d".into(),
+            ]
+        };
+        let c_base = || -> Vec<String> {
+            vec![
+                "E\tC\tc\t0\t-\t@crontab".into(),
+                "E\tC\td\t-\t-\t~/.config/systemd/user".into(),
+                "E\tC\td\t-\t-\t/run/user/1000/systemd/transient".into(),
+            ]
+        };
+        let base = foto_antes_de_la_clave(&b_base(SHA_A), &c_base());
+        assert!(
+            cambios_antes_de_la_clave(&base, &foto_antes_de_la_clave(&b_base(SHA_A), &c_base()))
+                .is_empty(),
+            "igual, sin cambios"
+        );
+
+        // El destino del .bashrc enlazado cambia; el enlace, no.
+        let destino_cambiado = foto_antes_de_la_clave(&b_base(SHA_B), &c_base());
+        assert_eq!(
+            cambios_antes_de_la_clave(&base, &destino_cambiado),
+            [(ClaseCambio::Cambiado, Grupo::B, "~/.bashrc@destino".into())]
+        );
+        // También con solo A y B: es el arranque de siempre.
+        assert_eq!(
+            comparar(&base, &destino_cambiado, Grupos::ARRANQUE)
+                .cambios
+                .len(),
+            1
+        );
+
+        // Un sudo nuevo en el destino de ~/.local/bin.
+        let mut b = b_base(SHA_A);
+        b.push("E\tB\tf\t20\t1699990003\t~/.local/bin@destino/sudo".into());
+        assert_eq!(
+            cambios_antes_de_la_clave(&base, &foto_antes_de_la_clave(&b, &c_base())),
+            [(
+                ClaseCambio::Nuevo,
+                Grupo::B,
+                "~/.local/bin@destino/sudo".into()
+            )]
+        );
+
+        // Un fichero nuevo en ~/.bashrc.d (Fedora y RHEL lo leen en cada exec).
+        let mut b = b_base(SHA_A);
+        b.push("E\tB\tf\t30\t1699990004\t~/.bashrc.d/x.sh".into());
+        b.push(format!("H\t{SHA_B}\t~/.bashrc.d/x.sh"));
+        assert_eq!(
+            cambios_antes_de_la_clave(&base, &foto_antes_de_la_clave(&b, &c_base())),
+            [(ClaseCambio::Nuevo, Grupo::B, "~/.bashrc.d/x.sh".into())]
+        );
+
+        // Una unidad transitoria nueva (un `systemd-run --user`): cuenta con C
+        // y no con A y B solos.
+        let mut c = c_base();
+        c.push("E\tC\tf\t200\t1699990005\t/run/user/1000/systemd/transient/run-u7.service".into());
+        let programada = foto_antes_de_la_clave(&b_base(SHA_A), &c);
+        assert_eq!(
+            cambios_antes_de_la_clave(&base, &programada),
+            [(
+                ClaseCambio::Nuevo,
+                Grupo::C,
+                "/run/user/1000/systemd/transient/run-u7.service".into()
+            )]
+        );
+        assert!(comparar(&base, &programada, Grupos::ARRANQUE)
+            .cambios
+            .is_empty());
+
+        // Una línea nueva en el crontab: cambia la salida de `crontab -l`.
+        let mut c = c_base();
+        c[0] = "E\tC\tc\t31\t-\t@crontab".into();
+        c.push(format!("H\t{SHA_A}\t@crontab"));
+        let mut c_antes = c_base();
+        c_antes.push(format!("H\t{SHA_B}\t@crontab"));
+        assert_eq!(
+            cambios_antes_de_la_clave(
+                &foto_antes_de_la_clave(&b_base(SHA_A), &c_antes),
+                &foto_antes_de_la_clave(&b_base(SHA_A), &c)
+            ),
+            [(ClaseCambio::Cambiado, Grupo::C, "@crontab".into())]
         );
     }
 

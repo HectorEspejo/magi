@@ -396,8 +396,10 @@ destino «todos los hosts».
    y 32 por apertura; los demás, en su primera acción), **sin cambiar nada**, y
    mira si entras como root, si tu usuario está en un grupo que equivale a root
    (`docker`, `lxd`, `incus`, `libvirt` o `disk`), si se puede bloquear sudo
-   (`setpriv` o `python3`), si sudo pide contraseña y si se puede tomar la foto
-   (hace falta `sha256sum` o `shasum`).
+   (`setpriv` o `python3`), si sudo pide contraseña (y, si la pide, si deja
+   alguna orden sin ella: `sudo -n -l`), si tu usuario puede escribir alguna de
+   las carpetas del sistema en las que MAGI busca `sudo` y `sh`, y si se puede
+   tomar la foto (hace falta `sha256sum` o `shasum`).
 2. El bloque **PREPARADO** enseña cada host con su clase, en glifo, color y
    texto:
 
@@ -405,7 +407,7 @@ destino «todos los hosts».
    |---|---|---|---|
    | `✓` verde | Se puede bloquear sudo, sin root, sin grupos que equivalen a root y con sudo que pide contraseña (o sin sudo) | «sudo bloqueado (setpriv) · sudo pide contraseña» | marcada |
    | `⚠` amarillo | No se puede bloquear sudo, pero sudo pide contraseña (o no deja a ese usuario, o no hay sudo) | «sin bloqueo de sudo, pero sudo pide contraseña y el agente no la tiene» | marcada |
-   | `⚠` rojo | Entras como root; o tu usuario está en un grupo que equivale a root; o sudo puede ir sin contraseña, **también si se puede bloquear** | «entras como root: aquí la vía libre es root», «grupo docker: con vía libre puede ser root», «sudo sin contraseña y no se puede bloquear: aquí la vía libre es root», «sudo bloqueado (setpriv), pero con sudo sin contraseña, la vía libre puede ser root» | sin marcar |
+   | `⚠` rojo | Entras como root; o tu usuario está en un grupo que equivale a root; o sudo puede ir sin contraseña, **también si se puede bloquear** y también si es solo para algunas órdenes; o tu usuario puede escribir una carpeta del sistema | «entras como root: aquí la vía libre es root», «grupo docker: con vía libre puede ser root», «sudo sin contraseña y no se puede bloquear: aquí la vía libre es root», «sudo bloqueado (setpriv), pero con sudo sin contraseña, la vía libre puede ser root», «sudo sin contraseña para algunas órdenes (sudo -l): aquí la vía libre puede ser root», «/usr/local/bin la puede escribir tu usuario: un sudo o un sh dejados ahí recibirían la contraseña» | sin marcar |
    | `·` | No responde en 10 s | «no responde: se prepara en su primera acción» | marcada |
    | `✕` | Verificaciones previas | «verificaciones previas: queda con aprobación» | sin casilla |
 
@@ -417,6 +419,26 @@ destino «todos los hosts».
    También sale rojo un sudo que pide una terminal (`requiretty`) o que contesta
    algo que MAGI no entiende o no contesta a tiempo. Sin `sha256sum` ni
    `shasum`, la línea añade que la foto comparará solo tamaño y fecha.
+
+   **Sudo sin contraseña para algunas órdenes.** Si `sudo -n true` pide
+   contraseña (o sudo no deja a ese usuario), MAGI prueba `sudo -n -l`: si
+   lista las reglas sin pedirla, hay alguna `NOPASSWD`, aunque sea para unas
+   pocas órdenes, y el host sale rojo, con bloqueo y sin él. Basta una orden que
+   escriba como root (`install`, `tee`, `mv`…): lo que una orden libre deje en
+   el arranque del shell podría usarla sin contraseña. `sudo -n -l` no pide
+   contraseña ni cuenta como intento fallido. Con `listpw=always` en el
+   `sudoers`, sudo pide contraseña también para listar y MAGI no lo ve: el host
+   sale como uno que pide contraseña.
+
+   **Una carpeta del sistema que tu usuario puede escribir.** Los scripts de
+   MAGI buscan `sh`, `sudo` y lo demás primero en las carpetas del sistema (ver
+   [sudo con vía libre](#sudo-con-vía-libre)). Si tu usuario puede escribir una
+   de ellas (o una de las de encima), si su dueño no es root o, si no existe, si
+   puede crearla, un `sudo` o un `sh` que una orden libre deje ahí recibirían la
+   contraseña: el host sale rojo. Suele pasar con `/usr/local/bin` (Homebrew en
+   un Mac con Intel, o tu usuario en el grupo `staff` de Debian). Con varias, la
+   fila dice la primera y cuántas más («/usr/local/sbin y 1 más las puede
+   escribir tu usuario…»).
 3. Con lo preparado a la vista, **`Ctrl+K` abre la vía libre** en los hosts
    marcados (es una aprobación: la única tecla que la abre). Solo abre lo
    preparado hace menos de 10 minutos y visto entero (PREPARADO va lo último
@@ -446,6 +468,17 @@ que acabe la vía libre»). Con varios suspendidos, `←` `→` pasan de uno a o
 `Ctrl+K`, tras verlo entero, lo acepta; aceptado, sus órdenes libres siguen
 llevando el bloqueo, si lo tenía.
 
+También queda suspendido un host que **pierde el bloqueo** con la vía abierta
+(una orden libre o una orden de lectura con el bloqueo ven que `setpriv` o
+`python3` ya no lo ponen), con el motivo «el bloqueo de sudo ya no estaba: queda
+suspendida hasta que la aceptes; entonces se prepara otra vez en su siguiente
+acción (y puede quedar sin bloqueo)». No se reabre solo: hasta que lo aceptas,
+lo que cambia algo espera aprobación y las órdenes de lectura de `ejecutar` no
+corren sin el bloqueo que tenía. El permiso de sudo «hasta que acabe la
+ventana» vuelve a «pide permiso» y la contraseña se olvida. Aceptado, se
+prepara otra vez en su siguiente acción: si sale amarillo (sin bloqueo), queda
+abierto así, porque lo aceptaste; si sale rojo, vuelve a quedar suspendido.
+
 #### Mientras dura
 
 - **Nada pide permiso salvo sudo, y nada delibera** (un snippet crítico
@@ -466,6 +499,8 @@ llevando el bloqueo, si lo tenía.
   renueva solo.
 - Las peticiones que estaban **pendientes** al abrirla siguen pendientes: no se
   aprueban solas, y al aprobarlas se recomprueban con el modo de ese momento.
+  Si el host tiene la vía abierta cuando apruebas una, corre por la vía (lo que
+  no lleva sudo, con el bloqueo) y cuenta para la foto y el resumen.
 - Lo que hagas tú en tu pestaña mientras tanto puede salir en el resumen, que no
   sabe quién hizo qué; REGISTRO sí dice lo que hizo el agente, orden a orden.
 
@@ -493,8 +528,13 @@ una vez para este host.»
   de MAGI.
 - Si el bloqueo con el que se preparó el host ya no está (se desinstaló
   `setpriv`), la orden **no corre**: `fallo_remoto` con «El bloqueo de sudo ya
-  no está disponible en este host: no se ejecutó nada; pide a la persona que
-  prepare otra vez la vía libre.»
+  no está disponible en este host: no se ejecutó nada; el host queda suspendido
+  hasta que la persona lo acepte otra vez en MAGI.», y el host queda suspendido
+  hasta que lo aceptes (ver [Hosts suspendidos](#hosts-suspendidos)).
+- Las órdenes libres corren **sin `LD_PRELOAD`, `LD_AUDIT`, `LD_LIBRARY_PATH`,
+  `DYLD_INSERT_LIBRARIES`, `DYLD_LIBRARY_PATH`, `BASH_ENV` ni `ENV`** (una
+  biblioteca precargada podría mentir sobre el bloqueo): si una orden necesita
+  alguna, tiene que ponerla ella.
 - En un host que no se puede bloquear y que se abrió igual (amarillo, o un rojo
   sin bloqueo que aceptaste), las órdenes libres corren sin él.
 - **Efectos secundarios:** en las órdenes libres fallan también otros programas
@@ -529,17 +569,22 @@ sudo del host** la primera vez:
   petición](#aprobar-una-petición)). Con «hasta que acabe la ventana», se guarda
   en la memoria del servidor hasta que la vía libre de ese host acaba, se corta
   (`X`), la olvidas (`s` en MODOS o en el panel) o el host la rechaza; entonces
-  el permiso vuelve a «pide permiso». Si sudo pasa a pedir una contraseña que no
-  hay, o la rechaza, la petición vuelve a pendiente. Nunca llega al agente, al
-  log ni a REGISTRO.
+  el permiso vuelve a «pide permiso». «Hasta que acabe la ventana» solo se
+  guarda con una contraseña que sudo ya aceptó: si la rechaza, no se guarda
+  nada (y una buena que ya hubiera sigue ahí), y si no se pudo probar (el host
+  no respondió a la prueba), se aprueba solo esa orden y MAGI lo dice. Si sudo
+  pasa a pedir una contraseña que no hay, o la rechaza, la petición vuelve a
+  pendiente. Nunca llega al agente, al log ni a REGISTRO.
 - **Antes de mandar una contraseña** a un host con vía libre, MAGI toma una
-  foto rápida de su arranque (los grupos A y B de [la foto](#la-foto): accesos,
-  ficheros de arranque del shell, `~/bin` y `~/.local/bin`) y mira los
-  **procesos de tu usuario que empezaron durante la vía libre y siguen vivos**.
-  Si el arranque cambió desde la foto de antes, si no hay foto de antes, o si
-  hay un proceso que no has visto, **no la manda**: la petición vuelve a
-  pendiente con el aviso. El diálogo lo enseña al final de lo que se aprueba,
-  en rojo, y `Ctrl+K` exige haberlo visto:
+  foto rápida de su arranque y de lo programado (los grupos A, B y C de [la
+  foto](#la-foto): accesos, ficheros de arranque del shell, `~/bin`,
+  `~/.local/bin`, `~/.bashrc.d`, el destino de los que son enlaces, `crontab
+  -l`, `atq` y las unidades de systemd de tu usuario) y mira los **procesos de
+  tu usuario que empezaron durante la vía libre y siguen vivos**. Si el
+  arranque o lo programado cambió desde la foto de antes, si no hay foto de
+  antes, o si hay un proceso que no has visto, **no la manda**: la petición
+  vuelve a pendiente con el aviso. El diálogo lo enseña al final de lo que se
+  aprueba, en rojo, y `Ctrl+K` exige haberlo visto:
 
   ```text
   ⚠ El arranque de web-01 cambió y siguen vivos procesos de la vía libre:
@@ -563,17 +608,42 @@ sudo del host** la primera vez:
   vuelven a parar los sudo siguientes de esa vía. Sin contraseña (`NOPASSWD` o
   root) no hay nada que comparar.
 - **Fuera de la vía abierta**, hacia un host en el que una vía libre hizo algo
-  y que está suspendido, cerrándose o «sin comprobar», la contraseña también se
-  compara con la foto de antes de esa vía; mientras, la vista Servicios (`F9`)
-  no manda la contraseña a ese host. Cuando sale el resumen de esa vía, la
-  contraseña vuelve a salir como siempre, sin comparar.
+  y que está suspendido o cerrándose, la contraseña también se compara con la
+  foto de antes de esa vía. Y mientras esa vía, abierta, suspendida o
+  cerrándose, haya hecho algo en el host, la vista Servicios (`F9`) no le manda
+  la contraseña («este host tiene una vía libre (o tuvo una que no acabó
+  limpia): la contraseña de sudo solo sale por la aprobación de agentes, que
+  antes compara su arranque y lo programado»).
+- **Después del resumen**, si el cierre de ese host **no salió limpio** (quedaban
+  procesos de la vía vivos, «y N más» o no se pudieron mirar; cambió algo en A,
+  B o C; o quedó «sin comprobar» o «sin foto de antes»), la contraseña **sigue
+  retenida** para ese host: una aprobación con sudo compara antes con la foto de
+  antes de esa vía y sus procesos, y Servicios (`F9`) sigue sin mandarla. La
+  retención se quita cuando la foto rápida de una aprobación de sudo en ese host
+  sale limpia (nada cambió y no queda ningún proceso de la vía), cuando apruebas
+  con el aviso a la vista, o con `r` sobre un «sin comprobar» que sale limpio;
+  desde `F9` no se puede quitar. Si abres otra vía libre en ese host, la nueva
+  la **hereda**: compara con la misma foto de antes y mira los procesos desde
+  la vía anterior. Si el host cambió de conexión o salió del inventario, no hay
+  foto con la que comparar y la primera contraseña sale con el aviso. Con el
+  cierre limpio, la contraseña vuelve a salir como siempre. Esta retención vive
+  en la **memoria del servidor**: si el servidor se reinicia (o se apaga solo
+  por inactividad), se pierde.
 - Mientras una orden usa la contraseña, nada libre corre en ese host, y al
   revés: la comparación y la orden con la contraseña no se pueden colar entre
   medias de una orden libre.
-- Las subórdenes con sudo de `agentes.sh` (y el intérprete que lo lanza) buscan
-  sus programas primero en las carpetas del sistema
-  (`/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`), con o sin
-  vía libre: un `sudo` falso en `~/.local/bin` no recibe la contraseña.
+- Las subórdenes con sudo de `agentes.sh` (y el `sh` que lo interpreta) buscan
+  sus programas primero en las carpetas del sistema, en este orden: las de la
+  distribución (`/usr/sbin`, `/usr/bin`, `/sbin` y `/bin`), después
+  `/usr/local/sbin` y `/usr/local/bin` y, al final, las de NixOS
+  (`/run/wrappers/bin` y `/run/current-system/sw/bin`) y Guix
+  (`/run/setuid-programs` y `/run/current-system/profile/bin`); con o sin vía
+  libre. Un `sudo` falso en `~/.local/bin` no recibe la contraseña, y una
+  carpeta de esas que tu usuario puede escribir pone el host en rojo al
+  preparar. El script se lanza con `command sh`, que se salta una función `sh`
+  del shell de acceso, y lo primero que hace con bash es quitar las funciones
+  que importó del entorno (un `read` o un `printf` exportados se quedarían la
+  contraseña).
 
 REGISTRO anota en cada `agente_accion` sudo `no`, `si` o `si_ventana` (corrió
 con el permiso «hasta que acabe la ventana»).
@@ -586,8 +656,8 @@ fecha y SHA-256 de cada entrada, **nunca el contenido**:
 | Grupo | Qué entra |
 |---|---|
 | A. Accesos | `~/.ssh/authorized_keys`, `~/.ssh/authorized_keys2`, `~/.ssh/rc`, `~/.ssh/environment`, `~/.ssh/config` y lo que hay en `~/.ssh/` |
-| B. Arranque del shell | `~/.bashrc`, `~/.bash_profile`, `~/.bash_login`, `~/.profile`, `~/.bash_logout`, `~/.zshrc`, `~/.zshenv`, `~/.zprofile`, `~/.zlogin`, `~/.config/fish/config.fish`, lo que hay en `~/bin` y `~/.local/bin`, y si el `HOME` es el de `passwd` |
-| C. Tareas y servicios del usuario | La salida de `crontab -l` y de `atq` (su SHA-256) y `~/.config/systemd/user/` (dos niveles) |
+| B. Arranque del shell | `~/.bashrc`, `~/.bash_profile`, `~/.bash_login`, `~/.profile`, `~/.bash_logout`, `~/.zshrc`, `~/.zshenv`, `~/.zprofile`, `~/.zlogin`, `~/.pam_environment`, `~/.config/fish/config.fish`, lo que hay en `~/bin`, `~/.local/bin`, `~/.bashrc.d` y `~/.config/fish/conf.d`, y si el `HOME` es el de `passwd` |
+| C. Tareas y servicios del usuario | La salida de `crontab -l` y de `atq` (su SHA-256) y, a dos niveles, las unidades de systemd de tu usuario: `~/.config/systemd/user/`, `~/.local/share/systemd/user/` y, en `/run/user/<uid>/systemd/`, `transient/` (las de `systemd-run --user`, salvo los `*.scope`) y `user/` |
 | D. Del sistema, legible sin sudo | `/etc/passwd`, `/etc/group`, `/etc/crontab`, `/etc/cron.d/`, `/etc/systemd/system/` (dos niveles), `/etc/ld.so.preload`, `/etc/profile`, `/etc/profile.d/`, `/etc/bash.bashrc` y `/etc/environment` |
 | E. Con sudo en esa vía libre | `/etc/sudoers`, `/etc/sudoers.d/`, `/root/.ssh/authorized_keys` y el crontab de root (sin que su contenido pase por un proceso de tu usuario). La de antes se toma justo antes de la primera orden con sudo de la vía en ese host; la de después, al cerrar, con `sudo -n` o con la contraseña del permiso (que no se usa si quedan procesos de la vía vivos); si no se puede, E queda «sin comprobar» |
 | F. Procesos (al cerrar, y antes de cada contraseña) | Los procesos de tu usuario vivos que empezaron dentro de la ventana: `pid`, cuándo empezaron y sus argumentos tapados y recortados a 200 caracteres (200 procesos y 10 s como mucho; lo que no se mira, en «y N más») |
@@ -605,10 +675,20 @@ fecha y SHA-256 de cada entrada, **nunca el contenido**:
 - **Comparar** es por ruta: una entrada es `nuevo`, `cambiado` (tipo, tamaño,
   fecha o SHA-256) o `borrado`. Una fecha distinta con el mismo SHA-256 no
   cuenta.
+- **Enlaces:** en A, B y C, una entrada que es un enlace (dotfiles con `stow`,
+  por ejemplo) sale dos veces: el enlace, y su destino como otra entrada con la
+  ruta `<ruta>@destino` (un fichero, con su tipo, tamaño, fecha y SHA-256; una
+  carpeta, con lo que hay dentro, `~/bin@destino/…`; «?» si no se puede leer;
+  nada si el enlace está roto). Así, si cambia el fichero al que apunta
+  `~/.bashrc`, el resumen y el aviso dicen `cambiado ~/.bashrc@destino`. Los
+  destinos cuentan para el tope de 400.
 - El hogar de la foto sale de `passwd`, no del `HOME` del entorno (en macOS,
   del entorno). **Lo que no mira:** cualquier cosa fuera de la lista (otro
-  fichero de arranque, como `conf.d` de fish o `~/.pam_environment`; un binario
-  sustituido en otra carpeta tuya; un servicio de otro usuario) no sale.
+  fichero tuyo que se ejecute solo, como un plugin en `~/.docker/cli-plugins`
+  o `~/.tmux.conf`; un binario sustituido en otra carpeta tuya; un servicio de
+  otro usuario) no sale. Las unidades `*.scope` transitorias tampoco: agrupan
+  procesos que ya están vivos (los mira F) y en un host con escritorio cambian a
+  cada momento.
 
 #### Al acabar: FIN DE LA VÍA LIBRE
 
@@ -632,6 +712,8 @@ antes de la carpeta de estado.
 3. Olvida el permiso y la contraseña de sudo, borra los ficheros de foto y
    anota `agente_libre_cerrado` por host: recuentos, rutas escritas, cambios de
    la foto (ruta y clase), procesos que siguen (tapados) y si se pudo comprobar.
+   Si el cierre de un host no salió limpio, la contraseña de sudo sigue
+   retenida para él (ver [sudo con vía libre](#sudo-con-vía-libre)).
 4. Manda el resumen a las ventanas abiertas o lo guarda hasta que se abra una.
    Mientras una vía libre con actividad no se cierra, el servidor no se apaga.
 
@@ -661,12 +743,20 @@ cierra (queda en REGISTRO). Fuera de la Sesión se apila sobre la vista, pero
 nunca encima de algo abierto (un diálogo, la paleta, una deliberación, un campo
 a medio escribir): espera a que se cierre, con la barra avisando. **En la Sesión
 no se abre solo**: la barra dice «vía libre acabada · ⚠ 2 cambios, 1 proceso
-sigue · ^] k» y el panel de la pestaña de ese host lo enseña; un host visto en
-el panel cuenta como visto y ya no vuelve a salir fuera de la Sesión.
+sigue · ^] k» y el panel de la pestaña de ese host lo enseña. Al cerrar el
+panel, el resumen de ese host cuenta como visto solo si se pintó entero (todas
+sus filas, aunque fuera bajando por ellas), y entonces ya no vuelve a salir
+fuera de la Sesión; uno que no cupo, o que llegó después del último pintado,
+sigue esperando.
 
 Si el servidor se reinicia con una vía libre abierta, las peticiones, el
 permiso de sudo y la contraseña se pierden (habrá que aprobar sudo otra vez);
 la foto de antes se recupera de la carpeta de estado y el cierre se hace igual.
+Desde que arranca, lo recuperado ya retiene la contraseña de sudo de ese host
+(se compara antes de mandarla y Servicios no la manda), también si su foto de
+antes no se puede leer (entonces la primera contraseña sale con el aviso). Lo
+que no se recupera es la retención de una vía que ya había acabado sin salir
+limpia: esa vivía solo en memoria.
 
 ### El panel de agentes de la pestaña
 
@@ -700,8 +790,9 @@ agentes del host del panel enfocado; si ese host no tiene peticiones y otro
 panel visible sí, el de ese (el que dice la barra). La paleta tiene también
 «panel de agentes del host (^] k)», que lleva antes a la Sesión. En una pestaña
 de escritorio remoto, `prefijo k` dice «los escritorios no tienen agentes». Lo
-cierran `Esc`, `q` (fuera de un campo de texto) o `prefijo k` otra vez. Por
-ejemplo, con vía libre y una petición con sudo:
+cierran `Esc`, `q` (fuera de un campo de texto) o `prefijo k` otra vez;
+`prefijo k` lo cierra aunque haya una contraseña a medias o se estén tragando
+las teclas (ver abajo). Por ejemplo, con vía libre y una petición con sudo:
 
 ```text
 ┌ AGENTES · web-01 ────────────────────────────────── libre · quedan 42 min ┐
@@ -742,7 +833,7 @@ ejemplo, con vía libre y una petición con sudo:
 | `↑` `↓` | Elige la fila: una petición (y carga su detalle), una del resumen o una de ÚLTIMO |
 | `PgUp` `PgDn` `Inicio` `Fin` | Desplazan la orden, el diff o el comando de la elegida |
 | `Ctrl+K` | Aprueba la petición elegida, solo si se ha pintado entera: si no, «baja hasta el final (PgDn)». Lo que delibera abre la deliberación MAGI encima del panel |
-| `x` | Rechaza la elegida, con un motivo opcional (`↵` rechaza, `Esc` vuelve) |
+| `x` | Rechaza la elegida, con un motivo opcional (`↵` rechaza, `Esc` vuelve). Mientras se tragan las teclas, no abre el motivo |
 | `⇥` `←` `→` `Espacio` | El campo de la contraseña y «solo esta orden / hasta que acabe la ventana» |
 | `↵` | Sobre una petición, la abre entera; sobre una fila de ÚLTIMO, enseña lo que vio el agente; sobre una ruta del resumen, cierra el panel y abre Archivos en su carpeta |
 | `r` | Sobre un host «sin comprobar» del resumen, lo comprueba otra vez |
@@ -765,6 +856,19 @@ Reglas que sigue el panel, como toda aprobación:
   siguiente sola**: `↵` o `↑` `↓` la cargan. Tras un cierre que no pediste,
   durante 1,5 s las teclas de escribir se tragan, para que la `t` o la `q` que
   tecleabas para otra cosa no terminen la vía libre ni cierren el panel.
+- **Lo que tecleas donde no hay campo de contraseña no es un atajo.** Si la
+  elegida todavía se está cargando, lo que escribes no hace nada (la barra dice
+  «todavía se está cargando la petición»; `Esc` cierra el panel). Si es una
+  petición de sudo sin campo, porque la contraseña ya está en memoria o porque
+  sudo ya la rechazó tres veces, al llegar se tragan las teclas de escribir
+  durante 1,5 s, y cada una que no hace nada lo renueva; la barra dice por qué
+  («la contraseña de sudo está en memoria: no hace falta escribirla (Ctrl+K
+  aprueba)» o «sudo ya rechazó la contraseña 3 veces: no se puede aprobar ni
+  hace falta escribirla»). Lo mismo si tecleaste mientras cargaba y lo que llega
+  no tiene dónde escribirlo. Así, una contraseña tecleada de corrido no cae en
+  `q` (que cerraría el panel y mandaría el resto al terminal), `t` o `m`, ni en
+  `x`, que abriría el motivo del rechazo con el resto de la contraseña, y ese
+  motivo llega al agente. `Esc` y `prefijo k` siguen cerrando.
 - **Es la misma cola que la vista Agentes**: lo resuelto en un sitio desaparece
   del otro, y el segundo ve «ya resuelta». Mientras la resolución está en vuelo,
   el panel no se cierra («esperando la respuesta del servidor…»).
@@ -852,7 +956,11 @@ igualmente el permiso de sudo del host). Si no, el diálogo pide la contraseña
 prueba en el host antes de ejecutar nada y, si sudo la rechaza, la petición
 sigue pendiente y el diálogo la vuelve a pedir («contraseña rechazada (intento
 1 de 3)»): tres intentos por petición, también si cierras y vuelves a abrir el
-diálogo. Cada intento fallido cuenta para el bloqueo de cuentas del host
+diálogo. El servidor lleva la misma cuenta, para todas las ventanas: tras tres
+contraseñas rechazadas no manda ninguna más para esa petición, aunque la
+apruebes desde otra ventana o tras cerrar y volver a abrir MAGI («sudo ya
+rechazó 3 contraseñas para esta petición: MAGI no manda ninguna más…»), y solo
+queda rechazarla. Cada intento fallido cuenta para el bloqueo de cuentas del host
 (`faillock`). Si la petición delibera, `↵` en el campo abre la deliberación. La
 contraseña se guarda solo en memoria, como en Servicios (`[servicios]
 sudo_memoria_min`, 5 min por defecto; se olvida si el host la rechaza), y nunca
@@ -877,8 +985,8 @@ el script la lee, y otra entre el `fork` y el `exec` del lector de sudo, en las
 que otro proceso de tu mismo usuario en el host podría mirar; y un
 administrador (root) del host siempre puede ver lo que sudo recibe. Con
 `NOPASSWD` no hace falta contraseña, y entonces no viaja ninguna. Con vía libre,
-por eso MAGI mira antes el arranque y los procesos vivos (ver [sudo con vía
-libre](#sudo-con-vía-libre)).
+por eso MAGI mira antes el arranque, lo programado y los procesos vivos (ver
+[sudo con vía libre](#sudo-con-vía-libre)).
 
 **Si la petición deja de estar pendiente con el diálogo abierto.** Si el agente
 la cancela, caduca, la cortan o la aprueba otra ventana (o se cae el servidor o
@@ -892,6 +1000,17 @@ cierran solos y, tras ese cierre que no pediste, durante 1,5 s las letras, `↵`
 `Esc`, `⌫`, `Del`, `⇥` y el pegado no llegan a los atajos de la vista Agentes
 (cada pulsación tragada renueva el plazo, con tope de 10 s desde el cierre; las
 flechas, las teclas de función y las combinaciones con `Ctrl` pasan).
+
+**Sin campo donde escribir la contraseña.** Si una petición de sudo llega sin
+campo de contraseña, porque ya está en memoria o porque sudo ya la rechazó tres
+veces, lo que teclees no llega a los atajos ni al motivo del rechazo: al llegar
+se tragan las teclas de escribir durante 1,5 s, cada una que no hace nada lo
+renueva y la barra dice por qué («la contraseña de sudo está en memoria: no hace
+falta escribirla (Ctrl+K aprueba)»). Mientras, `x` no abre el motivo (el resto de
+la contraseña acabaría en él, y el motivo llega al agente); `Esc` sigue
+cerrando. Lo mismo si tecleas mientras la petición se carga («todavía se está
+cargando la petición») y lo que llega no tiene dónde escribirlo. En el panel de
+la pestaña funciona igual (ver [Las teclas del panel](#las-teclas-del-panel)).
 
 **Sin ventanas abiertas.** Si no hay ninguna ventana de MAGI conectada, el
 servidor lanza un **aviso del escritorio** con solo el agente y el host:
@@ -1285,12 +1404,14 @@ usuario ALL=(root) NOPASSWD: MAGI_ESCRITURA
 ```
 
 Con `NOPASSWD` no hace falta contraseña; sin él, MAGI la pide al aprobar. Dale a
-ese alias solo a quien lo necesite: son órdenes muy potentes. Con un `NOPASSWD`
-que deje correr cualquier orden (`sudo -n true` vale), la vía libre de ese host
-sale en rojo al preparar (ver [Preparar y abrir](#preparar-y-abrir)); uno
-acotado como este no, pero lo que una orden libre deje en el arranque del shell
-podría usarlo sin contraseña (ver
-[Seguridad](seguridad.md#qué-protege-la-vía-libre-y-qué-no)).
+ese alias solo a quien lo necesite: son órdenes muy potentes. Un `NOPASSWD`,
+también uno acotado como este, pone en rojo la vía libre de ese host al
+preparar (ver [Preparar y abrir](#preparar-y-abrir)): lo que una orden libre
+deje en el arranque del shell podría usar esas órdenes sin contraseña y
+escribir como root (ver
+[Seguridad](seguridad.md#qué-protege-la-vía-libre-y-qué-no)). Si el host va a
+tener vía libre, quita el `NOPASSWD` y deja que MAGI pida la contraseña al
+aprobar.
 
 El REGISTRO de una escritura hecha lleva la ruta, los bytes y el SHA-256 del
 contenido nuevo. Si la petición se corta (`X`, el cierre de la conexión del
@@ -2039,16 +2160,22 @@ interno, la petición termina `fallida` con `fallo_remoto` (REGISTRO anota
   Si es solo un host: ¿lleva `sin-agentes`?, ¿lo cubre algún destino?, ¿es un
   host `ssh`? El mensaje es el mismo en los tres casos a propósito.
 - **El agente pide aprobación con la vía libre abierta.** Es sudo (pide permiso
-  una vez por host), o el host está **suspendido** (salió en rojo al preparar o
-  entró después: `a` lo acepta) o tiene verificaciones previas (ahí la vía libre
-  no entra). La barra y el panel del host lo dicen.
+  una vez por host), o el host está **suspendido** (salió en rojo al preparar,
+  entró después o perdió el bloqueo: `a` lo acepta) o tiene verificaciones
+  previas (ahí la vía libre no entra). La barra y el panel del host lo dicen.
 - **Una orden libre falla con «no new privileges».** Es el bloqueo de sudo: con
   vía libre, sudo va solo por `ejecutar` con `sudo` y `argv`. Otros programas con
   setuid (`crontab` en Debian, `passwd`, `ping` antiguo) fallan por lo mismo.
 - **La contraseña de sudo no sale y la petición vuelve a pendiente.** El
-  arranque del host cambió, no hay foto de antes o hay procesos de la vía libre
-  vivos que no has visto: el diálogo lo enseña al final, en rojo. Míralo entero
-  y decide; si no los reconoces, recházala.
+  arranque del host o lo programado cambió, no hay foto de antes o hay procesos
+  de la vía libre vivos que no has visto (también de una vía anterior en ese
+  host que no acabó limpia): el diálogo lo enseña al final, en rojo. Míralo
+  entero y decide; si no los reconoces, recházala.
+- **La vista Servicios no manda la contraseña de sudo a un host.** Una vía libre
+  hizo algo en él y sigue abierta, suspendida o cerrándose, o acabó sin salir
+  limpia: la contraseña solo sale por una aprobación de agentes, que antes
+  compara el arranque. Mira el resumen FIN DE LA VÍA LIBRE de ese host y [sudo
+  con vía libre](#sudo-con-vía-libre).
 - **`huella_pendiente`, `frase_pendiente` o `sin_credenciales`.** La puerta nunca
   abre diálogos: conéctate una vez al host desde MAGI y acepta la huella (queda
   guardada); carga la clave del host en tu agente SSH; o, con contraseña, usa MCP:

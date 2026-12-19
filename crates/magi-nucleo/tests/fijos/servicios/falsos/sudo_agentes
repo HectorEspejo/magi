@@ -24,6 +24,12 @@
 #   timestamp_timeout=0) nunca queda ninguna, y con $ESTADO/credencial_global
 #   (un timestamp_type=global ya autenticado) siempre hay una. Con -n, si hace
 #   falta contraseña, falla con «a password is required» y sin leer nada.
+# - «-l» (sudo -l; vía libre, revisión de cierre de la 18b, L1): como el de
+#   verdad con «listpw=any», lista sin contraseña si alguna regla es NOPASSWD
+#   (algo en $ESTADO/nopasswd) o si hay una credencial vigente; con sin_clave,
+#   siempre. Si no, con -n, «a password is required». Con
+#   $ESTADO/sudo_lista_cuelga, se queda colgado (el plazo de preparar_libre).
+#   Lista con «User … may run the following commands».
 # - llamadas: una línea por llamada; sudo_args, «LLAMADA LC_ALL=…» y un
 #   «ARG …» por argumento; sudo_entorno, el entorno de cada llamada.
 # - install_espera (segundos) y install_falla/mv_falla: para provocar la
@@ -57,12 +63,14 @@ clave=$(cat "$ESTADO/sudo_clave" 2>/dev/null || echo secreta)
 leer=no
 validar=no
 sin_pedir=no
+listar=no
 while [ "$#" -gt 0 ]; do
   case $1 in
     -n) sin_pedir=si; shift ;;
     -S) leer=si; shift ;;
     -p) shift; [ "$#" -gt 0 ] && shift ;;
     -v) validar=si; shift ;;
+    -l) listar=si; shift ;;
     --) shift; break ;;
     -*) shift ;;
     *) break ;;
@@ -84,6 +92,11 @@ if [ "$modo" = con_clave ]; then
   fi
   [ -f "$ESTADO/cred_$PPID" ] && hace_falta=no
   [ -f "$ESTADO/credencial_global" ] && hace_falta=no
+  # listpw=any: con una regla NOPASSWD, listar no pide contraseña.
+  [ "$listar" = si ] && [ -s "$ESTADO/nopasswd" ] && hace_falta=no
+fi
+if [ "$listar" = si ] && [ -f "$ESTADO/sudo_lista_cuelga" ]; then
+  exec sleep 60
 fi
 if [ "$hace_falta" = si ]; then
   if [ "$sin_pedir" = si ] || [ "$leer" = no ]; then
@@ -108,6 +121,10 @@ if [ "$hace_falta" = si ]; then
   [ -f "$ESTADO/sudo_sin_cache" ] || : > "$ESTADO/cred_$PPID"
 fi
 if [ "$validar" = si ]; then
+  exit 0
+fi
+if [ "$listar" = si ]; then
+  echo "User usuario may run the following commands on this host:"
   exit 0
 fi
 if [ "$1" = sha256sum ]; then

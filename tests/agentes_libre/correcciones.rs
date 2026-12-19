@@ -189,8 +189,10 @@ async fn lo_pedido_antes_de_abrir_la_via_compara_el_arranque_al_aprobarlo() {
 /// corriendo (el cierre la espera), aprobar la petición con sudo no manda la
 /// contraseña: espera al cerrojo de sudo del host, que tiene lo que corre, y
 /// sigue pendiente con «espera a que acabe lo que corre por la vía libre». Ya
-/// con el resumen, se aprueba como en la F18 con el modo que queda (REGISTRO
-/// dice «modo con_aprobacion», no «libre»).
+/// con el resumen, se aprueba con el modo que queda (REGISTRO dice «modo
+/// con_aprobacion», no «libre»); como el cierre no salió limpio (cambió el
+/// `.bashrc`), la contraseña sigue retenida tras el resumen (revisión de
+/// cierre, L2): primero el aviso y, con él a la vista, corre.
 #[tokio::test]
 async fn con_la_via_cerrandose_la_contrasena_espera_a_lo_que_corre() {
     let prueba = "con_la_via_cerrandose_la_contrasena_espera_a_lo_que_corre";
@@ -288,13 +290,34 @@ async fn con_la_via_cerrandose_la_contrasena_espera_a_lo_que_corre() {
         "{resumen:#?}"
     );
 
-    // Ya sin vía (y con su resumen), como en la F18 con el modo que queda.
+    // Ya sin vía (y con su resumen), con el modo que queda; el cierre no salió
+    // limpio, así que antes el aviso (L2) y, con él a la vista, corre.
     let resolucion = aprobar_con_plazo(
         &mut banco,
         peticion,
         Some(&clave),
         false,
         None,
+        Duration::from_secs(40),
+    )
+    .await;
+    assert_eq!(
+        resolucion.estado,
+        EstadoPeticion::Pendiente,
+        "{resolucion:?}"
+    );
+    assert_eq!(banco.autenticaciones(), autenticadas_antes);
+    let aviso = banco
+        .peticion_cuando(peticion, |fila| fila.aviso_arranque.is_some())
+        .await
+        .aviso_arranque
+        .expect("aviso del arranque");
+    let resolucion = aprobar_con_plazo(
+        &mut banco,
+        peticion,
+        Some(&clave),
+        false,
+        Some(aviso.n),
         Duration::from_secs(40),
     )
     .await;

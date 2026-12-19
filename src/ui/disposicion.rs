@@ -736,6 +736,18 @@ pub struct VentanaLista {
     pub total: usize,
 }
 
+/// Lo que el panel de agentes de la pestaña pintó de un resumen FIN DE LA VÍA
+/// LIBRE de su host en un pintado (Fase 18b): el resumen (su modo y su hora de
+/// armado) y las filas de ese host que se vieron, por su posición entre las
+/// del host. El panel las junta entre pintados y, al cerrarse, solo da por
+/// visto el resumen con todas sus filas pintadas.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FinPintado {
+    pub modo_id: i64,
+    pub generado: i64,
+    pub filas: Vec<usize>,
+}
+
 /// Disposición del último pintado. La crea `ui::dibujar` en cada pintado y el
 /// bucle la guarda; las teclas de página la leen.
 #[derive(Debug, Clone, Default)]
@@ -760,6 +772,9 @@ pub struct Disposicion {
     pub modo_area: Option<Rect>,
     /// Filas que caben en el modo historial en el último pintado (Fase 15).
     pub historial_alto: Option<usize>,
+    /// Lo que el panel de agentes de la pestaña pintó de los resúmenes FIN de
+    /// su host en el último pintado (Fase 18b).
+    pub fin_pintado: Vec<FinPintado>,
 }
 
 impl Disposicion {
@@ -776,6 +791,7 @@ impl Disposicion {
             panes: Vec::new(),
             modo_area: None,
             historial_alto: None,
+            fin_pintado: Vec::new(),
         }
     }
 

@@ -662,7 +662,7 @@ async fn la_linea_de_ordenes_del_host_lleva_solo_el_arranque_y_los_argumentos() 
         magi::servidor::puerta_exec::RUTA_SISTEMA
     );
     assert!(
-        linea.starts_with(&format!("PATH='{ruta}':\"$PATH\" sh -c ")),
+        linea.starts_with(&format!("PATH='{ruta}':\"$PATH\" command sh -c ")),
         "{linea}"
     );
     assert!(linea.contains("magi-agentes ejecutar"), "{linea}");

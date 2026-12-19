@@ -21,8 +21,14 @@
 //! ayuda y la paleta; y la deliberación MAGI que sale del panel y el panel que
 //! vuelve.
 //!
-//! Una prueba va con `#[ignore]` a propósito: documenta un fallo pendiente (la
-//! guarda tras `↵` en la elegida obsoleta) y se activa al corregirlo.
+//!
+//! Desde la revisión de cierre de la 18b, también lo tecleado donde la elegida
+//! no tiene campo: mientras carga y con la contraseña de sudo en memoria, la
+//! contraseña tecleada de corrido no cae en los atajos (`q`, `t`, `m`…) ni en
+//! `x`, cuyo motivo llegaría al agente (C-1 y C-2); y que cerrar el panel solo
+//! da por visto el resumen FIN que se pintó entero (C-3). La guarda tras `↵` en
+//! la elegida obsoleta, que una prueba documentaba como fallo pendiente, ya
+//! está corregida y su prueba es de regresión (C-4).
 
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -42,6 +48,7 @@ use magi::almacen::agentes::{DestinoModo, ModoAgente, ModoDado};
 use magi::app::agentes::dialogos::DialogoAgentes;
 use magi::app::agentes_aprobacion::{DialogoAprobacion, FaseAprobacion};
 use magi::app::agentes_panel::{ClaveFila, PanelAgentes};
+use magi::app::servicios::MemoriaSudo;
 use magi::app::{App, Dialogo, Evento};
 use magi::config::{Config, Rutas};
 use magi::escritorio::{EstadoEscritorio, InfoEscritorio, TipoHost};
@@ -54,6 +61,7 @@ use magi::servidor::puerta_libre::{self, FuenteProcesos, SudoPreparado};
 use magi::tema::Tema;
 use magi::ui::Vista;
 use magi_nucleo::deliberacion::DatosVerificaciones;
+use zeroize::Zeroizing;
 
 // ---------------------------------------------------------------- arnés
 
@@ -1120,14 +1128,14 @@ fn con_la_contrasena_a_medias_queda_ya_no_pendiente_y_tras_esc_nada_llega_al_ter
     assert_eq!(al_remoto(&prueba.drenar()).1, b"w");
 }
 
-/// Fallo pendiente (informe de la pista T1 del Sprint 3): con la contraseña a
-/// medias y la petición cancelada, quien sigue tecleando el resto de la
-/// contraseña y pulsa `↵` suelta la elegida obsoleta (`Siguiente::Cerrar`) sin
-/// armar la guarda, y lo que teclee después cae en los atajos del panel: `t`
-/// termina la vía libre, `q` lo cierra y lo de detrás va al terminal. El diseño
-/// (§1) arma la guarda en todo `Cerrar` de un sitio de panel que no pidió la
-/// persona. El `#[ignore]` se quita al corregirlo en `tecla_a_la_elegida`
-/// (`src/app/agentes_panel.rs`).
+/// Regresión (pista T1 del Sprint 3 y C-4 de la revisión de cierre): con la
+/// contraseña a medias y la petición cancelada, quien sigue tecleando el resto
+/// de la contraseña y pulsa `↵` suelta la elegida obsoleta
+/// (`Siguiente::Cerrar`), y ese cierre no lo pidió la persona: el panel arma
+/// su guarda (`tecla_a_la_elegida`, como en todo `Cerrar` de un sitio de panel
+/// que no sea `Esc`). Sin ella, lo que se teclea después caía en los atajos del
+/// panel: `t` terminaba la vía libre, `q` lo cerraba y lo de detrás iba al
+/// terminal.
 #[test]
 fn tras_intro_en_la_elegida_obsoleta_la_guarda_se_traga_lo_que_sigue() {
     let mut prueba = Prueba::nueva(80, 24);
@@ -1187,6 +1195,215 @@ fn con_el_motivo_a_medias_queda_ya_no_pendiente_y_no_rechaza() {
     let enviados = prueba.drenar();
     assert_eq!(al_remoto(&enviados).0, 0);
     assert!(resoluciones(&enviados).is_empty());
+}
+
+// ------------------------- lo tecleado sin campo (revisión de cierre, C-1 y C-2)
+
+/// La contraseña de sudo de un host, en la memoria de Servicios (como tras
+/// aprobar otra petición con ella).
+fn en_memoria(prueba: &mut Prueba, host_id: i64) {
+    prueba.app.servicios.memoria_sudo.insert(
+        host_id,
+        MemoriaSudo {
+            contrasena: Zeroizing::new(clave_de_prueba()),
+            ultimo_uso: Instant::now(),
+        },
+    );
+}
+
+/// C-1: con la elegida cargando (el detalle aún no ha llegado), quien viene de
+/// la barra («pide sudo») teclea su contraseña de corrido: nada cae en los
+/// atajos (la `q` no cierra el panel ni manda lo de detrás al terminal, la `t`
+/// no termina la vía libre) y, si lo que llega no tiene campo donde
+/// escribirlo, la guarda se arma y se traga lo que sigue.
+#[test]
+fn mientras_carga_lo_tecleado_no_cae_en_los_atajos_ni_en_el_terminal() {
+    let mut prueba = Prueba::nueva(80, 24);
+    let web = prueba.web;
+    let libre = prueba.dar(ModoAgente::Libre, &[DestinoModo::Host(web)], 60);
+    prueba.en_sesion(&[(1, web, "web-01")]);
+    let detalle = orden(agente(40), web, "uptime", NecesidadSudo::No);
+    prueba.peticiones(vec![pendiente(&detalle)]);
+    prueba.prefijo(KeyCode::Char('k'));
+    assert_eq!(prueba.fase(), Some(FaseAprobacion::Cargando));
+    prueba.escribir("qwerty");
+    prueba.tecla(KeyCode::Tab);
+    prueba.tecla(KeyCode::Enter);
+    prueba.pegar("rm -rf /tmp/x\n");
+    assert!(
+        prueba.panel_arriba(),
+        "la q no lo cierra: {}",
+        prueba.texto()
+    );
+    assert_eq!(prueba.fase(), Some(FaseAprobacion::Cargando));
+    assert!(
+        prueba.mensaje().contains("se está cargando"),
+        "{}",
+        prueba.mensaje()
+    );
+    let enviados = prueba.drenar();
+    assert_eq!(al_remoto(&enviados).0, 0, "{enviados:?}");
+    assert_eq!(
+        modos_cambiados(&enviados),
+        0,
+        "la t no termina la vía libre"
+    );
+    assert!(!prueba.modo(libre).esta_quitado());
+    // Llega una petición sin contraseña: lo tecleado no tenía dónde ir, así
+    // que la guarda se arma y lo que sigue tampoco son atajos.
+    let peticion_id = detalle_pedido(&enviados, agente(40)).expect("pidió el detalle");
+    prueba.servidor(MensajeServidor::DetallePeticion {
+        peticion_id,
+        detalle: Some(detalle),
+    });
+    assert_eq!(prueba.fase(), Some(FaseAprobacion::Revisando));
+    prueba.alargar_guarda();
+    prueba.escribir("tqmx");
+    prueba.tecla(KeyCode::Enter);
+    assert!(prueba.panel_arriba());
+    assert_eq!(
+        prueba.fase(),
+        Some(FaseAprobacion::Revisando),
+        "la x no abre el motivo"
+    );
+    let enviados = prueba.drenar();
+    assert_eq!(al_remoto(&enviados).0, 0, "{enviados:?}");
+    assert_eq!(modos_cambiados(&enviados), 0);
+    assert!(resoluciones(&enviados).is_empty());
+    assert!(!prueba.modo(libre).esta_quitado());
+}
+
+/// C-1: mientras carga, `Esc` sí cierra el panel (y no llega al terminal); lo
+/// que se teclea después va al host, como siempre.
+#[test]
+fn mientras_carga_esc_cierra_el_panel() {
+    let mut prueba = Prueba::nueva(80, 24);
+    let web = prueba.web;
+    prueba.en_sesion(&[(1, web, "web-01")]);
+    let detalle = orden(agente(43), web, "uptime", NecesidadSudo::ConClave);
+    prueba.peticiones(vec![pendiente(&detalle)]);
+    prueba.prefijo(KeyCode::Char('k'));
+    assert_eq!(prueba.fase(), Some(FaseAprobacion::Cargando));
+    prueba.tecla(KeyCode::Esc);
+    assert!(prueba.app.panel_agentes().is_none());
+    assert_eq!(al_remoto(&prueba.drenar()).0, 0);
+    prueba.tecla(KeyCode::Char('w'));
+    assert_eq!(al_remoto(&prueba.drenar()).1, b"w");
+}
+
+/// C-1: con la contraseña de sudo en la memoria de Servicios, la elegida no
+/// tiene campo. Quien teclea su contraseña de corrido al abrir el panel no ve
+/// las letras convertidas en atajos: la guarda se arma al llegar el detalle y
+/// se renueva con cada una (la `q` no cierra, la `t` no termina la vía libre,
+/// la `m` y la `a` no abren nada, la `x` no abre el motivo). La barra dice que
+/// no hace falta escribirla, y `Esc` (y `^] k`) sí cierran.
+#[test]
+fn con_la_contrasena_en_memoria_lo_tecleado_de_corrido_no_cae_en_los_atajos() {
+    let mut prueba = Prueba::nueva(80, 24);
+    let web = prueba.web;
+    let libre = prueba.dar(ModoAgente::Libre, &[DestinoModo::Host(web)], 60);
+    prueba.en_sesion(&[(1, web, "web-01")]);
+    en_memoria(&mut prueba, web);
+    let detalle = con_via_libre(orden(
+        agente(41),
+        web,
+        "sudo -- apt install -y fail2ban",
+        NecesidadSudo::ConClave,
+    ));
+    prueba.peticiones(vec![pendiente(&detalle)]);
+    prueba.abrir_con(detalle.clone());
+    let elegida = prueba.elegida().expect("elegida");
+    assert!(elegida.sudo.en_memoria && !elegida.sudo.campo_visible());
+    assert!(
+        prueba.panel().guarda.hasta.is_some(),
+        "la guarda se arma al llegar el detalle"
+    );
+    prueba.alargar_guarda();
+    prueba.escribir("pqrstmax");
+    prueba.tecla(KeyCode::Enter);
+    prueba.pegar("resto\n");
+    assert!(
+        prueba.panel_arriba(),
+        "la q no lo cierra: {}",
+        prueba.texto()
+    );
+    assert_eq!(
+        prueba.fase(),
+        Some(FaseAprobacion::Revisando),
+        "la x no abre el motivo"
+    );
+    assert!(
+        prueba.mensaje().contains("no hace falta escribirla"),
+        "{}",
+        prueba.mensaje()
+    );
+    let enviados = prueba.drenar();
+    assert_eq!(al_remoto(&enviados).0, 0, "{enviados:?}");
+    assert_eq!(
+        modos_cambiados(&enviados),
+        0,
+        "la t no termina la vía libre"
+    );
+    assert!(resoluciones(&enviados).is_empty());
+    assert!(!prueba.modo(libre).esta_quitado());
+    // `Esc` sí cierra (con la petición de sudo a la vista) y nada llega al
+    // terminal; lo de después, sí.
+    prueba.tecla(KeyCode::Esc);
+    assert!(prueba.app.panel_agentes().is_none());
+    assert_eq!(al_remoto(&prueba.drenar()).0, 0);
+    prueba.tecla(KeyCode::Char('w'));
+    assert_eq!(al_remoto(&prueba.drenar()).1, b"w");
+    // `^] k` también cierra con la guarda armada.
+    prueba.abrir_con(detalle);
+    prueba.alargar_guarda();
+    prueba.prefijo(KeyCode::Char('k'));
+    assert!(prueba.app.panel_agentes().is_none());
+    assert_eq!(al_remoto(&prueba.drenar()).0, 0);
+}
+
+/// C-2: con la contraseña en memoria, «Hx9Gk2!w» y `↵` tecleados por costumbre
+/// no mandan nada: la `x` no abre el motivo (el resto de la contraseña iría
+/// como motivo del rechazo, que llega al agente). Si la guarda ya venció, la
+/// primera letra que no hace nada la vuelve a armar antes de la `x`. Vencida y
+/// sin teclear, `x` abre el motivo y `↵` rechaza, como siempre.
+#[test]
+fn con_la_contrasena_en_memoria_una_x_tecleada_no_manda_el_resto_como_motivo() {
+    let mut prueba = Prueba::nueva(80, 24);
+    let web = prueba.web;
+    prueba.en_sesion(&[(1, web, "web-01")]);
+    en_memoria(&mut prueba, web);
+    let detalle = orden(agente(42), web, "sudo -- id", NecesidadSudo::ConClave);
+    prueba.peticiones(vec![pendiente(&detalle)]);
+    prueba.abrir_con(detalle);
+    prueba.alargar_guarda();
+    prueba.escribir("Hx9Gk2!w");
+    prueba.tecla(KeyCode::Enter);
+    assert_eq!(prueba.fase(), Some(FaseAprobacion::Revisando));
+    let enviados = prueba.drenar();
+    assert!(resoluciones(&enviados).is_empty(), "{:?}", enviados);
+    assert!(!format!("{enviados:?}").contains("9Gk2"));
+    // Con la guarda ya vencida al empezar: la `H` no hace nada y la arma.
+    prueba.vencer_guarda();
+    prueba.tecla(KeyCode::Char('H'));
+    assert!(
+        prueba.panel().guarda.hasta.is_some(),
+        "la H vuelve a armarla"
+    );
+    prueba.alargar_guarda();
+    prueba.escribir("x9Gk2!w");
+    prueba.tecla(KeyCode::Enter);
+    assert_eq!(prueba.fase(), Some(FaseAprobacion::Revisando));
+    assert!(resoluciones(&prueba.drenar()).is_empty());
+    // Vencida y sin teclear, `x` abre el motivo.
+    prueba.vencer_guarda();
+    prueba.tecla(KeyCode::Char('x'));
+    assert_eq!(prueba.fase(), Some(FaseAprobacion::Motivo));
+    prueba.tecla(KeyCode::Enter);
+    let resueltas = resoluciones(&prueba.drenar());
+    assert_eq!(resueltas.len(), 1);
+    assert_eq!(resueltas[0].decision, DecisionAgente::Rechazar);
+    assert_eq!(resueltas[0].motivo, None);
+    assert_eq!(al_remoto(&prueba.drenar()).0, 0);
 }
 
 // ------------------------------------------------- entera, Ctrl+K y sudo
@@ -2185,6 +2402,113 @@ fn con_hosts_sin_ver_el_resumen_sigue_y_sale_fuera_de_la_sesion() {
         ),
         "{}",
         prueba.texto()
+    );
+}
+
+/// C-3 de la revisión de cierre: cerrar el panel solo da por visto el resumen
+/// FIN que se pintó entero. A 50×16 (estrecho: un bloque cada vez), con una
+/// petición y un FIN del host, el panel abre en la petición y el FIN no se ve:
+/// `Esc` no lo olvida y la barra lo sigue diciendo. Bajando al FIN se pinta
+/// entero, y entonces sí. Y un `ResumenLibre` que llega con el panel abierto y
+/// se cierra antes de pintarlo sigue esperando.
+#[test]
+fn cerrar_el_panel_solo_da_por_visto_el_fin_que_se_pinto_entero() {
+    let mut prueba = Prueba::nueva(50, 16);
+    let web = prueba.web;
+    prueba.en_sesion(&[(1, web, "web-01")]);
+    prueba.servidor(MensajeServidor::ResumenLibre(resumen(
+        7,
+        vec![host_del_resumen(
+            web,
+            "web-01",
+            "/etc/nginx/conf.d/app.conf",
+        )],
+    )));
+    let detalle = orden(agente(44), web, "uptime", NecesidadSudo::No);
+    prueba.peticiones(vec![pendiente(&detalle)]);
+    prueba.abrir_con(detalle.clone());
+    let texto = prueba.texto();
+    assert!(
+        !texto.contains("FIN DE LA VÍA LIBRE"),
+        "en estrecho se ve el bloque de la petición: {texto}"
+    );
+    prueba.tecla(KeyCode::Esc);
+    assert!(prueba.app.panel_agentes().is_none());
+    assert_eq!(
+        prueba.app.agentes.resumenes.pendientes.len(),
+        1,
+        "no se vio: sigue esperando"
+    );
+    assert!(prueba.app.agentes.resumenes.pendientes[0]
+        .vistos_en_panel
+        .is_empty());
+    // Bajando al FIN se pinta entero: ahora sí cuenta como visto.
+    prueba.abrir_con(detalle);
+    prueba.tecla(KeyCode::Down);
+    let texto = prueba.texto();
+    assert!(texto.contains("FIN DE LA VÍA LIBRE"), "{texto}");
+    assert!(texto.contains("~/.bashrc"), "{texto}");
+    prueba.tecla(KeyCode::Esc);
+    assert!(prueba.app.panel_agentes().is_none());
+    assert!(
+        prueba.app.agentes.resumenes.pendientes.is_empty(),
+        "visto entero en el panel, se olvida"
+    );
+    // Uno que llega con el panel abierto y se cierra en el mismo paso, sin
+    // pintarlo, sigue esperando.
+    prueba.prefijo(KeyCode::Char('k'));
+    assert!(prueba.panel_arriba());
+    prueba
+        .app
+        .procesar(Evento::Servidor(MensajeServidor::ResumenLibre(resumen(
+            8,
+            vec![host_del_resumen(web, "web-01", "/etc/hosts")],
+        ))));
+    prueba.app.procesar(Evento::Tecla(KeyEvent::new(
+        KeyCode::Esc,
+        KeyModifiers::NONE,
+    )));
+    prueba.paso();
+    assert!(prueba.app.panel_agentes().is_none());
+    assert_eq!(prueba.app.agentes.resumenes.pendientes.len(), 1);
+    assert_eq!(al_remoto(&prueba.drenar()).0, 0);
+}
+
+/// C-3, en ancho: con poco alto, el FIN sale con menos filas de las que
+/// tiene; cerrar sin verlas todas no lo olvida. Bajando por él (el cursor
+/// recorre sus filas) se ven todas, aunque nunca a la vez, y entonces sí.
+#[test]
+fn un_fin_que_no_cabe_entero_cuenta_como_visto_al_recorrerlo() {
+    let mut prueba = Prueba::nueva(80, 16);
+    let web = prueba.web;
+    prueba.en_sesion(&[(1, web, "web-01")]);
+    let mut host = host_del_resumen(web, "web-01", "/etc/nginx/conf.d/app.conf");
+    host.rutas_escritas = (0..12)
+        .map(|n| format!("/srv/app/fichero-{n:02}.conf"))
+        .collect();
+    prueba.servidor(MensajeServidor::ResumenLibre(resumen(9, vec![host])));
+    let detalle = orden(agente(45), web, "uptime", NecesidadSudo::No);
+    prueba.peticiones(vec![pendiente(&detalle)]);
+    prueba.abrir_con(detalle.clone());
+    let texto = prueba.texto();
+    assert!(texto.contains("FIN DE LA VÍA LIBRE"), "{texto}");
+    assert!(!texto.contains("fichero-11"), "no cabe entero: {texto}");
+    prueba.tecla(KeyCode::Esc);
+    assert_eq!(
+        prueba.app.agentes.resumenes.pendientes.len(),
+        1,
+        "visto a medias: sigue esperando"
+    );
+    // Recorriéndolo hasta el final, fila a fila.
+    prueba.abrir_con(detalle);
+    for _ in 0..30 {
+        prueba.tecla(KeyCode::Down);
+    }
+    assert!(prueba.texto().contains("fichero-11"), "{}", prueba.texto());
+    prueba.tecla(KeyCode::Esc);
+    assert!(
+        prueba.app.agentes.resumenes.pendientes.is_empty(),
+        "visto entero (bajando), se olvida"
     );
 }
 

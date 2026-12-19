@@ -25,6 +25,11 @@
 # 69 sin permiso; 77 sin privilegios. En «logs»: 0 fin normal (o canal cerrado),
 # 66 no encontrado y 69 sin permiso. La contraseña de sudo nunca aparece en la
 # línea de órdenes, en la salida ni en ningún registro.
+# Lo primero (18b, R2): sin traza y sin las funciones que bash importó del
+# entorno (un «read» exportado se quedaría la contraseña); ver ARRANQUE_AGENTES.
+set +xv
+# shellcheck disable=SC2046,SC3044
+case ${BASH_VERSION-} in ?*) unset -f compgen; unset -f -- $(compgen -A function 2>/dev/null) ;; esac
 set -u
 LC_ALL=C; export LC_ALL
 

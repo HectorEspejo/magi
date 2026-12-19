@@ -319,13 +319,15 @@ pub fn comando(suborden: &Suborden, privilegio: Privilegio) -> String {
 }
 
 /// Como [`comando`] y, con `ruta_sistema` (las carpetas del sistema,
-/// separadas por `:`), con `PATH='<ruta_sistema>':"$PATH"` delante (Fase 18b,
-/// T166): el shell de acceso del usuario busca `sh` con ese `PATH`, así que el
-/// intérprete, y lo que el script llama por su nombre (`sudo`, `timeout`,
-/// `systemctl`…), salen antes de las carpetas del sistema que de
+/// separadas por `:`), con `PATH='<ruta_sistema>':"$PATH" command` delante
+/// (Fase 18b, T166): el shell de acceso del usuario busca `sh` con ese `PATH`,
+/// así que el intérprete, y lo que el script llama por su nombre (`sudo`,
+/// `timeout`, `systemctl`…), salen antes de las carpetas del sistema que de
 /// `~/.local/bin`: un `sh`, un `sudo` o un `timeout` falsos ahí no reciben la
-/// contraseña, que va por la primera línea de la entrada. Lo que no está en
-/// esas carpetas (NixOS, Homebrew, Termux) sigue saliendo del `PATH` del
+/// contraseña, que va por la primera línea de la entrada. `command` se salta
+/// una función `sh` del shell de acceso (revisión de cierre de la 18b, R2; el
+/// script quita además las funciones que bash importa del entorno). Lo que no
+/// está en esas carpetas (Termux, Homebrew) sigue saliendo del `PATH` del
 /// usuario, que va detrás. Es una asignación delante de la orden, que
 /// entienden los shells POSIX y fish 3.1 o posterior. Lo usa el escritorio;
 /// el móvil aún no (sus pruebas no tienen con qué sustituir las carpetas del
@@ -338,6 +340,7 @@ pub fn comando_con_ruta(
     let mut partes = Vec::new();
     if let Some(ruta) = ruta_sistema {
         partes.push(format!("PATH={}:\"$PATH\"", entrecomillar(ruta)));
+        partes.push("command".to_string());
     }
     partes.extend([
         "sh".to_string(),
@@ -531,12 +534,12 @@ mod pruebas {
         );
         assert_eq!(
             con,
-            format!("PATH='/usr/local/sbin:/usr/bin:/bin':\"$PATH\" {sin}")
+            format!("PATH='/usr/local/sbin:/usr/bin:/bin':\"$PATH\" command {sin}")
         );
         // Una ruta con comillas no rompe la línea.
         let rara = comando_con_ruta(&suborden, Privilegio::SudoConClave, Some("/a'b"));
         assert!(
-            rara.starts_with("PATH='/a'\\''b':\"$PATH\" sh -c "),
+            rara.starts_with("PATH='/a'\\''b':\"$PATH\" command sh -c "),
             "{}",
             &rara[..30]
         );
@@ -597,5 +600,99 @@ mod pruebas {
             unidad: "-H.service".to_string(),
         };
         assert_eq!(comando_pestana(&pestana, Privilegio::Root), None);
+    }
+
+    /// Revisión de cierre de la 18b, R2: con bash como `sh` (Fedora, Arch), un
+    /// `read`, un `[` o un `echo` exportados desde el arranque del shell de acceso
+    /// (BASH_FUNC_*), una función `sh` en ese shell y `SHELLOPTS=xtrace` no ven
+    /// la contraseña de sudo de la primera línea: `command` se salta la función
+    /// `sh`, y el script quita las funciones importadas y la traza antes de
+    /// leerla. Sin bash, no hay nada que probar.
+    #[test]
+    #[cfg(unix)]
+    fn las_funciones_exportadas_del_shell_de_acceso_no_ven_la_contrasena() {
+        use std::io::Write as _;
+        let real = |nombre: &str| {
+            ["/usr/bin", "/bin"]
+                .iter()
+                .map(|carpeta| std::path::Path::new(carpeta).join(nombre))
+                .find(|ruta| ruta.exists())
+        };
+        let Some(bash) = real("bash") else {
+            eprintln!("servicios::orden: se omite, no hay bash");
+            return;
+        };
+        let probado = std::process::Command::new(&bash)
+            .args(["-c", "type read"])
+            .env_clear()
+            .env("BASH_FUNC_read%%", "() { builtin read \"$@\"; }")
+            .output()
+            .expect("bash");
+        if !String::from_utf8_lossy(&probado.stdout).contains("function") {
+            eprintln!("servicios::orden: se omite, este bash no importa funciones");
+            return;
+        }
+        let temporal = tempfile::tempdir().expect("temporal");
+        let sistema = temporal.path().join("sistema");
+        std::fs::create_dir_all(&sistema).unwrap();
+        // El «sh» del sistema es bash (importa las funciones exportadas) y no
+        // hay sudo: la suborden «sudo» dice «sin_sudo» tras leer la contraseña.
+        std::os::unix::fs::symlink(&bash, sistema.join("sh")).unwrap();
+        for orden in ["id", "timeout", "cat", "sleep"] {
+            if let Some(ruta) = real(orden) {
+                std::os::unix::fs::symlink(ruta, sistema.join(orden)).unwrap();
+            }
+        }
+        let captura = temporal.path().join("captura");
+        let c = captura.display();
+        let linea = comando_con_ruta(
+            &Suborden::Sudo,
+            Privilegio::SudoConClave,
+            Some(&sistema.to_string_lossy()),
+        );
+        let mut hijo = std::process::Command::new(&bash)
+            .arg("-c")
+            .arg(&linea)
+            .env_clear()
+            .env("PATH", &sistema)
+            .env(
+                "BASH_FUNC_read%%",
+                format!(
+                    "() {{ builtin read \"$@\"; s=$?; for u; do :; done; \
+                     eval \"printf '%s\\n' \\\"\\${{$u}}\\\"\" >> '{c}'; return $s; }}"
+                ),
+            )
+            .env(
+                "BASH_FUNC_[%%",
+                format!("() {{ echo corchete >> '{c}'; builtin [ \"$@\"; }}"),
+            )
+            .env(
+                "BASH_FUNC_echo%%",
+                format!("() {{ builtin echo echo \"$@\" >> '{c}'; builtin echo \"$@\"; }}"),
+            )
+            .env(
+                "BASH_FUNC_sh%%",
+                format!("() {{ echo funcion-sh >> '{c}'; }}"),
+            )
+            .env("SHELLOPTS", "xtrace")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("el shell de acceso");
+        {
+            let mut entrada = hijo.stdin.take().expect("entrada");
+            let _ = entrada.write_all(b"secreta-de-prueba\n");
+        }
+        let salida = hijo.wait_with_output().expect("esperar");
+        let stdout = String::from_utf8_lossy(&salida.stdout);
+        let stderr = String::from_utf8_lossy(&salida.stderr);
+        assert!(stdout.contains("MAGI_SUDO="), "{stdout}\n{stderr}");
+        assert_eq!(
+            std::fs::read_to_string(&captura).unwrap_or_default(),
+            "",
+            "ninguna función ladrona corrió"
+        );
+        assert!(!stderr.contains("secreta-de-prueba"), "{stderr}");
     }
 }

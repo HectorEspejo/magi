@@ -93,37 +93,51 @@ política completa está en [`docs/publicar.md`](docs/publicar.md).
   vez por host, y nada delibera. Se **prepara** antes (`agentes.sh
   preparar_libre`, sin cambiar nada en el host) y el diálogo enseña cada host
   con su clase: en rojo y sin marcar, los que entran como root, los de un grupo
-  que equivale a root (`docker`, `lxd`, `incus`, `libvirt` o `disk`) y los de
-  sudo sin contraseña, también si se puede bloquear. `Ctrl+K` la abre, con lo
+  que equivale a root (`docker`, `lxd`, `incus`, `libvirt` o `disk`), los de
+  sudo sin contraseña, también si se puede bloquear y también si es solo para
+  algunas órdenes (`sudo -n -l` las lista sin contraseña: «sudo sin contraseña
+  para algunas órdenes»), y los que tienen una carpeta del sistema que tu
+  usuario puede escribir («/usr/local/bin la puede escribir tu usuario: un sudo
+  o un sh dejados ahí recibirían la contraseña»). `Ctrl+K` la abre, con lo
   preparado a la vista. Un host rojo sin marcar, o uno que se prepara tarde y
   sale rojo, queda suspendido (*con aprobación*) hasta que lo aceptas con `a`
-  (ACEPTAR LA VÍA LIBRE); los hosts con verificaciones previas no tienen vía
-  libre. Las órdenes libres corren **sin poder subir privilegios** (`setpriv
-  --no-new-privs` o `python3` con `prctl`): `sudo`, `su`, `pkexec` y `doas`
-  fallan dentro de ellas, también con `NOPASSWD`, y el agente recibe cómo pedir
-  sudo por MAGI; con vía libre, las órdenes de lectura también llevan el
+  (ACEPTAR LA VÍA LIBRE), y también uno que pierde el bloqueo con la vía
+  abierta, que no se reabre solo; los hosts con verificaciones previas no
+  tienen vía libre. Las órdenes libres corren **sin poder subir privilegios**
+  (`setpriv --no-new-privs` o `python3` con `prctl`) y sin `LD_PRELOAD`,
+  `LD_AUDIT`, `LD_LIBRARY_PATH`, `BASH_ENV` ni `ENV`: `sudo`, `su`, `pkexec` y
+  `doas` fallan dentro de ellas, también con `NOPASSWD`, y el agente recibe cómo
+  pedir sudo por MAGI; con vía libre, las órdenes de lectura también llevan el
   bloqueo. Lo que va con sudo por MAGI pide el permiso del host: «solo esta
-  orden» o «hasta que acabe la ventana» (la contraseña, en la memoria del
-  servidor hasta entonces; `s` la olvida). Antes de mandar una contraseña, MAGI
-  compara el arranque del host (accesos, ficheros de arranque del shell, `~/bin`
-  y `~/.local/bin`) con una foto de antes y mira los procesos que empezaron
-  durante la vía libre y siguen vivos: si algo cambió, no la manda y te lo
-  enseña. La barra se pone en rojo (`LIBRE 42m` y «LIBRE · web-01 · claude ·
-  quedan 42 min») y avisa antes de que acabe (`[agentes] aviso_libre_min`, 5
-  min). Al acabar (caduca, la quitas, `X`, o el host deja de estar cubierto),
-  lo que corre termina en su plazo (con `X`, no), y MAGI toma una **foto de
-  después** de lo que puede durar (accesos, arranque del shell, `crontab -l`,
-  `atq`, servicios del usuario, lo legible del sistema y, con sudo, sudoers y lo
-  de root; tipo, tamaño, fecha y SHA-256, nunca el contenido) con los procesos
-  que siguen vivos, y enseña **FIN DE LA VÍA LIBRE** por host, en rojo si algo
-  cambió (`↵` abre la ruta en Archivos y `r` reintenta un host «sin
-  comprobar»). Una vía libre con actividad mantiene vivo el servidor hasta
-  cerrarse y, si el servidor no estaba al acabar, la cierra al arrancar con la
-  foto de antes, que guarda en su carpeta de estado. REGISTRO anota
-  `agente_libre_foto`, `agente_libre_cerrado` y, en cada acción, la aprobación
-  `libre` y sudo `no`, `si` o `si_ventana`; `magi agentes` y `magi agentes
-  cortar` cuentan las vías libres. Lo que protege y lo que no está en
-  [Seguridad](docs/manual/seguridad.md#qué-protege-la-vía-libre-y-qué-no).
+  orden» o «hasta que acabe la ventana» (solo con una contraseña que sudo ya
+  aceptó, que queda en la memoria del servidor hasta entonces; `s` la olvida).
+  Antes de mandar una contraseña, MAGI compara el arranque del host (accesos,
+  ficheros de arranque del shell, `~/bin`, `~/.local/bin` y `~/.bashrc.d`) y lo
+  programado (`crontab -l`, `atq` y las unidades de systemd del usuario) con
+  una foto de antes y mira los procesos que empezaron durante la vía libre y
+  siguen vivos: si algo cambió, no la manda y te lo enseña. Si el cierre de un
+  host no sale limpio (procesos de la vía vivos, cambios o «sin comprobar»),
+  la contraseña sigue retenida para él después del resumen, también en la vista
+  Servicios, hasta que una de esas comparaciones sale limpia o apruebas con el
+  aviso a la vista, y una vía nueva en ese host la hereda; vive en la memoria
+  del servidor, así que un reinicio la pierde. La barra se pone en rojo
+  (`LIBRE 42m` y «LIBRE · web-01 · claude · quedan 42 min») y avisa antes de
+  que acabe (`[agentes] aviso_libre_min`, 5 min). Al acabar (caduca, la quitas,
+  `X`, o el host deja de estar cubierto), lo que corre termina en su plazo (con
+  `X`, no), y MAGI toma una **foto de después** de lo que puede durar (accesos,
+  arranque del shell con `~/.bashrc.d`, `~/.pam_environment` y `conf.d` de fish,
+  el destino de los que son enlaces, `crontab -l`, `atq`, las unidades de
+  systemd del usuario, también las transitorias salvo los `*.scope`, lo legible
+  del sistema y, con sudo, sudoers y lo de root; tipo, tamaño, fecha y SHA-256,
+  nunca el contenido) con los procesos que siguen vivos, y enseña **FIN DE LA
+  VÍA LIBRE** por host, en rojo si algo cambió (`↵` abre la ruta en Archivos y
+  `r` reintenta un host «sin comprobar»). Una vía libre con actividad mantiene
+  vivo el servidor hasta cerrarse y, si el servidor no estaba al acabar, la
+  cierra al arrancar con la foto de antes, que guarda en su carpeta de estado.
+  REGISTRO anota `agente_libre_foto`, `agente_libre_cerrado` y, en cada acción,
+  la aprobación `libre` y sudo `no`, `si` o `si_ventana`; `magi agentes` y
+  `magi agentes cortar` cuentan las vías libres. Lo que protege y lo que no
+  está en [Seguridad](docs/manual/seguridad.md#qué-protege-la-vía-libre-y-qué-no).
 - **El panel de agentes de la pestaña (Fase 18b).** Lo que un agente pide en el
   host de una pestaña se aprueba sin salir del terminal. La barra de la Sesión
   lo dice con el agente, la clase de petición y el host («⚠ claude pide sudo en
@@ -142,7 +156,12 @@ política completa está en [`docs/publicar.md`](docs/publicar.md).
   resumen de una vía libre no se abre solo sobre el terminal. La ayuda, la
   paleta («panel de agentes del host» y «terminar la vía libre») y la barra del
   prefijo (`k agentes`) lo incluyen. En un escritorio remoto, `prefijo k` dice
-  que los escritorios no tienen agentes.
+  que los escritorios no tienen agentes. Si no hay campo donde escribir la
+  contraseña (ya está en memoria, sudo la rechazó tres veces o la petición aún
+  se carga), lo que se teclea se traga un momento, en el panel y en el diálogo
+  de la vista: ni cae en los atajos ni en el motivo del rechazo, que llega al
+  agente; `Esc` y `^] k` siguen cerrando. El resumen de la vía libre cuenta como
+  visto en el panel solo si se pintó entero.
 - **Aprobaciones y vista Agentes (Fase 18).** En *con aprobación*, ejecutar una
   orden (con `sudo` o sin él), escribir un fichero, leer uno sensible, lanzar
   una acción de servicio o un snippet no se hace hasta que lo apruebas en MAGI
@@ -166,8 +185,9 @@ política completa está en [`docs/publicar.md`](docs/publicar.md).
   recortarlo, por el medio) y lo repite en una línea fija sobre las teclas. La
   contraseña de `sudo`, si hace falta, se escribe en el diálogo, viaja dentro de
   la aprobación y el servidor la prueba antes de ejecutar nada (tres intentos
-  por petición); no llega nunca al agente. Sin ventanas de MAGI abiertas, un
-  aviso del escritorio (`notify-send`, `osascript` o el de Termux) dice solo el
+  por petición, que cuenta también el servidor: no manda una cuarta aunque se
+  apruebe desde otra ventana); no llega nunca al agente. Sin ventanas de MAGI
+  abiertas, un aviso del escritorio (`notify-send`, `osascript` o el de Termux) dice solo el
   agente y el host. `X` lo corta todo al momento: quita los modos vigentes
   (también los libres), corta las peticiones pendientes y lo que corre. `magi
   agentes` enseña la clave, los modos vigentes, las vías libres, los agentes
@@ -246,9 +266,16 @@ política completa está en [`docs/publicar.md`](docs/publicar.md).
   agentes) buscan su intérprete y sus órdenes (`sh`, `sudo`, `timeout`,
   `systemctl`…) primero en las carpetas del sistema y después en tu `PATH`: un
   `sh` o un `sudo` falsos en `~/.local/bin` ya no reciben la contraseña de sudo.
-  Va como una asignación delante de la orden, que entienden los shells POSIX y
-  fish 3.1 o posterior: con csh o tcsh como shell de acceso, Servicios y los
-  agentes ya no pueden lanzar sus scripts.
+  Van primero las de la distribución (`/usr/sbin`, `/usr/bin`, `/sbin` y
+  `/bin`), después `/usr/local/sbin` y `/usr/local/bin` y, al final, las de
+  NixOS y Guix (`/run/wrappers/bin`, `/run/current-system/sw/bin`,
+  `/run/setuid-programs` y `/run/current-system/profile/bin`). Va como una
+  asignación delante de la orden, que entienden los shells POSIX y fish 3.1 o
+  posterior: con csh o tcsh como shell de acceso, Servicios y los agentes ya no
+  pueden lanzar sus scripts. La orden es `command sh`, que se salta una función
+  `sh` del shell de acceso, y el script, si su `sh` es bash, quita antes de nada
+  las funciones que importó del entorno: un `read` o un `printf` exportados
+  desde el arranque del shell ya no reciben la contraseña.
 - **`cargo deny`** lleva una excepción documentada para RUSTSEC-2026-0620
   (`curve25519-dalek`, solo afecta al backend AVX-512, que ninguna compilación de
   MAGI activa), con caducidad el 2027-06-05.

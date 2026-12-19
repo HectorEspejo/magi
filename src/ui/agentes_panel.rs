@@ -53,7 +53,8 @@ use crate::ui::agentes_aprobacion::{self, sanear_linea, Incrustado};
 use crate::ui::centrar;
 use crate::ui::dialogos::{atajo, envolver, linea_ascii, medidas};
 use crate::ui::disposicion::{
-    self, Disposicion, Lista, Minimo, VentanaLista, ANCHO_MAX_DIALOGO, MINIMO_PANEL_AGENTES,
+    self, Disposicion, FinPintado, Lista, Minimo, VentanaLista, ANCHO_MAX_DIALOGO,
+    MINIMO_PANEL_AGENTES,
 };
 
 /// Filas de PENDIENTE que se ven como mucho (con sitio).
@@ -103,6 +104,9 @@ pub(crate) struct DatosPanel {
     pub filas: Vec<FilaPanel>,
     /// «caducó · de 13:20 a 14:20» de cada resumen FIN que espera, por modo.
     pub fin_motivo: HashMap<i64, String>,
+    /// La hora de armado de cada resumen FIN que espera, por modo: con el
+    /// modo, identifica el resumen cuyas filas se pintan (`FinPintado`).
+    pub fin_generado: HashMap<i64, i64>,
     /// Los hosts de un resumen FIN que se están comprobando otra vez (`r`):
     /// modo y host.
     pub reintentando: HashSet<(i64, i64)>,
@@ -114,6 +118,7 @@ impl DatosPanel {
     fn de_la_app(app: &App, host_id: i64) -> Self {
         let ahora = Instant::now();
         let mut fin_motivo = HashMap::new();
+        let mut fin_generado = HashMap::new();
         let mut reintentando = HashSet::new();
         for pendiente in &app.agentes.resumenes.pendientes {
             let resumen = &pendiente.vista.resumen;
@@ -124,6 +129,7 @@ impl DatosPanel {
                 resumen.modo_id,
                 fin_libre::motivo_y_horas(resumen, &app.tema),
             );
+            fin_generado.insert(resumen.modo_id, resumen.generado_epoca);
             if pendiente.vista.comprobando_otra_vez(host_id, ahora) {
                 reintentando.insert((resumen.modo_id, host_id));
             }
@@ -132,6 +138,7 @@ impl DatosPanel {
             cabecera: app.cabecera_panel_agentes(host_id),
             filas: app.filas_del_panel(host_id),
             fin_motivo,
+            fin_generado,
             reintentando,
             ahora: chrono::Utc::now().timestamp(),
         }
@@ -1326,13 +1333,40 @@ pub(crate) fn pintar_con(
             &mut y,
         );
         let inicio = ventana(BloquePanel::Fin, &fin, alto.fin, disp);
+        // Lo que se pinta de cada resumen, para que el panel solo lo dé por
+        // visto si llegó a ver todas sus filas.
+        let mut pintadas: Vec<FinPintado> = Vec::new();
         for (indice, fila) in fin.iter().skip(inicio).take(alto.fin) {
+            let antes = y;
             poner(
                 marco,
                 fila_de_fin(fila, *indice == posicion, datos, estrecho, ancho, tema),
                 &mut y,
             );
+            let FilaPanel::Fin {
+                modo_id,
+                indice: del_host,
+                ..
+            } = fila
+            else {
+                continue;
+            };
+            if y > antes {
+                let generado = datos.fin_generado.get(modo_id).copied().unwrap_or(0);
+                match pintadas
+                    .iter_mut()
+                    .find(|otro| otro.modo_id == *modo_id && otro.generado == generado)
+                {
+                    Some(resumen) => resumen.filas.push(*del_host),
+                    None => pintadas.push(FinPintado {
+                        modo_id: *modo_id,
+                        generado,
+                        filas: vec![*del_host],
+                    }),
+                }
+            }
         }
+        disp.fin_pintado = pintadas;
     }
 
     if alto.titulo_ultimo {
@@ -1650,6 +1684,7 @@ mod pruebas {
             },
             filas,
             fin_motivo: HashMap::from([(7, "caducó · de 13:20 a 14:20".to_string())]),
+            fin_generado: HashMap::from([(7, AHORA)]),
             reintentando: HashSet::new(),
             ahora: AHORA,
         };
@@ -2160,5 +2195,76 @@ mod pruebas {
         // En estrecho, solo las teclas si con texto no caben todas.
         let linea = linea_de_teclas(&atajos, 30, true, &tema);
         assert_eq!(linea.to_string(), "^K · x · m · t · Esc");
+    }
+
+    /// C-3 de la revisión de cierre de la 18b: el pintado apunta, por resumen
+    /// (su modo y su hora de armado), las filas de FIN que llegaron a
+    /// pintarse: con sitio, todas; con poco alto, solo las que caben (el panel
+    /// no lo dará por visto); en estrecho, con la petición a la vista,
+    /// ninguna; y con el cursor en FIN, las de su ventana.
+    #[test]
+    fn lo_pintado_del_fin_se_apunta_por_resumen_y_solo_lo_que_cabe() {
+        let (mut datos, mut panel) = completo();
+        for indice in 1..6 {
+            datos.filas.insert(
+                1 + indice,
+                FilaPanel::Fin {
+                    modo_id: 7,
+                    indice,
+                    fila: FilaFin {
+                        host: 0,
+                        fila: Fila::Accion(format!("reinició servicio-{indice}")),
+                    },
+                    host: resumen_de_host(true),
+                },
+            );
+        }
+        let todas = FinPintado {
+            modo_id: 7,
+            generado: AHORA,
+            filas: (0..6).collect(),
+        };
+        // Con sitio, las seis.
+        let (lineas, disp, _) = pintar(120, 60, &Tema::respaldo(), &datos, &panel);
+        assert_eq!(
+            disp.fin_pintado,
+            vec![todas.clone()],
+            "{}",
+            lineas.join("\n")
+        );
+        // A 80×24, con la elegida entera, el FIN sale con menos filas de las
+        // que tiene: se apuntan solo las pintadas.
+        let (lineas, disp, _) = pintar(80, 24, &Tema::respaldo(), &datos, &panel);
+        let todo = lineas.join("\n");
+        assert!(contiene(&lineas, "FIN DE LA VÍA LIBRE"), "{todo}");
+        let [pintado] = disp.fin_pintado.as_slice() else {
+            panic!("un resumen: {:?}\n{todo}", disp.fin_pintado);
+        };
+        assert!(
+            !pintado.filas.is_empty() && pintado.filas.len() < 6,
+            "{pintado:?}\n{todo}"
+        );
+        for indice in 1..6 {
+            assert_eq!(
+                contiene(&lineas, &format!("servicio-{indice}")),
+                pintado.filas.contains(&indice),
+                "fila {indice}: {pintado:?}\n{todo}"
+            );
+        }
+        // A 40×12 (estrecho), con la petición a la vista, ninguna.
+        let (_, disp, _) = pintar(40, 12, &Tema::respaldo(), &datos, &panel);
+        assert!(disp.fin_pintado.is_empty(), "{:?}", disp.fin_pintado);
+        // Con el cursor en FIN (sin elegida), en estrecho se ve su bloque.
+        panel.elegida = None;
+        panel.cursor.id = Some(ClaveFila::Fin {
+            modo_id: 7,
+            indice: 5,
+        });
+        let (lineas, disp, _) = pintar(40, 24, &Tema::respaldo(), &datos, &panel);
+        let todo = lineas.join("\n");
+        let [pintado] = disp.fin_pintado.as_slice() else {
+            panic!("un resumen: {:?}\n{todo}", disp.fin_pintado);
+        };
+        assert!(pintado.filas.contains(&5), "{pintado:?}\n{todo}");
     }
 }

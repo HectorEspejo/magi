@@ -3,9 +3,11 @@
 //!
 //! Cada suborden corre como la manda MAGI: `<shell> -c <arranque> magi-agentes
 //! <suborden> <argumentos>`, con el script entero por la entrada estándar
-//! (`ARRANQUE`; `foto_sudo`, con `ARRANQUE_CON_ENTRADA` y la contraseña solo
-//! tras `MAGI-LISTO`) y su `RUTA_SISTEMA` reescrita
-//! (`script_agentes_con_ruta_sistema`). Ni esa ruta ni el `PATH` de las pruebas
+//! (`ARRANQUE_AGENTES`; `foto_sudo`, con `ARRANQUE_CON_ENTRADA` y la contraseña
+//! solo tras `MAGI-LISTO`) y su `RUTA_SISTEMA` reescrita
+//! (`script_agentes_con_ruta_sistema`), y con su `RAIZ_EJECUCION` en una carpeta
+//! del banco (`con_raiz_ejecucion`: la foto no mira las unidades de systemd de
+//! verdad de quien corre las pruebas). Ni esa ruta ni el `PATH` de las pruebas
 //! llevan las carpetas del sistema: un directorio propio (`minimo`) enlaza solo
 //! las órdenes que hacen falta, sin `sudo`, `su`, `doas` ni `pkexec`, y los
 //! dobles (`sudo`, `id`, `crontab`, `atq`, un `setpriv` o un `python3` rotos…)
@@ -24,9 +26,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use magi::servidor::puerta_exec::{
-    script_agentes_con_ruta_sistema, ARRANQUE_CON_ENTRADA, MARCA_FIN_ORDEN,
+    con_raiz_ejecucion, script_agentes_con_ruta_sistema, ARRANQUE_AGENTES as ARRANQUE,
+    ARRANQUE_CON_ENTRADA, MARCA_FIN_ORDEN, RUTA_SISTEMA,
 };
-use magi_nucleo::terminal::tmux::ARRANQUE;
 use sha2::{Digest as _, Sha256};
 
 /// El SHA-256 de nada.
@@ -36,14 +38,19 @@ const SHA_VACIO: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991
 /// (una prueba colgada falla, no se queda esperando).
 const PLAZO_PRUEBA: Duration = Duration::from_secs(90);
 
-/// Las carpetas del sistema, en el orden de `RUTA_SISTEMA`.
-const CARPETAS_DEL_SISTEMA: [&str; 6] = [
-    "/usr/local/sbin",
-    "/usr/local/bin",
+/// Las carpetas del sistema, en el orden de `RUTA_SISTEMA` (una prueba lo
+/// comprueba).
+const CARPETAS_DEL_SISTEMA: [&str; 10] = [
     "/usr/sbin",
     "/usr/bin",
     "/sbin",
     "/bin",
+    "/usr/local/sbin",
+    "/usr/local/bin",
+    "/run/wrappers/bin",
+    "/run/current-system/sw/bin",
+    "/run/setuid-programs",
+    "/run/current-system/profile/bin",
 ];
 
 /// Las órdenes del sistema que el script (y los dobles) usan: van enlazadas en
@@ -248,7 +255,10 @@ const SUDO_FALSO: &str = r#"#!/bin/sh
 #   read the password») o sudo_rs («interactive authentication is required»).
 # - sudo_nopasswd (con con_clave): las órdenes, separadas por espacios, que van
 #   sin contraseña (una regla NOPASSWD); «-v» la pide siempre (verifypw=all con
-#   otra regla sin NOPASSWD).
+#   otra regla sin NOPASSWD), y «-l» lista sin ella (listpw=any).
+# - sudo_lista: lo que hace «-l» sea cual sea el modo: si (lista, sale con 0),
+#   no (pide contraseña) o cuelga. Sin él, lista sin_clave, y con_clave solo con
+#   algo en sudo_nopasswd; los demás modos, como siempre.
 # - llamadas: una línea por llamada, con sus argumentos.
 # - raiz: si existe, las rutas de root (/etc/sudoers*, /root/…, /var/…,
 #   /usr/lib/cron/…) se buscan bajo ella, y se quita de lo que se escribe.
@@ -259,17 +269,31 @@ clave=$(cat "$ESTADO/sudo_clave" 2>/dev/null) || clave=secreta
 leer=no
 validar=no
 sin_pedir=no
+listar=no
 while [ "$#" -gt 0 ]; do
     case $1 in
         -n) sin_pedir=si; shift ;;
         -S) leer=si; shift ;;
         -p) shift; [ "$#" -gt 0 ] && shift ;;
         -v) validar=si; shift ;;
+        -l) listar=si; shift ;;
         --) shift; break ;;
         -*) shift ;;
         *) break ;;
     esac
 done
+if [ "$listar" = si ]; then
+    lista=$(cat "$ESTADO/sudo_lista" 2>/dev/null) || lista=
+    case $lista in
+        si) echo "User usuario may run the following commands"; exit 0 ;;
+        no) echo "sudo: a password is required" >&2; exit 1 ;;
+        cuelga) exec sleep 60 ;;
+    esac
+    if [ "$modo" = con_clave ] && [ -s "$ESTADO/sudo_nopasswd" ]; then
+        echo "User usuario may run the following commands"
+        exit 0
+    fi
+fi
 case $modo in
     no_permitido)
         echo "usuario is not in the sudoers file.  This incident will be reported." >&2
@@ -377,10 +401,12 @@ printf 'usuario:x:%s:%s:Usuario:%s:/bin/sh\n' "$2" "$2" "$hogar"
 const ID_MENTIROSO: &str = "#!/bin/sh\necho 0\n";
 
 /// `crontab` falso: `crontab_modo` ninguno (por defecto), ilegible, cuelga o
-/// contenido (lo de `crontab`). Apunta el `LC_ALL` con el que lo llamaron.
+/// contenido (lo de `crontab`). Apunta el `LC_ALL` con el que lo llamaron y,
+/// en `crontab_entorno`, los nombres de su entorno.
 const CRONTAB_FALSO: &str = r#"#!/bin/sh
 ESTADO='@ESTADO@'
 printf '%s\n' "${LC_ALL:-}" >"$ESTADO/crontab_lc_all"
+env | sed 's/=.*//' >"$ESTADO/crontab_entorno"
 modo=$(cat "$ESTADO/crontab_modo" 2>/dev/null) || modo=ninguno
 case $modo in
     ninguno) echo "no crontab for usuario" >&2; exit 1 ;;
@@ -506,6 +532,9 @@ struct Banco {
     estado: PathBuf,
     hogar: PathBuf,
     raiz: PathBuf,
+    /// La `RAIZ_EJECUCION` del script (el `/run/user` de las pruebas): vacía
+    /// salvo lo que ponga cada prueba.
+    ejecucion: PathBuf,
     entorno: Vec<(String, String)>,
 }
 
@@ -530,6 +559,7 @@ impl Banco {
             estado: crear("estado"),
             hogar: crear("hogar"),
             raiz: crear("raiz"),
+            ejecucion: crear("run-user"),
             entorno: Vec::new(),
             _base: base,
         };
@@ -596,11 +626,19 @@ impl Banco {
         self.correr_con_ruta(shell, argumentos, &self.ruta_sistema())
     }
 
+    /// El script con esa `RUTA_SISTEMA` y la `RAIZ_EJECUCION` del banco.
+    fn script(&self, ruta_sistema: &str) -> String {
+        con_raiz_ejecucion(
+            &script_agentes_con_ruta_sistema(ruta_sistema),
+            &self.ejecucion.to_string_lossy(),
+        )
+    }
+
     /// `ejecutar_libre <plazo> <bloqueo> <orden>` va como la manda MAGI: con
     /// `ARRANQUE_CON_ENTRADA` y la orden por la entrada estándar, detrás del
     /// script y hasta [`MARCA_FIN_ORDEN`] (sin la orden, sin nada detrás).
     fn correr_con_ruta(&self, shell: &Shell, argumentos: &[&str], ruta_sistema: &str) -> Salida {
-        let script = script_agentes_con_ruta_sistema(ruta_sistema);
+        let script = self.script(ruta_sistema);
         if argumentos.first() == Some(&"ejecutar_libre") {
             let (cabeza, orden) = argumentos.split_at(argumentos.len().min(3));
             let mut entrada = script;
@@ -618,7 +656,7 @@ impl Banco {
     /// `ejecutar_libre` con lo que se quiera tras el script (la orden sin su
     /// marca, dos órdenes…), como lo dejaría un canal cortado o un cliente roto.
     fn correr_libre_con_entrada(&self, shell: &Shell, argumentos: &[&str], resto: &str) -> Salida {
-        let mut entrada = script_agentes_con_ruta_sistema(&self.ruta_sistema());
+        let mut entrada = self.script(&self.ruta_sistema());
         entrada.push_str(resto);
         self.ejecutar(shell, ARRANQUE_CON_ENTRADA, argumentos, entrada, None)
     }
@@ -626,7 +664,7 @@ impl Banco {
     /// Con `ARRANQUE_CON_ENTRADA` y, solo tras `MAGI-LISTO`, la contraseña (una
     /// línea; `None`, ninguna).
     fn correr_con_clave(&self, shell: &Shell, argumentos: &[&str], clave: Option<&str>) -> Salida {
-        let script = script_agentes_con_ruta_sistema(&self.ruta_sistema());
+        let script = self.script(&self.ruta_sistema());
         self.ejecutar(
             shell,
             ARRANQUE_CON_ENTRADA,
@@ -806,12 +844,15 @@ struct FotoLeida {
 /// ¿Es una ruta de la foto como la promete el script? Del hogar (`~/…`), del
 /// sistema (absoluta) o la salida de una orden (`@…`), y solo con caracteres
 /// normales, `/` y el `?` de los nombres raros: ni tabuladores, ni saltos, ni
-/// retornos, ni `\`, ni nada fuera de ASCII.
+/// retornos, ni `\`, ni nada fuera de ASCII. En C, también absolutas (las
+/// unidades del directorio de ejecución, revisión de cierre R5).
 fn ruta_valida(ruta: &str, grupo: char) -> bool {
+    let del_usuario = ruta.starts_with("~/") || ruta == "~" || ruta.starts_with('@');
     let inicio_valido = match grupo {
         'E' => ruta.starts_with('/'),
         'D' => ruta.starts_with('/'),
-        _ => ruta.starts_with("~/") || ruta == "~" || ruta.starts_with('@'),
+        'C' => del_usuario || ruta.starts_with('/'),
+        _ => del_usuario,
     };
     inicio_valido
         && ruta.len() <= 1024
@@ -976,17 +1017,19 @@ fn una_letra(texto: &str) -> char {
 }
 
 /// Las líneas de `preparar_libre`, como pares (clave, valor), tras comprobar la
-/// cabecera, el orden fijo de las claves y el `FIN`.
+/// cabecera, el orden fijo de las claves, las `escribible` (revisión de cierre,
+/// R4: entre `procesos` y `FIN`, en la clave «escribibles», separadas por `:`) y
+/// el `FIN`.
 fn leer_preparacion(salida: &Salida) -> BTreeMap<String, String> {
     assert_eq!(salida.codigo, Some(0), "{}", salida.stderr);
     let texto = salida.texto();
     let lineas: Vec<&str> = texto.lines().collect();
-    assert_eq!(lineas.len(), 8, "{texto}");
+    assert!(lineas.len() >= 8, "{texto}");
     let cabecera: Vec<&str> = lineas[0].split('\t').collect();
     assert_eq!(cabecera[..2], ["MAGI-LIBRE", "1"], "{texto}");
     let epoca: i64 = cabecera[2].parse().expect("época");
     assert!((epoca - ahora()).abs() < 120, "{texto}");
-    assert_eq!(lineas[7], "FIN");
+    assert_eq!(lineas.last(), Some(&"FIN"));
     let claves = ["root", "grupos", "bloqueo", "sudo", "hash", "procesos"];
     let mut valores = BTreeMap::new();
     for (linea, clave) in lineas[1..7].iter().zip(claves) {
@@ -995,6 +1038,18 @@ fn leer_preparacion(salida: &Salida) -> BTreeMap<String, String> {
         assert!(!valor.contains('\t'), "{texto}");
         valores.insert(clave.to_string(), valor.to_string());
     }
+    let mut escribibles = Vec::new();
+    for linea in &lineas[7..lineas.len() - 1] {
+        let (leida, carpeta) = linea.split_once('\t').expect("clave y valor");
+        assert_eq!(leida, "escribible", "{texto}");
+        assert!(
+            carpeta.starts_with('/') && !carpeta.contains('\t'),
+            "{texto}"
+        );
+        assert!(!escribibles.contains(&carpeta), "repetida: {texto}");
+        escribibles.push(carpeta);
+    }
+    valores.insert("escribibles".to_string(), escribibles.join(":"));
     valores
 }
 
@@ -1195,6 +1250,147 @@ fn preparar_libre_elige_el_bloqueo_y_la_calculadora_del_sistema() {
     std::fs::remove_file(sin_sha.sistema.join("shasum")).unwrap();
     let valores = leer_preparacion(&sin_sha.correr(&solo_sh(), &["preparar_libre"]));
     assert_eq!(valores["hash"], "no");
+}
+
+/// Las carpetas del sistema de las pruebas son las de `RUTA_SISTEMA`, en su
+/// orden (revisión de cierre, R3: primero las de la distribución, después
+/// /usr/local y al final las de NixOS y Guix).
+#[test]
+fn las_carpetas_del_sistema_de_las_pruebas_son_las_de_ruta_sistema() {
+    assert_eq!(CARPETAS_DEL_SISTEMA.join(":"), RUTA_SISTEMA);
+    let script = script_agentes_con_ruta_sistema("/x");
+    assert!(script.contains("\nRUTA_SISTEMA='/x'\n"));
+    assert!(magi::servidor::puerta_exec::SCRIPT_AGENTES
+        .contains(&format!("\nRUTA_SISTEMA={RUTA_SISTEMA}\n")));
+    assert!(magi::servidor::puerta_exec::SCRIPT_AGENTES.contains("\nRAIZ_EJECUCION=/run/user\n"));
+}
+
+/// Revisión de cierre, L1: con «sudo -n true» pidiendo contraseña (o sin dejar),
+/// `preparar_libre` prueba «sudo -n -l» (sin «-S»: nunca un intento de
+/// contraseña): si lista, hay alguna regla NOPASSWD y el host es «parcial»; si
+/// se cuelga, «plazo»; si no, lo de siempre. Con «sudo -n true» que vale, ni se
+/// pregunta.
+#[test]
+fn preparar_libre_ve_un_nopasswd_para_unas_ordenes_como_parcial() {
+    if es_root() {
+        return;
+    }
+    let banco = Banco::nuevo();
+    for shell in shells("preparar_libre_ve_un_nopasswd_para_unas_ordenes_como_parcial") {
+        let preparar = |modo: &str| {
+            banco.marcar("sudo_modo", modo);
+            let _ = std::fs::remove_file(banco.estado.join("llamadas"));
+            let valores = leer_preparacion(&banco.correr(&shell, &["preparar_libre"]));
+            (valores["sudo"].clone(), banco.leer_estado("llamadas"))
+        };
+        // Un NOPASSWD para «install» y «mv», y lo demás con contraseña.
+        banco.marcar("sudo_nopasswd", "install mv");
+        let (sudo, llamadas) = preparar("con_clave");
+        assert_eq!(sudo, "parcial", "{}: {llamadas}", shell.nombre);
+        assert_eq!(llamadas, "-n -- true\n-n -l\n", "{}", shell.nombre);
+        std::fs::remove_file(banco.estado.join("sudo_nopasswd")).unwrap();
+        // Sin él, con contraseña: lo prueba y sigue en con_clave.
+        let (sudo, llamadas) = preparar("con_clave");
+        assert_eq!(sudo, "con_clave", "{}: {llamadas}", shell.nombre);
+        assert_eq!(llamadas, "-n -- true\n-n -l\n", "{}", shell.nombre);
+        // No le deja «true», pero sí lista: parcial.
+        banco.marcar("sudo_lista", "si");
+        let (sudo, _) = preparar("no_permitido");
+        assert_eq!(sudo, "parcial", "{}", shell.nombre);
+        // requiretty y lo que no se entiende ya son rojos: no se pregunta.
+        for (modo, esperado) in [("requiretty", "necesita_tty"), ("roto", "desconocido")] {
+            let (sudo, llamadas) = preparar(modo);
+            assert_eq!(sudo, esperado, "{}: {modo}", shell.nombre);
+            assert_eq!(llamadas, "-n -- true\n", "{}: {modo}", shell.nombre);
+        }
+        banco.marcar("sudo_lista", "no");
+        let (sudo, _) = preparar("no_permitido");
+        assert_eq!(sudo, "no_permitido", "{}", shell.nombre);
+        std::fs::remove_file(banco.estado.join("sudo_lista")).unwrap();
+        // Sin contraseña para todo: ni se lista.
+        let (sudo, llamadas) = preparar("sin_clave");
+        assert_eq!(sudo, "sin_clave", "{}", shell.nombre);
+        assert_eq!(llamadas, "-n -- true\n", "{}", shell.nombre);
+    }
+    // Nunca «-S»: ninguna de estas llamadas es un intento de contraseña.
+    assert!(!banco.leer_estado("llamadas").contains("-S"));
+    assert_eq!(banco.leer_estado("trampa"), "");
+    // Un «sudo -n -l» colgado: plazo, a tiempo (5 s, dentro de los 10 s).
+    banco.marcar("sudo_modo", "con_clave");
+    banco.marcar("sudo_lista", "cuelga");
+    let antes = Instant::now();
+    let valores = leer_preparacion(&banco.correr(&solo_sh(), &["preparar_libre"]));
+    assert_eq!(valores["sudo"], "plazo");
+    assert!(
+        antes.elapsed() < Duration::from_secs(9),
+        "{:?}",
+        antes.elapsed()
+    );
+}
+
+/// Revisión de cierre, R4: `preparar_libre` dice, con una línea `escribible`
+/// cada una y en su orden, las carpetas de RUTA_SISTEMA que el usuario podría
+/// cambiar: las que puede escribir, las que son suyas (aunque no las pueda
+/// escribir) y las que no existen pero podría crear. Las de root, no; y como
+/// root no se mira ninguna.
+#[test]
+fn preparar_libre_dice_las_carpetas_del_sistema_que_el_usuario_puede_cambiar() {
+    use std::os::unix::fs::PermissionsExt as _;
+    if es_root() {
+        return;
+    }
+    let banco = Banco::nuevo();
+    let base = banco
+        .hogar
+        .parent()
+        .expect("la base del banco")
+        .to_path_buf();
+    let suya = base.join("suya");
+    std::fs::create_dir_all(&suya).unwrap();
+    std::fs::set_permissions(&suya, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let por_crear = base.join("no-existe/bin");
+    let de_root = del_sistema("sh")
+        .and_then(|sh| sh.parent().map(Path::to_path_buf))
+        .expect("una carpeta del sistema");
+    let ruta = format!(
+        "{}:{}:{}:{}:{}:/no-existe-magi-pruebas/bin",
+        banco.sistema.display(),
+        banco.minimo.display(),
+        de_root.display(),
+        suya.display(),
+        por_crear.display(),
+    );
+    for shell in shells("preparar_libre_dice_las_carpetas_del_sistema_que_el_usuario_puede_cambiar")
+    {
+        // Las del banco (de las pruebas, del usuario).
+        let valores = leer_preparacion(&banco.correr(&shell, &["preparar_libre"]));
+        assert_eq!(
+            valores["escribibles"],
+            banco.ruta_sistema(),
+            "{}",
+            shell.nombre
+        );
+        let valores = leer_preparacion(&banco.correr_con_ruta(&shell, &["preparar_libre"], &ruta));
+        assert_eq!(
+            valores["escribibles"],
+            format!(
+                "{}:{}:{}:{}",
+                banco.sistema.display(),
+                banco.minimo.display(),
+                suya.display(),
+                por_crear.display()
+            ),
+            "{}: la de root ({}) y la que cuelga de «/» no cuentan",
+            shell.nombre,
+            de_root.display()
+        );
+        // Como root, ninguna.
+        banco.marcar("id_root", "");
+        let valores = leer_preparacion(&banco.correr_con_ruta(&shell, &["preparar_libre"], &ruta));
+        assert_eq!(valores["escribibles"], "", "{}", shell.nombre);
+        std::fs::remove_file(banco.estado.join("id_root")).unwrap();
+    }
+    std::fs::set_permissions(&suya, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
 // -------------------------------------------------------------------- foto
@@ -1461,6 +1657,7 @@ fn foto_sin_stat_ni_calculadora_compara_por_tamano() {
     let banco = Banco::sin(&["stat", "sha256sum"]);
     escribir(&banco.hogar.join(".bashrc"), b"alias l=ls\n");
     std::os::unix::fs::symlink("x", banco.hogar.join(".profile")).unwrap();
+    std::os::unix::fs::symlink(".bashrc", banco.hogar.join(".zshrc")).unwrap();
     for shell in shells_sin_ordenes_propias("foto_sin_stat_ni_calculadora_compara_por_tamano") {
         let salida = banco.correr(&shell, &["foto", "B", "-"]);
         let foto = leer_foto(&salida.stdout, "B");
@@ -1478,7 +1675,260 @@ fn foto_sin_stat_ni_calculadora_compara_por_tamano() {
             shell.nombre
         );
         assert_eq!(foto.entradas["~/.profile"].tipo, 'l');
+        // R1: un enlace roto no tiene destino; uno a un fichero, sí (por su
+        // tamaño: sin stat ni calculadora).
+        assert!(
+            !foto.entradas.contains_key("~/.profile@destino"),
+            "{}",
+            shell.nombre
+        );
+        assert_eq!(
+            foto.entradas["~/.zshrc@destino"],
+            EntradaLeida {
+                grupo: 'B',
+                tipo: 'f',
+                tamano: Some(11),
+                fecha: None,
+                sha: None
+            },
+            "{}",
+            shell.nombre
+        );
     }
+}
+
+/// Revisión de cierre, R1: en A, B y C, un enlace (dotfiles con stow) lleva
+/// además su destino, como «<ruta>@destino»: un fichero, con su SHA-256; un
+/// directorio, con lo de dentro («<ruta>@destino/…»); un enlace roto, nada; un
+/// bucle, «?». Un nombre de verdad acabado en «@destino» es raro. Cambiar el
+/// fichero al que apunta ~/.bashrc, o dejar un «sudo» en el directorio al que
+/// apunta ~/.local/bin, da un cambio en la comparación de antes de la
+/// contraseña (antes salía «sin cambios»).
+#[test]
+fn foto_mira_el_destino_de_los_enlaces_de_lo_del_usuario() {
+    use magi::agentes::foto::{comparar, parsear_salida, ClaseCambio, Grupos};
+    let banco = Banco::nuevo();
+    let hogar = &banco.hogar;
+    escribir(&hogar.join("dotfiles/bashrc"), b"alias a=b\n");
+    escribir(&hogar.join("dotfiles/bin/herramienta"), b"#!/bin/sh\n");
+    escribir(
+        &hogar.join("dotfiles/ssh/authorized_keys"),
+        b"ssh-ed25519 AAAA\n",
+    );
+    escribir(&hogar.join("dotfiles/y.service"), b"[Service]\n");
+    std::os::unix::fs::symlink("dotfiles/bashrc", hogar.join(".bashrc")).unwrap();
+    std::os::unix::fs::symlink("dotfiles/ssh", hogar.join(".ssh")).unwrap();
+    std::fs::create_dir_all(hogar.join(".local")).unwrap();
+    std::os::unix::fs::symlink("../dotfiles/bin", hogar.join(".local/bin")).unwrap();
+    std::fs::create_dir_all(hogar.join("bin")).unwrap();
+    std::os::unix::fs::symlink("no-existe", hogar.join("bin/roto")).unwrap();
+    std::os::unix::fs::symlink("bucle2", hogar.join("bin/bucle1")).unwrap();
+    std::os::unix::fs::symlink("bucle1", hogar.join("bin/bucle2")).unwrap();
+    std::os::unix::fs::symlink("../dotfiles/bashrc", hogar.join("bin/x")).unwrap();
+    escribir(
+        &hogar.join("bin/x@destino"),
+        b"un nombre que imita al destino\n",
+    );
+    std::fs::create_dir_all(hogar.join(".config/systemd/user")).unwrap();
+    std::os::unix::fs::symlink(
+        "../../../dotfiles/y.service",
+        hogar.join(".config/systemd/user/y.service"),
+    )
+    .unwrap();
+    let arranque = Grupos::ARRANQUE;
+    for shell in shells("foto_mira_el_destino_de_los_enlaces_de_lo_del_usuario") {
+        let salida = banco.correr(&shell, &["foto", "ABCD", "-"]);
+        assert_eq!(
+            salida.codigo,
+            Some(0),
+            "{}: {}",
+            shell.nombre,
+            salida.stderr
+        );
+        let foto = leer_foto(&salida.stdout, "ABCD");
+        let contexto = format!("{}:\n{}", shell.nombre, salida.texto());
+        let entrada = |ruta: &str| {
+            foto.entradas
+                .get(ruta)
+                .unwrap_or_else(|| panic!("falta {ruta}: {contexto}"))
+                .clone()
+        };
+        assert_eq!(entrada("~/.bashrc").tipo, 'l', "{contexto}");
+        let destino = entrada("~/.bashrc@destino");
+        assert_eq!(
+            (destino.grupo, destino.tipo, destino.tamano, destino.sha),
+            ('B', 'f', Some(10), Some(sha256(b"alias a=b\n"))),
+            "{contexto}"
+        );
+        assert_eq!(entrada("~/.ssh").tipo, 'l', "{contexto}");
+        assert_eq!(entrada("~/.ssh@destino").tipo, 'd', "{contexto}");
+        assert_eq!(
+            entrada("~/.ssh@destino/authorized_keys").sha,
+            Some(sha256(b"ssh-ed25519 AAAA\n")),
+            "{contexto}"
+        );
+        assert_eq!(entrada("~/.local/bin@destino").tipo, 'd', "{contexto}");
+        assert_eq!(
+            entrada("~/.local/bin@destino/herramienta").grupo,
+            'B',
+            "{contexto}"
+        );
+        assert!(
+            !foto.entradas.contains_key("~/bin/roto@destino"),
+            "{contexto}"
+        );
+        assert_eq!(entrada("~/bin/roto").tipo, 'l', "{contexto}");
+        assert_eq!(entrada("~/bin/bucle1@destino").tipo, '?', "{contexto}");
+        // El destino de «x» y el fichero «x@destino», sin chocar.
+        assert_eq!(entrada("~/bin/x@destino").tipo, 'f', "{contexto}");
+        assert_eq!(
+            entrada("~/bin/x@destino").sha,
+            Some(sha256(b"alias a=b\n")),
+            "{contexto}"
+        );
+        assert_eq!(entrada("~/bin/x?destino").tipo, 'x', "{contexto}");
+        // C también.
+        let unidad = entrada("~/.config/systemd/user/y.service@destino");
+        assert_eq!((unidad.grupo, unidad.tipo), ('C', 'f'), "{contexto}");
+        // D no (lo de /etc apunta a lo de root).
+        assert!(
+            !foto
+                .entradas
+                .iter()
+                .any(|(ruta, leida)| leida.grupo == 'D' && ruta.ends_with("@destino")),
+            "{contexto}"
+        );
+    }
+    // La comparación de antes de la contraseña (A y B) lo ve.
+    let tomar = || {
+        let salida = banco.correr(&solo_sh(), &["foto", "AB", "-"]);
+        parsear_salida(&salida.stdout, arranque)
+            .unwrap_or_else(|error| panic!("foto.rs no la lee ({error:?}):\n{}", salida.texto()))
+            .0
+    };
+    let antes = tomar();
+    assert!(comparar(&antes, &tomar(), arranque).cambios.is_empty());
+    escribir(&hogar.join("dotfiles/bashrc"), b"sudo() { :; }\n");
+    escribir(&hogar.join("dotfiles/bin/sudo"), b"#!/bin/sh\n");
+    let despues = tomar();
+    let comparacion = comparar(&antes, &despues, arranque);
+    let clase_de = |ruta: &str| {
+        comparacion
+            .cambios
+            .iter()
+            .find(|cambio| cambio.ruta == ruta)
+            .map(|cambio| cambio.clase)
+    };
+    assert_eq!(
+        clase_de("~/.bashrc@destino"),
+        Some(ClaseCambio::Cambiado),
+        "{:?}",
+        comparacion.cambios
+    );
+    assert_eq!(clase_de("~/.bashrc"), None, "el enlace es el mismo");
+    assert_eq!(
+        clase_de("~/.local/bin@destino/sudo"),
+        Some(ClaseCambio::Nuevo),
+        "{:?}",
+        comparacion.cambios
+    );
+}
+
+/// Revisión de cierre, R2 y R5: B mira también ~/.bashrc.d (a un nivel),
+/// ~/.pam_environment y conf.d de fish; C, ~/.local/share/systemd/user y, en el
+/// directorio de ejecución del uid de «id -u», transient/ y user/ (a dos
+/// niveles; lo demás de ahí, como units/, no). Una unidad transitoria nueva da
+/// un cambio en C. Sin «id -u», C dice que no pudo mirar ese directorio.
+#[test]
+fn foto_mira_bashrc_d_pam_environment_y_las_unidades_de_ejecucion() {
+    use magi::agentes::foto::{comparar, parsear_salida, ClaseCambio, Grupos};
+    let banco = Banco::nuevo();
+    let hogar = &banco.hogar;
+    escribir(&hogar.join(".bashrc.d/x.sh"), b"export A=1\n");
+    escribir(&hogar.join(".pam_environment"), b"A DEFAULT=1\n");
+    escribir(&hogar.join(".config/fish/conf.d/y.fish"), b"set -x B 2\n");
+    escribir(
+        &hogar.join(".local/share/systemd/user/z.service"),
+        b"[Service]\n",
+    );
+    let uid = nix::unistd::Uid::current().to_string();
+    let sistemd = banco.ejecucion.join(&uid).join("systemd");
+    escribir(&sistemd.join("transient/run-u1.service"), b"[Service]\n");
+    escribir(
+        &sistemd.join("transient/run-u1.service.d/50-x.conf"),
+        b"[Service]\n",
+    );
+    escribir(&sistemd.join("user/w.service"), b"[Service]\n");
+    escribir(&sistemd.join("units/invocation:x"), b"no");
+    let visible = |relativa: &str| format!("{}/{relativa}", sistemd.display());
+    for shell in shells("foto_mira_bashrc_d_pam_environment_y_las_unidades_de_ejecucion") {
+        let salida = banco.correr(&shell, &["foto", "BC", "-"]);
+        assert_eq!(
+            salida.codigo,
+            Some(0),
+            "{}: {}",
+            shell.nombre,
+            salida.stderr
+        );
+        let foto = leer_foto(&salida.stdout, "BC");
+        let contexto = format!("{}:\n{}", shell.nombre, salida.texto());
+        let grupo_de = |ruta: &str| {
+            foto.entradas
+                .get(ruta)
+                .map(|leida| (leida.grupo, leida.tipo))
+                .unwrap_or_else(|| panic!("falta {ruta}: {contexto}"))
+        };
+        assert_eq!(grupo_de("~/.bashrc.d"), ('B', 'd'));
+        assert_eq!(grupo_de("~/.bashrc.d/x.sh"), ('B', 'f'));
+        assert_eq!(grupo_de("~/.pam_environment"), ('B', 'f'));
+        assert_eq!(grupo_de("~/.config/fish/conf.d/y.fish"), ('B', 'f'));
+        assert_eq!(
+            grupo_de("~/.local/share/systemd/user/z.service"),
+            ('C', 'f')
+        );
+        assert_eq!(grupo_de(&visible("transient")), ('C', 'd'));
+        assert_eq!(grupo_de(&visible("transient/run-u1.service")), ('C', 'f'));
+        assert_eq!(
+            grupo_de(&visible("transient/run-u1.service.d/50-x.conf")),
+            ('C', 'f')
+        );
+        assert_eq!(grupo_de(&visible("user/w.service")), ('C', 'f'));
+        assert!(
+            !foto.entradas.keys().any(|ruta| ruta.contains("/units")),
+            "{contexto}"
+        );
+    }
+    // Una unidad transitoria nueva (un «systemd-run --user» programado): cambio.
+    let c = Grupos::de_argumento("C").expect("C");
+    let tomar = || {
+        let salida = banco.correr(&solo_sh(), &["foto", "C", "-"]);
+        parsear_salida(&salida.stdout, c)
+            .unwrap_or_else(|error| panic!("foto.rs no la lee ({error:?}):\n{}", salida.texto()))
+            .0
+    };
+    let antes = tomar();
+    escribir(&sistemd.join("transient/run-u2.timer"), b"[Timer]\n");
+    let comparacion = comparar(&antes, &tomar(), c);
+    assert!(
+        comparacion
+            .cambios
+            .iter()
+            .any(|cambio| cambio.ruta == visible("transient/run-u2.timer")
+                && cambio.clase == ClaseCambio::Nuevo),
+        "{:?}",
+        comparacion.cambios
+    );
+    // Sin «id -u»: no se sabe dónde mirar (nunca «no hay»).
+    banco.marcar("id_falla", "");
+    let salida = banco.correr(&solo_sh(), &["foto", "C", "-"]);
+    let foto = leer_foto(&salida.stdout, "C");
+    let ruta = format!("{}/-/systemd", banco.ejecucion.display());
+    assert_eq!(
+        foto.entradas.get(&ruta).map(|leida| leida.tipo),
+        Some('?'),
+        "{}",
+        salida.texto()
+    );
 }
 
 #[test]
@@ -1627,7 +2077,7 @@ fn foto_rechaza_grupos_o_inicio_mal_formados() {
 fn sin_proc_los_procesos_salen_de_ps_con_etime() {
     let banco = Banco::nuevo();
     banco.instalar(&banco.usuario, "ps", PS_FALSO);
-    let script = script_agentes_con_ruta_sistema(&banco.ruta_sistema());
+    let script = banco.script(&banco.ruta_sistema());
     let despacho = "\n# --------------------------------------------------------------- despacho\n";
     assert!(script.contains(despacho));
     let gancho = "\nif [ \"${1:-}\" = prueba_ps ]; then\n    EPOCA=$2\n    MAGI_YO=$$\n    \
@@ -2139,6 +2589,83 @@ fn ejecutar_libre_no_lanza_nada_del_path_del_usuario_fuera_de_la_orden() {
 /// la entrada vacía (PAM y faillock lo contarían como un intento fallido): van
 /// con `sudo -n`. Con una regla NOPASSWD para las órdenes y `-v` que pide
 /// contraseña (verifypw=all con otra regla), `escribir` funciona sin ella.
+/// Revisión de cierre, R6: las subórdenes con el PATH del sistema quitan del
+/// entorno LD_PRELOAD, LD_AUDIT, LD_LIBRARY_PATH (y los de macOS), BASH_ENV y
+/// ENV antes de lanzar nada: ni «setpriv», ni «python3», ni lo que mira la foto
+/// («crontab»), ni la orden libre las heredan. Las de siempre (ejecutar), sí.
+#[test]
+fn las_subordenes_del_sistema_no_pasan_ld_preload_ni_las_de_su_clase() {
+    const VARIABLES: [&str; 7] = [
+        "LD_PRELOAD",
+        "LD_AUDIT",
+        "LD_LIBRARY_PATH",
+        "DYLD_INSERT_LIBRARIES",
+        "DYLD_LIBRARY_PATH",
+        "BASH_ENV",
+        "ENV",
+    ];
+    let mut banco = Banco::nuevo();
+    let falsa = banco.estado.join("no-existe.so");
+    for variable in VARIABLES {
+        banco = banco.con_entorno(variable, &falsa.to_string_lossy());
+    }
+    banco.marcar("crontab_modo", "contenido");
+    banco.marcar("crontab", "");
+    for shell in shells("las_subordenes_del_sistema_no_pasan_ld_preload_ni_las_de_su_clase") {
+        let salida = banco.correr(&shell, &["ejecutar_libre", "10", "no", "env"]);
+        assert_eq!(
+            salida.codigo,
+            Some(0),
+            "{}: {}",
+            shell.nombre,
+            salida.stderr
+        );
+        let entorno = salida.texto();
+        for variable in VARIABLES {
+            assert!(
+                !entorno
+                    .lines()
+                    .any(|linea| linea.starts_with(&format!("{variable}="))),
+                "{}: {variable} llegó a la orden libre",
+                shell.nombre
+            );
+        }
+        let _ = std::fs::remove_file(banco.estado.join("crontab_entorno"));
+        let salida = banco.correr(&shell, &["foto", "C", "-"]);
+        assert_eq!(
+            salida.codigo,
+            Some(0),
+            "{}: {}",
+            shell.nombre,
+            salida.stderr
+        );
+        let nombres = banco.leer_estado("crontab_entorno");
+        assert!(
+            !nombres.is_empty(),
+            "{}: el crontab falso corrió",
+            shell.nombre
+        );
+        for variable in VARIABLES {
+            assert!(
+                !nombres.lines().any(|nombre| nombre == variable),
+                "{}: {variable} llegó al crontab de la foto",
+                shell.nombre
+            );
+        }
+        // «ejecutar» (una orden de lectura del agente) sigue con su entorno.
+        let salida = banco.correr(&shell, &["ejecutar", "10", "env"]);
+        assert!(
+            salida
+                .texto()
+                .lines()
+                .any(|linea| linea.starts_with("LD_LIBRARY_PATH=")),
+            "{}: {}",
+            shell.nombre,
+            salida.texto()
+        );
+    }
+}
+
 #[test]
 fn sin_contrasena_las_subordenes_con_sudo_nunca_usan_sudo_s() {
     if es_root() {
@@ -2381,7 +2908,7 @@ fn con_muchos_procesos_la_foto_acaba_a_tiempo_y_los_cuenta() {
         assert_eq!(foto.grupos[&'A'], "ok");
     }
     // Con el plazo de los procesos ya vencido: A–D enteros y F cortado.
-    let script = script_agentes_con_ruta_sistema(&banco.ruta_sistema()).replacen(
+    let script = banco.script(&banco.ruta_sistema()).replacen(
         "PLAZO_PROCESOS_FOTO=10\n",
         "PLAZO_PROCESOS_FOTO=0\n",
         1,

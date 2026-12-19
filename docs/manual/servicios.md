@@ -102,8 +102,14 @@ contraseña que escribes tú al aprobar (el agente nunca la ve). Con un agente,
 cualquier acción sobre una unidad que apaga, reinicia o suspende el host
 (`systemd-poweroff`, `systemd-reboot`, `systemd-suspend`, los `*.target` de
 apagado y reposo, `rescue` o `emergency`, entre otras) delibera siempre.
-Mientras se cierra una vía libre en un host, o si su comprobación quedó «sin
-comprobar», esta vista no le manda la contraseña de sudo: lo dice al pedirla.
+Mientras una vía libre que hizo algo en un host sigue abierta, suspendida o
+cerrándose, y después de su resumen si el cierre de ese host no salió limpio
+(procesos de la vía vivos, cambios en su arranque o en lo programado, o «sin
+comprobar»), esta vista no le manda la contraseña de sudo: lo dice al pedirla.
+Esto último dura hasta que una aprobación de agentes con sudo en ese host
+compara su arranque y sale limpia (o la apruebas con el aviso a la vista), o
+hasta que se reinicia el servidor: ver [sudo con vía
+libre](agentes.md#sudo-con-vía-libre).
 Desde la 1.7.0, el script de Servicios se lanza con las carpetas del sistema
 delante del `PATH`, así que con `csh` o `tcsh` como shell de acceso la vista no
 puede lanzarlo. Ver [Agentes de IA](agentes.md).

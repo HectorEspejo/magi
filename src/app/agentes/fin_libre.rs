@@ -14,10 +14,12 @@
 //!   ventana deja la Sesión; si ya estaba abierto y la ventana pasa a la Sesión
 //!   por cualquier camino (una pestaña que llega sola, `F3`, la paleta), vuelve
 //!   a la espera, el primero. Lo visto en el panel de agentes de la pestaña
-//!   cuenta como visto (`vistos_en_panel`, al cerrarlo): la barra deja de
-//!   decir esos hosts y un resumen con todos vistos se olvida (sigue en
-//!   REGISTRO) y ya no sale fuera de la Sesión; si llega otra vez lo de un host
-//!   visto (la respuesta de un `r`), vuelve a contar como no visto. Como llega
+//!   cuenta como visto (`vistos_en_panel`, al cerrarlo), pero solo el resumen
+//!   cuyas filas de ese host se pintaron todas en el panel (aunque fuera
+//!   bajando por ellas): la barra deja de decir esos hosts y un resumen con
+//!   todos vistos se olvida (sigue en REGISTRO) y ya no sale fuera de la
+//!   Sesión; si llega otra vez lo de un host visto (la respuesta de un `r`),
+//!   vuelve a contar como no visto. Como llega
 //!   sin que nadie lo pida, durante [`GUARDA_AL_SALIR`]
 //!   desde que se ve no hace caso de `↵`, `r`, `Esc` ni `q`: lo que se
 //!   tecleaba para otra cosa (un `↵`, el `Esc` que cerraba un diálogo, la `q`
@@ -594,18 +596,27 @@ pub struct ResumenesLibres {
 }
 
 impl ResumenesLibres {
-    /// Al cerrar el panel de agentes de la pestaña: los resúmenes que esperan
-    /// apuntan que su parte de ese host ya se vio allí (la barra de la Sesión
-    /// deja de decirla), y los que quedan con todos sus hosts vistos se olvidan
-    /// (siguen en REGISTRO): no vuelven a salir fuera de la Sesión.
+    /// Apunta como vista en el panel de agentes de la pestaña la parte de ese
+    /// host de todos los resúmenes que esperan (la barra de la Sesión deja de
+    /// decirla), y olvida los que quedan con todos sus hosts vistos (siguen en
+    /// REGISTRO): no vuelven a salir fuera de la Sesión. El panel no la usa:
+    /// solo da por visto lo que pintó entero (`marcar_vistos_en_panel_si`).
     pub fn marcar_vistos_en_panel(&mut self, host_id: i64) {
+        self.marcar_vistos_en_panel_si(host_id, |_, _| true);
+    }
+
+    /// Al cerrar el panel de agentes de la pestaña: los resúmenes que esperan
+    /// apuntan que su parte de ese host ya se vio allí, pero solo aquellos para
+    /// los que `visto(modo_id, generado_epoca)` dice que el panel la pintó
+    /// entera (C-3 de la revisión de cierre de la 18b: el que no llegó a
+    /// pintarse, por el modo estrecho o por falta de alto, o el que llegó
+    /// después del último pintado, sigue esperando). Los que quedan con todos
+    /// sus hosts vistos se olvidan (siguen en REGISTRO).
+    pub fn marcar_vistos_en_panel_si(&mut self, host_id: i64, visto: impl Fn(i64, i64) -> bool) {
         for pendiente in &mut self.pendientes {
-            if pendiente
-                .vista
-                .resumen
-                .hosts
-                .iter()
-                .any(|host| host.host_id == host_id)
+            let resumen = &pendiente.vista.resumen;
+            if resumen.hosts.iter().any(|host| host.host_id == host_id)
+                && visto(resumen.modo_id, resumen.generado_epoca)
             {
                 pendiente.vistos_en_panel.insert(host_id);
             }
@@ -699,8 +710,12 @@ impl App {
         self.agentes.retirar_reintentos(&hosts);
         let modo_id = resumen.modo_id;
         // Lo nuevo de esos hosts no se ha visto en el panel (en uno abierto
-        // como diálogo, lo hace `VistaFin::unir`).
+        // como diálogo, lo hace `VistaFin::unir`), ni cuenta lo que el panel
+        // abierto pintó de ese modo antes de que llegara.
         self.agentes.resumenes.olvidar_lo_visto_de(modo_id, &hosts);
+        if let Some(panel) = self.panel_agentes_mut() {
+            panel.olvidar_fin_de(modo_id);
+        }
         if let Some(vista) = self
             .vistas_fin_mut()
             .into_iter()
@@ -1266,6 +1281,40 @@ mod pruebas {
         // Uno sin hosts no cuenta como visto entero.
         let vacio = pendiente(10, &[]);
         assert!(!vacio.visto_entero_en_panel());
+    }
+
+    /// C-3 de la revisión de cierre de la 18b: al cerrar el panel solo se
+    /// apunta como visto el host en los resúmenes que el panel pintó enteros
+    /// (por modo y hora de armado); los demás siguen esperando con ese host
+    /// sin ver.
+    #[test]
+    fn al_cerrar_el_panel_solo_cuenta_lo_que_se_pinto_entero() {
+        let mut resumenes = ResumenesLibres::default();
+        resumenes.guardar(pendiente(7, &[(1, "web-01")]), false);
+        resumenes.guardar(pendiente(8, &[(1, "web-01"), (2, "db-01")]), false);
+        let generado_8 = resumenes.pendientes[1].vista.resumen.generado_epoca;
+        // Nada pintado: nada visto, nada se olvida.
+        resumenes.marcar_vistos_en_panel_si(1, |_, _| false);
+        assert_eq!(resumenes.pendientes.len(), 2);
+        assert!(resumenes
+            .pendientes
+            .iter()
+            .all(|pendiente| pendiente.vistos_en_panel.is_empty()));
+        // Solo el 8, y con su hora de armado: el 7 sigue entero sin ver.
+        resumenes
+            .marcar_vistos_en_panel_si(1, |modo, generado| modo == 8 && generado == generado_8);
+        let modos: Vec<i64> = resumenes
+            .pendientes
+            .iter()
+            .map(|pendiente| pendiente.vista.resumen.modo_id)
+            .collect();
+        assert_eq!(modos, vec![7, 8]);
+        assert!(resumenes.pendientes[0].vistos_en_panel.is_empty());
+        assert_eq!(sin_ver(&resumenes.pendientes[1]), vec![2]);
+        // Otra hora de armado (se le unió otro resumen) no cuenta.
+        resumenes
+            .marcar_vistos_en_panel_si(2, |modo, generado| modo == 8 && generado == generado_8 + 1);
+        assert_eq!(sin_ver(&resumenes.pendientes[1]), vec![2]);
     }
 
     /// Lo visto en el panel viaja con el resumen mientras se enseña como

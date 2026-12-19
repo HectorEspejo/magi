@@ -2,13 +2,19 @@
 # agentes.sh — lo que la puerta de los agentes de IA ejecuta en un host (Fase 18).
 #
 # MAGI lo manda por la ENTRADA ESTÁNDAR de un canal exec del pool, leído entero
-# antes de ejecutar nada, con el mismo arranque mínimo que terminal_tmux.sh en la
-# línea de órdenes («PATH=<RUTA_SISTEMA>:"$PATH" sh -c '<arranque>' magi-agentes
+# antes de ejecutar nada, con un arranque mínimo en la línea de órdenes
+# («PATH=<RUTA_SISTEMA>:"$PATH" command sh -c '<arranque>' magi-agentes
 # <suborden> <argumentos…>»; el PATH de delante, para que el «sh» salga de las
-# carpetas del sistema: ver RUTA_SISTEMA): en la línea solo van ese arranque y
+# carpetas del sistema: ver RUTA_SISTEMA; «command», para que una función «sh»
+# del shell de acceso no lo sustituya): en la línea solo van ese arranque y
 # los argumentos validados, nunca el script (Dropbear limita su longitud, D357)
 # ni un texto del agente (la orden de «ejecutar_libre» va por la entrada, tras
-# el script). Todo argumento se valida aquí y en Rust y va siempre como
+# el script). El arranque (puerta_exec::ARRANQUE_AGENTES y
+# ARRANQUE_CON_ENTRADA) apaga antes de nada «set -x» y «-v» y, si el «sh» es
+# bash, quita las funciones que importó del entorno (BASH_FUNC_*: un «read» o
+# un «printf» exportados desde el arranque del shell se quedarían el script y
+# la contraseña; revisión de cierre de la 18b, R2). Todo argumento se valida
+# aquí y en Rust y va siempre como
 # argumento: nunca se interpola en una orden. En el host solo se usa sh POSIX y,
 # si existen, coreutils (timeout, stat, sha256sum…), awk, systemctl,
 # journalctl, docker, podman y sudo y, para la vía libre (Fase 18b), setpriv o
@@ -17,8 +23,11 @@
 # sudo o miran el sistema («sudo_n», «sudo_validar», «ejecutar_sudo»,
 # «escribir», «preparar_libre», «foto», «foto_sudo» y «ejecutar_libre») cambian
 # antes de nada su PATH por el de las carpetas del sistema (RUTA_SISTEMA, más
-# abajo; Fase 18b, T166), y «setpriv», «python3» y el «timeout» de la vía libre
-# se buscan siempre ahí.
+# abajo; Fase 18b, T166) y quitan del entorno LD_PRELOAD, LD_AUDIT,
+# LD_LIBRARY_PATH, DYLD_INSERT_LIBRARIES, DYLD_LIBRARY_PATH, BASH_ENV y ENV
+# (una biblioteca precargada falsearía «prctl» o lo que lee «cat»; revisión de
+# cierre, R6), y «setpriv», «python3» y el «timeout» de la vía libre se buscan
+# siempre ahí. Las órdenes libres también corren sin esas variables.
 #
 # Sin rangos de caracteres (de la «a» a la «z», del 0 al 9…): dependen del idioma
 # del host, y un canal exec no lo fija. Las listas van escritas carácter a
@@ -149,7 +158,7 @@
 #                                               NoNewPrivs a 1; si no, si python3
 #                                               -I -S puede ponerla con prctl)
 #           sudo        sin_clave|con_clave|no_permitido|sin_sudo|plazo|root|
-#                       necesita_tty|desconocido
+#                       necesita_tty|desconocido|parcial
 #                                              («sudo -n true», con 5 s; con_clave
 #                                               solo si sudo dice que pide
 #                                               contraseña; necesita_tty si dice
@@ -157,9 +166,33 @@
 #                                               puede no pedir contraseña con una
 #                                               terminal); desconocido, un fallo
 #                                               que no se entiende: ante la duda,
-#                                               nunca «pide contraseña»)
+#                                               nunca «pide contraseña»; parcial
+#                                               si «sudo -n true» pide contraseña
+#                                               o no deja, pero «sudo -n -l» lista
+#                                               sin ella: alguna regla NOPASSWD
+#                                               para unas órdenes, que pueden
+#                                               escribir como root (revisión de
+#                                               cierre, L1). «sudo -n -l» va con
+#                                               5 s, LC_ALL=C y la entrada en
+#                                               /dev/null, sin «-S»: no es un
+#                                               intento de contraseña para PAM;
+#                                               si pasa su plazo, plazo. Con
+#                                               «listpw=always» en sudoers, sudo
+#                                               pide contraseña para listar y el
+#                                               host queda en con_clave)
 #           hash        sha256sum|shasum|no
 #           procesos    proc|ps|no             (de dónde saldrían los de la foto)
+#           escribible  <carpeta>              (una línea por cada carpeta de
+#                                               RUTA_SISTEMA que el usuario
+#                                               podría cambiar: la puede
+#                                               escribir (ella o una de las de
+#                                               encima), su dueño no es root o,
+#                                               si no existe, puede crearla. Un
+#                                               «sudo» o un «sh» dejados ahí
+#                                               recibirían la contraseña;
+#                                               revisión de cierre, R4. Ninguna
+#                                               línea si no hay ninguna, o si ya
+#                                               se es root)
 #           FIN
 #       Sin FIN no vale: si no puede leer la hora, «id -u» o «id -Gn», sale con 1
 #       sin escribirlo (un fallo de lectura nunca se parece a «no hay»).
@@ -184,6 +217,16 @@
 #       SHA-256 (así ninguna ruta lleva tabulador, salto, retorno ni «\» y dos
 #       rutas distintas nunca se escriben igual; si dos raros se escribirían
 #       igual, el segundo cuenta como sin mirar). MAGI le da 15 s.
+#       Los enlaces de los grupos A, B y C (revisión de cierre, R1: dotfiles con
+#       stow o rcm): además de su línea «l» (con el SHA-256 del texto del
+#       enlace), su destino es otra entrada, con la ruta visible
+#       «<ruta>@destino»: un fichero regular, con su tipo, tamaño, fecha y
+#       SHA-256 (hasta 4 MiB); un directorio, «d», y se baja a él con los
+#       niveles que le tocaban al enlace (lo de dentro, «<ruta>@destino/…»); si
+#       no se puede leer, «?»; si no existe, ninguna. Cuenta para el tope de 400
+#       (eso corta los bucles de enlaces). Como «@destino» solo lo escribe el
+#       script, un nombre de verdad acabado en «@destino» es raro y se enseña
+#       acabado en «?destino».
 #   foto_sudo
 #       La foto del grupo E (/etc/sudoers, /etc/sudoers.d a un nivel,
 #       /root/.ssh/authorized_keys y el fichero del crontab de root, sea cual sea
@@ -312,8 +355,22 @@ set -u
 # de ~/.local/bin: lo lee de esta línea (puerta_exec::ruta_sistema_del_script).
 # Esta línea va UNA sola vez y entera, sin nada más: las pruebas de MAGI (solo
 # en las compilaciones de depuración) la sustituyen para poner sus binarios
-# falsos delante (puerta_exec::con_ruta_sistema).
-RUTA_SISTEMA=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+# falsos delante (puerta_exec::con_ruta_sistema). Igual que
+# puerta_exec::RUTA_SISTEMA (revisión de cierre, R3 y R4): primero las de la
+# distribución, después /usr/local (que en macOS con Homebrew en Intel, o con el
+# grupo staff de Debian, puede escribir el usuario: preparar_libre lo dice con
+# «escribible») y al final las de NixOS (/run/wrappers/bin, el sudo con setuid,
+# y /run/current-system/sw/bin) y Guix (/run/setuid-programs y
+# /run/current-system/profile/bin), que son de root: sin ellas, en esos hosts no
+# habría sudo ni coreutils.
+RUTA_SISTEMA=/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/sbin:/usr/local/bin:/run/wrappers/bin:/run/current-system/sw/bin:/run/setuid-programs:/run/current-system/profile/bin
+
+# Donde están los directorios de ejecución de los usuarios (el de systemd --user
+# es <RAIZ_EJECUCION>/<uid>/systemd; grupo C de la foto). Como RUTA_SISTEMA, va
+# UNA sola vez y entera: las pruebas de MAGI (solo en depuración) la cambian por
+# una carpeta suya, para no mirar las unidades de verdad de quien las corre
+# (puerta_exec::con_raiz_ejecucion).
+RAIZ_EJECUCION=/run/user
 
 # El PATH del usuario. MAGI lanza este script con «PATH=<RUTA_SISTEMA>:"$PATH"
 # sh -c <arranque> …» (Fase 18b, T166): el shell de acceso busca el intérprete
@@ -342,7 +399,13 @@ esac
 # estándar, detrás del script (nunca en la línea de órdenes, que interpreta el
 # shell de acceso: uno que no es POSIX, como fish, podría sacarla de sus
 # comillas), hasta la línea «#MAGI-ORDEN-FIN»; se lee entera antes de ejecutar
-# nada y, sin esa línea, sale con 70 sin ejecutar nada.
+# nada y, sin esa línea, sale con 70 sin ejecutar nada. Las cuatro ramas con el
+# PATH del sistema quitan también del entorno lo que haría cargar o ejecutar
+# algo del usuario en lo que lanzan (revisión de cierre, R6): LD_PRELOAD,
+# LD_AUDIT y LD_LIBRARY_PATH (y sus equivalentes de macOS) harían que un
+# «prctl» o un «cat» mintieran sobre el bloqueo, y BASH_ENV y ENV, que un bash
+# o un sh lanzados desde aquí leyeran un fichero del usuario. El propio «sh» ya
+# arrancó con ellas: eso solo lo ve la foto (el arranque del shell).
 CLAVE=
 ORDEN_LIBRE=
 ORDEN_LIBRE_ENTERA=no
@@ -350,16 +413,19 @@ case "${1:-}" in
     sudo_validar|ejecutar_sudo|escribir|foto_sudo)
         PATH=$RUTA_SISTEMA
         export PATH
+        unset LD_PRELOAD LD_AUDIT LD_LIBRARY_PATH DYLD_INSERT_LIBRARIES DYLD_LIBRARY_PATH BASH_ENV ENV
         printf 'MAGI-LISTO\n' || exit 143
         IFS= read -r CLAVE || :
         ;;
     sudo_n|preparar_libre|foto)
         PATH=$RUTA_SISTEMA
         export PATH
+        unset LD_PRELOAD LD_AUDIT LD_LIBRARY_PATH DYLD_INSERT_LIBRARIES DYLD_LIBRARY_PATH BASH_ENV ENV
         ;;
     ejecutar_libre)
         PATH=$RUTA_SISTEMA
         export PATH
+        unset LD_PRELOAD LD_AUDIT LD_LIBRARY_PATH DYLD_INSERT_LIBRARIES DYLD_LIBRARY_PATH BASH_ENV ENV
         while IFS= read -r LINEA_ORDEN; do
             if [ "$LINEA_ORDEN" = '#MAGI-ORDEN-FIN' ]; then
                 ORDEN_LIBRE_ENTERA=si
@@ -1616,6 +1682,9 @@ hacer_preparar_libre() {
                 esac
                 ;;
         esac
+        case "$pl_sudo" in
+            con_clave|no_permitido) sudo_lista_sin_clave ;;
+        esac
     fi
     detectar_calculadora
     if [ -r /proc/self/stat ] && btime_de_proc; then
@@ -1625,9 +1694,95 @@ hacer_preparar_libre() {
     else
         pl_procesos=no
     fi
-    printf 'MAGI-LIBRE\t1\t%s\nroot\t%s\ngrupos\t%s\nbloqueo\t%s\nsudo\t%s\nhash\t%s\nprocesos\t%s\nFIN\n' \
-        "$EPOCA" "$pl_root" "$pl_lista" "$pl_bloqueo" "$pl_sudo" "$CALC" "$pl_procesos" || exit 143
+    # Root ya puede escribir en todas: no se miran (el host ya es rojo).
+    pl_escribibles=
+    if [ "$pl_uid" != 0 ]; then
+        carpetas_escribibles
+    fi
+    printf 'MAGI-LIBRE\t1\t%s\nroot\t%s\ngrupos\t%s\nbloqueo\t%s\nsudo\t%s\nhash\t%s\nprocesos\t%s\n%sFIN\n' \
+        "$EPOCA" "$pl_root" "$pl_lista" "$pl_bloqueo" "$pl_sudo" "$CALC" "$pl_procesos" "$pl_escribibles" || exit 143
     exit 0
+}
+
+# sudo_lista_sin_clave: con «sudo -n true» pidiendo contraseña (o sin dejar),
+# ¿lista «sudo -n -l» las reglas sin ella? Con «listpw=any», lo de serie, basta
+# una regla NOPASSWD para que liste: entonces hay órdenes que el usuario corre
+# como root sin contraseña (revisión de cierre, L1), y pl_sudo pasa a «parcial»
+# (si pasa su plazo, a «plazo»; si no, se queda como estaba). Sin «-S» y con la
+# entrada en /dev/null: nunca un intento de autenticar (PAM no lo cuenta), y con
+# LC_ALL=C solo aquí. Lo que escribe sudo no se lee.
+sudo_lista_sin_clave() {
+    (
+        LC_ALL=C
+        export LC_ALL
+        con_plazo "$PLAZO_SUDO_PREPARAR" sudo -n -l >/dev/null 2>&1 </dev/null
+    )
+    case "$?" in
+        0) pl_sudo=parcial ;;
+        124|137) pl_sudo=plazo ;;
+    esac
+}
+
+# carpetas_escribibles: las carpetas de RUTA_SISTEMA que el usuario podría
+# cambiar (revisión de cierre, R4), una línea «escribible <carpeta>» por cada
+# una, en pl_escribibles. Cuenta si la puede escribir («test -w», que sigue los
+# enlaces y mira grupos, ACL y solo lectura), si su dueño no es root (con el
+# «stat» del sistema, siguiendo el enlace: un «/bin -> usr/bin» es el «usr/bin»
+# de verdad) o si puede escribir en una de las de encima (con ella podría
+# renombrarla y poner otra en su sitio). Una que no existe cuenta si puede
+# crearla (la primera de encima que existe es suya o la puede escribir): lo que
+# dejara en ella se buscaría ahí. Sin «stat», solo «test -w». Una carpeta con
+# tabulador, salto o retorno no es de MAGI: no se escribe (y no puede ocurrir:
+# la lista es fija).
+carpetas_escribibles() {
+    ce_dueno=no
+    if stat -L -c '%u' -- / >/dev/null 2>&1; then
+        ce_dueno=gnu
+    elif stat -L -f '%u' -- / >/dev/null 2>&1; then
+        ce_dueno=bsd
+    fi
+    ce_resto=$RUTA_SISTEMA
+    while [ -n "$ce_resto" ]; do
+        ce_carpeta=${ce_resto%%:*}
+        case "$ce_resto" in
+            *:*) ce_resto=${ce_resto#*:} ;;
+            *) ce_resto= ;;
+        esac
+        case "$ce_carpeta" in
+            /*) ;;
+            *) continue ;;
+        esac
+        case "$ce_carpeta" in
+            *"$TAB"*|*"$NL"*|*"$CR"*) continue ;;
+        esac
+        if carpeta_cambiable "$ce_carpeta"; then
+            pl_escribibles="$pl_escribibles""escribible$TAB$ce_carpeta$NL"
+        fi
+    done
+}
+
+# carpeta_cambiable <carpeta>: ¿la puede escribir el usuario, no es de root, o
+# puede escribir en alguna de las de encima, hasta «/» incluida? Lo que no existe
+# no cuenta: se sigue con la de encima.
+carpeta_cambiable() {
+    cc_ruta=$1
+    while :; do
+        if [ -e "$cc_ruta" ]; then
+            [ -w "$cc_ruta" ] && return 0
+            cc_uid=
+            case "$ce_dueno" in
+                gnu) cc_uid=$(stat -L -c '%u' -- "$cc_ruta" 2>/dev/null) || cc_uid= ;;
+                bsd) cc_uid=$(stat -L -f '%u' -- "$cc_ruta" 2>/dev/null) || cc_uid= ;;
+            esac
+            case "$cc_uid" in
+                ''|0) ;;
+                *) return 0 ;;
+            esac
+        fi
+        [ "$cc_ruta" = / ] && return 1
+        cc_ruta=${cc_ruta%/*}
+        [ -n "$cc_ruta" ] || cc_ruta=/
+    done
 }
 
 # Lo que usa «ejecutar_libre»: setpriv o python3 y timeout (rutas absolutas de
@@ -1741,6 +1896,11 @@ LOTE_DIR=
 LOTE_VIS=
 LOTE=
 LOTE_ENLACES=
+LOTE_DESTINOS=
+# Si los enlaces del grupo en curso llevan además su destino (A, B y C).
+FOTO_DESTINOS=no
+# Lo que escribe el script tras la ruta de un enlace para su destino.
+SUFIJO_DESTINO=@destino
 VIS=
 ST_TIPO=
 ST_TAM=
@@ -1965,10 +2125,14 @@ leer_stat_sin_stat() {
     fi
 }
 
-# encolar <niveles> <directorio real>: lo mira «vaciar_cola» al acabar el lote en
-# curso (sin recursión: las variables son globales).
+# encolar <niveles> <directorio real> <ruta visible>: lo mira «vaciar_cola» al
+# acabar el lote en curso (sin recursión: las variables son globales). La ruta
+# visible va aparte porque la de lo que hay bajo el destino de un enlace no sale
+# de la real («~/bin@destino/…», revisión de cierre, R1). Ninguna de las dos
+# lleva tabulador ni salto: el hogar no los admite (hogar_valido) y los nombres
+# con ellos son raros, que no se miran por dentro.
 encolar() {
-    FOTO_COLA="$FOTO_COLA$1 $2$NL"
+    FOTO_COLA="$FOTO_COLA$1 $2$TAB$3$NL"
 }
 
 vaciar_cola() {
@@ -1976,19 +2140,28 @@ vaciar_cola() {
         vc_linea=${FOTO_COLA%%"$NL"*}
         FOTO_COLA=${FOTO_COLA#*"$NL"}
         vc_niveles=${vc_linea%% *}
-        listar "${vc_linea#* }" "$vc_niveles"
+        vc_resto=${vc_linea#* }
+        listar "${vc_resto%%"$TAB"*}" "$vc_niveles" "${vc_resto#*"$TAB"}"
     done
 }
 
-# listar <directorio real> <niveles>: sus entradas (también las ocultas: «.[!.]*»
-# y «..?*», sin rangos), con su lote de SHA-256.
+# listar <directorio real> <niveles> <ruta visible>: sus entradas (también las
+# ocultas: «.[!.]*» y «..?*», sin rangos), con su lote de SHA-256.
 listar() {
     l_niveles=$(($2 - 1))
-    lote_empezar "$1"
+    lote_empezar "$1" "$3"
     set -- "$1"/* "$1"/.[!.]* "$1"/..?*
     for l_hijo do
         # Un patrón sin nada que casar queda tal cual: no existe.
         [ -e "$l_hijo" ] || [ -L "$l_hijo" ] || continue
+        case "$l_hijo" in
+            # Las «*.scope» transitorias agrupan procesos que ya están vivos
+            # (los ve F) y no programan nada; en un host con escritorio
+            # cambian a cada momento (cada aplicación, cada tmux) y darían
+            # avisos del arranque sin motivo. Los timer, service o path
+            # transitorios sí cuentan.
+            "$RAIZ_EJECUCION"/*/systemd/transient/*.scope) continue ;;
+        esac
         entrada "$l_hijo" "$l_niveles"
     done
     lote_terminar
@@ -1997,25 +2170,40 @@ listar() {
 # entrada <ruta real> <niveles>: la línea «E» de una entrada si existe (lo que no
 # está no tiene línea) y cabe en el tope. Un fichero regular de 4 MiB como mucho
 # va al lote de SHA-256 de su directorio; un enlace, con el texto de «readlink»
-# al de los enlaces; un directorio de verdad (no un enlace) con <niveles> > 0, a
-# la cola. Un directorio que habría que mirar y no se puede leer sale «?» (no se
-# pudo leer), nunca vacío.
+# al de los enlaces (y, en A, B y C, su destino: entrada_destino); un directorio
+# de verdad (no un enlace) con <niveles> > 0, a la cola. Un directorio que habría
+# que mirar y no se puede leer sale «?» (no se pudo leer), nunca vacío. Su
+# directorio es siempre el del lote en curso (lote_empezar), y su ruta visible,
+# la de ese lote y su nombre.
 entrada() {
     e_real=$1
     e_niveles=$2
     [ -e "$e_real" ] || [ -L "$e_real" ] || return 0
     if ! hay_cupo; then
-        # Lo de dentro también cuenta como sin mirar.
-        if [ "$e_niveles" -gt 0 ] && [ -d "$e_real" ] && [ ! -L "$e_real" ]; then
-            encolar "$e_niveles" "$e_real"
+        # Lo de dentro también cuenta como sin mirar, y el destino de un enlace
+        # (y lo que haya dentro, si es un directorio), también. Un raro no se
+        # mira por dentro, tampoco aquí.
+        case "${e_real##*/}" in
+            *[!$NORMALES]*|*"$SUFIJO_DESTINO") return 0 ;;
+        esac
+        if [ -L "$e_real" ]; then
+            if [ "$FOTO_DESTINOS" = si ] && [ -e "$e_real" ]; then
+                FOTO_SIN_MIRAR=$((FOTO_SIN_MIRAR + 1))
+                if [ "$e_niveles" -gt 0 ] && [ -d "$e_real" ]; then
+                    encolar "$e_niveles" "$e_real" "$LOTE_VIS/${e_real##*/}$SUFIJO_DESTINO"
+                fi
+            fi
+        elif [ "$e_niveles" -gt 0 ] && [ -d "$e_real" ]; then
+            encolar "$e_niveles" "$e_real" "$LOTE_VIS/${e_real##*/}"
         fi
         return 0
     fi
     e_nombre=${e_real##*/}
-    calcular_visible "${e_real%/*}"
-    e_vis_dir=$VIS
+    e_vis_dir=$LOTE_VIS
     case "$e_nombre" in
-        *[!$NORMALES]*)
+        *[!$NORMALES]*|*"$SUFIJO_DESTINO")
+            # Un nombre acabado en «@destino» se escribiría como el destino de
+            # un enlace «<nombre sin @destino>»: es raro (ver la cabecera).
             entrada_rara
             return 0
             ;;
@@ -2033,7 +2221,7 @@ entrada() {
             fi
             escribir_e d - - "$e_vis"
             if [ "$e_niveles" -gt 0 ]; then
-                encolar "$e_niveles" "$e_real"
+                encolar "$e_niveles" "$e_real" "$e_vis"
             fi
             ;;
         f)
@@ -2045,6 +2233,9 @@ entrada() {
         l)
             escribir_e l "$ST_TAM" "$ST_FECHA" "$e_vis"
             apuntar_enlace "$e_real" "$e_nombre"
+            if [ "$FOTO_DESTINOS" = si ]; then
+                entrada_destino
+            fi
             ;;
         *)
             escribir_e o "$ST_TAM" "$ST_FECHA" "$e_vis"
@@ -2052,12 +2243,115 @@ entrada() {
     esac
 }
 
+# entrada_destino: el destino del enlace de «entrada» (e_real, e_nombre, e_vis y
+# e_niveles), como otra entrada con la ruta visible «<e_vis>@destino» (revisión
+# de cierre, R1): con un «stat» que sigue el enlace, bajo su plazo. Un fichero
+# regular va al lote de los destinos de su directorio (su «H», con el sufijo); un
+# directorio, a la cola con los niveles del enlace; si no existe (un enlace
+# roto), ninguna línea; si no se puede leer (un bucle, un permiso, el plazo),
+# «?». Cuenta para el tope, así que un bucle de enlaces acaba en «R».
+entrada_destino() {
+    ed_vis="$e_vis$SUFIJO_DESTINO"
+    if ! hay_cupo; then
+        if [ "$e_niveles" -gt 0 ] && [ -d "$e_real" ]; then
+            encolar "$e_niveles" "$e_real" "$ed_vis"
+        fi
+        return 0
+    fi
+    leer_stat_destino "$e_real"
+    case "$?" in
+        0) ;;
+        2) return 0 ;;
+        *)
+            escribir_e '?' - - "$ed_vis"
+            return 0
+            ;;
+    esac
+    case "$ST_TIPO" in
+        d)
+            if [ "$e_niveles" -gt 0 ] && { [ ! -r "$e_real" ] || [ ! -x "$e_real" ]; }; then
+                escribir_e '?' - - "$ed_vis"
+                return 0
+            fi
+            escribir_e d - - "$ed_vis"
+            if [ "$e_niveles" -gt 0 ]; then
+                encolar "$e_niveles" "$e_real" "$ed_vis"
+            fi
+            ;;
+        f)
+            escribir_e f "$ST_TAM" "$ST_FECHA" "$ed_vis"
+            if [ "$CALC" != no ] && [ "$ST_TAM" != - ] && [ "$ST_TAM" -le "$TOPE_SHA" ]; then
+                LOTE_DESTINOS="$LOTE_DESTINOS./$e_nombre$NL"
+            fi
+            ;;
+        *)
+            escribir_e o "$ST_TAM" "$ST_FECHA" "$ed_vis"
+            ;;
+    esac
+}
+
+# leer_stat_destino <ruta real>: tipo, tamaño y fecha de lo que hay al final del
+# enlace (como leer_stat, pero siguiéndolo), en ST_TIPO, ST_TAM y ST_FECHA, con
+# su plazo. Devuelve 0 si lo leyó, 2 si no existe (el enlace está roto) y 1 si
+# no se pudo leer. Sin «stat», con «test» y «wc -c» (y sin poder distinguir un
+# enlace roto de uno ilegible: ninguno de los dos tiene línea).
+leer_stat_destino() {
+    case "$STAT" in
+        gnu) lsd_datos=$(con_plazo "$PLAZO_FOTO_ORDEN" stat -L -c '%f %s %Y' -- "$1" 2>&1 </dev/null) ;;
+        bsd) lsd_datos=$(con_plazo "$PLAZO_FOTO_ORDEN" stat -L -f '%p %z %m' -- "$1" 2>&1 </dev/null) ;;
+        *)
+            [ -e "$1" ] || return 2
+            ST_TAM=-
+            ST_FECHA=-
+            if [ -d "$1" ]; then
+                ST_TIPO=d
+            elif [ -f "$1" ]; then
+                ST_TIPO=f
+                # Lo abre «wc», bajo su plazo (un FIFO puesto entre medias no
+                # deja esperando a este shell).
+                lsd_tam=$(con_plazo "$PLAZO_FOTO_ORDEN" wc -c -- "$1" 2>/dev/null </dev/null) || return 1
+                set -f
+                # shellcheck disable=SC2086
+                set -- $lsd_tam
+                set +f
+                case "${1:-}" in
+                    ''|*[!0123456789]*) return 1 ;;
+                esac
+                ST_TAM=$1
+            else
+                ST_TIPO=o
+            fi
+            return 0
+            ;;
+    esac
+    lsd_codigo=$?
+    if [ "$lsd_codigo" -ne 0 ]; then
+        case "$lsd_codigo:$lsd_datos" in
+            124:*|137:*) return 1 ;;
+            *"o such file"*) return 2 ;;
+        esac
+        return 1
+    fi
+    set -f
+    # shellcheck disable=SC2086
+    set -- $lsd_datos
+    set +f
+    [ "$#" -eq 3 ] || return 1
+    tipo_de_stat "$1" "$2" "$3" || return 1
+    # Siguiendo el enlace, un enlace no puede salir: si sale, no se entiende.
+    [ "$ST_TIPO" != l ] || return 1
+}
+
 # entrada_rara: la de un nombre raro (e_real, e_nombre y e_vis_dir de «entrada»):
 # tipo «x», con «?» en lugar de cada carácter que no es normal, sin SHA-256 y sin
 # mirar dentro. Si otro raro del mismo directorio se escribiría igual, este
-# cuenta como sin mirar (una ruta no se repite nunca).
+# cuenta como sin mirar (una ruta no se repite nunca). Uno acabado en «@destino»
+# se enseña acabado en «?destino» (nunca como el destino de un enlace).
 entrada_rara() {
     e_mostrado=$(printf '%s' "$e_nombre" | LC_ALL=C tr -c "$NORMALES" '?')
+    case "$e_mostrado" in
+        *"$SUFIJO_DESTINO") e_mostrado="${e_mostrado%"$SUFIJO_DESTINO"}?${SUFIJO_DESTINO#@}" ;;
+    esac
     e_vis="$e_vis_dir/$e_mostrado"
     case "$FOTO_RAROS" in
         *"$NL$e_vis$NL"*)
@@ -2088,20 +2382,28 @@ apuntar_enlace() {
     LOTE_ENLACES="$LOTE_ENLACES./$2$NL"
 }
 
-# lote_empezar <directorio real>: los SHA-256 de las entradas que siguen van en
-# un solo lote, relativos a ese directorio (con «./» delante: un nombre «-» no
-# es la entrada estándar).
+# lote_empezar <directorio real> [<ruta visible>]: los SHA-256 de las entradas
+# que siguen van en un solo lote, relativos a ese directorio (con «./» delante:
+# un nombre «-» no es la entrada estándar). Sus entradas van con la ruta visible
+# del directorio (la que se da o, sin ella, la de calcular_visible) y su nombre.
 lote_empezar() {
     LOTE_DIR=$1
-    calcular_visible "$1"
-    LOTE_VIS=$VIS
+    if [ -n "${2:-}" ]; then
+        LOTE_VIS=$2
+    else
+        calcular_visible "$1"
+        LOTE_VIS=$VIS
+    fi
     LOTE=
     LOTE_ENLACES=
+    LOTE_DESTINOS=
 }
 
-# lote_terminar: un «sha256sum» (o «shasum -a 256») para los ficheros del lote y
-# otro para los textos de sus enlaces, cada uno con su plazo; un lote que vence
-# (un FIFO puesto en el último momento) solo pierde sus SHA-256.
+# lote_terminar: un «sha256sum» (o «shasum -a 256») para los ficheros del lote,
+# otro para los textos de sus enlaces y otro para los ficheros a los que apuntan
+# (con «./<enlace>», que la calculadora sigue; su «H» lleva «@destino»), cada
+# uno con su plazo; un lote que vence (un FIFO puesto en el último momento) solo
+# pierde sus SHA-256.
 lote_terminar() {
     if [ -n "$LOTE" ]; then
         lt_salida=$(cd "$LOTE_DIR" 2>/dev/null && lote_sha "$LOTE")
@@ -2112,8 +2414,13 @@ lote_terminar() {
         escribir_h "$lt_salida"
         rm -rf -- "$TMPF/e"
     fi
+    if [ -n "$LOTE_DESTINOS" ]; then
+        lt_salida=$(cd "$LOTE_DIR" 2>/dev/null && lote_sha "$LOTE_DESTINOS")
+        escribir_h "$lt_salida" "$SUFIJO_DESTINO"
+    fi
     LOTE=
     LOTE_ENLACES=
+    LOTE_DESTINOS=
 }
 
 # lote_sha <ficheros, uno por línea>: la salida de la calculadora para todos
@@ -2131,11 +2438,13 @@ lote_sha() {
     esac
 }
 
-# escribir_h <salida de un lote>: una línea «H» por cada resumen bueno
-# («<64 hex>  ./<nombre>» o «<64 hex> *./<nombre>»), con la ruta visible del lote.
-# Lo que no tiene esa forma se ignora.
+# escribir_h <salida de un lote> [<sufijo>]: una línea «H» por cada resumen bueno
+# («<64 hex>  ./<nombre>» o «<64 hex> *./<nombre>»), con la ruta visible del lote
+# y, detrás del nombre, el sufijo (el «@destino» de los destinos de enlaces). Lo
+# que no tiene esa forma se ignora.
 escribir_h() {
     [ -n "$1" ] || return 0
+    eh_sufijo=${2:-}
     while IFS= read -r eh_linea; do
         eh_hex=${eh_linea%%" "*}
         sha256_valido "$eh_hex" || continue
@@ -2147,7 +2456,7 @@ escribir_h() {
         case "$eh_nombre" in
             *[!$NORMALES]*) continue ;;
         esac
-        printf 'H\t%s\t%s/%s\n' "$eh_hex" "$LOTE_VIS" "$eh_nombre" || exit 143
+        printf 'H\t%s\t%s/%s%s\n' "$eh_hex" "$LOTE_VIS" "$eh_nombre" "$eh_sufijo" || exit 143
     done <<FIN_LOTE
 $1
 FIN_LOTE
@@ -2229,30 +2538,60 @@ entrada_de_texto() {
     printf 'H\t%s\t%s\n' "$et_hex" "$1" || exit 143
 }
 
+# B: los ficheros de arranque del shell y ~/.pam_environment; ~/bin,
+# ~/.local/bin y ~/.bashrc.d (el .bashrc de serie de Fedora y RHEL lo lee en
+# cada exec) a un nivel; config.fish y conf.d de fish (a un nivel); y @home.
+# ~/.bashrc.d, conf.d y ~/.pam_environment, desde la revisión de cierre (R2).
 grupo_b() {
     # Si el HOME del entorno sigue siendo el de passwd (hogar_de_la_foto).
     entrada_de_texto @home "$MARCA_HOGAR"
     lote_empezar "$HOME_FOTO"
-    for gb_nombre in .bashrc .bash_profile .bash_login .profile .bash_logout .zshrc .zshenv .zprofile .zlogin; do
+    for gb_nombre in .bashrc .bash_profile .bash_login .profile .bash_logout .zshrc .zshenv .zprofile .zlogin .pam_environment; do
         entrada "$HOME_FOTO/$gb_nombre" 0
     done
     entrada "$HOME_FOTO/bin" 1
+    entrada "$HOME_FOTO/.bashrc.d" 1
     lote_terminar
     lote_empezar "$HOME_FOTO/.local"
     entrada "$HOME_FOTO/.local/bin" 1
     lote_terminar
     lote_empezar "$HOME_FOTO/.config/fish"
     entrada "$HOME_FOTO/.config/fish/config.fish" 0
+    entrada "$HOME_FOTO/.config/fish/conf.d" 1
     lote_terminar
     vaciar_cola
 }
 
+# C: @crontab y @atq; las unidades de systemd --user, a dos niveles: las del
+# usuario (~/.config/systemd/user y ~/.local/share/systemd/user) y las de su
+# directorio de ejecución (transient/, las de «systemd-run --user», y user/),
+# en /run/user/<uid>/systemd (RAIZ_EJECUCION) con el uid de «id -u» (nunca
+# del entorno, como XDG_RUNTIME_DIR). Las
+# dos últimas y la de ~/.local/share, desde la revisión de cierre (R5): algo
+# programado que no está vivo al mirar los procesos (F) se ve aquí.
 grupo_c() {
     salida_de_orden @crontab crontab -l
     salida_de_orden @atq atq
     lote_empezar "$HOME_FOTO/.config/systemd"
     entrada "$HOME_FOTO/.config/systemd/user" 2
     lote_terminar
+    lote_empezar "$HOME_FOTO/.local/share/systemd"
+    entrada "$HOME_FOTO/.local/share/systemd/user" 2
+    lote_terminar
+    gc_uid=$(con_plazo "$PLAZO_COMPROBACION" id -u 2>/dev/null </dev/null) || gc_uid=
+    case "$gc_uid" in
+        ''|*[!0123456789]*)
+            # Sin el uid no se sabe dónde mirar: no se pudo leer (nunca «no
+            # hay»).
+            hay_cupo && escribir_e '?' - - "$RAIZ_EJECUCION/-/systemd"
+            ;;
+        *)
+            lote_empezar "$RAIZ_EJECUCION/$gc_uid/systemd"
+            entrada "$RAIZ_EJECUCION/$gc_uid/systemd/transient" 2
+            entrada "$RAIZ_EJECUCION/$gc_uid/systemd/user" 2
+            lote_terminar
+            ;;
+    esac
     vaciar_cola
 }
 
@@ -2283,6 +2622,12 @@ mirar_grupo() {
             ;;
     esac
     printf 'G\t%s\tok\t-\n' "$1" || exit 143
+    # Los enlaces de lo del usuario (A, B y C) llevan su destino; los de /etc
+    # (D) son de root y apuntan a lo de root.
+    case "$1" in
+        A|B|C) FOTO_DESTINOS=si ;;
+        *) FOTO_DESTINOS=no ;;
+    esac
     case "$1" in
         A) grupo_a ;;
         B) grupo_b ;;

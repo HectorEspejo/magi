@@ -42,7 +42,10 @@ pub(super) type Resultado = Result<RespuestaHerramienta, ErrorPuerta>;
 /// tampoco corre mientras MAGI usa la contraseña de sudo de la persona en el
 /// host. Si el cerrojo no llega a tiempo, `ocupado` sin ejecutar nada. Sin vía
 /// libre con bloqueo, como siempre. Ni REGISTRO, ni la actividad, ni el resto
-/// de la lectura cambian: sigue siendo una lectura.
+/// de la lectura cambian: sigue siendo una lectura. Si el bloqueo ya no está
+/// (salida 90), se le dice a la vía libre como con una orden libre
+/// (`puerta_libre::bloqueo_perdido`: el host queda suspendido y suelta su
+/// permiso de sudo; revisión de cierre de la 18b, L9).
 pub(super) async fn ejecutar_lectura(
     estado: &Estado,
     peticion: &PeticionRemota,
@@ -56,6 +59,11 @@ pub(super) async fn ejecutar_lectura(
                 estado, peticion, orden, plazo, bloqueo,
             )
             .await;
+            if let Err(error) = &resultado {
+                if error.causa == Some(crate::agentes::herramientas::CausaError::BloqueoPerdido) {
+                    super::puerta_libre::bloqueo_perdido(&mut *estado.lock().await, host.id);
+                }
+            }
             // El turno, hasta que acaba el `exec` (y la conexión ya se soltó).
             drop(turno);
             resultado

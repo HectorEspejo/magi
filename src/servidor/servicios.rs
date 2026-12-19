@@ -889,6 +889,12 @@ async fn comando_de(
 
 /// Ejecuta una suborden de `servicios.sh` en el host y devuelve su salida.
 /// La conexión se suelta en todas las ramas (por identidad).
+///
+/// Con contraseña, vuelve a mirar [`contrasena_retenida`] con la conexión ya
+/// tomada, justo antes del `exec` (revisión de cierre de la 18b, P-3): tomarla
+/// puede tardar (diálogos de huella o de frase, o averiguar el privilegio) y
+/// mientras tanto una vía libre puede haber empezado a hacer algo en el host.
+/// Si se retiene, no se lanza nada y el error es el motivo.
 async fn ejecutar_suborden(
     estado: &Arc<Mutex<EstadoServidor>>,
     cliente_id: u32,
@@ -899,8 +905,16 @@ async fn ejecutar_suborden(
     tope: usize,
 ) -> Result<SalidaCanal, String> {
     let tomada = tomar_conexion(estado, cliente_id, host).await?;
-    let resultado =
-        ejecutar_suborden_en(&tomada, estado, host, suborden, contrasena, plazo, tope).await;
+    let retenida = match contrasena {
+        Some(_) => contrasena_retenida(estado, host.id).await,
+        None => None,
+    };
+    let resultado = match retenida {
+        Some(motivo) => Err(motivo.to_string()),
+        None => {
+            ejecutar_suborden_en(&tomada, estado, host, suborden, contrasena, plazo, tope).await
+        }
+    };
     tomada.soltar().await;
     resultado
 }

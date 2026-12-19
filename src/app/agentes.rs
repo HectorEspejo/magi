@@ -128,8 +128,9 @@ impl GuardaDeTeclas {
     }
 
     /// ¿Es una pulsación de escribir? (Las flechas, las teclas de función y lo
-    /// que lleva `Ctrl` no.)
-    fn es_de_escribir(tecla: &KeyEvent) -> bool {
+    /// que lleva `Ctrl` no.) La usa también la aprobación
+    /// (`agentes_aprobacion::es_de_escribir`).
+    pub(crate) fn es_de_escribir(tecla: &KeyEvent) -> bool {
         !tecla.modifiers.contains(KeyModifiers::CONTROL)
             && matches!(
                 tecla.code,

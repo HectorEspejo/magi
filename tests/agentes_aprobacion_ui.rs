@@ -1131,8 +1131,17 @@ fn una_clave_mala_vuelve_a_pedirse_hasta_tres_veces_y_luego_bloquea() {
     prueba.escribir("otra");
     prueba.ctrl_k();
     assert!(resoluciones(&prueba.drenar()).is_empty());
-    // Pero se puede rechazar.
+    // Pero se puede rechazar. Sin campo, la guarda de la vista (armada al
+    // llegar el detalle y renovada por lo tecleado) se traga la `x` de una
+    // contraseña tecleada de corrido (C-2 de la revisión de cierre de la 18b);
+    // vencida, `x` abre el motivo.
+    assert!(prueba.app.agentes.guarda.hasta.is_some(), "guarda armada");
+    prueba.app.agentes.guarda.hasta = Some(Instant::now() + Duration::from_secs(30));
     prueba.tecla(KeyCode::Char('x'));
+    assert_eq!(prueba.fase(), Some(FaseAprobacion::Revisando));
+    prueba.app.agentes.guarda.hasta = Some(Instant::now() - Duration::from_millis(1));
+    prueba.tecla(KeyCode::Char('x'));
+    assert_eq!(prueba.fase(), Some(FaseAprobacion::Motivo));
     prueba.tecla(KeyCode::Enter);
     let resueltas = resoluciones(&prueba.drenar());
     assert_eq!(resueltas.len(), 1);
@@ -1205,6 +1214,106 @@ fn con_la_clave_en_memoria_no_se_pide_y_se_usa() {
     let resueltas = resoluciones(&enviados);
     assert_eq!(resueltas.len(), 1);
     assert_eq!(resueltas[0].sudo.as_deref(), Some(clave.as_str()));
+}
+
+/// C-2 de la revisión de cierre de la 18b: con la contraseña de sudo en la
+/// memoria de Servicios no hay campo, y quien teclea por costumbre su
+/// contraseña («Hx9Gk2!w») y `↵` no manda nada: la `x` no pasa al motivo del
+/// rechazo (el resto de la contraseña llegaría al agente), porque la guarda de
+/// la vista se arma al llegar el detalle y cada letra que no hace nada la
+/// renueva o, si ya venció, la vuelve a armar. Vencida y sin teclear, `x`
+/// abre el motivo como siempre; y `Esc` cierra el diálogo con la guarda
+/// activa.
+#[test]
+fn con_la_clave_en_memoria_una_x_tecleada_no_manda_el_resto_como_motivo() {
+    let mut prueba = Prueba::nueva(80, 24);
+    let host = prueba.host_id("web-01");
+    let id = agente(130);
+    prueba.app.servicios.memoria_sudo.insert(
+        host,
+        MemoriaSudo {
+            contrasena: Zeroizing::new(clave_de_prueba()),
+            ultimo_uso: Instant::now(),
+        },
+    );
+    prueba.abrir(id, orden(id, host, "sudo -- id", NecesidadSudo::ConClave));
+    assert!(
+        prueba.app.agentes.guarda.hasta.is_some(),
+        "la guarda se arma al llegar el detalle"
+    );
+    prueba.app.agentes.guarda.hasta = Some(Instant::now() + Duration::from_secs(30));
+    prueba.escribir("Hx9Gk2!w");
+    prueba.tecla(KeyCode::Enter);
+    assert_eq!(prueba.fase(), Some(FaseAprobacion::Revisando));
+    let enviados = prueba.drenar();
+    assert!(resoluciones(&enviados).is_empty(), "{enviados:?}");
+    assert!(!format!("{enviados:?}").contains("9Gk2"));
+    assert!(
+        prueba.mensaje().contains("no hace falta escribirla"),
+        "{}",
+        prueba.mensaje()
+    );
+    // Vencida, la primera letra que no hace nada la vuelve a armar.
+    prueba.app.agentes.guarda.hasta = Some(Instant::now() - Duration::from_millis(1));
+    prueba.tecla(KeyCode::Char('H'));
+    assert!(prueba.app.agentes.guarda.activa(Instant::now()));
+    prueba.app.agentes.guarda.hasta = Some(Instant::now() + Duration::from_secs(30));
+    prueba.tecla(KeyCode::Char('x'));
+    assert_eq!(prueba.fase(), Some(FaseAprobacion::Revisando));
+    assert!(resoluciones(&prueba.drenar()).is_empty());
+    // Vencida y sin teclear, `x` abre el motivo y `↵` rechaza sin él.
+    prueba.app.agentes.guarda.hasta = Some(Instant::now() - Duration::from_millis(1));
+    prueba.tecla(KeyCode::Char('x'));
+    assert_eq!(prueba.fase(), Some(FaseAprobacion::Motivo));
+    prueba.tecla(KeyCode::Enter);
+    let resueltas = resoluciones(&prueba.drenar());
+    assert_eq!(resueltas.len(), 1);
+    assert_eq!(resueltas[0].decision, DecisionAgente::Rechazar);
+    assert_eq!(resueltas[0].motivo, None);
+    // Con la guarda activa, `Esc` sí cierra un diálogo sin campo.
+    let otra = agente(131);
+    prueba.abrir(
+        otra,
+        orden(otra, host, "sudo -- id", NecesidadSudo::ConClave),
+    );
+    assert!(prueba.app.agentes.guarda.activa(Instant::now()));
+    prueba.tecla(KeyCode::Esc);
+    assert_ne!(
+        prueba.aprobacion().map(|dialogo| dialogo.peticion),
+        Some(otra),
+        "Esc la cierra"
+    );
+}
+
+/// C-1 en la vista: lo que se teclea mientras carga el detalle no hace nada y,
+/// si lo que llega no tiene campo donde escribirlo, arma la guarda de la
+/// vista: la `x` que sigue no abre el motivo.
+#[test]
+fn lo_tecleado_mientras_carga_arma_la_guarda_si_lo_que_llega_no_tiene_campo() {
+    let mut prueba = Prueba::nueva(80, 24);
+    let host = prueba.host_id("web-01");
+    let id = agente(132);
+    let espera = prueba.pedir(id);
+    prueba.escribir("abc");
+    assert_eq!(prueba.fase(), Some(FaseAprobacion::Cargando));
+    assert!(prueba.app.agentes.guarda.hasta.is_none());
+    prueba.servidor(MensajeServidor::DetallePeticion {
+        peticion_id: espera,
+        detalle: Some(orden(id, host, "uptime", NecesidadSudo::No)),
+    });
+    assert_eq!(prueba.fase(), Some(FaseAprobacion::Revisando));
+    assert!(prueba.app.agentes.guarda.hasta.is_some(), "guarda armada");
+    prueba.app.agentes.guarda.hasta = Some(Instant::now() + Duration::from_secs(30));
+    prueba.tecla(KeyCode::Char('x'));
+    assert_eq!(prueba.fase(), Some(FaseAprobacion::Revisando));
+    // Sin teclear mientras carga, una petición sin sudo no arma nada.
+    prueba.tecla(KeyCode::Esc);
+    prueba.app.agentes.guarda.hasta = None;
+    let otra = agente(133);
+    prueba.abrir(otra, orden(otra, host, "uptime", NecesidadSudo::No));
+    assert!(prueba.app.agentes.guarda.hasta.is_none());
+    prueba.tecla(KeyCode::Char('x'));
+    assert_eq!(prueba.fase(), Some(FaseAprobacion::Motivo));
 }
 
 #[test]

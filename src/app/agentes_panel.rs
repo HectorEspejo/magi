@@ -22,6 +22,19 @@
 //!   resolvió, el agente la canceló, caducó), el panel no carga la siguiente
 //!   solo y arma su guarda de teclas: lo que se tecleaba para la que se fue no
 //!   cae en `t`, `m`, `q`…
+//! - Lo mismo cuando la elegida no tiene dónde escribir lo que se teclea
+//!   (revisión de cierre de la 18b, C-1 y C-2): mientras carga, lo de escribir
+//!   es suyo y no hace nada (salvo `Esc`, que cierra); si llega una petición de
+//!   sudo sin campo (la contraseña en memoria, o bloqueada tras tres
+//!   rechazos), o lo tecleado al cargar no tiene dónde ir, se arma la guarda, y
+//!   cada tecla de escribir que no hace nada la vuelve a armar: la contraseña
+//!   tecleada de corrido, como la pide la barra, no cae en `q` (y de ahí al
+//!   terminal), `t`, `m` ni `x` (su motivo llegaría al agente). `Esc` y
+//!   `prefijo k` siguen cerrando.
+//! - El resumen FIN del host cuenta como visto al cerrar el panel solo si se
+//!   pintó entero (todas sus filas, aunque fuera bajando por ellas), por
+//!   resumen (C-3): el que no cupo, el que tapaba el modo estrecho o el que
+//!   llegó después del último pintado sigue esperando.
 //! - Las peticiones del panel y las de la vista Agentes son la misma cola (la
 //!   lista del servidor): lo resuelto en un sitio desaparece del otro.
 //! - Lo que delibera abre la deliberación MAGI **encima** del panel. Como los
@@ -35,6 +48,7 @@
 //! orden, el diff o el comando de la elegida: por eso aquí «baja hasta el
 //! final» dice `PgDn`.
 
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -52,10 +66,11 @@ use crate::app::agentes::{
     DestinoFijo, DialogoAgentes, FormularioModo, GuardaDeTeclas, PedidoLibre, QuitadosPropios,
 };
 use crate::app::agentes_aprobacion::{
-    escribe_o_obsoleta, tiene_texto_a_medias, DialogoAprobacion, FaseAprobacion, Siguiente,
+    es_de_escribir, escribe_o_obsoleta, por_que_no_se_escribe, tiene_texto_a_medias,
+    DialogoAprobacion, FaseAprobacion, Siguiente,
 };
 use crate::protocolo::MensajeCliente;
-use crate::ui::disposicion::Lista;
+use crate::ui::disposicion::{FinPintado, Lista};
 
 use super::{App, Dialogo};
 
@@ -183,13 +198,22 @@ pub struct PanelAgentes {
     /// cierre que no pidió la persona: la siguiente no se carga sola.
     pub cargar_al_elegir: bool,
     /// La guarda de teclas tras un cierre de la elegida que no pidió la
-    /// persona (las de escribir no llegan a `t`, `m`, `q`…).
+    /// persona, o al llegar una elegida sin campo donde escribir lo que se
+    /// teclea (las de escribir no llegan a `t`, `m`, `q`, `x`…).
     pub guarda: GuardaDeTeclas,
     /// Se pulsó el prefijo dentro del panel: `k` lo cierra; cualquier otra
     /// tecla se traga (nada llega al remoto).
     pub prefijo: bool,
     /// Cuándo se abrió.
     pub abierto_en: Instant,
+    /// Las filas del resumen FIN DE LA VÍA LIBRE de este host que llegaron a
+    /// pintarse en el panel (su posición entre las del host), por resumen: el
+    /// modo y la hora de armado (`generado_epoca`, que sube si se le une otro).
+    /// Las apunta el pintado (`Disposicion::fin_pintado`) y se juntan entre
+    /// pintados (el FIN largo se ve bajando): al cerrar el panel, solo cuenta
+    /// como visto el resumen con todas sus filas pintadas (C-3). Lo que llega
+    /// de nuevo de un modo lo olvida.
+    pub fin_visto: HashMap<(i64, i64), HashSet<usize>>,
 }
 
 impl PanelAgentes {
@@ -205,7 +229,35 @@ impl PanelAgentes {
             guarda: GuardaDeTeclas::default(),
             prefijo: false,
             abierto_en: Instant::now(),
+            fin_visto: HashMap::new(),
         }
+    }
+
+    /// Apunta las filas de FIN que se pintaron en el último pintado.
+    pub fn apuntar_fin_pintado(&mut self, pintado: &[FinPintado]) {
+        for resumen in pintado {
+            self.fin_visto
+                .entry((resumen.modo_id, resumen.generado))
+                .or_default()
+                .extend(resumen.filas.iter().copied());
+        }
+    }
+
+    /// ¿Se pintaron en el panel las `filas` filas que tiene este host en el
+    /// resumen de ese modo y esa hora de armado? Sin filas, no.
+    #[must_use]
+    pub fn fin_visto_entero(&self, modo_id: i64, generado: i64, filas: usize) -> bool {
+        filas > 0
+            && self
+                .fin_visto
+                .get(&(modo_id, generado))
+                .is_some_and(|vistas| (0..filas).all(|indice| vistas.contains(&indice)))
+    }
+
+    /// Lo que llega otra vez de un modo es nuevo: sus filas pintadas ya no
+    /// cuentan.
+    pub fn olvidar_fin_de(&mut self, modo_id: i64) {
+        self.fin_visto.retain(|(modo, _), _| *modo != modo_id);
     }
 
     /// Pega texto en el campo de la elegida con el foco (la contraseña de sudo
@@ -596,9 +648,11 @@ impl App {
 
     /// `Esc`, `q` o `prefijo k`: cierra el panel, salvo con la elegida en
     /// vuelo (la resolución ya salió), hasta su plazo. La elegida se suelta
-    /// (sus `Zeroizing` se ponen a cero), lo de FIN del host cuenta como visto
-    /// y nada vuelve al terminal: la tecla la consume el panel. Devuelve el
-    /// panel si sigue abierto.
+    /// (sus `Zeroizing` se ponen a cero), lo de FIN del host que se pintó
+    /// entero cuenta como visto (por resumen: el que no se vio, o llegó
+    /// después del último pintado, sigue esperando y la barra lo dice) y nada
+    /// vuelve al terminal: la tecla la consume el panel. Devuelve el panel si
+    /// sigue abierto.
     fn cerrar_panel(&mut self, panel: Box<PanelAgentes>) -> Option<Box<PanelAgentes>> {
         if let Some(elegida) = panel.elegida.as_deref() {
             if matches!(
@@ -613,7 +667,17 @@ impl App {
                 return Some(panel);
             }
         }
-        self.agentes.resumenes.marcar_vistos_en_panel(panel.host_id);
+        // Las filas de cada resumen de este host, tal como están ahora.
+        let filas = self.filas_del_panel(panel.host_id);
+        self.agentes
+            .resumenes
+            .marcar_vistos_en_panel_si(panel.host_id, |modo_id, generado| {
+                let es_suya = |fila: &&FilaPanel| {
+                    matches!(fila, FilaPanel::Fin { modo_id: modo, .. } if *modo == modo_id)
+                };
+                let suyas = filas.iter().filter(es_suya).count();
+                panel.fin_visto_entero(modo_id, generado, suyas)
+            });
         drop(panel);
         self.sucio = true;
         None
@@ -779,23 +843,36 @@ impl App {
     ) -> Option<Box<PanelAgentes>> {
         let ahora = Instant::now();
         let control = tecla.modifiers.contains(KeyModifiers::CONTROL);
-        // 0. Tras un cierre que la persona no pidió, lo que siga escribiendo
-        // no cae en los atajos (`t`, `q`, `m`…).
-        if panel.guarda.traga(&tecla, ahora) {
-            panel.prefijo = false;
-            return Some(panel);
-        }
-        // `prefijo k` cierra; cualquier otra cosa detrás del prefijo (también
-        // el prefijo otra vez) se traga: nada llega al remoto.
+        // `prefijo k` cierra, también con la guarda armada (nadie teclea
+        // `Ctrl+]` dentro de una contraseña); cualquier otra cosa detrás del
+        // prefijo (también el prefijo otra vez) se traga: nada llega al remoto.
         if panel.prefijo {
             panel.prefijo = false;
             if !control && tecla.code == KeyCode::Char('k') {
                 return self.cerrar_panel(panel);
             }
+            // Si la guarda está activa, la renueva.
+            panel.guarda.traga(&tecla, ahora);
             return Some(panel);
         }
         if crate::teclas::es_prefijo(&tecla, self.prefijo) {
             panel.prefijo = true;
+            return Some(panel);
+        }
+        // 0. La guarda: tras un cierre que la persona no pidió, o con una
+        // petición de sudo sin campo (la contraseña en memoria o bloqueada),
+        // lo que siga escribiendo no cae en los atajos (`t`, `q`, `m`, `x`…).
+        // Con la petición de sudo a la vista, `Esc` sí la cierra: nadie lo
+        // teclea dentro de una contraseña y es la salida que tiene la persona.
+        let sin_campo = panel
+            .elegida
+            .as_deref()
+            .is_some_and(DialogoAprobacion::sudo_sin_campo);
+        let esc_que_cierra = sin_campo && tecla.code == KeyCode::Esc;
+        if !esc_que_cierra && panel.guarda.traga(&tecla, ahora) {
+            if let Some(elegida) = panel.elegida.as_deref().filter(|_| sin_campo) {
+                self.mensaje(por_que_no_se_escribe(elegida), false);
+            }
             return Some(panel);
         }
         // `↑` `↓` eligen fila, también con un campo de texto (con sus rechazos).
@@ -810,7 +887,19 @@ impl App {
             }
             _ => {}
         }
-        // 1. Se escribe en la elegida (la contraseña, el motivo) o está
+        // 1. La elegida todavía carga (el detalle no ha llegado y no se sabe si
+        // tendrá campo): lo de escribir es suyo y no hace nada, salvo `Esc`,
+        // que cierra el panel. Si lo que llega no tiene dónde escribirlo, se
+        // arma la guarda (`DialogoAprobacion::armar_guarda_al_llegar`).
+        if es_de_escribir(&tecla)
+            && panel
+                .elegida
+                .as_deref()
+                .is_some_and(|elegida| elegida.fase == FaseAprobacion::Cargando)
+        {
+            return self.tecla_a_la_elegida(panel, tecla);
+        }
+        // 2. Se escribe en la elegida (la contraseña, el motivo) o está
         // obsoleta: la tecla es suya, salvo `Esc` en la obsoleta, que cierra el
         // panel sin más efecto.
         if panel.elegida.as_deref().is_some_and(escribe_o_obsoleta) {
@@ -823,7 +912,7 @@ impl App {
             }
             return self.tecla_a_la_elegida(panel, tecla);
         }
-        // 2. Los atajos del panel.
+        // 3. Los atajos del panel.
         let filas = self.filas_del_panel(panel.host_id);
         let claves: Vec<ClaveFila> = filas.iter().map(FilaPanel::clave).collect();
         let actual = filas.get(panel.cursor.posicion(&claves)).cloned();
@@ -931,6 +1020,7 @@ impl App {
                 Some(FilaPanel::Fin { modo_id, host, .. }) => {
                     self.reintentar_fin_desde_panel(modo_id, &host);
                 }
+                _ if sin_campo => self.rearmar_guarda_sin_campo(&mut panel, ahora),
                 _ => self.mensaje(
                     "r vuelve a comprobar un host «sin comprobar» del resumen FIN DE LA VÍA LIBRE",
                     true,
@@ -940,10 +1030,26 @@ impl App {
             KeyCode::Char('t') if !control => self.terminar_via_libre_del_host(&panel),
             KeyCode::Char('s') if !control => self.olvidar_sudo_del_host(&panel),
             KeyCode::Char('a') if !control => return self.aceptar_desde_panel(panel),
-            // Lo demás se traga.
+            // Lo demás se traga. En una petición de sudo sin campo, lo de
+            // escribir que no hace nada (la contraseña tecleada por costumbre)
+            // vuelve a armar la guarda: la `x`, la `q` o la `t` que vengan
+            // detrás no son atajos.
+            _ if sin_campo && es_de_escribir(&tecla) => {
+                self.rearmar_guarda_sin_campo(&mut panel, ahora);
+            }
             _ => {}
         }
         Some(panel)
+    }
+
+    /// Una tecla de escribir no hizo nada con una petición de sudo sin campo
+    /// elegida: arma la guarda del panel (la anterior ya venció: si no, la
+    /// habría tragado) y dice por qué no se escribe.
+    fn rearmar_guarda_sin_campo(&mut self, panel: &mut PanelAgentes, ahora: Instant) {
+        panel.guarda.armar(ahora);
+        if let Some(elegida) = panel.elegida.as_deref() {
+            self.mensaje(por_que_no_se_escribe(elegida), false);
+        }
     }
 
     /// Una tecla a la petición elegida (la de la aprobación). `Cerrar` no
@@ -959,7 +1065,7 @@ impl App {
         let Some(mut elegida) = panel.elegida.take() else {
             return Some(panel);
         };
-        match self.manejar_tecla_aprobacion(&mut elegida, tecla, true) {
+        match self.manejar_tecla_aprobacion(&mut elegida, tecla, &mut panel.guarda, true) {
             Siguiente::Seguir => panel.elegida = Some(elegida),
             Siguiente::Cerrar if tecla.code == KeyCode::Esc => {
                 drop(elegida);
@@ -1400,6 +1506,32 @@ mod pruebas {
             );
         }
         assert_eq!(ClasePeticion::LeerSensible.texto(), "leer un sensible");
+    }
+
+    /// C-3 de la revisión de cierre de la 18b: lo pintado de un resumen FIN se
+    /// junta entre pintados (se ve bajando) y solo cuenta entero con todas sus
+    /// filas, para ese modo y esa hora de armado; lo que llega de nuevo de un
+    /// modo lo olvida.
+    #[test]
+    fn lo_pintado_del_fin_se_junta_y_solo_cuenta_entero() {
+        let mut panel = PanelAgentes::nuevo(1, "web-01");
+        let pintado = |modo_id, generado, filas: &[usize]| FinPintado {
+            modo_id,
+            generado,
+            filas: filas.to_vec(),
+        };
+        assert!(!panel.fin_visto_entero(7, 100, 3));
+        panel.apuntar_fin_pintado(&[pintado(7, 100, &[0, 1])]);
+        assert!(!panel.fin_visto_entero(7, 100, 3), "falta la tercera");
+        panel.apuntar_fin_pintado(&[pintado(7, 100, &[1, 2]), pintado(8, 5, &[0])]);
+        assert!(panel.fin_visto_entero(7, 100, 3));
+        assert!(!panel.fin_visto_entero(7, 101, 3), "otra hora de armado");
+        assert!(!panel.fin_visto_entero(7, 100, 4), "ahora tiene más filas");
+        assert!(!panel.fin_visto_entero(7, 100, 0), "sin filas no cuenta");
+        assert!(panel.fin_visto_entero(8, 5, 1));
+        panel.olvidar_fin_de(7);
+        assert!(!panel.fin_visto_entero(7, 100, 3));
+        assert!(panel.fin_visto_entero(8, 5, 1));
     }
 
     // ---------------------------------------------------------------- arnés

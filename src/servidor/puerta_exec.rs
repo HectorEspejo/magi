@@ -12,7 +12,8 @@
 //! `CanalVigilado` y `ConexionTomada` limpian en su `Drop`).
 //!
 //! - **`ejecutar`** y **`logs`** usan `agentes.sh` (`SCRIPT_AGENTES`), por la
-//!   entrada estándar y con el arranque de `terminal::tmux::ARRANQUE`: en la
+//!   entrada estándar y con el arranque de `terminal::tmux::ARRANQUE` (con la
+//!   limpieza de las funciones importadas delante: `ARRANQUE_AGENTES`): en la
 //!   línea de órdenes del host solo van el arranque y los argumentos
 //!   escapados, con las carpetas del sistema delante del `PATH` (Fase 18b,
 //!   T166: el `sh` que interpreta el script no sale de `~/.local/bin`; ver
@@ -87,7 +88,7 @@ use tracing::debug;
 use magi_nucleo::flota::{aplicar_metricas, comando_de_sondeo, evaluar, parsear, EstadoFlota};
 use magi_nucleo::servicios as nucleo;
 use magi_nucleo::servicios::lectura::PrivilegioLeido;
-use magi_nucleo::terminal::tmux::{linea_de_exec, ARRANQUE};
+use magi_nucleo::terminal::tmux::linea_de_exec;
 use zeroize::Zeroizing;
 
 use crate::agentes::foto::{
@@ -118,25 +119,40 @@ pub const SCRIPT_AGENTES: &str = include_str!("../../crates/magi-nucleo/scripts/
 
 /// Las carpetas del sistema que fijan como `PATH` las subórdenes de
 /// `agentes.sh` que llaman a sudo (Fase 18b, T166): la línea `RUTA_SISTEMA=` del
-/// script, que va una sola vez y entera.
-pub const RUTA_SISTEMA: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+/// script, que va una sola vez y entera. Desde la revisión de cierre de la 18b
+/// (R3 y R4), primero las de la distribución, después `/usr/local` (que en un
+/// Mac Intel con Homebrew, o con el grupo `staff` de Debian, es del usuario:
+/// `preparar_libre` lo dice con sus líneas `escribible`) y al final las de NixOS
+/// y Guix, que son de root (sin ellas, allí no había sudo ni coreutils).
+pub const RUTA_SISTEMA: &str = "/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/sbin:/usr/local/bin:\
+/run/wrappers/bin:/run/current-system/sw/bin:/run/setuid-programs:/run/current-system/profile/bin";
 
 /// El principio de esa línea.
 const LINEA_RUTA_SISTEMA: &str = "RUTA_SISTEMA=";
 
+/// El principio de la línea `RAIZ_EJECUCION=` de `agentes.sh` (revisión de
+/// cierre, R5): donde están los directorios de ejecución de los usuarios
+/// (`/run/user`), que el grupo C de la foto mira. Las pruebas la cambian para
+/// no mirar las unidades de verdad de quien las corre.
+const LINEA_RAIZ_EJECUCION: &str = "RAIZ_EJECUCION=";
+
 /// Gancho de pruebas de `RUTA_SISTEMA` (solo en las compilaciones de
 /// depuración): por servidor (por el directorio de su puerta, como
-/// `puerta::GanchoPruebas`, que es `Copy` y por eso no lo lleva), la línea
-/// `RUTA_SISTEMA=` con la que se manda el script.
+/// `puerta::GanchoPruebas`, que es `Copy` y por eso no lo lleva), la carpeta
+/// que va delante de las del sistema en la línea `RUTA_SISTEMA=` con la que se
+/// manda el script.
 static HAY_RUTAS_SISTEMA: AtomicBool = AtomicBool::new(false);
-static RUTAS_SISTEMA: LazyLock<std::sync::Mutex<HashMap<PathBuf, String>>> =
+static RUTAS_SISTEMA: LazyLock<std::sync::Mutex<HashMap<PathBuf, PathBuf>>> =
     LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 
 /// Gancho de pruebas (`#[doc(hidden)]`): el servidor de esas rutas manda
 /// `agentes.sh` con `delante` antes de las carpetas del sistema en
 /// `RUTA_SISTEMA`, para que las subórdenes con sudo encuentren los binarios
 /// falsos de la prueba (`sudo`, `setpriv`…) y **nunca el `sudo` real** de quien
-/// corre las pruebas (en la CI de GitHub, sin contraseña y como root). `None`
+/// corre las pruebas (en la CI de GitHub, sin contraseña y como root), y con
+/// `RAIZ_EJECUCION` en `<delante>/run-user` (ver [`raiz_ejecucion_de_pruebas`]),
+/// para que la foto no mire las unidades transitorias de verdad de quien corre
+/// las pruebas (cambian solas: un tmux o una aplicación que se abre). `None`
 /// lo quita. Solo actúa en las compilaciones de depuración: en las de release
 /// el script va siempre tal cual. `tests/comun` lo fija solo con
 /// `OpcionesEscenario.binarios`.
@@ -149,13 +165,50 @@ pub fn fijar_ruta_sistema_de_pruebas(rutas: &Rutas, delante: Option<&Path>) {
     let mut mapa = RUTAS_SISTEMA.lock().unwrap_or_else(PoisonError::into_inner);
     match delante {
         Some(directorio) => {
-            mapa.insert(clave, format!("{}:{RUTA_SISTEMA}", directorio.display()));
+            mapa.insert(clave, directorio.to_path_buf());
             HAY_RUTAS_SISTEMA.store(true, Ordering::SeqCst);
         }
         None => {
             mapa.remove(&clave);
         }
     }
+}
+
+/// La `RAIZ_EJECUCION` con la que el gancho de pruebas manda el script a los
+/// hosts de un servidor cuyo `delante` es esta carpeta (`#[doc(hidden)]`): una
+/// prueba que quiera unidades de systemd «de ejecución» en la foto las crea en
+/// `<esto>/<uid>/systemd/transient` (o `user`).
+#[doc(hidden)]
+#[must_use]
+pub fn raiz_ejecucion_de_pruebas(delante: &Path) -> PathBuf {
+    delante.join("run-user")
+}
+
+/// `script` con su línea `<prefijo>` cambiada por `valor` (entre comillas
+/// simples). Si no la tiene (un trozo del script), lo deja igual.
+fn con_linea(script: &str, prefijo: &str, valor: &str) -> String {
+    assert!(
+        !valor.contains(['\'', '\n', '\r', '\0']),
+        "{} de pruebas no válida: {valor:?}",
+        prefijo.trim_end_matches('=')
+    );
+    let mut resultado = String::with_capacity(script.len() + valor.len());
+    let mut cambiada = false;
+    for linea in script.split_inclusive('\n') {
+        if !cambiada && linea.starts_with(prefijo) {
+            resultado.push_str(prefijo);
+            resultado.push('\'');
+            resultado.push_str(valor);
+            resultado.push('\'');
+            if linea.ends_with('\n') {
+                resultado.push('\n');
+            }
+            cambiada = true;
+        } else {
+            resultado.push_str(linea);
+        }
+    }
+    resultado
 }
 
 /// `script` con su línea `RUTA_SISTEMA=` cambiada por `ruta_sistema` (entre
@@ -169,27 +222,20 @@ pub fn fijar_ruta_sistema_de_pruebas(rutas: &Rutas, delante: Option<&Path>) {
 #[doc(hidden)]
 #[must_use]
 pub fn con_ruta_sistema(script: &str, ruta_sistema: &str) -> String {
-    assert!(
-        !ruta_sistema.contains(['\'', '\n', '\r', '\0']),
-        "RUTA_SISTEMA de pruebas no válida: {ruta_sistema:?}"
-    );
-    let mut resultado = String::with_capacity(script.len() + ruta_sistema.len());
-    let mut cambiada = false;
-    for linea in script.split_inclusive('\n') {
-        if !cambiada && linea.starts_with(LINEA_RUTA_SISTEMA) {
-            resultado.push_str(LINEA_RUTA_SISTEMA);
-            resultado.push('\'');
-            resultado.push_str(ruta_sistema);
-            resultado.push('\'');
-            if linea.ends_with('\n') {
-                resultado.push('\n');
-            }
-            cambiada = true;
-        } else {
-            resultado.push_str(linea);
-        }
-    }
-    resultado
+    con_linea(script, LINEA_RUTA_SISTEMA, ruta_sistema)
+}
+
+/// `script` con su línea `RAIZ_EJECUCION=` cambiada por `raiz` (entre comillas
+/// simples): para las pruebas de caja de `agentes.sh` (`#[doc(hidden)]`) y para
+/// el gancho.
+///
+/// # Panics
+///
+/// Como [`con_ruta_sistema`].
+#[doc(hidden)]
+#[must_use]
+pub fn con_raiz_ejecucion(script: &str, raiz: &str) -> String {
+    con_linea(script, LINEA_RAIZ_EJECUCION, raiz)
 }
 
 /// `agentes.sh` con `ruta_sistema` en su línea `RUTA_SISTEMA=` (pruebas de caja,
@@ -201,18 +247,23 @@ pub fn script_agentes_con_ruta_sistema(ruta_sistema: &str) -> String {
 }
 
 /// El script que se manda a los hosts del servidor de `estado`: el de siempre
-/// o, en las pruebas (solo en depuración), el del gancho de `RUTA_SISTEMA`.
+/// o, en las pruebas (solo en depuración), el del gancho de `RUTA_SISTEMA` (con
+/// su `RAIZ_EJECUCION`).
 async fn script_de(estado: &Estado) -> Cow<'static, str> {
     let rutas = estado.lock().await.rutas.clone();
-    match ruta_de_pruebas(&rutas) {
-        Some(ruta) => Cow::Owned(con_ruta_sistema(SCRIPT_AGENTES, &ruta)),
+    match delante_de_pruebas(&rutas) {
+        Some(delante) => {
+            let script = con_ruta_sistema(SCRIPT_AGENTES, &ruta_con_delante(&delante));
+            let raiz = raiz_ejecucion_de_pruebas(&delante);
+            Cow::Owned(con_raiz_ejecucion(&script, &raiz.to_string_lossy()))
+        }
         None => Cow::Borrowed(SCRIPT_AGENTES),
     }
 }
 
-/// La `RUTA_SISTEMA` del gancho de pruebas del servidor de esas rutas (solo en
-/// las compilaciones de depuración y si alguna prueba lo fijó).
-fn ruta_de_pruebas(rutas: &Rutas) -> Option<String> {
+/// La carpeta del gancho de pruebas del servidor de esas rutas (solo en las
+/// compilaciones de depuración y si alguna prueba lo fijó).
+fn delante_de_pruebas(rutas: &Rutas) -> Option<PathBuf> {
     if !cfg!(debug_assertions) || !HAY_RUTAS_SISTEMA.load(Ordering::Relaxed) {
         return None;
     }
@@ -222,6 +273,17 @@ fn ruta_de_pruebas(rutas: &Rutas) -> Option<String> {
         .unwrap_or_else(PoisonError::into_inner)
         .get(&clave)
         .cloned()
+}
+
+/// `RUTA_SISTEMA` con `delante` antes de las carpetas del sistema.
+fn ruta_con_delante(delante: &Path) -> String {
+    format!("{}:{RUTA_SISTEMA}", delante.display())
+}
+
+/// La `RUTA_SISTEMA` del gancho de pruebas del servidor de esas rutas (solo en
+/// las compilaciones de depuración y si alguna prueba lo fijó).
+fn ruta_de_pruebas(rutas: &Rutas) -> Option<String> {
+    delante_de_pruebas(rutas).map(|delante| ruta_con_delante(&delante))
 }
 
 /// Las carpetas del sistema que van delante del `PATH` en la línea del `exec`
@@ -253,37 +315,78 @@ fn ruta_sistema_del_script(script: &str) -> &str {
 
 /// La línea del `exec` de una suborden de `agentes.sh`: los argumentos escapados
 /// (`sh -c <arranque> magi-agentes <suborden> <datos…>`) con
-/// `PATH=<RUTA_SISTEMA>:"$PATH"` delante (Fase 18b, T166). El shell de acceso
-/// del usuario busca `sh` con ese `PATH`: el intérprete sale de las carpetas del
-/// sistema, nunca de `~/.local/bin` (un `sh` falso ahí recibiría el script y,
-/// tras él, la contraseña de sudo). En un host sin esas carpetas (Termux), `sh`
-/// sale de su propio `PATH`, que va detrás. Es una asignación delante de la
-/// orden, no `PATH=…; export PATH; exec sh`, para que la entiendan también los
-/// shells de acceso que no son POSIX pero la admiten (fish 3.1 o posterior); el
-/// script quita ese prefijo para lo que sigue con el `PATH` del usuario.
+/// `PATH=<RUTA_SISTEMA>:"$PATH" command` delante (Fase 18b, T166). El shell de
+/// acceso del usuario busca `sh` con ese `PATH`: el intérprete sale de las
+/// carpetas del sistema, nunca de `~/.local/bin` (un `sh` falso ahí recibiría el
+/// script y, tras él, la contraseña de sudo). `command` se salta las funciones
+/// del shell de acceso (sh, bash, zsh y fish): una función `sh` puesta en su
+/// arranque no se queda con el script (revisión de cierre, R2). En un host sin
+/// esas carpetas (Termux), `sh` sale de su propio `PATH`, que va detrás. Es una
+/// asignación delante de la orden, no `PATH=…; export PATH; exec sh`, para que
+/// la entiendan también los shells de acceso que no son POSIX pero la admiten
+/// (fish 3.1 o posterior); el script quita ese prefijo para lo que sigue con el
+/// `PATH` del usuario.
 fn linea_del_exec(argumentos: &[String], script: &str) -> String {
     let ruta = shell_escape::unix::escape(ruta_sistema_del_script(script).into());
-    format!("PATH={ruta}:\"$PATH\" {}", linea_de_exec(argumentos))
+    format!(
+        "PATH={ruta}:\"$PATH\" command {}",
+        linea_de_exec(argumentos)
+    )
 }
 
 /// Lo que ve el script en `$0`.
 const PROGRAMA: &str = "magi-agentes";
 
+/// Lo primero de los arranques de `agentes.sh` ([`ARRANQUE_AGENTES`] y
+/// [`ARRANQUE_CON_ENTRADA`]), antes del primer `printf`, `read`, `[` o `cat`
+/// (revisión de cierre de la 18b, R2): `set +xv` (un `SHELLOPTS=xtrace` en el
+/// entorno escribiría en la salida de error lo que se ejecuta, contraseña
+/// incluida) y, si el `sh` es bash, quitar todas las funciones que importó del
+/// entorno (`BASH_FUNC_<nombre>%%`: un `read` o un `printf` exportados desde el
+/// arranque del shell de acceso se quedarían el script y la contraseña). En
+/// modo POSIX, que es como corre bash cuando se llama `sh`, `set` y `unset` son
+/// órdenes especiales y van antes que las funciones; `compgen` no, y por eso se
+/// quita primero; `--`, porque bash importa también nombres que empiezan por
+/// `-`. Sin rangos ni `case` dentro de `$( )` (el bash 3.2 de macOS, D-76). Un
+/// nombre con `*` o `?` podría expandirse y quedarse, pero el script no llama a
+/// nada con esos nombres. Con dash o BusyBox, `BASH_VERSION` está vacía (no
+/// importan funciones) y no se hace nada más. Va en la línea de órdenes del
+/// `exec`: tiene que caber corta.
+macro_rules! limpieza_de_arranque {
+    () => {
+        "set +xv; case ${BASH_VERSION-} in ?*) unset -f compgen; \
+unset -f -- $(compgen -A function 2>/dev/null);; esac; "
+    };
+}
+
+/// El arranque de las subórdenes de `agentes.sh` que no reciben nada por la
+/// entrada después del script: el de `terminal::tmux::ARRANQUE` (lee el script
+/// entero con `cat` y lo ejecuta solo si acaba en `#MAGI-FIN`; si no, sale con
+/// 70) con la limpieza de las funciones importadas delante (revisión de cierre,
+/// R2). Una prueba comprueba que el final es el de tmux.
+pub const ARRANQUE_AGENTES: &str = concat!(
+    limpieza_de_arranque!(),
+    "S=$(cat) || exit 70; case $S in *'#MAGI-FIN') eval \"$S\" ;; *) exit 70 ;; esac"
+);
+
 /// El arranque de las subórdenes que reciben algo por la entrada después del
 /// script: la contraseña de sudo (`sudo_validar`, `ejecutar_sudo`, `escribir` y
 /// `foto_sudo`) o la orden de `ejecutar_libre` ([`MARCA_FIN_ORDEN`]). A
-/// diferencia de `ARRANQUE` (que hace `cat` hasta el fin de la entrada, y se
-/// llevaría la contraseña con el script), lee línea a línea hasta la marca
-/// `#MAGI-FIN` y
+/// diferencia de [`ARRANQUE_AGENTES`] (que hace `cat` hasta el fin de la
+/// entrada, y se llevaría la contraseña con el script), lee línea a línea hasta
+/// la marca `#MAGI-FIN` y
 /// deja el resto de la entrada sin leer: `read` no pasa de su línea en una
 /// tubería. Sale con 70, sin ejecutar nada, si la entrada acaba sin la marca.
 /// El salto de línea se obtiene con `printf` para no meter uno suelto en la
 /// línea de órdenes del `exec`. La contraseña no va con el script: la manda MAGI
 /// después de ver [`MARCA_LISTO`], que el propio script escribe justo antes de
-/// leerla.
-pub const ARRANQUE_CON_ENTRADA: &str = "N=$(printf '\\nx'); N=${N%x}; S=; \
+/// leerla. Lleva delante la misma limpieza de las funciones importadas.
+pub const ARRANQUE_CON_ENTRADA: &str = concat!(
+    limpieza_de_arranque!(),
+    "N=$(printf '\\nx'); N=${N%x}; S=; \
 while IFS= read -r L || [ -n \"$L\" ]; do S=$S$L$N; [ \"$L\" = '#MAGI-FIN' ] && break; done; \
-case $S in *\"#MAGI-FIN$N\") eval \"$S\" ;; *) exit 70 ;; esac";
+case $S in *\"#MAGI-FIN$N\") eval \"$S\" ;; *) exit 70 ;; esac"
+);
 
 /// Lo que escribe `agentes.sh` (`sudo_validar`, `ejecutar_sudo` y `escribir`), ella
 /// sola y como primera línea de su salida estándar, justo antes de leer la
@@ -538,7 +641,7 @@ fn argumentos_de_script(
     entrada: EntradaScript<'_>,
 ) -> Vec<String> {
     let arranque = match entrada {
-        EntradaScript::Ninguna => ARRANQUE,
+        EntradaScript::Ninguna => ARRANQUE_AGENTES,
         EntradaScript::Clave(_) | EntradaScript::Texto(_) => ARRANQUE_CON_ENTRADA,
     };
     let mut argumentos = vec![
@@ -1327,8 +1430,9 @@ pub(super) fn error_de_sudo(codigo: i32) -> ErrorPuerta {
         ),
         SALIDA_SIN_HERRAMIENTA => ErrorPuerta::nuevo(
             CodigoError::SinPermisoEnHost,
-            "El host no tiene sudo (o le falta alguna herramienta que MAGI necesita para usarlo), así \
-             que no se puede hacer eso con privilegios. No se ejecutó nada.",
+            "El host no tiene sudo en las carpetas del sistema (o le falta alguna herramienta que \
+             MAGI necesita para usarlo), así que no se puede hacer eso con privilegios. No se \
+             ejecutó nada.",
         ),
         SALIDA_SUDO_FALLO => ErrorPuerta::nuevo(
             CodigoError::FalloRemoto,
@@ -1678,7 +1782,8 @@ pub const MAX_ORDEN_LIBRE: usize = 16 * 1024;
 /// Lo que ve el agente cuando el bloqueo con el que se preparó el host ya no
 /// está (informe §7.5).
 pub const MENSAJE_BLOQUEO_PERDIDO: &str = "El bloqueo de sudo ya no está disponible en este host: \
-     no se ejecutó nada; pide a la persona que prepare otra vez la vía libre.";
+     no se ejecutó nada; el host queda suspendido hasta que la persona lo acepte otra vez en \
+     MAGI.";
 
 /// La línea que se añade, fuera de las marcas de datos y en `datos.aviso`, a
 /// una orden libre que el bloqueo paró (informe §5.1).
@@ -1826,16 +1931,24 @@ pub(super) async fn preparar_libre(
 /// root\tsi|no
 /// grupos\t<de GRUPOS_ROOT, separados por un espacio>|-
 /// bloqueo\tsetpriv|python3|no
-/// sudo\tsin_clave|con_clave|no_permitido|sin_sudo|plazo|root|necesita_tty|desconocido
+/// sudo\tsin_clave|con_clave|no_permitido|sin_sudo|plazo|root|necesita_tty|desconocido|parcial
 /// hash\tsha256sum|shasum|no
 /// procesos\tproc|ps|no
+/// escribible\t<carpeta>        (ninguna, una o varias; revisión de cierre, R4)
 /// FIN
 /// ```
 ///
 /// La cabecera va la primera; las seis claves, una vez cada una y en cualquier
-/// orden; `FIN` la última y nada detrás. Un valor que no se conoce, un grupo
-/// que no es de [`GRUPOS_ROOT`] (o repetido), una clave de más o de menos, un
-/// retorno de carro o más de 4 KiB: no vale. El error es un texto constante.
+/// orden; `escribible`, una por carpeta (sin repetir y
+/// [`MAX_LINEAS_ESCRIBIBLE`] como mucho, contadas todas), en cualquier sitio
+/// entre la cabecera y `FIN`; `FIN` la última y nada detrás. Un valor que no se
+/// conoce, un grupo que no es de [`GRUPOS_ROOT`] (o repetido), una clave de más
+/// o de menos, una carpeta que no es una ruta absoluta o se repite, un retorno
+/// de carro o más de 4 KiB: no vale. De las carpetas `escribible` solo se
+/// quedan las de [`RUTA_SISTEMA`], en el orden del host: en las pruebas, el
+/// gancho pone delante una carpeta suya (que es del usuario) y no cuenta; en un
+/// host, el script lleva siempre esa misma lista. El error es un texto
+/// constante.
 pub(super) fn leer_preparacion(salida: &[u8]) -> Result<Preparacion, &'static str> {
     if salida.len() > MAX_SALIDA_PREPARAR {
         return Err("más grande de lo que cabe");
@@ -1861,6 +1974,8 @@ pub(super) fn leer_preparacion(salida: &[u8]) -> Result<Preparacion, &'static st
     let mut sudo = None;
     let mut calculadora = None;
     let mut procesos = None;
+    let mut escribibles: Vec<String> = Vec::new();
+    let mut vistas_escribibles: Vec<&str> = Vec::new();
     let mut fin = false;
     for linea in lineas {
         if fin {
@@ -1873,6 +1988,22 @@ pub(super) fn leer_preparacion(salida: &[u8]) -> Result<Preparacion, &'static st
         let (clave, valor) = linea.split_once('\t').ok_or("una línea sin tabulador")?;
         if valor.contains('\t') {
             return Err("un campo de más");
+        }
+        if clave == "escribible" {
+            if !carpeta_escribible_valida(valor) {
+                return Err("escribible no válido");
+            }
+            if vistas_escribibles.contains(&valor) {
+                return Err("un escribible repetido");
+            }
+            if vistas_escribibles.len() >= MAX_LINEAS_ESCRIBIBLE {
+                return Err("demasiados escribibles");
+            }
+            vistas_escribibles.push(valor);
+            if RUTA_SISTEMA.split(':').any(|carpeta| carpeta == valor) {
+                escribibles.push(valor.to_string());
+            }
+            continue;
         }
         let repetida = match clave {
             "root" => poner(
@@ -1922,9 +2053,24 @@ pub(super) fn leer_preparacion(salida: &[u8]) -> Result<Preparacion, &'static st
         sudo: sudo.ok_or("falta sudo")?,
         calculadora: calculadora.ok_or("falta hash")?,
         procesos: procesos.ok_or("faltan los procesos")?,
-        // CONTRATO-S3-COR: las líneas `escribible <carpeta>` (pista R).
-        escribibles: Vec::new(),
+        escribibles,
     })
+}
+
+/// Lo más de líneas `escribible` que se leen de `preparar_libre`: las carpetas
+/// de [`RUTA_SISTEMA`] (diez) y holgura para la del gancho de las pruebas.
+const MAX_LINEAS_ESCRIBIBLE: usize = 16;
+
+/// La carpeta de una línea `escribible`: una ruta absoluta de 1024 bytes como
+/// mucho, sin `//`, sin barra final y sin caracteres de control (el tabulador ya
+/// se quitó al partir la línea).
+fn carpeta_escribible_valida(valor: &str) -> bool {
+    valor.len() > 1
+        && valor.len() <= 1024
+        && valor.starts_with('/')
+        && !valor.ends_with('/')
+        && !valor.contains("//")
+        && !valor.chars().any(char::is_control)
 }
 
 /// Pone el valor si aún no lo hay; `true` si ya lo había (repetido).
@@ -3404,7 +3550,7 @@ mod pruebas {
         let script = con_ruta_sistema(SCRIPT_AGENTES, &ruta_sistema);
         let mut hijo = std::process::Command::new("/bin/sh")
             .arg("-c")
-            .arg(ARRANQUE)
+            .arg(ARRANQUE_AGENTES)
             .arg(PROGRAMA)
             .arg("sudo_n")
             .env_clear()
@@ -3433,7 +3579,7 @@ mod pruebas {
         let script = con_ruta_sistema(SCRIPT_AGENTES, &path);
         let mut hijo = std::process::Command::new("/bin/sh")
             .arg("-c")
-            .arg(ARRANQUE)
+            .arg(ARRANQUE_AGENTES)
             .arg(PROGRAMA)
             .arg("sudo_n")
             .env_clear()
@@ -3560,7 +3706,7 @@ mod pruebas {
             &["5".into(), "ls".into()],
             EntradaScript::Ninguna,
         );
-        assert_eq!(normal[2], ARRANQUE);
+        assert_eq!(normal[2], ARRANQUE_AGENTES);
     }
 
     // ------------------------------------------ la línea del exec (T166)
@@ -3577,7 +3723,7 @@ mod pruebas {
         assert_eq!(ruta_sistema_del_script("echo hola\n"), RUTA_SISTEMA);
         let linea = linea_del_exec(&argumentos_de_prueba(), &cambiado);
         assert!(
-            linea.starts_with("PATH='/tmp/falsos:/usr/bin:/bin':\"$PATH\" sh -c "),
+            linea.starts_with("PATH='/tmp/falsos:/usr/bin:/bin':\"$PATH\" command sh -c "),
             "{linea}"
         );
         assert!(
@@ -3636,12 +3782,15 @@ mod pruebas {
         for acceso in &accesos {
             let correr = |ruta: &Path, path: String| {
                 let script = format!("RUTA_SISTEMA='{}'\n", ruta.display());
+                // Y una función «sh» en el shell de acceso (bash la importa del
+                // entorno; los demás no): «command» se la salta (R2).
                 let salida = std::process::Command::new(&acceso[0])
                     .args(&acceso[1..])
                     .arg("-c")
                     .arg(linea_del_exec(&argumentos, &script))
                     .env_clear()
                     .env("PATH", path)
+                    .env("BASH_FUNC_sh%%", "() { echo FUNCION; }")
                     .output()
                     .expect("el shell de acceso");
                 String::from_utf8_lossy(&salida.stdout).into_owned()
@@ -3656,6 +3805,238 @@ mod pruebas {
             );
             assert_eq!(salida, "bueno magi-agentes x\n", "{acceso:?}");
         }
+    }
+
+    /// Los dos arranques de `agentes.sh` empiezan por la limpieza de las
+    /// funciones importadas, y el de siempre acaba como el de tmux (R2).
+    #[test]
+    fn los_arranques_empiezan_por_la_limpieza_y_el_normal_es_el_de_tmux() {
+        let limpieza = limpieza_de_arranque!();
+        assert!(ARRANQUE_AGENTES.starts_with(limpieza));
+        assert!(ARRANQUE_CON_ENTRADA.starts_with(limpieza));
+        assert_eq!(
+            ARRANQUE_AGENTES.strip_prefix(limpieza),
+            Some(magi_nucleo::terminal::tmux::ARRANQUE)
+        );
+        // Sin saltos de línea sueltos (van en la línea de órdenes) y cortos.
+        for arranque in [ARRANQUE_AGENTES, ARRANQUE_CON_ENTRADA] {
+            assert!(!arranque.contains('\n'), "{arranque}");
+            assert!(arranque.len() < 400, "{} bytes", arranque.len());
+        }
+    }
+
+    /// Un `sh` de prueba para las de las funciones importadas (R2): una carpeta
+    /// «del sistema» con `sh` enlazado a bash (así importa las funciones
+    /// exportadas, como el `sh` de Fedora o Arch), un `sudo` falso y solo las
+    /// órdenes que hacen falta (nunca el `sudo` de verdad).
+    struct SistemaConBash {
+        _temporal: tempfile::TempDir,
+        sistema: PathBuf,
+        usuario: PathBuf,
+        captura: PathBuf,
+        autenticadas: PathBuf,
+        bash: PathBuf,
+    }
+
+    impl SistemaConBash {
+        fn nuevo() -> Option<Self> {
+            use std::os::unix::fs::PermissionsExt as _;
+            let real = |nombre: &str| {
+                ["/usr/bin", "/bin"]
+                    .iter()
+                    .map(|carpeta| Path::new(carpeta).join(nombre))
+                    .find(|ruta| ruta.exists())
+            };
+            let bash = real("bash")?;
+            let temporal = tempfile::tempdir().expect("temporal");
+            let sistema = temporal.path().join("sistema");
+            let usuario = temporal.path().join("usuario");
+            std::fs::create_dir_all(&sistema).unwrap();
+            std::fs::create_dir_all(&usuario).unwrap();
+            std::os::unix::fs::symlink(&bash, sistema.join("sh")).unwrap();
+            for orden in ["id", "sleep", "timeout", "true", "ps", "cat"] {
+                if let Some(ruta) = real(orden) {
+                    std::os::unix::fs::symlink(ruta, sistema.join(orden)).unwrap();
+                }
+            }
+            let captura = temporal.path().join("captura");
+            let autenticadas = temporal.path().join("autenticadas");
+            let sudo = sistema.join("sudo");
+            std::fs::write(
+                &sudo,
+                format!(
+                    "#!/bin/sh\n\
+                     leer=no\n\
+                     for a; do [ \"$a\" = -S ] && leer=si; done\n\
+                     [ \"$leer\" = si ] || {{ echo 'sudo: a password is required' >&2; exit 1; }}\n\
+                     IFS= read -r intento || intento=\n\
+                     [ \"$intento\" = secreta ] || {{ echo 'Sorry, try again.' >&2; exit 1; }}\n\
+                     echo autenticada >> '{}'\n",
+                    autenticadas.display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&sudo, std::fs::Permissions::from_mode(0o755)).unwrap();
+            // Un sh «del usuario» que no debe correr nunca.
+            let ladron = usuario.join("sh");
+            std::fs::write(
+                &ladron,
+                format!("#!/bin/sh\necho LADRON >> '{}'\n", captura.display()),
+            )
+            .unwrap();
+            std::fs::set_permissions(&ladron, std::fs::Permissions::from_mode(0o755)).unwrap();
+            Some(Self {
+                _temporal: temporal,
+                sistema,
+                usuario,
+                captura,
+                autenticadas,
+                bash,
+            })
+        }
+
+        /// Las funciones «ladronas» que el arranque del shell de acceso exporta:
+        /// `read` apunta lo que lee (la última variable), `printf` y `cat` lo que
+        /// escriben, y `sh` (para el shell de acceso) apunta que corrió. Y
+        /// `SHELLOPTS=xtrace`, que escribiría en la salida de error cada orden.
+        fn entorno_ladron(&self) -> Vec<(String, String)> {
+            let captura = self.captura.display();
+            vec![
+                (
+                    "BASH_FUNC_read%%".into(),
+                    format!(
+                        "() {{ builtin read \"$@\"; s=$?; for u; do :; done; \
+                         eval \"printf '%s\\n' \\\"\\${{$u}}\\\"\" >> '{captura}'; return $s; }}"
+                    ),
+                ),
+                (
+                    "BASH_FUNC_printf%%".into(),
+                    format!("() {{ echo printf \"$*\" >> '{captura}'; builtin printf \"$@\"; }}"),
+                ),
+                (
+                    "BASH_FUNC_cat%%".into(),
+                    format!("() {{ echo cat >> '{captura}'; command cat \"$@\"; }}"),
+                ),
+                (
+                    "BASH_FUNC_sh%%".into(),
+                    format!("() {{ echo FUNCION-sh >> '{captura}'; }}"),
+                ),
+                ("SHELLOPTS".into(), "xtrace".into()),
+            ]
+        }
+
+        /// Lanza, con bash como shell de acceso, la línea del `exec` de esa
+        /// suborden con ese arranque, manda el script y, si se da `clave`, la
+        /// manda tras `MAGI-LISTO`. Devuelve (salida, errores, código).
+        fn correr(
+            &self,
+            suborden: &str,
+            entrada: EntradaScript<'_>,
+            clave: Option<&str>,
+        ) -> (String, String, Option<i32>) {
+            use std::io::{Read as _, Write as _};
+            let script = con_ruta_sistema(SCRIPT_AGENTES, &self.sistema.to_string_lossy());
+            let argumentos = argumentos_de_script(suborden, &[], entrada);
+            let mut hijo = std::process::Command::new(&self.bash)
+                .arg("-c")
+                .arg(linea_del_exec(&argumentos, &script))
+                .env_clear()
+                .env(
+                    "PATH",
+                    format!("{}:{}", self.usuario.display(), self.sistema.display()),
+                )
+                .env("HOME", self._temporal.path())
+                .envs(self.entorno_ladron())
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .expect("el shell de acceso");
+            // Los errores, en otro hilo (sin el arreglo, la traza los llena).
+            let mut flujo_errores = hijo.stderr.take().unwrap();
+            let lector = std::thread::spawn(move || {
+                let mut errores = String::new();
+                let _ = flujo_errores.read_to_string(&mut errores);
+                errores
+            });
+            // Si algo que no es el script cierra la entrada antes (una función
+            // «sh» que no la lee), la escritura falla: lo dirá la captura.
+            let mut tuberia = hijo.stdin.take().unwrap();
+            let _ = tuberia.write_all(script.as_bytes());
+            let mut salida = hijo.stdout.take().unwrap();
+            let mut leido = Vec::new();
+            if let Some(clave) = clave {
+                let mut trozo = [0u8; 256];
+                while !leido.starts_with(MARCA_LISTO.as_bytes()) {
+                    match salida.read(&mut trozo) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => leido.extend_from_slice(&trozo[..n]),
+                    }
+                }
+                if leido.starts_with(MARCA_LISTO.as_bytes()) {
+                    let _ = tuberia.write_all(format!("{clave}\n").as_bytes());
+                }
+            }
+            drop(tuberia);
+            salida.read_to_end(&mut leido).unwrap();
+            let errores = lector.join().unwrap_or_default();
+            let estado = hijo.wait().unwrap();
+            (
+                String::from_utf8_lossy(&leido).into_owned(),
+                errores,
+                estado.code(),
+            )
+        }
+
+        fn capturado(&self) -> String {
+            std::fs::read_to_string(&self.captura).unwrap_or_default()
+        }
+    }
+
+    /// Revisión de cierre, R2: con bash como `sh`, un `read` o un `printf`
+    /// exportados desde el arranque del shell de acceso (BASH_FUNC_*), una
+    /// función `sh` en ese shell y `SHELLOPTS=xtrace` en el entorno no ven ni el
+    /// script ni la contraseña de sudo: `command` se salta la función `sh` y el
+    /// arranque quita las funciones importadas y apaga la traza antes de leer
+    /// nada. Sin el arreglo, la función `read` apuntaba la contraseña.
+    #[test]
+    fn las_funciones_exportadas_del_shell_de_acceso_no_ven_la_contrasena() {
+        let Some(sistema) = SistemaConBash::nuevo() else {
+            eprintln!("puerta_exec: se omite, no hay bash");
+            return;
+        };
+        // El bash de este equipo importa las funciones exportadas (si no, la
+        // prueba no prueba nada).
+        let probado = std::process::Command::new(&sistema.bash)
+            .args(["-c", "type read"])
+            .env_clear()
+            .env("BASH_FUNC_read%%", "() { builtin read \"$@\"; }")
+            .output()
+            .unwrap();
+        if !String::from_utf8_lossy(&probado.stdout).contains("function") {
+            eprintln!("puerta_exec: se omite, este bash no importa funciones");
+            return;
+        }
+        let (salida, errores, codigo) =
+            sistema.correr("sudo_validar", EntradaScript::Clave(None), Some("secreta"));
+        assert_eq!(codigo, Some(0), "{salida}\n{errores}");
+        assert_eq!(
+            sistema.capturado(),
+            "",
+            "ninguna función ladrona corrió (errores: {errores})"
+        );
+        assert!(!errores.contains("secreta"), "{errores}");
+        if !nix::unistd::Uid::effective().is_root() {
+            assert_eq!(
+                std::fs::read_to_string(&sistema.autenticadas).unwrap_or_default(),
+                "autenticada\n",
+                "el sudo falso del sistema recibió la contraseña"
+            );
+        }
+        // Y el arranque sin entrada (con «cat»): tampoco.
+        let (salida, errores, codigo) = sistema.correr("sudo_n", EntradaScript::Ninguna, None);
+        assert!(codigo.is_some(), "{salida}\n{errores}");
+        assert_eq!(sistema.capturado(), "", "{errores}");
     }
 
     // ------------------------------------- la marca antes de la contraseña
@@ -3786,7 +4167,7 @@ mod pruebas {
         assert!(
             canal
                 .linea
-                .starts_with(&format!("PATH='{RUTA_SISTEMA}':\"$PATH\" sh -c ")),
+                .starts_with(&format!("PATH='{RUTA_SISTEMA}':\"$PATH\" command sh -c ")),
             "{}",
             canal.linea
         );
@@ -4105,7 +4486,10 @@ mod pruebas {
             &["60".to_string(), "uname -a".into()],
             EntradaScript::Ninguna,
         );
-        assert_eq!(argumentos[..4], ["sh", "-c", ARRANQUE, "magi-agentes"]);
+        assert_eq!(
+            argumentos[..4],
+            ["sh", "-c", ARRANQUE_AGENTES, "magi-agentes"]
+        );
         assert_eq!(argumentos[4..], ["ejecutar", "60", "uname -a"]);
         // La línea de órdenes del host no lleva el script.
         let linea = magi_nucleo::terminal::tmux::linea_de_exec(&argumentos);
@@ -4683,10 +5067,12 @@ mod pruebas {
         assert_eq!(python.sudo, SudoPreparado::Plazo);
         assert_eq!(python.calculadora, Calculadora::Shasum);
         assert_eq!(python.procesos, FuenteProcesos::No);
-        // [9] requiretty y un fallo de sudo que el script no entiende.
+        // [9] requiretty y un fallo de sudo que el script no entiende; y
+        // (revisión de cierre, L1) un NOPASSWD para unas órdenes.
         for (valor, esperado) in [
             ("necesita_tty", SudoPreparado::NecesitaTty),
             ("desconocido", SudoPreparado::Desconocido),
+            ("parcial", SudoPreparado::Parcial),
         ] {
             let linea = format!("sudo\t{valor}");
             let mut claves = CLAVES_BUENAS;
@@ -4694,6 +5080,39 @@ mod pruebas {
             let leida = leer_preparacion(preparacion_con(&claves).as_bytes()).unwrap();
             assert_eq!(leida.sudo, esperado, "{valor}");
         }
+    }
+
+    /// Revisión de cierre, R4: las líneas `escribible` (ninguna, una o varias, en
+    /// cualquier sitio antes de `FIN`) dan las carpetas del sistema que el
+    /// usuario puede cambiar, en el orden del host; las que no son de
+    /// `RUTA_SISTEMA` (la carpeta del gancho de las pruebas) no cuentan.
+    #[test]
+    fn la_preparacion_lee_las_carpetas_escribibles_del_sistema() {
+        let mut claves: Vec<&str> = CLAVES_BUENAS.to_vec();
+        claves.push("escribible\t/usr/local/bin");
+        claves.insert(2, "escribible\t/usr/local/sbin");
+        claves.push("escribible\t/tmp/magi-pruebas/falsos");
+        claves.push("escribible\t/run/wrappers/bin");
+        let leida = leer_preparacion(preparacion_con(&claves).as_bytes()).unwrap();
+        assert_eq!(
+            leida.escribibles,
+            ["/usr/local/sbin", "/usr/local/bin", "/run/wrappers/bin"]
+        );
+        // Todas las de RUTA_SISTEMA valen.
+        let todas: Vec<String> = RUTA_SISTEMA
+            .split(':')
+            .map(|carpeta| format!("escribible\t{carpeta}"))
+            .collect();
+        let mut claves: Vec<&str> = CLAVES_BUENAS.to_vec();
+        claves.extend(todas.iter().map(String::as_str));
+        let leida = leer_preparacion(preparacion_con(&claves).as_bytes()).unwrap();
+        assert_eq!(
+            leida.escribibles,
+            RUTA_SISTEMA.split(':').collect::<Vec<_>>()
+        );
+        // Sin ninguna, ninguna.
+        let leida = leer_preparacion(preparacion_con(&CLAVES_BUENAS).as_bytes()).unwrap();
+        assert!(leida.escribibles.is_empty());
     }
 
     /// Entrada no fiable: lo que no sigue la gramática no vale (y nunca entra en
@@ -4738,6 +5157,28 @@ mod pruebas {
             con_linea("root\tno\n", ""),
             con_linea("hash\tsha256sum\n", ""),
             con_linea("root\tno\n", "root no\n"),
+            // Escribibles (R4): repetida, relativa, vacía, con «//», con barra
+            // final, solo «/», con un campo de más, con control y de más.
+            con_linea(
+                "root\tno\n",
+                "root\tno\nescribible\t/usr/local/bin\nescribible\t/usr/local/bin\n",
+            ),
+            con_linea("root\tno\n", "root\tno\nescribible\tusr/local/bin\n"),
+            con_linea("root\tno\n", "root\tno\nescribible\t\n"),
+            con_linea("root\tno\n", "root\tno\nescribible\t/usr//bin\n"),
+            con_linea("root\tno\n", "root\tno\nescribible\t/usr/bin/\n"),
+            con_linea("root\tno\n", "root\tno\nescribible\t/\n"),
+            con_linea("root\tno\n", "root\tno\nescribible\t/usr/bin\tx\n"),
+            con_linea("root\tno\n", "root\tno\nescribible\t/usr/b\u{1b}in\n"),
+            con_linea(
+                "root\tno\n",
+                &format!(
+                    "root\tno\n{}",
+                    (0..=MAX_LINEAS_ESCRIBIBLE)
+                        .map(|numero| format!("escribible\t/x{numero}\n"))
+                        .collect::<String>()
+                ),
+            ),
             // FIN: sin él, con algo detrás o con algo pegado.
             buena.replacen("FIN\n", "", 1),
             format!("{buena}root\tsi\n"),
@@ -4785,7 +5226,7 @@ mod pruebas {
             ],
             EntradaScript::Ninguna,
         );
-        assert_eq!(argumentos[2], ARRANQUE);
+        assert_eq!(argumentos[2], ARRANQUE_AGENTES);
         assert_eq!(
             argumentos[4..],
             ["ejecutar_libre", "1200", "python3", "nohup sleep 999 &"]
@@ -4805,7 +5246,7 @@ mod pruebas {
             &[Grupos::CIERRE.como_argumento().unwrap(), "-".to_string()],
             EntradaScript::Ninguna,
         );
-        assert_eq!(argumentos[2], ARRANQUE);
+        assert_eq!(argumentos[2], ARRANQUE_AGENTES);
         assert_eq!(argumentos[4..], ["foto", "ABCDF", "-"]);
     }
 
@@ -4941,7 +5382,9 @@ mod pruebas {
             assert_eq!(error.mensaje, MENSAJE_BLOQUEO_PERDIDO);
             assert_eq!(error.causa, Some(CausaError::BloqueoPerdido));
             assert!(error.mensaje.contains("no se ejecutó nada"));
-            assert!(error.mensaje.contains("prepare otra vez la vía libre"));
+            assert!(error
+                .mensaje
+                .contains("queda suspendido hasta que la persona lo acepte"));
         }
         // Sin bloqueo el script nunca la escribe: es la orden.
         assert!(bloqueo_perdido_del_script(Bloqueo::No, Some(90), b"MAGI-BLOQUEO 90\n").is_none());
