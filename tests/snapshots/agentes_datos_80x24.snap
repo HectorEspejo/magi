@@ -5,17 +5,17 @@ source: tests/redimensionado/vistas_r.rs
 │ PETICIONES · 2 ──────────────────────────────────────────────────────────────│
 │▸⚠ claude web-01 ejecutar         systemctl restart nginx            hace NN s│
 │ ⚠ claude db-01  escribir_fichero /etc/postgresql/16/main/postgresq… hace NN m│
-│ AGENTES · 2 ───────────────────────│ PERMISOS DE claude ─────────────────────│
-│▸● claude   2 permisos   NN s       │▸ shell  web-01         hasta 01/01 18:00│
-│ ○ opencode sin permisos —          │  mirar  grupo p… sens. hasta 02/01 10:00│
-│                                    │  operar etiq. s…       caducado         │
+│ MODOS · 3 ──────────────────────────────────│ CONECTADOS · 2 ── magi_ag_EJEM │
+│▸● libre          etiqueta stagi… 4 h        │▸● claude hace NN s              │
+│ ● con aprobación web-01          01/01 18:00│ ● cli    sin llamadas          │
+│ ● mirar          grupo producci… 02/01 10:00│                                │
+│ ○ mirar          todos los hosts caducado   │                                │
 │ ACTIVIDAD · 5 ───────────────────────────────────────────────────────────────│
-│  HH:MM:SS claude web-01 leer_fichero /etc/nginx/nginx.conf        ✓ 3,1 KiB  │
-│  HH:MM:SS claude web-01 ejecutar     df -h                        ✓ 0 · 0,2 s│
-│  HH:MM:SS claude db-01  logs         postgresql                   ✓ 200 lín. │
-│  HH:MM:SS claude web-01 ejecutar     systemctl restart nginx      ⚠ pendiente│
-│▸ HH:MM:SS claude db-01  leer_fichero /srv/app/.env                ✕ sensible │
-│                                                                              │
+│  HH:MM:SS claude web-01 leer_fichero /etc/nginx/nginx.conf  ✓ 3,1 KiB        │
+│  HH:MM:SS claude web-01 ejecutar     df -h                  ✓ 0 · 0,2 s libre│
+│  HH:MM:SS claude db-01  logs         postgresql             ✓ 200 lín.       │
+│  HH:MM:SS claude web-01 ejecutar     systemctl restart ngi… ⚠ pendiente      │
+│▸ HH:MM:SS claude db-01  leer_fichero /srv/app/.env          ✕ sensible       │
 │                                                                              │
 │                                                                              │
 │                                                                              │

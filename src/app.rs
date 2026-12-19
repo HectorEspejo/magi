@@ -36,6 +36,7 @@ use ratatui::Terminal;
 
 pub mod agentes;
 pub mod agentes_aprobacion;
+pub mod agentes_panel;
 pub mod dialogo_magi;
 pub mod edicion;
 pub mod enlaces;
@@ -1073,10 +1074,10 @@ pub struct Ficha {
     /// Valores con los que se abrió la ficha (reconectar y portapapeles
     /// remoto), para saber si cambiaron.
     pub terminal_original: (bool, bool),
-    // ------------------------------------------------ agentes (Fase 18)
-    /// Fichas de agente activas y sus permisos vigentes, leídos al abrir la
-    /// ficha (`construir_ficha`). Alimentan el bloque AGENTES, que se evalúa
-    /// contra el formulario tal como está (`vista_de_agentes`).
+    // ------------------------------------------- agentes (Fase 18 y 18b)
+    /// Los modos para agentes sin quitar, leídos al abrir la ficha
+    /// (`construir_ficha`). Alimentan el bloque AGENTES, que se evalúa contra
+    /// el formulario tal como está (`vista_de_agentes`).
     pub agentes: ficha_agentes::AgentesDeFicha,
 }
 
@@ -2216,12 +2217,10 @@ pub(crate) mod pruebas_ficha {
 
     // ---------------------------------------- «Nunca para agentes» (Fase 18)
 
-    use crate::almacen::agentes::{DestinoPermiso, NivelAgente, PermisoAgente};
-    use crate::app::ficha_agentes::{
-        leer, texto_de_restante, AgenteLeido, AgentesDeFicha, VistaAgentesFicha,
-    };
+    use crate::almacen::agentes::{DestinoModo, ModoAgente, ModoDado};
+    use crate::app::ficha_agentes::{leer, texto_de_restante, AgentesDeFicha, VistaAgentesFicha};
 
-    /// El instante de las pruebas del bloque de permisos.
+    /// El instante de las pruebas del bloque de modos.
     const AHORA: &str = "2026-12-06T12:00:00+00:00";
 
     /// Un host `ssh` con estas etiquetas.
@@ -2423,53 +2422,38 @@ pub(crate) mod pruebas_ficha {
         assert_eq!(ficha.indice_sugerencia, 0);
     }
 
-    // ---- el bloque de permisos, contra el formulario y sin guardar
+    // ---- el bloque de modos, contra el formulario y sin guardar
 
-    fn permiso(
-        id: i64,
-        nivel: NivelAgente,
-        sensibles: bool,
-        caduca: &str,
-        destinos: Vec<DestinoPermiso>,
-    ) -> PermisoAgente {
-        PermisoAgente {
+    fn modo(id: i64, modo: ModoAgente, caduca: &str, destinos: Vec<DestinoModo>) -> ModoDado {
+        ModoDado {
             id,
-            agente_id: 1,
-            nivel,
-            sensibles,
+            modo,
             creado_en: "2026-12-06T08:00:00+00:00".to_string(),
             caduca_en: caduca.to_string(),
             renovado_en: None,
-            retirado_en: None,
-            retirado_por: None,
+            quitado_en: None,
+            quitado_por: None,
             destinos,
-        }
-    }
-
-    fn agente(nombre: &str, permisos: Vec<PermisoAgente>) -> AgenteLeido {
-        AgenteLeido {
-            nombre: nombre.to_string(),
-            permisos,
         }
     }
 
     const CADUCA_5H: &str = "2026-12-06T17:00:00+00:00";
 
-    fn filas(vista: Option<VistaAgentesFicha>) -> Vec<(String, NivelAgente, String, bool, u64)> {
+    fn filas(vista: Option<VistaAgentesFicha>) -> Vec<(ModoAgente, String, u64)> {
         let filas = match vista.expect("un host ssh tiene bloque") {
             VistaAgentesFicha::Cubierto { filas } => filas,
             otra => panic!("se esperaba Cubierto: {otra:?}"),
         };
         filas
             .into_iter()
-            .map(|f| (f.agente, f.nivel, f.origen, f.sensibles, f.restante_min))
+            .map(|f| (f.modo, f.origen, f.restante_min))
             .collect()
     }
 
-    /// La ficha del host 1 con las etiquetas dadas y estos agentes leídos.
-    fn ficha_con_agentes(etiquetas: &[&str], agentes: Vec<AgenteLeido>) -> Ficha {
+    /// La ficha del host 1 con las etiquetas dadas y estos modos leídos.
+    fn ficha_con_modos(etiquetas: &[&str], modos: Vec<ModoDado>) -> Ficha {
         let mut ficha = ficha_con(Some(&host_con_etiquetas(etiquetas)), &snippets(), None);
-        ficha.agentes = AgentesDeFicha::Leidos(agentes);
+        ficha.agentes = AgentesDeFicha::Leidos(modos);
         ficha
     }
 
@@ -2488,50 +2472,44 @@ pub(crate) mod pruebas_ficha {
     }
 
     #[test]
-    fn el_bloque_cuenta_los_permisos_por_host_grupo_y_etiqueta() {
-        let mut ficha = ficha_con_agentes(
+    fn el_bloque_cuenta_los_modos_por_host_grupo_etiqueta_y_todos() {
+        let mut ficha = ficha_con_modos(
             &["web"],
             vec![
-                agente(
-                    "claude",
+                modo(
+                    1,
+                    ModoAgente::ConAprobacion,
+                    CADUCA_5H,
+                    vec![DestinoModo::Host(1)],
+                ),
+                modo(
+                    2,
+                    ModoAgente::Mirar,
+                    "2026-12-06T13:30:00+00:00",
+                    vec![DestinoModo::Grupo(7)],
+                ),
+                // Otro host, otro grupo, otra etiqueta: no cubren.
+                modo(
+                    3,
+                    ModoAgente::ConAprobacion,
+                    CADUCA_5H,
                     vec![
-                        permiso(
-                            1,
-                            NivelAgente::Shell,
-                            false,
-                            CADUCA_5H,
-                            vec![DestinoPermiso::Host(1)],
-                        ),
-                        permiso(
-                            2,
-                            NivelAgente::Mirar,
-                            true,
-                            "2026-12-06T13:30:00+00:00",
-                            vec![DestinoPermiso::Grupo(7)],
-                        ),
-                        // Otro host, otro grupo, otra etiqueta: no cubren.
-                        permiso(
-                            3,
-                            NivelAgente::Shell,
-                            false,
-                            CADUCA_5H,
-                            vec![
-                                DestinoPermiso::Host(2),
-                                DestinoPermiso::Grupo(8),
-                                DestinoPermiso::Etiqueta("staging".to_string()),
-                            ],
-                        ),
+                        DestinoModo::Host(2),
+                        DestinoModo::Grupo(8),
+                        DestinoModo::Etiqueta("staging".to_string()),
                     ],
                 ),
-                agente(
-                    "opencode",
-                    vec![permiso(
-                        4,
-                        NivelAgente::Operar,
-                        false,
-                        "2026-12-06T12:45:00+00:00",
-                        vec![DestinoPermiso::Etiqueta("WEB ".to_string())],
-                    )],
+                modo(
+                    4,
+                    ModoAgente::Libre,
+                    "2026-12-06T12:45:00+00:00",
+                    vec![DestinoModo::Etiqueta("WEB ".to_string())],
+                ),
+                modo(
+                    5,
+                    ModoAgente::Mirar,
+                    "2026-12-06T12:15:00+00:00",
+                    vec![DestinoModo::Todos],
                 ),
             ],
         );
@@ -2539,55 +2517,34 @@ pub(crate) mod pruebas_ficha {
         assert_eq!(
             filas(ficha.vista_de_agentes(AHORA)),
             [
-                (
-                    "claude".to_string(),
-                    NivelAgente::Shell,
-                    "por host".to_string(),
-                    false,
-                    300
-                ),
-                (
-                    "claude".to_string(),
-                    NivelAgente::Mirar,
-                    "por grupo «produccion»".to_string(),
-                    true,
-                    90
-                ),
-                (
-                    "opencode".to_string(),
-                    NivelAgente::Operar,
-                    "por etiqueta «WEB»".to_string(),
-                    false,
-                    45
-                ),
+                (ModoAgente::Libre, "por etiqueta «WEB»".to_string(), 45),
+                (ModoAgente::ConAprobacion, "por host".to_string(), 300),
+                (ModoAgente::Mirar, "por todos los hosts".to_string(), 15),
+                (ModoAgente::Mirar, "por grupo «produccion»".to_string(), 90),
             ],
-            "por agente, de más nivel a menos; la etiqueta sin distinguir mayúsculas"
+            "del mayor al menor y, a igualdad, el que antes caduca; la etiqueta sin \
+             distinguir mayúsculas"
         );
     }
 
     #[test]
     fn el_bloque_sigue_al_formulario_sin_guardar() {
-        let mut ficha = ficha_con_agentes(
+        let mut ficha = ficha_con_modos(
             &[],
-            vec![agente(
-                "claude",
-                vec![
-                    permiso(
-                        1,
-                        NivelAgente::Mirar,
-                        false,
-                        CADUCA_5H,
-                        vec![DestinoPermiso::Etiqueta("web".to_string())],
-                    ),
-                    permiso(
-                        2,
-                        NivelAgente::Operar,
-                        false,
-                        CADUCA_5H,
-                        vec![DestinoPermiso::Grupo(7)],
-                    ),
-                ],
-            )],
+            vec![
+                modo(
+                    1,
+                    ModoAgente::Mirar,
+                    CADUCA_5H,
+                    vec![DestinoModo::Etiqueta("web".to_string())],
+                ),
+                modo(
+                    2,
+                    ModoAgente::ConAprobacion,
+                    CADUCA_5H,
+                    vec![DestinoModo::Grupo(7)],
+                ),
+            ],
         );
         assert!(filas(ficha.vista_de_agentes(AHORA)).is_empty());
         // Escribe la etiqueta: sin guardar, ya lo cubre por etiqueta.
@@ -2595,13 +2552,13 @@ pub(crate) mod pruebas_ficha {
         escribir(&mut ficha, "web");
         let cubierto = filas(ficha.vista_de_agentes(AHORA));
         assert_eq!(cubierto.len(), 1);
-        assert_eq!(cubierto[0].1, NivelAgente::Mirar);
+        assert_eq!(cubierto[0].0, ModoAgente::Mirar);
         // Cambia el grupo en el desplegable: también por grupo.
         en_el_grupo(&mut ficha, 7);
         let cubierto = filas(ficha.vista_de_agentes(AHORA));
         assert_eq!(
-            cubierto.iter().map(|f| f.1).collect::<Vec<_>>(),
-            [NivelAgente::Operar, NivelAgente::Mirar]
+            cubierto.iter().map(|f| f.0).collect::<Vec<_>>(),
+            [ModoAgente::ConAprobacion, ModoAgente::Mirar]
         );
         // Borra la etiqueta: queda el grupo.
         for _ in 0..3 {
@@ -2613,29 +2570,30 @@ pub(crate) mod pruebas_ficha {
     }
 
     #[test]
-    fn con_la_casilla_marcada_sus_permisos_no_valen() {
-        let mut ficha = ficha_con_agentes(
+    fn con_la_casilla_marcada_sus_modos_no_valen() {
+        let mut ficha = ficha_con_modos(
             &["web"],
-            vec![agente(
-                "claude",
-                vec![permiso(
+            vec![
+                modo(
                     1,
-                    NivelAgente::Shell,
-                    false,
+                    ModoAgente::ConAprobacion,
                     CADUCA_5H,
-                    vec![DestinoPermiso::Host(1)],
-                )],
-            )],
+                    vec![DestinoModo::Host(1)],
+                ),
+                modo(2, ModoAgente::Mirar, CADUCA_5H, vec![DestinoModo::Todos]),
+            ],
         );
-        assert_eq!(filas(ficha.vista_de_agentes(AHORA)).len(), 1);
+        assert_eq!(filas(ficha.vista_de_agentes(AHORA)).len(), 2);
         ir_a(&mut ficha, CampoFicha::SinAgentes);
         pulsar(&mut ficha, KeyCode::Char(' '));
         let vista = ficha.vista_de_agentes(AHORA).unwrap();
         let VistaAgentesFicha::Oculto { anulados } = vista else {
             panic!("se esperaba Oculto: {vista:?}");
         };
-        assert_eq!(anulados.len(), 1, "el permiso está, pero no vale");
-        assert_eq!(anulados[0].agente, "claude");
+        // También el de «todos», que sin la etiqueta lo cubriría.
+        assert_eq!(anulados.len(), 2, "los modos están, pero no valen");
+        assert_eq!(anulados[0].modo, ModoAgente::ConAprobacion);
+        assert_eq!(anulados[1].origen, "por todos los hosts");
         // Escribirla a mano en mayúsculas es lo mismo.
         pulsar(&mut ficha, KeyCode::Char(' '));
         ficha.etiquetas = CampoTexto::nuevo("web SIN-AGENTES");
@@ -2643,7 +2601,7 @@ pub(crate) mod pruebas_ficha {
             ficha.vista_de_agentes(AHORA),
             Some(VistaAgentesFicha::Oculto { .. })
         ));
-        // Y sin permisos que anular, sigue sin verlo nadie.
+        // Y sin modos que anular, sigue sin verlo nadie.
         ficha.agentes = AgentesDeFicha::default();
         assert_eq!(
             ficha.vista_de_agentes(AHORA),
@@ -2654,105 +2612,97 @@ pub(crate) mod pruebas_ficha {
     }
 
     #[test]
-    fn un_host_nuevo_solo_queda_cubierto_por_grupo_o_etiqueta() {
-        let agentes = vec![agente(
-            "claude",
-            vec![
-                // El id 1 es el de otro host: un host sin guardar no lo tiene.
-                permiso(
-                    1,
-                    NivelAgente::Shell,
-                    false,
-                    CADUCA_5H,
-                    vec![DestinoPermiso::Host(1)],
-                ),
-                permiso(
-                    2,
-                    NivelAgente::Operar,
-                    false,
-                    CADUCA_5H,
-                    vec![DestinoPermiso::Grupo(7)],
-                ),
-                permiso(
-                    3,
-                    NivelAgente::Mirar,
-                    false,
-                    CADUCA_5H,
-                    vec![DestinoPermiso::Etiqueta("web".to_string())],
-                ),
-            ],
-        )];
+    fn un_host_nuevo_solo_queda_cubierto_por_grupo_etiqueta_o_todos() {
+        let modos = vec![
+            // El id 1 es el de otro host: un host sin guardar no lo tiene.
+            modo(
+                1,
+                ModoAgente::ConAprobacion,
+                CADUCA_5H,
+                vec![DestinoModo::Host(1)],
+            ),
+            modo(
+                2,
+                ModoAgente::ConAprobacion,
+                CADUCA_5H,
+                vec![DestinoModo::Grupo(7)],
+            ),
+            modo(
+                3,
+                ModoAgente::Mirar,
+                CADUCA_5H,
+                vec![DestinoModo::Etiqueta("web".to_string())],
+            ),
+        ];
         let mut ficha = ficha_con(None, &snippets(), None);
-        ficha.agentes = AgentesDeFicha::Leidos(agentes);
+        ficha.agentes = AgentesDeFicha::Leidos(modos);
         assert_eq!(ficha.host_id, None);
         assert!(filas(ficha.vista_de_agentes(AHORA)).is_empty());
         en_el_grupo(&mut ficha, 7);
         ir_a(&mut ficha, CampoFicha::Etiquetas);
         escribir(&mut ficha, "web");
-        let niveles: Vec<NivelAgente> = filas(ficha.vista_de_agentes(AHORA))
+        let modos: Vec<ModoAgente> = filas(ficha.vista_de_agentes(AHORA))
             .iter()
-            .map(|f| f.1)
+            .map(|f| f.0)
             .collect();
-        assert_eq!(niveles, [NivelAgente::Operar, NivelAgente::Mirar]);
+        assert_eq!(modos, [ModoAgente::ConAprobacion, ModoAgente::Mirar]);
+        // «Todos» cubre también a los que se añaden después.
+        let AgentesDeFicha::Leidos(leidos) = &mut ficha.agentes else {
+            unreachable!()
+        };
+        leidos.push(modo(
+            4,
+            ModoAgente::Mirar,
+            CADUCA_5H,
+            vec![DestinoModo::Todos],
+        ));
+        assert_eq!(filas(ficha.vista_de_agentes(AHORA)).len(), 3);
     }
 
     #[test]
-    fn caducados_y_retirados_no_salen_y_los_que_caducan_con_la_ficha_abierta_se_van() {
-        let mut retirado = permiso(
+    fn caducados_y_quitados_no_salen_y_los_que_caducan_con_la_ficha_abierta_se_van() {
+        let mut quitado = modo(
             2,
-            NivelAgente::Shell,
-            false,
+            ModoAgente::ConAprobacion,
             CADUCA_5H,
-            vec![DestinoPermiso::Host(1)],
+            vec![DestinoModo::Host(1)],
         );
-        retirado.retirado_en = Some("2026-12-06T11:00:00+00:00".to_string());
-        retirado.retirado_por = Some("usuario".to_string());
-        let ficha = ficha_con_agentes(
+        quitado.quitado_en = Some("2026-12-06T11:00:00+00:00".to_string());
+        quitado.quitado_por = Some("usuario".to_string());
+        let ficha = ficha_con_modos(
             &[],
-            vec![agente(
-                "claude",
-                vec![
-                    // Caducado hace una hora.
-                    permiso(
-                        1,
-                        NivelAgente::Shell,
-                        false,
-                        "2026-12-06T11:00:00+00:00",
-                        vec![DestinoPermiso::Host(1)],
-                    ),
-                    retirado,
-                    // Caduca justo ahora: ya no vale.
-                    permiso(
-                        3,
-                        NivelAgente::Operar,
-                        false,
-                        AHORA,
-                        vec![DestinoPermiso::Host(1)],
-                    ),
-                    // Una fecha ilegible no autoriza nada.
-                    permiso(
-                        4,
-                        NivelAgente::Operar,
-                        false,
-                        "mañana",
-                        vec![DestinoPermiso::Host(1)],
-                    ),
-                    // Sin destinos (el host o el grupo se borraron).
-                    permiso(5, NivelAgente::Operar, false, CADUCA_5H, Vec::new()),
-                    permiso(
-                        6,
-                        NivelAgente::Mirar,
-                        false,
-                        "2026-12-06T12:30:00+00:00",
-                        vec![DestinoPermiso::Host(1)],
-                    ),
-                ],
-            )],
+            vec![
+                // Caducado hace una hora.
+                modo(
+                    1,
+                    ModoAgente::ConAprobacion,
+                    "2026-12-06T11:00:00+00:00",
+                    vec![DestinoModo::Host(1)],
+                ),
+                quitado,
+                // Caduca justo ahora: ya no vale.
+                modo(3, ModoAgente::Libre, AHORA, vec![DestinoModo::Host(1)]),
+                // Una fecha ilegible no autoriza nada.
+                modo(
+                    4,
+                    ModoAgente::ConAprobacion,
+                    "mañana",
+                    vec![DestinoModo::Host(1)],
+                ),
+                // Sin destinos (el host o el grupo se borraron).
+                modo(5, ModoAgente::ConAprobacion, CADUCA_5H, Vec::new()),
+                modo(
+                    6,
+                    ModoAgente::Mirar,
+                    "2026-12-06T12:30:00+00:00",
+                    vec![DestinoModo::Host(1)],
+                ),
+            ],
         );
         let vigentes = filas(ficha.vista_de_agentes(AHORA));
         assert_eq!(vigentes.len(), 1, "{vigentes:?}");
-        assert_eq!(vigentes[0].1, NivelAgente::Mirar);
-        assert_eq!(vigentes[0].4, 30);
+        assert_eq!(vigentes[0].0, ModoAgente::Mirar);
+        assert_eq!(vigentes[0].2, 30);
         // Con la ficha abierta, el reloj sigue: a las 13:00 ya no vale.
         assert!(filas(ficha.vista_de_agentes("2026-12-06T13:00:00+00:00")).is_empty());
         // Y un reloj que no se entiende no enseña nada vigente.
@@ -2761,7 +2711,7 @@ pub(crate) mod pruebas_ficha {
 
     #[test]
     fn sin_datos_el_bloque_lo_dice_y_la_ficha_sigue_funcionando() {
-        let mut ficha = ficha_con_agentes(&["web"], Vec::new());
+        let mut ficha = ficha_con_modos(&["web"], Vec::new());
         ficha.agentes = AgentesDeFicha::SinDatos;
         assert_eq!(
             ficha.vista_de_agentes(AHORA),
@@ -2795,37 +2745,25 @@ pub(crate) mod pruebas_ficha {
         ] {
             assert_eq!(texto_de_restante(minutos), texto, "{minutos}");
         }
-        // Un permiso que caduca dentro de un segundo aún dice «1 min».
-        let ficha = ficha_con_agentes(
+        // Un modo que caduca dentro de un segundo aún dice «1 min».
+        let ficha = ficha_con_modos(
             &[],
-            vec![agente(
-                "claude",
-                vec![permiso(
-                    1,
-                    NivelAgente::Mirar,
-                    false,
-                    "2026-12-06T12:00:01+00:00",
-                    vec![DestinoPermiso::Host(1)],
-                )],
+            vec![modo(
+                1,
+                ModoAgente::Mirar,
+                "2026-12-06T12:00:01+00:00",
+                vec![DestinoModo::Host(1)],
             )],
         );
-        assert_eq!(filas(ficha.vista_de_agentes(AHORA))[0].4, 1);
+        assert_eq!(filas(ficha.vista_de_agentes(AHORA))[0].2, 1);
     }
 
     // ---- lo que se lee del almacén al abrir la ficha
 
-    /// Un almacén con `claude` (activo), `viejo` (retirado) y `sin-nada`.
-    fn almacen_con_agentes() -> (Almacen, i64, i64) {
+    /// Un almacén con un host, un modo vigente, uno caducado y uno quitado.
+    /// Devuelve el almacén y los ids de los tres.
+    fn almacen_con_modos() -> (Almacen, [i64; 3]) {
         let almacen = crate::almacen::abrir_en_memoria().unwrap();
-        let hash = |n: u8| crate::agentes::claves::hash_de(&format!("magi_ag_EJEMPLO{n:036}"));
-        let crear = |nombre: &str, n: u8| {
-            almacen
-                .crear_agente(nombre, "", &hash(n), "magi_ag_EJEM")
-                .unwrap()
-        };
-        let claude = crear("claude", 1);
-        let viejo = crear("viejo", 2);
-        crear("sin-nada", 3);
         let host = almacen
             .crear_host(
                 &DatosHost {
@@ -2836,104 +2774,72 @@ pub(crate) mod pruebas_ficha {
                 Origen::Manual,
             )
             .unwrap();
-        let destinos = [DestinoPermiso::Host(host)];
-        let ahora = fecha_ahora();
+        let destinos = [DestinoModo::Host(host)];
         let conexion = almacen.conexion();
-        let vigente = crate::almacen::agentes::dar_permiso(
+        let vigente = crate::almacen::agentes::dar_modo(
             conexion,
-            claude,
-            NivelAgente::Operar,
-            true,
+            ModoAgente::ConAprobacion,
             &destinos,
-            8,
-            &ahora,
+            8 * 60,
+            &fecha_ahora(),
         )
         .unwrap();
         // Caducado: dado hace un día por una hora.
         let ayer = (chrono::Local::now() - chrono::Duration::hours(24))
             .format("%Y-%m-%dT%H:%M:%S%:z")
             .to_string();
-        crate::almacen::agentes::dar_permiso(
-            conexion,
-            claude,
-            NivelAgente::Shell,
-            false,
-            &destinos,
-            1,
-            &ayer,
-        )
-        .unwrap();
-        // Retirado.
-        let retirado = crate::almacen::agentes::dar_permiso(
-            conexion,
-            claude,
-            NivelAgente::Mirar,
-            false,
-            &destinos,
-            8,
-            &ahora,
-        )
-        .unwrap();
-        almacen.retirar_permiso_agente(retirado).unwrap();
-        // La ficha retirada con un permiso que se le dio antes.
-        crate::almacen::agentes::dar_permiso(
-            conexion,
-            viejo,
-            NivelAgente::Shell,
-            false,
-            &destinos,
-            8,
-            &ahora,
-        )
-        .unwrap();
-        almacen.retirar_agente(viejo).unwrap();
-        (almacen, claude, vigente)
+        let caducado =
+            crate::almacen::agentes::dar_modo(conexion, ModoAgente::Mirar, &destinos, 60, &ayer)
+                .unwrap();
+        let quitado = almacen
+            .dar_modo_agentes(ModoAgente::Mirar, &destinos, 60)
+            .unwrap();
+        almacen.quitar_modo_agentes(quitado).unwrap();
+        almacen
+            .fijar_clave_agentes(
+                &crate::agentes::claves::hash_de(&format!("magi_ag_EJEMPLO{:036}", 1)),
+                "magi_ag_EJEM",
+            )
+            .unwrap();
+        (almacen, [vigente, caducado, quitado])
     }
 
     #[test]
-    fn se_leen_solo_las_fichas_activas_con_sus_permisos_vigentes() {
-        let (almacen, claude, vigente) = almacen_con_agentes();
+    fn se_leen_los_modos_sin_quitar() {
+        let (almacen, [vigente, caducado, _]) = almacen_con_modos();
         let AgentesDeFicha::Leidos(leidos) = leer(&almacen) else {
             panic!("el almacén se lee");
         };
-        let nombres: Vec<&str> = leidos.iter().map(|a| a.nombre.as_str()).collect();
-        assert_eq!(nombres, ["claude", "sin-nada"], "la retirada no sale");
-        assert_eq!(leidos[0].permisos.len(), 1, "{:?}", leidos[0].permisos);
-        assert_eq!(leidos[0].permisos[0].id, vigente);
-        assert_eq!(leidos[0].permisos[0].agente_id, claude);
-        assert!(leidos[1].permisos.is_empty());
+        let ids: Vec<i64> = leidos.iter().map(|m| m.id).collect();
+        assert_eq!(ids, [vigente, caducado], "el quitado no sale");
     }
 
     #[test]
     fn lo_leido_no_lleva_ninguna_huella_ni_clave() {
-        let (almacen, _, _) = almacen_con_agentes();
-        let leido = leer(&almacen);
-        let texto = format!("{leido:?}");
-        for ficha in almacen.listar_agentes().unwrap() {
-            assert!(!texto.contains(&ficha.clave_hash), "{texto}");
-        }
+        let (almacen, _) = almacen_con_modos();
+        let texto = format!("{:?}", leer(&almacen));
+        let clave = almacen.clave_agentes().unwrap().unwrap();
+        assert!(!texto.contains(&clave.clave_hash), "{texto}");
         assert!(!texto.contains("magi_ag_"), "{texto}");
     }
 
     #[test]
     fn si_el_almacen_no_se_puede_leer_el_bloque_dice_sin_datos() {
-        // Sin la tabla de fichas.
-        let (almacen, _, _) = almacen_con_agentes();
+        // Sin la tabla de destinos.
+        let (almacen, _) = almacen_con_modos();
         almacen
             .conexion()
-            .execute_batch(
-                "DROP TABLE PERMISO_DESTINOS; DROP TABLE PERMISOS_AGENTE; DROP TABLE AGENTES;",
-            )
+            .execute_batch("DROP TABLE MODO_DESTINOS;")
             .unwrap();
         assert_eq!(leer(&almacen), AgentesDeFicha::SinDatos);
-        // Con las fichas pero sin la tabla de permisos.
-        let (almacen, _, _) = almacen_con_agentes();
+        // Sin la de modos.
+        let (almacen, _) = almacen_con_modos();
         almacen
             .conexion()
-            .execute_batch("DROP TABLE PERMISO_DESTINOS; DROP TABLE PERMISOS_AGENTE;")
+            .execute_batch("DROP TABLE MODO_DESTINOS; DROP TABLE MODOS_AGENTES;")
             .unwrap();
         assert_eq!(leer(&almacen), AgentesDeFicha::SinDatos);
-        // Y un almacén sin agentes es «ninguno», no «sin datos».
+        // Y un almacén sin modos es «ninguno», no «sin datos».
         let vacio = crate::almacen::abrir_en_memoria().unwrap();
         assert_eq!(leer(&vacio), AgentesDeFicha::Leidos(Vec::new()));
     }
@@ -3003,8 +2909,8 @@ pub enum AccionDialogo {
     },
     /// Acciones confirmadas de las sesiones persistentes (Fase 16).
     Persistentes(AccionPersistentes),
-    /// Acciones confirmadas de la vista Agentes (Fase 18): rehacer la clave y
-    /// retirar una ficha.
+    /// Acciones confirmadas de la vista Agentes (Fase 18b): rehacer la clave
+    /// de agentes del equipo.
     Agentes(agentes::AccionAgentes),
     /// Acciones confirmadas de la vista Snippets (Fase 6).
     Snippets(AccionSnippets),
@@ -3108,9 +3014,12 @@ pub enum EntradaTextoAccion {
 pub enum Dialogo {
     /// Aprobación de una petición de agente (Fase 18, §6.4 y §6.5).
     Aprobacion(Box<agentes_aprobacion::DialogoAprobacion>),
-    /// Diálogos de la vista Agentes (Fase 18): nuevo agente y su clave, dar un
-    /// permiso y lo que vio el agente.
+    /// Diálogos de la vista Agentes (Fase 18b): dar un modo, configurar un
+    /// agente y lo que vio el agente.
     Agentes(Box<agentes::DialogoAgentes>),
+    /// El panel de agentes de la pestaña (Fase 18b, §6.2): `prefijo k` en la
+    /// Sesión. Coge todas las teclas y el pegado antes que el remoto.
+    PanelAgentes(Box<agentes_panel::PanelAgentes>),
     /// Diálogos de las sesiones persistentes (Fase 16): nueva, ficha,
     /// renombrar, terminar, borrar y limpiar.
     Persistentes(DialogoPersistentes),
@@ -3329,6 +3238,7 @@ impl Dialogo {
             Dialogo::Persistentes(dialogo) => dialogo.pegar_texto(texto),
             Dialogo::Aprobacion(dialogo) => dialogo.pegar_texto(texto),
             Dialogo::Agentes(dialogo) => dialogo.pegar_texto(texto),
+            Dialogo::PanelAgentes(panel) => panel.pegar_texto(texto),
             Dialogo::Llavero(dialogo) => dialogo.pegar_texto(texto),
             Dialogo::ExportarRegistro { estado } => {
                 estado.campo.insertar_texto(texto);
@@ -3480,6 +3390,17 @@ pub enum AccionPaleta {
     IrAFlota,
     /// Paleta: ir a la vista AGENTES (`F11`, que en Termux no llega).
     IrAAgentes,
+    /// Paleta: configurar un agente (Fase 18b): la vista Agentes con su
+    /// diálogo, que crea la clave si no la hay.
+    ConfigurarAgente,
+    /// Paleta: dar un modo para agentes (Fase 18b).
+    DarModoAgentes,
+    /// Paleta: el panel de agentes del host de la pestaña (`prefijo k`, Fase
+    /// 18b, §6.2).
+    PanelAgentes,
+    /// Paleta: terminar la vía libre de ese modo (Fase 18b, §4.6), sin
+    /// confirmar: solo quita acceso.
+    TerminarViaLibre(i64),
     OlvidarContrasena(i64),
     /// Fase 12: olvidar la huella del certificado de un escritorio.
     OlvidarHuella(i64),
@@ -3713,6 +3634,9 @@ pub struct App {
     pub ver_revocadas: bool,
     /// Vista Archivos: dos paneles, cola y peticiones en vuelo.
     pub archivos: Option<crate::archivos::EstadoArchivos>,
+    /// La carpeta remota en la que abrir Archivos cuando llegue su canal SFTP
+    /// (`abrir_archivos_en`, desde el resumen de una vía libre), con su host.
+    archivos_carpeta_pendiente: Option<(i64, String)>,
     /// Selección en la vista Transferencias (cola ampliada).
     pub seleccion_cola: usize,
     /// Desplazamiento de la vista Transferencias.
@@ -3991,6 +3915,7 @@ impl App {
             seleccion_identidad: 0,
             ver_revocadas: false,
             archivos: None,
+            archivos_carpeta_pendiente: None,
             seleccion_cola: 0,
             desplazamiento_cola: 0,
             peticion_pager: None,
@@ -4769,6 +4694,9 @@ impl App {
         // Si el evento cambió de vista (una sesión que aparece, un aviso que
         // lleva a otra vista), se para lo que quedara de Servicios.
         self.vigilar_salida_de_servicios();
+        // Y, si dejó la Sesión (o Archivos), salen los resúmenes de las vías
+        // libres que esperaban.
+        self.mostrar_resumenes_pendientes();
     }
 
     fn tick(&mut self) {
@@ -4784,6 +4712,12 @@ impl App {
             // «hace N s» de la cabecera cambia solo.
             self.sucio = true;
         }
+        // Con vía libre, lo que le queda en la barra («LIBRE 42m») y su aviso
+        // de fin cambian solos.
+        if !self.agentes.libres.is_empty() && self.contador_ticks % 25 == 0 {
+            self.sucio = true;
+        }
+        self.mostrar_resumenes_pendientes();
         if let Some(estado) = &mut self.archivos {
             estado.muestrear(Instant::now());
         }
@@ -4899,6 +4833,9 @@ impl App {
         if let Some(id) = seleccionado {
             self.seleccionar_host_id(id);
         }
+        // Un host o un grupo borrado, otro grupo u otras etiquetas cambian a
+        // qué hosts llega un modo: el servidor relee.
+        self.cobertura_tras_recargar();
         Ok(())
     }
 
@@ -5966,15 +5903,30 @@ impl App {
             | protocolo::MensajeServidor::TmuxTerminada { .. }
             | protocolo::MensajeServidor::Portapapeles { .. }
             | protocolo::MensajeServidor::PortapapelesPedido { .. } => {}
-            // Los de los agentes de IA (Fase 18) los resuelven `evento_agentes`
-            // y `evento_aprobacion_agente`; lo que no reclama nadie (la
-            // respuesta de algo que ya no está en vuelo) se descarta.
+            // Los de los agentes de IA (Fase 18; los conectados, Fase 18b) los
+            // resuelven `evento_agentes` y `evento_aprobacion_agente`; lo que no
+            // reclama nadie (la respuesta de algo que ya no está en vuelo) se
+            // descarta.
+            // La vía libre (Fase 18b, v12) también: `LibrePreparado` va al MODO
+            // PARA AGENTES que lo pidió, `LibreAceptada` y `SudoLibreOlvidado`
+            // a la barra, y `LibreAgentes` queda en `agentes.libres` (MODOS en
+            // rojo, la barra y el panel de la pestaña la leen de ahí).
             protocolo::MensajeServidor::PeticionesAgente { .. }
             | protocolo::MensajeServidor::ActividadAgentes { .. }
+            | protocolo::MensajeServidor::AgentesConectados { .. }
             | protocolo::MensajeServidor::DetallePeticion { .. }
             | protocolo::MensajeServidor::PeticionAgenteResuelta { .. }
             | protocolo::MensajeServidor::SalidaAgente { .. }
-            | protocolo::MensajeServidor::AgentesCortados { .. } => {}
+            | protocolo::MensajeServidor::AgentesCortados { .. }
+            | protocolo::MensajeServidor::LibrePreparado { .. }
+            | protocolo::MensajeServidor::LibreAceptada { .. }
+            | protocolo::MensajeServidor::LibreAgentes { .. }
+            | protocolo::MensajeServidor::SudoLibreOlvidado { .. } => {}
+            // El resumen de una vía libre que acaba: FIN DE LA VÍA LIBRE fuera
+            // de la Sesión; en ella, espera y la barra lo dice (T164).
+            protocolo::MensajeServidor::ResumenLibre(resumen) => {
+                self.resumen_libre_recibido(&resumen);
+            }
         }
     }
 
@@ -6199,6 +6151,8 @@ impl App {
             if let Some(Dialogo::TeclasTermux(dialogo)) = self.dialogo.as_mut() {
                 dialogo.visto_en(Instant::now());
             }
+            // El resumen de una vía libre, igual con `↵` y `r` (Fase 18b).
+            self.fin_libre_visto_de_nuevo();
         }
     }
 
@@ -6624,7 +6578,7 @@ impl App {
         }
         ficha.etiqueta_equipo = self.etiqueta_equipo_para_ficha();
         ficha.sincronizacion_activa = self.config.sincronizacion.activa();
-        // Fichas de agente y permisos vigentes, para el bloque AGENTES.
+        // Los modos para agentes, para el bloque AGENTES.
         ficha.agentes = ficha_agentes::leer(&self.almacen);
         ficha
     }
@@ -7818,6 +7772,54 @@ impl App {
             accion: AccionPaleta::IrAAgentes,
         });
         entradas.push(EntradaPaleta {
+            etiqueta: "configurar un agente".to_string(),
+            categoria: "agentes",
+            accion: AccionPaleta::ConfigurarAgente,
+        });
+        entradas.push(EntradaPaleta {
+            etiqueta: "dar un modo para agentes".to_string(),
+            categoria: "agentes",
+            accion: AccionPaleta::DarModoAgentes,
+        });
+        // El panel de agentes del host de la pestaña (`prefijo k`, Fase 18b,
+        // §6.2), si el panel enfocado de la Sesión tiene una pestaña de
+        // terminal (los escritorios no tienen agentes). La paleta no se abre
+        // en la Sesión (allí `Ctrl+P` va al remoto): se ofrece desde las demás
+        // vistas mientras haya esa pestaña.
+        if self
+            .pestana_enfocada()
+            .is_some_and(|pestana| pestana.escritorio_id.is_none())
+        {
+            entradas.push(EntradaPaleta {
+                etiqueta: format!(
+                    "panel de agentes del host ({} k)",
+                    crate::ui::disposicion::prefijo_corto(&self.config.prefijo_escape)
+                ),
+                categoria: "agentes",
+                accion: AccionPaleta::PanelAgentes,
+            });
+        }
+        // Terminar la vía libre (Fase 18b, §4.6): una por modo libre vigente,
+        // con sus destinos. Los modos se leen del almacén: fuera de la vista
+        // Agentes, `agentes.modos` puede no estar al día. Si no se pueden
+        // leer, la paleta sale sin ellas.
+        let libres = self
+            .almacen
+            .modos_vigentes_agentes()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|modo| modo.modo == crate::almacen::agentes::ModoAgente::Libre);
+        for modo in libres {
+            entradas.push(EntradaPaleta {
+                etiqueta: format!(
+                    "terminar la vía libre · {}",
+                    agentes::texto_de_destinos(&modo.destinos, &self.hosts, &self.grupos)
+                ),
+                categoria: "agentes",
+                accion: AccionPaleta::TerminarViaLibre(modo.id),
+            });
+        }
+        entradas.push(EntradaPaleta {
             etiqueta: "ir a identidades".to_string(),
             categoria: "acción",
             accion: AccionPaleta::IrAIdentidades,
@@ -8049,6 +8051,37 @@ impl App {
                     Some(AccionPaleta::IrAAgentes) => {
                         self.paleta = None;
                         self.ir_a_vista(Vista::Agentes);
+                    }
+                    Some(AccionPaleta::ConfigurarAgente) => {
+                        self.paleta = None;
+                        self.ir_a_vista(Vista::Agentes);
+                        if self.vista == Vista::Agentes {
+                            self.abrir_configurar_agente();
+                        }
+                    }
+                    Some(AccionPaleta::DarModoAgentes) => {
+                        self.paleta = None;
+                        self.ir_a_vista(Vista::Agentes);
+                        if self.vista == Vista::Agentes {
+                            self.abrir_dar_modo();
+                        }
+                    }
+                    Some(AccionPaleta::PanelAgentes) => {
+                        self.paleta = None;
+                        // La paleta nunca se abre en la Sesión (Ctrl+P va al
+                        // remoto): primero a la Sesión, y el panel, si se llegó
+                        // (una ficha con cambios pregunta antes de salir).
+                        if self.vista != Vista::Sesion {
+                            self.ir_a_vista(Vista::Sesion);
+                        }
+                        if self.vista == Vista::Sesion && self.dialogo.is_none() {
+                            self.abrir_panel_agentes();
+                        }
+                    }
+                    Some(AccionPaleta::TerminarViaLibre(modo_id)) => {
+                        let modo_id = *modo_id;
+                        self.paleta = None;
+                        self.terminar_via_libre_de_modo(modo_id);
                     }
                     Some(AccionPaleta::OlvidarContrasena(id)) => {
                         let id = *id;
@@ -9929,6 +9962,43 @@ impl App {
 
     // -------------------------------------------------------------------- teclas
 
+    /// ¿Se está escribiendo en un campo de texto de la vista (no de un
+    /// diálogo)? Los filtros en línea de Flota, Hosts, Agentes, Snippets,
+    /// Servicios y sus logs, Registro, los paneles de Archivos y las sesiones
+    /// persistentes; la búsqueda del historial; y la ficha de un host, que es
+    /// toda campos. Es el único sitio que lo sabe: lo que llega sin que nadie
+    /// lo pida (FIN DE LA VÍA LIBRE) no sale encima mientras tanto, porque se
+    /// llevaría las teclas.
+    #[must_use]
+    pub fn escribiendo_texto(&self) -> bool {
+        let en_la_vista = match self.vista {
+            Vista::Flota | Vista::Hosts => self.filtro_activo,
+            Vista::Ficha => self.ficha.is_some(),
+            Vista::Agentes => self.agentes.filtrando,
+            Vista::Snippets => self.snippets.filtro_activo,
+            Vista::Servicios => {
+                self.servicios.filtro_activo
+                    || self
+                        .servicios
+                        .logs
+                        .as_ref()
+                        .is_some_and(|logs| logs.filtro_activo)
+            }
+            Vista::Registro => self.registro.texto_activo,
+            Vista::Archivos => self
+                .archivos
+                .as_ref()
+                .is_some_and(|estado| estado.local.filtro_activo || estado.remoto.filtro_activo),
+            Vista::Sesiones => self.persistentes.filtrando,
+            _ => false,
+        };
+        en_la_vista
+            || self
+                .historial
+                .as_ref()
+                .is_some_and(|historial| historial.editando)
+    }
+
     fn procesar_tecla(&mut self, tecla: KeyEvent) {
         if tecla.kind == KeyEventKind::Release {
             return;
@@ -10006,6 +10076,9 @@ impl App {
         };
         if self.deliberacion.is_some() {
             self.tecla_deliberacion(tecla);
+            // Si la deliberación salió del panel de agentes de la pestaña y
+            // acaba de cerrarse, el panel vuelve en el mismo paso.
+            self.desaparcar_panel_agentes();
             return;
         }
         if self.vista == Vista::Sesion {
@@ -10282,6 +10355,7 @@ impl App {
         match dialogo {
             Dialogo::Aprobacion(dialogo) => self.tecla_dialogo_aprobacion(dialogo, tecla),
             Dialogo::Agentes(dialogo) => self.tecla_dialogo_agentes(*dialogo, tecla),
+            Dialogo::PanelAgentes(panel) => self.tecla_panel_agentes(panel, tecla),
             Dialogo::Persistentes(dialogo) => self.tecla_dialogo_persistentes(dialogo, tecla),
             Dialogo::Llavero(dialogo) => self.tecla_dialogo_llavero(dialogo, tecla),
             Dialogo::TeclasTermux(dialogo) => self.tecla_dialogo_de_teclas(dialogo, tecla),
@@ -13031,6 +13105,8 @@ impl App {
     /// Abre la vista Archivos con un host (o con el de la vista actual). Si ya
     /// estaba abierta con otro host, se conserva el panel local.
     pub fn abrir_archivos(&mut self, host_id: Option<i64>) {
+        // Una carpeta que esperaba su canal de antes ya no vale.
+        self.archivos_carpeta_pendiente = None;
         let Some(host_id) = host_id.or_else(|| self.host_para_archivos()) else {
             self.mensaje("selecciona un host para abrir sus archivos", true);
             return;
@@ -13114,6 +13190,45 @@ impl App {
         }
         self.vista = Vista::Archivos;
         self.salir_de_sesion_si_hace_falta();
+    }
+
+    /// Abre Archivos (`F4`) del host en `carpeta`, con el foco en el panel
+    /// remoto (`↵` sobre una ruta del resumen de una vía libre). `~` es el
+    /// directorio de inicio del host. Si su canal SFTP aún no está abierto, la
+    /// carpeta queda pendiente y la consume `sftp_abierto` en lugar de la ruta
+    /// guardada; si no se puede listar, se queda en el directorio de inicio con
+    /// el aviso de siempre.
+    pub(crate) fn abrir_archivos_en(&mut self, host_id: i64, carpeta: String) {
+        self.abrir_archivos(Some(host_id));
+        if self.vista != Vista::Archivos {
+            return;
+        }
+        let Some(estado) = self
+            .archivos
+            .as_mut()
+            .filter(|estado| estado.host_id == host_id)
+        else {
+            return;
+        };
+        estado.activo = crate::archivos::Lado::Remoto;
+        if estado.solo_local {
+            let motivo = estado
+                .motivo_solo_local
+                .clone()
+                .unwrap_or_else(|| "sin SFTP".to_string());
+            self.mensaje(format!("no se puede abrir {carpeta}: {motivo}"), true);
+            return;
+        }
+        let abriendo = estado
+            .peticiones
+            .values()
+            .any(|peticion| matches!(peticion, crate::archivos::Peticion::AbrirSftp));
+        if abriendo || estado.dir_inicio.is_empty() {
+            self.archivos_carpeta_pendiente = Some((host_id, carpeta));
+        } else {
+            let ruta = agentes::fin_libre::ruta_en_el_host(&carpeta, &estado.dir_inicio);
+            self.pedir_listado_remoto(ruta, crate::archivos::panel::MotivoListado::Operacion);
+        }
     }
 
     /// Pide el listado de un directorio remoto.
@@ -14377,9 +14492,14 @@ impl App {
         estado.dir_inicio = dir_inicio.clone();
         estado.usuario_conexion = usuario_conexion;
         estado.uid_conexion = uid_conexion;
-        // La ruta guardada manda; si ya no existe, el error del listado cae al
+        // La carpeta pedida desde el resumen de una vía libre manda; si no, la
+        // ruta guardada. Si ya no existe, el error del listado cae al
         // directorio de inicio.
-        let ruta = guardada.unwrap_or(dir_inicio);
+        let pedida = self
+            .archivos_carpeta_pendiente
+            .take_if(|(pendiente, _)| *pendiente == host_id)
+            .map(|(_, carpeta)| agentes::fin_libre::ruta_en_el_host(&carpeta, &dir_inicio));
+        let ruta = pedida.or(guardada).unwrap_or(dir_inicio);
         estado.remoto.cambiar_ruta(ruta.clone());
         self.pedir_listado_remoto(ruta, crate::archivos::panel::MotivoListado::Inicial);
     }

@@ -1,5 +1,8 @@
 # MAGI - Checklist Fase 18: Agentes de IA
 
+> v1.1 (6 dic 2026): marcadas las 90 funcionalidades que da por hechas el informe de implementación; se añade la sección «Cierre», con 15 más, antes de publicar la 1.7.0 (D502-D506 del informe v1.1).
+> 17 dic 2026: el «Cierre» va como Sprint 0 de la 18b (D509 de su informe): se marca aquí. El guion con Claude Code real lo sustituye el de la 18b; al pasarlo, se marca también el de aquí.
+
 ## Fichas de agente y permisos
 - [x] Migración 12: tablas AGENTES, PERMISOS_AGENTE y PERMISO_DESTINOS, sin `CHECK` y con `user_version` 12
   - AC: Dada una `magi.db` en la versión 11, cuando arranca la 1.7.0, entonces queda en la 12 con las tres tablas vacías y el resto intacto
@@ -129,12 +132,39 @@
 - [x] Revisión adversarial de cierre (T31, T54) del servidor, la puerta y el cliente por separado, con su informe en `docs/fase18/magi-fase18-revision-adversarial.md`
 - [x] Versión 1.7.0: `CHANGELOG.md` («Sin publicar», con su resumen bilingüe), `FECHA_DE_VERSION`, la DA2 `10700`, las instantáneas `servidor_anterior_*` y el guion de validación con Claude Code real en el informe de implementación
 
+## Cierre (v1.1, antes de publicar la 1.7.0)
+- [x] Bloque de Claude Code que `claude mcp add` acepta: los `--env` antes de `--scope` y `--transport`, nunca justo antes del nombre, y en Linux, una línea que recomienda el filtro seccomp del sandbox
+  - AC: Dadas las instantáneas del bloque de Linux y del de macOS, cuando se leen, entonces entre el último `--env` y `magi` hay otra opción
+- [x] `magi agente comprobar` prueba también el `ssh-agent.socket` canónico del uid
+- [x] Las pendientes de una conexión de línea de órdenes sobreviven a la salida de `magi agente` hasta que se resuelven o caducan, y `magi agente esperar` y `cancelar` las siguen desde otro proceso con la misma clave
+  - AC: Dado `magi agente ejecutar` que sale con 75 y el id, cuando la persona la aprueba a los 3 min, entonces `magi agente esperar <id>` desde otro proceso devuelve el resultado; las de una conexión MCP se siguen cancelando al desconectarse
+- [x] Acuse `Aceptada{id, peticion}` en cuanto una petición queda registrada, y `magi mcp` manda `Cancelar` si el anfitrión cancela la llamada
+  - AC: Dada una llamada MCP que espera aprobación, cuando el anfitrión la cancela, entonces la petición sale de la barra como `cancelada` y ya no se puede aprobar
+- [x] Una petición aprobada que necesita la contraseña del llavero sin una llamada del agente en vuelo espera a la siguiente para pedir `PideLlavero` (10 min como mucho) y, si no llega, termina con `sin_credenciales`
+  - AC: Dado un host con la contraseña en el llavero, cuando la persona aprueba entre dos llamadas del agente, entonces la orden corre en su siguiente `esperar` y el agente no ve la contraseña
+- [x] `sin_credenciales` dice qué hacer de verdad: guardar la contraseña en el llavero o usar una clave (con `multiplexar` apagado, conectarse desde MAGI no basta)
+- [x] Al apagarse, el servidor espera hasta 2 s a las limpiezas remotas pendientes: una escritura cortada no deja su temporal en el host
+  - AC: Dada una escritura aprobada que sube su temporal, cuando se apaga el servidor, entonces el temporal no queda en el host
+- [x] La fila de DELIBERACIONES de una petición de agente la cierra solo el servidor: si la ventana pierde la conexión en «aprobando…», queda sin resultado y la vista dice «sin confirmar»
+  - AC: Dado `Ctrl+K` en «aprobando…», cuando se corta la conexión y el servidor ejecuta, entonces la fila queda con el resultado real
+- [x] El renombrador en tres pasos (hosts sin `posix-rename`) aparta el original con un nombre único y nunca borra un `.magi-viejo` que no creó (defecto de la Fase 8)
+  - AC: Dado un host sin `posix-rename` con un `x.magi-viejo` ajeno, cuando se sobrescribe `x`, entonces `x.magi-viejo` sigue intacto
+- [x] Marcas de datos con un *nonce* aleatorio por respuesta, también en la de fin, descritas en las herramientas y en el manual
+  - AC: Dado un fichero que contiene una marca de fin copiada de otra respuesta, cuando el agente lo lee, entonces esa marca no lleva el nonce de esta
+- [x] Órdenes de lectura sin las opciones que cambian de dónde se lee (`journalctl --file`, `-D`, `--directory`, `--root` e `--image`; `systemctl --root` e `--image`), y `ps` solo en hosts Linux y nunca con `-E`
+  - AC: Dado *mirar*, cuando el agente pide `journalctl --root=/mnt -u x` o `ps -E`, entonces no corre sin aprobación y recibe `nivel_insuficiente`
+- [x] Tapado de las cabeceras `Authorization` y de los valores de `--password`, `--passwd` y `--token`, también en las líneas de órdenes que enseña `ps`
+  - AC: Dada una salida de `ps aux` con `--password=x1y2z3`, cuando la recibe el agente, entonces el valor llega tapado y cuenta en `tapados`
+- [x] El núcleo rechaza un objetivo de servicio que empieza por `-` (`validar_objetivo` y `es_unidad`): vale para la vista Servicios, el móvil y la puerta
+- [x] Si no se puede leer el privilegio del host, `servicios` y `accion_servicio` dicen «desconocido», nunca «sin sudo»
+- [x] Sin duplicados: una sola comprobación de confianza del socket de la puerta para `comprobar` y `cliente_puerta`, y los guiones falsos de `agentes_e2e` con los de servicios, sin copias (T121)
+
 ## Pasos del desarrollador
 - [x] La 9c fusionada en `main` antes de empezar
 - [ ] Guion de validación con Claude Code real en Linux (y en macOS si se puede), con la configuración de `magi agentes config claude`
 
 ---
 
-**Progreso Fase 18:** 90 / 91 funcionalidades
+**Progreso Fase 18:** 105 / 106 funcionalidades
 
-**Total MAGI (Fases 1-18, 9b y 9c):** 1522 / 1611 funcionalidades
+**Total MAGI (Fases 1-18, 9b y 9c):** 1537 / 1626 funcionalidades

@@ -130,6 +130,9 @@ impl PlanAgente {
     pub fn pista_detalle(&self) -> Option<&'static str> {
         if self.detalle.orden.is_some() {
             Some("la orden entera")
+        } else if crate::ui::agentes_aprobacion::hay_que_verla_entera(&self.detalle) {
+            // La lectura de un sensible: cuenta como vista al llegar al final.
+            Some("la ruta hasta el final (el fichero al que apunta)")
         } else if self.detalle.diff.is_some() || self.detalle.ruta.is_some() {
             Some("el diff")
         } else if self.detalle.comando.is_some() {
@@ -937,12 +940,13 @@ mod pruebas {
         plan: Option<PlanDeliberacionAgente>,
     ) -> DetallePeticionAgente {
         DetallePeticionAgente {
+            ruta_real: None,
             peticion: 1 << 50,
             agente: "claude".to_string(),
             host_id: 7,
             host: "web-01".to_string(),
             herramienta: "accion_servicio".to_string(),
-            nivel: "operar".to_string(),
+            modo: "operar".to_string(),
             creada_epoca: 1,
             caduca_epoca: 601,
             sudo: NecesidadSudo::No,
@@ -959,6 +963,9 @@ mod pruebas {
             snippet: None,
             comando: None,
             plan,
+            libre: false,
+            sudo_libre: false,
+            aviso_arranque: None,
         }
     }
 

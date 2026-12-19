@@ -1,0 +1,37 @@
+#!/bin/sh
+# id falso de las pruebas de la vía libre (Fase 18b): lo instala
+# BinariosFalsos::instalar_dobles_de_la_via_libre (con @DIR@, el directorio de
+# estado, y @ID@, la ruta absoluta del id de verdad). «preparar_libre» y la foto
+# lo encuentran por RUTA_SISTEMA. Cada host de prueba se porta según su usuario,
+# con sus marcadores en $ESTADO/$MAGI_USUARIO/:
+#
+# - id_root: «id -u» da 0 (el host entra como root);
+# - id_grupos: lo que da «id -Gn» (por ejemplo «usuario docker»);
+# - id_cuelga: no contesta en 20 s (un host que no responde al preparar).
+#
+# Sin marcadores, «id -u» es el uid de verdad (la foto busca con él los procesos
+# del usuario) y «id -Gn» da un grupo que no equivale a root: el usuario que
+# corre las pruebas puede estar en docker (en la CI de GitHub lo está), que
+# saldría en rojo. Lo demás va al id de verdad.
+ESTADO='@DIR@'
+yo="$ESTADO/${MAGI_USUARIO:-sin-usuario}"
+if [ -e "$yo/id_cuelga" ]; then
+    exec sleep 20
+fi
+case "$*" in
+    -u)
+        if [ -e "$yo/id_root" ]; then
+            echo 0
+            exit 0
+        fi
+        ;;
+    -Gn|'-G -n'|'-n -G')
+        if [ -f "$yo/id_grupos" ]; then
+            cat "$yo/id_grupos"
+        else
+            echo usuario
+        fi
+        exit 0
+        ;;
+esac
+exec '@ID@' "$@"

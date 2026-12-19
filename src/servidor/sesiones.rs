@@ -3348,20 +3348,33 @@ pub async fn decidir(
     let mut estado_bloqueado = estado.lock().await;
     // Una conexión de la puerta para agentes (Fase 18) no es una ventana: el
     // único diálogo que se le reenvía es el del llavero (`PideLlavero`, que
-    // resuelve `magi mcp`), y solo a `magi mcp`: `magi agente` no tiene llavero,
-    // así que a ella no sale nada (ni el usuario del host ni el nombre del host
-    // de salto) y el diálogo se descarta como cancelado, igual que si no
-    // hubiera contraseña. Huella, frase y contraseña se descartan al momento:
-    // la conexión lo lee como cancelado y la herramienta da `huella_pendiente`,
-    // `frase_pendiente` o `sin_credenciales`.
-    let a_la_puerta = estado_bloqueado.puertas.contains_key(&solicitante);
-    if a_la_puerta
-        && !(matches!(dialogo, DialogoPendiente::Llavero(_))
-            && super::puerta::atiende_llavero(&estado_bloqueado, solicitante))
-    {
-        drop(dialogo);
-        return;
-    }
+    // resuelve `magi mcp`), y solo a `magi mcp` con una llamada en vuelo (la que
+    // lo pide u otra del mismo agente; ver `puerta::destino_de_dialogo`):
+    // `magi agente` no tiene llavero, así que a ella no sale nada (ni el usuario
+    // del host ni el nombre del host de salto) y el diálogo se descarta como
+    // cancelado, igual que si no hubiera contraseña. Huella, frase y contraseña
+    // se descartan al momento: la conexión lo lee como cancelado y la
+    // herramienta da `huella_pendiente`, `frase_pendiente` o `sin_credenciales`.
+    // Una petición aprobada sin ninguna llamada del agente en vuelo queda
+    // aplazada hasta la siguiente (D503).
+    let mut solicitante = solicitante;
+    let destino = super::puerta::destino_de_dialogo(
+        &estado_bloqueado,
+        peticion_id,
+        solicitante,
+        matches!(dialogo, DialogoPendiente::Llavero(_)),
+    );
+    let a_la_puerta = match destino {
+        super::puerta::DestinoDialogo::Ventana => false,
+        super::puerta::DestinoDialogo::Puerta(conexion) => {
+            solicitante = conexion;
+            true
+        }
+        super::puerta::DestinoDialogo::Descartar => {
+            drop(dialogo);
+            return;
+        }
+    };
     if !a_la_puerta && !estado_bloqueado.clientes.contains_key(&solicitante) {
         drop(dialogo);
         return;

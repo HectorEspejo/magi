@@ -1,12 +1,16 @@
 #!/bin/sh
 # servicios.sh — MAGI lo ejecuta con:
 #   sh -c "$SCRIPT" magi-servicios <suborden> <privilegio> <argumentos…>
+# y, desde el escritorio, con «PATH='<carpetas del sistema>':"$PATH"» delante
+# (Fase 18b, T166): el «sh» que lo interpreta y lo que llama por su nombre
+# («sudo» y «timeout», que reciben la contraseña) salen antes de las carpetas del
+# sistema que de ~/.local/bin.
 # La 1.ª línea de la entrada estándar es siempre la contraseña de sudo (vacía si
 # no hay). En «logs», el fin de la entrada estándar dice que MAGI ha cerrado el
 # canal.
 #
 # Salida (la lee crates/magi-nucleo/src/servicios/lectura.rs):
-#   privilegio → MAGI_UID=<uid>, MAGI_PRIV=<privilegio>, MAGI_FIN
+#   privilegio → MAGI_UID=<uid>, MAGI_PRIV=<privilegio>|desconocido, MAGI_FIN
 #   sudo       → MAGI_SUDO=ok|rechazada|sin_sudo, MAGI_FIN
 #   listar     → MAGI_PRIV, MAGI_SYSTEMD=<versión>|no, MAGI_DIARIO, MAGI_RELOJ,
 #                MAGI_BLOQUE servicio|timer … MAGI_FIN_BLOQUE, MAGI_MOTOR,
@@ -21,6 +25,13 @@
 # 69 sin permiso; 77 sin privilegios. En «logs»: 0 fin normal (o canal cerrado),
 # 66 no encontrado y 69 sin permiso. La contraseña de sudo nunca aparece en la
 # línea de órdenes, en la salida ni en ningún registro.
+# Lo primero (18b, R2): sin traza y sin las funciones que bash importó del
+# entorno (un «read» exportado se quedaría la contraseña); ver ARRANQUE_AGENTES.
+set +xv
+# El bash 3.2 de macOS no quita en modo POSIX las de nombres raros («[»):
+# quitadas «unset», «set» y «compgen», se sale un momento de ese modo.
+# shellcheck disable=SC2046,SC3040,SC3044
+case ${BASH_VERSION-} in ?*) unset -f unset set compgen; set +o posix; unset -f -- $(compgen -A function 2>/dev/null); set -o posix ;; esac
 set -u
 LC_ALL=C; export LC_ALL
 
@@ -43,9 +54,10 @@ esac
 IFS= read -r CLAVE || CLAVE=
 
 # --------------------------------------------------------------- validación
+# Con «-» delante sería una opción (D504).
 es_unidad() {
   case $1 in
-    ''|*[!A-Za-z0-9@._-]*) return 1 ;;
+    ''|-*|*[!A-Za-z0-9@._-]*) return 1 ;;
   esac
   [ "${#1}" -le 256 ] || return 1
   case $1 in
@@ -314,6 +326,7 @@ sub_privilegio() {
     printf 'MAGI_UID=%s\nMAGI_PRIV=root\nMAGI_FIN\n' "$uid"
     return
   fi
+  # Lo que no se reconoce (plazo, PAM…) es «desconocido», nunca «sin_sudo» (D504).
   efectivo=sin_sudo
   if command -v sudo >/dev/null 2>&1; then
     err=$(timeout 5 sudo -n -v 2>&1 >/dev/null)
@@ -321,9 +334,15 @@ sub_privilegio() {
     if [ "$codigo" = 0 ]; then
       efectivo=sudo_sin_clave
     else
+      # Como agentes.sh, y los de sudo-rs.
       case $err in
-        *"password is required"*) efectivo=sudo_con_clave ;;
-        *) efectivo=sin_sudo ;;
+        *"password is required"*|*"a terminal is required"*|*"no tty present"*|*"password is needed"*|*"authentication is required"*)
+          efectivo=sudo_con_clave
+          ;;
+        *"not in the sudoers"*|*"not allowed to"*|*"may not run sudo"*|*"is not allowed"*|*"afraid I can"*)
+          efectivo=sin_sudo
+          ;;
+        *) efectivo=desconocido ;;
       esac
     fi
   fi
@@ -349,7 +368,7 @@ sub_sudo() {
     estado=ok
   else
     case $err in
-      *"not in the sudoers"*|*"not allowed to"*|*"may not run sudo"*|*"is not allowed"*)
+      *"not in the sudoers"*|*"not allowed to"*|*"may not run sudo"*|*"is not allowed"*|*"afraid I can"*)
         estado=sin_sudo
         ;;
       *) estado=rechazada ;;

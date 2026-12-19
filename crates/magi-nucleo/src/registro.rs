@@ -125,7 +125,10 @@ pub const TERMUX_TECLAS_INSTALADAS: &str = "termux_teclas_instaladas";
 
 // Fase 18: agentes de IA (§3, «Registro»). Solo metadatos: nombre y prefijo de
 // la clave, nivel, destinos y caducidad; nunca la clave, la salida de lo que
-// vio el agente ni la orden sin tapar (T44).
+// vio el agente ni la orden sin tapar (T44). Desde la Fase 18b ya no se anotan
+// los de fichas y permisos (`agente_creado`, `agente_clave_cambiada`,
+// `agente_retirado` y `permiso_agente_*`): siguen admitidos y en su filtro
+// porque hay filas viejas con ellos.
 /// Se creó la ficha de un agente (nombre y prefijo de su clave).
 pub const AGENTE_CREADO: &str = "agente_creado";
 /// Se rehízo la clave de un agente (nombre y prefijo nuevo).
@@ -139,18 +142,43 @@ pub const PERMISO_AGENTE_DADO: &str = "permiso_agente_dado";
 pub const PERMISO_AGENTE_RENOVADO: &str = "permiso_agente_renovado";
 /// Se retiró un permiso con `x` (agente y permiso).
 pub const PERMISO_AGENTE_RETIRADO: &str = "permiso_agente_retirado";
-/// Corte de todos los agentes con `X` o `magi agentes cortar` (permisos
-/// retirados y peticiones pendientes y en curso cortadas).
+/// Corte de todos los agentes con `X` o `magi agentes cortar` (modos quitados,
+/// con las vías libres entre ellos, y peticiones pendientes y en curso
+/// cortadas; en la F18, permisos retirados).
 pub const AGENTES_CORTADOS: &str = "agentes_cortados";
-/// Lo anota el servidor al terminar una petición de un agente: agente,
-/// herramienta, host, objetivo tapado y recortado, nivel, aprobación,
-/// resultado, código de salida, duración, bytes y tapados; nunca la salida.
+/// Lo anota el servidor al terminar una petición de un agente: agente, prefijo
+/// de la clave, cliente, herramienta, modo (en la F18, nivel), aprobación,
+/// resultado, código de salida, duración, bytes, tapados, sudo, lo escrito
+/// (bytes y SHA-256), host y objetivo tapado y recortado; nunca la salida.
 pub const AGENTE_ACCION: &str = "agente_accion";
 /// Una conexión a la puerta con una clave que no vale (prefijo si lo tiene;
 /// como mucho una por minuto).
 pub const AGENTE_CLAVE_RECHAZADA: &str = "agente_clave_rechazada";
 
-pub const TIPOS: [&str; 65] = [
+// Fase 18b: una clave para todos los agentes, modos y vía libre (§3,
+// «Registro»). Solo metadatos: prefijo de la clave, modo, destinos, caducidad,
+// recuentos y rutas; nunca la clave, el contenido de un fichero ni la salida.
+/// Se creó la clave de agentes del equipo (prefijo).
+pub const CLAVE_AGENTES_CREADA: &str = "clave_agentes_creada";
+/// Se rehízo la clave de agentes (prefijo nuevo).
+pub const CLAVE_AGENTES_CAMBIADA: &str = "clave_agentes_cambiada";
+/// Se dio un modo (modo, destinos y caducidad).
+pub const MODO_AGENTES_DADO: &str = "modo_agentes_dado";
+/// Se renovó un modo (modo y caducidad nueva).
+pub const MODO_AGENTES_RENOVADO: &str = "modo_agentes_renovado";
+/// Se quitó un modo (modo y por qué: `usuario` o `corte`).
+pub const MODO_AGENTES_QUITADO: &str = "modo_agentes_quitado";
+/// La migración 13 retiró las fichas y los permisos de la Fase 18 (cuántos;
+/// solo si había).
+pub const AGENTES_MIGRADOS: &str = "agentes_migrados";
+/// El servidor tomó la foto de antes de una vía libre en un host (host y
+/// número de entradas; sin rutas ni contenido).
+pub const AGENTE_LIBRE_FOTO: &str = "agente_libre_foto";
+/// Acabó una vía libre: por host, recuentos, rutas escritas, cambios de la foto
+/// (rutas y clase), procesos que siguen (tapados) y si se pudo comprobar.
+pub const AGENTE_LIBRE_CERRADO: &str = "agente_libre_cerrado";
+
+pub const TIPOS: [&str; 73] = [
     CONEXION_ABIERTA,
     CONEXION_FALLIDA,
     HUELLA_ACEPTADA,
@@ -216,6 +244,14 @@ pub const TIPOS: [&str; 65] = [
     AGENTES_CORTADOS,
     AGENTE_ACCION,
     AGENTE_CLAVE_RECHAZADA,
+    CLAVE_AGENTES_CREADA,
+    CLAVE_AGENTES_CAMBIADA,
+    MODO_AGENTES_DADO,
+    MODO_AGENTES_RENOVADO,
+    MODO_AGENTES_QUITADO,
+    AGENTES_MIGRADOS,
+    AGENTE_LIBRE_FOTO,
+    AGENTE_LIBRE_CERRADO,
 ];
 
 /// Filtros rápidos de la vista Registro (`t` cicla por ellos).
@@ -289,6 +325,14 @@ pub const FILTROS: [(&str, &[&str]); 11] = [
             AGENTES_CORTADOS,
             AGENTE_ACCION,
             AGENTE_CLAVE_RECHAZADA,
+            CLAVE_AGENTES_CREADA,
+            CLAVE_AGENTES_CAMBIADA,
+            MODO_AGENTES_DADO,
+            MODO_AGENTES_RENOVADO,
+            MODO_AGENTES_QUITADO,
+            AGENTES_MIGRADOS,
+            AGENTE_LIBRE_FOTO,
+            AGENTE_LIBRE_CERRADO,
         ],
     ),
 ];
@@ -443,7 +487,38 @@ mod pruebas {
             .find(|(nombre, _)| *nombre == "agentes")
             .map(|(_, tipos)| *tipos)
             .expect("el filtro «agentes» existe");
-        assert_eq!(filtro_agentes.len(), nuevos.len());
+        // Desde la Fase 18b ya no se anotan los de fichas y permisos, pero hay
+        // filas viejas con ellos: siguen admitidos y en su filtro.
+        for (constante, texto) in nuevos {
+            assert_eq!(constante, texto);
+            assert!(TIPOS.contains(&constante), "{texto} no está en TIPOS");
+            assert!(filtro_agentes.contains(&constante), "{texto} sin filtro");
+        }
+    }
+
+    #[test]
+    fn los_tipos_de_la_fase_18b_estan_admitidos_y_en_el_filtro_de_agentes() {
+        let nuevos = [
+            (CLAVE_AGENTES_CREADA, "clave_agentes_creada"),
+            (CLAVE_AGENTES_CAMBIADA, "clave_agentes_cambiada"),
+            (MODO_AGENTES_DADO, "modo_agentes_dado"),
+            (MODO_AGENTES_RENOVADO, "modo_agentes_renovado"),
+            (MODO_AGENTES_QUITADO, "modo_agentes_quitado"),
+            (AGENTES_MIGRADOS, "agentes_migrados"),
+            (AGENTE_LIBRE_FOTO, "agente_libre_foto"),
+            (AGENTE_LIBRE_CERRADO, "agente_libre_cerrado"),
+        ];
+        assert_eq!(TIPOS.len(), 73, "65 de antes y los ocho de la Fase 18b");
+        let filtro_agentes = FILTROS
+            .iter()
+            .find(|(nombre, _)| *nombre == "agentes")
+            .map(|(_, tipos)| *tipos)
+            .expect("el filtro «agentes» existe");
+        assert_eq!(
+            filtro_agentes.len(),
+            17,
+            "los nueve de la F18 y los ocho de la 18b"
+        );
         for (constante, texto) in nuevos {
             assert_eq!(constante, texto);
             assert!(TIPOS.contains(&constante), "{texto} no está en TIPOS");

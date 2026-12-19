@@ -460,8 +460,8 @@ fn sesion_modo_prefijo() {
     assert_eq!(
         barra_estado(&prueba),
         " [MAGI] ^]  1-9 n p pestañas · ←↑→↓ panel · Espacio disposición · z ampliar · \
-         [ historial · / buscar · o enlaces · E escribir en varios · l lista · c conectar · \
-         x cerrar · r reconectar · q volver"
+         [ historial · / buscar · o enlaces · E escribir en varios · k agentes · l lista · \
+         c conectar · x cerrar · q volver"
     );
     for (cols, filas) in [(40, 12), (80, 24)] {
         let mut prueba = en_sesion(cols, filas, Tema::respaldo(), tres_pestanas);

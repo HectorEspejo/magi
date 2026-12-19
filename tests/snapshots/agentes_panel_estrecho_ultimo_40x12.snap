@@ -1,0 +1,15 @@
+---
+source: tests/redimensionado/vistas_r.rs
+---
+ MAGI · SESIÓN ──────────────── web-01 ─
+▸┌ AGENTES · web-01 ── con aprobación ┐
+▸│ también por grupo produccion       │─
+█│ ÚLTIMO · 3/3                       │
+ │ ▸ ejecutar systemctl…  ✓ 0 · libre │
+ │   leer_fichero /etc/ng…  ✓ 3,1 KiB │
+ │   ejecutar df -h       ✓ 0 · libre │
+ │   leer_fichero /srv/a…  ✕ sensible │
+ │   escribir_fichero /…  ✕ rechazada │
+ │ ↵ lo que vio · ↑↓ · m · Esc volver │
+ └────────────────────────────────────┘
+ ⚠ 3 peticiones · sudo en web-01 · ^] k

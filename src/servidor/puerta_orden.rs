@@ -1,8 +1,11 @@
 //! `ejecutar` libre y con sudo (informe de la Fase 18, §5.1 y §7.8).
 //!
-//! - **Orden en texto, sin sudo** (nivel *shell*): se ejecuta con el mismo
+//! - **Orden en texto, sin sudo** (en *con aprobación*): se ejecuta con el mismo
 //!   script de las órdenes de lectura (`puerta_exec::ejecutar_texto`) pero con
-//!   el plazo del agente y tras la aprobación de la persona.
+//!   el plazo del agente y tras la aprobación de la persona. Con vía libre
+//!   (Fase 18b, §7.5), sin aprobación y con el bloqueo de sudo del host fijado
+//!   en el plan (`puerta_exec::ejecutar_libre_texto`): la orden no puede subir
+//!   privilegios, y si el bloqueo ya no está no se ejecuta nada.
 //! - **`argv` sin sudo**: la lista de argumentos se escapa con `shell-escape` y
 //!   se ejecuta como la orden en texto equivalente.
 //! - **`argv` con sudo**: MAGI arma `sudo -n -- <orden> <argumentos>`, orden a
@@ -42,7 +45,7 @@ use crate::agentes::protocolo::CodigoError;
 use crate::protocolo::Secreto;
 
 use super::puerta_acciones::{PeticionPreparada, PlanOrden, PlanPeticion, Solicitud};
-use super::puerta_exec::{ejecutar_con_sudo, ejecutar_texto, probar_sudo};
+use super::puerta_exec::{ejecutar_con_sudo, ejecutar_libre_texto, ejecutar_texto, probar_sudo};
 use super::puerta_herramientas::Estado;
 
 /// Argumentos de `argv` como mucho (lo mismo que valida la puerta).
@@ -112,12 +115,16 @@ fn detalle_de_orden(
     sudo: NecesidadSudo,
 ) -> DetallePeticionAgente {
     DetallePeticionAgente {
+        ruta_real: None,
         peticion: 0,
         agente: String::new(),
         host_id: peticion.host.id,
         host: peticion.host.nombre.clone(),
         herramienta: "ejecutar".to_string(),
-        nivel: String::new(),
+        modo: String::new(),
+        libre: false,
+        sudo_libre: false,
+        aviso_arranque: None,
         creada_epoca: 0,
         caduca_epoca: 0,
         sudo,
@@ -168,6 +175,7 @@ pub(super) async fn preparar(
                 argv: None,
                 sudo: false,
                 plazo: *plazo,
+                bloqueo: None,
             },
             NecesidadSudo::No,
         ),
@@ -183,6 +191,7 @@ pub(super) async fn preparar(
                     argv: None,
                     sudo: false,
                     plazo: *plazo,
+                    bloqueo: None,
                 },
                 NecesidadSudo::No,
             )
@@ -197,6 +206,7 @@ pub(super) async fn preparar(
                     argv: Some(argv.clone()),
                     sudo: true,
                     plazo: *plazo,
+                    bloqueo: None,
                 },
                 necesidad,
             )
@@ -212,7 +222,6 @@ pub(super) async fn preparar(
         detalle,
         sudo: necesidad,
         deliberacion: None,
-        sin_aprobacion: false,
     })
 }
 
@@ -238,7 +247,13 @@ pub(super) async fn ejecutar(
             let Some(orden) = plan.orden.as_deref() else {
                 return Err(peticion_no_valida());
             };
-            ejecutar_texto(estado, peticion, orden, plan.plazo).await
+            match plan.bloqueo {
+                // Con vía libre, con el bloqueo de sudo del host (§7.5).
+                Some(bloqueo) => {
+                    ejecutar_libre_texto(estado, peticion, orden, plan.plazo, bloqueo).await
+                }
+                None => ejecutar_texto(estado, peticion, orden, plan.plazo).await,
+            }
         }
     };
     let resultado = tokio::select! {

@@ -1,0 +1,19 @@
+---
+source: tests/redimensionado/vistas_r.rs
+---
+ MAGI · SESIÓN ────────────────────────── web-01 ─
+▸┌ AGENTES · web-01 ────── con aprobación · 8 h ┐
+▸│  también por grupo produccion                │─
+█│  PENDIENTE · 2 · 1/3                         │
+ │  ▸ claude · sudo · sudo -- systemctl …  5 m  │
+ │    claude · escribir · /etc/nginx/con…  7 m  │
+ │  web-01 · con aprobación · sudo sí · 120 s   │
+ │  Orden:                                      │
+ │    sudo -- systemctl restart nginx           │
+ │                                              │
+ │                                              │
+ │  Clave sudo [ ┃ ]                            │
+ │  Pedida hace 5 min · caduca en 4 min         │
+ │  ^K aprobar · ⇥ · ↑↓ · Esc volver            │
+ └──────────────────────────────────────────────┘
+ ⚠ 3 peticiones · sudo en web-01 · ^] k

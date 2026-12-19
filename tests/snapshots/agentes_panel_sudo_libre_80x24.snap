@@ -1,0 +1,27 @@
+---
+source: tests/redimensionado/vistas_r.rs
+---
+ MAGI · SESIÓN ──────────────────────────────────────────────────────── web-01 ─
+▸┌ AGENTES · web-01 ─────────────────────────────────── libre · quedan 42 min ┐
+▸│  sudo: pide permiso · órdenes libres con sudo bloqueado (setpriv)          │─
+█│  también por grupo produccion                                              │
+ │  PENDIENTE · 2                                                             │
+ │  ▸ claude · sudo · sudo -- apt install -y fail2ban               hace NN m  │
+ │    claude · escribir · /etc/nginx/conf.d/app.conf                hace NN m  │
+ │  ────────────────────────────────────────────────────────────────────────  │
+ │    Host    web-01                      Modo    libre                       │
+ │    sudo    sí · pide contraseña        Plazo   120 s                       │
+ │      sudo -- apt install -y fail2ban                                       │
+ │                                                                            │
+ │                                                                            │
+ │    Permiso  ( ) solo esta orden   (•) hasta que acabe la ventana           │
+ │    Contraseña de sudo  [ •••••••••••••••• ]  (no la verá el agente)        │
+ │  ÚLTIMO                                                                    │
+ │    14:05  ejecutar          systemctl status nginx            ✓ 0 · libre  │
+ │    14:09  leer_fichero      /etc/nginx/nginx.conf               ✓ 3,1 KiB  │
+ │    14:12  ejecutar          df -h                             ✓ 0 · libre  │
+ │    14:14  leer_fichero      /srv/app/.env                      ✕ sensible  │
+ │    14:17  escribir_fichero  /etc/nginx/conf.d/app.conf        ✕ rechazada  │
+ │  Ctrl+K aprobar · x rechazar · ←→ permiso · ⇥ contraseña · Esc volver      │
+ └────────────────────────────────────────────────────────────────────────────┘
+ ⚠ 3 peticiones · claude pide sudo en web-01 · ^] k                   LIBRE 42m

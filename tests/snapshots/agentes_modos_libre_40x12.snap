@@ -1,0 +1,15 @@
+---
+source: tests/redimensionado/vistas_r.rs
+---
+┌ MAGI · AGENTES ──────────────────────┐
+│ MODOS · 3 ──────────────────── ⇥ 2/4 │
+│▸● libre          etiquet… 4 h        │
+│  ▸ libre · etiqueta staging · quedan │
+│    4 h                               │
+│    web-01 · sudo: hasta el fin (s lo │
+│      olvida)                         │
+│    app-01 · suspendida: grupo docker:│
+│      con vía libre puede ser root (a │
+│      la acepta)                      │
+└──────────────────────────────────────┘
+ ⚠ 2  ⇥ bloque  ? más        LIBRE 240m

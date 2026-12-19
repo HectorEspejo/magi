@@ -1,0 +1,18 @@
+#!/bin/sh
+# Envoltorio de @NOMBRE@ de las pruebas de la vía libre (Fase 18b): lo instala
+# BinariosFalsos::instalar_dobles_de_la_via_libre en el directorio de los
+# binarios falsos, que `escenario` pone también delante de RUTA_SISTEMA (ahí
+# buscan «setpriv» y «python3» las subórdenes de la vía libre), sustituyendo
+# @DIR@ por el directorio de estado, @NOMBRE@ por el nombre y @REAL@ por la ruta
+# absoluta del de verdad que había al instalarlo.
+#
+# Hace exec del de verdad, salvo con el marcador
+# $ESTADO/$MAGI_USUARIO/@NOMBRE@_roto (cada host de prueba entra con su usuario):
+# entonces sale con 1 sin hacer nada, como un host que no tiene ese bloqueo o
+# que lo perdió después de prepararse.
+ESTADO='@DIR@'
+if [ -e "$ESTADO/${MAGI_USUARIO:-sin-usuario}/@NOMBRE@_roto" ]; then
+    echo '@NOMBRE@: no disponible en este host de prueba' >&2
+    exit 1
+fi
+exec '@REAL@' "$@"

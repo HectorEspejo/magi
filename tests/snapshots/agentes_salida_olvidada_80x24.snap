@@ -5,8 +5,8 @@ source: tests/redimensionado/vistas_r.rs
 │ PETICIONES · 2 ──────────────────────────────────────────────────────────────│
 │▸⚠ claude web-01 ejecutar         systemctl restart nginx            hace NN s│
 │ ⚠ claude db-01  escribir_fichero /etc/postgresql/16/main/postgresq… hace NN m│
-│ AGENTES · 2 ───────────────────────│ PERMISOS DE claude ─────────────────────│
-│▸● claude   2 permisos   NN s       │▸ shell  web-01         hasta 01/01 18:00│
+│ MODOS · 3 ──────────────────────────────────│ CONECTADOS · 2 ── magi_ag_EJEM │
+│▸● libre          etiqueta stagi… 4 h        │▸● claude hace NN s              │
 │┌ LO QUE VIO EL AGENTE ──────────────────────────────────────────────────────┐│
 ││                                                                            ││
 ││  claude · web-01 · leer_fichero                                            ││
@@ -24,4 +24,4 @@ source: tests/redimensionado/vistas_r.rs
 │                                                                              │
 │                                                                              │
 └──────────────────────────────────────────────────────────────────────────────┘
- ⚠ 2 peticiones de agentes · F11  ↵ lo que vio  n nuevo  X cortar  ? más
+ ⚠ 2 peticiones de agentes · F11  ↵ lo que vio  m modo  X cortar  ? más

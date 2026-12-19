@@ -10,7 +10,15 @@
 //! el depurado, en el pintado ni en lo enviado salvo donde debe; la deliberación
 //! MAGI de lo que ya deliberaba (aprobar, forzar y cancelar); y lo hostil: la
 //! petición que desaparece, el detalle vacío, las respuestas sin dueño, la doble
-//! resolución y el texto del agente con caracteres de control.
+//! resolución y el texto del agente con caracteres de control. Desde el Sprint 2
+//! de la 18b, el permiso de sudo de una vía libre: «solo esta orden» (por
+//! defecto) o «hasta que acabe la ventana» (`sudo_hasta_fin`), y el aviso del
+//! arranque cambiado, en rojo al final de lo que se aprueba y visto antes de
+//! `Ctrl+K`. Desde las correcciones del Sprint 2, la contraseña ya no se
+//! comprueba con `ComprobarSudo`: viaja en la aprobación, el servidor la prueba
+//! y, si sudo la rechaza (`Pendiente` con `necesita_sudo`), el diálogo vuelve
+//! a pedirla, tres veces por petición; y un aviso del arranque que cambia con
+//! el diálogo abierto lo deja obsoleto.
 
 use std::time::{Duration, Instant};
 
@@ -19,8 +27,10 @@ use ratatui::backend::TestBackend;
 use ratatui::Terminal;
 use zeroize::Zeroizing;
 
+use magi::agentes::foto::{Aspectos, CambioFoto, ClaseCambio, Grupo, ProcesoVivo};
+use magi::agentes::peticiones::{AvisoArranque, MENSAJE_SUDO_NO_VALE};
 use magi::agentes::protocolo::{CodigoError, EstadoPeticion};
-use magi::almacen::agentes::{DestinoPermiso, NivelAgente};
+use magi::almacen::agentes::{DestinoModo, ModoAgente};
 use magi::app::agentes_aprobacion::{DialogoAprobacion, FaseAprobacion, RANGO_APROBACIONES};
 use magi::app::dialogo_magi::PlanDeliberado;
 use magi::app::servicios::MemoriaSudo;
@@ -34,7 +44,7 @@ use magi::protocolo::{
 };
 use magi::tema::Tema;
 use magi::ui::Vista;
-use magi_nucleo::deliberacion::{DatosVerificaciones, EjecucionResultado, ResultadoDeliberacion};
+use magi_nucleo::deliberacion::{lineas_detalle, DatosVerificaciones, ResultadoDeliberacion};
 
 // ---------------------------------------------------------------- arnés
 
@@ -240,12 +250,13 @@ fn base(
     sudo: NecesidadSudo,
 ) -> DetallePeticionAgente {
     DetallePeticionAgente {
+        ruta_real: None,
         peticion,
         agente: "claude".to_string(),
         host_id,
         host: "web-01".to_string(),
         herramienta: herramienta.to_string(),
-        nivel: "shell".to_string(),
+        modo: "con_aprobacion".to_string(),
         creada_epoca: ahora() - 100,
         caduca_epoca: ahora() + 500,
         sudo,
@@ -262,6 +273,9 @@ fn base(
         snippet: None,
         comando: None,
         plan: None,
+        libre: false,
+        sudo_libre: false,
+        aviso_arranque: None,
     }
 }
 
@@ -291,7 +305,7 @@ fn servicio(peticion: u64, host_id: i64) -> DetallePeticionAgente {
     DetallePeticionAgente {
         objetivo: Some("unidad nginx.service".to_string()),
         accion: Some("reiniciar".to_string()),
-        nivel: "operar".to_string(),
+        modo: "con_aprobacion".to_string(),
         ..base(peticion, host_id, "accion_servicio", NecesidadSudo::No)
     }
 }
@@ -300,7 +314,7 @@ fn snippet(peticion: u64, host_id: i64) -> DetallePeticionAgente {
     DetallePeticionAgente {
         snippet: Some("limpiar-logs".to_string()),
         comando: Some("journalctl --vacuum-time=7d".to_string()),
-        nivel: "operar".to_string(),
+        modo: "con_aprobacion".to_string(),
         ..base(peticion, host_id, "lanzar_snippet", NecesidadSudo::No)
     }
 }
@@ -321,19 +335,22 @@ fn info(id: u64, host_id: i64, estado: EstadoPeticion) -> InfoPeticionAgente {
         host_id,
         host: "web-01".to_string(),
         herramienta: "ejecutar".to_string(),
-        nivel: "shell".to_string(),
+        modo: "con_aprobacion".to_string(),
         resumen: "systemctl restart nginx".to_string(),
         creada_epoca: ahora() - 100,
         caduca_epoca: ahora() + 500,
         delibera: false,
         sudo: NecesidadSudo::No,
         estado,
+        libre: false,
+        sudo_libre: false,
+        aviso_arranque: None,
     }
 }
 
 /// La fila de la lista que corresponde a un detalle: la misma petición, con
 /// los mismos datos (el diálogo comprueba que la lista no trae otra petición
-/// con su número).
+/// con su número), su aviso del arranque incluido.
 fn info_de(detalle: &DetallePeticionAgente, estado: EstadoPeticion) -> InfoPeticionAgente {
     InfoPeticionAgente {
         id: detalle.peticion,
@@ -341,13 +358,16 @@ fn info_de(detalle: &DetallePeticionAgente, estado: EstadoPeticion) -> InfoPetic
         host_id: detalle.host_id,
         host: detalle.host.clone(),
         herramienta: detalle.herramienta.clone(),
-        nivel: detalle.nivel.clone(),
+        modo: detalle.modo.clone(),
         resumen: "lo que sea".to_string(),
         creada_epoca: detalle.creada_epoca,
         caduca_epoca: detalle.caduca_epoca,
         delibera: detalle.plan.is_some(),
         sudo: detalle.sudo,
         estado,
+        libre: detalle.libre,
+        sudo_libre: detalle.sudo_libre,
+        aviso_arranque: detalle.aviso_arranque.clone(),
     }
 }
 
@@ -367,6 +387,8 @@ struct Resolucion {
     motivo: Option<String>,
     sudo: Option<String>,
     deliberacion: Option<DeliberacionLanzada>,
+    /// El número del aviso del arranque que la ventana tenía a la vista.
+    aviso_n: Option<u32>,
 }
 
 fn resoluciones(mensajes: &[MensajeCliente]) -> Vec<Resolucion> {
@@ -380,6 +402,8 @@ fn resoluciones(mensajes: &[MensajeCliente]) -> Vec<Resolucion> {
                 motivo,
                 sudo,
                 deliberacion,
+                aviso_n,
+                ..
             } => Some(Resolucion {
                 peticion_id: *peticion_id,
                 peticion: *peticion,
@@ -387,6 +411,7 @@ fn resoluciones(mensajes: &[MensajeCliente]) -> Vec<Resolucion> {
                 motivo: motivo.clone(),
                 sudo: sudo.as_ref().map(|sudo| sudo.como_str().to_string()),
                 deliberacion: deliberacion.clone(),
+                aviso_n: *aviso_n,
             }),
             _ => None,
         })
@@ -424,6 +449,20 @@ fn sudo_ok(peticion_id: u64) -> MensajeServidor {
     MensajeServidor::SudoComprobado {
         peticion_id,
         resultado: ComprobacionSudo::Ok,
+    }
+}
+
+/// La respuesta a una aprobación cuya contraseña de sudo rechazó el host antes
+/// de ejecutar nada: la petición sigue pendiente con `necesita_sudo`.
+fn sudo_no_vale(peticion_id: u64, peticion: u64) -> MensajeServidor {
+    MensajeServidor::PeticionAgenteResuelta {
+        peticion_id,
+        peticion,
+        resolucion: ResolucionAgente {
+            estado: EstadoPeticion::Pendiente,
+            codigo: Some(CodigoError::NecesitaSudo),
+            mensaje: Some(MENSAJE_SUDO_NO_VALE.to_string()),
+        },
     }
 }
 
@@ -900,13 +939,13 @@ fn una_aprobacion_denegada_dice_su_codigo_y_su_mensaje() {
         resolucion: ResolucionAgente {
             estado: EstadoPeticion::Denegada,
             codigo: Some(CodigoError::SinPermiso),
-            mensaje: Some("el permiso se retiró".to_string()),
+            mensaje: Some("el modo se quitó".to_string()),
         },
     });
     let mensaje = prueba.app.mensaje.clone().expect("mensaje");
     assert!(mensaje.error);
     assert!(
-        mensaje.texto.contains("el permiso se retiró"),
+        mensaje.texto.contains("el modo se quitó"),
         "{}",
         mensaje.texto
     );
@@ -952,8 +991,14 @@ fn esc_mientras_espera_la_respuesta_no_suelta_la_resolucion() {
 
 // ---------------------------------------------------------------- sudo
 
+/// Regresión (hallazgo 18 de la revisión del Sprint 2 de la 18b): el diálogo
+/// comprobaba la contraseña con `ComprobarSudo`, que el servidor rechaza fuera
+/// del rango de Servicios (y que pasaría por `servicios.sh`), así que con la
+/// contraseña escrita no se podía aprobar. Ahora viaja dentro de la
+/// aprobación, que el servidor prueba antes de ejecutar nada: nunca sale un
+/// `ComprobarSudo`, y la que acepta pasa a la memoria de Servicios.
 #[test]
-fn sudo_con_clave_buena_se_comprueba_y_solo_entonces_se_aprueba() {
+fn la_clave_escrita_viaja_en_la_aprobacion_sin_comprobarla_aparte() {
     let mut prueba = Prueba::nueva(80, 24);
     let host = prueba.host_id("web-01");
     let id = agente(21);
@@ -978,37 +1023,37 @@ fn sudo_con_clave_buena_se_comprueba_y_solo_entonces_se_aprueba() {
         "la contraseña no se pinta: {texto}"
     );
     assert!(texto.contains('•'), "{texto}");
-    // Ctrl+K con la contraseña sin comprobar la comprueba primero y no aprueba.
+    // Ctrl+K aprueba con ella dentro, una sola vez y sin comprobarla aparte.
     prueba.ctrl_k();
     let enviados = prueba.drenar();
     assert!(
-        resoluciones(&enviados).is_empty(),
-        "no aprueba antes de comprobar"
+        comprobaciones(&enviados).is_empty(),
+        "ningún ComprobarSudo: {enviados:?}"
     );
-    let comprobadas = comprobaciones(&enviados);
-    assert_eq!(comprobadas.len(), 1);
-    assert_eq!(comprobadas[0].1, host);
-    assert_eq!(comprobadas[0].2, clave);
-    assert!(prueba.texto().contains("comprobando"), "{}", prueba.texto());
-    // Otro Ctrl+K mientras comprueba no manda otra comprobación.
-    prueba.ctrl_k();
-    assert!(prueba.drenar().is_empty());
-    // Sale bien: se aprueba sola, con la contraseña dentro de la resolución.
-    prueba.servidor(sudo_ok(comprobadas[0].0));
-    let resueltas = resoluciones(&prueba.drenar());
+    let resueltas = resoluciones(&enviados);
     assert_eq!(resueltas.len(), 1);
     assert_eq!(resueltas[0].decision, DecisionAgente::Aprobar);
     assert_eq!(resueltas[0].sudo.as_deref(), Some(clave.as_str()));
     assert_eq!(prueba.fase(), Some(FaseAprobacion::Aprobando));
-    // Se guardó en la memoria de Servicios, como allí.
-    assert!(prueba.app.servicios.memoria_sudo.contains_key(&host));
-    // Y el diálogo ya no guarda copia: el depurado no la enseña.
-    let depurado = format!("{:?}", prueba.aprobacion().expect("diálogo"));
+    // Otro Ctrl+K mientras espera no manda nada.
+    prueba.ctrl_k();
+    assert!(prueba.drenar().is_empty());
+    // Mientras espera, el campo ya está vacío y el depurado no la enseña.
+    let dialogo = prueba.aprobacion().expect("diálogo");
+    assert!(dialogo.sudo.campo.esta_vacio());
+    let depurado = format!("{dialogo:?}");
     assert!(!depurado.contains(&clave), "{depurado}");
+    // Hasta que el servidor la acepte, no va a la memoria de Servicios.
+    assert!(!prueba.app.servicios.memoria_sudo.contains_key(&host));
+    prueba.servidor(aprobada(resueltas[0].peticion_id, id));
+    assert!(prueba.app.dialogo.is_none());
+    assert_eq!(prueba.app.servicios.sudo(host), Some(clave.as_str()));
 }
 
+/// `↵` en el campo de la contraseña no aprueba ni manda nada (tampoco una
+/// comprobación): lo dice la barra y `Ctrl+K` aprueba con ella.
 #[test]
-fn con_intro_se_comprueba_la_contrasena_y_luego_ctrl_k_aprueba() {
+fn intro_en_la_clave_no_manda_nada_y_ctrl_k_aprueba_con_ella() {
     let mut prueba = Prueba::nueva(80, 24);
     let host = prueba.host_id("web-01");
     let id = agente(22);
@@ -1016,86 +1061,128 @@ fn con_intro_se_comprueba_la_contrasena_y_luego_ctrl_k_aprueba() {
     prueba.abrir(id, orden(id, host, "sudo -- id", NecesidadSudo::ConClave));
     prueba.escribir(&clave);
     prueba.tecla(KeyCode::Enter);
-    let enviados = prueba.drenar();
-    assert!(
-        resoluciones(&enviados).is_empty(),
-        "↵ no aprueba: comprueba"
+    assert!(prueba.drenar().is_empty(), "↵ no aprueba ni comprueba");
+    assert!(prueba.mensaje().contains("Ctrl+K"), "{}", prueba.mensaje());
+    assert_eq!(
+        prueba.aprobacion().unwrap().sudo.campo.longitud(),
+        clave.chars().count(),
+        "la contraseña sigue escrita"
     );
-    let comprobadas = comprobaciones(&enviados);
-    assert_eq!(comprobadas.len(), 1);
-    prueba.servidor(sudo_ok(comprobadas[0].0));
-    assert!(
-        resoluciones(&prueba.drenar()).is_empty(),
-        "comprobada, pero sin aprobar"
-    );
-    assert!(prueba.texto().contains("comprobada"), "{}", prueba.texto());
     prueba.ctrl_k();
     let resueltas = resoluciones(&prueba.drenar());
     assert_eq!(resueltas.len(), 1);
     assert_eq!(resueltas[0].sudo.as_deref(), Some(clave.as_str()));
 }
 
+/// Regresión (hallazgo 18): si sudo rechaza la contraseña de la aprobación, el
+/// servidor deja la petición pendiente con `necesita_sudo` y el diálogo vuelve
+/// a la revisión con el error en el campo, para escribirla otra vez. A la
+/// tercera ya no deja mandar más (cuenta por petición: volver a abrirla no da
+/// más intentos), pero sí rechazar.
 #[test]
-fn una_clave_mala_deja_reintentar_hasta_tres_veces_y_luego_bloquea() {
+fn una_clave_mala_vuelve_a_pedirse_hasta_tres_veces_y_luego_bloquea() {
     let mut prueba = Prueba::nueva(80, 24);
     let host = prueba.host_id("web-01");
     let id = agente(23);
-    prueba.abrir(id, orden(id, host, "sudo -- id", NecesidadSudo::ConClave));
+    let detalle = orden(id, host, "sudo -- id", NecesidadSudo::ConClave);
+    prueba.abrir(id, detalle.clone());
     for intento in 1..=3u8 {
         prueba.escribir("incorrecta");
-        prueba.tecla(KeyCode::Enter);
-        let comprobadas = comprobaciones(&prueba.drenar());
-        assert_eq!(comprobadas.len(), 1, "intento {intento}");
-        prueba.servidor(MensajeServidor::SudoComprobado {
-            peticion_id: comprobadas[0].0,
-            resultado: ComprobacionSudo::Rechazada,
-        });
+        prueba.ctrl_k();
+        let resueltas = resoluciones(&prueba.drenar());
+        assert_eq!(resueltas.len(), 1, "intento {intento}");
+        assert_eq!(resueltas[0].sudo.as_deref(), Some("incorrecta"));
+        prueba.servidor(sudo_no_vale(resueltas[0].peticion_id, id));
+        // El diálogo sigue, en la revisión, con el error en el campo.
+        assert_eq!(
+            prueba.fase(),
+            Some(FaseAprobacion::Revisando),
+            "intento {intento}"
+        );
         let texto = prueba.texto();
         if intento < 3 {
             assert!(
                 texto.contains(&format!("intento {intento} de 3")),
                 "intento {intento}: {texto}"
             );
+            let dialogo = prueba.aprobacion().unwrap();
+            assert!(dialogo.sudo.foco, "intento {intento}");
+            assert!(dialogo.sudo.campo.esta_vacio(), "intento {intento}");
         } else {
             assert!(texto.contains("3 veces"), "{texto}");
         }
+        // La barra dice lo que contestó el servidor.
+        assert!(
+            prueba.mensaje().contains(MENSAJE_SUDO_NO_VALE),
+            "{}",
+            prueba.mensaje()
+        );
+        // Una contraseña que sudo rechazó nunca va a la memoria.
+        assert!(!prueba.app.servicios.memoria_sudo.contains_key(&host));
     }
-    // Bloqueado: ni Ctrl+K ni teclear comprueban o aprueban más.
+    // Sin más intentos: ni Ctrl+K ni teclear mandan nada.
     prueba.escribir("otra");
-    prueba.tecla(KeyCode::Enter);
     prueba.ctrl_k();
-    let enviados = prueba.drenar();
-    assert!(comprobaciones(&enviados).is_empty());
-    assert!(resoluciones(&enviados).is_empty());
-    // Pero se puede rechazar.
+    assert!(resoluciones(&prueba.drenar()).is_empty());
+    // Cerrarlo y volver a abrirlo no da más intentos.
+    prueba.tecla(KeyCode::Esc);
+    prueba.abrir(id, detalle);
+    assert!(prueba.texto().contains("3 veces"), "{}", prueba.texto());
+    prueba.escribir("otra");
+    prueba.ctrl_k();
+    assert!(resoluciones(&prueba.drenar()).is_empty());
+    // Pero se puede rechazar. Sin campo, la guarda de la vista (armada al
+    // llegar el detalle y renovada por lo tecleado) se traga la `x` de una
+    // contraseña tecleada de corrido (C-2 de la revisión de cierre de la 18b);
+    // vencida, `x` abre el motivo.
+    assert!(prueba.app.agentes.guarda.hasta.is_some(), "guarda armada");
+    prueba.app.agentes.guarda.hasta = Some(Instant::now() + Duration::from_secs(30));
     prueba.tecla(KeyCode::Char('x'));
+    assert_eq!(prueba.fase(), Some(FaseAprobacion::Revisando));
+    prueba.app.agentes.guarda.hasta = Some(Instant::now() - Duration::from_millis(1));
+    prueba.tecla(KeyCode::Char('x'));
+    assert_eq!(prueba.fase(), Some(FaseAprobacion::Motivo));
     prueba.tecla(KeyCode::Enter);
     let resueltas = resoluciones(&prueba.drenar());
     assert_eq!(resueltas.len(), 1);
     assert_eq!(resueltas[0].decision, DecisionAgente::Rechazar);
 }
 
+/// La contraseña de la memoria de Servicios que sudo ya no acepta se olvida y
+/// el diálogo la pide (hallazgo 18); la nueva, aceptada, ocupa su sitio.
 #[test]
-fn si_el_usuario_no_puede_usar_sudo_no_se_aprueba_y_se_olvida_la_memoria() {
+fn si_sudo_rechaza_la_de_la_memoria_se_olvida_y_se_pide() {
     let mut prueba = Prueba::nueva(80, 24);
     let host = prueba.host_id("web-01");
     let id = agente(24);
-    prueba.abrir(id, orden(id, host, "sudo -- id", NecesidadSudo::ConClave));
-    prueba.escribir("lo-que-sea");
-    prueba.tecla(KeyCode::Enter);
-    let comprobadas = comprobaciones(&prueba.drenar());
-    prueba.servidor(MensajeServidor::SudoComprobado {
-        peticion_id: comprobadas[0].0,
-        resultado: ComprobacionSudo::SinSudo,
-    });
-    assert!(
-        prueba.texto().contains("no puede usar sudo"),
-        "{}",
-        prueba.texto()
+    let vieja = format!("{}{}", "vieja-", "de-ejemplo");
+    prueba.app.servicios.memoria_sudo.insert(
+        host,
+        MemoriaSudo {
+            contrasena: Zeroizing::new(vieja.clone()),
+            ultimo_uso: Instant::now(),
+        },
     );
+    prueba.abrir(id, orden(id, host, "sudo -- id", NecesidadSudo::ConClave));
+    assert!(prueba.texto().contains("en memoria"), "{}", prueba.texto());
     prueba.ctrl_k();
-    assert!(resoluciones(&prueba.drenar()).is_empty());
-    assert!(!prueba.app.servicios.memoria_sudo.contains_key(&host));
+    let resueltas = resoluciones(&prueba.drenar());
+    assert_eq!(resueltas[0].sudo.as_deref(), Some(vieja.as_str()));
+    prueba.servidor(sudo_no_vale(resueltas[0].peticion_id, id));
+    assert!(
+        !prueba.app.servicios.memoria_sudo.contains_key(&host),
+        "la que sudo rechazó sigue en la memoria"
+    );
+    let texto = prueba.texto();
+    assert!(texto.contains("Contraseña de sudo"), "{texto}");
+    assert!(texto.contains("intento 1 de 3"), "{texto}");
+    let clave = clave_de_prueba();
+    prueba.escribir(&clave);
+    prueba.ctrl_k();
+    let resueltas = resoluciones(&prueba.drenar());
+    assert_eq!(resueltas[0].sudo.as_deref(), Some(clave.as_str()));
+    prueba.servidor(aprobada(resueltas[0].peticion_id, id));
+    assert_eq!(prueba.app.servicios.sudo(host), Some(clave.as_str()));
 }
 
 #[test]
@@ -1129,6 +1216,106 @@ fn con_la_clave_en_memoria_no_se_pide_y_se_usa() {
     assert_eq!(resueltas[0].sudo.as_deref(), Some(clave.as_str()));
 }
 
+/// C-2 de la revisión de cierre de la 18b: con la contraseña de sudo en la
+/// memoria de Servicios no hay campo, y quien teclea por costumbre su
+/// contraseña («Hx9Gk2!w») y `↵` no manda nada: la `x` no pasa al motivo del
+/// rechazo (el resto de la contraseña llegaría al agente), porque la guarda de
+/// la vista se arma al llegar el detalle y cada letra que no hace nada la
+/// renueva o, si ya venció, la vuelve a armar. Vencida y sin teclear, `x`
+/// abre el motivo como siempre; y `Esc` cierra el diálogo con la guarda
+/// activa.
+#[test]
+fn con_la_clave_en_memoria_una_x_tecleada_no_manda_el_resto_como_motivo() {
+    let mut prueba = Prueba::nueva(80, 24);
+    let host = prueba.host_id("web-01");
+    let id = agente(130);
+    prueba.app.servicios.memoria_sudo.insert(
+        host,
+        MemoriaSudo {
+            contrasena: Zeroizing::new(clave_de_prueba()),
+            ultimo_uso: Instant::now(),
+        },
+    );
+    prueba.abrir(id, orden(id, host, "sudo -- id", NecesidadSudo::ConClave));
+    assert!(
+        prueba.app.agentes.guarda.hasta.is_some(),
+        "la guarda se arma al llegar el detalle"
+    );
+    prueba.app.agentes.guarda.hasta = Some(Instant::now() + Duration::from_secs(30));
+    prueba.escribir("Hx9Gk2!w");
+    prueba.tecla(KeyCode::Enter);
+    assert_eq!(prueba.fase(), Some(FaseAprobacion::Revisando));
+    let enviados = prueba.drenar();
+    assert!(resoluciones(&enviados).is_empty(), "{enviados:?}");
+    assert!(!format!("{enviados:?}").contains("9Gk2"));
+    assert!(
+        prueba.mensaje().contains("no hace falta escribirla"),
+        "{}",
+        prueba.mensaje()
+    );
+    // Vencida, la primera letra que no hace nada la vuelve a armar.
+    prueba.app.agentes.guarda.hasta = Some(Instant::now() - Duration::from_millis(1));
+    prueba.tecla(KeyCode::Char('H'));
+    assert!(prueba.app.agentes.guarda.activa(Instant::now()));
+    prueba.app.agentes.guarda.hasta = Some(Instant::now() + Duration::from_secs(30));
+    prueba.tecla(KeyCode::Char('x'));
+    assert_eq!(prueba.fase(), Some(FaseAprobacion::Revisando));
+    assert!(resoluciones(&prueba.drenar()).is_empty());
+    // Vencida y sin teclear, `x` abre el motivo y `↵` rechaza sin él.
+    prueba.app.agentes.guarda.hasta = Some(Instant::now() - Duration::from_millis(1));
+    prueba.tecla(KeyCode::Char('x'));
+    assert_eq!(prueba.fase(), Some(FaseAprobacion::Motivo));
+    prueba.tecla(KeyCode::Enter);
+    let resueltas = resoluciones(&prueba.drenar());
+    assert_eq!(resueltas.len(), 1);
+    assert_eq!(resueltas[0].decision, DecisionAgente::Rechazar);
+    assert_eq!(resueltas[0].motivo, None);
+    // Con la guarda activa, `Esc` sí cierra un diálogo sin campo.
+    let otra = agente(131);
+    prueba.abrir(
+        otra,
+        orden(otra, host, "sudo -- id", NecesidadSudo::ConClave),
+    );
+    assert!(prueba.app.agentes.guarda.activa(Instant::now()));
+    prueba.tecla(KeyCode::Esc);
+    assert_ne!(
+        prueba.aprobacion().map(|dialogo| dialogo.peticion),
+        Some(otra),
+        "Esc la cierra"
+    );
+}
+
+/// C-1 en la vista: lo que se teclea mientras carga el detalle no hace nada y,
+/// si lo que llega no tiene campo donde escribirlo, arma la guarda de la
+/// vista: la `x` que sigue no abre el motivo.
+#[test]
+fn lo_tecleado_mientras_carga_arma_la_guarda_si_lo_que_llega_no_tiene_campo() {
+    let mut prueba = Prueba::nueva(80, 24);
+    let host = prueba.host_id("web-01");
+    let id = agente(132);
+    let espera = prueba.pedir(id);
+    prueba.escribir("abc");
+    assert_eq!(prueba.fase(), Some(FaseAprobacion::Cargando));
+    assert!(prueba.app.agentes.guarda.hasta.is_none());
+    prueba.servidor(MensajeServidor::DetallePeticion {
+        peticion_id: espera,
+        detalle: Some(orden(id, host, "uptime", NecesidadSudo::No)),
+    });
+    assert_eq!(prueba.fase(), Some(FaseAprobacion::Revisando));
+    assert!(prueba.app.agentes.guarda.hasta.is_some(), "guarda armada");
+    prueba.app.agentes.guarda.hasta = Some(Instant::now() + Duration::from_secs(30));
+    prueba.tecla(KeyCode::Char('x'));
+    assert_eq!(prueba.fase(), Some(FaseAprobacion::Revisando));
+    // Sin teclear mientras carga, una petición sin sudo no arma nada.
+    prueba.tecla(KeyCode::Esc);
+    prueba.app.agentes.guarda.hasta = None;
+    let otra = agente(133);
+    prueba.abrir(otra, orden(otra, host, "uptime", NecesidadSudo::No));
+    assert!(prueba.app.agentes.guarda.hasta.is_none());
+    prueba.tecla(KeyCode::Char('x'));
+    assert_eq!(prueba.fase(), Some(FaseAprobacion::Motivo));
+}
+
 #[test]
 fn si_la_memoria_caduca_antes_de_aprobar_se_vuelve_a_pedir() {
     let mut prueba = Prueba::nueva(80, 24);
@@ -1154,21 +1341,33 @@ fn si_la_memoria_caduca_antes_de_aprobar_se_vuelve_a_pedir() {
     assert!(texto.contains("Contraseña de sudo"), "{texto}");
 }
 
+/// Con `sudo_memoria_min = 0` la contraseña escrita sirve para esta aprobación
+/// y no se recuerda para la siguiente.
 #[test]
-fn sin_memoria_configurada_la_clave_comprobada_sirve_para_esta_aprobacion() {
+fn sin_memoria_configurada_la_clave_escrita_sirve_solo_para_esta_aprobacion() {
     let mut prueba = Prueba::con_config(80, 24, |config| config.servicios.sudo_memoria_min = 0);
     let host = prueba.host_id("web-01");
     let id = agente(27);
     let clave = clave_de_prueba();
     prueba.abrir(id, orden(id, host, "sudo -- id", NecesidadSudo::ConClave));
     prueba.escribir(&clave);
-    prueba.tecla(KeyCode::Enter);
-    let comprobadas = comprobaciones(&prueba.drenar());
-    prueba.servidor(sudo_ok(comprobadas[0].0));
     prueba.ctrl_k();
     let resueltas = resoluciones(&prueba.drenar());
     assert_eq!(resueltas.len(), 1);
     assert_eq!(resueltas[0].sudo.as_deref(), Some(clave.as_str()));
+    prueba.servidor(aprobada(resueltas[0].peticion_id, id));
+    assert!(prueba.app.servicios_sudo_lectura(host).is_none());
+    // La siguiente la vuelve a pedir.
+    let otra = agente(127);
+    prueba.abrir(
+        otra,
+        orden(otra, host, "sudo -- id", NecesidadSudo::ConClave),
+    );
+    assert!(
+        prueba.texto().contains("Contraseña de sudo"),
+        "{}",
+        prueba.texto()
+    );
 }
 
 #[test]
@@ -1213,10 +1412,14 @@ fn pegar_va_a_la_clave_y_sus_saltos_de_linea_no_entran() {
     let clave = clave_de_prueba();
     prueba.abrir(id, orden(id, host, "sudo -- id", NecesidadSudo::ConClave));
     prueba.pegar(&format!("{clave}\n"));
-    prueba.tecla(KeyCode::Enter);
-    let comprobadas = comprobaciones(&prueba.drenar());
-    assert_eq!(comprobadas.len(), 1);
-    assert_eq!(comprobadas[0].2, clave, "sin el salto de línea del final");
+    prueba.ctrl_k();
+    let resueltas = resoluciones(&prueba.drenar());
+    assert_eq!(resueltas.len(), 1);
+    assert_eq!(
+        resueltas[0].sudo.as_deref(),
+        Some(clave.as_str()),
+        "sin el salto de línea del final"
+    );
 }
 
 #[test]
@@ -1233,18 +1436,17 @@ fn la_clave_solo_aparece_donde_debe() {
     pantallas.push_str(&prueba.texto());
     prueba.tecla(KeyCode::Enter);
     pantallas.push_str(&prueba.texto());
-    let enviados = prueba.drenar();
-    let comprobadas = comprobaciones(&enviados);
-    todo.extend(enviados);
-    prueba.servidor(sudo_ok(comprobadas[0].0));
-    pantallas.push_str(&prueba.texto());
-    // El depurado del diálogo (con la clave comprobada dentro) tampoco.
-    let depurado = format!("{:?}", prueba.aprobacion().expect("diálogo"));
-    assert!(!depurado.contains(&clave), "{depurado}");
     prueba.ctrl_k();
     pantallas.push_str(&prueba.texto());
+    // El depurado del diálogo (con la clave en la aprobación en vuelo)
+    // tampoco.
+    let depurado = format!("{:?}", prueba.aprobacion().expect("diálogo"));
+    assert!(!depurado.contains(&clave), "{depurado}");
     let enviados = prueba.drenar();
+    let espera = resoluciones(&enviados)[0].peticion_id;
     todo.extend(enviados);
+    prueba.servidor(aprobada(espera, id));
+    pantallas.push_str(&prueba.texto());
 
     assert!(!pantallas.contains(&clave), "la clave salió en pantalla");
     for mensaje in &todo {
@@ -1256,27 +1458,253 @@ fn la_clave_solo_aparece_donde_debe() {
         let json = serde_json::to_string(mensaje).expect("json");
         let permitido = matches!(
             mensaje,
-            MensajeCliente::ComprobarSudo { .. }
-                | MensajeCliente::ResolverPeticionAgente {
-                    decision: DecisionAgente::Aprobar,
-                    ..
-                }
+            MensajeCliente::ResolverPeticionAgente {
+                decision: DecisionAgente::Aprobar,
+                ..
+            }
         );
         assert_eq!(
             json.contains(&clave),
             permitido,
-            "la clave solo viaja en ComprobarSudo y en la aprobación: {depurado}"
+            "la clave solo viaja en la aprobación: {depurado}"
         );
     }
-    // Y la clave sí llegó donde debía: la comprobación y la aprobación.
+    // Y la clave sí llegó donde debía: la aprobación, una sola vez.
     let con_clave = todo
         .iter()
         .filter(|mensaje| serde_json::to_string(mensaje).unwrap().contains(&clave))
         .count();
-    assert_eq!(con_clave, 2);
+    assert_eq!(con_clave, 1);
 }
 
 // ----------------------------------------------- formas del diálogo
+
+/// Leer un fichero sensible en *con aprobación* (Fase 18b, §7.3).
+fn lectura_sensible(peticion: u64, host_id: i64, ruta: &str) -> DetallePeticionAgente {
+    DetallePeticionAgente {
+        ruta: Some(ruta.to_string()),
+        ..base(peticion, host_id, "leer_fichero", NecesidadSudo::No)
+    }
+}
+
+#[test]
+fn la_cabecera_dice_el_modo_del_host_y_no_el_nivel() {
+    let mut prueba = Prueba::nueva(100, 30);
+    let host = prueba.host_id("web-01");
+    let id = agente(40);
+    prueba.abrir(id, orden(id, host, "df -h", NecesidadSudo::No));
+    let texto = prueba.texto();
+    assert!(texto.contains("Modo"), "{texto}");
+    assert!(texto.contains("con aprobación"), "{texto}");
+    assert!(!texto.contains("Nivel"), "{texto}");
+    assert!(!texto.contains("con_aprobacion"), "{texto}");
+}
+
+#[test]
+fn leer_un_sensible_enseña_la_ruta_y_que_lo_leido_sale_hacia_el_proveedor() {
+    for (cols, filas) in [(100, 30), (80, 24), (60, 16), (40, 12)] {
+        let mut prueba = Prueba::nueva(cols, filas);
+        let host = prueba.host_id("db-01");
+        let id = agente(41);
+        prueba.abrir(id, lectura_sensible(id, host, "/srv/app/.env"));
+        assert_eq!(prueba.fase(), Some(FaseAprobacion::Revisando));
+        let texto = prueba.texto();
+        assert!(
+            texto.contains("leer_fichero"),
+            "{cols}x{filas}:
+{texto}"
+        );
+        assert!(
+            texto.contains("/srv/app/.env"),
+            "{cols}x{filas}:
+{texto}"
+        );
+        assert!(
+            texto.contains("Fichero sensible"),
+            "{cols}x{filas}:
+{texto}"
+        );
+        assert!(
+            texto.contains("proveedor"),
+            "{cols}x{filas}:
+{texto}"
+        );
+        // No es una escritura: ni diff, ni tamaños.
+        assert!(
+            !texto.contains("Cambios:"),
+            "{cols}x{filas}:
+{texto}"
+        );
+        assert!(
+            !texto.contains("nuevo"),
+            "{cols}x{filas}:
+{texto}"
+        );
+        // La ruta se ve: Ctrl+K la aprueba, una vez.
+        prueba.ctrl_k();
+        let resueltas = resoluciones(&prueba.drenar());
+        assert_eq!(resueltas.len(), 1, "{cols}x{filas}");
+        assert_eq!(resueltas[0].decision, DecisionAgente::Aprobar);
+        assert_eq!(resueltas[0].peticion, id);
+    }
+}
+
+/// Lo que se ve dentro del recuadro, todo junto y sin blancos, bordes ni
+/// marcas de continuación: para buscar un texto que se parte en renglones.
+fn lo_que_se_ve(prueba: &mut Prueba) -> String {
+    repintar_limpio(prueba);
+    filas_de_la_pantalla(prueba)
+        .iter()
+        .map(|fila| {
+            let interior = fila.trim_matches(|c: char| c == '│' || c.is_whitespace());
+            sin_blancos(interior.trim_start_matches('↪'))
+        })
+        .collect()
+}
+
+/// La ruta pedida es un enlace a otro fichero (Fase 18b, revisión del Sprint
+/// 1): el servidor manda el destino en `ruta_real` y la cabecera, como la arma
+/// `puerta_sftp`, con el aviso, el tamaño y el byte de inicio.
+fn lectura_por_enlace(peticion: u64, host_id: i64, ruta: &str) -> DetallePeticionAgente {
+    DetallePeticionAgente {
+        ruta_real: Some("/home/usuario/.aws/credentials".to_string()),
+        cabecera: Some(
+            "fichero sensible: lo leído sale hacia el proveedor del modelo · 2048 B · desde el \
+             byte 100"
+                .to_string(),
+        ),
+        ..lectura_sensible(peticion, host_id, ruta)
+    }
+}
+
+/// Lo que dice la región de una lectura por un enlace, sin blancos.
+const DESTINO_DEL_ENLACE: &str = "(esunenlacea/home/usuario/.aws/credentials)";
+
+/// Regresión (revisión del Sprint 1, interfaz[1]): la aprobación de la lectura
+/// de `/srv/app/.env`, que en el host es un enlace a las credenciales de AWS,
+/// solo decía «Ruta que se leerá: /srv/app/.env» y `Ctrl+K` aprobaba leer las
+/// credenciales. Ahora el destino va en la región que se aprueba, a todos los
+/// tamaños, con el tamaño y el byte de inicio en la cabecera si caben.
+#[test]
+fn la_lectura_por_un_enlace_enseña_el_fichero_que_de_verdad_se_lee() {
+    for (cols, filas) in [(40, 12), (80, 24), (200, 60)] {
+        let mut prueba = Prueba::nueva(cols, filas);
+        let host = prueba.host_id("db-01");
+        let id = agente(42);
+        prueba.abrir(id, lectura_por_enlace(id, host, "/srv/app/.env"));
+        let visto = lo_que_se_ve(&mut prueba);
+        let contexto = format!("{cols}x{filas}:\n{}", prueba.texto());
+        assert!(visto.contains("/srv/app/.env"), "{contexto}");
+        assert!(visto.contains(DESTINO_DEL_ENLACE), "{contexto}");
+        // El destino sale una sola vez: la cabecera no lo repite.
+        assert_eq!(visto.matches("credentials").count(), 1, "{contexto}");
+        if cols >= 80 {
+            assert!(visto.contains("2,0KiB·desdeelbyte100"), "{contexto}");
+        }
+        // Se ve entero: `Ctrl+K` aprueba, una vez.
+        prueba.ctrl_k();
+        let resueltas = resoluciones(&prueba.drenar());
+        assert_eq!(resueltas.len(), 1, "{contexto}");
+        assert_eq!(resueltas[0].decision, DecisionAgente::Aprobar);
+    }
+    // Una ruta real igual a la pedida no es un enlace: nada que añadir.
+    let mut prueba = Prueba::nueva(80, 24);
+    let host = prueba.host_id("db-01");
+    let id = agente(43);
+    let mut detalle = lectura_sensible(id, host, "/srv/app/.env");
+    detalle.ruta_real = Some("/srv/app/.env".to_string());
+    prueba.abrir(id, detalle);
+    assert!(!prueba.texto().contains("enlace"), "{}", prueba.texto());
+}
+
+/// Una ruta del agente tan larga que el destino del enlace queda por debajo de
+/// lo que cabe (a cada tamaño).
+fn ruta_larguisima() -> String {
+    format!("/srv/app/{}.env", "carpeta/".repeat(800))
+}
+
+/// Regresión (revisión del Sprint 1, interfaz[1]): con una ruta larga, el
+/// destino del enlace quedaba fuera de la región y `Ctrl+K` aprobaba sin que
+/// se hubiera visto. Ahora la lectura de un sensible no se aprueba hasta que su
+/// región se ha pintado hasta el último renglón (y, vista, sigue valiendo).
+#[test]
+fn ctrl_k_no_aprueba_una_lectura_hasta_ver_el_fichero_al_que_apunta() {
+    for (cols, filas) in [(40, 12), (80, 24), (200, 60)] {
+        let mut prueba = Prueba::nueva(cols, filas);
+        let host = prueba.host_id("db-01");
+        let id = agente(44);
+        prueba.abrir(id, lectura_por_enlace(id, host, &ruta_larguisima()));
+        let contexto = format!("{cols}x{filas}");
+        assert!(
+            !lo_que_se_ve(&mut prueba).contains("esunenlace"),
+            "{contexto}: el destino ya se ve\n{}",
+            prueba.texto()
+        );
+        prueba.ctrl_k();
+        assert!(
+            resoluciones(&prueba.drenar()).is_empty(),
+            "{contexto}: aprobó sin ver a dónde apunta"
+        );
+        assert_eq!(prueba.fase(), Some(FaseAprobacion::Revisando));
+        assert!(
+            prueba.mensaje().contains("baja hasta el final"),
+            "{contexto}: {}",
+            prueba.mensaje()
+        );
+        // Al final de la región, el destino entero.
+        prueba.tecla(KeyCode::End);
+        assert!(
+            lo_que_se_ve(&mut prueba).contains(DESTINO_DEL_ENLACE),
+            "{contexto}\n{}",
+            prueba.texto()
+        );
+        // Visto una vez, vale aunque se vuelva arriba.
+        prueba.tecla(KeyCode::Home);
+        prueba.ctrl_k();
+        let resueltas = resoluciones(&prueba.drenar());
+        assert_eq!(resueltas.len(), 1, "{contexto}");
+        assert_eq!(resueltas[0].decision, DecisionAgente::Aprobar);
+    }
+}
+
+/// Lo mismo en la deliberación de una lectura: `v` no cuenta como visto hasta
+/// llegar al final de la ruta.
+#[test]
+fn en_la_deliberacion_de_una_lectura_el_detalle_cuenta_al_llegar_al_final() {
+    let mut prueba = Prueba::nueva(80, 24);
+    let host = prueba.host_id("db-01");
+    let id = agente(45);
+    prueba.abrir(
+        id,
+        con_plan(
+            lectura_por_enlace(id, host, &ruta_larguisima()),
+            "leer /srv/app/… → db-01",
+        ),
+    );
+    assert!(prueba.app.deliberacion.is_some());
+    prueba.ctrl_k();
+    assert!(resoluciones(&prueba.drenar()).is_empty());
+    assert!(
+        prueba.mensaje().contains("hasta el final"),
+        "{}",
+        prueba.mensaje()
+    );
+    // Abrir el detalle sin bajar no basta.
+    ver_lo_que_se_aprueba(&mut prueba);
+    assert!(!prueba.app.deliberacion.as_ref().unwrap().detalle_visto);
+    prueba.ctrl_k();
+    assert!(resoluciones(&prueba.drenar()).is_empty());
+    // Bajando hasta el destino, sí.
+    prueba.tecla(KeyCode::Char('v'));
+    prueba.tecla(KeyCode::End);
+    assert!(lo_que_se_ve(&mut prueba).contains(DESTINO_DEL_ENLACE));
+    assert!(prueba.app.deliberacion.as_ref().unwrap().detalle_visto);
+    prueba.tecla(KeyCode::Esc);
+    prueba.ctrl_k();
+    let resueltas = resoluciones(&prueba.drenar());
+    assert_eq!(resueltas.len(), 1);
+    assert!(resueltas[0].deliberacion.is_some());
+}
 
 #[test]
 fn la_escritura_enseña_la_cabecera_y_el_diff_coloreado_y_se_desplaza() {
@@ -1437,11 +1865,10 @@ fn a_40_por_12_se_usa_y_se_aprueba_con_la_clave() {
     assert!(texto.contains("Ctrl+K"), "{texto}");
     assert!(texto.contains("Clave sudo"), "{texto}");
     prueba.escribir(&clave);
-    prueba.tecla(KeyCode::Enter);
-    let comprobadas = comprobaciones(&prueba.drenar());
-    prueba.servidor(sudo_ok(comprobadas[0].0));
     prueba.ctrl_k();
-    assert_eq!(resoluciones(&prueba.drenar()).len(), 1);
+    let resueltas = resoluciones(&prueba.drenar());
+    assert_eq!(resueltas.len(), 1);
+    assert_eq!(resueltas[0].sudo.as_deref(), Some(clave.as_str()));
 }
 
 // ---------------------------------------------------- la deliberación MAGI
@@ -1577,8 +2004,12 @@ fn lo_que_delibera_abre_la_deliberacion_en_lugar_del_dialogo() {
     );
 }
 
+/// Cierre de la Fase 18 (D505): la fila de DELIBERACIONES de una petición de
+/// agente la cierra solo el servidor, en todas las ramas. Aunque el servidor no
+/// la lleve a cabo (denegada al aprobar), la ventana no la toca: el servidor
+/// ya la cerró al denegarla.
 #[test]
-fn si_el_servidor_deniega_la_aprobacion_deliberada_su_fila_se_cierra() {
+fn si_el_servidor_deniega_la_aprobacion_deliberada_la_ventana_no_cierra_su_fila() {
     let mut prueba = Prueba::nueva(120, 40);
     let host = prueba.host_id("web-01");
     let id = agente(41);
@@ -1593,20 +2024,12 @@ fn si_el_servidor_deniega_la_aprobacion_deliberada_su_fila_se_cierra() {
         resolucion: ResolucionAgente {
             estado: EstadoPeticion::Denegada,
             codigo: Some(CodigoError::SinPermiso),
-            mensaje: Some("el permiso se retiró".to_string()),
+            mensaje: Some("el modo se quitó".to_string()),
         },
     });
     assert!(prueba.mensaje().contains("sin_permiso"));
-    assert_eq!(
-        prueba
-            .app
-            .almacen
-            .obtener_deliberacion(lanzada.id)
-            .unwrap()
-            .ejecucion_resultado,
-        Some(EjecucionResultado::Cancelada),
-        "nada se ejecutó: nadie más cerraría la fila"
-    );
+    assert!(prueba.aprobacion().is_none());
+    fila_sin_tocar_por_la_ventana(&prueba, lanzada.id);
 }
 
 #[test]
@@ -1818,13 +2241,19 @@ fn la_deliberacion_con_clave_pide_la_clave_antes_y_la_lleva_dentro() {
     // Ctrl+K no aprueba nada desde este paso.
     prueba.ctrl_k();
     assert!(prueba.drenar().is_empty());
+    // ↵ sin contraseña no delibera.
+    prueba.tecla(KeyCode::Enter);
+    assert!(prueba.app.deliberacion.is_none());
+    assert!(
+        prueba.texto().contains("escribe la contraseña"),
+        "{}",
+        prueba.texto()
+    );
     prueba.escribir(&clave);
     prueba.tecla(KeyCode::Enter);
-    let comprobadas = comprobaciones(&prueba.drenar());
-    assert_eq!(comprobadas.len(), 1);
-    assert_eq!(comprobadas[0].2, clave);
-    prueba.servidor(sudo_ok(comprobadas[0].0));
-    // Comprobada: se abre la deliberación y el diálogo de la clave se va.
+    // ↵ abre la deliberación con la contraseña escrita, sin comprobarla
+    // aparte (la prueba el servidor al aprobar), y el diálogo se va.
+    assert!(comprobaciones(&prueba.drenar()).is_empty());
     assert!(prueba.app.dialogo.is_none());
     let abierta = prueba.app.deliberacion.as_ref().expect("deliberación");
     let depurado = format!("{:?}", abierta.plan);
@@ -1837,6 +2266,49 @@ fn la_deliberacion_con_clave_pide_la_clave_antes_y_la_lleva_dentro() {
     assert_eq!(resueltas.len(), 1);
     assert_eq!(resueltas[0].sudo.as_deref(), Some(clave.as_str()));
     assert!(resueltas[0].deliberacion.is_some());
+}
+
+/// Regresión (hallazgo 18), por la deliberación: si sudo rechaza la contraseña
+/// con la que se deliberó, el diálogo vuelve al paso de la contraseña con el
+/// error (nunca a la revisión, donde `Ctrl+K` aprobaría sin deliberar) y con la
+/// nueva se delibera otra vez; la aceptada pasa a la memoria de Servicios.
+#[test]
+fn si_sudo_rechaza_la_clave_de_lo_deliberado_vuelve_a_pedirla_antes_de_deliberar() {
+    let mut prueba = Prueba::nueva(120, 40);
+    let host = prueba.host_id("web-01");
+    let id = agente(51);
+    let mut detalle = servicio(id, host);
+    detalle.sudo = NecesidadSudo::ConClave;
+    prueba.abrir(id, con_plan(detalle, "reiniciar nginx.service → web-01"));
+    prueba.escribir("incorrecta");
+    prueba.tecla(KeyCode::Enter);
+    assert!(prueba.app.deliberacion.is_some());
+    prueba.ctrl_k();
+    let resuelta = resoluciones(&prueba.drenar()).remove(0);
+    assert_eq!(resuelta.sudo.as_deref(), Some("incorrecta"));
+    assert!(resuelta.deliberacion.is_some());
+    assert_eq!(prueba.fase(), Some(FaseAprobacion::Aprobando));
+    prueba.servidor(sudo_no_vale(resuelta.peticion_id, id));
+    assert_eq!(prueba.fase(), Some(FaseAprobacion::PideSudo));
+    assert!(prueba.app.deliberacion.is_none());
+    let texto = prueba.texto();
+    assert!(texto.contains("intento 1 de 3"), "{texto}");
+    assert!(!prueba.app.servicios.memoria_sudo.contains_key(&host));
+    // Ctrl+K sigue sin aprobar nada desde este paso.
+    prueba.ctrl_k();
+    assert!(resoluciones(&prueba.drenar()).is_empty());
+    // Con la buena, otra deliberación.
+    let clave = clave_de_prueba();
+    prueba.escribir(&clave);
+    prueba.tecla(KeyCode::Enter);
+    assert!(prueba.app.deliberacion.is_some());
+    prueba.ctrl_k();
+    let resuelta = resoluciones(&prueba.drenar()).remove(0);
+    assert_eq!(resuelta.sudo.as_deref(), Some(clave.as_str()));
+    assert!(resuelta.deliberacion.is_some());
+    prueba.servidor(aprobada(resuelta.peticion_id, id));
+    assert!(prueba.app.dialogo.is_none());
+    assert_eq!(prueba.app.servicios.sudo(host), Some(clave.as_str()));
 }
 
 #[test]
@@ -1905,33 +2377,32 @@ fn la_comprobacion_de_servicios_sigue_siendo_de_servicios() {
         peticion_id: 1 << 45,
         resultado: ComprobacionSudo::Ok,
     });
-    assert!(!prueba.aprobacion().unwrap().sudo.comprobada());
+    assert!(prueba.aprobacion().unwrap().sudo.campo_visible());
     assert!(!prueba.app.servicios.memoria_sudo.contains_key(&host));
 }
 
+/// Un `Error` del servidor a una aprobación con la contraseña escrita cierra
+/// el diálogo, lo dice y no la guarda en ninguna parte.
 #[test]
-fn un_error_con_la_comprobacion_de_sudo_en_vuelo_deja_reintentar() {
+fn un_error_a_la_aprobacion_con_clave_cierra_y_no_la_guarda() {
     let mut prueba = Prueba::nueva(80, 24);
     let host = prueba.host_id("web-01");
     let id = agente(63);
     prueba.abrir(id, orden(id, host, "sudo -- id", NecesidadSudo::ConClave));
-    prueba.escribir("algo");
-    prueba.tecla(KeyCode::Enter);
-    let comprobadas = comprobaciones(&prueba.drenar());
+    prueba.escribir(&clave_de_prueba());
+    prueba.ctrl_k();
+    let espera = resoluciones(&prueba.drenar())[0].peticion_id;
     prueba.servidor(MensajeServidor::Error {
         mensaje: "no se llega a web-01".to_string(),
-        peticion_id: Some(comprobadas[0].0),
+        peticion_id: Some(espera),
     });
-    assert_eq!(prueba.fase(), Some(FaseAprobacion::Revisando));
+    assert!(prueba.aprobacion().is_none());
     assert!(
-        prueba.texto().contains("no se llega a web-01"),
+        prueba.mensaje().contains("no se llega a web-01"),
         "{}",
-        prueba.texto()
+        prueba.mensaje()
     );
-    // Se puede volver a escribir y comprobar.
-    prueba.escribir("otra");
-    prueba.tecla(KeyCode::Enter);
-    assert_eq!(comprobaciones(&prueba.drenar()).len(), 1);
+    assert!(prueba.app.servicios.memoria_sudo.is_empty());
 }
 
 // ------------------------------------------------ lo que no se ve
@@ -1977,12 +2448,12 @@ fn los_mensajes_del_servidor_no_llevan_caracteres_de_control_a_la_barra() {
         resolucion: ResolucionAgente {
             estado: EstadoPeticion::Denegada,
             codigo: Some(CodigoError::SinPermiso),
-            mensaje: Some("\u{1b}]52;c;AAAA\u{7}el permiso se retiró".to_string()),
+            mensaje: Some("\u{1b}]52;c;AAAA\u{7}el modo se quitó".to_string()),
         },
     });
     let texto = prueba.mensaje();
     assert!(!texto.chars().any(|c| c.is_control()), "{texto:?}");
-    assert!(texto.contains("el permiso se retiró"), "{texto:?}");
+    assert!(texto.contains("el modo se quitó"), "{texto:?}");
 }
 
 // ------------------------------- ancho de los caracteres: nada queda sin ver
@@ -2320,6 +2791,44 @@ fn filas_de_deliberaciones(prueba: &Prueba) -> i64 {
         .expect("contar deliberaciones")
 }
 
+/// La acción de la deliberación de una petición de agente, como la escribe el
+/// servidor de verdad.
+fn accion_real(peticion: u64) -> String {
+    magi::servidor::puerta_peticiones::accion_de_deliberacion(
+        "claude",
+        "lanzar_snippet",
+        "limpiar-logs",
+        "web-01",
+        peticion,
+    )
+}
+
+/// La fila de DELIBERACIONES de una petición de agente la cierra solo el
+/// servidor (D505): la ventana ni le pone resultado ni anota
+/// `deliberacion_aprobada` o `deliberacion_forzada`.
+fn fila_sin_tocar_por_la_ventana(prueba: &Prueba, id: i64) {
+    let fila = prueba
+        .app
+        .almacen
+        .obtener_deliberacion(id)
+        .expect("fila de la deliberación");
+    assert_eq!(
+        fila.ejecucion_resultado, None,
+        "la fila de un agente la cierra solo el servidor"
+    );
+    let anotadas: i64 = prueba
+        .app
+        .almacen
+        .conexion()
+        .query_row(
+            "SELECT COUNT(*) FROM REGISTRO WHERE tipo IN ('deliberacion_aprobada', 'deliberacion_forzada')",
+            [],
+            |fila| fila.get(0),
+        )
+        .expect("contar anotaciones");
+    assert_eq!(anotadas, 0, "la ventana anotó el cierre de la deliberación");
+}
+
 #[test]
 fn un_dialogo_tapado_no_sobrevive_a_la_caida_y_no_aprueba_la_peticion_nueva_con_su_id() {
     let mut prueba = Prueba::nueva(80, 24);
@@ -2424,48 +2933,107 @@ fn una_deliberacion_de_agente_abierta_se_cierra_al_caer_el_servidor() {
     assert!(prueba.app.deliberacion.is_none());
 }
 
+/// El AC del cierre (D505): `Ctrl+K` en «aprobando…» y la conexión se corta. El
+/// diálogo se cierra (esperaba a una conexión que ya no está), pero la fila de
+/// DELIBERACIONES no: el servidor pudo seguir vivo y ejecutarla, y es él quien
+/// la cierra con el resultado real. Mientras, la vista dice «sin confirmar».
 #[test]
-fn una_aprobacion_en_vuelo_se_cierra_al_caer_el_servidor_y_su_fila_queda_en_error() {
+fn una_aprobacion_en_vuelo_se_cierra_al_caer_el_servidor_y_su_fila_queda_sin_confirmar() {
     let mut prueba = Prueba::nueva(120, 40);
     let host = prueba.host_id("web-01");
     let id = agente(4);
-    prueba.abrir(id, con_plan(snippet(id, host), "limpiar-logs → web-01"));
+    let accion = accion_real(id);
+    prueba.abrir(id, con_plan(snippet(id, host), &accion));
     ver_lo_que_se_aprueba(&mut prueba);
     prueba.ctrl_k();
     let resuelta = resoluciones(&prueba.drenar()).remove(0);
     let lanzada = resuelta.deliberacion.clone().expect("deliberación");
     assert_eq!(prueba.fase(), Some(FaseAprobacion::Aprobando));
-    assert_eq!(
-        prueba
-            .app
-            .almacen
-            .obtener_deliberacion(lanzada.id)
-            .unwrap()
-            .ejecucion_resultado,
-        None
-    );
+    fila_sin_tocar_por_la_ventana(&prueba, lanzada.id);
     prueba.app.procesar(Evento::ServidorCaido);
     prueba.pintar();
     assert!(
         prueba.aprobacion().is_none(),
         "el diálogo «aprobando…» esperaba a un servidor que ya no está"
     );
-    assert_eq!(
-        prueba
-            .app
-            .almacen
-            .obtener_deliberacion(lanzada.id)
-            .unwrap()
-            .ejecucion_resultado,
-        Some(EjecucionResultado::Error),
-        "nadie más cerraría la fila"
-    );
+    fila_sin_tocar_por_la_ventana(&prueba, lanzada.id);
     prueba.tecla(KeyCode::Char('n'));
     sin_aprobaciones_en_ningun_sitio(&mut prueba);
+    // La vista no afirma lo que no sabe.
+    let fila = prueba
+        .app
+        .almacen
+        .obtener_deliberacion(lanzada.id)
+        .expect("fila");
+    assert!(fila.es_de_agente(), "{}", fila.accion);
+    assert!(
+        lineas_detalle(&fila, 68).contains(&"Ejecución: sin confirmar".to_string()),
+        "{:?}",
+        lineas_detalle(&fila, 68)
+    );
 }
 
+/// Lo mismo con una `Bienvenida` nueva sin pasar por la caída (la ventana se
+/// reconecta sin enterarse): el diálogo se cierra y la fila queda para el
+/// servidor.
 #[test]
-fn un_error_del_servidor_a_una_aprobacion_deliberada_cierra_su_fila_como_cancelada() {
+fn una_bienvenida_con_una_aprobacion_en_vuelo_deja_su_fila_al_servidor() {
+    let mut prueba = Prueba::nueva(120, 40);
+    let host = prueba.host_id("web-01");
+    let id = agente(6);
+    prueba.abrir(id, con_plan(snippet(id, host), &accion_real(id)));
+    ver_lo_que_se_aprueba(&mut prueba);
+    prueba.ctrl_k();
+    let resuelta = resoluciones(&prueba.drenar()).remove(0);
+    let lanzada = resuelta.deliberacion.clone().expect("deliberación");
+    assert_eq!(prueba.fase(), Some(FaseAprobacion::Aprobando));
+    prueba.servidor(bienvenida_con(Vec::new()));
+    assert!(prueba.aprobacion().is_none());
+    assert!(
+        prueba.mensaje().contains("aprobaciones de agente"),
+        "{}",
+        prueba.mensaje()
+    );
+    fila_sin_tocar_por_la_ventana(&prueba, lanzada.id);
+    // Una respuesta tardía (de la conexión anterior) tampoco la cierra.
+    prueba.servidor(aprobada(resuelta.peticion_id, id));
+    fila_sin_tocar_por_la_ventana(&prueba, lanzada.id);
+}
+
+/// Sin servidor al pulsar `Ctrl+K` la aprobación no sale, y la fila que se acaba
+/// de crear tampoco la cierra la ventana: queda «sin confirmar».
+#[test]
+fn sin_servidor_al_aprobar_la_fila_queda_sin_confirmar() {
+    let mut prueba = Prueba::nueva(120, 40);
+    let host = prueba.host_id("web-01");
+    let id = agente(7);
+    prueba.abrir(id, con_plan(snippet(id, host), &accion_real(id)));
+    ver_lo_que_se_aprueba(&mut prueba);
+    let filas_antes = filas_de_deliberaciones(&prueba);
+    // El servidor se da por caído sin que llegue aún el evento (que cerraría
+    // la deliberación abierta).
+    prueba.app.servidor_caido = true;
+    prueba.ctrl_k();
+    assert!(resoluciones(&prueba.drenar()).is_empty());
+    assert!(
+        prueba.mensaje().contains("ha caído"),
+        "{}",
+        prueba.mensaje()
+    );
+    assert_eq!(filas_de_deliberaciones(&prueba), filas_antes + 1);
+    let id_fila: i64 = prueba
+        .app
+        .almacen
+        .conexion()
+        .query_row("SELECT MAX(id) FROM DELIBERACIONES", [], |fila| fila.get(0))
+        .expect("última deliberación");
+    fila_sin_tocar_por_la_ventana(&prueba, id_fila);
+}
+
+/// Un `Error` del servidor a una aprobación deliberada cierra el diálogo y lo
+/// dice, pero la fila la cierra el servidor (D505).
+#[test]
+fn un_error_del_servidor_a_una_aprobacion_deliberada_no_cierra_su_fila() {
     let mut prueba = Prueba::nueva(120, 40);
     let host = prueba.host_id("web-01");
     let id = agente(5);
@@ -2480,16 +3048,7 @@ fn un_error_del_servidor_a_una_aprobacion_deliberada_cierra_su_fila_como_cancela
     });
     assert!(prueba.aprobacion().is_none());
     assert!(prueba.mensaje().contains("no se pudo resolver"));
-    assert_eq!(
-        prueba
-            .app
-            .almacen
-            .obtener_deliberacion(lanzada.id)
-            .unwrap()
-            .ejecucion_resultado,
-        Some(EjecucionResultado::Cancelada),
-        "no se ejecutó nada: nadie más cerraría la fila"
-    );
+    fila_sin_tocar_por_la_ventana(&prueba, lanzada.id);
 }
 
 #[test]
@@ -2658,19 +3217,17 @@ fn actividad_fallida(id: u64, resumen: &str) -> MensajeServidor {
             estado: EstadoPeticion::Fallida,
             duracion_ms: Some(40),
             resumen: resumen.to_string(),
+            libre: false,
         }],
     }
 }
 
-/// Aprueba con una contraseña de sudo comprobada y devuelve el `peticion_id` de
-/// la resolución. La contraseña queda en la memoria de Servicios.
+/// Aprueba con una contraseña de sudo escrita, que el servidor acepta, y
+/// devuelve el `peticion_id` de la resolución. La contraseña queda en la
+/// memoria de Servicios.
 fn aprobar_con_sudo(prueba: &mut Prueba, id: u64, host: i64) -> u64 {
     prueba.abrir(id, orden(id, host, "sudo -- id", NecesidadSudo::ConClave));
     prueba.escribir(&clave_de_prueba());
-    prueba.tecla(KeyCode::Enter);
-    let comprobadas = comprobaciones(&prueba.drenar());
-    prueba.servidor(sudo_ok(comprobadas[0].0));
-    assert!(prueba.app.servicios.memoria_sudo.contains_key(&host));
     prueba.ctrl_k();
     let resueltas = resoluciones(&prueba.drenar());
     assert_eq!(resueltas.len(), 1);
@@ -2680,6 +3237,7 @@ fn aprobar_con_sudo(prueba: &mut Prueba, id: u64, host: i64) -> u64 {
     );
     let espera = resueltas[0].peticion_id;
     prueba.servidor(aprobada(espera, id));
+    assert!(prueba.app.servicios.memoria_sudo.contains_key(&host));
     espera
 }
 
@@ -2730,13 +3288,17 @@ fn si_la_resolucion_vuelve_denegada_por_el_host_tambien_se_olvida() {
     let mut prueba = Prueba::nueva(80, 24);
     let host = prueba.host_id("web-01");
     let id = agente(93);
+    prueba.app.servicios.memoria_sudo.insert(
+        host,
+        MemoriaSudo {
+            contrasena: Zeroizing::new(clave_de_prueba()),
+            ultimo_uso: Instant::now(),
+        },
+    );
     prueba.abrir(id, orden(id, host, "sudo -- id", NecesidadSudo::ConClave));
-    prueba.escribir(&clave_de_prueba());
-    prueba.tecla(KeyCode::Enter);
-    let comprobadas = comprobaciones(&prueba.drenar());
-    prueba.servidor(sudo_ok(comprobadas[0].0));
     prueba.ctrl_k();
     let resuelta = resoluciones(&prueba.drenar()).remove(0);
+    assert!(resuelta.sudo.is_some());
     prueba.servidor(MensajeServidor::PeticionAgenteResuelta {
         peticion_id: resuelta.peticion_id,
         peticion: id,
@@ -2746,6 +3308,10 @@ fn si_la_resolucion_vuelve_denegada_por_el_host_tambien_se_olvida() {
             mensaje: None,
         },
     });
+    assert!(
+        prueba.aprobacion().is_none(),
+        "una fallida cierra el diálogo"
+    );
     assert!(!prueba.app.servicios.memoria_sudo.contains_key(&host));
 }
 
@@ -2981,52 +3547,44 @@ fn una_accion_de_servicio_sin_detalle_que_ver_se_aprueba_sin_v() {
 
 // ---- el diálogo no se cierra bajo los dedos de quien teclea (cliente[0])
 
-/// La vista Agentes con una ficha y un permiso vigente en web-01: lo que los
-/// atajos de la vista (`X`, `x`, `D`, `R`) tocarían si una pulsación les llegara.
-/// Devuelve el id del agente y el del permiso.
-fn vista_agentes_con_permiso(prueba: &mut Prueba) -> (i64, i64) {
+/// La vista Agentes con la clave del equipo y un modo vigente en web-01: lo que
+/// los atajos de la vista (`X`, `x`, `R`) tocarían si una pulsación les
+/// llegara. Devuelve la huella de la clave y el id del modo.
+fn vista_agentes_con_modo(prueba: &mut Prueba) -> (String, i64) {
     let clave = ["magi_ag_", "EJEMPLO", &"0".repeat(36)].concat();
-    let agente = prueba
+    let hash = magi::agentes::claves::hash_de(&clave);
+    prueba
         .app
         .almacen
-        .crear_agente(
-            "claude",
-            "",
-            &magi::agentes::claves::hash_de(&clave),
-            "magi_ag_EJEM",
-        )
-        .expect("agente de prueba");
+        .fijar_clave_agentes(&hash, "magi_ag_EJEM")
+        .expect("clave de prueba");
     let host = prueba.host_id("web-01");
-    let permiso = magi::almacen::agentes::dar_permiso(
-        prueba.app.almacen.conexion(),
-        agente,
-        NivelAgente::Shell,
-        false,
-        &[DestinoPermiso::Host(host)],
-        8,
-        &magi::modelo::fecha_ahora(),
-    )
-    .expect("permiso de prueba");
+    let modo = prueba
+        .app
+        .almacen
+        .dar_modo_agentes(
+            ModoAgente::ConAprobacion,
+            &[DestinoModo::Host(host)],
+            8 * 60,
+        )
+        .expect("modo de prueba");
     prueba.tecla(KeyCode::F(11));
     assert_eq!(prueba.app.vista, Vista::Agentes);
-    (agente, permiso)
+    (hash, modo)
 }
 
-/// Lo que los atajos de la vista habrían cambiado: el permiso retirado, la
-/// ficha retirada o algo mandado al servidor.
-fn nada_cambio(prueba: &mut Prueba, agente: i64, permiso: i64, contexto: &str) {
-    let conexion = prueba.app.almacen.conexion();
-    let vigente = magi::almacen::agentes::obtener_permiso(conexion, permiso)
+/// Lo que los atajos de la vista habrían cambiado: el modo quitado, la clave
+/// rehecha o algo mandado al servidor.
+fn nada_cambio(prueba: &mut Prueba, hash: &str, modo: i64, contexto: &str) {
+    let dado = prueba
+        .app
+        .almacen
+        .obtener_modo_agentes(modo)
         .unwrap()
-        .expect("permiso");
-    assert!(
-        vigente.retirado_en.is_none(),
-        "{contexto}: se retiró el permiso"
-    );
-    let ficha = magi::almacen::agentes::obtener_agente(conexion, agente)
-        .unwrap()
-        .expect("ficha");
-    assert!(!ficha.esta_retirada(), "{contexto}: se retiró la ficha");
+        .expect("modo");
+    assert!(dado.quitado_en.is_none(), "{contexto}: se quitó el modo");
+    let clave = prueba.app.almacen.clave_agentes().unwrap().expect("clave");
+    assert_eq!(clave.clave_hash, hash, "{contexto}: se rehízo la clave");
     let enviados = prueba.drenar();
     assert!(
         enviados.is_empty(),
@@ -3063,14 +3621,13 @@ fn eventos_externos() -> Vec<(&'static str, EventoExterno)> {
 /// sudo a medias se cerraba por un evento externo (el agente llama a `cancelar`,
 /// caduca, la aprueba otra ventana, una `Bienvenida`) y el resto de la
 /// contraseña caía como atajos en la vista de debajo: `X` cortaba todo, `x`
-/// retiraba un permiso, `D` y `R` con `↵` retiraban la ficha o rehacían la clave
-/// y `q` volvía a la sesión, donde seguía tecleándose en el shell remoto. Ahora
+/// quitaba un modo, `R` con `↵` rehacía la clave y `q` volvía a la sesión, donde seguía tecleándose en el shell remoto. Ahora
 /// el diálogo queda abierto, obsoleto, sin poder aprobar ni rechazar nada.
 #[test]
 fn el_dialogo_con_la_clave_a_medias_no_se_cierra_y_lo_que_sigue_no_son_atajos() {
     for (nombre, evento) in eventos_externos() {
         let mut prueba = Prueba::nueva(80, 24);
-        let (agente, permiso) = vista_agentes_con_permiso(&mut prueba);
+        let (hash, modo) = vista_agentes_con_modo(&mut prueba);
         let host = prueba.host_id("web-01");
         let id = agente_id_de_prueba(1);
         let detalle = orden(
@@ -3120,12 +3677,12 @@ fn el_dialogo_con_la_clave_a_medias_no_se_cierra_y_lo_que_sigue_no_son_atajos() 
         prueba.tecla(KeyCode::Tab);
         prueba.tecla(KeyCode::Char('x'));
         assert_eq!(prueba.fase(), Some(FaseAprobacion::Revisando), "{nombre}");
-        nada_cambio(&mut prueba, agente, permiso, nombre);
+        nada_cambio(&mut prueba, &hash, modo, nombre);
 
         // `Ctrl+K` no aprueba: solo cierra. Lo mismo `↵` y `Esc`.
         prueba.ctrl_k();
         assert!(prueba.aprobacion().is_none(), "{nombre}: Ctrl+K no cierra");
-        nada_cambio(&mut prueba, agente, permiso, nombre);
+        nada_cambio(&mut prueba, &hash, modo, nombre);
         assert_eq!(prueba.app.vista, Vista::Agentes);
         assert!(
             prueba.app.agentes.guarda.hasta.is_none(),
@@ -3138,7 +3695,7 @@ fn el_dialogo_con_la_clave_a_medias_no_se_cierra_y_lo_que_sigue_no_son_atajos() 
 fn el_dialogo_obsoleto_se_cierra_con_intro_y_con_esc_sin_mas_efecto() {
     for tecla in [KeyCode::Enter, KeyCode::Esc] {
         let mut prueba = Prueba::nueva(80, 24);
-        let (agente, permiso) = vista_agentes_con_permiso(&mut prueba);
+        let (hash, modo) = vista_agentes_con_modo(&mut prueba);
         let host = prueba.host_id("web-01");
         let id = agente_id_de_prueba(2);
         let detalle = orden(id, host, "sudo -- id", NecesidadSudo::ConClave);
@@ -3150,17 +3707,17 @@ fn el_dialogo_obsoleto_se_cierra_con_intro_y_con_esc_sin_mas_efecto() {
         prueba.tecla(tecla);
         assert!(prueba.aprobacion().is_none(), "{tecla:?}");
         assert_eq!(prueba.app.vista, Vista::Agentes);
-        nada_cambio(&mut prueba, agente, permiso, "cierre");
+        nada_cambio(&mut prueba, &hash, modo, "cierre");
     }
 }
 
-/// La contraseña que ya se mandó a comprobar y vuelve cuando el diálogo es
-/// obsoleto (con `Ctrl+K` pulsado: «aprobar al comprobar») no aprueba nada, no
-/// se guarda en la memoria de Servicios ni abre la deliberación.
+/// La aprobación con la contraseña escrita ya salió cuando la petición
+/// desaparece de la lista: el diálogo espera la respuesta (no aprueba otra
+/// vez) y, si no llegó a correr, la contraseña no se guarda en la memoria.
 #[test]
-fn una_comprobacion_de_sudo_en_vuelo_no_aprueba_si_la_peticion_ya_no_esta() {
+fn una_aprobacion_con_clave_que_no_llega_a_correr_no_guarda_la_clave() {
     let mut prueba = Prueba::nueva(80, 24);
-    let (agente, permiso) = vista_agentes_con_permiso(&mut prueba);
+    let (hash, modo) = vista_agentes_con_modo(&mut prueba);
     let host = prueba.host_id("web-01");
     let id = agente_id_de_prueba(3);
     let detalle = orden(id, host, "sudo -- id", NecesidadSudo::ConClave);
@@ -3169,24 +3726,26 @@ fn una_comprobacion_de_sudo_en_vuelo_no_aprueba_si_la_peticion_ya_no_esta() {
     let clave = clave_de_prueba();
     prueba.escribir(&clave);
     prueba.ctrl_k();
-    let comprobadas = comprobaciones(&prueba.drenar());
-    assert_eq!(comprobadas.len(), 1, "se mandó a comprobar");
-    // La petición desaparece con la comprobación en vuelo.
+    let resueltas = resoluciones(&prueba.drenar());
+    assert_eq!(resueltas.len(), 1, "se aprobó una vez");
+    // La petición desaparece con la aprobación en vuelo: el diálogo espera.
     prueba.servidor(lista(vec![]));
-    assert!(prueba.aprobacion().is_some_and(|d| d.obsoleta.is_some()));
-    prueba.servidor(sudo_ok(comprobadas[0].0));
-    assert!(
-        resoluciones(&prueba.drenar()).is_empty(),
-        "aprobó una petición que ya no está"
-    );
+    assert_eq!(prueba.fase(), Some(FaseAprobacion::Aprobando));
+    prueba.servidor(MensajeServidor::PeticionAgenteResuelta {
+        peticion_id: resueltas[0].peticion_id,
+        peticion: id,
+        resolucion: ResolucionAgente {
+            estado: EstadoPeticion::Cancelada,
+            codigo: None,
+            mensaje: None,
+        },
+    });
+    assert!(prueba.aprobacion().is_none());
     assert!(
         prueba.app.servicios.memoria_sudo.is_empty(),
-        "la contraseña no se guarda para una petición que ya no vale"
+        "la contraseña no se guarda para una petición que no corrió"
     );
-    assert!(prueba.aprobacion().is_some_and(|d| d.obsoleta.is_some()));
-    prueba.tecla(KeyCode::Esc);
-    assert!(prueba.aprobacion().is_none());
-    nada_cambio(&mut prueba, agente, permiso, "comprobación en vuelo");
+    nada_cambio(&mut prueba, &hash, modo, "aprobación en vuelo");
 }
 
 /// Lo mismo con el motivo del rechazo: `x`, el motivo a medias y el agente la
@@ -3194,7 +3753,7 @@ fn una_comprobacion_de_sudo_en_vuelo_no_aprueba_si_la_peticion_ya_no_esta() {
 #[test]
 fn el_motivo_a_medias_tampoco_se_cierra_ni_se_envia() {
     let mut prueba = Prueba::nueva(80, 24);
-    let (agente, permiso) = vista_agentes_con_permiso(&mut prueba);
+    let (hash, modo) = vista_agentes_con_modo(&mut prueba);
     let host = prueba.host_id("web-01");
     let id = agente_id_de_prueba(4);
     let detalle = orden(id, host, "systemctl restart nginx", NecesidadSudo::No);
@@ -3209,14 +3768,14 @@ fn el_motivo_a_medias_tampoco_se_cierra_ni_se_envia() {
     assert!(dialogo.motivo.texto.is_empty(), "el motivo no se conserva");
     prueba.escribir("load, no restart XxDR");
     assert!(prueba.aprobacion().is_some());
-    nada_cambio(&mut prueba, agente, permiso, "motivo");
+    nada_cambio(&mut prueba, &hash, modo, "motivo");
     prueba.tecla(KeyCode::Enter);
     assert!(prueba.aprobacion().is_none());
     assert!(
         resoluciones(&prueba.drenar()).is_empty(),
         "↵ no rechaza una petición que ya no está"
     );
-    nada_cambio(&mut prueba, agente, permiso, "motivo, tras cerrar");
+    nada_cambio(&mut prueba, &hash, modo, "motivo, tras cerrar");
 }
 
 /// El pegado tampoco llega a ningún campo de un diálogo obsoleto: ni el
@@ -3224,7 +3783,7 @@ fn el_motivo_a_medias_tampoco_se_cierra_ni_se_envia() {
 #[test]
 fn el_pegado_no_entra_en_un_dialogo_obsoleto() {
     let mut prueba = Prueba::nueva(80, 24);
-    let _ = vista_agentes_con_permiso(&mut prueba);
+    let _ = vista_agentes_con_modo(&mut prueba);
     let host = prueba.host_id("web-01");
     let id = agente_id_de_prueba(5);
     prueba.abrir(id, orden(id, host, "sudo -- id", NecesidadSudo::ConClave));
@@ -3243,7 +3802,7 @@ fn el_pegado_no_entra_en_un_dialogo_obsoleto() {
 #[test]
 fn con_el_servidor_caido_el_dialogo_a_medias_queda_debajo_y_vuelve_obsoleto() {
     let mut prueba = Prueba::nueva(80, 24);
-    let (agente, permiso) = vista_agentes_con_permiso(&mut prueba);
+    let (hash, modo) = vista_agentes_con_modo(&mut prueba);
     let host = prueba.host_id("web-01");
     let id = agente_id_de_prueba(6);
     prueba.abrir(id, orden(id, host, "sudo -- id", NecesidadSudo::ConClave));
@@ -3270,16 +3829,24 @@ fn con_el_servidor_caido_el_dialogo_a_medias_queda_debajo_y_vuelve_obsoleto() {
     prueba.ctrl_k();
     assert!(prueba.aprobacion().is_none());
     assert!(resoluciones(&prueba.drenar()).is_empty());
-    let conexion = prueba.app.almacen.conexion();
-    assert!(magi::almacen::agentes::obtener_permiso(conexion, permiso)
+    assert!(prueba
+        .app
+        .almacen
+        .obtener_modo_agentes(modo)
         .unwrap()
         .unwrap()
-        .retirado_en
+        .quitado_en
         .is_none());
-    assert!(!magi::almacen::agentes::obtener_agente(conexion, agente)
-        .unwrap()
-        .unwrap()
-        .esta_retirada());
+    assert_eq!(
+        prueba
+            .app
+            .almacen
+            .clave_agentes()
+            .unwrap()
+            .unwrap()
+            .clave_hash,
+        hash
+    );
 }
 
 /// Las fases que no aceptan texto sí se cierran solas, pero las pulsaciones de
@@ -3289,7 +3856,7 @@ fn con_el_servidor_caido_el_dialogo_a_medias_queda_debajo_y_vuelve_obsoleto() {
 #[test]
 fn tras_un_cierre_que_no_pidio_la_persona_se_tragan_las_pulsaciones_un_rato() {
     let mut prueba = Prueba::nueva(80, 24);
-    let (agente, permiso) = vista_agentes_con_permiso(&mut prueba);
+    let (hash, modo) = vista_agentes_con_modo(&mut prueba);
     let host = prueba.host_id("web-01");
     let id = agente_id_de_prueba(7);
     let detalle = orden(id, host, "systemctl restart nginx", NecesidadSudo::No);
@@ -3304,7 +3871,7 @@ fn tras_un_cierre_que_no_pidio_la_persona_se_tragan_las_pulsaciones_un_rato() {
     prueba.tecla(KeyCode::Enter);
     prueba.tecla(KeyCode::Esc);
     assert_eq!(prueba.app.vista, Vista::Agentes);
-    nada_cambio(&mut prueba, agente, permiso, "guarda");
+    nada_cambio(&mut prueba, &hash, modo, "guarda");
     // Las flechas no son de escribir: la guarda no las toca.
     assert!(!prueba.app.agentes.guarda.traga(
         &KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
@@ -3328,7 +3895,7 @@ fn tras_un_cierre_que_no_pidio_la_persona_se_tragan_las_pulsaciones_un_rato() {
 #[test]
 fn el_motivo_de_un_forzado_a_medias_no_se_convierte_en_atajos_si_la_peticion_desaparece() {
     let mut prueba = Prueba::nueva(120, 40);
-    let (agente, permiso) = vista_agentes_con_permiso(&mut prueba);
+    let (hash, modo) = vista_agentes_con_modo(&mut prueba);
     let host = prueba.host_id("web-01");
     verificar_salud(&mut prueba, host);
     prueba
@@ -3345,9 +3912,590 @@ fn el_motivo_de_un_forzado_a_medias_no_se_convierte_en_atajos_si_la_peticion_des
     prueba.escribir("ído: hay que reiniciar XxDRq");
     prueba.tecla(KeyCode::Enter);
     assert_eq!(prueba.app.vista, Vista::Agentes);
-    nada_cambio(&mut prueba, agente, permiso, "forzado");
+    nada_cambio(&mut prueba, &hash, modo, "forzado");
 }
 
 fn agente_id_de_prueba(n: u64) -> u64 {
     agente(100 + n)
+}
+
+// ------------------------------------------------- sudo con vía libre (S2)
+
+/// Una orden con sudo por la vía libre: pide el permiso de sudo del host.
+fn sudo_libre(peticion: u64, host_id: i64, sudo: NecesidadSudo) -> DetallePeticionAgente {
+    DetallePeticionAgente {
+        modo: "libre".to_string(),
+        libre: true,
+        sudo_libre: true,
+        ..orden(peticion, host_id, "sudo -- apt install -y fail2ban", sudo)
+    }
+}
+
+/// El `sudo_hasta_fin` de cada `ResolverPeticionAgente` que se mandó.
+fn hasta_fin_enviado(mensajes: &[MensajeCliente]) -> Vec<bool> {
+    mensajes
+        .iter()
+        .filter_map(|mensaje| match mensaje {
+            MensajeCliente::ResolverPeticionAgente { sudo_hasta_fin, .. } => Some(*sudo_hasta_fin),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn con_via_libre_el_sudo_da_a_elegir_y_por_defecto_es_solo_esta_orden() {
+    let mut prueba = Prueba::nueva(100, 30);
+    let host = prueba.host_id("web-01");
+    let id = agente(81);
+    prueba.abrir(id, sudo_libre(id, host, NecesidadSudo::SinClave));
+    let texto = prueba.texto();
+    assert!(texto.contains("(•) solo esta orden"), "{texto}");
+    assert!(texto.contains("( ) hasta que acabe la ventana"), "{texto}");
+    assert!(texto.contains("←→ permiso"), "{texto}");
+    prueba.ctrl_k();
+    assert_eq!(hasta_fin_enviado(&prueba.drenar()), vec![false]);
+
+    // «Hasta que acabe la ventana», con las flechas (o espacio, que vuelve).
+    let id = agente(82);
+    prueba.abrir(id, sudo_libre(id, host, NecesidadSudo::SinClave));
+    prueba.tecla(KeyCode::Right);
+    assert!(prueba.texto().contains("(•) hasta que acabe la ventana"));
+    prueba.tecla(KeyCode::Char(' '));
+    assert!(prueba.texto().contains("(•) solo esta orden"));
+    prueba.tecla(KeyCode::Left);
+    assert!(prueba.aprobacion().unwrap().hasta_fin);
+    prueba.ctrl_k();
+    assert_eq!(hasta_fin_enviado(&prueba.drenar()), vec![true]);
+}
+
+#[test]
+fn sin_via_libre_no_hay_opciones_y_nunca_va_hasta_el_fin() {
+    let mut prueba = Prueba::nueva(100, 30);
+    let host = prueba.host_id("web-01");
+    let id = agente(83);
+    prueba.abrir(
+        id,
+        orden(
+            id,
+            host,
+            "sudo -- systemctl restart nginx",
+            NecesidadSudo::SinClave,
+        ),
+    );
+    assert!(!prueba.texto().contains("hasta que acabe la ventana"));
+    prueba.tecla(KeyCode::Right);
+    assert!(!prueba.aprobacion().unwrap().hasta_fin);
+    prueba.ctrl_k();
+    assert_eq!(hasta_fin_enviado(&prueba.drenar()), vec![false]);
+}
+
+#[test]
+fn con_la_contrasena_a_medias_las_flechas_son_del_campo_y_tab_las_devuelve() {
+    let mut prueba = Prueba::nueva(100, 30);
+    let host = prueba.host_id("web-01");
+    let id = agente(84);
+    prueba.abrir(id, sudo_libre(id, host, NecesidadSudo::ConClave));
+    // El foco empieza en la contraseña: espacio y flechas son suyos.
+    prueba.escribir("a b");
+    prueba.tecla(KeyCode::Left);
+    prueba.tecla(KeyCode::Right);
+    assert!(!prueba.aprobacion().unwrap().hasta_fin);
+    assert_eq!(prueba.aprobacion().unwrap().sudo.campo.longitud(), 3);
+    // Fuera del campo, cambian el permiso.
+    prueba.tecla(KeyCode::Tab);
+    prueba.tecla(KeyCode::Right);
+    assert!(prueba.aprobacion().unwrap().hasta_fin);
+    // La contraseña va dentro de la aprobación, con el permiso elegido.
+    prueba.ctrl_k();
+    let enviados = prueba.drenar();
+    assert!(comprobaciones(&enviados).is_empty());
+    assert_eq!(hasta_fin_enviado(&enviados), vec![true]);
+    let resuelta = resoluciones(&enviados).remove(0);
+    assert_eq!(
+        resuelta.sudo.as_deref(),
+        Some("a b"),
+        "la contraseña va dentro de la resolución"
+    );
+    // Con «hasta que acabe la ventana» la guarda el servidor: la ventana no.
+    prueba.servidor(aprobada(resuelta.peticion_id, id));
+    assert!(!prueba.app.servicios.memoria_sudo.contains_key(&host));
+}
+
+fn aviso_bashrc() -> AvisoArranque {
+    AvisoArranque {
+        sin_foto_de_antes: false,
+        no_comprobado: false,
+        cambios: vec![
+            CambioFoto {
+                clase: ClaseCambio::Cambiado,
+                grupo: Grupo::B,
+                ruta: "~/.bashrc".to_string(),
+                aspectos: Aspectos {
+                    contenido: true,
+                    ..Aspectos::default()
+                },
+            },
+            CambioFoto {
+                clase: ClaseCambio::Nuevo,
+                grupo: Grupo::B,
+                // Un salto de línea en la ruta no puede fingir otra línea.
+                ruta: "~/.local/bin/sudo\nfalsa".to_string(),
+                aspectos: Aspectos::default(),
+            },
+        ],
+        mas: 3,
+        ..AvisoArranque::default()
+    }
+}
+
+/// ¿Está en rojo (crítico) la celda donde empieza `aguja` en pantalla?
+fn en_rojo(prueba: &Prueba, aguja: &str) -> bool {
+    let buffer = prueba.terminal.backend().buffer();
+    let critico = Tema::respaldo().paleta.critico;
+    for y in 0..buffer.area.height {
+        let mut linea = String::new();
+        let mut columnas = Vec::new();
+        for x in 0..buffer.area.width {
+            let simbolo = buffer[(x, y)].symbol();
+            for _ in simbolo.chars() {
+                columnas.push(x);
+            }
+            linea.push_str(simbolo);
+        }
+        if let Some(byte) = linea.find(aguja) {
+            let caracter = linea[..byte].chars().count();
+            return buffer[(columnas[caracter], y)].fg == critico;
+        }
+    }
+    false
+}
+
+#[test]
+fn el_aviso_del_arranque_va_en_rojo_al_final_de_lo_que_se_aprueba() {
+    let mut prueba = Prueba::nueva(100, 40);
+    let host = prueba.host_id("web-01");
+    let id = agente(85);
+    let mut detalle = sudo_libre(id, host, NecesidadSudo::SinClave);
+    detalle.aviso_arranque = Some(aviso_bashrc());
+    prueba.abrir(id, detalle);
+    let texto = prueba.texto();
+    assert!(
+        texto.contains("cambió ~/.bashrc desde que abriste la vía libre"),
+        "{texto}"
+    );
+    assert!(
+        texto.contains("apareció ~/.local/bin/sudo␊falsa"),
+        "{texto}"
+    );
+    assert!(texto.contains("y 3 cambios más"), "{texto}");
+    // En la cabecera, siempre a la vista, que hay que mirarlo.
+    assert!(
+        texto.contains("El arranque de web-01 cambió desde que abriste la vía libre"),
+        "{texto}"
+    );
+    assert!(en_rojo(&prueba, "cambió ~/.bashrc"), "{texto}");
+    // Todo a la vista: `Ctrl+K` aprueba.
+    prueba.ctrl_k();
+    assert_eq!(hasta_fin_enviado(&prueba.drenar()).len(), 1);
+}
+
+#[test]
+fn ctrl_k_no_aprueba_con_el_arranque_cambiado_sin_haber_visto_el_aviso() {
+    let mut prueba = Prueba::nueva(40, 12);
+    let host = prueba.host_id("web-01");
+    let id = agente(86);
+    let mut detalle = sudo_libre(id, host, NecesidadSudo::SinClave);
+    detalle.aviso_arranque = Some(aviso_bashrc());
+    prueba.abrir(id, detalle);
+    prueba.ctrl_k();
+    assert!(
+        resoluciones(&prueba.drenar()).is_empty(),
+        "{}",
+        prueba.texto()
+    );
+    assert!(
+        prueba.mensaje().contains("baja hasta el final"),
+        "{}",
+        prueba.mensaje()
+    );
+    prueba.tecla(KeyCode::End);
+    assert!(
+        prueba.aprobacion().unwrap().final_visto,
+        "el final del aviso:\n{}",
+        prueba.texto()
+    );
+    prueba.ctrl_k();
+    assert_eq!(resoluciones(&prueba.drenar()).len(), 1);
+}
+
+#[test]
+fn una_accion_sin_orden_con_el_arranque_cambiado_lleva_el_aviso_como_lo_que_se_aprueba() {
+    let mut prueba = Prueba::nueva(100, 40);
+    let host = prueba.host_id("web-01");
+    let id = agente(87);
+    let mut detalle = servicio(id, host);
+    detalle.sudo = NecesidadSudo::SinClave;
+    detalle.libre = true;
+    detalle.sudo_libre = true;
+    detalle.aviso_arranque = Some(AvisoArranque {
+        sin_foto_de_antes: true,
+        ..AvisoArranque::default()
+    });
+    prueba.abrir(id, detalle);
+    let texto = prueba.texto();
+    assert!(texto.contains("Arranque:"), "{texto}");
+    assert!(
+        texto.contains("no hay foto de antes de la vía libre"),
+        "{texto}"
+    );
+    assert!(texto.contains("no tiene foto de antes"), "{texto}");
+    prueba.ctrl_k();
+    assert_eq!(resoluciones(&prueba.drenar()).len(), 1);
+}
+
+/// Regresión (hallazgos 19 y 31 de la revisión del Sprint 2 de la 18b): con
+/// dos ventanas, la aprobación de la otra hace que el servidor vea más cambios
+/// en el arranque y guarde otro aviso; esta seguía con el de antes y su
+/// `Ctrl+K` aprobaba contra un aviso que aquí nadie había visto. Ahora, si la
+/// lista trae otro aviso para la petición abierta, el diálogo queda obsoleto
+/// («el arranque cambió»), se escriba en él o no, y `Ctrl+K` no aprueba.
+#[test]
+fn si_la_lista_trae_otro_aviso_del_arranque_el_dialogo_queda_obsoleto_y_no_aprueba() {
+    for (n, necesidad) in [(88, NecesidadSudo::SinClave), (89, NecesidadSudo::ConClave)] {
+        let mut prueba = Prueba::nueva(100, 30);
+        let host = prueba.host_id("web-01");
+        let id = agente(n);
+        let detalle = sudo_libre(id, host, necesidad);
+        prueba.abrir(id, detalle.clone());
+        if necesidad == NecesidadSudo::ConClave {
+            prueba.escribir("a-medias");
+        }
+        // La lista con la misma petición y el mismo aviso no cambia nada.
+        prueba.servidor(lista(vec![info_de(&detalle, EstadoPeticion::Pendiente)]));
+        assert!(
+            prueba.aprobacion().unwrap().obsoleta.is_none(),
+            "{necesidad:?}"
+        );
+        // Otra ventana aprobó y el servidor vio cambiar ~/.bashrc.
+        let mut con_aviso = detalle.clone();
+        con_aviso.aviso_arranque = Some(aviso_bashrc());
+        prueba.servidor(lista(vec![info_de(&con_aviso, EstadoPeticion::Pendiente)]));
+        let dialogo = prueba.aprobacion().expect("el diálogo sigue abierto");
+        assert!(dialogo.obsoleta.is_some(), "{necesidad:?}");
+        assert!(dialogo.arranque_cambiado, "{necesidad:?}");
+        assert!(dialogo.sudo.campo.esta_vacio(), "{necesidad:?}");
+        let texto = prueba.texto();
+        assert!(texto.contains("EL ARRANQUE CAMBIÓ"), "{texto}");
+        assert!(!texto.contains("YA NO PENDIENTE"), "{texto}");
+        assert!(texto.contains("vuelve a"), "{texto}");
+        assert!(prueba.mensaje().contains("cambió"), "{}", prueba.mensaje());
+        // Ni Ctrl+K ni ninguna otra tecla aprueba: Ctrl+K lo cierra sin más.
+        prueba.escribir("clave");
+        prueba.ctrl_k();
+        assert!(prueba.aprobacion().is_none(), "{necesidad:?}");
+        assert!(resoluciones(&prueba.drenar()).is_empty(), "{necesidad:?}");
+        // Abierta otra vez, enseña el aviso nuevo y no está obsoleta.
+        prueba.abrir(id, con_aviso);
+        let dialogo = prueba.aprobacion().expect("abierta otra vez");
+        assert!(dialogo.obsoleta.is_none(), "{necesidad:?}");
+        assert!(
+            prueba.texto().contains("cambió ~/.bashrc"),
+            "{}",
+            prueba.texto()
+        );
+    }
+}
+
+/// Lo mismo si el aviso cambió mientras la aprobación esperaba respuesta y
+/// sudo rechazó la contraseña: al volver a la revisión, `Ctrl+K` mira la
+/// última lista y no aprueba contra el aviso de antes.
+#[test]
+fn si_el_aviso_cambia_mientras_aprueba_el_siguiente_ctrl_k_no_aprueba() {
+    let mut prueba = Prueba::nueva(100, 30);
+    let host = prueba.host_id("web-01");
+    let id = agente(90);
+    let detalle = sudo_libre(id, host, NecesidadSudo::ConClave);
+    prueba.abrir(id, detalle.clone());
+    prueba.escribir("incorrecta");
+    prueba.ctrl_k();
+    let espera = resoluciones(&prueba.drenar())[0].peticion_id;
+    // Mientras espera, la lista trae otro aviso: lo que ya salió no se toca.
+    let mut con_aviso = detalle;
+    con_aviso.aviso_arranque = Some(aviso_bashrc());
+    prueba.servidor(lista(vec![info_de(&con_aviso, EstadoPeticion::Pendiente)]));
+    assert_eq!(prueba.fase(), Some(FaseAprobacion::Aprobando));
+    // sudo no aceptó la contraseña: vuelve a la revisión para escribirla.
+    prueba.servidor(sudo_no_vale(espera, id));
+    assert_eq!(prueba.fase(), Some(FaseAprobacion::Revisando));
+    prueba.escribir(&clave_de_prueba());
+    prueba.ctrl_k();
+    assert!(resoluciones(&prueba.drenar()).is_empty());
+    let dialogo = prueba.aprobacion().expect("sigue abierto");
+    assert!(dialogo.arranque_cambiado);
+    assert!(dialogo.sudo.campo.esta_vacio());
+}
+
+/// Una respuesta pendiente que no es de la contraseña (el servidor vio cambiar
+/// el arranque al aprobar) cierra el diálogo y lo dice, como siempre: la
+/// petición se vuelve a abrir con el aviso.
+#[test]
+fn una_respuesta_pendiente_sin_necesita_sudo_cierra_y_dice_el_mensaje() {
+    let mut prueba = Prueba::nueva(100, 30);
+    let host = prueba.host_id("web-01");
+    let id = agente(91);
+    prueba.abrir(id, sudo_libre(id, host, NecesidadSudo::ConClave));
+    prueba.escribir(&clave_de_prueba());
+    prueba.ctrl_k();
+    let espera = resoluciones(&prueba.drenar())[0].peticion_id;
+    prueba.servidor(MensajeServidor::PeticionAgenteResuelta {
+        peticion_id: espera,
+        peticion: id,
+        resolucion: ResolucionAgente {
+            estado: EstadoPeticion::Pendiente,
+            codigo: None,
+            mensaje: Some("el arranque de web-01 cambió: vuelve a abrirla".to_string()),
+        },
+    });
+    assert!(prueba.aprobacion().is_none());
+    assert!(
+        prueba.mensaje().contains("el arranque de web-01 cambió"),
+        "{}",
+        prueba.mensaje()
+    );
+    assert!(prueba.app.servicios.memoria_sudo.is_empty());
+}
+
+// ------------------------ procesos vivos y número del aviso (S2, 2.ª oleada)
+
+/// Un proceso que sigue vivo desde la vía libre, como lo manda el servidor (los
+/// argumentos ya tapados).
+fn proceso_vivo(pid: u32, argumentos: &str) -> ProcesoVivo {
+    ProcesoVivo {
+        pid,
+        // 2023-11-14 22:15 UTC: nunca es hoy.
+        inicio_epoca: Some(1_700_000_100),
+        argumentos: argumentos.to_string(),
+    }
+}
+
+/// El aviso de un host donde siguen vivos procesos de la vía libre, sin cambios
+/// en el arranque (decisión de Hector del 19 dic 2026: cuentan como uno).
+fn aviso_con_procesos(n: u32) -> AvisoArranque {
+    AvisoArranque {
+        procesos: vec![
+            proceso_vivo(4242, "sleep 600"),
+            proceso_vivo(4250, "python3 -m http.server 8000"),
+        ],
+        procesos_mas: 1,
+        n,
+        ..AvisoArranque::default()
+    }
+}
+
+/// Hallazgo 31 de la revisión del Sprint 2 de la 18b (la mitad del cliente): al
+/// aprobar, `ResolverPeticionAgente` lleva el número del aviso del arranque que
+/// la persona tenía pintado, para que el servidor no mande la contraseña si ya
+/// no es el vigente; sin aviso, nada.
+#[test]
+fn al_aprobar_viaja_el_numero_del_aviso_que_se_tenia_a_la_vista() {
+    let mut prueba = Prueba::nueva(100, 40);
+    let host = prueba.host_id("web-01");
+    // Sin contraseña.
+    let id = agente(92);
+    let mut detalle = sudo_libre(id, host, NecesidadSudo::SinClave);
+    detalle.aviso_arranque = Some(AvisoArranque {
+        n: 3,
+        ..aviso_bashrc()
+    });
+    prueba.abrir(id, detalle);
+    prueba.ctrl_k();
+    let resueltas = resoluciones(&prueba.drenar());
+    assert_eq!(resueltas.len(), 1, "{}", prueba.texto());
+    assert_eq!(resueltas[0].aviso_n, Some(3));
+
+    // Con contraseña, también: el número va con ella.
+    let id = agente(93);
+    let mut detalle = sudo_libre(id, host, NecesidadSudo::ConClave);
+    detalle.aviso_arranque = Some(aviso_con_procesos(2));
+    prueba.abrir(id, detalle);
+    prueba.escribir(&clave_de_prueba());
+    prueba.ctrl_k();
+    let resueltas = resoluciones(&prueba.drenar());
+    assert_eq!(resueltas.len(), 1, "{}", prueba.texto());
+    assert_eq!(resueltas[0].aviso_n, Some(2));
+    assert_eq!(
+        resueltas[0].sudo.as_deref(),
+        Some(clave_de_prueba().as_str())
+    );
+
+    // Sin aviso, ningún número.
+    let id = agente(94);
+    prueba.abrir(id, sudo_libre(id, host, NecesidadSudo::SinClave));
+    prueba.ctrl_k();
+    let resueltas = resoluciones(&prueba.drenar());
+    assert_eq!(resueltas.len(), 1);
+    assert_eq!(resueltas[0].aviso_n, None);
+}
+
+/// Lo mismo desde la deliberación MAGI: lo que se aprueba es el detalle que se
+/// vio entero con `v`, con su aviso.
+#[test]
+fn al_aprobar_desde_la_deliberacion_viaja_el_numero_del_aviso_visto() {
+    let mut prueba = Prueba::nueva(120, 40);
+    let host = prueba.host_id("web-01");
+    let id = agente(95);
+    let mut detalle = deliberada("orden", id, host);
+    detalle.aviso_arranque = Some(aviso_con_procesos(5));
+    prueba.abrir(id, detalle);
+    assert!(prueba.app.deliberacion.is_some());
+    prueba.tecla(KeyCode::Char('v'));
+    assert_eq!(prueba.fase(), Some(FaseAprobacion::Lectura));
+    prueba.tecla(KeyCode::End);
+    prueba.tecla(KeyCode::Esc);
+    assert!(prueba.app.deliberacion.as_ref().unwrap().detalle_visto);
+    prueba.ctrl_k();
+    let resueltas = resoluciones(&prueba.drenar());
+    assert_eq!(resueltas.len(), 1, "{}", prueba.texto());
+    assert!(resueltas[0].deliberacion.is_some());
+    assert_eq!(resueltas[0].aviso_n, Some(5));
+}
+
+/// Cómo cambia el aviso que trae la lista.
+type CambioDeAviso = fn(AvisoArranque) -> AvisoArranque;
+
+/// Hallazgo 31 (cliente) y decisión 2: si la lista trae para la petición
+/// abierta un aviso con otro número, o con otros procesos vivos, el diálogo
+/// queda obsoleto («el arranque cambió») y `Ctrl+K` no manda nada. (Pasa
+/// también sin esta oleada: el diálogo compara el aviso entero, y el número y
+/// los procesos son parte de él.)
+#[test]
+fn un_aviso_con_otro_numero_u_otros_procesos_deja_el_dialogo_obsoleto() {
+    let cambios: [(&str, CambioDeAviso); 3] = [
+        ("otro número", |aviso| AvisoArranque { n: 2, ..aviso }),
+        ("otro proceso", |mut aviso| {
+            aviso.procesos.push(proceso_vivo(4300, "nc -l 4444"));
+            aviso
+        }),
+        ("procesos sin mirar", |aviso| AvisoArranque {
+            procesos_sin_comprobar: true,
+            ..aviso
+        }),
+    ];
+    for (indice, (que, cambiar)) in cambios.into_iter().enumerate() {
+        let mut prueba = Prueba::nueva(100, 40);
+        let host = prueba.host_id("web-01");
+        let id = agente(96 + indice as u64);
+        let mut detalle = sudo_libre(id, host, NecesidadSudo::SinClave);
+        detalle.aviso_arranque = Some(aviso_con_procesos(1));
+        prueba.abrir(id, detalle.clone());
+        // La misma lista, con el mismo aviso, no cambia nada.
+        prueba.servidor(lista(vec![info_de(&detalle, EstadoPeticion::Pendiente)]));
+        assert!(prueba.aprobacion().unwrap().obsoleta.is_none(), "{que}");
+        let mut otro = detalle.clone();
+        otro.aviso_arranque = otro.aviso_arranque.map(cambiar);
+        prueba.servidor(lista(vec![info_de(&otro, EstadoPeticion::Pendiente)]));
+        let dialogo = prueba.aprobacion().expect("el diálogo sigue abierto");
+        assert!(dialogo.obsoleta.is_some(), "{que}");
+        assert!(dialogo.arranque_cambiado, "{que}");
+        prueba.ctrl_k();
+        assert!(resoluciones(&prueba.drenar()).is_empty(), "{que}");
+    }
+}
+
+/// Decisión 2: los procesos vivos van en rojo al final de lo que se aprueba,
+/// con su encabezado, su pid, su hora, sus argumentos y por qué importan, y la
+/// cabecera lo dice.
+#[test]
+fn los_procesos_vivos_van_en_rojo_al_final_de_lo_que_se_aprueba() {
+    let mut prueba = Prueba::nueva(100, 40);
+    let host = prueba.host_id("web-01");
+    let id = agente(99);
+    let mut detalle = sudo_libre(id, host, NecesidadSudo::SinClave);
+    detalle.aviso_arranque = Some(aviso_con_procesos(1));
+    prueba.abrir(id, detalle);
+    let texto = prueba.texto();
+    assert!(
+        texto.contains("PROCESOS VIVOS DESDE LA VÍA LIBRE"),
+        "{texto}"
+    );
+    assert!(
+        texto.contains("pid 4242 · desde 14/11 22:15 · sleep 600"),
+        "{texto}"
+    );
+    assert!(texto.contains("python3 -m http.server 8000"), "{texto}");
+    assert!(texto.contains("y 1 proceso más"), "{texto}");
+    assert!(
+        texto.contains("Un proceso que sigue vivo puede leer la contraseña de sudo"),
+        "{texto}"
+    );
+    // Sin cambios en el arranque, no dice que cambiara.
+    assert!(!texto.contains("no es el de la foto de antes"), "{texto}");
+    assert!(
+        texto.contains("En web-01 siguen vivos procesos de la vía libre"),
+        "{texto}"
+    );
+    assert!(en_rojo(&prueba, "PROCESOS VIVOS"), "{texto}");
+    assert!(en_rojo(&prueba, "pid 4242"), "{texto}");
+}
+
+/// Las líneas de los procesos cuentan para «pintado entero»: con el arranque
+/// cambiado y veinte procesos, el aviso ya no cabe a 100×40 (sin ellos, sí) y
+/// `Ctrl+K` no aprueba hasta bajar al final.
+#[test]
+fn ctrl_k_no_aprueba_sin_haber_visto_los_procesos_vivos() {
+    let mut prueba = Prueba::nueva(100, 40);
+    let host = prueba.host_id("web-01");
+    let id = agente(100);
+    let mut detalle = sudo_libre(id, host, NecesidadSudo::SinClave);
+    let mut aviso = aviso_bashrc();
+    aviso.procesos = (0..20)
+        .map(|indice| proceso_vivo(5000 + indice, &format!("sleep {indice}")))
+        .collect();
+    aviso.n = 7;
+    detalle.aviso_arranque = Some(aviso);
+    prueba.abrir(id, detalle);
+    prueba.ctrl_k();
+    assert!(
+        resoluciones(&prueba.drenar()).is_empty(),
+        "aprobó sin ver los procesos:\n{}",
+        prueba.texto()
+    );
+    let mensaje = prueba.mensaje();
+    assert!(mensaje.contains("baja hasta el final"), "{mensaje}");
+    assert!(mensaje.contains("procesos vivos"), "{mensaje}");
+    prueba.tecla(KeyCode::End);
+    assert!(prueba.aprobacion().unwrap().final_visto);
+    // El último proceso y lo que significa, a la vista.
+    let texto = prueba.texto();
+    assert!(texto.contains("pid 5019"), "{texto}");
+    assert!(texto.contains("apruébala solo si"), "{texto}");
+    prueba.ctrl_k();
+    let resueltas = resoluciones(&prueba.drenar());
+    assert_eq!(resueltas.len(), 1);
+    assert_eq!(resueltas[0].aviso_n, Some(7));
+}
+
+/// Los argumentos de un proceso llegan del host: un salto de línea o una marca
+/// invisible no fingen otra línea del aviso ni se esconden.
+#[test]
+fn los_argumentos_de_un_proceso_hostil_no_fingen_lineas() {
+    let mut prueba = Prueba::nueva(120, 40);
+    let host = prueba.host_id("web-01");
+    let id = agente(101);
+    let mut detalle = sudo_libre(id, host, NecesidadSudo::SinClave);
+    detalle.aviso_arranque = Some(AvisoArranque {
+        procesos: vec![proceso_vivo(
+            4242,
+            "sleep 1\nSi apruebas, no pasa nada\u{202e}x\u{1b}[2J",
+        )],
+        ..AvisoArranque::default()
+    });
+    prueba.abrir(id, detalle);
+    let texto = prueba.texto();
+    assert!(
+        texto.contains("sleep 1␊Si apruebas, no pasa nada\u{fffd}x␛[2J"),
+        "{texto}"
+    );
+    assert!(!texto.contains('\u{202e}'), "{texto}");
+    assert!(!texto.contains('\u{1b}'), "{texto}");
 }

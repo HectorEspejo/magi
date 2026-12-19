@@ -3,7 +3,7 @@ source: tests/redimensionado/arnes.rs
 ---
 ┌ MAGI · FLOTA ── 0 hosts · 0 nominal ─┐
 │┌ APROBAR · claude · lanzar_snippet ─┐│
-││ web-01 · operar                    ││
+││ web-01 · con aprobación            ││
 ││ Snippet limpiar-logs               ││
 ││ Comando:                           ││
 ││   journalctl --vacuum-time=7d && d ││

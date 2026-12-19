@@ -253,18 +253,34 @@ pub const ESTRECHO_LLAVERO: u16 = 44;
 pub const MINIMO_TECLAS_TERMUX: Tamano = Tamano::new(40, 12);
 pub const ESTRECHO_TECLAS_TERMUX: u16 = 44;
 
-/// Vista AGENTES (Fase 18, `F11`): con este tamaño se ve un bloque entero con su
-/// cabecera. Por debajo de `ESTRECHO_AGENTES` columnas se ve un bloque cada vez
-/// (`Tab` cambia de bloque) y la barra se queda en «⚠ 2 · F11»; por encima, los
-/// tres bloques (peticiones, agentes con sus permisos y actividad) a la vez.
+/// Vista AGENTES (Fase 18, `F11`; Fase 18b): con este tamaño se ve un bloque
+/// entero con su cabecera. Por debajo de `ESTRECHO_AGENTES` columnas se ve un
+/// bloque cada vez (`Tab` cambia de bloque) y la barra se queda en «⚠ 2 ·
+/// F11»; por encima, los cuatro (peticiones, modos con los conectados al lado y
+/// actividad) a la vez.
 pub const MINIMO_AGENTES: Tamano = Tamano::new(40, 12);
 pub const ESTRECHO_AGENTES: u16 = 80;
-/// Diálogos de la vista Agentes (nuevo agente y su clave, dar permiso y lo que
-/// vio el agente): con este tamaño se ven enteros (el cuerpo sigue al campo con
+/// Diálogos de la vista Agentes (modo para agentes, configurar un agente y lo
+/// que vio el agente): con este tamaño se ven enteros (el cuerpo sigue al campo con
 /// foco o se desplaza); por debajo de `ESTRECHO_DIALOGO_AGENTES` los textos de
 /// ayuda se acortan.
 pub const MINIMO_DIALOGO_AGENTES: Tamano = Tamano::new(40, 12);
 pub const ESTRECHO_DIALOGO_AGENTES: u16 = 60;
+/// Panel de agentes de la pestaña (Fase 18b, §6.2, `prefijo k`): con este
+/// tamaño se ven la cabecera, la petición elegida (su región mínima, la
+/// contraseña y las dos opciones de sudo) y las teclas; por debajo de
+/// `ESTRECHO_PANEL_AGENTES` columnas se ve un bloque cada vez (el de la fila
+/// del cursor).
+pub const MINIMO_PANEL_AGENTES: Tamano = Tamano::new(40, 12);
+pub const ESTRECHO_PANEL_AGENTES: u16 = 60;
+
+/// ¿Va el panel de agentes de la pestaña en su modo estrecho (un bloque cada
+/// vez, la cabecera corta y las teclas sin texto) en una terminal de este
+/// ancho? Se decide por el ancho de la terminal, como los demás diálogos.
+#[must_use]
+pub fn panel_agentes_estrecho(ancho: u16) -> bool {
+    ancho < ESTRECHO_PANEL_AGENTES
+}
 
 /// Mínimo que declara el diálogo abierto, si es de los que lo declaran.
 pub fn minimo_dialogo(dialogo: &crate::app::Dialogo) -> Option<Minimo> {
@@ -272,6 +288,7 @@ pub fn minimo_dialogo(dialogo: &crate::app::Dialogo) -> Option<Minimo> {
     match dialogo {
         Dialogo::Aprobacion(dialogo) => Some(crate::ui::agentes_aprobacion::minimo(dialogo)),
         Dialogo::Agentes(dialogo) => Some(crate::ui::agentes::minimo(dialogo)),
+        Dialogo::PanelAgentes(panel) => Some(crate::ui::agentes_panel::minimo(panel)),
         Dialogo::Persistentes(dialogo) => Some(crate::ui::persistentes::minimo(dialogo)),
         Dialogo::Llavero(dialogo) => Some(crate::ui::llavero::minimo(dialogo)),
         Dialogo::TeclasTermux(dialogo) => Some(crate::ui::termux_teclas::minimo(dialogo)),
@@ -629,6 +646,23 @@ pub fn texto_ascii(texto: &str) -> String {
     salida
 }
 
+/// El prefijo de la Sesión en corto, como lo dicen la barra y los diálogos:
+/// `Ctrl+]` es `^]`; cualquier otro, tal cual.
+#[must_use]
+pub fn prefijo_corto(prefijo: &str) -> String {
+    let texto = prefijo.trim();
+    if let Some((modificador, tecla)) = texto.split_once('+') {
+        let modificador = modificador.trim();
+        let tecla = tecla.trim();
+        if (modificador.eq_ignore_ascii_case("ctrl") || modificador.eq_ignore_ascii_case("control"))
+            && tecla.chars().count() == 1
+        {
+            return format!("^{tecla}");
+        }
+    }
+    texto.to_string()
+}
+
 /// El texto tal cual o, en modo ASCII, sin glifos Unicode (`texto_ascii`).
 pub fn adaptar(texto: &str, ascii: bool) -> String {
     if ascii {
@@ -679,12 +713,16 @@ pub enum Lista {
     ServiciosLogs,
     /// Peticiones pendientes de la vista Agentes (Fase 18).
     AgentesPeticiones,
-    /// Fichas de agente de la vista Agentes.
-    AgentesFichas,
-    /// Permisos del agente elegido en la vista Agentes.
-    AgentesPermisos,
+    /// Modos para agentes de la vista Agentes (Fase 18b).
+    AgentesModos,
+    /// Agentes conectados de la vista Agentes (Fase 18b).
+    AgentesConectados,
     /// Actividad en vivo de la vista Agentes.
     AgentesActividad,
+    /// Filas del panel de agentes de la pestaña (Fase 18b): peticiones, FIN y
+    /// ÚLTIMO. La región de la petición elegida va en `Modal`, como en el
+    /// diálogo de aprobación.
+    PanelAgentes,
 }
 
 /// Lo que se ve de una lista en el último pintado.
@@ -696,6 +734,18 @@ pub struct VentanaLista {
     pub filas: usize,
     /// Filas en total.
     pub total: usize,
+}
+
+/// Lo que el panel de agentes de la pestaña pintó de un resumen FIN DE LA VÍA
+/// LIBRE de su host en un pintado (Fase 18b): el resumen (su modo y su hora de
+/// armado) y las filas de ese host que se vieron, por su posición entre las
+/// del host. El panel las junta entre pintados y, al cerrarse, solo da por
+/// visto el resumen con todas sus filas pintadas.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FinPintado {
+    pub modo_id: i64,
+    pub generado: i64,
+    pub filas: Vec<usize>,
 }
 
 /// Disposición del último pintado. La crea `ui::dibujar` en cada pintado y el
@@ -722,6 +772,9 @@ pub struct Disposicion {
     pub modo_area: Option<Rect>,
     /// Filas que caben en el modo historial en el último pintado (Fase 15).
     pub historial_alto: Option<usize>,
+    /// Lo que el panel de agentes de la pestaña pintó de los resúmenes FIN de
+    /// su host en el último pintado (Fase 18b).
+    pub fin_pintado: Vec<FinPintado>,
 }
 
 impl Disposicion {
@@ -738,6 +791,7 @@ impl Disposicion {
             panes: Vec::new(),
             modo_area: None,
             historial_alto: None,
+            fin_pintado: Vec::new(),
         }
     }
 
@@ -871,6 +925,32 @@ mod pruebas {
         assert_eq!(ventana(45, 48, 10, 50), 40, "sin hueco al final");
         assert_eq!(ventana(10, 3, 10, 50), 3);
         assert_eq!(ventana(10, 0, 10, 5), 0);
+    }
+
+    #[test]
+    fn el_panel_de_agentes_declara_su_minimo_y_su_modo_estrecho() {
+        assert_eq!(MINIMO_PANEL_AGENTES, Tamano::new(40, 12));
+        assert!(panel_agentes_estrecho(40));
+        assert!(panel_agentes_estrecho(ESTRECHO_PANEL_AGENTES - 1));
+        assert!(!panel_agentes_estrecho(ESTRECHO_PANEL_AGENTES));
+        assert!(!panel_agentes_estrecho(200));
+        // El panel sube el mínimo de la Sesión (40×8) al suyo.
+        let panel = crate::app::Dialogo::PanelAgentes(Box::new(
+            crate::app::agentes_panel::PanelAgentes::nuevo(1, "web-01"),
+        ));
+        let minimo = con_dialogo(minimo_de(Vista::Sesion, false), Some(&panel));
+        assert_eq!(
+            (minimo.tamano, minimo.exige),
+            (MINIMO_PANEL_AGENTES, "panel de agentes")
+        );
+    }
+
+    #[test]
+    fn el_prefijo_corto_es_el_de_la_barra() {
+        assert_eq!(prefijo_corto("Ctrl+]"), "^]");
+        assert_eq!(prefijo_corto(" ctrl + a "), "^a");
+        assert_eq!(prefijo_corto("Alt+x"), "Alt+x");
+        assert_eq!(prefijo_corto("Ctrl+Shift+x"), "Ctrl+Shift+x");
     }
 
     #[test]

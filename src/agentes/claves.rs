@@ -73,7 +73,7 @@ pub fn hash_de(clave: &str) -> String {
 }
 
 /// ¿Tiene el aspecto de una clave de agente? `magi_ag_` y 43 caracteres
-/// base64url. No dice si es de alguna ficha, solo si el texto es plausible
+/// base64url. No dice si es la clave del equipo, solo si el texto es plausible
 /// (para no anotar en REGISTRO el prefijo de cualquier cosa que alguien
 /// escriba).
 #[must_use]

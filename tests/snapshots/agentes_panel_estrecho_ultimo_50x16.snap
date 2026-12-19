@@ -1,0 +1,19 @@
+---
+source: tests/redimensionado/vistas_r.rs
+---
+ MAGI · SESIÓN ────────────────────────── web-01 ─
+▸┌ AGENTES · web-01 ────── con aprobación · 8 h ┐
+▸│  también por grupo produccion                │─
+█│  ÚLTIMO · 3/3                                │
+ │  ▸ ejecutar systemctl status …  ✓ 0 · libre  │
+ │    leer_fichero /etc/nginx/ngin…  ✓ 3,1 KiB  │
+ │    ejecutar df -h               ✓ 0 · libre  │
+ │    leer_fichero /srv/app/.env    ✕ sensible  │
+ │    escribir_fichero /etc/ngin…  ✕ rechazada  │
+ │                                              │
+ │                                              │
+ │                                              │
+ │                                              │
+ │  ↵ lo que vio · ↑↓ · m · Esc volver          │
+ └──────────────────────────────────────────────┘
+ ⚠ 3 peticiones · sudo en web-01 · ^] k

@@ -196,7 +196,11 @@ fn atajos_de(app: &App) -> (&'static str, Vec<(&'static str, &'static str)>) {
                     ("^] l", "lista de sesiones"),
                     (
                         "^] a",
-                        "agentes de IA: peticiones, permisos y actividad (F11 en otras vistas)",
+                        "agentes de IA: peticiones, modos y actividad (F11 en otras vistas)",
+                    ),
+                    (
+                        "^] k",
+                        "panel de agentes del host: aprobar, modo, terminar la vía libre, olvidar sudo",
                     ),
                     ("^] c", "nueva sesión (paleta de hosts)"),
                     ("^] x", "cerrar la pestaña (confirma)"),
@@ -410,20 +414,34 @@ fn atajos_de(app: &App) -> (&'static str, Vec<(&'static str, &'static str)>) {
             Vista::Agentes => (
                 "AYUDA · AGENTES",
                 vec![
-                    ("⇥", "siguiente bloque: peticiones, agentes, permisos, actividad"),
+                    ("⇥", "siguiente bloque: peticiones, modos, conectados, actividad"),
                     ("↑ ↓ / j k", "mover la selección del bloque"),
                     ("↵", "revisar la petición; ver lo que vio el agente"),
-                    ("n", "nuevo agente: su clave se enseña una sola vez"),
-                    ("p", "dar un permiso al agente elegido"),
-                    ("r", "renovar el permiso elegido (cuenta desde ahora)"),
-                    ("x", "retirar el permiso elegido (sin confirmar)"),
-                    ("R", "rehacer la clave del agente (la anterior deja de valer)"),
-                    ("D", "retirar la ficha del agente (confirma; es definitivo)"),
-                    ("X", "cortarlo todo ya: permisos, pendientes y lo que corre"),
+                    ("m", "dar un modo: mirar, con aprobación o libre"),
+                    (
+                        "↵ en el modo libre",
+                        "preparar la vía libre (PREPARADO); Ctrl+K la abre",
+                    ),
+                    ("r", "renovar el modo elegido (cuenta desde ahora)"),
+                    (
+                        "x",
+                        "quitar el modo elegido (sin confirmar; no vuelve); sobre una \
+                         vía libre, la termina: dice a qué hosts afecta y se cierra \
+                         con su resumen",
+                    ),
+                    ("a", "aceptar un host suspendido de la vía libre (Ctrl+K)"),
+                    ("s", "olvidar el sudo «hasta el fin» de la vía libre"),
+                    ("c", "configurar un agente (crea la clave si no la hay)"),
+                    ("R", "rehacer la clave de agentes (la anterior deja de valer)"),
+                    ("X", "cortarlo todo ya: modos, pendientes y lo que corre"),
                     ("/", "filtrar el bloque"),
                     ("ctrl+k", "aprobar, solo dentro del diálogo de la petición"),
                     ("q / esc", "quitar el filtro o volver"),
-                    ("F11", "esta vista (en una sesión: prefijo a; en Termux, Ctrl+P)"),
+                    (
+                        "F11",
+                        "esta vista (en una sesión: prefijo a; el panel del host de la \
+                         pestaña: prefijo k; en Termux, Ctrl+P)",
+                    ),
                 ],
             ),
             Vista::Flota => (

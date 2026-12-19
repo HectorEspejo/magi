@@ -1,0 +1,15 @@
+---
+source: tests/redimensionado/vistas_r.rs
+---
+ MAGI · SESIÓN ──────────────── web-01 ─
+▸┌ AGENTES · web-01 ── con aprobación ┐
+▸│ FIN DE LA VÍA LIBRE · web-01 · 2/3 │─
+█│ ▸ web-01 · 14 órdenes · 2 escritu… │
+ │     escribió  /etc/nginx/conf.d/a… │
+ │               /etc/fail2ban/jail.… │
+ │     acción    nginx.service · rei… │
+ │     ⚠ cambiado ~/.bashrc (conteni… │
+ │     ⚠ nuevo    ~/.local/bin/copia… │
+ │ ↑↓ elegir · m modo · Esc volver    │
+ └────────────────────────────────────┘
+ ⚠ 3 peticiones · sudo en web-01 · ^] k

@@ -3,13 +3,13 @@ source: tests/redimensionado/arnes.rs
 ---
 ┌ MAGI · FLOTA ── 0 hosts · 0 nominal ─┐
 │┌ APROBAR · claude · accion_servicio ┐│
-││ web-01 · operar                    ││
+││ web-01 · con aprobación            ││
 ││ Acción  reiniciar                  ││
 ││ Sobre   unidad nginx.service       ││
 ││ Esta petición delibera (MAGI) y    ││
 ││ antes hace falta la contraseña de  ││
 ││ sudo de web-01.                    ││
 ││ Clave sudo [ •••••••••••••••┃ ]    ││
-││ ↵ comprobar   Esc luego            ││
+││ ↵ deliberar   Esc luego            ││
 └└────────────────────────────────────┘┘
  ↵ ssh  r sondear  ⇥ detalle  ? más

@@ -28,7 +28,7 @@ source: tests/redimensionado/arnes.rs
 │                                                              │                                                                                                                                       │
 │                                                 ┌ APROBAR · claude · accion_servicio ──────────────────────────────────────────────────────────────┐                                                 │
 │                                                 │                                                                                                  │                                                 │
-│                                                 │  Host    web-01                      Nivel   operar                                              │                                                 │
+│                                                 │  Host    web-01                      Modo    con aprobación                                      │                                                 │
 │                                                 │  Acción  reiniciar                                                                               │                                                 │
 │                                                 │  Sobre   unidad nginx.service                                                                    │                                                 │
 │                                                 │  sudo -n vale en web-01: no hace falta contraseña.                                               │                                                 │

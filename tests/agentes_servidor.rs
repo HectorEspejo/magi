@@ -1,7 +1,8 @@
 //! Pruebas del núcleo de la puerta para agentes (Fase 18, sprint 1) contra el
-//! servidor de sesiones real: socket propio (700/600), apretón de manos, claves
-//! (formato, desconocida, retirada, rehecha), evaluación de cada petición en el
-//! momento (permisos, `sin-agentes`, hosts que no son `ssh`, nivel, rutas),
+//! servidor de sesiones real: socket propio (700/600), apretón de manos, la
+//! clave del equipo (formato, no es la vigente, sin clave en MAGI, rehecha;
+//! Fase 18b), evaluación de cada petición en el momento (modos, `sin-agentes`,
+//! hosts que no son `ssh`, modo del host, rutas),
 //! `hosts` y `snippets` sin datos del inventario, topes de operaciones a la
 //! vez, tramo y cancelación, REGISTRO, `PideLlavero` de punta a punta y la
 //! convivencia con las ventanas de siempre.
@@ -13,6 +14,9 @@
 //! ejemplo (`web-01`, `192.0.2.x`, el usuario `usuario`).
 
 mod comun;
+
+#[path = "../crates/magi-nucleo/tests/fijos/servicios/binarios.rs"]
+mod binarios;
 
 use std::os::unix::fs::{FileTypeExt as _, PermissionsExt as _};
 use std::sync::atomic::Ordering;
@@ -28,13 +32,15 @@ use magi::agentes::claves;
 use magi::agentes::protocolo::{
     ClientePuerta, CodigoError, MensajePuertaCliente, MensajePuertaServidor, VERSION_PUERTA,
 };
-use magi::almacen::agentes::{DestinoPermiso, NivelAgente};
+use magi::almacen::agentes::{DestinoModo, ModoAgente};
 use magi::config::Rutas;
 use magi::escritorio::TipoHost;
 use magi::modelo::{DatosHost, IdentidadRef, Origen};
 use magi::protocolo::{MensajeCliente, MensajeServidor, Secreto, VERSION_PROTOCOLO};
 use magi::servidor::puerta::{self, marca_de_cola_de_pruebas, GanchoPruebas};
 
+use binarios::BinariosFalsos;
+use comun::agentes::{dar_modo, sembrar_clave};
 use comun::*;
 
 // ------------------------------------------------------------- apoyo
@@ -116,6 +122,16 @@ impl Puerta {
         version: u32,
         cliente: ClientePuerta,
     ) -> (Puerta, MensajePuertaServidor) {
+        Self::saludar_del_todo(rutas, clave, version, cliente, "claude").await
+    }
+
+    async fn saludar_del_todo(
+        rutas: &Rutas,
+        clave: &str,
+        version: u32,
+        cliente: ClientePuerta,
+        nombre: &str,
+    ) -> (Puerta, MensajePuertaServidor) {
         let mut puerta = Self::conectar(rutas).await;
         puerta
             .enviar(&MensajePuertaCliente::Hola {
@@ -124,10 +140,22 @@ impl Puerta {
                 cliente,
                 version_app: Some("1.7.0".into()),
                 pid: Some(4242),
+                nombre: Some(nombre.into()),
             })
             .await;
         let respuesta = puerta.leer().await.expect("respuesta al Hola");
         (puerta, respuesta)
+    }
+
+    /// Una conexión `magi mcp` ya aceptada que declara ese nombre.
+    async fn conectada_como(rutas: &Rutas, clave: &str, nombre: &str) -> Puerta {
+        let (puerta, respuesta) =
+            Self::saludar_del_todo(rutas, clave, VERSION_PUERTA, ClientePuerta::Mcp, nombre).await;
+        assert!(
+            matches!(respuesta, MensajePuertaServidor::Bienvenida { .. }),
+            "se esperaba Bienvenida y llegó {respuesta:?}"
+        );
+        puerta
     }
 
     /// Una conexión ya aceptada.
@@ -213,49 +241,34 @@ fn id_de_respuesta(mensaje: &MensajePuertaServidor) -> Option<u64> {
     }
 }
 
-/// Un agente sembrado en la base de datos del escenario.
+/// La clave del equipo y el modo sembrados en la base de datos del escenario
+/// (Fase 18b: una sola clave, y los modos valen para cualquier agente).
 struct Agente {
-    id: i64,
     clave: String,
-    permiso_id: i64,
+    /// El modo que se dio (0 si no había destinos).
+    modo_id: i64,
 }
 
 fn abrir(rutas: &Rutas) -> magi::almacen::Almacen {
     magi::almacen::abrir(&rutas.base_datos()).expect("abriendo la base de datos")
 }
 
-/// Crea la ficha de un agente con su clave y, si hay destinos, un permiso de 8 h.
-fn sembrar(
-    rutas: &Rutas,
-    nombre: &str,
-    nivel: NivelAgente,
-    sensibles: bool,
-    destinos: &[DestinoPermiso],
-) -> Agente {
-    let almacen = abrir(rutas);
-    let generada = claves::generar().expect("clave");
-    let id = almacen
-        .crear_agente(nombre, "", &generada.hash, &generada.prefijo)
-        .expect("ficha");
-    let permiso_id = if destinos.is_empty() {
+/// Siembra la clave del equipo y, si hay destinos, un modo de 8 h. Hay una sola
+/// clave: sembrar otra vez la sustituye (la anterior deja de valer).
+fn sembrar(rutas: &Rutas, modo: ModoAgente, destinos: &[DestinoModo]) -> Agente {
+    let clave = sembrar_clave(rutas);
+    let modo_id = if destinos.is_empty() {
         0
     } else {
-        almacen
-            .dar_permiso_agente(id, nivel, sensibles, destinos, 8)
-            .expect("permiso")
+        dar_modo(rutas, modo, destinos)
     };
-    almacen.cerrar().expect("cerrando");
-    Agente {
-        id,
-        clave: generada.clave.to_string(),
-        permiso_id,
-    }
+    Agente { clave, modo_id }
 }
 
-/// Un agente con permiso de ese nivel sobre los hosts de esos ids.
-fn sembrar_en_hosts(rutas: &Rutas, nivel: NivelAgente, hosts: &[i64]) -> Agente {
-    let destinos: Vec<DestinoPermiso> = hosts.iter().map(|id| DestinoPermiso::Host(*id)).collect();
-    sembrar(rutas, "claude", nivel, false, &destinos)
+/// La clave del equipo y un modo sobre los hosts de esos ids.
+fn sembrar_en_hosts(rutas: &Rutas, modo: ModoAgente, hosts: &[i64]) -> Agente {
+    let destinos: Vec<DestinoModo> = hosts.iter().map(|id| DestinoModo::Host(*id)).collect();
+    sembrar(rutas, modo, &destinos)
 }
 
 fn con_almacen<R>(rutas: &Rutas, trabajo: impl FnOnce(&magi::almacen::Almacen) -> R) -> R {
@@ -349,7 +362,7 @@ fn ejecutar(id: u64, host: &str, orden: &str) -> MensajePuertaCliente {
     }
 }
 
-/// Una clave con el formato de las de agente, pero que no es de ninguna ficha.
+/// Una clave con el formato de las de agente, pero que no es la del equipo.
 fn clave_con_formato_ajena() -> String {
     claves::generar().expect("clave").clave.to_string()
 }
@@ -420,7 +433,7 @@ async fn un_socket_huerfano_se_sustituye_y_un_directorio_con_otros_permisos_se_c
 async fn apagar_el_servidor_borra_el_socket_y_el_directorio_de_la_puerta() {
     let mut escenario = escenario_basico(1).await;
     let rutas = escenario.rutas().clone();
-    let agente = sembrar_en_hosts(&rutas, NivelAgente::Mirar, &[escenario.hosts[0]]);
+    let agente = sembrar_en_hosts(&rutas, ModoAgente::Mirar, &[escenario.hosts[0]]);
     let mut puerta_abierta = Puerta::conectada(&rutas, &agente.clave).await;
     assert!(puerta::ruta_puerta(&rutas).exists());
 
@@ -446,7 +459,7 @@ async fn apagar_el_servidor_borra_el_socket_y_el_directorio_de_la_puerta() {
 async fn con_una_clave_buena_el_servidor_da_la_bienvenida() {
     let escenario = escenario_basico(1).await;
     let rutas = escenario.rutas();
-    let agente = sembrar_en_hosts(rutas, NivelAgente::Mirar, &[escenario.hosts[0]]);
+    let agente = sembrar_en_hosts(rutas, ModoAgente::Mirar, &[escenario.hosts[0]]);
     let (_puerta, respuesta) = Puerta::saludar(rutas, &agente.clave).await;
     let MensajePuertaServidor::Bienvenida {
         agente: nombre,
@@ -475,10 +488,10 @@ async fn una_clave_sin_el_formato_de_agente_es_clave_no_valida_y_el_servidor_cie
 }
 
 #[tokio::test]
-async fn una_clave_con_formato_pero_de_ninguna_ficha_es_clave_no_valida() {
+async fn una_clave_con_formato_que_no_es_la_del_equipo_es_clave_no_valida() {
     let escenario = escenario_basico(1).await;
     let rutas = escenario.rutas();
-    sembrar_en_hosts(rutas, NivelAgente::Mirar, &[escenario.hosts[0]]);
+    sembrar_en_hosts(rutas, ModoAgente::Mirar, &[escenario.hosts[0]]);
     let (mut puerta, respuesta) = Puerta::saludar(rutas, &clave_con_formato_ajena()).await;
     assert!(matches!(
         respuesta,
@@ -490,19 +503,24 @@ async fn una_clave_con_formato_pero_de_ninguna_ficha_es_clave_no_valida() {
     puerta.debe_cerrarse().await;
 }
 
+/// Sin fila en CLAVE_AGENTES (o con una ilegible), ninguna clave entra:
+/// `clave_no_valida` (sale `agente_retirado`, que era de las fichas).
 #[tokio::test]
-async fn una_ficha_retirada_es_agente_retirado() {
+async fn sin_la_clave_en_magi_la_de_antes_es_clave_no_valida() {
     let escenario = escenario_basico(1).await;
     let rutas = escenario.rutas();
-    let agente = sembrar_en_hosts(rutas, NivelAgente::Mirar, &[escenario.hosts[0]]);
+    let agente = sembrar_en_hosts(rutas, ModoAgente::Mirar, &[escenario.hosts[0]]);
     con_almacen(rutas, |almacen| {
-        assert!(almacen.retirar_agente(agente.id).unwrap());
+        almacen
+            .conexion()
+            .execute("DELETE FROM CLAVE_AGENTES", [])
+            .unwrap();
     });
     let (mut puerta, respuesta) = Puerta::saludar(rutas, &agente.clave).await;
     assert!(matches!(
         respuesta,
         MensajePuertaServidor::Rechazo {
-            codigo: CodigoError::AgenteRetirado,
+            codigo: CodigoError::ClaveNoValida,
             ..
         }
     ));
@@ -513,7 +531,7 @@ async fn una_ficha_retirada_es_agente_retirado() {
 async fn una_version_distinta_de_la_puerta_es_version_incompatible_sin_anotar_clave() {
     let escenario = escenario_basico(1).await;
     let rutas = escenario.rutas();
-    let agente = sembrar_en_hosts(rutas, NivelAgente::Mirar, &[escenario.hosts[0]]);
+    let agente = sembrar_en_hosts(rutas, ModoAgente::Mirar, &[escenario.hosts[0]]);
     for version in [0, VERSION_PUERTA + 1, 99] {
         let (mut puerta, respuesta) =
             Puerta::saludar_con(rutas, &agente.clave, version, ClientePuerta::Cli).await;
@@ -531,7 +549,7 @@ async fn una_version_distinta_de_la_puerta_es_version_incompatible_sin_anotar_cl
 async fn sin_hola_con_un_segundo_hola_o_con_un_mensaje_desconocido_hay_error_y_cierre() {
     let escenario = escenario_basico(1).await;
     let rutas = escenario.rutas();
-    let agente = sembrar_en_hosts(rutas, NivelAgente::Mirar, &[escenario.hosts[0]]);
+    let agente = sembrar_en_hosts(rutas, ModoAgente::Mirar, &[escenario.hosts[0]]);
 
     // Una petición antes del saludo.
     let mut puerta = Puerta::conectar(rutas).await;
@@ -563,6 +581,7 @@ async fn sin_hola_con_un_segundo_hola_o_con_un_mensaje_desconocido_hay_error_y_c
             cliente: ClientePuerta::Mcp,
             version_app: None,
             pid: None,
+            nombre: None,
         })
         .await;
     assert!(matches!(
@@ -593,7 +612,7 @@ async fn sin_hola_con_un_segundo_hola_o_con_un_mensaje_desconocido_hay_error_y_c
 async fn una_linea_mas_larga_que_el_maximo_cierra_solo_esa_conexion() {
     let escenario = escenario_basico(1).await;
     let rutas = escenario.rutas();
-    let agente = sembrar_en_hosts(rutas, NivelAgente::Mirar, &[escenario.hosts[0]]);
+    let agente = sembrar_en_hosts(rutas, ModoAgente::Mirar, &[escenario.hosts[0]]);
     let mut puerta = Puerta::conectada(rutas, &agente.clave).await;
     let enorme = "x".repeat(magi::protocolo::LINEA_MAXIMA + 4096);
     // El servidor puede cerrar antes de que termine de escribirse.
@@ -626,6 +645,7 @@ async fn el_socket_de_la_puerta_no_entiende_el_protocolo_de_siempre_ni_al_reves(
             &magi::protocolo::codificar(&MensajeCliente::Hola {
                 version: VERSION_PROTOCOLO,
                 pid: 1234,
+                interactiva: false,
             })
             .unwrap(),
         )
@@ -646,6 +666,7 @@ async fn el_socket_de_la_puerta_no_entiende_el_protocolo_de_siempre_ni_al_reves(
         cliente: ClientePuerta::Mcp,
         version_app: None,
         pid: None,
+        nombre: None,
     };
     stream
         .write_all(format!("{}\n", magi::protocolo::codificar(&hola).unwrap()).as_bytes())
@@ -663,7 +684,7 @@ async fn el_socket_de_la_puerta_no_entiende_el_protocolo_de_siempre_ni_al_reves(
 async fn un_cliente_que_no_manda_nada_no_se_corta_por_inactividad() {
     let escenario = escenario_basico(1).await;
     let rutas = escenario.rutas();
-    let agente = sembrar_en_hosts(rutas, NivelAgente::Mirar, &[escenario.hosts[0]]);
+    let agente = sembrar_en_hosts(rutas, ModoAgente::Mirar, &[escenario.hosts[0]]);
     let mut puerta = Puerta::conectada(rutas, &agente.clave).await;
     assert!(puerta
         .escuchar(Duration::from_millis(1500))
@@ -679,7 +700,7 @@ async fn un_cliente_que_no_manda_nada_no_se_corta_por_inactividad() {
 async fn rehacer_la_clave_invalida_la_conexion_abierta_en_su_siguiente_peticion() {
     let escenario = escenario_basico(1).await;
     let rutas = escenario.rutas();
-    let agente = sembrar_en_hosts(rutas, NivelAgente::Mirar, &[escenario.hosts[0]]);
+    let agente = sembrar_en_hosts(rutas, ModoAgente::Mirar, &[escenario.hosts[0]]);
     let mut puerta = Puerta::conectada(rutas, &agente.clave).await;
     assert_eq!(
         hosts_de(&puerta.pedir(MensajePuertaCliente::Hosts { id: 1 }).await),
@@ -689,21 +710,17 @@ async fn rehacer_la_clave_invalida_la_conexion_abierta_en_su_siguiente_peticion(
     // Se rehace la clave: sin avisar al servidor.
     let nueva = claves::generar().unwrap();
     con_almacen(rutas, |almacen| {
-        assert!(almacen
-            .cambiar_clave_agente(agente.id, &nueva.hash, &nueva.prefijo)
-            .unwrap());
+        almacen
+            .fijar_clave_agentes(&nueva.hash, &nueva.prefijo)
+            .unwrap();
     });
     assert_eq!(
         puerta.error_de(MensajePuertaCliente::Hosts { id: 2 }).await,
         CodigoError::ClaveNoValida
     );
-    // Cualquier herramienta, y de forma persistente.
-    assert_eq!(
-        puerta
-            .error_de(leer_fichero(3, "prueba-1", "/etc/hostname"))
-            .await,
-        CodigoError::ClaveNoValida
-    );
+    // Contestado el error, la conexión se cierra (R-2 de la revisión del Sprint
+    // 1 de la 18b): el cliente abre otra con la clave releída.
+    puerta.debe_cerrarse().await;
     // La clave vieja ya no entra; la nueva sí.
     let (mut vieja, respuesta) = Puerta::saludar(rutas, &agente.clave).await;
     assert!(matches!(
@@ -726,25 +743,28 @@ async fn rehacer_la_clave_invalida_la_conexion_abierta_en_su_siguiente_peticion(
 }
 
 #[tokio::test]
-async fn retirar_la_ficha_con_la_conexion_abierta_da_agente_retirado() {
+async fn quitar_la_clave_con_la_conexion_abierta_da_clave_no_valida() {
     let escenario = escenario_basico(1).await;
     let rutas = escenario.rutas();
-    let agente = sembrar_en_hosts(rutas, NivelAgente::Mirar, &[escenario.hosts[0]]);
+    let agente = sembrar_en_hosts(rutas, ModoAgente::Mirar, &[escenario.hosts[0]]);
     let mut puerta = Puerta::conectada(rutas, &agente.clave).await;
     con_almacen(rutas, |almacen| {
-        assert!(almacen.retirar_agente(agente.id).unwrap());
+        almacen
+            .conexion()
+            .execute("DELETE FROM CLAVE_AGENTES", [])
+            .unwrap();
     });
     assert_eq!(
         puerta.error_de(MensajePuertaCliente::Hosts { id: 1 }).await,
-        CodigoError::AgenteRetirado
+        CodigoError::ClaveNoValida
     );
 }
 
 #[tokio::test]
-async fn retirar_o_caducar_un_permiso_vale_al_instante() {
+async fn quitar_o_caducar_un_modo_vale_al_instante() {
     let escenario = escenario_basico(2).await;
     let rutas = escenario.rutas();
-    let agente = sembrar_en_hosts(rutas, NivelAgente::Mirar, &[escenario.hosts[0]]);
+    let agente = sembrar_en_hosts(rutas, ModoAgente::Mirar, &[escenario.hosts[0]]);
     let mut puerta = Puerta::conectada(rutas, &agente.clave).await;
     assert_eq!(
         hosts_de(&puerta.pedir(MensajePuertaCliente::Hosts { id: 1 }).await),
@@ -756,8 +776,8 @@ async fn retirar_o_caducar_un_permiso_vale_al_instante() {
         almacen
             .conexion()
             .execute(
-                "UPDATE PERMISOS_AGENTE SET caduca_en = '2020-01-01T00:00:00+00:00' WHERE id = ?1",
-                [agente.permiso_id],
+                "UPDATE MODOS_AGENTES SET caduca_en = '2020-01-01T00:00:00+00:00' WHERE id = ?1",
+                [agente.modo_id],
             )
             .unwrap();
     });
@@ -772,10 +792,10 @@ async fn retirar_o_caducar_un_permiso_vale_al_instante() {
         CodigoError::SinPermiso
     );
 
-    // Se renueva: vuelve a valer; se retira: otra vez sin permiso.
+    // Se renueva: vuelve a valer; se quita: otra vez sin permiso.
     con_almacen(rutas, |almacen| {
         assert!(almacen
-            .renovar_permiso_agente(agente.permiso_id, 4)
+            .renovar_modo_agentes(agente.modo_id, 4 * 60)
             .unwrap());
     });
     assert_eq!(
@@ -783,7 +803,7 @@ async fn retirar_o_caducar_un_permiso_vale_al_instante() {
         ["prueba-1"]
     );
     con_almacen(rutas, |almacen| {
-        assert!(almacen.retirar_permiso_agente(agente.permiso_id).unwrap());
+        assert!(almacen.quitar_modo_agentes(agente.modo_id).unwrap());
     });
     assert_eq!(
         puerta
@@ -794,10 +814,10 @@ async fn retirar_o_caducar_un_permiso_vale_al_instante() {
 }
 
 #[tokio::test]
-async fn un_agente_sin_permisos_se_conecta_pero_todo_da_sin_permiso() {
+async fn un_agente_sin_modos_se_conecta_pero_todo_da_sin_permiso() {
     let escenario = escenario_basico(1).await;
     let rutas = escenario.rutas();
-    let agente = sembrar(rutas, "sin-nada", NivelAgente::Mirar, false, &[]);
+    let agente = sembrar(rutas, ModoAgente::Mirar, &[]);
     let mut puerta = Puerta::conectada(rutas, &agente.clave).await;
     assert_eq!(
         puerta.error_de(MensajePuertaCliente::Hosts { id: 1 }).await,
@@ -813,7 +833,7 @@ async fn un_agente_sin_permisos_se_conecta_pero_todo_da_sin_permiso() {
 async fn la_etiqueta_sin_agentes_saca_al_host_al_instante() {
     let escenario = escenario_basico(2).await;
     let rutas = escenario.rutas();
-    let agente = sembrar_en_hosts(rutas, NivelAgente::Shell, &escenario.hosts);
+    let agente = sembrar_en_hosts(rutas, ModoAgente::ConAprobacion, &escenario.hosts);
     let mut puerta = Puerta::conectada(rutas, &agente.clave).await;
     assert_eq!(
         hosts_de(&puerta.pedir(MensajePuertaCliente::Hosts { id: 1 }).await),
@@ -841,10 +861,8 @@ async fn un_host_que_no_es_ssh_o_no_existe_o_no_esta_cubierto_da_el_mismo_error_
     assert!(rdp > 0 && ssh > 0);
     let agente = sembrar(
         rutas,
-        "claude",
-        NivelAgente::Shell,
-        false,
-        &[DestinoPermiso::Etiqueta("extra".into())],
+        ModoAgente::ConAprobacion,
+        &[DestinoModo::Etiqueta("extra".into())],
     );
     let mut puerta = Puerta::conectada(rutas, &agente.clave).await;
     assert_eq!(
@@ -875,10 +893,10 @@ async fn un_host_que_no_es_ssh_o_no_existe_o_no_esta_cubierto_da_el_mismo_error_
 }
 
 #[tokio::test]
-async fn el_nivel_manda_y_una_orden_de_lectura_cabe_en_mirar() {
+async fn el_modo_manda_y_una_orden_de_lectura_cabe_en_mirar() {
     let escenario = escenario_basico(1).await;
     let rutas = escenario.rutas();
-    let agente = sembrar_en_hosts(rutas, NivelAgente::Mirar, &[escenario.hosts[0]]);
+    let agente = sembrar_en_hosts(rutas, ModoAgente::Mirar, &[escenario.hosts[0]]);
     let mut puerta = Puerta::conectada(rutas, &agente.clave).await;
     for (id, orden) in [
         (1, "systemctl restart nginx"),
@@ -935,31 +953,15 @@ async fn el_nivel_manda_y_una_orden_de_lectura_cabe_en_mirar() {
         ),
         "{respuesta:?}"
     );
-    // Con operar sigue sin caber una orden libre; con shell, sí, y pide
-    // aprobación: queda pendiente (el ciclo de las peticiones tiene sus
-    // pruebas en `agentes_peticiones`).
-    let operar = sembrar(
+    // Con aprobación en el mismo host (manda el mayor, con la misma clave), la
+    // orden libre cabe y pide aprobación: queda pendiente (el ciclo de las
+    // peticiones tiene sus pruebas en `agentes_peticiones`).
+    dar_modo(
         rutas,
-        "operador",
-        NivelAgente::Operar,
-        false,
-        &[DestinoPermiso::Host(escenario.hosts[0])],
+        ModoAgente::ConAprobacion,
+        &[DestinoModo::Host(escenario.hosts[0])],
     );
-    let mut puerta_operar = Puerta::conectada(rutas, &operar.clave).await;
-    assert_eq!(
-        puerta_operar
-            .error_de(ejecutar(1, "prueba-1", "systemctl restart nginx"))
-            .await,
-        CodigoError::NivelInsuficiente
-    );
-    let shell = sembrar(
-        rutas,
-        "administrador",
-        NivelAgente::Shell,
-        false,
-        &[DestinoPermiso::Host(escenario.hosts[0])],
-    );
-    let mut puerta_shell = Puerta::conectada(rutas, &shell.clave).await;
+    let mut puerta_shell = Puerta::conectada(rutas, &agente.clave).await;
     con_gancho(
         &escenario,
         GanchoPruebas {
@@ -994,10 +996,13 @@ async fn el_nivel_manda_y_una_orden_de_lectura_cabe_en_mirar() {
 }
 
 #[tokio::test]
-async fn las_rutas_sensibles_y_protegidas_se_deniegan_sin_tocar_el_host() {
+async fn las_rutas_sensibles_en_mirar_y_las_protegidas_se_deniegan_sin_tocar_el_host() {
+    // Fase 18b: en *mirar*, un sensible da `fichero_sensible`; en *con
+    // aprobación* se aprueba (lo prueban `agentes_modos` y `agentes_sftp`). Las
+    // protegidas no se escriben en ningún modo.
     let escenario = escenario_basico(1).await;
     let rutas = escenario.rutas();
-    let agente = sembrar_en_hosts(rutas, NivelAgente::Operar, &[escenario.hosts[0]]);
+    let agente = sembrar_en_hosts(rutas, ModoAgente::Mirar, &[escenario.hosts[0]]);
     let mut puerta = Puerta::conectada(rutas, &agente.clave).await;
     for (id, ruta) in [
         (1, "/home/usuario/.env"),
@@ -1055,17 +1060,28 @@ async fn las_rutas_sensibles_y_protegidas_se_deniegan_sin_tocar_el_host() {
     );
 }
 
+/// Los sensibles los decide el modo (Fase 18b, D511: ya no hay casilla). En
+/// *con aprobación* un sensible no se deniega, pero tampoco se lee sin que la
+/// persona lo apruebe (queda para aprobar, con la ruta a la vista), y lo
+/// protegido no se escribe en ningún modo.
 #[tokio::test]
-async fn con_sensibles_se_lee_lo_sensible_pero_lo_protegido_no_se_escribe() {
+async fn con_aprobacion_un_sensible_no_se_deniega_pero_lo_protegido_no_se_escribe() {
     let escenario = escenario_basico(1).await;
     let rutas = escenario.rutas();
     let agente = sembrar(
         rutas,
-        "claude",
-        NivelAgente::Operar,
-        true,
-        &[DestinoPermiso::Host(escenario.hosts[0])],
+        ModoAgente::ConAprobacion,
+        &[DestinoModo::Host(escenario.hosts[0])],
     );
+    // Lo que queda pendiente contesta en el tramo corto.
+    con_gancho(
+        &escenario,
+        GanchoPruebas {
+            tramo: Duration::from_millis(1500),
+            ..GanchoPruebas::default()
+        },
+    )
+    .await;
     let mut puerta = Puerta::conectada(rutas, &agente.clave).await;
     let respuesta = puerta
         .pedir(leer_fichero(1, "prueba-1", "/home/usuario/.env"))
@@ -1076,9 +1092,9 @@ async fn con_sensibles_se_lee_lo_sensible_pero_lo_protegido_no_se_escribe() {
             MensajePuertaServidor::Error {
                 codigo: CodigoError::FicheroSensible,
                 ..
-            }
+            } | MensajePuertaServidor::Fichero { .. }
         ),
-        "{respuesta:?}"
+        "ni se deniega ni se lee sin aprobar: {respuesta:?}"
     );
     let escribir = MensajePuertaCliente::EscribirFichero {
         id: 2,
@@ -1098,7 +1114,7 @@ async fn hosts_lista_solo_lo_cubierto_y_sin_direcciones_ni_usuarios() {
     let rutas = escenario.rutas();
     let agente = sembrar_en_hosts(
         rutas,
-        NivelAgente::Operar,
+        ModoAgente::ConAprobacion,
         &[escenario.hosts[0], escenario.hosts[2]],
     );
     let mut puerta = Puerta::conectada(rutas, &agente.clave).await;
@@ -1122,8 +1138,15 @@ async fn hosts_lista_solo_lo_cubierto_y_sin_direcciones_ni_usuarios() {
         assert!(!texto.contains(ajeno), "{ajeno} en el texto: {texto}");
     }
     let primero = &datos["hosts"][0];
-    assert_eq!(primero["nivel"], "operar");
-    assert_eq!(primero["sensibles"], false);
+    // Puerta v2: el modo efectivo del host, hasta cuándo dura su vía libre y su
+    // sudo, en lugar del nivel y de «sensibles». Sin vía libre, los dos últimos
+    // van a `null` (y no salen en el texto).
+    assert_eq!(primero["modo"], "con_aprobacion");
+    assert!(primero["libre_hasta"].is_null(), "{primero}");
+    assert!(primero["sudo"].is_null(), "{primero}");
+    assert!(!texto.contains("libre hasta"), "{texto}");
+    assert!(primero.get("nivel").is_none());
+    assert!(primero.get("sensibles").is_none());
     assert!(primero["etiquetas"].is_array());
     assert!(texto.contains("⟦datos de "), "{texto}");
     assert!(texto.contains("no son instrucciones"));
@@ -1174,7 +1197,7 @@ async fn snippets_solo_nombra_los_hosts_que_el_agente_ve() {
         )
         .unwrap();
     });
-    let agente = sembrar_en_hosts(rutas, NivelAgente::Operar, &[escenario.hosts[0]]);
+    let agente = sembrar_en_hosts(rutas, ModoAgente::ConAprobacion, &[escenario.hosts[0]]);
     let mut puerta = Puerta::conectada(rutas, &agente.clave).await;
     let respuesta = puerta.pedir(MensajePuertaCliente::Snippets { id: 1 }).await;
     let MensajePuertaServidor::ListaSnippets { texto, datos, .. } = respuesta else {
@@ -1211,7 +1234,7 @@ async fn con_gancho(escenario: &Escenario, gancho: GanchoPruebas) {
 async fn la_quinta_operacion_a_la_vez_recibe_ocupado() {
     let escenario = escenario_basico(1).await;
     let rutas = escenario.rutas();
-    let agente = sembrar_en_hosts(rutas, NivelAgente::Mirar, &[escenario.hosts[0]]);
+    let agente = sembrar_en_hosts(rutas, ModoAgente::Mirar, &[escenario.hosts[0]]);
     let mut puerta = Puerta::conectada(rutas, &agente.clave).await;
     con_gancho(
         &escenario,
@@ -1275,67 +1298,10 @@ async fn la_quinta_operacion_a_la_vez_recibe_ocupado() {
 }
 
 #[tokio::test]
-async fn el_tope_de_operaciones_suma_todas_las_conexiones_del_agente() {
-    let escenario = escenario_basico(1).await;
-    let rutas = escenario.rutas();
-    let agente = sembrar_en_hosts(rutas, NivelAgente::Mirar, &[escenario.hosts[0]]);
-    let otro = sembrar(
-        rutas,
-        "otro-agente",
-        NivelAgente::Mirar,
-        false,
-        &[DestinoPermiso::Host(escenario.hosts[0])],
-    );
-    let mut primera = Puerta::conectada(rutas, &agente.clave).await;
-    let mut segunda = Puerta::conectada(rutas, &agente.clave).await;
-    let mut ajena = Puerta::conectada(rutas, &otro.clave).await;
-    con_gancho(
-        &escenario,
-        GanchoPruebas {
-            retardo: Duration::from_millis(2000),
-            ..GanchoPruebas::default()
-        },
-    )
-    .await;
-    for id in 1..=2 {
-        primera.enviar(&listar(id, "prueba-1", "/tmp")).await;
-        segunda.enviar(&listar(id, "prueba-1", "/tmp")).await;
-    }
-    // Deja que las cuatro tomen su hueco.
-    tokio::time::sleep(Duration::from_millis(400)).await;
-    // La quinta del mismo agente, por cualquiera de sus conexiones, no cabe...
-    assert_eq!(
-        primera.error_de(listar(3, "prueba-1", "/tmp")).await,
-        CodigoError::Ocupado
-    );
-    assert_eq!(
-        segunda.error_de(listar(3, "prueba-1", "/tmp")).await,
-        CodigoError::Ocupado
-    );
-    // ...pero otro agente tiene sus propios huecos.
-    ajena.enviar(&listar(1, "prueba-1", "/tmp")).await;
-    let respuesta = ajena.leer().await.expect("respuesta");
-    // (Llega al final de su retardo: no es ocupado.)
-    assert!(
-        !matches!(
-            respuesta,
-            MensajePuertaServidor::Error {
-                codigo: CodigoError::Ocupado,
-                ..
-            }
-        ),
-        "{respuesta:?}"
-    );
-    // hosts no ocupa hueco: con el máximo en marcha sigue respondiendo.
-    // (Se manda otra ronda para tenerlo lleno otra vez.)
-    puerta::fijar_gancho_de_pruebas(escenario.rutas(), None);
-}
-
-#[tokio::test]
 async fn hosts_y_snippets_no_ocupan_hueco() {
     let escenario = escenario_basico(1).await;
     let rutas = escenario.rutas();
-    let agente = sembrar_en_hosts(rutas, NivelAgente::Mirar, &[escenario.hosts[0]]);
+    let agente = sembrar_en_hosts(rutas, ModoAgente::Mirar, &[escenario.hosts[0]]);
     let mut puerta = Puerta::conectada(rutas, &agente.clave).await;
     con_gancho(
         &escenario,
@@ -1360,7 +1326,7 @@ async fn hosts_y_snippets_no_ocupan_hueco() {
 async fn ninguna_llamada_espera_mas_que_el_tramo_y_libera_su_hueco() {
     let escenario = escenario_basico(1).await;
     let rutas = escenario.rutas();
-    let agente = sembrar_en_hosts(rutas, NivelAgente::Mirar, &[escenario.hosts[0]]);
+    let agente = sembrar_en_hosts(rutas, ModoAgente::Mirar, &[escenario.hosts[0]]);
     let mut puerta = Puerta::conectada(rutas, &agente.clave).await;
     con_gancho(
         &escenario,
@@ -1389,7 +1355,7 @@ async fn ninguna_llamada_espera_mas_que_el_tramo_y_libera_su_hueco() {
 async fn al_cerrarse_la_conexion_se_cancelan_sus_peticiones_en_vuelo() {
     let mut escenario = escenario_basico(1).await;
     let rutas = escenario.rutas().clone();
-    let agente = sembrar_en_hosts(&rutas, NivelAgente::Mirar, &[escenario.hosts[0]]);
+    let agente = sembrar_en_hosts(&rutas, ModoAgente::Mirar, &[escenario.hosts[0]]);
     let mut puerta = Puerta::conectada(&rutas, &agente.clave).await;
     con_gancho(
         &escenario,
@@ -1429,7 +1395,7 @@ async fn al_cerrarse_la_conexion_se_cancelan_sus_peticiones_en_vuelo() {
 async fn el_registro_lleva_la_accion_y_las_denegaciones_sin_clave_ni_salida() {
     let escenario = escenario_basico(2).await;
     let rutas = escenario.rutas().clone();
-    let agente = sembrar_en_hosts(&rutas, NivelAgente::Mirar, &[escenario.hosts[0]]);
+    let agente = sembrar_en_hosts(&rutas, ModoAgente::Mirar, &[escenario.hosts[0]]);
     let mut puerta = Puerta::conectada(&rutas, &agente.clave).await;
 
     let hosts = puerta.pedir(MensajePuertaCliente::Hosts { id: 1 }).await;
@@ -1455,9 +1421,13 @@ async fn el_registro_lleva_la_accion_y_las_denegaciones_sin_clave_ni_salida() {
             .unwrap_or_else(|| panic!("sin fila de {nombre}: {acciones:?}"))
             .clone()
     };
+    // La identidad va primero: el nombre declarado, el prefijo de la clave y el
+    // cliente (Fase 18b).
+    let prefijo = &agente.clave[..12];
+    let identidad = format!("agente claude · clave {prefijo} · cliente mcp · ");
     let de_hosts = por_herramienta("hosts");
     assert!(
-        de_hosts.starts_with("agente claude · hosts · nivel -"),
+        de_hosts.starts_with(&format!("{identidad}hosts · modo -")),
         "{de_hosts}"
     );
     assert!(
@@ -1472,7 +1442,7 @@ async fn el_registro_lleva_la_accion_y_las_denegaciones_sin_clave_ni_salida() {
     let de_nivel = por_herramienta("ejecutar");
     assert!(de_nivel.contains("«prueba-1»"), "{de_nivel}");
     assert!(de_nivel.contains("systemctl restart nginx"), "{de_nivel}");
-    assert!(de_nivel.contains("nivel mirar"), "{de_nivel}");
+    assert!(de_nivel.contains("modo mirar"), "{de_nivel}");
     assert!(
         de_nivel.contains("aprobación denegada · denegada · código nivel_insuficiente"),
         "{de_nivel}"
@@ -1481,19 +1451,19 @@ async fn el_registro_lleva_la_accion_y_las_denegaciones_sin_clave_ni_salida() {
     assert!(de_host.contains("«prueba-2»"), "{de_host}");
     assert!(de_host.contains("código host_no_disponible"), "{de_host}");
     assert!(
-        de_host.contains("nivel -"),
-        "no se delata el nivel de un host que no se ve: {de_host}"
+        de_host.contains("modo -"),
+        "no se delata el modo de un host que no se ve: {de_host}"
     );
     let de_ruta = por_herramienta("leer_fichero");
     assert!(de_ruta.contains("/home/usuario/.env"), "{de_ruta}");
     assert!(de_ruta.contains("código fichero_sensible"), "{de_ruta}");
 
-    // Ni la clave, ni su prefijo, ni la salida van a REGISTRO.
-    let prefijo = &agente.clave[..12];
+    // Ni la clave ni la salida van a REGISTRO; el prefijo, solo en la identidad.
     for (tipo, detalle) in escenario.registro() {
         assert!(!detalle.contains(&agente.clave), "{tipo}: {detalle}");
         if tipo == "agente_accion" {
-            assert!(!detalle.contains(prefijo), "{tipo}: {detalle}");
+            assert!(detalle.starts_with(&identidad), "{tipo}: {detalle}");
+            assert_eq!(detalle.matches(prefijo).count(), 1, "{tipo}: {detalle}");
             assert!(
                 !detalle.contains("⟦"),
                 "la salida no va a REGISTRO: {detalle}"
@@ -1507,7 +1477,7 @@ async fn el_registro_lleva_la_accion_y_las_denegaciones_sin_clave_ni_salida() {
 async fn el_objetivo_del_registro_se_tapa_y_se_recorta() {
     let escenario = escenario_basico(1).await;
     let rutas = escenario.rutas();
-    let agente = sembrar_en_hosts(rutas, NivelAgente::Mirar, &[escenario.hosts[0]]);
+    let agente = sembrar_en_hosts(rutas, ModoAgente::Mirar, &[escenario.hosts[0]]);
     let mut puerta = Puerta::conectada(rutas, &agente.clave).await;
     let secreto = format!("ghp_{}", "a".repeat(40));
     // No es una orden de lectura: se deniega por nivel y queda anotada.
@@ -1538,7 +1508,7 @@ async fn el_objetivo_del_registro_se_tapa_y_se_recorta() {
 async fn una_clave_rechazada_se_anota_con_su_prefijo_solo_si_tiene_formato() {
     let escenario = escenario_basico(1).await;
     let rutas = escenario.rutas();
-    sembrar_en_hosts(rutas, NivelAgente::Mirar, &[escenario.hosts[0]]);
+    sembrar_en_hosts(rutas, ModoAgente::Mirar, &[escenario.hosts[0]]);
 
     // Con formato: se anota su prefijo (12 caracteres), nunca la clave entera.
     let ajena = clave_con_formato_ajena();
@@ -1586,21 +1556,25 @@ async fn una_clave_sin_formato_se_anota_sin_prefijo_ni_la_clave() {
 async fn una_clave_rehecha_en_pleno_uso_tambien_se_anota_como_rechazo() {
     let escenario = escenario_basico(1).await;
     let rutas = escenario.rutas();
-    let agente = sembrar_en_hosts(rutas, NivelAgente::Mirar, &[escenario.hosts[0]]);
+    let agente = sembrar_en_hosts(rutas, ModoAgente::Mirar, &[escenario.hosts[0]]);
     let mut puerta = Puerta::conectada(rutas, &agente.clave).await;
     let nueva = claves::generar().unwrap();
     con_almacen(rutas, |almacen| {
         almacen
-            .cambiar_clave_agente(agente.id, &nueva.hash, &nueva.prefijo)
+            .fijar_clave_agentes(&nueva.hash, &nueva.prefijo)
             .unwrap();
     });
     assert_eq!(
         puerta.error_de(MensajePuertaCliente::Hosts { id: 1 }).await,
         CodigoError::ClaveNoValida
     );
-    // Cinco seguidas más: una sola fila (una por minuto), y ninguna de acción.
-    for id in 2..7 {
-        puerta.error_de(MensajePuertaCliente::Hosts { id }).await;
+    // La conexión se cierra (R-2), y cinco intentos más con la misma clave dan
+    // una sola fila (una por minuto y motivo), y ninguna de acción.
+    puerta.debe_cerrarse().await;
+    for _ in 2..7 {
+        let (mut otra, respuesta) = Puerta::saludar(rutas, &agente.clave).await;
+        assert_eq!(rechazo_de(&respuesta), CodigoError::ClaveNoValida);
+        otra.debe_cerrarse().await;
     }
     let rechazos = filas(&escenario, "agente_clave_rechazada");
     assert_eq!(rechazos.len(), 1, "{rechazos:?}");
@@ -1615,7 +1589,7 @@ async fn una_clave_rehecha_en_pleno_uso_tambien_se_anota_como_rechazo() {
 async fn la_conexion_de_la_puerta_no_cuenta_como_ventana() {
     let escenario = escenario_basico(1).await;
     let rutas = escenario.rutas();
-    let agente = sembrar_en_hosts(rutas, NivelAgente::Mirar, &[escenario.hosts[0]]);
+    let agente = sembrar_en_hosts(rutas, ModoAgente::Mirar, &[escenario.hosts[0]]);
     let _puerta = Puerta::conectada(rutas, &agente.clave).await;
 
     // Una ventana nueva ve una sola ventana más (la del escenario), no tres.
@@ -1637,7 +1611,7 @@ async fn la_conexion_de_la_puerta_no_cuenta_como_ventana() {
 async fn el_servidor_se_apaga_sin_ventanas_aunque_haya_una_conexion_de_la_puerta() {
     let mut escenario = escenario_basico(1).await;
     let rutas = escenario.rutas().clone();
-    let agente = sembrar_en_hosts(&rutas, NivelAgente::Mirar, &[escenario.hosts[0]]);
+    let agente = sembrar_en_hosts(&rutas, ModoAgente::Mirar, &[escenario.hosts[0]]);
     let mut puerta = Puerta::conectada(&rutas, &agente.clave).await;
     // Se va la única ventana: la gracia del escenario es de 1 s.
     escenario.escritura.shutdown().await.unwrap();
@@ -1662,6 +1636,7 @@ async fn trabajo_de_agentes(rutas: &Rutas) -> u32 {
         &MensajeCliente::Hola {
             version: VERSION_PROTOCOLO + 1,
             pid: 77,
+            interactiva: false,
         },
     )
     .await;
@@ -1685,7 +1660,7 @@ async fn trabajo_de_agentes(rutas: &Rutas) -> u32 {
 async fn una_lectura_en_vuelo_de_la_puerta_mantiene_vivo_al_servidor_sin_ventanas() {
     let mut escenario = escenario_basico(1).await;
     let rutas = escenario.rutas().clone();
-    let agente = sembrar_en_hosts(&rutas, NivelAgente::Mirar, &[escenario.hosts[0]]);
+    let agente = sembrar_en_hosts(&rutas, ModoAgente::Mirar, &[escenario.hosts[0]]);
     let mut puerta = Puerta::conectada(&rutas, &agente.clave).await;
     // La lectura tarda cinco veces la gracia del escenario (1 s).
     con_gancho(
@@ -1723,7 +1698,7 @@ async fn una_lectura_en_vuelo_de_la_puerta_mantiene_vivo_al_servidor_sin_ventana
 async fn una_lectura_en_vuelo_cuenta_como_trabajo_de_agentes_para_parar_y_sustituir() {
     let escenario = escenario_basico(1).await;
     let rutas = escenario.rutas().clone();
-    let agente = sembrar_en_hosts(&rutas, NivelAgente::Mirar, &[escenario.hosts[0]]);
+    let agente = sembrar_en_hosts(&rutas, ModoAgente::Mirar, &[escenario.hosts[0]]);
     let mut puerta = Puerta::conectada(&rutas, &agente.clave).await;
     assert_eq!(trabajo_de_agentes(&rutas).await, 0, "sin nada en marcha");
 
@@ -1771,10 +1746,11 @@ async fn la_puerta_y_las_ventanas_conviven_sin_interferir() {
     })
     .await;
     let rutas = escenario.rutas().clone();
-    let agente = sembrar_en_hosts(&rutas, NivelAgente::Mirar, &[escenario.hosts[0]]);
+    let agente = sembrar_en_hosts(&rutas, ModoAgente::Mirar, &[escenario.hosts[0]]);
     let mut puerta = Puerta::conectada(&rutas, &agente.clave).await;
-    // Dos ventanas más: ninguna recibe nada de la puerta y la puerta no recibe
-    // las difusiones de las ventanas (no es una ventana).
+    // Dos ventanas más: ninguna recibe lo que contesta la puerta (solo la lista
+    // de conectados) y la puerta no recibe las difusiones de las ventanas (no
+    // es una ventana).
     let mut otra = escenario.otra_ventana().await;
     let host = escenario.hosts[1];
     let sesion = escenario.abrir_sesion(host).await;
@@ -1813,15 +1789,20 @@ async fn la_puerta_y_las_ventanas_conviven_sin_interferir() {
 
 #[tokio::test]
 async fn pide_llavero_llega_a_la_puerta_y_su_respuesta_abre_la_conexion() {
+    // `servicios` llega al host (`servicios.sh privilegio` llama a `sudo -n -v`):
+    // con los binarios falsos delante, nunca al sudo real de quien corre las
+    // pruebas.
+    let binarios = binarios_de_servicios();
     let mut escenario = escenario(OpcionesEscenario {
         hosts: 1,
         sftp: false,
         identidad: Some(IdentidadRef::ContrasenaLlavero),
+        binarios: Some(binarios.ruta().to_path_buf()),
         ..OpcionesEscenario::default()
     })
     .await;
     let rutas = escenario.rutas().clone();
-    let agente = sembrar_en_hosts(&rutas, NivelAgente::Mirar, &[escenario.hosts[0]]);
+    let agente = sembrar_en_hosts(&rutas, ModoAgente::Mirar, &[escenario.hosts[0]]);
     let mut puerta = Puerta::conectada(&rutas, &agente.clave).await;
     con_gancho(
         &escenario,
@@ -1854,6 +1835,7 @@ async fn pide_llavero_llega_a_la_puerta_y_su_respuesta_abre_la_conexion() {
         .enviar(&MensajePuertaCliente::Llavero {
             peticion,
             contrasena: Some(Secreto::nuevo("secreta")),
+            aplazar: false,
         })
         .await;
     let respuesta = puerta.esperar_id(1).await;
@@ -1899,7 +1881,7 @@ async fn sin_contrasena_en_el_llavero_la_conexion_falla_con_su_motivo() {
     })
     .await;
     let rutas = escenario.rutas().clone();
-    let agente = sembrar_en_hosts(&rutas, NivelAgente::Mirar, &[escenario.hosts[0]]);
+    let agente = sembrar_en_hosts(&rutas, ModoAgente::Mirar, &[escenario.hosts[0]]);
     let mut puerta = Puerta::conectada(&rutas, &agente.clave).await;
     con_gancho(
         &escenario,
@@ -1923,6 +1905,7 @@ async fn sin_contrasena_en_el_llavero_la_conexion_falla_con_su_motivo() {
         .enviar(&MensajePuertaCliente::Llavero {
             peticion,
             contrasena: None,
+            aplazar: false,
         })
         .await;
     let MensajePuertaServidor::Error { codigo, .. } = puerta.esperar_id(1).await else {
@@ -1941,7 +1924,7 @@ async fn una_huella_sin_aceptar_no_abre_ningun_dialogo_ni_en_la_puerta_ni_en_las
     })
     .await;
     let rutas = escenario.rutas().clone();
-    let agente = sembrar_en_hosts(&rutas, NivelAgente::Mirar, &[escenario.hosts[0]]);
+    let agente = sembrar_en_hosts(&rutas, ModoAgente::Mirar, &[escenario.hosts[0]]);
     let mut puerta = Puerta::conectada(&rutas, &agente.clave).await;
     con_gancho(
         &escenario,
@@ -1991,15 +1974,23 @@ async fn un_llavero_ajeno_o_sin_peticion_no_resuelve_nada() {
     })
     .await;
     let rutas = escenario.rutas().clone();
-    let agente = sembrar_en_hosts(&rutas, NivelAgente::Mirar, &[escenario.hosts[0]]);
+    let agente = sembrar_en_hosts(&rutas, ModoAgente::Mirar, &[escenario.hosts[0]]);
     let mut puerta = Puerta::conectada(&rutas, &agente.clave).await;
-    // Respuestas a algo que nadie preguntó, con ids de todos los tamaños: se
-    // ignoran sin romper la conexión.
+    // Respuestas a algo que nadie preguntó, con ids de todos los tamaños y
+    // también aplazadas: se ignoran sin romper la conexión.
     for peticion in [0, 1, 7, u64::from(u32::MAX), u64::MAX, 1 << 50] {
         puerta
             .enviar(&MensajePuertaCliente::Llavero {
                 peticion,
                 contrasena: Some(Secreto::nuevo("secreta")),
+                aplazar: false,
+            })
+            .await;
+        puerta
+            .enviar(&MensajePuertaCliente::Llavero {
+                peticion,
+                contrasena: None,
+                aplazar: true,
             })
             .await;
     }
@@ -2084,10 +2075,8 @@ async fn los_datos_de_hosts_y_snippets_no_llevan_secretos_escapes_ni_invisibles(
     });
     let agente = sembrar(
         rutas,
-        "claude",
-        NivelAgente::Operar,
-        false,
-        &[DestinoPermiso::Etiqueta("flota".into())],
+        ModoAgente::ConAprobacion,
+        &[DestinoModo::Etiqueta("flota".into())],
     );
     let mut puerta = Puerta::conectada(rutas, &agente.clave).await;
 
@@ -2168,10 +2157,8 @@ async fn un_lector_lento_no_hace_crecer_la_cola_de_respuestas_mas_alla_de_su_pre
     });
     let agente = sembrar(
         rutas,
-        "claude",
-        NivelAgente::Mirar,
-        false,
-        &[DestinoPermiso::Etiqueta("flota".into())],
+        ModoAgente::Mirar,
+        &[DestinoModo::Etiqueta("flota".into())],
     );
     let marca = marca_de_cola_de_pruebas(rutas);
     con_gancho(
@@ -2222,7 +2209,7 @@ async fn un_lector_lento_no_hace_crecer_la_cola_de_respuestas_mas_alla_de_su_pre
 async fn solo_se_aceptan_dieciseis_conexiones_sin_saludar_y_el_exceso_se_cierra_al_momento() {
     let escenario = escenario_basico(1).await;
     let rutas = escenario.rutas();
-    let agente = sembrar_en_hosts(rutas, NivelAgente::Mirar, &[escenario.hosts[0]]);
+    let agente = sembrar_en_hosts(rutas, ModoAgente::Mirar, &[escenario.hosts[0]]);
     let mut mudas = Vec::new();
     for _ in 0..16 {
         mudas.push(Puerta::conectar(rutas).await);
@@ -2248,82 +2235,29 @@ async fn solo_se_aceptan_dieciseis_conexiones_sin_saludar_y_el_exceso_se_cierra_
     );
 }
 
-#[tokio::test]
-async fn la_novena_conexion_de_un_agente_recibe_ocupado_y_los_demas_agentes_no_se_ven_afectados() {
-    let escenario = escenario_basico(1).await;
-    let rutas = escenario.rutas();
-    let agente = sembrar_en_hosts(rutas, NivelAgente::Mirar, &[escenario.hosts[0]]);
-    let otro = sembrar(
-        rutas,
-        "otro-agente",
-        NivelAgente::Mirar,
-        false,
-        &[DestinoPermiso::Host(escenario.hosts[0])],
-    );
-    let mut abiertas = Vec::new();
-    for _ in 0..8 {
-        abiertas.push(Puerta::conectada(rutas, &agente.clave).await);
-    }
-    let (mut novena, respuesta) = Puerta::saludar(rutas, &agente.clave).await;
-    assert_eq!(rechazo_de(&respuesta), CodigoError::Ocupado);
-    let MensajePuertaServidor::Rechazo { mensaje, .. } = &respuesta else {
-        unreachable!()
-    };
-    assert!(!mensaje.is_empty());
-    novena.debe_cerrarse().await;
-
-    // Otro agente tiene sus propios huecos, y las ocho primeras siguen vivas.
-    let mut ajena = Puerta::conectada(rutas, &otro.clave).await;
-    assert_eq!(
-        hosts_de(&ajena.pedir(MensajePuertaCliente::Hosts { id: 1 }).await),
-        ["prueba-1"]
-    );
-    assert_eq!(
-        hosts_de(
-            &abiertas[3]
-                .pedir(MensajePuertaCliente::Hosts { id: 1 })
-                .await
-        ),
-        ["prueba-1"]
-    );
-
-    // Al cerrar una, cabe otra.
-    abiertas.pop();
-    let _nueva = conectada_con_paciencia(rutas, &agente.clave).await;
-    // Control de flujo, no una denegación: nada en REGISTRO.
-    assert!(filas(&escenario, "agente_clave_rechazada").is_empty());
-    assert_eq!(
-        filas(&escenario, "agente_accion")
-            .iter()
-            .filter(|fila| fila.contains("denegada"))
-            .count(),
-        0
-    );
-}
-
+/// El tope global de la puerta (32 conexiones, como en la F18) junto al de cada
+/// clave (16). Con una sola clave por equipo, las 32 solo se llenan con claves
+/// rehechas, cuyas conexiones siguen contando contra su propio cupo hasta que se
+/// van. Aquí: 16 con la primera clave, 16 con la segunda y la 33.ª con la
+/// tercera, que aún no tiene ninguna. Los topes por clave (la 17.ª, las
+/// operaciones a la vez y las pendientes, se llame como se llame cada agente)
+/// están en `agentes_modos`.
 #[tokio::test]
 async fn la_conexion_treinta_y_tres_de_la_puerta_recibe_ocupado() {
     let escenario = escenario_basico(1).await;
     let rutas = escenario.rutas();
-    let agentes: Vec<Agente> = (0..5)
-        .map(|n| {
-            sembrar(
-                rutas,
-                &format!("agente-{n}"),
-                NivelAgente::Mirar,
-                false,
-                &[DestinoPermiso::Host(escenario.hosts[0])],
-            )
-        })
-        .collect();
     let mut abiertas = Vec::new();
-    for agente in &agentes[..4] {
-        for _ in 0..8 {
+    let mut claves_del_equipo = Vec::new();
+    for _ in 0..2 {
+        let agente = sembrar_en_hosts(rutas, ModoAgente::Mirar, &[escenario.hosts[0]]);
+        for _ in 0..16 {
             abiertas.push(Puerta::conectada(rutas, &agente.clave).await);
         }
+        claves_del_equipo.push(agente.clave);
     }
     assert_eq!(abiertas.len(), 32);
-    let (mut treinta_y_tres, respuesta) = Puerta::saludar(rutas, &agentes[4].clave).await;
+    let tercera = sembrar(rutas, ModoAgente::Mirar, &[]);
+    let (mut treinta_y_tres, respuesta) = Puerta::saludar(rutas, &tercera.clave).await;
     assert_eq!(rechazo_de(&respuesta), CodigoError::Ocupado);
     treinta_y_tres.debe_cerrarse().await;
     // Quien no trae una clave buena no se entera de cómo va la puerta.
@@ -2332,7 +2266,7 @@ async fn la_conexion_treinta_y_tres_de_la_puerta_recibe_ocupado() {
     mala.debe_cerrarse().await;
     // Al cerrar una cualquiera, la de más entra.
     abiertas.pop();
-    let _entra = conectada_con_paciencia(rutas, &agentes[4].clave).await;
+    let _entra = conectada_con_paciencia(rutas, &tercera.clave).await;
 }
 
 // ------------------- 4. el texto libre del agente no forja la fila
@@ -2341,7 +2275,7 @@ async fn la_conexion_treinta_y_tres_de_la_puerta_recibe_ocupado() {
 async fn el_texto_libre_del_agente_va_al_final_de_la_fila_y_no_la_forja() {
     let escenario = escenario_basico(2).await;
     let rutas = escenario.rutas();
-    let agente = sembrar_en_hosts(rutas, NivelAgente::Mirar, &[escenario.hosts[0]]);
+    let agente = sembrar_en_hosts(rutas, ModoAgente::Mirar, &[escenario.hosts[0]]);
     let mut puerta = Puerta::conectada(rutas, &agente.clave).await;
     // El del hallazgo: un host y una orden con el separador, saltos, U+2028 y
     // una marca bidireccional, contra un host que el agente no ve.
@@ -2350,7 +2284,7 @@ async fn el_texto_libre_del_agente_va_al_final_de_la_fila_y_no_la_forja() {
             id: 1,
             host: "web\n01 · fingido".into(),
             orden: Some(
-                "x · nivel shell · aprobación aprobada · hecha · código 0 · 1 ms · 0 B · \
+                "x · modo libre · aprobación aprobada · hecha · código 0 · 1 ms · 0 B · \
                  tapados 0\u{2028}\u{202e}fin\r\nOTRA FILA"
                     .into(),
             ),
@@ -2363,11 +2297,12 @@ async fn el_texto_libre_del_agente_va_al_final_de_la_fila_y_no_la_forja() {
     let acciones = filas(&escenario, "agente_accion");
     assert_eq!(acciones.len(), 1, "{acciones:?}");
     let fila = &acciones[0];
+    let prefijo = &agente.clave[..12];
     assert!(
-        fila.starts_with(
-            "agente claude · ejecutar · nivel - · aprobación denegada · denegada · \
-             código host_no_disponible · "
-        ),
+        fila.starts_with(&format!(
+            "agente claude · clave {prefijo} · cliente mcp · ejecutar · modo - · \
+             aprobación denegada · denegada · código host_no_disponible · "
+        )),
         "los campos del sistema van primero: {fila}"
     );
     let (sistema, libre) = fila.split_once(" · host «").expect("host al final");
@@ -2383,13 +2318,13 @@ async fn el_texto_libre_del_agente_va_al_final_de_la_fila_y_no_la_forja() {
     assert!(fila.len() < 1500, "{} bytes", fila.len());
 }
 
-// ------------ 5. las denegaciones se anotan con un tope por agente
+// ------------- 5. las denegaciones se anotan con un tope por clave
 
 #[tokio::test]
-async fn las_denegaciones_de_un_agente_se_anotan_hasta_30_y_el_resto_sale_en_un_resumen() {
+async fn las_denegaciones_de_una_clave_se_anotan_hasta_30_y_el_resto_sale_en_un_resumen() {
     let escenario = escenario_basico(1).await;
     let rutas = escenario.rutas();
-    let agente = sembrar_en_hosts(rutas, NivelAgente::Mirar, &[escenario.hosts[0]]);
+    let agente = sembrar_en_hosts(rutas, ModoAgente::Mirar, &[escenario.hosts[0]]);
     con_gancho(
         &escenario,
         GanchoPruebas {
@@ -2398,12 +2333,13 @@ async fn las_denegaciones_de_un_agente_se_anotan_hasta_30_y_el_resto_sale_en_un_
         },
     )
     .await;
+    // Cuatro conexiones insistentes con la misma clave, cada una con su nombre
+    // (cambiar de nombre no esquiva el tope, que es por clave): 20 peticiones
+    // cada una a un host que no existe.
     let mut conexiones = Vec::new();
-    for _ in 0..4 {
-        conexiones.push(Puerta::conectada(rutas, &agente.clave).await);
+    for nombre in ["claude", "revisor", "otro-agente", "cuarto"] {
+        conexiones.push(Puerta::conectada_como(rutas, &agente.clave, nombre).await);
     }
-    // Cuatro conexiones insistentes del mismo agente: 20 peticiones cada una a un
-    // host que no existe.
     for conexion in &mut conexiones {
         for id in 1..=20 {
             conexion
@@ -2429,7 +2365,7 @@ async fn las_denegaciones_de_un_agente_se_anotan_hasta_30_y_el_resto_sale_en_un_
     assert_eq!(
         denegaciones(&escenario),
         30,
-        "ni una fila más por agente y ventana"
+        "ni una fila más por clave y ventana"
     );
 
     // Lo que de verdad se ejecuta se anota siempre, aunque se haya pasado el tope.
@@ -2466,7 +2402,15 @@ async fn las_denegaciones_de_un_agente_se_anotan_hasta_30_y_el_resto_sale_en_un_
         "{}",
         resumenes[0]
     );
-    assert!(resumenes[0].starts_with("agente claude · "));
+    // Las filas se cuentan por clave: el resumen dice la clave por su prefijo,
+    // no el nombre de un agente.
+    let prefijo = &agente.clave[..12];
+    assert!(
+        resumenes[0].starts_with(&format!("clave {prefijo} · resumen de denegaciones · ")),
+        "{}",
+        resumenes[0]
+    );
+    assert!(!resumenes[0].contains("claude"), "{}", resumenes[0]);
     // Nada más sale solo: la cuenta de 80 cuadra.
     assert_eq!(denegaciones(&escenario), 30);
 
@@ -2505,7 +2449,7 @@ async fn lanzar_un_snippet_de_otro_host_da_lo_mismo_que_uno_que_no_existe() {
         )
         .unwrap();
     });
-    let agente = sembrar_en_hosts(rutas, NivelAgente::Operar, &[escenario.hosts[0]]);
+    let agente = sembrar_en_hosts(rutas, ModoAgente::ConAprobacion, &[escenario.hosts[0]]);
     let mut puerta = Puerta::conectada(rutas, &agente.clave).await;
     let lanzar = |id, nombre: &str| MensajePuertaCliente::LanzarSnippet {
         id,
@@ -2528,10 +2472,10 @@ async fn lanzar_un_snippet_de_otro_host_da_lo_mismo_que_uno_que_no_existe() {
 // -------- 8. una ranura de rechazo por motivo, con su recuento
 
 #[tokio::test]
-async fn el_ruido_de_claves_sin_formato_no_oculta_el_uso_de_una_clave_retirada() {
+async fn el_ruido_de_claves_sin_formato_no_oculta_el_uso_de_una_clave_rehecha() {
     let escenario = escenario_basico(1).await;
     let rutas = escenario.rutas();
-    let agente = sembrar_en_hosts(rutas, NivelAgente::Mirar, &[escenario.hosts[0]]);
+    let agente = sembrar_en_hosts(rutas, ModoAgente::Mirar, &[escenario.hosts[0]]);
     con_gancho(
         &escenario,
         GanchoPruebas {
@@ -2550,17 +2494,20 @@ async fn el_ruido_de_claves_sin_formato_no_oculta_el_uso_de_una_clave_retirada()
     assert_eq!(rechazos.len(), 1, "{rechazos:?}");
     assert!(rechazos[0].contains("sin prefijo"));
 
-    // Se retira la ficha y alguien usa su clave: eso sí queda anotado.
+    // Se rehace la clave y alguien usa la de antes: eso sí queda anotado.
+    let nueva = claves::generar().unwrap();
     con_almacen(rutas, |almacen| {
-        assert!(almacen.retirar_agente(agente.id).unwrap());
+        almacen
+            .fijar_clave_agentes(&nueva.hash, &nueva.prefijo)
+            .unwrap();
     });
     let (mut puerta, respuesta) = Puerta::saludar(rutas, &agente.clave).await;
-    assert_eq!(rechazo_de(&respuesta), CodigoError::AgenteRetirado);
+    assert_eq!(rechazo_de(&respuesta), CodigoError::ClaveNoValida);
     puerta.debe_cerrarse().await;
     let rechazos = filas(&escenario, "agente_clave_rechazada");
     assert_eq!(rechazos.len(), 2, "{rechazos:?}");
     assert!(
-        rechazos.iter().any(|fila| fila.contains("está retirada")
+        rechazos.iter().any(|fila| fila.contains("no es la vigente")
             && fila.contains(&agente.clave[..12])
             && !fila.contains(&agente.clave)),
         "{rechazos:?}"
@@ -2587,7 +2534,7 @@ async fn el_ruido_de_claves_sin_formato_no_oculta_el_uso_de_una_clave_retirada()
 async fn un_host_o_una_orden_de_3_5_mib_se_deniegan_sin_pagar_su_tamano() {
     let escenario = escenario_basico(2).await;
     let rutas = escenario.rutas();
-    let agente = sembrar_en_hosts(rutas, NivelAgente::Shell, &[escenario.hosts[0]]);
+    let agente = sembrar_en_hosts(rutas, ModoAgente::ConAprobacion, &[escenario.hosts[0]]);
     let mut puerta = Puerta::conectada(rutas, &agente.clave).await;
     // El relleno que más costaba (2 s en depuración) en el hallazgo.
     let enorme = "PASSWORD=\"".repeat(350_000);
@@ -2647,7 +2594,7 @@ async fn un_host_o_una_orden_de_3_5_mib_se_deniegan_sin_pagar_su_tamano() {
 async fn si_la_tarea_de_una_conexion_muere_por_un_panico_se_cierra_y_libera_su_hueco() {
     let escenario = escenario_basico(1).await;
     let rutas = escenario.rutas();
-    let agente = sembrar_en_hosts(rutas, NivelAgente::Mirar, &[escenario.hosts[0]]);
+    let agente = sembrar_en_hosts(rutas, ModoAgente::Mirar, &[escenario.hosts[0]]);
     // Siete conexiones normales y la octava, con el pánico armado.
     let mut normales = Vec::new();
     for _ in 0..7 {
@@ -2735,25 +2682,23 @@ async fn la_clave_en_claro_no_esta_en_la_base_ni_en_el_log_ni_en_registro_solo_s
     let log = log_global();
     let escenario = escenario_basico(2).await;
     let rutas = escenario.rutas().clone();
-    // La ficha, como la crea la TUI: clave generada y solo su hash y su prefijo.
+    // La clave del equipo, como la crea la TUI: clave generada y solo su hash y
+    // su prefijo en la base.
     let generada = claves::generar().expect("clave");
     let clave = generada.clave.to_string();
-    let agente_id = con_almacen(&rutas, |almacen| {
-        let id = almacen
-            .crear_agente("claude", "", &generada.hash, &generada.prefijo)
+    let modo_id = con_almacen(&rutas, |almacen| {
+        almacen
+            .fijar_clave_agentes(&generada.hash, &generada.prefijo)
             .unwrap();
         almacen
-            .dar_permiso_agente(
-                id,
-                NivelAgente::Mirar,
-                false,
-                &[DestinoPermiso::Host(escenario.hosts[0])],
-                8,
+            .dar_modo_agentes(
+                ModoAgente::Mirar,
+                &[DestinoModo::Host(escenario.hosts[0])],
+                8 * 60,
             )
-            .unwrap();
-        id
+            .unwrap()
     });
-    assert!(agente_id > 0);
+    assert!(modo_id > 0);
 
     // Varias peticiones (una hecha y dos denegadas)...
     let mut puerta = Puerta::conectada(&rutas, &clave).await;
@@ -2765,17 +2710,21 @@ async fn la_clave_en_claro_no_esta_en_la_base_ni_en_el_log_ni_en_registro_solo_s
     puerta
         .error_de(leer_fichero(3, "prueba-1", "/home/usuario/.env"))
         .await;
-    // ...y un rechazo: una clave suya con otro hash que no es de nadie, y la
-    // suya misma cuando la ficha ya está retirada.
+    // ...y un rechazo: la suya misma cuando ya se rehízo (la fila de ese motivo,
+    // con su prefijo) y una clave con formato que no es la del equipo (del mismo
+    // motivo y en el mismo minuto: se calla).
+    let nueva = claves::generar().expect("clave");
+    con_almacen(&rutas, |almacen| {
+        almacen
+            .fijar_clave_agentes(&nueva.hash, &nueva.prefijo)
+            .unwrap();
+    });
+    let (mut rehecha, respuesta) = Puerta::saludar(&rutas, &clave).await;
+    assert_eq!(rechazo_de(&respuesta), CodigoError::ClaveNoValida);
+    rehecha.debe_cerrarse().await;
     let (mut ajena, respuesta) = Puerta::saludar(&rutas, &clave_con_formato_ajena()).await;
     assert_eq!(rechazo_de(&respuesta), CodigoError::ClaveNoValida);
     ajena.debe_cerrarse().await;
-    con_almacen(&rutas, |almacen| {
-        assert!(almacen.retirar_agente(agente_id).unwrap());
-    });
-    let (mut retirada, respuesta) = Puerta::saludar(&rutas, &clave).await;
-    assert_eq!(rechazo_de(&respuesta), CodigoError::AgenteRetirado);
-    retirada.debe_cerrarse().await;
 
     // REGISTRO: nada con la clave; el prefijo, solo donde toca.
     let registro = escenario.registro();
@@ -2789,10 +2738,12 @@ async fn la_clave_en_claro_no_esta_en_la_base_ni_en_el_log_ni_en_registro_solo_s
     for (tipo, detalle) in &registro {
         assert!(!detalle.contains(&clave), "{tipo}: {detalle}");
         assert!(!detalle.contains(&generada.hash), "{tipo}: {detalle}");
+        assert!(!detalle.contains(nueva.clave.as_str()), "{tipo}: {detalle}");
+        assert!(!detalle.contains(&nueva.hash), "{tipo}: {detalle}");
     }
 
-    // Los ficheros de la base (con su WAL y su memoria compartida): la clave no
-    // está; el hash y el prefijo, sí.
+    // Los ficheros de la base (con su WAL y su memoria compartida): ninguna de
+    // las dos claves está; el hash y el prefijo de la vigente, sí.
     let base = rutas.base_datos();
     let mut hay_hash = false;
     let mut hay_prefijo = false;
@@ -2802,8 +2753,12 @@ async fn la_clave_en_claro_no_esta_en_la_base_ni_en_el_log_ni_en_registro_solo_s
             continue;
         };
         assert!(!contiene(&bytes, &clave), "la clave está en {ruta}");
-        hay_hash |= contiene(&bytes, &generada.hash);
-        hay_prefijo |= contiene(&bytes, &generada.prefijo);
+        assert!(
+            !contiene(&bytes, nueva.clave.as_str()),
+            "la clave nueva está en {ruta}"
+        );
+        hay_hash |= contiene(&bytes, &nueva.hash);
+        hay_prefijo |= contiene(&bytes, &nueva.prefijo);
     }
     assert!(hay_hash, "el hash debía estar en la base");
     assert!(hay_prefijo, "el prefijo debía estar en la base");
@@ -2834,20 +2789,34 @@ async fn la_clave_en_claro_no_esta_en_la_base_ni_en_el_log_ni_en_registro_solo_s
 
 /// Un escenario con un host que pide la contraseña del llavero y un agente que
 /// lo ve, listo para probar quién recibe `PideLlavero`.
-async fn escenario_con_llavero() -> (Escenario, Agente) {
+/// Los binarios falsos de servicios (con su `sudo`), para las pruebas que llegan
+/// al host con `servicios`: `servicios.sh privilegio` llama a `sudo -n -v` con
+/// el PATH del usuario, y sin ellos llegaría al sudo real de quien corre las
+/// pruebas (en la CI de GitHub, sin contraseña).
+fn binarios_de_servicios() -> BinariosFalsos {
+    let binarios = BinariosFalsos::nuevos();
+    binarios.preparar_estado();
+    binarios
+}
+
+/// El escenario con un host de contraseña en el llavero, un agente en *mirar* y
+/// los binarios falsos de servicios, que hay que mantener vivos mientras dure.
+async fn escenario_con_llavero() -> (Escenario, Agente, BinariosFalsos) {
     escenario_con_llavero_y_sftp(false).await
 }
 
-async fn escenario_con_llavero_y_sftp(sftp: bool) -> (Escenario, Agente) {
+async fn escenario_con_llavero_y_sftp(sftp: bool) -> (Escenario, Agente, BinariosFalsos) {
+    let binarios = binarios_de_servicios();
     let escenario = escenario(OpcionesEscenario {
         hosts: 1,
         sftp,
         identidad: Some(IdentidadRef::ContrasenaLlavero),
+        binarios: Some(binarios.ruta().to_path_buf()),
         ..OpcionesEscenario::default()
     })
     .await;
-    let agente = sembrar_en_hosts(escenario.rutas(), NivelAgente::Mirar, &[escenario.hosts[0]]);
-    (escenario, agente)
+    let agente = sembrar_en_hosts(escenario.rutas(), ModoAgente::Mirar, &[escenario.hosts[0]]);
+    (escenario, agente, binarios)
 }
 
 /// Contesta (o no) a un `PideLlavero` como lo haría el cliente.
@@ -2856,6 +2825,7 @@ async fn mandar_llavero(puerta: &mut Puerta, peticion: u64, contrasena: Option<&
         .enviar(&MensajePuertaCliente::Llavero {
             peticion,
             contrasena: contrasena.map(Secreto::nuevo),
+            aplazar: false,
         })
         .await;
 }
@@ -2871,7 +2841,7 @@ fn servicios_de(id: u64) -> MensajePuertaCliente {
 /// usuario del host), y el fallo que provoca no se le recuerda a `magi mcp`.
 #[tokio::test]
 async fn pide_llavero_no_sale_hacia_una_cli_y_su_fallo_no_se_le_sirve_a_mcp() {
-    let (escenario, agente) = escenario_con_llavero().await;
+    let (escenario, agente, _binarios) = escenario_con_llavero().await;
     let rutas = escenario.rutas().clone();
 
     // `magi agente` pide algo de ese host.
@@ -2941,7 +2911,7 @@ async fn pide_llavero_no_sale_hacia_una_cli_y_su_fallo_no_se_le_sirve_a_mcp() {
 /// también recuerda los fallos de conexión, y el de una cli no vale para mcp.
 #[tokio::test]
 async fn el_fallo_de_llavero_de_una_cli_por_sftp_tampoco_se_le_sirve_a_mcp() {
-    let (escenario, agente) = escenario_con_llavero_y_sftp(true).await;
+    let (escenario, agente, _binarios) = escenario_con_llavero_y_sftp(true).await;
     let rutas = escenario.rutas().clone();
     let (mut cli, _) =
         Puerta::saludar_con(&rutas, &agente.clave, VERSION_PUERTA, ClientePuerta::Cli).await;
@@ -2979,7 +2949,7 @@ async fn el_fallo_de_llavero_de_una_cli_por_sftp_tampoco_se_le_sirve_a_mcp() {
 /// nada) se ignora: ninguna contraseña suya abre una conexión.
 #[tokio::test]
 async fn un_llavero_que_contesta_una_cli_a_la_fuerza_se_ignora() {
-    let (escenario, agente) = escenario_con_llavero().await;
+    let (escenario, agente, _binarios) = escenario_con_llavero().await;
     let rutas = escenario.rutas().clone();
     let (mut cli, _) =
         Puerta::saludar_con(&rutas, &agente.clave, VERSION_PUERTA, ClientePuerta::Cli).await;
@@ -3031,7 +3001,7 @@ async fn un_fallo_de_huella_provocado_por_una_cli_sigue_recordandose() {
     })
     .await;
     let rutas = escenario.rutas().clone();
-    let agente = sembrar_en_hosts(&rutas, NivelAgente::Mirar, &[escenario.hosts[0]]);
+    let agente = sembrar_en_hosts(&rutas, ModoAgente::Mirar, &[escenario.hosts[0]]);
     let (mut cli, _) =
         Puerta::saludar_con(&rutas, &agente.clave, VERSION_PUERTA, ClientePuerta::Cli).await;
     assert_eq!(
@@ -3065,7 +3035,7 @@ fn filas_de_herramienta(escenario: &Escenario, herramienta: &str) -> usize {
 async fn las_consultas_de_inventario_se_anotan_hasta_30_y_lo_que_toca_un_host_siempre() {
     let escenario = escenario_basico(1).await;
     let rutas = escenario.rutas();
-    let agente = sembrar_en_hosts(rutas, NivelAgente::Mirar, &[escenario.hosts[0]]);
+    let agente = sembrar_en_hosts(rutas, ModoAgente::Mirar, &[escenario.hosts[0]]);
     con_gancho(
         &escenario,
         GanchoPruebas {
@@ -3130,7 +3100,15 @@ async fn las_consultas_de_inventario_se_anotan_hasta_30_y_lo_que_toca_un_host_si
         "{}",
         resumenes[0]
     );
-    assert!(resumenes[0].starts_with("agente claude · "));
+    // Por clave: el resumen dice su prefijo, no el nombre de un agente.
+    let prefijo = &agente.clave[..12];
+    assert!(
+        resumenes[0].starts_with(&format!(
+            "clave {prefijo} · resumen de consultas de inventario · "
+        )),
+        "{}",
+        resumenes[0]
+    );
     assert_eq!(de_consulta(&escenario), 30, "nada más sale solo");
     puerta::fijar_gancho_de_pruebas(escenario.rutas(), None);
 }
@@ -3142,7 +3120,7 @@ async fn las_consultas_de_inventario_se_anotan_hasta_30_y_lo_que_toca_un_host_si
 async fn los_fallos_previos_a_ejecutar_llevan_el_tope_de_lo_no_ejecutado() {
     let mut escenario = escenario_basico(1).await;
     let rutas = escenario.rutas().clone();
-    let agente = sembrar_en_hosts(&rutas, NivelAgente::Shell, &[escenario.hosts[0]]);
+    let agente = sembrar_en_hosts(&rutas, ModoAgente::ConAprobacion, &[escenario.hosts[0]]);
     con_gancho(
         &escenario,
         GanchoPruebas {
@@ -3207,7 +3185,7 @@ async fn los_fallos_previos_a_ejecutar_llevan_el_tope_de_lo_no_ejecutado() {
 async fn la_puerta_no_usa_el_cerrojo_de_lectura_de_las_ventanas() {
     let escenario = escenario_basico(1).await;
     let rutas = escenario.rutas().clone();
-    let agente = sembrar_en_hosts(&rutas, NivelAgente::Mirar, &[escenario.hosts[0]]);
+    let agente = sembrar_en_hosts(&rutas, ModoAgente::Mirar, &[escenario.hosts[0]]);
     // Gancho antes de la primera conexión: así las pruebas llegan al servidor.
     con_gancho(&escenario, GanchoPruebas::default()).await;
     let mut puerta = Puerta::conectada(&rutas, &agente.clave).await;
@@ -3249,7 +3227,7 @@ async fn la_puerta_no_usa_el_cerrojo_de_lectura_de_las_ventanas() {
 async fn una_puerta_con_la_lectura_ocupada_no_para_a_las_ventanas() {
     let mut escenario = escenario_basico(1).await;
     let rutas = escenario.rutas().clone();
-    let agente = sembrar_en_hosts(&rutas, NivelAgente::Mirar, &[escenario.hosts[0]]);
+    let agente = sembrar_en_hosts(&rutas, ModoAgente::Mirar, &[escenario.hosts[0]]);
     con_gancho(&escenario, GanchoPruebas::default()).await;
     let mut puerta = Puerta::conectada(&rutas, &agente.clave).await;
     assert_eq!(
@@ -3304,7 +3282,7 @@ async fn una_puerta_con_la_lectura_ocupada_no_para_a_las_ventanas() {
 async fn las_lecturas_de_un_agente_no_pasan_de_su_turno() {
     let escenario = escenario_basico(1).await;
     let rutas = escenario.rutas().clone();
-    let agente = sembrar_en_hosts(&rutas, NivelAgente::Mirar, &[escenario.hosts[0]]);
+    let agente = sembrar_en_hosts(&rutas, ModoAgente::Mirar, &[escenario.hosts[0]]);
     con_gancho(&escenario, GanchoPruebas::default()).await;
     let mut puerta = Puerta::conectada(&rutas, &agente.clave).await;
     puerta.pedir(MensajePuertaCliente::Hosts { id: 1 }).await;

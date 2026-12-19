@@ -2206,3 +2206,76 @@ fn la_deliberacion_ensena_la_comprobacion_de_configuracion() {
     );
     prueba.tecla(KeyCode::Esc);
 }
+
+// ------------------------------------------------ cierre de la F18 (D504)
+
+/// Un host cuyo sudo no se reconoce (sudo-rs con otros mensajes, `requiretty`,
+/// un PAM lento) llega con el privilegio desconocido: el servidor lo manda como
+/// «pide contraseña» con su aviso. La vista lo dice «privilegio desconocido»,
+/// ofrece las acciones, deja dar la contraseña con `!` y la pide antes de una
+/// acción; nunca dice «no puede usar sudo».
+#[test]
+fn un_privilegio_desconocido_pide_la_contrasena_y_no_dice_que_no_puede_usar_sudo() {
+    let mut prueba = Prueba::nueva(&["web-01"]);
+    let host_id = prueba.host_id("web-01");
+    let mut listado = listado_base(Privilegio::SudoConClave);
+    listado.unidades = vec![unidad("copia.service", "failed", "disabled", false)];
+    listado.avisos = vec![magi::servidor::servicios::AVISO_PRIVILEGIO_DESCONOCIDO.to_string()];
+    prueba.listado(host_id, listado);
+    prueba.seleccionar_nombre(host_id, "copia.service");
+    prueba.tecla(KeyCode::Char('j'));
+    prueba.tecla(KeyCode::Char('k'));
+    let pantalla = prueba.texto();
+    assert!(pantalla.contains("privilegio desconocido"), "{pantalla}");
+    assert!(!pantalla.contains("no puede usar sudo"), "{pantalla}");
+    assert!(!pantalla.contains("sin sudo"), "{pantalla}");
+    // Las acciones privilegiadas se ofrecen.
+    let atajos = magi::ui::barra::atajos(&prueba.app, prueba.app.disposicion());
+    assert!(
+        atajos.iter().any(|atajo| atajo.tecla.as_ref() == "A"),
+        "atajos: {atajos:?}"
+    );
+    // `!` abre la contraseña de sudo.
+    prueba.tecla(KeyCode::Char('!'));
+    assert!(
+        matches!(prueba.app.servicios.dialogo, Some(DialogoServicio::Sudo(_))),
+        "{:?}",
+        prueba.app.mensaje
+    );
+    prueba.tecla(KeyCode::Esc);
+    // Una acción la pide antes de seguir, sin decir que no puede usar sudo.
+    prueba.tecla(KeyCode::Char('A'));
+    assert!(
+        matches!(prueba.app.servicios.dialogo, Some(DialogoServicio::Sudo(_))),
+        "{:?}",
+        prueba.app.mensaje
+    );
+    if let Some(mensaje) = &prueba.app.mensaje {
+        assert!(
+            !mensaje.texto.contains("no puede usar sudo"),
+            "{}",
+            mensaje.texto
+        );
+    }
+    for caracter in "clave".chars() {
+        prueba.tecla(KeyCode::Char(caracter));
+    }
+    prueba.tecla(KeyCode::Enter);
+    let peticion = prueba
+        .drenar()
+        .into_iter()
+        .find_map(|mensaje| match mensaje {
+            MensajeCliente::ComprobarSudo { peticion_id, .. } => Some(peticion_id),
+            _ => None,
+        })
+        .expect("faltó ComprobarSudo");
+    prueba.servidor(MensajeServidor::SudoComprobado {
+        peticion_id: peticion,
+        resultado: ComprobacionSudo::Ok,
+    });
+    assert!(prueba.app.servicios.sudo(host_id).is_some());
+    assert!(matches!(
+        prueba.app.servicios.dialogo,
+        Some(DialogoServicio::Confirmar(_))
+    ));
+}

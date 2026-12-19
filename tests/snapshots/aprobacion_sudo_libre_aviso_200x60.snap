@@ -1,0 +1,63 @@
+---
+source: tests/redimensionado/arnes.rs
+---
+┌ MAGI · FLOTA ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── 0 hosts · 0 nominal ─┐
+│                Sin hosts: pulsa n en Hosts o I para importar │                                                                                                                                       │
+│                                                              │                                                                                                                                       │
+│                                                              │                                                                                                                                       │
+│                                                              │                                                                                                                                       │
+│                                                              │                                                                                                                                       │
+│                                                              │                                                                                                                                       │
+│                                                              │                                                                                                                                       │
+│                                                              │                                                                                                                                       │
+│                                                              │                                                                                                                                       │
+│                                                              │                                                                                                                                       │
+│                                                              │                                                                                                                                       │
+│                                                              │                                                                                                                                       │
+│                                                              │                                                                                                                                       │
+│                                                              │                                                                                                                                       │
+│                                                              │                                                                                                                                       │
+│                                                              │                                                                                                                                       │
+│                                                 ┌ APROBAR · claude · ejecutar ─────────────────────────────────────────────────────────────────────┐                                                 │
+│                                                 │                                                                                                  │                                                 │
+│                                                 │  Host    web-01                      Modo    libre                                               │                                                 │
+│                                                 │  sudo    sí · pide contraseña        Plazo   120 s                                               │                                                 │
+│                                                 │  ⚠ El arranque de web-01 cambió desde que abriste la vía libre: míralo al final antes de         │                                                 │
+│                                                 │  aprobar.                                                                                        │                                                 │
+│                                                 │  ──────────────────────────────────────────────────────────────────────────────────────────────  │                                                 │
+│                                                 │  Orden:                                                                                          │                                                 │
+│                                                 │    sudo -- apt install -y fail2ban                                                               │                                                 │
+│                                                 │                                                                                                  │                                                 │
+│                                                 │    El arranque de web-01 no es el de la foto de antes:                                           │                                                 │
+│                                                 │    cambió ~/.bashrc desde que abriste la vía libre                                               │                                                 │
+│                                                 │    apareció ~/.local/bin/copia.sh desde que abriste la vía libre                                 │                                                 │
+│                                                 │    Si apruebas, la contraseña de sudo va a un host cuyo arranque cambió: lo que se dejó ahí pue  │                                                 │
+│                                                 │  ↪ de verla.                                                                                     │                                                 │
+│                                                 │  ──────────────────────────────────────────────────────────────────────────────────────────────  │                                                 │
+│                                                 │  Permiso  (•) solo esta orden   ( ) hasta que acabe la ventana                                   │                                                 │
+│                                                 │  Con vía libre, sudo pide permiso una vez por host: «hasta que acabe la ventana» deja correr     │                                                 │
+│                                                 │  sin preguntar las siguientes con sudo en web-01 (s en MODOS lo olvida).                         │                                                 │
+│                                                 │  Contraseña de sudo  [  ]  (no la verá el agente)                                                │                                                 │
+│                                                 │  Pedida hace 1 min · caduca en 9 min                                                             │                                                 │
+│                                                 │  Ctrl+K aprobar   x rechazar con motivo   ↑↓ PgUp PgDn desplazar   ←→ permiso   Tab contraseña   │                                                 │
+│                                                 │  Esc más tarde                                                                                   │                                                 │
+│                                                 │                                                                                                  │                                                 │
+│                                                 └──────────────────────────────────────────────────────────────────────────────────────────────────┘                                                 │
+│                                                              │                                                                                                                                       │
+│                                                              │                                                                                                                                       │
+│                                                              │                                                                                                                                       │
+│                                                              │                                                                                                                                       │
+│                                                              │                                                                                                                                       │
+│                                                              │                                                                                                                                       │
+│                                                              │                                                                                                                                       │
+│                                                              │                                                                                                                                       │
+│                                                              │                                                                                                                                       │
+│                                                              │                                                                                                                                       │
+│                                                              │                                                                                                                                       │
+│                                                              │                                                                                                                                       │
+│                                                              │                                                                                                                                       │
+│                                                              │                                                                                                                                       │
+│                                                              │                                                                                                                                       │
+│                                                              │                                                                                                                                       │
+└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+ ↵ ssh  ↓↑ mover  r sondear  R todos  a auto  e editar  / filtrar  ! snippets  u servicios  ^p paleta  q salir  ? ayuda

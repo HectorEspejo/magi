@@ -296,6 +296,9 @@ pub fn dibujar(
         Dialogo::Agentes(dialogo) => {
             crate::ui::agentes::dibujar_dialogo(marco, area, app, dialogo, disp);
         }
+        Dialogo::PanelAgentes(panel) => {
+            crate::ui::agentes_panel::dibujar(marco, area, app, panel, disp);
+        }
         Dialogo::Persistentes(dialogo) => {
             crate::ui::persistentes::dibujar(marco, area, app, dialogo, disp);
         }

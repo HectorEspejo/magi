@@ -342,8 +342,8 @@ impl AppPrueba {
             Lista::Modal,
             Lista::Ayuda,
             Lista::AgentesPeticiones,
-            Lista::AgentesFichas,
-            Lista::AgentesPermisos,
+            Lista::AgentesModos,
+            Lista::AgentesConectados,
             Lista::AgentesActividad,
         ] {
             if let Some(ventana) = disposicion.lista(lista) {

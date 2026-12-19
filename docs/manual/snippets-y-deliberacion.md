@@ -44,15 +44,17 @@ orden de Hosts.
   host seleccionado; sigue el mismo flujo que `snippet · <nombre> · <host>`.
   Las teclas que ya usa Flota o los snippets que no existen se ignoran con
   aviso al arrancar.
-- **Agentes de IA** (desde la Fase 18): un agente con permiso *operar* (o
-  *shell*) sobre un host ve los snippets que lo tienen como destino y puede
-  lanzar uno en ese host, de uno en uno. Se resuelve como arriba, con las
+- **Agentes de IA** (desde la Fase 18): un agente con un modo sobre un host ve
+  los snippets que lo tienen como destino y, en *con aprobación* o con vía
+  libre, puede lanzar uno en ese host, de uno en uno. Se resuelve como arriba, con las
   variables escapadas; las que da el agente tienen que ser las del snippet, ni
   más ni menos (las que tienen valor por defecto pueden omitirse), y sus
-  valores no admiten caracteres de control ni empezar por `-`. Un snippet
-  crítico o en un host con verificaciones previas espera tu aprobación en MAGI
-  y pasa por la deliberación; el resto se lanza sin aprobación. Ver
-  [Agentes de IA](agentes.md).
+  valores no admiten caracteres de control ni empezar por `-`. En *con
+  aprobación*, todo snippet espera tu aprobación en MAGI, y uno crítico, o en un
+  host con verificaciones previas, pasa además por la deliberación. Con vía
+  libre se lanza sin aprobación, con el bloqueo de sudo, salvo si su comando
+  lleva `sudo`, `su`, `doas` o `pkexec`: entonces pide el permiso de sudo del
+  host. Ver [Agentes de IA](agentes.md).
 
 ```sh
 magi snippets    # destinos resueltos, crítico y último uso

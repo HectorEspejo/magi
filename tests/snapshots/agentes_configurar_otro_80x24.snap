@@ -1,0 +1,27 @@
+---
+source: tests/redimensionado/vistas_r.rs
+---
+┌ MAGI · AGENTES ──────────────────────────────────────────────────────────────┐
+│ PETICIONES · 0 ──────────────────────────────────────────────────────────────│
+│  sin peticiones                                                              │
+│ MODOS · 3 ──────────────────────────────────│ CONECTADOS · 0 ── magi_ag_EJEM │
+│▸● libr┌ CONFIGURAR UN AGENTE ────────────────────────────────────────┐: c    │
+│ ● con │                                                              │       │
+│ ● mira│  Para      ( ) Claude Code   (•) otro cliente MCP            │       │
+│ ○ mira│  Nombre    [ Mi Agente┃ ]                                    │       │
+│ ACTIVI│            se verá como «mi-agente»                          │───────│
+│  sin a│  Clave     magi_ag_EJEM… (la de todos tus agentes)           │       │
+│       │                                                              │       │
+│       │  c copia el bloque mcpServers para tu cliente MCP.           │       │
+│       │  Aísla al agente: que no pueda leer ~/.ssh ni la carpeta de  │       │
+│       │  MAGI.                                                       │       │
+│       │  Sin un modo vigente (m), el agente se conecta pero no ve    │       │
+│       │  ningún host.                                                │       │
+│       │                                                              │       │
+│       │  ↵ copiar   ⇥ campo   esc cerrar                             │       │
+│       │                                                              │       │
+│       └──────────────────────────────────────────────────────────────┘       │
+│                                                                              │
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
+ ↵ revisar  m modo  c configurar  X cortar  / filtrar  q volver  ? más

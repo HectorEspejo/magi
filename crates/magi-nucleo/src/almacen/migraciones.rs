@@ -24,15 +24,22 @@ pub const MIGRACIONES: &[&str] = &[
 /// Versión de esquema que conoce este binario (las migraciones SQL de la lista,
 /// más la 7, que necesita Rust para rellenar uuid, versión y vector, la 8 de
 /// los escritorios remotos, la 9 de los servicios de la Fase 13, la 10 del
-/// terminal de la Fase 15, la 11 de las sesiones persistentes de la Fase 16 y
-/// la 12 de los agentes de IA de la Fase 18).
-pub const VERSION_BD: i64 = MIGRACIONES.len() as i64 + 6;
+/// terminal de la Fase 15, la 11 de las sesiones persistentes de la Fase 16,
+/// la 12 de los agentes de IA de la Fase 18 y la 13 de la clave y los modos de
+/// la Fase 18b).
+pub const VERSION_BD: i64 = MIGRACIONES.len() as i64 + 7;
 
 /// Rechaza una base de datos creada por una versión más nueva de MAGI: las
 /// migraciones solo van hacia delante y el fichero no se toca. Se llama antes
 /// de activar WAL o ajustar permisos, para no modificarlo siquiera.
 pub fn comprobar_version(conexion: &Connection) -> Result<()> {
     let version: i64 = conexion.query_row("PRAGMA user_version", [], |fila| fila.get(0))?;
+    rechazar_si_es_mas_nueva(version)
+}
+
+/// El error de una `user_version` mayor que la que conoce este binario: el
+/// mismo en todas las comprobaciones.
+fn rechazar_si_es_mas_nueva(version: i64) -> Result<()> {
     if version > VERSION_BD {
         anyhow::bail!("esta base de datos es de una versión más nueva de MAGI; actualiza MAGI");
     }
@@ -128,10 +135,7 @@ pub fn comprobar_version_en_disco(ruta: &Path) -> Result<()> {
     } else {
         version_de_cabecera(ruta)?
     };
-    if version > VERSION_BD {
-        anyhow::bail!("esta base de datos es de una versión más nueva de MAGI; actualiza MAGI");
-    }
-    Ok(())
+    rechazar_si_es_mas_nueva(version)
 }
 
 const MIGRACION_1_INICIAL: &str = r#"
@@ -567,6 +571,76 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_permiso_destinos_etiqueta_unico
     ON PERMISO_DESTINOS(permiso_id, etiqueta) WHERE etiqueta IS NOT NULL;
 "#;
 
+/// El esquema de agentes de la Fase 18 (migración 12), para que las pruebas
+/// monten una base real en la versión 12 con fichas y permisos y comprueben lo
+/// que hace con ella la migración 13. No es para nada más.
+#[doc(hidden)]
+pub const ESQUEMA_AGENTES_F18: &str = MIGRACION_12_AGENTES;
+
+/// Fase 18b: una clave para todos los agentes y modos en lugar de fichas y
+/// permisos. Quita las tres tablas de la Fase 18 (la 1.7.0 no ha salido: solo
+/// las bases de desarrollo tienen fichas y permisos, y REGISTRO anota cuántos
+/// se retiraron) y crea otras tres, también propias del equipo: no viajan con
+/// la sincronización, no llevan `uuid`, `version` ni `vector` y solo las
+/// escribe el cliente (el servidor las lee, validando cada fila).
+///
+/// Las hijas se quitan antes que `AGENTES`: con `foreign_keys` activo, quitar
+/// una tabla borra antes sus filas, y `PERMISOS_AGENTE.agente_id` no lleva
+/// cascada. CLAVE_AGENTES tiene una fila como mucho (`id = 1`). Los destinos de
+/// un modo son exactamente uno de cuatro (host, grupo, etiqueta por su nombre o
+/// `todos = 1`), validado en código; los índices únicos parciales impiden
+/// repetir un destino en el mismo modo (también «todos») e
+/// `idx_modo_destinos_modo` sirve a la lectura de los destinos de un modo (los
+/// únicos son parciales y no la cubren). Sin `CHECK` sobre `modo`, `todos` ni
+/// `quitado_por`: se validan en código.
+///
+/// Es idempotente (`IF EXISTS` e `IF NOT EXISTS`) y `aplicar` la ejecuta, como
+/// la 12, dentro de una transacción `IMMEDIATE` que vuelve a leer
+/// `user_version`.
+const MIGRACION_13_AGENTES: &str = r#"
+DROP TABLE IF EXISTS PERMISO_DESTINOS;
+DROP TABLE IF EXISTS PERMISOS_AGENTE;
+DROP TABLE IF EXISTS AGENTES;
+
+CREATE TABLE IF NOT EXISTS CLAVE_AGENTES (
+    id            INTEGER PRIMARY KEY CHECK (id = 1),
+    clave_hash    TEXT    NOT NULL,
+    clave_prefijo TEXT    NOT NULL,
+    creada_en     TEXT    NOT NULL,
+    cambiada_en   TEXT    NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS MODOS_AGENTES (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    modo        TEXT    NOT NULL,
+    creado_en   TEXT    NOT NULL,
+    caduca_en   TEXT    NOT NULL,
+    renovado_en TEXT,
+    quitado_en  TEXT,
+    quitado_por TEXT
+);
+
+CREATE TABLE IF NOT EXISTS MODO_DESTINOS (
+    id       INTEGER PRIMARY KEY AUTOINCREMENT,
+    modo_id  INTEGER NOT NULL REFERENCES MODOS_AGENTES(id) ON DELETE CASCADE,
+    host_id  INTEGER REFERENCES HOSTS(id) ON DELETE CASCADE,
+    grupo_id INTEGER REFERENCES GRUPOS(id) ON DELETE CASCADE,
+    etiqueta TEXT,
+    todos    INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_modo_destinos_modo ON MODO_DESTINOS(modo_id);
+CREATE INDEX IF NOT EXISTS idx_modo_destinos_host ON MODO_DESTINOS(host_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_modo_destinos_host_unico
+    ON MODO_DESTINOS(modo_id, host_id) WHERE host_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_modo_destinos_grupo_unico
+    ON MODO_DESTINOS(modo_id, grupo_id) WHERE grupo_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_modo_destinos_etiqueta_unico
+    ON MODO_DESTINOS(modo_id, etiqueta) WHERE etiqueta IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_modo_destinos_todos_unico
+    ON MODO_DESTINOS(modo_id) WHERE todos <> 0;
+"#;
+
 /// Rellena la migración 7: crea la fila de este equipo y da uuid, versión y
 /// vector a todo lo que ya existía. En las identidades el uuid es UUIDv5 de la
 /// huella; en el resto, un v4 nuevo. Se ejecuta dentro de la transacción de
@@ -678,6 +752,47 @@ fn migracion_11_marca(conexion: &Connection) -> Result<usize> {
     Ok(migrados)
 }
 
+/// Cuántas fichas y cuántos permisos de agentes de la Fase 18 hay, todos
+/// (también los retirados y los caducados), antes de que la migración 13 quite
+/// sus tablas. Una tabla que no existe cuenta cero: una base en 12 sin ellas
+/// (tocada a mano o a medio deshacer) no puede quedarse sin abrir en cada
+/// arranque.
+fn migracion_13_recuento(conexion: &Connection) -> Result<(i64, i64)> {
+    let filas = |tabla: &str| -> Result<i64> {
+        let existe: i64 = conexion.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            params![tabla],
+            |fila| fila.get(0),
+        )?;
+        if existe == 0 {
+            return Ok(0);
+        }
+        // El nombre es una constante del código, nunca texto de fuera.
+        Ok(
+            conexion.query_row(&format!("SELECT COUNT(*) FROM {tabla}"), [], |fila| {
+                fila.get(0)
+            })?,
+        )
+    };
+    Ok((filas("AGENTES")?, filas("PERMISOS_AGENTE")?))
+}
+
+/// El detalle de `agentes_migrados`: cuántas fichas y cuántos permisos de la
+/// Fase 18 se retiraron. Solo los recuentos: ni nombres ni prefijos.
+fn detalle_agentes_migrados(fichas: i64, permisos: i64) -> String {
+    let fichas = if fichas == 1 {
+        "1 ficha".to_string()
+    } else {
+        format!("{fichas} fichas")
+    };
+    let permisos = if permisos == 1 {
+        "1 permiso".to_string()
+    } else {
+        format!("{permisos} permisos")
+    };
+    format!("migración 13: se retiraron {fichas} y {permisos} de agentes de la Fase 18")
+}
+
 pub fn aplicar(
     conexion: &mut Connection,
     equipo: &crate::rutas::Equipo,
@@ -731,16 +846,85 @@ pub fn aplicar(
         // `IMMEDIATE` toma el bloqueo de escritura antes de mirar nada: si otro
         // proceso ya migró mientras esperábamos, `user_version` lo dice aquí
         // dentro (la lectura de arriba es de antes de esperar) y no se repite.
+        // Si quien migró es una versión más nueva de MAGI, la base ya no es
+        // de este binario: se sale sin tocar nada (la transacción se deshace).
         let transaccion =
             conexion.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let actual: i64 = transaccion.query_row("PRAGMA user_version", [], |fila| fila.get(0))?;
+        rechazar_si_es_mas_nueva(actual)?;
         if actual < 12 {
             transaccion.execute_batch(MIGRACION_12_AGENTES)?;
             transaccion.pragma_update(None, "user_version", 12)?;
         }
         transaccion.commit()?;
     }
+    if version < 13 {
+        // Como la 12: el bloqueo de escritura antes de mirar, y `user_version`
+        // releída dentro (y rechazada si es más nueva). El recuento, el cambio
+        // de tablas, la anotación en REGISTRO (por `registro::anotar`, en la
+        // misma transacción: si algo falla, no queda nada a medias) y la
+        // versión van juntos.
+        let transaccion =
+            conexion.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let actual: i64 = transaccion.query_row("PRAGMA user_version", [], |fila| fila.get(0))?;
+        rechazar_si_es_mas_nueva(actual)?;
+        if actual < 13 {
+            let (fichas, permisos) = migracion_13_recuento(&transaccion)?;
+            transaccion.execute_batch(MIGRACION_13_AGENTES)?;
+            if fichas + permisos > 0 {
+                crate::registro::anotar(
+                    &transaccion,
+                    crate::registro::AGENTES_MIGRADOS,
+                    None,
+                    None,
+                    &detalle_agentes_migrados(fichas, permisos),
+                    crate::registro::ResultadoRegistro::Ok,
+                )?;
+            }
+            transaccion.pragma_update(None, "user_version", 13)?;
+        }
+        transaccion.commit()?;
+    }
     Ok(resultado)
+}
+
+#[cfg(test)]
+mod pruebas_de_la_trece {
+    use super::*;
+
+    #[test]
+    fn el_detalle_de_agentes_migrados_cuenta_fichas_y_permisos_en_singular_y_plural() {
+        assert_eq!(
+            detalle_agentes_migrados(2, 3),
+            "migración 13: se retiraron 2 fichas y 3 permisos de agentes de la Fase 18"
+        );
+        assert_eq!(
+            detalle_agentes_migrados(1, 1),
+            "migración 13: se retiraron 1 ficha y 1 permiso de agentes de la Fase 18"
+        );
+        assert_eq!(
+            detalle_agentes_migrados(1, 0),
+            "migración 13: se retiraron 1 ficha y 0 permisos de agentes de la Fase 18"
+        );
+    }
+
+    #[test]
+    fn el_recuento_de_una_base_sin_las_tablas_de_la_doce_es_cero() {
+        let conexion = Connection::open_in_memory().unwrap();
+        assert_eq!(migracion_13_recuento(&conexion).unwrap(), (0, 0));
+        conexion.execute_batch(ESQUEMA_AGENTES_F18).unwrap();
+        assert_eq!(migracion_13_recuento(&conexion).unwrap(), (0, 0));
+        conexion
+            .execute_batch(
+                "INSERT INTO AGENTES (nombre, clave_hash, clave_prefijo, clave_cambiada_en, \
+                 creado_en, retirado_en) VALUES ('a', 'x', 'y', 'f', 'f', 'f'); \
+                 INSERT INTO PERMISOS_AGENTE (agente_id, nivel, creado_en, caduca_en) \
+                 VALUES (1, 'mirar', 'f', 'f'), (1, 'raro', 'f', 'f');",
+            )
+            .unwrap();
+        // Cuenta todas las filas, también las retiradas o ilegibles.
+        assert_eq!(migracion_13_recuento(&conexion).unwrap(), (1, 2));
+    }
 }
 
 #[cfg(test)]

@@ -308,17 +308,23 @@ pub enum AvisoEscritorioAgentes {
 }
 
 /// Sección `[agentes]` de `config.toml`: la puerta para agentes de IA
-/// (Fase 18, informe §5.6).
+/// (Fase 18, informe §5.6; Fase 18b, §5.6: modos y vía libre).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SeccionAgentes {
-    /// Duración por defecto al dar o renovar un permiso (1-168 h).
-    pub permiso_horas: u64,
+    /// Duración marcada al dar o renovar *mirar* o *con aprobación* (1-168 h).
+    /// Sustituye a `permiso_horas` de la F18, sin alias.
+    pub modo_horas: u64,
+    /// Duración marcada al abrir la vía libre: 15, 60 o 240 min.
+    pub libre_min: u64,
+    /// Aviso en la barra antes de que acabe una vía libre (0-30 min; 0, sin
+    /// aviso).
+    pub aviso_libre_min: u64,
     /// Cuánto espera una petición pendiente antes de caducar (1-60 min).
     pub espera_aprobacion_min: u64,
     /// Cuándo sale el aviso del escritorio.
     pub aviso_escritorio: AvisoEscritorioAgentes,
-    /// Operaciones a la vez por agente (1-8).
+    /// Operaciones a la vez por clave: todos los agentes juntos (1-8).
     pub simultaneas: u64,
     /// Plazo por defecto de `ejecutar` (5-600 s).
     pub plazo_orden_seg: u64,
@@ -327,18 +333,26 @@ pub struct SeccionAgentes {
     pub tope_salida_kib: u64,
     /// Tope por llamada de `leer_fichero` (16-1024 KiB).
     pub tope_lectura_kib: u64,
+    /// `permiso_horas` de la F18, si el `config.toml` aún lo trae: no se usa
+    /// (no es un alias de `modo_horas`), solo se avisa de que ya no existe. No
+    /// se escribe nunca.
+    #[serde(rename = "permiso_horas", skip_serializing)]
+    pub permiso_horas_obsoleto: Option<toml::Value>,
 }
 
 impl Default for SeccionAgentes {
     fn default() -> Self {
         Self {
-            permiso_horas: 8,
+            modo_horas: 8,
+            libre_min: 60,
+            aviso_libre_min: 5,
             espera_aprobacion_min: 10,
             aviso_escritorio: AvisoEscritorioAgentes::SinVentana,
             simultaneas: 4,
             plazo_orden_seg: 60,
             tope_salida_kib: 64,
             tope_lectura_kib: 256,
+            permiso_horas_obsoleto: None,
         }
     }
 }
@@ -349,8 +363,20 @@ impl SeccionAgentes {
     #[must_use]
     pub fn validar(&self) -> Vec<String> {
         let mut avisos = Vec::new();
-        if !(1..=168).contains(&self.permiso_horas) {
-            avisos.push("[agentes] permiso_horas debe estar entre 1 y 168".to_string());
+        if self.permiso_horas_obsoleto.is_some() {
+            avisos.push("[agentes] permiso_horas ya no existe: usa modo_horas".to_string());
+        }
+        if !(1..=168).contains(&self.modo_horas) {
+            avisos.push("[agentes] modo_horas debe estar entre 1 y 168".to_string());
+        }
+        if !DURACIONES_LIBRE_MIN.contains(&self.libre_min) {
+            avisos.push(format!(
+                "[agentes] libre_min debe ser 15, 60 o 240: se usa {}",
+                self.libre_min_efectivo()
+            ));
+        }
+        if self.aviso_libre_min > 30 {
+            avisos.push("[agentes] aviso_libre_min debe estar entre 0 y 30".to_string());
         }
         if !(1..=60).contains(&self.espera_aprobacion_min) {
             avisos.push("[agentes] espera_aprobacion_min debe estar entre 1 y 60".to_string());
@@ -370,10 +396,32 @@ impl SeccionAgentes {
         avisos
     }
 
-    /// Horas por defecto de un permiso, acotadas a su rango.
+    /// Horas marcadas al dar o renovar *mirar* o *con aprobación*, acotadas a su
+    /// rango.
     #[must_use]
-    pub fn permiso_horas_efectivo(&self) -> u64 {
-        self.permiso_horas.clamp(1, 168)
+    pub fn modo_horas_efectivo(&self) -> u32 {
+        u32::try_from(self.modo_horas.clamp(1, 168)).unwrap_or(8)
+    }
+
+    /// Minutos marcados al abrir la vía libre: el de 15, 60 o 240 más cercano
+    /// (con un empate, el menor).
+    #[must_use]
+    pub fn libre_min_efectivo(&self) -> u32 {
+        let mut mejor = DURACIONES_LIBRE_MIN[0];
+        for duracion in DURACIONES_LIBRE_MIN {
+            if self.libre_min.abs_diff(duracion) < self.libre_min.abs_diff(mejor) {
+                mejor = duracion;
+            }
+        }
+        u32::try_from(mejor).unwrap_or(60)
+    }
+
+    /// El aviso antes de que acabe una vía libre, acotado a 30 min; `None` con
+    /// 0 (sin aviso).
+    #[must_use]
+    pub fn aviso_libre_efectivo(&self) -> Option<Duration> {
+        let minutos = self.aviso_libre_min.min(30);
+        (minutos > 0).then(|| Duration::from_secs(minutos * 60))
     }
 
     /// Minutos que espera una petición pendiente, acotados a su rango.
@@ -382,7 +430,7 @@ impl SeccionAgentes {
         Duration::from_secs(self.espera_aprobacion_min.clamp(1, 60) * 60)
     }
 
-    /// Operaciones simultáneas por agente, acotadas a su rango.
+    /// Operaciones simultáneas por clave, acotadas a su rango.
     #[must_use]
     pub fn simultaneas_efectivo(&self) -> usize {
         self.simultaneas.clamp(1, 8) as usize
@@ -406,6 +454,10 @@ impl SeccionAgentes {
         self.tope_lectura_kib.clamp(16, 1024) as usize
     }
 }
+
+/// Las duraciones de la vía libre que valen en `libre_min` (las de
+/// `almacen::agentes::DURACIONES_LIBRE_MIN`).
+const DURACIONES_LIBRE_MIN: [u64; 3] = [15, 60, 240];
 
 /// Sección `[persistentes]` de `config.toml`: el vigilante y la lista de
 /// sesiones persistentes (Fase 16, §5.3).
@@ -1236,13 +1288,15 @@ vista_previa_lineas = 99999
         assert_eq!(leida.persistentes.vista_previa_lineas, 20);
     }
 
-    /// `[agentes]` (Fase 18, §5.6): valores por defecto, rangos, acotado donde
-    /// se usa y aviso de lo que está fuera de rango; un config.toml anterior no
-    /// trae la sección y sigue valiendo.
+    /// `[agentes]` (Fase 18, §5.6, y 18b, §5.6): valores por defecto, rangos,
+    /// acotado donde se usa y aviso de lo que está fuera de rango; un config.toml
+    /// anterior no trae la sección y sigue valiendo.
     #[test]
-    fn las_claves_de_agentes_de_la_fase_18_se_leen_se_acotan_y_se_avisa() {
+    fn las_claves_de_agentes_se_leen_se_acotan_y_se_avisa() {
         let anterior: Config = toml::from_str("[archivos]\npager = \"less\"\n").unwrap();
-        assert_eq!(anterior.agentes.permiso_horas, 8);
+        assert_eq!(anterior.agentes.modo_horas, 8);
+        assert_eq!(anterior.agentes.libre_min, 60);
+        assert_eq!(anterior.agentes.aviso_libre_min, 5);
         assert_eq!(anterior.agentes.espera_aprobacion_min, 10);
         assert_eq!(
             anterior.agentes.aviso_escritorio,
@@ -1253,6 +1307,12 @@ vista_previa_lineas = 99999
         assert_eq!(anterior.agentes.tope_salida_kib, 64);
         assert_eq!(anterior.agentes.tope_lectura_kib, 256);
         assert!(anterior.agentes.validar().is_empty());
+        assert_eq!(anterior.agentes.modo_horas_efectivo(), 8);
+        assert_eq!(anterior.agentes.libre_min_efectivo(), 60);
+        assert_eq!(
+            anterior.agentes.aviso_libre_efectivo(),
+            Some(Duration::from_secs(300))
+        );
         assert_eq!(
             anterior.agentes.espera_aprobacion_efectiva(),
             Duration::from_secs(600)
@@ -1266,7 +1326,9 @@ vista_previa_lineas = 99999
         let limites: Config = toml::from_str(
             r#"
 [agentes]
-permiso_horas = 168
+modo_horas = 168
+libre_min = 240
+aviso_libre_min = 0
 espera_aprobacion_min = 1
 aviso_escritorio = "nunca"
 simultaneas = 8
@@ -1281,6 +1343,9 @@ tope_lectura_kib = 16
             limites.agentes.aviso_escritorio,
             AvisoEscritorioAgentes::Nunca
         );
+        assert_eq!(limites.agentes.modo_horas_efectivo(), 168);
+        assert_eq!(limites.agentes.libre_min_efectivo(), 240);
+        assert_eq!(limites.agentes.aviso_libre_efectivo(), None, "0: sin aviso");
         assert_eq!(limites.agentes.simultaneas_efectivo(), 8);
         assert_eq!(limites.agentes.tope_lectura_kib_efectivo(), 16);
 
@@ -1290,15 +1355,13 @@ tope_lectura_kib = 16
             siempre.agentes.aviso_escritorio,
             AvisoEscritorioAgentes::Siempre
         );
-        assert_eq!(
-            siempre.agentes.permiso_horas, 8,
-            "lo que falta, por defecto"
-        );
+        assert_eq!(siempre.agentes.modo_horas, 8, "lo que falta, por defecto");
 
         let bajo: Config = toml::from_str(
             r#"
 [agentes]
-permiso_horas = 0
+modo_horas = 0
+libre_min = 0
 espera_aprobacion_min = 0
 simultaneas = 0
 plazo_orden_seg = 1
@@ -1309,7 +1372,8 @@ tope_lectura_kib = 1
         .unwrap();
         let avisos = bajo.agentes.validar();
         for clave in [
-            "permiso_horas",
+            "modo_horas",
+            "libre_min",
             "espera_aprobacion_min",
             "simultaneas",
             "plazo_orden_seg",
@@ -1321,8 +1385,9 @@ tope_lectura_kib = 1
                 "falta el aviso de {clave}: {avisos:?}"
             );
         }
-        assert_eq!(avisos.len(), 6, "{avisos:?}");
-        assert_eq!(bajo.agentes.permiso_horas_efectivo(), 1);
+        assert_eq!(avisos.len(), 7, "{avisos:?}");
+        assert_eq!(bajo.agentes.modo_horas_efectivo(), 1);
+        assert_eq!(bajo.agentes.libre_min_efectivo(), 15);
         assert_eq!(bajo.agentes.simultaneas_efectivo(), 1);
         assert_eq!(bajo.agentes.plazo_orden_efectivo(), Duration::from_secs(5));
         assert_eq!(bajo.agentes.tope_salida_kib_efectivo(), 16);
@@ -1330,7 +1395,9 @@ tope_lectura_kib = 1
         let alto: Config = toml::from_str(
             r#"
 [agentes]
-permiso_horas = 99999
+modo_horas = 99999
+libre_min = 99999
+aviso_libre_min = 99999
 espera_aprobacion_min = 99999
 simultaneas = 99999
 plazo_orden_seg = 99999
@@ -1339,8 +1406,13 @@ tope_lectura_kib = 99999
 "#,
         )
         .unwrap();
-        assert_eq!(alto.agentes.validar().len(), 6);
-        assert_eq!(alto.agentes.permiso_horas_efectivo(), 168);
+        assert_eq!(alto.agentes.validar().len(), 8);
+        assert_eq!(alto.agentes.modo_horas_efectivo(), 168);
+        assert_eq!(alto.agentes.libre_min_efectivo(), 240);
+        assert_eq!(
+            alto.agentes.aviso_libre_efectivo(),
+            Some(Duration::from_secs(30 * 60))
+        );
         assert_eq!(
             alto.agentes.espera_aprobacion_efectiva(),
             Duration::from_secs(3600)
@@ -1360,19 +1432,61 @@ tope_lectura_kib = 99999
         );
     }
 
+    /// `libre_min` fuera de 15, 60 o 240 se acota al más cercano, con aviso.
+    #[test]
+    fn libre_min_fuera_de_sus_valores_se_acota_al_mas_cercano() {
+        for (dado, efectivo) in [
+            (1, 15),
+            (15, 15),
+            (37, 15),
+            (38, 60),
+            (90, 60),
+            (150, 60),
+            (151, 240),
+            (1000, 240),
+        ] {
+            let seccion = SeccionAgentes {
+                libre_min: dado,
+                ..SeccionAgentes::default()
+            };
+            assert_eq!(seccion.libre_min_efectivo(), efectivo, "{dado}");
+            let avisa = seccion
+                .validar()
+                .iter()
+                .any(|aviso| aviso.contains("libre_min"));
+            assert_eq!(avisa, ![15, 60, 240].contains(&dado), "{dado}");
+        }
+    }
+
+    /// `permiso_horas` de la F18 ya no existe: no es un alias de `modo_horas`,
+    /// se ignora y se avisa; tampoco se vuelve a escribir.
+    #[test]
+    fn permiso_horas_se_ignora_con_un_aviso() {
+        let viejo: Config = toml::from_str("[agentes]\npermiso_horas = 12\n").unwrap();
+        assert_eq!(viejo.agentes.modo_horas, 8, "sin alias");
+        let avisos = viejo.agentes.validar();
+        assert_eq!(
+            avisos,
+            vec!["[agentes] permiso_horas ya no existe: usa modo_horas".to_string()]
+        );
+        let texto = toml::to_string_pretty(&viejo).unwrap();
+        assert!(!texto.contains("permiso_horas"), "{texto}");
+        assert!(texto.contains("modo_horas = 8"), "{texto}");
+    }
+
     /// Un valor fuera de rango de [agentes] no impide cargar la configuración:
     /// se devuelve entera, con el aviso de arranque.
     #[test]
     fn cargar_con_agentes_fuera_de_rango_avisa_y_no_impide_arrancar() {
         let directorio = tempfile::tempdir().unwrap();
         let ruta = directorio.path().join("config.toml");
-        std::fs::write(&ruta, "[agentes]\nsimultaneas = 99\npermiso_horas = 12\n").unwrap();
+        std::fs::write(&ruta, "[agentes]\nsimultaneas = 99\nmodo_horas = 12\n").unwrap();
         let (config, aviso) = Config::cargar(&ruta);
-        assert_eq!(config.agentes.permiso_horas, 12, "lo válido se respeta");
+        assert_eq!(config.agentes.modo_horas, 12, "lo válido se respeta");
         assert_eq!(config.agentes.simultaneas_efectivo(), 8);
         let aviso = aviso.expect("avisa del valor fuera de rango");
         assert!(aviso.contains("[agentes] simultaneas"), "{aviso}");
-        assert!(!aviso.contains("permiso_horas"), "{aviso}");
+        assert!(!aviso.contains("modo_horas"), "{aviso}");
     }
 
     /// La sección nueva se escribe en un config.toml recién creado y se vuelve
@@ -1385,7 +1499,10 @@ tope_lectura_kib = 99999
         assert_eq!(aviso, None);
         let texto = std::fs::read_to_string(&ruta).unwrap();
         assert!(texto.contains("[agentes]"), "{texto}");
-        assert!(texto.contains("permiso_horas = 8"), "{texto}");
+        assert!(texto.contains("modo_horas = 8"), "{texto}");
+        assert!(texto.contains("libre_min = 60"), "{texto}");
+        assert!(texto.contains("aviso_libre_min = 5"), "{texto}");
+        assert!(!texto.contains("permiso_horas"), "{texto}");
         assert!(
             texto.contains("aviso_escritorio = \"sin_ventana\""),
             "{texto}"

@@ -64,7 +64,7 @@ subtle = "2"
 thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "macros", "time", "io-util", "net", "fs", "process", "signal"] }
 tokio-stream = "0.1"
-tokio-util = { version = "0.7", features = ["codec"] }
+tokio-util = { version = "0.7", features = ["codec", "rt"] }
 toml = "1"
 tracing = "0.1"
 tracing-appender = "0.2"

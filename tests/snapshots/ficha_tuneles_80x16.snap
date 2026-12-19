@@ -5,7 +5,7 @@ source: tests/redimensionado/arnes.rs
 │                                                                             ↑│
 │ AGENTES                                                                      │
 │  [ ] Nunca para agentes (etiqueta sin-agentes)                               │
-│      ningún agente tiene permiso sobre este host                             │
+│      ningún modo para agentes cubre este host                                │
 │  Espacio marca · Tab siguiente · Ctrl+S guardar                              │
 │                                                                              │
 │  TÚNELES                        n nuevo · e editar · x borrar · a automático │

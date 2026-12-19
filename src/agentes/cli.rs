@@ -1,6 +1,9 @@
 //! `magi agente …`: la misma puerta por línea de órdenes, para agentes sin MCP
-//! y para scripts (informe de la Fase 18, §5.5 y D474). Mismos permisos, misma
-//! clave (`MAGI_AGENTE_CLAVE`) y la misma salida estructurada con `--json`.
+//! y para scripts (informe de la Fase 18, §5.5 y D474, y de la 18b, §5.5).
+//! Mismos modos, la misma clave (`MAGI_AGENTE_CLAVE` o, si no está,
+//! `agentes.clave`) y la misma salida estructurada con `--json`. El nombre del
+//! agente sale de `--nombre`, de `MAGI_AGENTE_NOMBRE` o, sin ninguno, es `cli`
+//! (lo pone el servidor): sirve para leer, no da permisos.
 //!
 //! No hace nada que no haga ya `magi mcp`: cada orden es una petición a la
 //! puerta (`cliente_puerta::Puerta`), sin llavero. Una contraseña de host que el
@@ -31,6 +34,11 @@
 //! ambigüedad (`estado` y `codigo_salida`). Una orden que MAGI cortó sin que
 //! llegara a dar código (su salida pasó de lo que MAGI lee) no es un éxito: sale
 //! con 1 y `fallo_remoto`.
+//!
+//! Salir con 75 no cancela nada: es una llamada terminada. La petición sigue
+//! viva en el servidor después de que el proceso salga, hasta que se resuelve o
+//! caduca, y `magi agente esperar` o `cancelar`, desde otro proceso y con la
+//! misma clave, la siguen (D502).
 //!
 //! # `escribir`
 //!
@@ -82,8 +90,9 @@ pub struct OpcionesSalida {
 pub enum OrdenAgente {
     /// Lista los hosts que este agente puede ver.
     ///
-    /// Da el nombre, el grupo, las etiquetas, el estado, el nivel del permiso y
-    /// si cubre ficheros sensibles; nunca direcciones, usuarios ni puertos.
+    /// Da el nombre, el grupo, las etiquetas, el estado y, por host, el modo
+    /// (mirar, con_aprobacion o libre), hasta cuándo dura la vía libre y su
+    /// sudo; nunca direcciones, usuarios ni puertos.
     Hosts {
         #[command(flatten)]
         salida: OpcionesSalida,
@@ -107,8 +116,9 @@ pub enum OrdenAgente {
     },
     /// Lee un fichero de texto de un host por SFTP.
     ///
-    /// Los ficheros sensibles solo se leen si el permiso lo incluye; los
-    /// secretos se tapan.
+    /// Los ficheros sensibles no se leen en «mirar», esperan la aprobación de
+    /// la persona en «con aprobación» y se leen con vía libre; los secretos se
+    /// tapan siempre.
     Leer {
         /// Nombre del host en el inventario.
         host: String,
@@ -153,8 +163,11 @@ pub enum OrdenAgente {
     /// Ejecuta una orden en un host.
     ///
     /// La orden va después de «--». Una orden de lectura conocida no pide
-    /// aprobación; cualquier otra espera la aprobación de la persona en MAGI
-    /// (sigue con «magi agente esperar»).
+    /// aprobación; cualquier otra no cabe en «mirar», espera la aprobación de
+    /// la persona en MAGI en «con aprobación» (sigue con «magi agente
+    /// esperar») y corre sin preguntar con vía libre, sin poder subir
+    /// privilegios: para sudo, usa --sudo (la persona lo aprueba una vez por
+    /// host).
     ///
     /// Sin --sudo, la orden va como texto: los argumentos se unen con un
     /// espacio, tal cual, sin shell local ni escapes. Para una orden con
@@ -181,8 +194,8 @@ pub enum OrdenAgente {
     ///
     /// El contenido llega por la entrada estándar (UTF-8, hasta 1 MiB; se
     /// espera hasta 30 s sin datos). Un contenido vacío se rechaza salvo con
-    /// --vacio. Pide siempre la aprobación de la persona en MAGI, que ve el
-    /// diff.
+    /// --vacio. En «con aprobación» la persona lo aprueba en MAGI viendo el
+    /// diff; con vía libre se escribe sin preguntar; en «mirar» no cabe.
     Escribir {
         /// Nombre del host en el inventario.
         host: String,
@@ -201,8 +214,9 @@ pub enum OrdenAgente {
     /// Una acción de la vista Servicios sobre una unidad, un contenedor o un
     /// proyecto.
     ///
-    /// Pide siempre la aprobación de la persona en MAGI (y, si deja algo
-    /// parado, además pasa por la deliberación de MAGI).
+    /// En «con aprobación» la persona lo aprueba en MAGI (y, si deja algo
+    /// parado, además pasa por la deliberación de MAGI); con vía libre corre
+    /// sin preguntar; en «mirar» no cabe.
     Servicio {
         /// Nombre del host en el inventario.
         host: String,
@@ -216,8 +230,10 @@ pub enum OrdenAgente {
     },
     /// Lanza un snippet de MAGI en un host.
     ///
-    /// Un snippet crítico, o cualquiera en un host con verificaciones previas,
-    /// pide la aprobación de la persona en MAGI (con deliberación); el resto, no.
+    /// En «con aprobación» la persona lo aprueba en MAGI (un crítico, o
+    /// cualquiera en un host con verificaciones previas, con deliberación); con
+    /// vía libre corre sin preguntar (si lleva sudo, la persona lo aprueba una
+    /// vez por host); en «mirar» no cabe.
     Snippet {
         /// Nombre del snippet.
         nombre: String,
@@ -248,12 +264,12 @@ pub enum OrdenAgente {
     ///
     /// Se ejecuta DENTRO del sandbox del agente, en su Bash. Dice qué se
     /// alcanza desde ahí: ~/.ssh, las carpetas de MAGI (magi.db y config.toml),
-    /// el socket de siempre (servidor.sock), el bus de sesión (por donde se
-    /// llega al llavero del sistema) y el agente SSH (SSH_AUTH_SOCK). La
-    /// última línea es solo informativa: dice si se llega a la puerta de los
-    /// agentes (y, con MAGI_AGENTE_CLAVE, si acepta la clave); en Linux, con
-    /// el filtro de sockets del sandbox, no llegar es lo normal y el agente
-    /// usa MCP.
+    /// la clave de agentes (agentes.clave), el socket de siempre
+    /// (servidor.sock), el bus de sesión (por donde se llega al llavero del
+    /// sistema) y el agente SSH (SSH_AUTH_SOCK). La última línea es solo
+    /// informativa: dice si se llega a la puerta de los agentes (y, con
+    /// MAGI_AGENTE_CLAVE, si acepta la clave); en Linux, con el filtro de
+    /// sockets del sandbox, no llegar es lo normal y el agente usa MCP.
     ///
     /// No necesita el inventario ni el servidor, no lee el contenido de ningún
     /// fichero y no escribe en ningún socket (solo conecta y cierra; a la
@@ -748,11 +764,13 @@ pub async fn ejecutar_orden(
 }
 
 /// La puerta de `magi agente`: la clave de `MAGI_AGENTE_CLAVE` (que se quita
-/// del entorno), el socket de este equipo y sin llavero. Se crea antes del
-/// runtime, mientras el proceso no tiene más hilos.
+/// del entorno) o, si no está, la de `agentes.clave`; el socket de este equipo,
+/// sin llavero, y el nombre de `--nombre` (que manda sobre
+/// `MAGI_AGENTE_NOMBRE`). Se crea antes del runtime, mientras el proceso no
+/// tiene más hilos.
 #[must_use]
-pub fn puerta_del_entorno(rutas: &crate::config::Rutas) -> Puerta {
-    Puerta::desde_entorno(rutas, ClientePuerta::Cli)
+pub fn puerta_del_entorno(rutas: &crate::config::Rutas, nombre: Option<String>) -> Puerta {
+    Puerta::desde_entorno(rutas, ClientePuerta::Cli).con_nombre(nombre)
 }
 
 /// `magi agente <orden>` contra la puerta dada. Devuelve el código de salida
@@ -1852,7 +1870,7 @@ mod pruebas {
                         } else {
                             CodigoError::FalloRemoto
                         },
-                        mensaje: "Usa las herramientas MCP o conéctate desde MAGI.".into(),
+                        mensaje: "Usa las herramientas MCP; si no basta, pide a la persona que guarde la contraseña en el llavero o use una clave.".into(),
                     })]
                 }
                 _ => Vec::new(),

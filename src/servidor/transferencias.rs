@@ -957,6 +957,9 @@ struct Motor {
 struct FinMotor {
     estado: EstadoTransferencia,
     fallo: Option<String>,
+    /// Lo que la persona debe saber aunque la copia saliera bien: hoy, los
+    /// originales apartados que no se pudieron borrar al sustituirlos.
+    aviso: Option<String>,
     bytes_hechos: u64,
     ficheros_hechos: u32,
     omitidos: u32,
@@ -968,12 +971,37 @@ impl FinMotor {
         Self {
             estado: EstadoTransferencia::Error,
             fallo: Some(motivo),
+            aviso: None,
             bytes_hechos: 0,
             ficheros_hechos: 0,
             omitidos,
             borrado: ResultadoBorrado::default(),
         }
     }
+
+    /// El texto de error de la transferencia: el fallo y, detrás, el aviso.
+    /// Con la copia hecha y un aviso, solo el aviso: la fila sigue «hecha» y
+    /// el aviso sale en ella y en REGISTRO.
+    fn error(&self) -> Option<String> {
+        match (&self.fallo, &self.aviso) {
+            (Some(fallo), Some(aviso)) => Some(format!("{fallo} · {aviso}")),
+            (fallo, aviso) => fallo.clone().or_else(|| aviso.clone()),
+        }
+    }
+}
+
+/// El aviso de los originales apartados que no se pudieron borrar al
+/// sustituir (`sftp::Sustitucion`): el primero, con su nombre, y cuántos más.
+/// Guardan el contenido anterior y nadie más sabe dónde están.
+fn aviso_de_apartados(apartados: &[String]) -> Option<String> {
+    let primero = apartados.first()?;
+    let mas = match apartados.len() {
+        1 => String::new(),
+        otros => format!(" (y {} más)", otros - 1),
+    };
+    Some(format!(
+        "el original sustituido quedó en {primero}{mas}: no se pudo borrar"
+    ))
 }
 
 /// Copia una transferencia entera, fichero a fichero, borra lo que toque si
@@ -1058,6 +1086,8 @@ async fn copiar_todo(
     let mut omitidos = motor.omitidos;
     let mut ultimo_aviso = Instant::now();
     let mut fallo: Option<String> = None;
+    // Originales apartados que no se pudieron borrar al sustituirlos.
+    let mut apartados: Vec<String> = Vec::new();
     let mut cancelada_por_el_usuario = false;
     // Directorios creados aquí cuyo modo dejaría al dueño sin entrar o sin
     // escribir: se crean abiertos para él y su modo final se pone al acabar.
@@ -1113,11 +1143,12 @@ async fn copiar_todo(
         )
         .await
         {
-            Ok(ResultadoCopia::Hecho(bytes)) => {
+            Ok(ResultadoCopia::Hecho { bytes, apartado }) => {
                 hechos += bytes;
                 ficheros_hechos += 1;
                 copiados.push(fichero.clone());
                 motor.escrito.store(true, Ordering::Relaxed);
+                apartados.extend(apartado);
                 // Tras el `rename` del parcial (T56): el fichero ya está en su
                 // sitio, así que un fallo aquí no lo deshace pero se dice.
                 if let Some(permisos) = fichero.permisos {
@@ -1183,6 +1214,7 @@ async fn copiar_todo(
     let fin = FinMotor {
         estado: estado_final,
         fallo,
+        aviso: aviso_de_apartados(&apartados),
         bytes_hechos: hechos,
         ficheros_hechos,
         omitidos,
@@ -1287,7 +1319,12 @@ async fn borrar_origenes(
 }
 
 enum ResultadoCopia {
-    Hecho(u64),
+    /// Copiado: los bytes y, si al sustituir el destino quedó el original
+    /// apartado sin borrar, su nombre.
+    Hecho {
+        bytes: u64,
+        apartado: Option<String>,
+    },
     Cancelada,
 }
 
@@ -1381,7 +1418,10 @@ async fn copiar_bajada(
     }
     std::fs::rename(&parcial, &fichero.destino)
         .map_err(|error| format!("{}: {error}", fichero.destino))?;
-    Ok(ResultadoCopia::Hecho(total))
+    Ok(ResultadoCopia::Hecho {
+        bytes: total,
+        apartado: None,
+    })
 }
 
 async fn copiar_subida(
@@ -1446,10 +1486,13 @@ async fn copiar_subida(
     // Sobre un fichero que ya existe también (el `rename` de SFTP v3 de
     // OpenSSH falla si el destino existe): lo resuelve el renombrador del
     // canal.
-    renombrador
+    let sustitucion = renombrador
         .renombrar_sobre(sesion, &parcial, &fichero.destino)
         .await?;
-    Ok(ResultadoCopia::Hecho(total))
+    Ok(ResultadoCopia::Hecho {
+        bytes: total,
+        apartado: sustitucion.apartado_sin_borrar,
+    })
 }
 
 // ---------------------------------------------------------------- borrado
@@ -1820,8 +1863,14 @@ async fn terminar(estado: &Arc<tokio::sync::Mutex<EstadoServidor>>, id: u32, fin
         let info = &mut transferencia.info;
         if !transferencia.abortada {
             info.estado = fin.estado;
-            info.error = fin.fallo.clone();
+            info.error = fin.error();
             info.terminada_en = Some(fecha_ahora_epoca());
+        } else if let Some(aviso) = &fin.aviso {
+            // Abortada por una caída: su motivo se queda y el aviso va detrás.
+            info.error = Some(match info.error.take() {
+                Some(motivo) => format!("{motivo} · {aviso}"),
+                None => aviso.clone(),
+            });
         }
         info.omitidos = fin.omitidos;
         info.fichero_actual = None;
@@ -2176,6 +2225,66 @@ mod pruebas {
         assert!(detalle.contains("static"), "{detalle}");
         assert!(detalle.contains("2 omitidos"), "{detalle}");
         assert!(!detalle.contains("edición"), "{detalle}");
+    }
+
+    /// D505: el original apartado que no se pudo borrar al sustituir (en tres
+    /// pasos) guarda el contenido anterior con un nombre que nadie conoce: la
+    /// persona lo ve en la fila de la transferencia, que sigue «hecha», y en
+    /// REGISTRO; con un fallo, detrás de él.
+    #[test]
+    fn el_original_apartado_sin_borrar_se_avisa_en_la_transferencia() {
+        assert_eq!(aviso_de_apartados(&[]), None);
+        let apartado = "/srv/app/app.conf.magi-viejo-0123456789ab".to_string();
+        let aviso = aviso_de_apartados(std::slice::from_ref(&apartado)).unwrap();
+        assert_eq!(
+            aviso,
+            format!("el original sustituido quedó en {apartado}: no se pudo borrar")
+        );
+        let varios = aviso_de_apartados(&[
+            apartado.clone(),
+            "/srv/app/b.magi-viejo-1".to_string(),
+            "/srv/app/c.magi-viejo-2".to_string(),
+        ])
+        .unwrap();
+        assert!(
+            varios.contains(&format!("{apartado} (y 2 más)")),
+            "{varios}"
+        );
+
+        let mut fin = FinMotor {
+            estado: EstadoTransferencia::Hecha,
+            fallo: None,
+            aviso: Some(aviso.clone()),
+            bytes_hechos: 100,
+            ficheros_hechos: 1,
+            omitidos: 0,
+            borrado: ResultadoBorrado::default(),
+        };
+        assert_eq!(fin.error(), Some(aviso.clone()));
+        fin.fallo = Some("/destino: permiso denegado".to_string());
+        assert_eq!(
+            fin.error(),
+            Some(format!("/destino: permiso denegado · {aviso}"))
+        );
+        fin.aviso = None;
+        assert_eq!(fin.error().as_deref(), Some("/destino: permiso denegado"));
+        fin.fallo = None;
+        assert_eq!(fin.error(), None);
+
+        // Con la copia hecha, la anotación es de éxito y lleva el aviso.
+        let mut cola = Cola::default();
+        let id = encolar(&mut cola, 1, "/home/usuario/app.conf");
+        cola.despachar();
+        {
+            let info = &mut cola.obtener_mut(id).unwrap().info;
+            info.estado = EstadoTransferencia::Hecha;
+            info.error = Some(aviso.clone());
+        }
+        let cierre = cola.cerrar(id).expect("se cierra");
+        let (_, detalle, resultado) = cierre.anotacion.expect("con anotación");
+        assert!(detalle.contains(&apartado), "{detalle}");
+        assert_eq!(resultado, ResultadoRegistro::Ok);
+        assert_eq!(cierre.resultado, ResultadoSincronizacion::Ok);
     }
 
     #[test]

@@ -35,7 +35,7 @@ const ALTO_MAXIMO_SUGERENCIAS: u16 = 6;
 const ALTO_MINIMO_DEBAJO: u16 = 2 + 3;
 /// Tope de filas de túnel que muestra el bloque.
 const MAX_FILAS_TUNELES: usize = 4;
-/// Tope de permisos que enseña el bloque AGENTES; el resto, en una línea «y N
+/// Tope de modos que enseña el bloque AGENTES; el resto, en una línea «y N
 /// más».
 const MAX_FILAS_AGENTES: usize = 6;
 /// Columna en la que empiezan los campos de ruta, patrón y comando del bloque
@@ -139,7 +139,7 @@ impl Formulario {
 
 /// Construye el formulario. `agente_no_disponible` añade el aviso al campo
 /// Identidad y `ahora` (una fecha RFC 3339) es el instante contra el que el
-/// bloque AGENTES cuenta lo que queda de cada permiso. En ASCII no queda
+/// bloque AGENTES cuenta lo que queda de cada modo. En ASCII no queda
 /// ningún glifo Unicode.
 pub fn formulario(
     ficha: &Ficha,
@@ -191,7 +191,7 @@ struct Constructor<'a> {
     tema: &'a Tema,
     ancho: usize,
     estrecho: bool,
-    /// Instante del pintado (RFC 3339), para los permisos del bloque AGENTES.
+    /// Instante del pintado (RFC 3339), para los modos del bloque AGENTES.
     ahora: &'a str,
     lineas: Vec<Line<'static>>,
     posiciones: Vec<PosicionCampo>,
@@ -918,11 +918,12 @@ impl Constructor<'_> {
         self.lineas.push(Line::from(pie));
     }
 
-    /// Bloque AGENTES (Fase 18): la casilla «Nunca para agentes», que es otra
-    /// vista del campo de etiquetas (pone o quita `sin-agentes`), y debajo los
-    /// permisos de agentes vigentes que cubren el host **tal como está en el
-    /// formulario**: marcar la casilla o cambiar la etiqueta o el grupo lo
-    /// cambia al momento, sin guardar. Solo en hosts SSH: los agentes no ven
+    /// Bloque AGENTES (Fase 18; Fase 18b): la casilla «Nunca para agentes», que
+    /// es otra vista del campo de etiquetas (pone o quita `sin-agentes`), y
+    /// debajo los modos para agentes vigentes que cubren el host **tal como está
+    /// en el formulario** (modo, por qué destino y cuánto queda): marcar la
+    /// casilla o cambiar la etiqueta o el grupo lo cambia al momento, sin
+    /// guardar. Solo en hosts SSH: los agentes no ven
     /// escritorios y ahí ni la casilla ni el bloque salen.
     fn agentes(&mut self) {
         let ficha = self.ficha;
@@ -960,7 +961,7 @@ impl Constructor<'_> {
         }
         match &vista {
             VistaAgentesFicha::SinDatos => notas.push(NotaAgentes::suelta(
-                "sin datos: no se pudieron leer los permisos de los agentes",
+                "sin datos: no se pudieron leer los modos de los agentes",
                 Style::default().fg(tema.paleta.critico),
             )),
             VistaAgentesFicha::Oculto { anulados } => {
@@ -970,14 +971,14 @@ impl Constructor<'_> {
                 ));
                 if !anulados.is_empty() {
                     notas.push(NotaAgentes::suelta(
-                        "sus permisos no valen mientras la lleve:",
+                        "sus modos no valen mientras la lleve:",
                         estilo_nota,
                     ));
                     notas_de_filas(&mut notas, anulados, estilo_apagado, estilo_apagado);
                 }
             }
             VistaAgentesFicha::Cubierto { filas } if filas.is_empty() => notas.push(
-                NotaAgentes::suelta("ningún agente tiene permiso sobre este host", estilo_nota),
+                NotaAgentes::suelta("ningún modo para agentes cubre este host", estilo_nota),
             ),
             VistaAgentesFicha::Cubierto { filas } => {
                 notas_de_filas(&mut notas, filas, estilo_nota, estilo_apagado);
@@ -1271,7 +1272,7 @@ impl Constructor<'_> {
 }
 
 /// Una nota del bloque AGENTES: un texto que se parte por palabras o la fila de
-/// un permiso, que se parte entre datos.
+/// un modo, que se parte entre datos.
 enum NotaAgentes {
     Texto { texto: String, estilo: Style },
     Fila { partes: Vec<String>, estilo: Style },
@@ -1286,7 +1287,7 @@ impl NotaAgentes {
     }
 }
 
-/// Las filas de permisos del bloque AGENTES, con su tope y la línea «y N más».
+/// Las filas de modos del bloque AGENTES, con su tope y la línea «y N más».
 fn notas_de_filas(
     notas: &mut Vec<NotaAgentes>,
     filas: &[FilaAgente],
@@ -1307,22 +1308,17 @@ fn notas_de_filas(
     }
 }
 
-/// Los datos de una fila de permiso: agente, nivel, de qué destino viene,
-/// «sensibles» si lo tiene y cuánto falta.
+/// Los datos de una fila de modo: el modo, de qué destino viene y cuánto
+/// falta.
 fn partes_de_fila(fila: &FilaAgente) -> Vec<String> {
-    let mut partes = vec![
-        fila.agente.clone(),
-        fila.nivel.como_texto().to_string(),
+    vec![
+        fila.modo.para_persona().to_string(),
         fila.origen.clone(),
-    ];
-    if fila.sensibles {
-        partes.push("sensibles".to_string());
-    }
-    partes.push(format!("quedan {}", texto_de_restante(fila.restante_min)));
-    partes
+        format!("quedan {}", texto_de_restante(fila.restante_min)),
+    ]
 }
 
-/// Parte la fila de un permiso en líneas de `ancho` como mucho, siempre entre
+/// Parte la fila de un modo en líneas de `ancho` como mucho, siempre entre
 /// dos datos y con el punto al final de la línea de arriba (nunca una línea que
 /// empiece por el separador). Un dato que por sí solo no cabe se parte por
 /// palabras. En ASCII, todo pasa por el degradador de siempre.
@@ -2376,10 +2372,10 @@ mod pruebas {
 
     /// Alto del formulario en modo normal: los campos y sus cabeceras (con el
     /// bloque SESIONES de la Fase 16, sin su aviso, y el bloque AGENTES de la
-    /// Fase 18 sin ningún permiso: cinco líneas más).
+    /// Fase 18 sin ningún modo: cinco líneas más).
     const ALTO_NORMAL: u16 = 38;
 
-    /// El instante de los pintados de prueba: lo que queda de un permiso se
+    /// El instante de los pintados de prueba: lo que queda de un modo se
     /// cuenta desde aquí, no desde el reloj.
     const AHORA: &str = "2026-12-06T12:00:00+00:00";
 
@@ -2424,7 +2420,7 @@ mod pruebas {
         filas
     }
 
-    /// Como `pintar`, pero sin exigir el alto de la ficha sin permisos.
+    /// Como `pintar`, pero sin exigir el alto de la ficha sin modos.
     fn pintar_normal(ficha: &Ficha, ancho: u16) -> Vec<String> {
         pintar_con(ficha, ancho, false, &Tema::respaldo())
     }
@@ -3000,30 +2996,22 @@ mod pruebas {
         }
     }
 
-    // ------------------------------------------------- bloque AGENTES (F18)
+    // ------------------------------------------------- bloque AGENTES (F18b)
 
-    use crate::almacen::agentes::{DestinoPermiso, NivelAgente, PermisoAgente};
-    use crate::app::ficha_agentes::{AgenteLeido, AgentesDeFicha};
+    use crate::almacen::agentes::{DestinoModo, ModoAgente, ModoDado};
+    use crate::app::ficha_agentes::AgentesDeFicha;
     use crate::ui::componentes::{Opcion, ValorOpcion};
 
-    /// Un permiso de agente que caduca en `caduca` (RFC 3339), sin retirar.
-    fn permiso(
-        id: i64,
-        nivel: NivelAgente,
-        sensibles: bool,
-        caduca: &str,
-        destinos: Vec<DestinoPermiso>,
-    ) -> PermisoAgente {
-        PermisoAgente {
+    /// Un modo para agentes que caduca en `caduca` (RFC 3339), sin quitar.
+    fn modo(id: i64, modo: ModoAgente, caduca: &str, destinos: Vec<DestinoModo>) -> ModoDado {
+        ModoDado {
             id,
-            agente_id: 1,
-            nivel,
-            sensibles,
+            modo,
             creado_en: "2026-12-06T08:00:00+00:00".to_string(),
             caduca_en: caduca.to_string(),
             renovado_en: None,
-            retirado_en: None,
-            retirado_por: None,
+            quitado_en: None,
+            quitado_por: None,
             destinos,
         }
     }
@@ -3031,16 +3019,9 @@ mod pruebas {
     /// Una caducidad muy lejana, pero legible.
     const CADUCA_LEJOS: &str = "2999-01-01T00:00:00+00:00";
 
-    fn agente(nombre: &str, permisos: Vec<PermisoAgente>) -> AgenteLeido {
-        AgenteLeido {
-            nombre: nombre.to_string(),
-            permisos,
-        }
-    }
-
     /// La ficha del host 1 (etiquetas `web` y `crítico`) en el grupo
-    /// `produccion` (id 7), con estos agentes leídos.
-    fn ficha_con_agentes(agentes: Vec<AgenteLeido>) -> Ficha {
+    /// `produccion` (id 7), con estos modos leídos.
+    fn ficha_con_agentes(modos: Vec<ModoDado>) -> Ficha {
         let mut ficha = ficha_de_prueba();
         ficha.grupo = Desplegable::nuevo(vec![
             Opcion {
@@ -3053,51 +3034,54 @@ mod pruebas {
             },
         ]);
         ficha.grupo.seleccionar_valor(&ValorOpcion::Grupo(7));
-        ficha.agentes = AgentesDeFicha::Leidos(agentes);
+        ficha.agentes = AgentesDeFicha::Leidos(modos);
         ficha
     }
 
-    /// Dos agentes con permisos por host, grupo y etiqueta (a 5 h, 90 min,
-    /// 2 d 4 h y 45 min de `AHORA`).
-    fn agentes_de_ejemplo() -> Vec<AgenteLeido> {
+    /// Modos por host, grupo, etiqueta y «todos» (a 5 h, 90 min, 2 d 4 h y
+    /// 3 h de `AHORA`), uno que no cubre el host y uno quitado.
+    fn modos_de_ejemplo() -> Vec<ModoDado> {
+        let mut quitado = modo(
+            6,
+            ModoAgente::ConAprobacion,
+            CADUCA_LEJOS,
+            vec![DestinoModo::Host(1)],
+        );
+        quitado.quitado_en = Some("2026-12-06T09:00:00+00:00".to_string());
+        quitado.quitado_por = Some("usuario".to_string());
         vec![
-            agente(
-                "opencode",
-                vec![permiso(
-                    3,
-                    NivelAgente::Operar,
-                    true,
-                    "2026-12-08T16:00:00+00:00",
-                    vec![DestinoPermiso::Etiqueta("web".to_string())],
-                )],
+            modo(
+                3,
+                ModoAgente::Mirar,
+                "2026-12-08T16:00:00+00:00",
+                vec![DestinoModo::Etiqueta("web".to_string())],
             ),
-            agente(
-                "claude",
-                vec![
-                    permiso(
-                        1,
-                        NivelAgente::Mirar,
-                        false,
-                        "2026-12-06T13:30:00+00:00",
-                        vec![DestinoPermiso::Grupo(7)],
-                    ),
-                    permiso(
-                        2,
-                        NivelAgente::Shell,
-                        false,
-                        "2026-12-06T17:00:00+00:00",
-                        vec![DestinoPermiso::Host(1), DestinoPermiso::Grupo(7)],
-                    ),
-                    // No cubre este host.
-                    permiso(
-                        4,
-                        NivelAgente::Shell,
-                        false,
-                        "2026-12-06T12:45:00+00:00",
-                        vec![DestinoPermiso::Host(99)],
-                    ),
-                ],
+            modo(
+                1,
+                ModoAgente::Mirar,
+                "2026-12-06T13:30:00+00:00",
+                vec![DestinoModo::Grupo(7)],
             ),
+            modo(
+                2,
+                ModoAgente::ConAprobacion,
+                "2026-12-06T17:00:00+00:00",
+                vec![DestinoModo::Host(1), DestinoModo::Grupo(7)],
+            ),
+            modo(
+                5,
+                ModoAgente::Mirar,
+                "2026-12-06T15:00:00+00:00",
+                vec![DestinoModo::Todos],
+            ),
+            // No cubre este host.
+            modo(
+                4,
+                ModoAgente::ConAprobacion,
+                "2026-12-06T12:45:00+00:00",
+                vec![DestinoModo::Host(99)],
+            ),
+            quitado,
         ]
     }
 
@@ -3113,7 +3097,7 @@ mod pruebas {
     }
 
     #[test]
-    fn el_bloque_agentes_sin_ningun_permiso_lo_dice() {
+    fn el_bloque_agentes_sin_ningun_modo_lo_dice() {
         let ficha = ficha_con_agentes(Vec::new());
         let filas = pintar(&ficha, 140);
         // Cabecera, casilla y el aviso, y a continuación el pie.
@@ -3122,7 +3106,7 @@ mod pruebas {
             [
                 " AGENTES",
                 "  [ ] Nunca para agentes (etiqueta sin-agentes)",
-                "      ningún agente tiene permiso sobre este host",
+                "      ningún modo para agentes cubre este host",
             ]
         );
         // Es el último bloque del formulario, tras TERMINAL.
@@ -3137,39 +3121,42 @@ mod pruebas {
     }
 
     #[test]
-    fn el_bloque_agentes_enseña_una_linea_por_permiso_vigente_que_cubre_el_host() {
-        let ficha = ficha_con_agentes(agentes_de_ejemplo());
+    fn el_bloque_agentes_enseña_una_linea_por_modo_vigente_que_cubre_el_host() {
+        let ficha = ficha_con_agentes(modos_de_ejemplo());
         let filas = bloque_agentes(&pintar_normal(&ficha, 140));
         assert_eq!(
             filas,
             [
                 " AGENTES",
                 "  [ ] Nunca para agentes (etiqueta sin-agentes)",
-                "      claude · shell · por host, grupo «produccion» · quedan 5 h",
-                "      claude · mirar · por grupo «produccion» · quedan 1 h 30 min",
-                "      opencode · operar · por etiqueta «web» · sensibles · quedan 2 d 4 h",
+                "      con aprobación · por host, grupo «produccion» · quedan 5 h",
+                "      mirar · por grupo «produccion» · quedan 1 h 30 min",
+                "      mirar · por todos los hosts · quedan 3 h",
+                "      mirar · por etiqueta «web» · quedan 2 d 4 h",
             ]
         );
     }
 
     #[test]
     fn con_la_casilla_marcada_el_bloque_dice_que_ningun_agente_ve_el_host() {
-        let mut ficha = ficha_con_agentes(agentes_de_ejemplo());
+        let mut ficha = ficha_con_agentes(modos_de_ejemplo());
         ficha.fijar_sin_agentes(true);
         let filas = bloque_agentes(&pintar_normal(&ficha, 140));
+        // «Todos» tampoco lo cubre con la etiqueta, pero lo cubriría sin ella.
         assert_eq!(
             filas,
             [
                 " AGENTES",
                 "  [x] Nunca para agentes (etiqueta sin-agentes)",
                 "      ningún agente verá este host (sin-agentes)",
-                "      sus permisos no valen mientras la lleve:",
-                "      claude · shell · por host, grupo «produccion» · quedan 5 h",
-                "      claude · mirar · por grupo «produccion» · quedan 1 h 30 min",
-                "      opencode · operar · por etiqueta «web» · sensibles · quedan 2 d 4 h",
+                "      sus modos no valen mientras la lleve:",
+                "      con aprobación · por host, grupo «produccion» · quedan 5 h",
+                "      mirar · por grupo «produccion» · quedan 1 h 30 min",
+                "      mirar · por todos los hosts · quedan 3 h",
+                "      mirar · por etiqueta «web» · quedan 2 d 4 h",
             ]
         );
-        // Sin permisos que anular, solo lo primero.
+        // Sin modos que anular, solo lo primero.
         let mut ficha = ficha_con_agentes(Vec::new());
         ficha.fijar_sin_agentes(true);
         let filas = bloque_agentes(&pintar_normal(&ficha, 140));
@@ -3187,25 +3174,24 @@ mod pruebas {
             [
                 " AGENTES",
                 "  [ ] Nunca para agentes (etiqueta sin-agentes)",
-                "      sin datos: no se pudieron leer los permisos de los agentes",
+                "      sin datos: no se pudieron leer los modos de los agentes",
             ]
         );
     }
 
     #[test]
     fn el_bloque_agentes_corta_las_filas_de_mas_y_dice_cuantas() {
-        let permisos: Vec<PermisoAgente> = (0..9)
+        let modos: Vec<ModoDado> = (0..9)
             .map(|n| {
-                permiso(
+                modo(
                     n,
-                    NivelAgente::Mirar,
-                    false,
+                    ModoAgente::Mirar,
                     "2026-12-06T14:00:00+00:00",
-                    vec![DestinoPermiso::Host(1)],
+                    vec![DestinoModo::Host(1)],
                 )
             })
             .collect();
-        let ficha = ficha_con_agentes(vec![agente("claude", permisos)]);
+        let ficha = ficha_con_agentes(modos);
         let filas = bloque_agentes(&pintar_normal(&ficha, 140));
         // Cabecera, casilla, seis filas y la línea del resto.
         assert_eq!(filas.len(), 2 + MAX_FILAS_AGENTES + 1, "{filas:?}");
@@ -3214,7 +3200,7 @@ mod pruebas {
 
     #[test]
     fn los_hosts_de_escritorio_no_enseñan_ni_la_casilla_ni_el_bloque() {
-        let mut ficha = ficha_con_agentes(agentes_de_ejemplo());
+        let mut ficha = ficha_con_agentes(modos_de_ejemplo());
         ficha.tipo = TipoHost::Rdp;
         for (ancho, estrecho) in [(140, false), (58, true)] {
             let formulario = construir(&ficha, ancho, estrecho, &Tema::respaldo());
@@ -3231,7 +3217,7 @@ mod pruebas {
 
     #[test]
     fn el_bloque_agentes_no_se_sale_del_ancho_ni_pierde_palabras_en_estrecho() {
-        let ficha = ficha_con_agentes(agentes_de_ejemplo());
+        let ficha = ficha_con_agentes(modos_de_ejemplo());
         for ancho in [47u16, 52, 58, 79] {
             let filas = pintar_con(&ficha, ancho, true, &Tema::respaldo());
             let bloque = bloque_agentes(&filas);
@@ -3245,13 +3231,13 @@ mod pruebas {
             let texto = bloque.join(" ");
             for palabra in [
                 "Nunca para agentes",
-                "claude",
-                "shell",
+                "con aprobación",
+                "mirar",
                 "por host, grupo «produccion»",
                 "quedan 5 h",
                 "quedan 1 h 30 min",
-                "opencode",
-                "sensibles",
+                "por todos los hosts",
+                "por etiqueta «web»",
                 "quedan 2 d 4 h",
             ] {
                 let junto: Vec<&str> = texto.split_whitespace().collect();
@@ -3268,7 +3254,7 @@ mod pruebas {
 
     #[test]
     fn el_bloque_agentes_en_ascii_no_lleva_glifos_unicode() {
-        let mut ficha = ficha_con_agentes(agentes_de_ejemplo());
+        let mut ficha = ficha_con_agentes(modos_de_ejemplo());
         let mut tema = Tema::respaldo();
         tema.ascii = true;
         tema.glifos = crate::tema::Glifos::ascii();
@@ -3286,7 +3272,10 @@ mod pruebas {
                 // parte la fila).
                 if ancho == 140 {
                     let texto = filas.join("\n");
-                    assert!(texto.contains("claude - shell - por host, grupo \"produccion\""));
+                    assert!(
+                        texto.contains("con aprobación - por host, grupo \"produccion\""),
+                        "{texto}"
+                    );
                 }
             }
         }
@@ -3294,7 +3283,7 @@ mod pruebas {
 
     #[test]
     fn la_casilla_es_un_campo_del_formulario_con_sus_notas_colgando() {
-        let mut ficha = ficha_con_agentes(agentes_de_ejemplo());
+        let mut ficha = ficha_con_agentes(modos_de_ejemplo());
         ficha.campo = CampoFicha::SinAgentes;
         let tema = Tema::respaldo();
         let formulario = construir(&ficha, 140, false, &tema);
@@ -3304,8 +3293,8 @@ mod pruebas {
             .iter()
             .rposition(|fila| fila.contains("Espacio marca"))
             .unwrap() as u16;
-        // Las filas de permisos y el pie cuelgan de ella: se ven con ella si
-        // hay sitio.
+        // Las filas de modos y el pie cuelgan de ella: se ven con ella si hay
+        // sitio.
         assert_eq!(casilla.linea + casilla.cola, pie);
         let desde = formulario.desplazamiento(CampoFicha::SinAgentes, 10);
         assert!(desde <= casilla.primera && pie < desde + 10, "{desde}");
@@ -3318,28 +3307,23 @@ mod pruebas {
 
     #[test]
     fn el_bloque_agentes_no_entra_en_panico_con_anchos_diminutos_ni_con_datos_extremos() {
-        // Un permiso que caduca en el año 9999 y otro con nombre y origen
-        // enormes y caracteres de control.
+        // Un modo que caduca en el año 9999 y otro con una etiqueta enorme y
+        // caracteres de control.
         let largo = "á".repeat(300);
-        let mut ficha = ficha_con_agentes(vec![agente(
-            &largo,
-            vec![
-                permiso(
-                    1,
-                    NivelAgente::Shell,
-                    true,
-                    "9999-12-31T23:59:59+00:00",
-                    vec![DestinoPermiso::Host(1)],
-                ),
-                permiso(
-                    2,
-                    NivelAgente::Mirar,
-                    false,
-                    CADUCA_LEJOS,
-                    vec![DestinoPermiso::Etiqueta(format!("{largo}\u{1b}[2J"))],
-                ),
-            ],
-        )]);
+        let mut ficha = ficha_con_agentes(vec![
+            modo(
+                1,
+                ModoAgente::ConAprobacion,
+                "9999-12-31T23:59:59+00:00",
+                vec![DestinoModo::Host(1)],
+            ),
+            modo(
+                2,
+                ModoAgente::Mirar,
+                CADUCA_LEJOS,
+                vec![DestinoModo::Etiqueta(format!("{largo}\u{1b}[2J"))],
+            ),
+        ]);
         ficha.etiquetas = CampoTexto::nuevo(format!("web {largo}"));
         for marcada in [false, true] {
             ficha.fijar_sin_agentes(marcada);

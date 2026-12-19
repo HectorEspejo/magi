@@ -1,19 +1,39 @@
 #!/bin/sh
 # sudo falso para las pruebas de servicios (F13). El helper compartido
 # sustituye @DIR@ por el directorio de estado de la prueba.
-# $ESTADO/sudo_modo: sin_clave | con_clave | sin_sudo
+# $ESTADO/sudo_modo: sin_clave | con_clave | sin_sudo, o los que imitan otros
+#   hosts (cierre de la F18, D504):
+#   rs_con_clave  sudo-rs con contraseña: sin -S, «interactive authentication is
+#                 required»; con -S, como con_clave.
+#   rs_sin_sudo   sudo-rs a quien no puede: «I'm sorry … I'm afraid I can't do
+#                 that», también con -S.
+#   raro          sin -S, un fallo que MAGI no reconoce (un PAM que falla);
+#                 con -S, como con_clave.
+#   lento         sin -S no contesta en 30 s (un PAM lento); con -S, como
+#                 con_clave.
 # $ESTADO/sudo_clave: contraseña buena
 # $ESTADO/sudo_solo: si existe, órdenes permitidas (una por línea)
+# $ESTADO/sudo_respeta_nnp (vía libre, Fase 18b; opcional): si existe y el
+#   proceso corre con la bandera «no new privileges», falla como el sudo de
+#   verdad, con su mensaje, antes de mirar nada más. Sin el marcador no la mira
+#   (las pruebas de servicios pueden correr dentro de un sandbox con ella).
+# $ESTADO/$MAGI_USUARIO/sudo_modo (opcional): el modo de un host de prueba en
+#   concreto (cada host entra con su usuario); si no está, el general.
 ESTADO="@DIR@"
 echo "sudo $*" >> "$ESTADO/llamadas"
-modo=$(cat "$ESTADO/sudo_modo" 2>/dev/null || echo sin_clave)
+if [ -f "$ESTADO/sudo_respeta_nnp" ] &&
+    awk '$1 == "NoNewPrivs:" && $2 == "1" { encontrado = 1 } END { exit !encontrado }' /proc/self/status 2>/dev/null; then
+  echo 'sudo: The "no new privileges" flag is set, which prevents sudo from running as root.' >&2
+  echo 'sudo: If sudo is running in a container, you may need to adjust the container configuration to disable the flag.' >&2
+  exit 1
+fi
+modo=$(cat "$ESTADO/${MAGI_USUARIO:-}/sudo_modo" 2>/dev/null || cat "$ESTADO/sudo_modo" 2>/dev/null || echo sin_clave)
 clave=$(cat "$ESTADO/sudo_clave" 2>/dev/null || echo secreta)
 leer=no
-quieto=no
 validar=no
 while [ "$#" -gt 0 ]; do
   case $1 in
-    -n) quieto=si; shift ;;
+    -n) shift ;;
     -S) leer=si; shift ;;
     -p) shift; [ "$#" -gt 0 ] && shift ;;
     -v) validar=si; shift ;;
@@ -27,15 +47,35 @@ intento=
 if [ "$leer" = si ]; then
   IFS= read -r intento || intento=
 fi
+if [ "$leer" = no ]; then
+  case $modo in
+    rs_con_clave)
+      echo "sudo: interactive authentication is required" >&2
+      exit 1
+      ;;
+    raro)
+      echo "sudo: PAM account management error: Authentication service cannot retrieve authentication info" >&2
+      exit 1
+      ;;
+    lento)
+      # Con exec, el `timeout` de quien llama mata al propio sleep.
+      exec sleep 30
+      ;;
+  esac
+fi
 case $modo in
   sin_sudo)
     echo "usuario is not in the sudoers file.  This incident will be reported." >&2
     exit 1
     ;;
+  rs_sin_sudo)
+    echo "sudo: I'm sorry usuario. I'm afraid I can't do that" >&2
+    exit 1
+    ;;
   sin_clave)
     :
     ;;
-  con_clave)
+  con_clave|rs_con_clave|raro|lento)
     if [ "$leer" = no ]; then
       echo "sudo: a password is required" >&2
       exit 1

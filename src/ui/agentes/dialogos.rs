@@ -1,6 +1,12 @@
-//! Pintado de los diálogos de la vista Agentes (informe de la Fase 18, §6.2 y
-//! §6.3): NUEVO AGENTE, la clave que se enseña una sola vez, DAR PERMISO y LO
-//! QUE VIO EL AGENTE.
+//! Pintado de los diálogos de la vista Agentes (informe de la Fase 18b, §6.4 y
+//! §6.6): MODO PARA AGENTES (con PREPARADO, la vía libre preparada), ACEPTAR
+//! LA VÍA LIBRE, CONFIGURAR UN AGENTE y LO QUE VIO EL AGENTE. FIN DE LA VÍA
+//! LIBRE (§6.5) se pinta en `fin_libre.rs`.
+//!
+//! PREPARADO va al final del cuerpo de MODO PARA AGENTES: lo que se abre con
+//! `Ctrl+K` tiene que haberse pintado hasta su última fila (lo apunta
+//! `App::sincronizar_agentes`), y cada host dice su clase con glifo, color y
+//! texto (T5: nunca solo con el color).
 //!
 //! Todos son una `Hoja` de `dialogos.rs`: encogen al área, el pie con las
 //! teclas queda fijo abajo y el cuerpo se desplaza (siguiendo el foco en los
@@ -14,10 +20,14 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::Frame;
 
-use crate::almacen::agentes::NivelAgente;
+use crate::agentes::clave::EstadoFichero;
+use crate::agentes::config_claude::ClienteBloque;
+use crate::agentes::modos::frase_del_modo;
+use crate::agentes::peticiones::ClasePreparado;
+use crate::almacen::agentes::ModoAgente;
 use crate::app::agentes::dialogos::{
-    texto_de_duracion, CampoNuevo, CampoPermiso, ClaveNueva, DialogoAgentes, FormularioNuevo,
-    FormularioPermiso, OpcionDestino, VistaSalida,
+    texto_de_duracion, CampoConfigurar, CampoModo, DestinoFijo, DialogoAgentes, FilaPreparada,
+    FormularioConfigurar, FormularioModo, OpcionDestino, Preparacion, VistaAceptar, VistaSalida,
 };
 use crate::app::App;
 use crate::tema::Tema;
@@ -29,13 +39,16 @@ use crate::ui::disposicion::{
 };
 
 /// Ancho que pide cada diálogo con sitio.
-const ANCHO_NUEVO: u16 = 64;
-const ANCHO_CLAVE: u16 = 64;
-const ANCHO_PERMISO: u16 = 74;
+const ANCHO_MODO: u16 = 74;
+const ANCHO_ACEPTAR: u16 = 70;
+const ANCHO_CONFIGURAR: u16 = 64;
 const ANCHO_SALIDA: u16 = 100;
+/// Lo más que se rellena la columna del nombre de un host en PREPARADO: uno
+/// más largo va entero y su texto, detrás (la línea se parte, nada se recorta).
+const ANCHO_NOMBRE_PREPARADO: usize = 20;
 /// Ancho de la columna de rótulos de los formularios.
-const ROTULO: usize = 11;
-/// Destinos visibles a la vez en DAR PERMISO.
+const ROTULO: usize = 10;
+/// Destinos visibles a la vez en MODO PARA AGENTES.
 const DESTINOS_VISIBLES: usize = 5;
 /// Ancho mínimo de la columna del nombre de un destino en la lista (con sitio y
 /// en estrecho). La columna crece hasta lo que sobre del área para que los
@@ -51,10 +64,11 @@ pub fn minimo(dialogo: &DialogoAgentes) -> Minimo {
     Minimo {
         tamano: MINIMO_DIALOGO_AGENTES,
         exige: match dialogo {
-            DialogoAgentes::Nuevo(_) => "nuevo agente",
-            DialogoAgentes::Clave(_) => "clave del agente",
-            DialogoAgentes::Permiso(_) => "dar permiso",
+            DialogoAgentes::Modo(_) => "modo para agentes",
+            DialogoAgentes::Aceptar(_) => "aceptar la vía libre",
+            DialogoAgentes::Configurar(_) => "configurar un agente",
             DialogoAgentes::Salida(_) => "lo que vio el agente",
+            DialogoAgentes::Fin(_) => "fin de la vía libre",
         },
     }
 }
@@ -70,16 +84,27 @@ pub fn dibujar_dialogo(
     let tema = &app.tema;
     let estrecho = area.width < ESTRECHO_DIALOGO_AGENTES;
     let (ancho, hoja) = match dialogo {
-        DialogoAgentes::Nuevo(formulario) => (ANCHO_NUEVO, hoja_nuevo(formulario, estrecho, tema)),
-        DialogoAgentes::Clave(clave) => (ANCHO_CLAVE, hoja_clave(clave, estrecho, tema)),
-        DialogoAgentes::Permiso(formulario) => {
-            let (_, ancho_texto) = medidas(area, ANCHO_PERMISO);
+        DialogoAgentes::Modo(formulario) => {
+            let (_, ancho_texto) = medidas(area, ANCHO_MODO);
+            let prefijo = disposicion::prefijo_corto(&app.config.prefijo_escape);
             (
-                ANCHO_PERMISO,
-                hoja_permiso(formulario, estrecho, ancho_texto, tema),
+                ANCHO_MODO,
+                hoja_modo(formulario, estrecho, ancho_texto, &prefijo, tema),
             )
         }
+        DialogoAgentes::Aceptar(vista) => (ANCHO_ACEPTAR, hoja_aceptar(vista, estrecho, tema)),
+        DialogoAgentes::Configurar(formulario) => (
+            ANCHO_CONFIGURAR,
+            hoja_configurar(formulario, estrecho, tema),
+        ),
         DialogoAgentes::Salida(vista) => (ANCHO_SALIDA, hoja_salida(vista, estrecho, tema)),
+        DialogoAgentes::Fin(vista) => {
+            let (_, ancho_texto) = medidas(area, super::fin_libre::ANCHO_FIN);
+            (
+                super::fin_libre::ANCHO_FIN,
+                super::fin_libre::hoja_fin(vista, estrecho, ancho_texto, tema),
+            )
+        }
     };
     hoja.ancla(app.desplazamiento_modal)
         .pintar(marco, area, ancho, tema, disp);
@@ -152,414 +177,795 @@ fn campo(
     ]
 }
 
-// ----------------------------------------------------------- NUEVO AGENTE
+// ------------------------------------------------------ MODO PARA AGENTES
 
-fn hoja_nuevo(formulario: &FormularioNuevo, estrecho: bool, tema: &Tema) -> Hoja {
-    let activo = |campo: CampoNuevo| formulario.foco == campo;
-    let mut cuerpo = Vec::new();
+/// MODO PARA AGENTES. Con el destino fijo (`m` en el panel de agentes de la
+/// pestaña, §6.2), «Destino  web-01 (este host)» en lugar del buscador y la
+/// lista, lo que también lo cubre (se cambia en la vista Agentes) y, si el
+/// host tiene modo propio, «x quitar el suyo»; `prefijo` es el prefijo de la
+/// Sesión en corto (`^]`), para decir cómo se llega a la vista.
+fn hoja_modo(
+    formulario: &FormularioModo,
+    estrecho: bool,
+    ancho_texto: usize,
+    prefijo: &str,
+    tema: &Tema,
+) -> Hoja {
+    let activo = |campo: CampoModo| formulario.foco == campo;
+    let mut cuerpo: Vec<Line<'static>> = Vec::new();
     let mut linea_con_foco = 0;
-    for (indice, (etiqueta, texto, clase)) in [
-        ("Nombre", &formulario.nombre, CampoNuevo::Nombre),
-        ("Nota", &formulario.nota, CampoNuevo::Nota),
+
+    // Modo: los tres, de menos a más. La vía libre elegida, en rojo.
+    if activo(CampoModo::Modo) {
+        linea_con_foco = cuerpo.len();
+    }
+    let mut modo = vec![rotulo("Modo", activo(CampoModo::Modo), tema)];
+    for (indice, posible) in [
+        ModoAgente::Mirar,
+        ModoAgente::ConAprobacion,
+        ModoAgente::Libre,
     ]
     .into_iter()
     .enumerate()
     {
-        if activo(clase) {
-            linea_con_foco = indicador_de_linea(indice);
-        }
-        let mut spans = vec![rotulo(etiqueta, activo(clase), tema)];
-        spans.extend(campo(texto, activo(clase), tema));
-        cuerpo.push(Line::from(spans));
-    }
-    cuerpo.push(Line::from(""));
-    if estrecho {
-        cuerpo.push(tenue("a-z, 0-9 y guiones (32 como mucho).", tema));
-        cuerpo.push(tenue("Después, su clave: una sola vez.", tema));
-    } else {
-        cuerpo.push(tenue(
-            "Nombre: minúsculas, cifras y guiones, hasta 32 caracteres. La nota es opcional.",
-            tema,
-        ));
-        cuerpo.push(tenue(
-            "Al crearlo se enseña su clave, una sola vez: sin permisos todavía.",
-            tema,
-        ));
-    }
-    let mut pie = Vec::new();
-    if let Some(error) = &formulario.error {
-        pie.push(en_error(error.clone(), tema));
-    }
-    pie.push(teclas(
-        &if estrecho {
-            vec![("↵", "crear"), ("⇥", "campo"), ("esc", "cancelar")]
-        } else {
-            vec![
-                ("↵", "crear"),
-                ("⇥", "siguiente campo"),
-                ("esc", "cancelar"),
-            ]
-        },
-        tema,
-    ));
-    Hoja::nueva("NUEVO AGENTE", cuerpo, pie).foco(linea_con_foco)
-}
-
-/// La línea del cuerpo de un campo (los campos van uno por línea desde la 0).
-fn indicador_de_linea(indice: usize) -> usize {
-    indice
-}
-
-// ----------------------------------------------------------- la clave
-
-fn hoja_clave(clave: &ClaveNueva, estrecho: bool, tema: &Tema) -> Hoja {
-    let punto = tema.glifos.punto_medio;
-    let mut cuerpo = vec![Line::from(vec![
-        rotulo("Agente", false, tema),
-        Span::styled(
-            clave.nombre.clone(),
-            Style::default()
-                .fg(tema.paleta.texto)
-                .add_modifier(Modifier::BOLD),
-        ),
-    ])];
-    cuerpo.push(Line::from(""));
-    cuerpo.push(normal(
-        if clave.rehecha {
-            "Clave nueva (la anterior ya no vale; solo se enseña ahora):"
-        } else {
-            "Clave (solo se enseña ahora):"
-        },
-        tema,
-    ));
-    // La clave entera, en una sola línea que la `Hoja` parte si no cabe.
-    cuerpo.push(Line::from(Span::styled(
-        (*clave.clave).clone(),
-        Style::default()
-            .fg(tema.paleta.acento)
-            .add_modifier(Modifier::BOLD),
-    )));
-    cuerpo.push(Line::from(""));
-    if estrecho {
-        cuerpo.push(normal("c  copiar para Claude Code", tema));
-        cuerpo.push(normal("g  copiar el genérico", tema));
-    } else {
-        cuerpo.push(normal(
-            "c  copiar el bloque de Claude Code (orden y sandbox)",
-            tema,
-        ));
-        cuerpo.push(normal("g  copiar el bloque genérico (mcpServers)", tema));
-    }
-    cuerpo.push(Line::from(""));
-    cuerpo.push(tenue(
-        if clave.rehecha {
-            "Sus permisos siguen como estaban."
-        } else {
-            "Sin permisos todavía: dáselos con p en la vista."
-        },
-        tema,
-    ));
-    cuerpo.push(tenue(
-        "Lo que el agente lea de tus hosts sale hacia el proveedor de su modelo.",
-        tema,
-    ));
-    let pie = vec![teclas(
-        &if estrecho {
-            vec![("c", "Claude"), ("g", "genérico"), ("esc", "cerrar")]
-        } else {
-            vec![
-                ("c", "Claude Code"),
-                ("g", "genérico"),
-                ("esc", "cerrar (no vuelve)"),
-            ]
-        },
-        tema,
-    )];
-    let _ = punto;
-    Hoja::nueva(
-        if clave.rehecha {
-            "CLAVE NUEVA"
-        } else {
-            "NUEVO AGENTE"
-        },
-        cuerpo,
-        pie,
-    )
-}
-
-// ------------------------------------------------------------ DAR PERMISO
-
-fn hoja_permiso(
-    formulario: &FormularioPermiso,
-    estrecho: bool,
-    ancho_texto: usize,
-    tema: &Tema,
-) -> Hoja {
-    let activo = |campo: CampoPermiso| formulario.foco == campo;
-    let mut cuerpo: Vec<Line<'static>> = Vec::new();
-    let mut linea_con_foco = 0;
-
-    // Nivel.
-    if activo(CampoPermiso::Nivel) {
-        linea_con_foco = cuerpo.len();
-    }
-    let mut nivel = vec![rotulo("Nivel", activo(CampoPermiso::Nivel), tema)];
-    for (indice, posible) in [NivelAgente::Mirar, NivelAgente::Operar, NivelAgente::Shell]
-        .into_iter()
-        .enumerate()
-    {
         if indice > 0 {
-            nivel.push(Span::raw("   "));
+            modo.push(Span::raw("   "));
         }
-        nivel.push(Span::styled(
-            format!(
-                "{} {}",
-                opcion(formulario.nivel == posible),
-                posible.como_texto()
-            ),
-            estilo_activo(
-                activo(CampoPermiso::Nivel) && formulario.nivel == posible,
-                tema,
-            ),
+        let elegido = formulario.modo == posible;
+        let estilo = if elegido && posible == ModoAgente::Libre {
+            Style::default()
+                .fg(tema.paleta.critico)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            estilo_activo(activo(CampoModo::Modo) && elegido, tema)
+        };
+        modo.push(Span::styled(
+            format!("{} {}", opcion(elegido), posible.para_persona()),
+            estilo,
         ));
     }
-    cuerpo.push(Line::from(nivel));
+    cuerpo.push(Line::from(modo));
 
-    // Destinos: el buscador y las opciones.
-    let visibles = formulario.visibles();
-    let marcados = formulario.marcados().len();
-    let mut buscador = vec![rotulo("Destinos", activo(CampoPermiso::Destinos), tema)];
-    let buscando = &formulario.busqueda;
-    if buscando.texto.is_empty() {
-        // Sin nada escrito, el cuadro dice qué se busca (con el cursor delante
-        // si es donde se escribe).
-        buscador.push(Span::styled(
-            "[ ".to_string(),
-            Style::default().fg(tema.paleta.acento),
-        ));
-        if activo(CampoPermiso::Destinos) {
-            buscador.push(Span::styled(
-                "\u{2503}".to_string(),
-                Style::default()
-                    .fg(tema.paleta.acento)
-                    .add_modifier(Modifier::BOLD),
-            ));
-        }
-        buscador.push(Span::styled(
-            if estrecho {
-                "host, grupo o etiqueta"
-            } else {
-                "buscar host, grupo o etiqueta"
-            }
-            .to_string(),
-            Style::default().fg(tema.paleta.inactivo),
-        ));
-        buscador.push(Span::styled(
-            " ]".to_string(),
-            Style::default().fg(tema.paleta.acento),
-        ));
-    } else {
-        buscador.extend(campo(buscando, activo(CampoPermiso::Destinos), tema));
-    }
-    if marcados > 0 {
-        buscador.push(Span::styled(
-            format!(
-                "  {marcados} {}",
-                if marcados == 1 { "marcado" } else { "marcados" }
-            ),
-            Style::default().fg(tema.paleta.correcto),
-        ));
-    }
-    if activo(CampoPermiso::Destinos) {
-        linea_con_foco = cuerpo.len();
-    }
-    cuerpo.push(Line::from(buscador));
-
-    let sangria = if estrecho { 1 } else { ROTULO - 2 };
-    let minimo_nombre = if estrecho {
-        ANCHO_NOMBRE_DESTINO_ESTRECHO
-    } else {
-        ANCHO_NOMBRE_DESTINO
-    };
-    let mut hay_aviso = false;
+    // Destinos: el fijo del panel de la pestaña o el buscador y las opciones.
     // El destino resaltado, para la línea fija con su nombre completo.
     let mut resaltado: Option<&OpcionDestino> = None;
-    if visibles.is_empty() {
-        cuerpo.push(Line::from(vec![
-            Span::raw(" ".repeat(sangria + 2)),
-            Span::styled(
-                if formulario.opciones.is_empty() {
-                    "no hay hosts ssh en el inventario".to_string()
-                } else {
-                    "ningún host, grupo ni etiqueta coincide".to_string()
-                },
-                Style::default().fg(tema.paleta.inactivo),
-            ),
-        ]));
-    } else {
-        let resaltada = formulario.cursor.min(visibles.len() - 1);
-        resaltado = visibles
-            .get(resaltada)
-            .and_then(|indice| formulario.opciones.get(*indice));
-        // La columna del nombre y los nombres que caben en ella, de todos los
-        // destinos visibles (no solo de los de la ventana): así la columna no
-        // cambia de ancho ni dos recortes iguales se reparten distinto al
-        // desplazar la lista.
-        let opciones_visibles: Vec<&OpcionDestino> = visibles
-            .iter()
-            .filter_map(|indice| formulario.opciones.get(*indice))
-            .collect();
-        let (ancho_nombre, nombres) = columna_de_nombres(
-            &opciones_visibles,
-            ancho_texto,
-            sangria,
-            minimo_nombre,
-            tema.ascii,
-        );
-        let inicio = disposicion::ventana(0, resaltada, DESTINOS_VISIBLES, visibles.len());
-        for (posicion, indice) in visibles
-            .iter()
-            .enumerate()
-            .skip(inicio)
-            .take(DESTINOS_VISIBLES)
-        {
-            let Some(destino) = formulario.opciones.get(*indice) else {
-                continue;
-            };
-            hay_aviso |= destino.aviso;
-            let nombre_en_columna = nombres.get(posicion).cloned().unwrap_or_default();
-            let es_la_resaltada = posicion == resaltada && activo(CampoPermiso::Destinos);
-            if es_la_resaltada {
-                linea_con_foco = cuerpo.len();
-            }
-            let marca = if es_la_resaltada {
-                tema.glifos.seleccion
-            } else {
-                " "
-            };
-            let estilo_nombre = estilo_activo(es_la_resaltada, tema);
-            let estilo_detalle = if destino.aviso {
-                Style::default().fg(tema.paleta.acento)
-            } else {
-                Style::default().fg(tema.paleta.inactivo)
-            };
-            cuerpo.push(Line::from(vec![
-                Span::raw(" ".repeat(sangria)),
-                Span::styled(marca.to_string(), estilo_nombre),
-                Span::raw(" "),
-                Span::styled(
-                    format!(
-                        "{} {}",
-                        casilla(destino.marcado),
-                        rellenar(&nombre_en_columna, ancho_nombre)
-                    ),
-                    estilo_nombre,
-                ),
-                Span::raw("  "),
-                Span::styled(destino.detalle.clone(), estilo_detalle),
-            ]));
+    if let Some(fijo) = &formulario.fijo {
+        if activo(CampoModo::Destinos) {
+            linea_con_foco = cuerpo.len();
         }
-        if visibles.len() > DESTINOS_VISIBLES {
+        cuerpo.extend(lineas_del_destino_fijo(fijo, estrecho, prefijo, tema));
+    } else {
+        let visibles = formulario.visibles();
+        let marcados = formulario.marcados().len();
+        let mut buscador = vec![rotulo("Destinos", activo(CampoModo::Destinos), tema)];
+        let buscando = &formulario.busqueda;
+        if buscando.texto.is_empty() {
+            // Sin nada escrito, el cuadro dice qué se busca (con el cursor delante
+            // si es donde se escribe).
+            buscador.push(Span::styled(
+                "[ ".to_string(),
+                Style::default().fg(tema.paleta.acento),
+            ));
+            if activo(CampoModo::Destinos) {
+                buscador.push(Span::styled(
+                    "\u{2503}".to_string(),
+                    Style::default()
+                        .fg(tema.paleta.acento)
+                        .add_modifier(Modifier::BOLD),
+                ));
+            }
+            buscador.push(Span::styled(
+                if estrecho {
+                    "host, grupo o etiqueta"
+                } else {
+                    "buscar host, grupo o etiqueta"
+                }
+                .to_string(),
+                Style::default().fg(tema.paleta.inactivo),
+            ));
+            buscador.push(Span::styled(
+                " ]".to_string(),
+                Style::default().fg(tema.paleta.acento),
+            ));
+        } else {
+            buscador.extend(campo(buscando, activo(CampoModo::Destinos), tema));
+        }
+        if marcados > 0 {
+            buscador.push(Span::styled(
+                format!(
+                    "  {marcados} {}",
+                    if marcados == 1 { "marcado" } else { "marcados" }
+                ),
+                Style::default().fg(tema.paleta.correcto),
+            ));
+        }
+        if activo(CampoModo::Destinos) {
+            linea_con_foco = cuerpo.len();
+        }
+        cuerpo.push(Line::from(buscador));
+
+        let sangria = if estrecho { 1 } else { ROTULO - 2 };
+        let minimo_nombre = if estrecho {
+            ANCHO_NOMBRE_DESTINO_ESTRECHO
+        } else {
+            ANCHO_NOMBRE_DESTINO
+        };
+        let mut hay_aviso = false;
+        if visibles.is_empty() {
             cuerpo.push(Line::from(vec![
                 Span::raw(" ".repeat(sangria + 2)),
                 Span::styled(
-                    format!("{}/{} (↑↓)", resaltada + 1, visibles.len()),
+                    if formulario.opciones.len() <= 1 {
+                        "no hay hosts ssh en el inventario".to_string()
+                    } else {
+                        "ningún host, grupo ni etiqueta coincide".to_string()
+                    },
                     Style::default().fg(tema.paleta.inactivo),
                 ),
             ]));
-        }
-        if hay_aviso {
-            cuerpo.push(Line::from(vec![
-                Span::raw(" ".repeat(sangria + 2)),
-                Span::styled(
-                    "sin-agentes: el agente no verá ese host.".to_string(),
-                    Style::default().fg(tema.paleta.acento),
-                ),
-            ]));
+        } else {
+            let resaltada = formulario.cursor.min(visibles.len() - 1);
+            resaltado = visibles
+                .get(resaltada)
+                .and_then(|indice| formulario.opciones.get(*indice));
+            // La columna del nombre y los nombres que caben en ella, de todos los
+            // destinos visibles (no solo de los de la ventana): así la columna no
+            // cambia de ancho ni dos recortes iguales se reparten distinto al
+            // desplazar la lista.
+            let opciones_visibles: Vec<&OpcionDestino> = visibles
+                .iter()
+                .filter_map(|indice| formulario.opciones.get(*indice))
+                .collect();
+            let (ancho_nombre, nombres) = columna_de_nombres(
+                &opciones_visibles,
+                ancho_texto,
+                sangria,
+                minimo_nombre,
+                tema.ascii,
+            );
+            let inicio = disposicion::ventana(0, resaltada, DESTINOS_VISIBLES, visibles.len());
+            for (posicion, indice) in visibles
+                .iter()
+                .enumerate()
+                .skip(inicio)
+                .take(DESTINOS_VISIBLES)
+            {
+                let Some(destino) = formulario.opciones.get(*indice) else {
+                    continue;
+                };
+                hay_aviso |= destino.aviso;
+                let nombre_en_columna = nombres.get(posicion).cloned().unwrap_or_default();
+                let es_la_resaltada = posicion == resaltada && activo(CampoModo::Destinos);
+                if es_la_resaltada {
+                    linea_con_foco = cuerpo.len();
+                }
+                let marca = if es_la_resaltada {
+                    tema.glifos.seleccion
+                } else {
+                    " "
+                };
+                let estilo_nombre = estilo_activo(es_la_resaltada, tema);
+                let estilo_detalle = if destino.aviso {
+                    Style::default().fg(tema.paleta.acento)
+                } else {
+                    Style::default().fg(tema.paleta.inactivo)
+                };
+                cuerpo.push(Line::from(vec![
+                    Span::raw(" ".repeat(sangria)),
+                    Span::styled(marca.to_string(), estilo_nombre),
+                    Span::raw(" "),
+                    Span::styled(
+                        format!(
+                            "{} {}",
+                            casilla(destino.marcado),
+                            rellenar(&nombre_en_columna, ancho_nombre)
+                        ),
+                        estilo_nombre,
+                    ),
+                    Span::raw("  "),
+                    Span::styled(destino.detalle.clone(), estilo_detalle),
+                ]));
+            }
+            if visibles.len() > DESTINOS_VISIBLES {
+                cuerpo.push(Line::from(vec![
+                    Span::raw(" ".repeat(sangria + 2)),
+                    Span::styled(
+                        format!("{}/{} (↑↓)", resaltada + 1, visibles.len()),
+                        Style::default().fg(tema.paleta.inactivo),
+                    ),
+                ]));
+            }
+            if hay_aviso {
+                cuerpo.push(Line::from(vec![
+                    Span::raw(" ".repeat(sangria + 2)),
+                    Span::styled(
+                        "sin-agentes: el agente no verá ese host.".to_string(),
+                        Style::default().fg(tema.paleta.acento),
+                    ),
+                ]));
+            }
         }
     }
 
-    // Duración.
-    if activo(CampoPermiso::Duracion) {
+    // Duración: la de cada modo.
+    if activo(CampoModo::Duracion) {
         linea_con_foco = cuerpo.len();
     }
-    let mut duracion = vec![rotulo("Duración", activo(CampoPermiso::Duracion), tema)];
-    for (indice, horas) in formulario.duraciones.iter().enumerate() {
+    let mut duracion = vec![rotulo("Duración", activo(CampoModo::Duracion), tema)];
+    let elegida = formulario.indice_duracion();
+    for (indice, minutos) in formulario.duraciones_min().iter().enumerate() {
         if indice > 0 {
             duracion.push(Span::raw("  "));
         }
-        let elegida = indice == formulario.duracion;
+        let es_la_elegida = indice == elegida;
         duracion.push(Span::styled(
-            format!("{} {}", opcion(elegida), texto_de_duracion(*horas)),
-            estilo_activo(activo(CampoPermiso::Duracion) && elegida, tema),
+            format!("{} {}", opcion(es_la_elegida), texto_de_duracion(*minutos)),
+            estilo_activo(activo(CampoModo::Duracion) && es_la_elegida, tema),
         ));
     }
     cuerpo.push(Line::from(duracion));
 
-    // Sensibles.
-    if activo(CampoPermiso::Sensibles) {
-        linea_con_foco = cuerpo.len();
-    }
-    cuerpo.push(Line::from(vec![
-        rotulo("Sensibles", activo(CampoPermiso::Sensibles), tema),
-        Span::styled(
-            format!(
-                "{} {}",
-                casilla(formulario.sensibles),
-                if estrecho {
-                    "puede leer .env*, *.pem, *.key…"
-                } else {
-                    "puede leer .env*, *.pem, *.key, id_*…"
-                }
-            ),
-            estilo_activo(activo(CampoPermiso::Sensibles), tema),
-        ),
-    ]));
-
+    // Lo que se aprueba en el modo elegido (§7.2).
     cuerpo.push(Line::from(""));
-    cuerpo.push(tenue(
-        match formulario.nivel {
-            NivelAgente::Mirar => {
-                "mirar: solo lee ficheros, logs, servicios y estado, y órdenes de lectura. \
-                 No cambia nada en el host."
-            }
-            NivelAgente::Operar => {
-                "operar: escribir ficheros, acciones de servicio y snippets críticos piden \
-                 tu aprobación; las órdenes libres no se permiten."
-            }
-            NivelAgente::Shell => {
-                "shell: órdenes libres, cada una con tu aprobación: puede hacer todo lo \
-                 que puedas tú en el host."
-            }
-        },
-        tema,
-    ));
-    cuerpo.push(tenue(
-        "Lo que lea sale hacia el proveedor de su modelo.",
-        tema,
-    ));
+    let frase = if formulario.modo == ModoAgente::Libre {
+        Style::default().fg(tema.paleta.critico)
+    } else {
+        Style::default().fg(tema.paleta.texto)
+    };
+    cuerpo.push(Line::from(Span::styled(
+        frase_del_modo(formulario.modo).to_string(),
+        frase,
+    )));
+    if formulario.modo == ModoAgente::Libre {
+        // PREPARADO, al final del cuerpo: lo que se abre se ve hasta su última
+        // fila antes de `Ctrl+K`.
+        if let Some(linea) = bloque_preparado(formulario, estrecho, tema, &mut cuerpo) {
+            linea_con_foco = linea;
+        }
+    } else {
+        cuerpo.push(tenue(
+            "Lo que lea sale hacia el proveedor de su modelo.",
+            tema,
+        ));
+    }
 
     let mut pie = Vec::new();
     if let Some(error) = &formulario.error {
         pie.push(en_error(error.clone(), tema));
     }
-    // Siempre, el nombre completo del destino resaltado (saneado y partido en
-    // renglones por columnas por la `Hoja`): dos destinos con el mismo
-    // comienzo no se distinguen en la lista, y lo que se marca da permiso a
-    // ese host.
-    if let Some(destino) = resaltado {
+    // El nombre completo del destino resaltado (saneado y partido en renglones
+    // por columnas por la `Hoja`): dos destinos con el mismo comienzo no se
+    // distinguen en la lista, y lo que se marca da acceso a ese host. En
+    // PREPARADO cada host ya va con su nombre entero.
+    if let Some(destino) = resaltado.filter(|_| !activo(CampoModo::Preparado)) {
         pie.push(linea_del_destino(destino, estrecho, tema));
     }
-    pie.push(teclas(
-        &[
+    let mut pares: Vec<(&str, &str)> = match (&formulario.modo, &formulario.preparacion) {
+        (ModoAgente::Libre, Preparacion::Lista(_)) => vec![
+            (
+                "Ctrl+K",
+                if estrecho {
+                    "abrir"
+                } else {
+                    "abrir la vía libre"
+                },
+            ),
+            ("espacio", "marcar"),
+            ("⇥", "campo"),
+            (
+                "↵",
+                if estrecho {
+                    "preparar"
+                } else {
+                    "preparar otra vez"
+                },
+            ),
+            ("esc", "cancelar"),
+        ],
+        (ModoAgente::Libre, _) => vec![
+            ("espacio", "marcar"),
+            ("⇥", "campo"),
+            ("↵", "preparar"),
+            ("esc", "cancelar"),
+        ],
+        _ => vec![
             ("espacio", "marcar"),
             ("⇥", "campo"),
             ("↵", "dar"),
             ("esc", "cancelar"),
         ],
+    };
+    let mut titulo = "MODO PARA AGENTES".to_string();
+    if let Some(fijo) = &formulario.fijo {
+        // Los destinos no se marcan (es ese host): `espacio` solo marca en
+        // PREPARADO. Con modo propio, `x` lo quita sin dar otro.
+        if !matches!(formulario.preparacion, Preparacion::Lista(_))
+            || formulario.modo != ModoAgente::Libre
+        {
+            pares.retain(|(tecla, _)| *tecla != "espacio");
+        }
+        if !fijo.propios.is_empty() {
+            let antes_de_esc = pares.len().saturating_sub(1);
+            pares.insert(
+                antes_de_esc,
+                ("x", if estrecho { "quitar" } else { "quitar el suyo" }),
+            );
+        }
+        titulo = format!(
+            "MODO PARA AGENTES {} {}",
+            tema.glifos.punto_medio,
+            sanear_linea(&fijo.host, tema.ascii)
+        );
+    }
+    pie.push(teclas(&pares, tema));
+    Hoja::nueva(titulo, cuerpo, pie)
+        .peligro(formulario.modo == ModoAgente::Libre)
+        .foco(linea_con_foco)
+}
+
+/// Las líneas del destino fijo (MODO PARA AGENTES abierto con `m` desde el
+/// panel de la pestaña): el host, que no se cambia; lo que también lo cubre
+/// (un grupo, una etiqueta, «todos» o un modo de varios destinos), que se
+/// cambia en la vista Agentes; y, si tiene modo propio, que dar este lo
+/// sustituye. Los nombres llegan del inventario y se sanean igual.
+fn lineas_del_destino_fijo(
+    fijo: &DestinoFijo,
+    estrecho: bool,
+    prefijo: &str,
+    tema: &Tema,
+) -> Vec<Line<'static>> {
+    let ascii = tema.ascii;
+    let sangria = " ".repeat(ROTULO);
+    let mut lineas = vec![Line::from(vec![
+        rotulo("Destino", false, tema),
+        Span::styled(
+            sanear_linea(&fijo.host, ascii),
+            Style::default()
+                .fg(tema.paleta.texto)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            " (este host)".to_string(),
+            Style::default().fg(tema.paleta.inactivo),
+        ),
+    ])];
+    if !fijo.tambien.is_empty() {
+        let tambien = fijo
+            .tambien
+            .iter()
+            .map(|destino| sanear_linea(destino, ascii))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let donde = if estrecho {
+            format!("(en la vista Agentes, {prefijo} a)")
+        } else {
+            format!("(se cambia en la vista Agentes, {prefijo} a)")
+        };
+        lineas.push(Line::from(vec![
+            Span::raw(sangria.clone()),
+            Span::styled(
+                format!("también lo cubre: {tambien} "),
+                Style::default().fg(tema.paleta.acento),
+            ),
+            Span::styled(donde, Style::default().fg(tema.paleta.inactivo)),
+        ]));
+    }
+    if !fijo.propios.is_empty() {
+        lineas.push(Line::from(vec![
+            Span::raw(sangria),
+            Span::styled(
+                if estrecho {
+                    "sustituye al suyo (x lo quita)".to_string()
+                } else {
+                    "Dar este modo sustituye al que tiene; x lo quita sin dar otro.".to_string()
+                },
+                Style::default().fg(tema.paleta.inactivo),
+            ),
+        ]));
+    }
+    lineas
+}
+
+// --------------------------------------------------------------- PREPARADO
+
+/// El glifo de una clase de PREPARADO y su color (T5: la clase la dice
+/// también el texto de la fila). En ASCII, `ok`, `!`, `-` y `x`.
+fn glifo_de_clase(clase: ClasePreparado, tema: &Tema) -> (&'static str, ratatui::style::Color) {
+    match clase {
+        ClasePreparado::Verde => (crate::ui::tecla(tema, "✓", "ok"), tema.paleta.correcto),
+        ClasePreparado::Amarillo => ("⚠", tema.paleta.acento),
+        ClasePreparado::Rojo => ("⚠", tema.paleta.critico),
+        ClasePreparado::SinRespuesta => ("·", tema.paleta.inactivo),
+        ClasePreparado::Verificaciones => ("✕", tema.paleta.inactivo),
+    }
+}
+
+/// Añade al cuerpo el bloque PREPARADO de la vía libre (§6.4) y devuelve la
+/// línea con el foco si lo tiene: cada host con su casilla (sin ella los que
+/// tienen verificaciones previas), su clase y lo que dice, con los rojos sin
+/// marcar y, delante, la frase de lo que significa dejarlos así.
+fn bloque_preparado(
+    formulario: &FormularioModo,
+    estrecho: bool,
+    tema: &Tema,
+    cuerpo: &mut Vec<Line<'static>>,
+) -> Option<usize> {
+    let activo = formulario.foco == CampoModo::Preparado;
+    let punto = tema.glifos.punto_medio;
+    let cabecera = |extra: String| {
+        Line::from(vec![
+            Span::styled(
+                "PREPARADO".to_string(),
+                Style::default()
+                    .fg(if activo {
+                        tema.paleta.acento
+                    } else {
+                        tema.paleta.texto
+                    })
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(extra, Style::default().fg(tema.paleta.inactivo)),
+        ])
+    };
+    cuerpo.push(Line::from(""));
+    let preparado = match &formulario.preparacion {
+        Preparacion::Nada => {
+            cuerpo.push(cabecera(String::new()));
+            cuerpo.push(tenue(
+                if estrecho {
+                    "↵ la prepara (sin cambiar nada); Ctrl+K la abre."
+                } else {
+                    "↵ la prepara en estos hosts sin cambiar nada en ellos; Ctrl+K la abre."
+                },
+                tema,
+            ));
+            return None;
+        }
+        Preparacion::Preparando { hosts, .. } => {
+            let linea = cuerpo.len();
+            cuerpo.push(cabecera(format!(
+                " {punto} preparando {}…",
+                if hosts.len() == 1 {
+                    "1 host".to_string()
+                } else {
+                    format!("{} hosts", hosts.len())
+                }
+            )));
+            cuerpo.push(tenue(
+                "Mira cada host sin cambiar nada: root, sudo y si se puede bloquear.",
+                tema,
+            ));
+            return activo.then_some(linea);
+        }
+        Preparacion::Lista(preparado) => preparado,
+    };
+    let cabecera_linea = cuerpo.len();
+    if preparado.filas.is_empty() {
+        cuerpo.push(cabecera(String::new()));
+        cuerpo.push(tenue(
+            "Ningún host ahora: los que entren se preparan en su primera acción.",
+            tema,
+        ));
+        return activo.then_some(cabecera_linea);
+    }
+    let marcados = preparado.filas.iter().filter(|fila| fila.marcado).count();
+    cuerpo.push(cabecera(format!(
+        " {punto} {} {punto} {marcados} {}",
+        if preparado.filas.len() == 1 {
+            "1 host".to_string()
+        } else {
+            format!("{} hosts", preparado.filas.len())
+        },
+        if marcados == 1 { "marcado" } else { "marcados" }
+    )));
+    // Lo que significa dejar un rojo sin marcar, antes de las filas (que van
+    // las últimas).
+    if preparado
+        .filas
+        .iter()
+        .any(|fila| fila.host.clase == ClasePreparado::Rojo)
+    {
+        cuerpo.push(Line::from(Span::styled(
+            if estrecho {
+                "Un rojo sin marcar queda suspendido («con aprobación»).".to_string()
+            } else {
+                "Un host en rojo sin marcar queda suspendido («con aprobación») hasta que lo \
+                 aceptes (a en MODOS)."
+                    .to_string()
+            },
+            Style::default().fg(tema.paleta.critico),
+        )));
+    }
+    let ancho_nombre = preparado
+        .filas
+        .iter()
+        .map(|fila| columnas(&sanear_linea(&fila.host.host, tema.ascii)))
+        .max()
+        .unwrap_or(0)
+        .min(if estrecho {
+            ANCHO_NOMBRE_DESTINO_ESTRECHO
+        } else {
+            ANCHO_NOMBRE_PREPARADO
+        });
+    let cursor = formulario
+        .cursor_preparado
+        .min(preparado.filas.len().saturating_sub(1));
+    let mut con_foco = None;
+    for (indice, fila) in preparado.filas.iter().enumerate() {
+        let resaltada = activo && indice == cursor;
+        if resaltada {
+            con_foco = Some(cuerpo.len());
+        }
+        cuerpo.push(fila_preparada(fila, resaltada, ancho_nombre, tema));
+    }
+    con_foco.or_else(|| activo.then_some(cabecera_linea))
+}
+
+/// Una fila de PREPARADO: `▸ [x] ✓ web-01   sudo bloqueado (setpriv) · …`.
+fn fila_preparada(
+    fila: &FilaPreparada,
+    resaltada: bool,
+    ancho_nombre: usize,
+    tema: &Tema,
+) -> Line<'static> {
+    let (glifo, color) = glifo_de_clase(fila.host.clase, tema);
+    let negrita = |estilo: Style| {
+        if resaltada {
+            estilo.add_modifier(Modifier::BOLD)
+        } else {
+            estilo
+        }
+    };
+    let casilla_o_hueco = if fila.tiene_casilla() {
+        casilla(fila.marcado)
+    } else {
+        "   "
+    };
+    let nombre = sanear_linea(&fila.host.host, tema.ascii);
+    let color_texto = match fila.host.clase {
+        ClasePreparado::Rojo => tema.paleta.critico,
+        ClasePreparado::Amarillo => tema.paleta.acento,
+        ClasePreparado::Verde => tema.paleta.texto,
+        ClasePreparado::SinRespuesta | ClasePreparado::Verificaciones => tema.paleta.inactivo,
+    };
+    // La marca de la fila resaltada va sola en el primer tramo (dos columnas,
+    // acabadas en blanco), como los blancos de las demás: al partir la fila,
+    // la `Hoja` sangra lo que sigue lo mismo en todas.
+    let marca = if resaltada {
+        tema.glifos.seleccion
+    } else {
+        " "
+    };
+    let spans = vec![
+        Span::styled(
+            format!("{marca} "),
+            negrita(Style::default().fg(tema.paleta.acento)),
+        ),
+        Span::styled(
+            format!("{casilla_o_hueco} {glifo} "),
+            negrita(Style::default().fg(color)),
+        ),
+        Span::styled(
+            rellenar(&nombre, ancho_nombre),
+            negrita(Style::default().fg(color)),
+        ),
+        Span::raw("  "),
+        Span::styled(
+            sanear_linea(&fila.host.texto, tema.ascii),
+            negrita(Style::default().fg(color_texto)),
+        ),
+    ];
+    Line::from(spans)
+}
+
+// ---------------------------------------------------- ACEPTAR LA VÍA LIBRE
+
+fn hoja_aceptar(vista: &VistaAceptar, estrecho: bool, tema: &Tema) -> Hoja {
+    let ascii = tema.ascii;
+    let mut cuerpo: Vec<Line<'static>> = Vec::new();
+    let Some(host) = vista.actual() else {
+        return Hoja::nueva(
+            "ACEPTAR LA VÍA LIBRE",
+            vec![tenue("No queda ningún host suspendido.", tema)],
+            vec![teclas(&[("esc", "cerrar")], tema)],
+        );
+    };
+    let nombre = sanear_linea(&host.host, ascii);
+    let mut linea_host = vec![
+        rotulo("Host", false, tema),
+        Span::styled(
+            nombre.clone(),
+            Style::default()
+                .fg(tema.paleta.critico)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ];
+    if vista.hosts.len() > 1 {
+        linea_host.push(Span::styled(
+            format!("  {} de {}", vista.elegido + 1, vista.hosts.len()),
+            Style::default().fg(tema.paleta.inactivo),
+        ));
+    }
+    cuerpo.push(Line::from(linea_host));
+    cuerpo.push(Line::from(vec![
+        rotulo("Vía libre", false, tema),
+        Span::styled(
+            sanear_linea(&vista.destinos, ascii),
+            Style::default().fg(tema.paleta.texto),
+        ),
+    ]));
+    cuerpo.push(Line::from(""));
+    cuerpo.push(Line::from(Span::styled(
+        "Está suspendida («con aprobación») porque:".to_string(),
+        Style::default().fg(tema.paleta.acento),
+    )));
+    if host.avisos.is_empty() {
+        cuerpo.push(tenue("(el servidor no dijo por qué)", tema));
+    }
+    for aviso in &host.avisos {
+        cuerpo.push(Line::from(Span::styled(
+            format!("⚠ {}", sanear_linea(aviso, ascii)),
+            Style::default()
+                .fg(tema.paleta.critico)
+                .add_modifier(Modifier::BOLD),
+        )));
+    }
+    cuerpo.push(Line::from(""));
+    cuerpo.push(normal(
+        format!(
+            "Si la aceptas, el agente puede hacer en {nombre} todo lo que puede tu usuario sin \
+             pedir permiso (salvo sudo, que va por MAGI) hasta que acabe la vía libre."
+        ),
         tema,
     ));
-    Hoja::nueva(format!("DAR PERMISO A {}", formulario.agente), cuerpo, pie).foco(linea_con_foco)
+    let mut pares: Vec<(&str, &str)> = vec![("Ctrl+K", "aceptar")];
+    if vista.hosts.len() > 1 {
+        pares.push(("←→", if estrecho { "otro" } else { "otro host" }));
+    }
+    pares.push(("↑↓", "desplazar"));
+    pares.push(("esc", "cerrar"));
+    Hoja::nueva("ACEPTAR LA VÍA LIBRE", cuerpo, vec![teclas(&pares, tema)]).peligro(true)
+}
+
+// ------------------------------------------------- CONFIGURAR UN AGENTE
+
+/// Lo que se dice del fichero de la clave si no está bien (en rojo): sin él,
+/// `magi mcp` no se conecta.
+fn aviso_del_fichero(fichero: &EstadoFichero) -> Option<String> {
+    match fichero {
+        EstadoFichero::Bien => None,
+        EstadoFichero::Falta => Some("Falta agentes.clave: R, en la vista, la rehace.".to_string()),
+        EstadoFichero::NoSeguro(motivo) => {
+            Some(format!("{}: R, en la vista, la rehace.", motivo.texto()))
+        }
+        EstadoFichero::NoCoincide => {
+            Some("agentes.clave no es la clave guardada: R, en la vista, la rehace.".to_string())
+        }
+    }
+}
+
+fn hoja_configurar(formulario: &FormularioConfigurar, estrecho: bool, tema: &Tema) -> Hoja {
+    let activo = |campo: CampoConfigurar| formulario.foco == campo;
+    let mut cuerpo: Vec<Line<'static>> = Vec::new();
+    let mut linea_con_foco = 0;
+
+    // Para: el cliente.
+    if activo(CampoConfigurar::Para) {
+        linea_con_foco = cuerpo.len();
+    }
+    let mut para = vec![rotulo("Para", activo(CampoConfigurar::Para), tema)];
+    for (indice, (cliente, texto)) in [
+        (ClienteBloque::Claude, "Claude Code"),
+        (
+            ClienteBloque::Generico,
+            if estrecho {
+                "otro MCP"
+            } else {
+                "otro cliente MCP"
+            },
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if indice > 0 {
+            para.push(Span::raw("   "));
+        }
+        let elegido = formulario.para == cliente;
+        para.push(Span::styled(
+            format!("{} {texto}", opcion(elegido)),
+            estilo_activo(activo(CampoConfigurar::Para) && elegido, tema),
+        ));
+    }
+    cuerpo.push(Line::from(para));
+
+    // Nombre, con el que verá MAGI si no es el mismo.
+    if activo(CampoConfigurar::Nombre) {
+        linea_con_foco = cuerpo.len();
+    }
+    let mut nombre = vec![rotulo("Nombre", activo(CampoConfigurar::Nombre), tema)];
+    nombre.extend(campo(
+        &formulario.nombre,
+        activo(CampoConfigurar::Nombre),
+        tema,
+    ));
+    cuerpo.push(Line::from(nombre));
+    let efectivo = formulario.nombre_efectivo();
+    if efectivo != formulario.nombre.texto {
+        cuerpo.push(Line::from(vec![
+            Span::raw(" ".repeat(ROTULO)),
+            Span::styled(
+                format!("se verá como «{efectivo}»"),
+                Style::default().fg(tema.paleta.inactivo),
+            ),
+        ]));
+    }
+
+    // La clave, solo por su prefijo.
+    cuerpo.push(Line::from(vec![
+        rotulo("Clave", false, tema),
+        Span::styled(
+            format!("{}…", formulario.prefijo),
+            Style::default()
+                .fg(tema.paleta.texto)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            if estrecho {
+                " (la de todos)".to_string()
+            } else {
+                " (la de todos tus agentes)".to_string()
+            },
+            Style::default().fg(tema.paleta.inactivo),
+        ),
+    ]));
+    if let Some(aviso) = aviso_del_fichero(&formulario.fichero) {
+        cuerpo.push(en_error(aviso, tema));
+    }
+
+    cuerpo.push(Line::from(""));
+    match formulario.para {
+        ClienteBloque::Claude => {
+            cuerpo.push(normal(
+                "c copia la orden claude mcp add y los ajustes del sandbox.",
+                tema,
+            ));
+            cuerpo.push(tenue(
+                "En Linux la clave no va en el bloque: magi mcp la lee de tu carpeta de MAGI, \
+                 que el sandbox no deja leer.",
+                tema,
+            ));
+        }
+        ClienteBloque::Generico => {
+            cuerpo.push(normal(
+                "c copia el bloque mcpServers para tu cliente MCP.",
+                tema,
+            ));
+            cuerpo.push(tenue(
+                "Aísla al agente: que no pueda leer ~/.ssh ni la carpeta de MAGI.",
+                tema,
+            ));
+        }
+    }
+    if !estrecho {
+        cuerpo.push(tenue(
+            "Sin un modo vigente (m), el agente se conecta pero no ve ningún host.",
+            tema,
+        ));
+    }
+
+    let mut pie = Vec::new();
+    if let Some(error) = &formulario.error {
+        pie.push(en_error(error.clone(), tema));
+    }
+    // En el nombre, `c` se escribe: allí copia `↵`.
+    let copiar = if activo(CampoConfigurar::Nombre) {
+        ("↵", "copiar")
+    } else {
+        ("c", "copiar")
+    };
+    pie.push(teclas(&[copiar, ("⇥", "campo"), ("esc", "cerrar")], tema));
+    Hoja::nueva("CONFIGURAR UN AGENTE", cuerpo, pie).foco(linea_con_foco)
 }
 
 // ----------------------------------------- los nombres de los destinos
@@ -822,11 +1228,11 @@ fn hoja_salida(vista: &VistaSalida, estrecho: bool, tema: &Tema) -> Hoja {
 #[cfg(test)]
 mod pruebas {
     use super::*;
-    use crate::almacen::agentes::DestinoPermiso;
+    use crate::almacen::agentes::DestinoModo;
 
     fn opcion(id: i64, nombre: &str, detalle: &str) -> OpcionDestino {
         OpcionDestino {
-            destino: DestinoPermiso::Host(id),
+            destino: DestinoModo::Host(id),
             nombre: nombre.to_string(),
             detalle: detalle.to_string(),
             aviso: false,
@@ -962,5 +1368,152 @@ mod pruebas {
             "{texto:?}"
         );
         assert!(texto.contains("[ ] web"), "{texto}");
+    }
+
+    // --------------------------------------- MODO PARA AGENTES, destino fijo
+
+    use crate::agentes::peticiones::HostPreparado;
+    use crate::app::agentes::dialogos::{FilaPreparada, Preparado};
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    fn fijo(propios: Vec<i64>, tambien: &[&str]) -> DestinoFijo {
+        DestinoFijo {
+            host_id: 1,
+            host: "web-01".to_string(),
+            propios,
+            tambien: tambien.iter().map(|texto| (*texto).to_string()).collect(),
+        }
+    }
+
+    fn formulario_fijo(fijo: DestinoFijo) -> FormularioModo {
+        let mut formulario = FormularioModo::nuevo(&[], &[], &[], 8, 60);
+        formulario.fijo = Some(fijo);
+        formulario.foco = CampoModo::Modo;
+        formulario
+    }
+
+    /// Pinta la hoja de MODO PARA AGENTES y devuelve sus filas como texto.
+    fn pintar_modo(formulario: &FormularioModo, cols: u16, filas: u16, tema: &Tema) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(cols, filas)).expect("terminal");
+        let area = Rect::new(0, 0, cols, filas);
+        let estrecho = cols < ESTRECHO_DIALOGO_AGENTES;
+        let (_, ancho_texto) = medidas(area, ANCHO_MODO);
+        let mut disp = Disposicion::default();
+        terminal
+            .draw(|marco| {
+                hoja_modo(formulario, estrecho, ancho_texto, "^]", tema)
+                    .pintar(marco, area, ANCHO_MODO, tema, &mut disp);
+            })
+            .expect("pintado");
+        let buffer = terminal.backend().buffer().clone();
+        (0..filas)
+            .map(|y| {
+                let mut linea = String::new();
+                let mut x = 0;
+                while x < cols {
+                    let simbolo = buffer[(x, y)].symbol();
+                    linea.push_str(simbolo);
+                    x += simbolo.cell_width().max(1);
+                }
+                linea
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn con_el_destino_fijo_no_hay_buscador_y_dice_lo_que_tambien_lo_cubre() {
+        let formulario = formulario_fijo(fijo(vec![7], &["grupo produccion", "etiqueta web"]));
+        let texto = pintar_modo(&formulario, 100, 30, &Tema::respaldo());
+        assert!(texto.contains("MODO PARA AGENTES · web-01"), "{texto}");
+        assert!(texto.contains("Destino   web-01 (este host)"), "{texto}");
+        // Se parte en renglones (la `Hoja`), pero lo dice entero.
+        assert!(
+            texto.contains("también lo cubre: grupo produccion, etiqueta web (se"),
+            "{texto}"
+        );
+        assert!(texto.contains("vista Agentes, ^] a)"), "{texto}");
+        assert!(texto.contains("sustituye al que tiene"), "{texto}");
+        assert!(!texto.contains("buscar host, grupo o etiqueta"), "{texto}");
+        // Las teclas: `x` quita el suyo; los destinos no se marcan.
+        assert!(texto.contains("x quitar el suyo"), "{texto}");
+        assert!(!texto.contains("espacio marcar"), "{texto}");
+        assert!(texto.contains("↵ dar"), "{texto}");
+        // Sin modo propio, sin `x`; sin más destinos, sin «también».
+        let formulario = formulario_fijo(fijo(Vec::new(), &[]));
+        let texto = pintar_modo(&formulario, 100, 30, &Tema::respaldo());
+        assert!(!texto.contains("x quitar"), "{texto}");
+        assert!(!texto.contains("también lo cubre"), "{texto}");
+        assert!(!texto.contains("sustituye"), "{texto}");
+    }
+
+    #[test]
+    fn con_el_destino_fijo_y_la_via_libre_preparada_espacio_marca_preparado() {
+        let mut formulario = formulario_fijo(fijo(vec![7], &[]));
+        formulario.modo = ModoAgente::Libre;
+        let texto = pintar_modo(&formulario, 100, 30, &Tema::respaldo());
+        assert!(!texto.contains("espacio marcar"), "sin preparar: {texto}");
+        assert!(texto.contains("↵ preparar"), "{texto}");
+        formulario.preparacion = Preparacion::Lista(Preparado {
+            destinos: vec![crate::almacen::agentes::DestinoModo::Host(1)],
+            filas: vec![FilaPreparada {
+                host: HostPreparado {
+                    host_id: 1,
+                    host: "web-01".to_string(),
+                    clase: ClasePreparado::Verde,
+                    texto: "sudo bloqueado (setpriv) · sudo pide contraseña".to_string(),
+                    alcanzable: true,
+                    root: false,
+                    bloqueo: None,
+                    sudo_sin_clave: false,
+                    grupos_root: Vec::new(),
+                    verificaciones: false,
+                    foto_posible: true,
+                    error: None,
+                },
+                marcado: true,
+                llega_por: None,
+            }],
+            en: std::time::Instant::now(),
+            visto: false,
+        });
+        let texto = pintar_modo(&formulario, 100, 30, &Tema::respaldo());
+        assert!(texto.contains("PREPARADO"), "{texto}");
+        assert!(texto.contains("✓ web-01"), "{texto}");
+        assert!(texto.contains("Ctrl+K abrir la vía libre"), "{texto}");
+        assert!(texto.contains("espacio marcar"), "{texto}");
+        assert!(texto.contains("x quitar el suyo"), "{texto}");
+    }
+
+    #[test]
+    fn el_destino_fijo_se_sanea_y_cabe_en_estrecho_y_en_ascii() {
+        let mut hostil = fijo(vec![7], &["grupo\nfalso \u{1b}[2J"]);
+        hostil.host = "web\u{202e}-01\nDestino x".to_string();
+        let formulario = formulario_fijo(hostil);
+        let texto = pintar_modo(&formulario, 100, 30, &Tema::respaldo());
+        assert!(
+            !texto.contains('\u{202e}') && !texto.contains('\u{1b}'),
+            "{texto}"
+        );
+        assert!(
+            texto.contains("web\u{fffd}-01␊Destino x (este host)"),
+            "{texto}"
+        );
+        assert!(texto.contains("grupo␊falso ␛[2J"), "{texto}");
+        // A 40 columnas, el texto corto y la tecla corta.
+        let formulario = formulario_fijo(fijo(vec![7], &["grupo produccion"]));
+        let texto = pintar_modo(&formulario, 40, 12, &Tema::respaldo());
+        assert!(texto.contains("x quitar"), "{texto}");
+        // En ASCII, sin glifos.
+        let mut ascii = Tema::respaldo();
+        ascii.ascii = true;
+        ascii.glifos = crate::tema::Glifos::ascii();
+        let texto = pintar_modo(&formulario, 100, 30, &ascii);
+        assert!(texto.contains("MODO PARA AGENTES - web-01"), "{texto}");
+        assert!(
+            texto.chars().all(|c| c.is_ascii() || c.is_alphabetic()),
+            "{texto}"
+        );
     }
 }

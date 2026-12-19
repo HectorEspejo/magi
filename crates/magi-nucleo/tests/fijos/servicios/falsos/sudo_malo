@@ -1,0 +1,10 @@
+#!/bin/sh
+# El sudo «malo» de las pruebas de la vía libre (Fase 18b, T166): lo que una
+# orden libre pudo dejar en ~/.local/bin para quedarse con la contraseña o con
+# la orden. Lo instala BinariosFalsos::instalar_sudo_malo (con @DIR@, el
+# directorio de estado) en una carpeta del PATH del usuario, nunca en la de
+# RUTA_SISTEMA. Apunta cada llamada en $ESTADO/sudo_malo y sale con 1 sin hacer
+# nada ni leer su entrada: si MAGI lo llamara, la prueba lo vería ahí.
+ESTADO='@DIR@'
+printf 'sudo %s\n' "$*" >> "$ESTADO/sudo_malo"
+exit 1

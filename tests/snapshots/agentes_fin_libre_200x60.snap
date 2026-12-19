@@ -1,0 +1,63 @@
+---
+source: tests/redimensionado/vistas_r.rs
+---
+┌ MAGI · FLOTA ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── 4 hosts · 1 escritorios · 0 nominal ─┐
+│              ▸ ○ db-01           FRÍA                        │   db-01                                                                                                                               │
+│                ○ demo-escritorio SIN SONDEO                  │   192.0.2.10:22                                                                                                                       │
+│                ○ web-01          FRÍA                        │                                                                                                                                       │
+│                ○ web-02          FRÍA                        │   sin sondeo todavía                                                                                                                  │
+│                                                              │                                                                                                                                       │
+│                                                              │   pulsa r para sondear este host                                                                                                      │
+│                                                              │                                                                                                                                       │
+│                                                              │                                                                                                                                       │
+│                                                              │                                                                                                                                       │
+│                                                              │                                                                                                                                       │
+│                                                              │                                                                                                                                       │
+│                                                              │                                                                                                                                       │
+│                                                              │                                                                                                                                       │
+│                                                              │                                                                                                                                       │
+│                                                              │                                                                                                                                       │
+│                                                              │                                                                                                                                       │
+│                                                              │                                                                                                                                       │
+│                                                              │                                                                                                                                       │
+│                                                      ┌ FIN DE LA VÍA LIBRE · claude ──────────────────────────────────────────────────────────┐                                                      │
+│                                                      │                                                                                        │                                                      │
+│                                                      │  caducó · de 01/01 13:20 a 01/01 14:20                                                 │                                                      │
+│                                                      │  ▸ web-01      14 órdenes · 2 escrituras · 1 acción · sudo hasta el fin · ⚠ 2 cambios  │                                                      │
+│                                                      │                escribió  /etc/nginx/conf.d/app.conf                                    │                                                      │
+│                                                      │                          /etc/fail2ban/jail.local                                      │                                                      │
+│                                                      │                acción    nginx.service · reiniciar                                     │                                                      │
+│                                                      │                ⚠ cambiado ~/.bashrc (contenido, tamaño)                                │                                                      │
+│                                                      │                ⚠ nuevo    ~/.local/bin/copia.sh                                        │                                                      │
+│                                                      │                ⚠ sigue    4121 python3 -m http.server 8000 (01/01 14:05)               │                                                      │
+│                                                      │    db-01       3 órdenes · sin comprobar: el host no responde (r reintenta)            │                                                      │
+│                                                      │    app-01      solo lectura                                                            │                                                      │
+│                                                      │    demo-cache  1 snippet · sin cambios                                                 │                                                      │
+│                                                      │                snippet   limpiar-cache                                                 │                                                      │
+│                                                      │                no se pudo ver qué procesos siguen (el host no da su hora de inicio)    │                                                      │
+│                                                      │                sin sha256sum ni shasum: comparado solo por tamaño y fecha              │                                                      │
+│                                                      │                sin comprobar: lo de sudo                                               │                                                      │
+│                                                      │                                                                                        │                                                      │
+│                                                      │  ↑↓ elegir   esc cerrar                                                                │                                                      │
+│                                                      │                                                                                        │                                                      │
+│                                                      └────────────────────────────────────────────────────────────────────────────────────────┘                                                      │
+│                                                              │                                                                                                                                       │
+│                                                              │                                                                                                                                       │
+│                                                              │                                                                                                                                       │
+│                                                              │                                                                                                                                       │
+│                                                              │                                                                                                                                       │
+│                                                              │                                                                                                                                       │
+│                                                              │                                                                                                                                       │
+│                                                              │                                                                                                                                       │
+│                                                              │                                                                                                                                       │
+│                                                              │                                                                                                                                       │
+│                                                              │                                                                                                                                       │
+│                                                              │                                                                                                                                       │
+│                                                              │                                                                                                                                       │
+│                                                              │                                                                                                                                       │
+│                                                              │                                                                                                                                       │
+│                                                              │                                                                                                                                       │
+│                                                              │                                                                                                                                       │
+│                                                              │                                                                                                                                       │
+└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+ ↵ ssh  ↓↑ mover  r sondear  R todos  a auto  e editar  / filtrar  ! snippets  u servicios  ^p paleta  q salir  ? ayuda

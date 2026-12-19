@@ -1,0 +1,15 @@
+---
+source: tests/redimensionado/vistas_r.rs
+---
+┌ MAGI · AGENTES ──────────────────────┐
+│┌ MODO PARA AGENTES ─────────────────┐│
+││  ▸ [ ] todos los h…                ││
+││  todos · 3 hosts (1 sin-agentes)   ││
+││ ✕ marca al menos un destino        ││
+││ (espacio)                          ││
+││ Destino  [ ] todos los hosts       ││
+││          todos                     ││
+││ espacio marcar   ⇥ campo   ↵ dar   ││
+││ esc cancelar                       ││
+└└────────────────────────────── 6/23 ┘┘
+ ⇥ bloque  ↵ revisar  X cortar  ? más

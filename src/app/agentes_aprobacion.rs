@@ -8,15 +8,24 @@
 //! Reglas que sigue este módulo:
 //!
 //! - El diálogo es el único contexto de lo que hay en vuelo (el detalle que
-//!   pidió, la comprobación de sudo, la resolución): lleva fijados el id y los
-//!   datos de la petición desde que llega el detalle y no relee el estado al
-//!   confirmar (T33). Las respuestas de algo que ya no está en vuelo se
-//!   descartan.
+//!   pidió, la resolución): lleva fijados el id y los datos de la petición
+//!   desde que llega el detalle y no relee el estado al confirmar (T33). Las
+//!   respuestas de algo que ya no está en vuelo se descartan. Si la lista del
+//!   servidor trae para la petición abierta otro aviso del arranque que el que
+//!   enseña (otros cambios, otros procesos vivos u otro número), el diálogo
+//!   queda obsoleto: se vuelve a abrir para verlo. Al aprobar, la resolución
+//!   lleva el número del aviso que el diálogo tenía pintado (`aviso_n`), y el
+//!   servidor no manda la contraseña si ya no es el vigente.
 //! - Se apila sobre lo que esté abierto, nunca lo pisa (T48): su sitio puede ser
 //!   el de arriba o uno de la pila, y los eventos lo buscan en los dos.
 //! - La contraseña de sudo vive en `Zeroizing` con tope y sin realojar (no deja
 //!   copias al crecer), nunca sale en `Debug` y viaja solo en
-//!   `ComprobarSudo` y en `ResolverPeticionAgente.sudo`. Nunca llega al agente.
+//!   `ResolverPeticionAgente.sudo`. Nunca llega al agente. La ventana no la
+//!   comprueba aparte (`ComprobarSudo` es de Servicios y pasaría por
+//!   `servicios.sh`): la prueba el servidor al aprobar, una vez y antes de
+//!   ejecutar nada; si sudo la rechaza, la petición sigue pendiente
+//!   (`Pendiente` con `necesita_sudo`) y el diálogo vuelve a pedirla, hasta
+//!   [`INTENTOS_SUDO`] veces por petición.
 //! - Una resolución se envía **una sola vez**: tras `Ctrl+K` el diálogo pasa a
 //!   «aprobando…» y no admite otra tecla de aprobar hasta que llega la
 //!   respuesta.
@@ -31,8 +40,24 @@
 //!   nada escrito arma la guarda de teclas (`GuardaDeTeclas`, en la vista
 //!   Agentes): unos instantes sin atajos de escribir.
 //!
-//! Los `peticion_id` de lo que manda esta ventana (detalle, resolución y
-//! comprobación de sudo) salen de su propio rango (`RANGO_APROBACIONES`), por
+//! - Desde la Fase 18b, la misma `DialogoAprobacion` es la petición elegida del
+//!   panel de agentes de la pestaña (`agentes_panel`), incrustada: los eventos
+//!   la encuentran también ahí (`Sitio::PanelArriba`, `Sitio::PanelPila`), y
+//!   cerrarla no cierra el panel (solo deja de haber elegida, que no se
+//!   sustituye sola por la siguiente).
+//! - Una petición de sudo con contraseña que llega **sin campo donde
+//!   escribirla** (la contraseña está en la memoria de Servicios, o sudo ya la
+//!   rechazó [`INTENTOS_SUDO`] veces) arma la guarda de teclas de su sitio (la
+//!   del panel o la de la vista) al llegar el detalle, y lo mismo si se tecleaba
+//!   mientras cargaba y lo que llega no tiene dónde escribir: quien teclea la
+//!   contraseña de corrido, como se la pidió la barra, no la ve convertida en
+//!   atajos. Cada tecla de escribir que no hace nada la renueva, y con la
+//!   guarda activa `x` no pasa al motivo del rechazo: el resto de la
+//!   contraseña acabaría en el motivo, que llega al agente (revisión de cierre
+//!   de la 18b, C-1 y C-2).
+//!
+//! Los `peticion_id` de lo que manda esta ventana (detalle y resolución) salen
+//! de su propio rango (`RANGO_APROBACIONES`), por
 //! encima del de las peticiones de agente: así sus respuestas llegan a la
 //! aplicación como eventos y no se confunden con las de otro subsistema.
 
@@ -45,13 +70,12 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::agentes::peticiones::{
     DecisionAgente, DetallePeticionAgente, InfoPeticionAgente, NecesidadSudo, ResolucionAgente,
 };
-use crate::agentes::protocolo::EstadoPeticion;
-use crate::protocolo::{
-    ComprobacionSudo, DeliberacionLanzada, MensajeCliente, MensajeServidor, Secreto,
-};
+use crate::agentes::protocolo::{CodigoError, EstadoPeticion};
+use crate::protocolo::{DeliberacionLanzada, MensajeCliente, MensajeServidor, Secreto};
 use crate::ui::componentes::CampoTexto;
 use crate::ui::disposicion::{Disposicion, Lista};
 
+use super::agentes::GuardaDeTeclas;
 use super::dialogo_magi::{PlanAgente, PlanDeliberado};
 use super::servicios::MemoriaSudo;
 use super::{App, Dialogo};
@@ -62,8 +86,21 @@ use super::{App, Dialogo};
 /// la vista Agentes (2^50 + 2^44).
 pub const RANGO_APROBACIONES: u64 = crate::protocolo::RANGO_AGENTES + (1 << 45);
 
-// El rango de esta ventana queda por encima del de las peticiones de agente.
+/// Donde acaba el tramo de esta ventana (2^50 + 2^46, donde empieza el de
+/// `magi agentes cortar`): por encima viven el corte y la vía libre (2^50 +
+/// 2^47), cuyas respuestas no son de un diálogo de aprobación.
+pub const FIN_APROBACIONES: u64 = RANGO_APROBACIONES + (1 << 45);
+
+// El rango de esta ventana queda por encima del de las peticiones de agente y
+// por debajo del de la vía libre.
 const _: () = assert!(RANGO_APROBACIONES > crate::protocolo::RANGO_AGENTES);
+const _: () = assert!(FIN_APROBACIONES <= crate::protocolo::RANGO_LIBRE);
+
+/// ¿Es de lo que manda esta ventana en las aprobaciones?
+#[must_use]
+pub fn es_de_aprobaciones(peticion_id: u64) -> bool {
+    (RANGO_APROBACIONES..FIN_APROBACIONES).contains(&peticion_id)
+}
 
 /// Contador de los `peticion_id` de esta ventana. Solo necesitan ser únicos en
 /// la conexión: un contador de proceso basta.
@@ -76,8 +113,19 @@ pub const MOTIVO_MAXIMO: usize = 500;
 /// el campo: así nunca se realoja y no deja copias sin borrar.
 pub const SUDO_MAXIMO: usize = 256;
 
-/// Intentos de contraseña de sudo por diálogo (como en Servicios).
+/// Contraseñas de sudo que el host puede rechazar en una petición antes de que
+/// la ventana deje de mandarlas (como los tres intentos de Servicios). Cuentan
+/// por petición, no por diálogo: cerrarlo y volver a abrirlo, o pasar por la
+/// deliberación, no da más intentos (cada uno es un fallo de autenticación
+/// para `faillock`).
 pub const INTENTOS_SUDO: u8 = 3;
+
+/// Por qué queda obsoleto un diálogo cuyo aviso del arranque cambió mientras
+/// estaba abierto (lo cambió la aprobación de otra ventana, o el servidor al
+/// comparar otra vez): lo que se aprobaría no es lo que se ve.
+pub const RAZON_ARRANQUE_CAMBIADO: &str =
+    "El arranque del host cambió desde que abriste la petición: vuelve a \
+     abrirla para ver el aviso nuevo antes de aprobar.";
 
 /// Tiempo tras el que `Esc` cierra un diálogo que espera la respuesta del
 /// servidor. Antes no se puede: la resolución ya salió y no se retira.
@@ -235,23 +283,24 @@ pub struct SudoAprobacion {
     /// Hay una contraseña vigente en la memoria de Servicios para este host: no
     /// se pide.
     pub en_memoria: bool,
+    /// Contraseñas que sudo ya rechazó en esta petición (de
+    /// [`INTENTOS_SUDO`]).
     pub intentos: u8,
-    /// Sin más intentos o sin sudo en el host: no se puede aprobar.
+    /// Sin más intentos: no se puede aprobar (sí rechazar).
     pub bloqueado: bool,
     pub error: Option<String>,
-    /// La comprobación en vuelo: su `peticion_id` y la contraseña que se
-    /// comprueba.
-    comprobando: Option<(u64, Zeroizing<String>)>,
-    /// Una contraseña ya comprobada en este diálogo (por si la memoria de
-    /// Servicios no la guarda: `sudo_memoria_min = 0`).
-    verificada: Option<Zeroizing<String>>,
-    /// `Ctrl+K` pulsado mientras se comprobaba (o sin comprobar): al salir bien,
-    /// se aprueba.
-    aprobar_al_comprobar: bool,
+    /// La contraseña escrita que viaja en la aprobación en vuelo. Si el
+    /// servidor la acepta con «solo esta orden», pasa a la memoria de
+    /// Servicios (como en la F18); si sudo la rechaza o la petición acaba de
+    /// otra forma, se pone a cero con el diálogo.
+    enviada: Option<Zeroizing<String>>,
+    /// La aprobación en vuelo lleva la contraseña de la memoria de Servicios:
+    /// si sudo la rechaza, se olvida de la memoria.
+    de_memoria: bool,
 }
 
-/// El depurado no enseña nunca una contraseña: ni la escrita, ni la que se
-/// comprueba, ni la comprobada.
+/// El depurado no enseña nunca una contraseña: ni la escrita ni la que viaja
+/// en la aprobación.
 impl std::fmt::Debug for SudoAprobacion {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SudoAprobacion")
@@ -262,9 +311,8 @@ impl std::fmt::Debug for SudoAprobacion {
             .field("intentos", &self.intentos)
             .field("bloqueado", &self.bloqueado)
             .field("error", &self.error)
-            .field("comprobando", &self.comprobando.is_some())
-            .field("verificada", &self.verificada.is_some())
-            .field("aprobar_al_comprobar", &self.aprobar_al_comprobar)
+            .field("enviada", &self.enviada.is_some())
+            .field("de_memoria", &self.de_memoria)
             .finish()
     }
 }
@@ -279,21 +327,32 @@ impl SudoAprobacion {
         }
     }
 
-    /// ¿Hace falta enseñar el campo? Con la contraseña ya comprobada, en
-    /// memoria o bloqueado por el host, no.
+    /// ¿Hace falta enseñar el campo? Con la contraseña en memoria o sin más
+    /// intentos, no.
     pub fn campo_visible(&self) -> bool {
-        self.necesidad == NecesidadSudo::ConClave
-            && !self.en_memoria
-            && self.verificada.is_none()
-            && !self.bloqueado
+        self.necesidad == NecesidadSudo::ConClave && !self.en_memoria && !self.bloqueado
     }
 
-    pub fn comprobada(&self) -> bool {
-        self.verificada.is_some()
+    /// Cuenta los intentos que ya rechazó sudo en esta petición: con
+    /// [`INTENTOS_SUDO`], el diálogo ya no manda ninguna contraseña (si no
+    /// hace falta contraseña, no hay nada que bloquear).
+    fn con_intentos(&mut self, intentos: u8) {
+        self.intentos = intentos;
+        if intentos >= INTENTOS_SUDO && self.necesidad == NecesidadSudo::ConClave {
+            self.bloqueado = true;
+            self.foco = false;
+            self.campo.limpiar();
+            self.error = Some(format!(
+                "sudo rechazó la contraseña {INTENTOS_SUDO} veces: no se puede aprobar (x la \
+                 rechaza)"
+            ));
+        }
     }
 
-    pub fn comprobando(&self) -> bool {
-        self.comprobando.is_some()
+    /// Pone a cero lo que viajaba en la aprobación.
+    fn soltar_enviada(&mut self) {
+        self.enviada = None;
+        self.de_memoria = false;
     }
 }
 
@@ -333,25 +392,39 @@ pub struct DialogoAprobacion {
     pub desplazamiento: usize,
     /// Líneas de la orden, el diff o el comando (se cuentan una vez).
     pub lineas: usize,
+    /// El último renglón de la región llegó a pintarse (lo apunta el pintado).
+    /// La lectura de un sensible no se aprueba sin él: lo que se aprueba es la
+    /// ruta y el fichero al que apunta, que va debajo.
+    pub final_visto: bool,
     pub sudo: SudoAprobacion,
     /// El motivo del rechazo que se escribe.
     pub motivo: CampoTexto,
     /// Un aviso o error del propio diálogo (por ejemplo, sin servidor).
     pub aviso: Option<String>,
+    /// Con vía libre y sudo (`sudo_libre`): el permiso vale «hasta que acabe la
+    /// ventana» (`sudo_hasta_fin`). Empieza en `false`: «solo esta orden», lo
+    /// que se da por defecto; lo cambian `←` `→` y espacio fuera del campo de
+    /// la contraseña.
+    pub hasta_fin: bool,
     /// La petición ya no se puede aprobar ni rechazar (el agente la canceló,
     /// caducó, la resolvió otra ventana, la conexión con el servidor cambió...)
     /// y el diálogo sigue abierto porque la persona tenía algo a medias (la
     /// contraseña de sudo o el motivo del rechazo): cerrarlo bajo sus dedos
     /// dejaría el resto de lo que teclea como atajos de la vista de debajo. Es
-    /// la razón que se enseña. Obsoleto no aprueba, no rechaza, no comprueba ni
-    /// acepta texto: `Esc`, `↵` o `Ctrl+K` lo cierran sin más efecto.
+    /// la razón que se enseña. Obsoleto no aprueba, no rechaza ni acepta
+    /// texto: `Esc`, `↵` o `Ctrl+K` lo cierran sin más efecto. También queda
+    /// obsoleto (siempre, escriba o no) si el aviso del arranque de la petición
+    /// cambió mientras estaba abierto (`arranque_cambiado`).
     pub obsoleta: Option<String>,
+    /// Quedó obsoleto porque el aviso del arranque cambió: la petición sigue
+    /// pendiente y hay que volver a abrirla para verlo.
+    pub arranque_cambiado: bool,
     /// El `peticion_id` de lo que está en vuelo (el detalle o la resolución).
     espera: Option<u64>,
     enviada_en: Option<Instant>,
-    /// La deliberación que autorizó la aprobación en vuelo, para cerrar su fila
-    /// si el servidor no la aprueba.
-    deliberacion: Option<DeliberacionLanzada>,
+    /// Se tecleó algo de escribir mientras cargaba (se tragó): si lo que llega
+    /// no tiene dónde escribirlo, se arma la guarda de teclas del sitio.
+    tecleado_al_cargar: bool,
 }
 
 fn contar_lineas(detalle: &DetallePeticionAgente) -> usize {
@@ -371,13 +444,16 @@ impl DialogoAprobacion {
             detalle: None,
             desplazamiento: 0,
             lineas: 0,
+            final_visto: false,
             sudo: SudoAprobacion::default(),
             motivo: CampoTexto::default(),
             aviso: None,
+            hasta_fin: false,
             obsoleta: None,
+            arranque_cambiado: false,
             espera: None,
             enviada_en: None,
-            deliberacion: None,
+            tecleado_al_cargar: false,
         }
     }
 
@@ -397,18 +473,14 @@ impl DialogoAprobacion {
     }
 
     /// El diálogo de una aprobación que sale de la deliberación MAGI: ya está
-    /// enviada y solo espera la respuesta.
-    fn resolviendo(
-        detalle: DetallePeticionAgente,
-        espera: u64,
-        deliberacion: Option<DeliberacionLanzada>,
-    ) -> Self {
+    /// enviada y solo espera la respuesta. No guarda la deliberación: su fila
+    /// la cierra el servidor (D505).
+    fn resolviendo(detalle: DetallePeticionAgente, espera: u64) -> Self {
         let mut dialogo = Self::nuevo(detalle.peticion, FaseAprobacion::Aprobando);
         dialogo.lineas = contar_lineas(&detalle);
         dialogo.detalle = Some(Box::new(detalle));
         dialogo.espera = Some(espera);
         dialogo.enviada_en = Some(Instant::now());
-        dialogo.deliberacion = deliberacion;
         dialogo
     }
 
@@ -418,7 +490,9 @@ impl DialogoAprobacion {
         self.sudo = SudoAprobacion::de(detalle.sudo, en_memoria);
         self.detalle = Some(Box::new(detalle));
         self.fase = FaseAprobacion::Revisando;
+        self.hasta_fin = false;
         self.desplazamiento = 0;
+        self.final_visto = false;
         self.espera = None;
     }
 
@@ -440,19 +514,54 @@ impl DialogoAprobacion {
             ) && self.sudo.campo_visible())
     }
 
+    /// ¿Necesita la contraseña de sudo sin campo donde escribirla? (Está en la
+    /// memoria de Servicios, o sudo ya la rechazó [`INTENTOS_SUDO`] veces.)
+    /// Es el caso en que quien viene de la barra («pide sudo») teclea su
+    /// contraseña y las letras no tienen campo que las reciba.
+    #[must_use]
+    pub fn sudo_sin_campo(&self) -> bool {
+        self.obsoleta.is_none()
+            && matches!(
+                self.fase,
+                FaseAprobacion::Revisando | FaseAprobacion::PideSudo
+            )
+            && self.sudo.necesidad == NecesidadSudo::ConClave
+            && !self.sudo.campo_visible()
+    }
+
+    /// Recién llegado el detalle: ¿hay que armar la guarda de teclas del sitio?
+    /// Sí si necesita la contraseña de sudo y no hay campo (lo que se teclee de
+    /// corrido caería en los atajos), o si se tecleó mientras cargaba y lo que
+    /// llega no recibe texto. Lo tecleado al cargar se olvida aquí.
+    fn armar_guarda_al_llegar(&mut self) -> bool {
+        let tecleado = std::mem::take(&mut self.tecleado_al_cargar);
+        self.sudo_sin_campo() || (tecleado && !escribe_o_obsoleta(self))
+    }
+
+    /// ¿Pide el permiso de sudo de una vía libre (las dos opciones)?
+    #[must_use]
+    pub fn pide_permiso_libre(&self) -> bool {
+        self.detalle
+            .as_deref()
+            .is_some_and(|detalle| detalle.sudo_libre)
+    }
+
     /// Marca el diálogo como obsoleto: ya no se puede aprobar ni rechazar. Lo
-    /// escrito se pone a cero y no se envía (ni la contraseña, ni su
-    /// comprobación en vuelo, ni el motivo); queda en pantalla con su
-    /// `razon` hasta que la persona lo cierre.
+    /// escrito se pone a cero y no se envía (ni la contraseña ni el motivo);
+    /// queda en pantalla con su `razon` hasta que la persona lo cierre.
     pub fn marcar_obsoleta(&mut self, razon: impl Into<String>) {
         self.obsoleta = Some(razon.into());
         self.sudo.campo.limpiar();
-        self.sudo.verificada = None;
-        self.sudo.comprobando = None;
-        self.sudo.aprobar_al_comprobar = false;
+        self.sudo.soltar_enviada();
         self.sudo.foco = false;
         self.motivo = CampoTexto::default();
         self.espera = None;
+    }
+
+    /// Lo marca obsoleto porque el aviso del arranque cambió.
+    fn marcar_arranque_cambiado(&mut self) {
+        self.marcar_obsoleta(RAZON_ARRANQUE_CAMBIADO);
+        self.arranque_cambiado = true;
     }
 
     /// El campo con el foco que acepta texto, si lo hay.
@@ -463,7 +572,7 @@ impl DialogoAprobacion {
         match self.fase {
             FaseAprobacion::Motivo => Some(CampoQueEscribe::Motivo(&mut self.motivo)),
             FaseAprobacion::Revisando | FaseAprobacion::PideSudo
-                if self.sudo.campo_visible() && self.sudo.foco && !self.sudo.comprobando() =>
+                if self.sudo.campo_visible() && self.sudo.foco =>
             {
                 Some(CampoQueEscribe::Sudo(&mut self.sudo.campo))
             }
@@ -481,7 +590,6 @@ impl DialogoAprobacion {
             )
             && self.sudo.campo_visible()
             && self.sudo.foco
-            && !self.sudo.comprobando()
     }
 
     /// Pegar texto en el campo con el foco (la contraseña de sudo, el motivo).
@@ -522,16 +630,95 @@ fn insertar_motivo(campo: &mut CampoTexto, texto: &str) {
 
 /// Qué hace el diálogo tras una tecla.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Siguiente {
+pub(crate) enum Siguiente {
     Seguir,
     Cerrar,
 }
 
-/// Dónde está un diálogo de aprobación: arriba o en la pila.
+/// Dónde está un diálogo de aprobación: arriba o en la pila, suelto o como la
+/// petición elegida del panel de agentes de la pestaña (Fase 18b, §6.2), que es
+/// la misma `DialogoAprobacion` incrustada. Cerrar la de un panel no cierra el
+/// panel: solo deja de haber petición elegida.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Sitio {
     Arriba,
     Pila(usize),
+    /// La elegida del panel de agentes que está arriba.
+    PanelArriba,
+    /// La elegida del panel de agentes que está en la pila, en esa posición.
+    PanelPila(usize),
+}
+
+impl Sitio {
+    /// ¿Es la elegida de un panel de agentes?
+    fn es_de_panel(self) -> bool {
+        matches!(self, Sitio::PanelArriba | Sitio::PanelPila(_))
+    }
+}
+
+/// La tecla con la que se baja hasta el final de lo que se aprueba: `↓` en el
+/// diálogo y `PgDn` en el panel de la pestaña (allí `↑` `↓` eligen petición).
+fn tecla_de_bajar(en_panel: bool) -> &'static str {
+    if en_panel {
+        "PgDn"
+    } else {
+        "↓"
+    }
+}
+
+/// ¿Es una pulsación de escribir? Letras sin `Ctrl`, `↵`, `Esc`, borrar,
+/// suprimir y `⇥`: las que trata la guarda de teclas (`GuardaDeTeclas`, en la
+/// vista Agentes, con la misma lista). Las flechas, las teclas de función y lo
+/// que lleva `Ctrl` no.
+#[must_use]
+pub(crate) fn es_de_escribir(tecla: &KeyEvent) -> bool {
+    super::agentes::GuardaDeTeclas::es_de_escribir(tecla)
+}
+
+/// Lo que dice la barra cuando una petición de sudo sin campo se traga lo que
+/// se teclea (para que quien escribe la contraseña sepa por qué no sale).
+#[must_use]
+pub(crate) fn por_que_no_se_escribe(dialogo: &DialogoAprobacion) -> String {
+    if dialogo.sudo.en_memoria {
+        "la contraseña de sudo está en memoria: no hace falta escribirla (Ctrl+K aprueba)"
+            .to_string()
+    } else {
+        format!(
+            "sudo ya rechazó la contraseña {INTENTOS_SUDO} veces: no se puede aprobar ni hace \
+             falta escribirla"
+        )
+    }
+}
+
+/// ¿Escribe la persona en la petición elegida, o está obsoleta? Entonces sus
+/// teclas son de la elegida (letras incluidas) y no atajos del panel: el motivo
+/// del rechazo, la contraseña de sudo con el foco (en la revisión) o a la
+/// vista (en el paso de la contraseña de lo que delibera).
+#[must_use]
+pub(crate) fn escribe_o_obsoleta(dialogo: &DialogoAprobacion) -> bool {
+    dialogo.obsoleta.is_some()
+        || dialogo.fase == FaseAprobacion::Motivo
+        || (dialogo.fase == FaseAprobacion::PideSudo && dialogo.sudo.campo_visible())
+        || (dialogo.fase == FaseAprobacion::Revisando
+            && dialogo.sudo.campo_visible()
+            && dialogo.sudo.foco)
+}
+
+/// ¿Hay algo escrito en la elegida que se perdería al elegir otra? La
+/// contraseña de sudo (si se ve) o el motivo del rechazo que se está
+/// escribiendo. Lo de una obsoleta ya se puso a cero.
+#[must_use]
+pub(crate) fn tiene_texto_a_medias(dialogo: &DialogoAprobacion) -> Option<&'static str> {
+    if dialogo.obsoleta.is_some() {
+        return None;
+    }
+    if dialogo.fase == FaseAprobacion::Motivo && !dialogo.motivo.texto.is_empty() {
+        return Some("tienes el motivo a medias: ↵ rechaza y Esc vuelve a la petición");
+    }
+    if dialogo.sudo.campo_visible() && !dialogo.sudo.campo.esta_vacio() {
+        return Some("tienes la contraseña a medias: Esc cierra el panel y la descarta");
+    }
+    None
 }
 
 // ------------------------------------------------------------ App
@@ -570,20 +757,75 @@ impl App {
         self.sucio = true;
     }
 
+    /// La petición elegida del panel de agentes de la pestaña: pide su detalle
+    /// y devuelve la misma `DialogoAprobacion` de la vista, cargando, para
+    /// incrustarla en el panel (los eventos la encuentran en `Sitio::PanelArriba`
+    /// o `Sitio::PanelPila`). Lo que delibera abre la deliberación MAGI cuando
+    /// llega el detalle, encima del panel. Sin servidor no pide nada (lo dice
+    /// la barra) y no hay elegida.
+    pub(crate) fn pedir_detalle_en_panel(
+        &mut self,
+        peticion: u64,
+    ) -> Option<Box<DialogoAprobacion>> {
+        if self.avisar_si_no_hay_servidor() {
+            return None;
+        }
+        let espera = nueva_peticion();
+        self.servidor.enviar(MensajeCliente::PedirDetallePeticion {
+            peticion_id: espera,
+            peticion,
+        });
+        self.sucio = true;
+        Some(Box::new(DialogoAprobacion::cargando(peticion, espera)))
+    }
+
     /// Tras pintar: si lo que está arriba es el detalle de lo que delibera una
     /// petición de agente (abierto con `v`) y su orden, su diff o su comando
     /// llegaron a pintarse (la región registró su ventana), la deliberación de
     /// esa petición pasa a poder aprobarse con `Ctrl+K`. Si el detalle no se
     /// pudo pintar (sin sitio, o una cabecera que lo tapa), no cuenta como
     /// visto: no se aprueba lo que no se ha visto.
+    ///
+    /// También apunta en el diálogo de arriba si su región llegó a pintarse
+    /// hasta el último renglón (`final_visto`): la lectura de un sensible lo
+    /// exige, en la revisión y en el detalle, porque lo que se aprueba es la
+    /// ruta y el fichero al que apunta, que va debajo.
     pub(crate) fn detalle_visto_tras_pintar(&mut self, disposicion: &Disposicion) {
-        let peticion = match &self.dialogo {
-            Some(Dialogo::Aprobacion(dialogo)) if dialogo.fase == FaseAprobacion::Lectura => {
-                dialogo.peticion
+        // La elegida del panel de agentes de arriba: su región se pinta
+        // incrustada y se registra igual (`Lista::Modal`). Y las filas de su
+        // resumen FIN que se pintaron, que se juntan con las de antes: al
+        // cerrarlo, solo se da por visto el resumen pintado entero.
+        if let Some(Dialogo::PanelAgentes(panel)) = self.dialogo.as_mut() {
+            if !disposicion.aviso {
+                panel.apuntar_fin_pintado(&disposicion.fin_pintado);
             }
-            _ => return,
+            if let (Some(elegida), Some(ventana)) =
+                (panel.elegida.as_mut(), disposicion.lista(Lista::Modal))
+            {
+                if ventana.inicio + ventana.filas >= ventana.total {
+                    elegida.final_visto = true;
+                }
+            }
+            return;
+        }
+        let Some(Dialogo::Aprobacion(dialogo)) = self.dialogo.as_mut() else {
+            return;
         };
-        if disposicion.lista(Lista::Modal).is_none() {
+        let Some(ventana) = disposicion.lista(Lista::Modal) else {
+            return;
+        };
+        if ventana.inicio + ventana.filas >= ventana.total {
+            dialogo.final_visto = true;
+        }
+        if dialogo.fase != FaseAprobacion::Lectura {
+            return;
+        }
+        let peticion = dialogo.peticion;
+        let exige_el_final = dialogo
+            .detalle
+            .as_deref()
+            .is_some_and(crate::ui::agentes_aprobacion::hay_que_verla_entera);
+        if exige_el_final && !dialogo.final_visto {
             return;
         }
         if let Some(abierta) = self.deliberacion.as_mut() {
@@ -602,10 +844,10 @@ impl App {
     }
 
     /// Eventos del servidor que son de un diálogo de aprobación (`DetallePeticion`,
-    /// `PeticionAgenteResuelta`, `SudoComprobado` de la contraseña de sudo de
-    /// una aprobación, un `Error` de sus peticiones...). Devuelve `true` si
-    /// consume el mensaje. `PeticionesAgente` la mira (por si la petición del
-    /// diálogo desaparece) y la deja pasar: la vista la necesita.
+    /// `PeticionAgenteResuelta`, un `Error` de sus peticiones...). Devuelve
+    /// `true` si consume el mensaje. `PeticionesAgente` la mira (por si la
+    /// petición del diálogo desaparece o cambia su aviso del arranque) y la deja
+    /// pasar: la vista la necesita.
     pub(crate) fn evento_aprobacion_agente(&mut self, mensaje: &MensajeServidor) -> bool {
         match mensaje {
             MensajeServidor::DetallePeticion {
@@ -617,14 +859,14 @@ impl App {
                 peticion,
                 resolucion,
             } => self.resolucion_recibida(*peticion_id, *peticion, resolucion),
-            MensajeServidor::SudoComprobado {
-                peticion_id,
-                resultado,
-            } => self.sudo_comprobado(*peticion_id, *resultado),
+            // Esta ventana ya no comprueba contraseñas con `ComprobarSudo`: una
+            // respuesta de su rango no tiene dueño y se descarta; las demás
+            // son de Servicios.
+            MensajeServidor::SudoComprobado { peticion_id, .. } => es_de_aprobaciones(*peticion_id),
             MensajeServidor::Error {
                 mensaje,
                 peticion_id: Some(peticion_id),
-            } if *peticion_id >= RANGO_APROBACIONES => {
+            } if es_de_aprobaciones(*peticion_id) => {
                 self.error_de_aprobacion(*peticion_id, mensaje)
             }
             MensajeServidor::PeticionesAgente { lista } => {
@@ -647,9 +889,10 @@ impl App {
     /// servidor vuelven a empezar con cada proceso: un diálogo que sobreviviera
     /// aprobaría con `Ctrl+K` una petición nueva con el mismo id que nadie ha
     /// visto. La fila de DELIBERACIONES de una aprobación que ya iba en vuelo
-    /// («aprobando…») se cierra como Error: el servidor que la iba a ejecutar ya
-    /// no está. Una deliberación aún abierta no tiene fila (se crea con
-    /// `Ctrl+K`).
+    /// («aprobando…») no se toca: la cierra solo el servidor (D505), que pudo
+    /// seguir vivo y ejecutarla aunque esta ventana perdiera la conexión; si
+    /// nadie la cierra, queda sin resultado y la vista dice «sin confirmar». Una
+    /// deliberación aún abierta no tiene fila (se crea con `Ctrl+K`).
     ///
     /// Un diálogo en el que la persona está escribiendo (la contraseña de sudo o
     /// el motivo del rechazo) **no se cierra**: se marca obsoleto
@@ -666,12 +909,6 @@ impl App {
         let razon = format!("{motivo}: la petición era de la conexión anterior");
         let mut cerradas = 0usize;
         let mut conservadas = 0usize;
-        let mut filas: Vec<DeliberacionLanzada> = Vec::new();
-        let recoger = |dialogo: Box<DialogoAprobacion>, filas: &mut Vec<DeliberacionLanzada>| {
-            if dialogo.fase == FaseAprobacion::Aprobando {
-                filas.extend(dialogo.deliberacion);
-            }
-        };
         // Lo que se queda: lo que ya era obsoleto y lo que tiene algo a medias.
         let se_queda =
             |dialogo: &DialogoAprobacion| dialogo.obsoleta.is_some() || dialogo.pide_texto();
@@ -681,8 +918,7 @@ impl App {
                     dialogo.marcar_obsoleta(razon.clone());
                 }
                 conservadas += 1;
-            } else if let Some(Dialogo::Aprobacion(dialogo)) = self.dialogo.take() {
-                recoger(dialogo, &mut filas);
+            } else if let Some(Dialogo::Aprobacion(_)) = self.dialogo.take() {
                 cerradas += 1;
             }
         }
@@ -696,16 +932,53 @@ impl App {
                         conservadas += 1;
                         self.pila_dialogos.push(Dialogo::Aprobacion(dialogo));
                     } else {
-                        recoger(dialogo, &mut filas);
                         cerradas += 1;
                     }
                 }
                 otro => self.pila_dialogos.push(otro),
             }
         }
+        // La elegida de un panel de agentes (arriba o en la pila), con la misma
+        // regla; el panel no se cierra, y la que se quita sin nada escrito arma
+        // su guarda (como un cierre que no pidió la persona).
+        let ahora = Instant::now();
+        let mut panel_con_algo_escrito_arriba = false;
+        let paneles = self
+            .dialogo
+            .iter_mut()
+            .map(|dialogo| (true, dialogo))
+            .chain(
+                self.pila_dialogos
+                    .iter_mut()
+                    .map(|dialogo| (false, dialogo)),
+            );
+        for (arriba, dialogo) in paneles {
+            let Dialogo::PanelAgentes(panel) = dialogo else {
+                continue;
+            };
+            let Some(elegida) = panel.elegida.as_mut() else {
+                continue;
+            };
+            if se_queda(elegida) {
+                if elegida.obsoleta.is_none() {
+                    elegida.marcar_obsoleta(razon.clone());
+                }
+                conservadas += 1;
+                panel_con_algo_escrito_arriba |= arriba;
+            } else {
+                panel.elegida = None;
+                panel.cargar_al_elegir = false;
+                panel.guarda.armar(ahora);
+                cerradas += 1;
+            }
+        }
         // Sin restaurar, otro diálogo ocupará el sitio del de arriba: el que se
-        // queda pasa a la pila para volver cuando aquel se cierre.
-        if !restaurar && matches!(self.dialogo, Some(Dialogo::Aprobacion(_))) {
+        // queda pasa a la pila para volver cuando aquel se cierre (también el
+        // panel de agentes con su elegida obsoleta).
+        if !restaurar
+            && (matches!(self.dialogo, Some(Dialogo::Aprobacion(_)))
+                || panel_con_algo_escrito_arriba)
+        {
             if let Some(dialogo) = self.dialogo.take() {
                 self.pila_dialogos.push(dialogo);
             }
@@ -716,9 +989,18 @@ impl App {
         ) {
             self.deliberacion = None;
             cerradas += 1;
-        }
-        for fila in &filas {
-            self.cerrar_deliberacion(fila, crate::deliberacion::EjecucionResultado::Error);
+            // El panel aparcado debajo vuelve (con su guarda: lo que se
+            // tecleaba para la deliberación no cae en sus atajos). Sin
+            // restaurar (el servidor cayó), no tenía nada escrito: se suelta.
+            if restaurar {
+                if self.desaparcar_panel_agentes() {
+                    if let Some(panel) = self.panel_agentes_mut() {
+                        panel.guarda.armar(ahora);
+                    }
+                }
+            } else {
+                self.agentes.panel_aparcado = None;
+            }
         }
         if cerradas > 0 {
             self.agentes.guarda.armar(Instant::now());
@@ -746,23 +1028,104 @@ impl App {
 
     // ------------------------------------------------------------ sitios
 
+    /// Dónde está el diálogo de aprobación (suelto o la elegida de un panel de
+    /// agentes) que cumple `es`: primero arriba y después en la pila.
     fn sitio_aprobacion(&self, es: impl Fn(&DialogoAprobacion) -> bool) -> Option<Sitio> {
-        if matches!(&self.dialogo, Some(Dialogo::Aprobacion(dialogo)) if es(dialogo)) {
-            return Some(Sitio::Arriba);
+        match &self.dialogo {
+            Some(Dialogo::Aprobacion(dialogo)) if es(dialogo) => return Some(Sitio::Arriba),
+            Some(Dialogo::PanelAgentes(panel)) if panel.elegida.as_deref().is_some_and(&es) => {
+                return Some(Sitio::PanelArriba);
+            }
+            _ => {}
         }
         self.pila_dialogos
             .iter()
-            .position(|dialogo| matches!(dialogo, Dialogo::Aprobacion(abierto) if es(abierto)))
-            .map(Sitio::Pila)
+            .enumerate()
+            .find_map(|(indice, dialogo)| match dialogo {
+                Dialogo::Aprobacion(abierto) if es(abierto) => Some(Sitio::Pila(indice)),
+                Dialogo::PanelAgentes(panel) if panel.elegida.as_deref().is_some_and(&es) => {
+                    Some(Sitio::PanelPila(indice))
+                }
+                _ => None,
+            })
+    }
+
+    /// El panel de agentes de un sitio de panel, sin sacarlo.
+    fn panel_en(&self, sitio: Sitio) -> Option<&crate::app::agentes_panel::PanelAgentes> {
+        let dialogo = match sitio {
+            Sitio::PanelArriba => self.dialogo.as_ref(),
+            Sitio::PanelPila(indice) => self.pila_dialogos.get(indice),
+            Sitio::Arriba | Sitio::Pila(_) => None,
+        };
+        match dialogo {
+            Some(Dialogo::PanelAgentes(panel)) => Some(panel),
+            _ => None,
+        }
+    }
+
+    fn panel_en_mut(
+        &mut self,
+        sitio: Sitio,
+    ) -> Option<&mut crate::app::agentes_panel::PanelAgentes> {
+        let dialogo = match sitio {
+            Sitio::PanelArriba => self.dialogo.as_mut(),
+            Sitio::PanelPila(indice) => self.pila_dialogos.get_mut(indice),
+            Sitio::Arriba | Sitio::Pila(_) => None,
+        };
+        match dialogo {
+            Some(Dialogo::PanelAgentes(panel)) => Some(panel),
+            _ => None,
+        }
+    }
+
+    /// Arma la guarda de teclas tras un cierre que no pidió la persona: la del
+    /// panel de agentes si era su elegida (el panel sigue abierto y sus atajos
+    /// son `t`, `m`, `q`…); si no, la de la vista Agentes.
+    fn armar_guarda_tras_cierre(&mut self, sitio: Sitio) {
+        self.armar_guarda_del_sitio(sitio);
+    }
+
+    /// Arma la guarda de teclas del sitio de un diálogo: la del panel de
+    /// agentes si es su elegida; si no, la de la vista Agentes (que también
+    /// mira el diálogo suelto antes de pasar al motivo).
+    fn armar_guarda_del_sitio(&mut self, sitio: Sitio) {
+        let ahora = Instant::now();
+        if sitio.es_de_panel() {
+            if let Some(panel) = self.panel_en_mut(sitio) {
+                panel.guarda.armar(ahora);
+            }
+        } else {
+            self.agentes.guarda.armar(ahora);
+        }
     }
 
     /// Saca el diálogo de su sitio para trabajar con él y lo devuelve al acabar
-    /// (o lo quita, si la función dice `Cerrar`).
+    /// (o lo quita, si la función dice `Cerrar`). La elegida de un panel se
+    /// saca del panel, que se queda donde está; con `Cerrar`, el panel sigue
+    /// abierto sin elegida y no carga otra sola.
     fn con_aprobacion(
         &mut self,
         sitio: Sitio,
         trabajar: impl FnOnce(&mut Self, &mut DialogoAprobacion) -> Siguiente,
     ) {
+        if sitio.es_de_panel() {
+            let Some(mut caja) = self
+                .panel_en_mut(sitio)
+                .and_then(|panel| panel.elegida.take())
+            else {
+                return;
+            };
+            let siguiente = trabajar(self, &mut caja);
+            // `trabajar` no mueve los diálogos: el panel sigue en su sitio.
+            if let Some(panel) = self.panel_en_mut(sitio) {
+                match siguiente {
+                    Siguiente::Seguir => panel.elegida = Some(caja),
+                    Siguiente::Cerrar => panel.cargar_al_elegir = false,
+                }
+            }
+            self.sucio = true;
+            return;
+        }
         let mut caja = match sitio {
             Sitio::Arriba => match self.dialogo.take() {
                 Some(Dialogo::Aprobacion(dialogo)) => dialogo,
@@ -783,6 +1146,8 @@ impl App {
                     }
                 }
             }
+            // Ya atendidos arriba.
+            Sitio::PanelArriba | Sitio::PanelPila(_) => return,
         };
         let siguiente = trabajar(self, &mut caja);
         match (siguiente, sitio) {
@@ -799,6 +1164,8 @@ impl App {
                 self.restaurar_dialogo_apilado();
             }
             (Siguiente::Cerrar, Sitio::Pila(_)) => {}
+            // Los de panel ya volvieron arriba.
+            (_, Sitio::PanelArriba | Sitio::PanelPila(_)) => {}
         }
         self.sucio = true;
     }
@@ -822,11 +1189,11 @@ impl App {
             dialogo.fase == FaseAprobacion::Cargando && dialogo.espera == Some(espera)
         }) else {
             // Mío y ya no está en vuelo (cerrado): se descarta.
-            return espera >= RANGO_APROBACIONES;
+            return es_de_aprobaciones(espera);
         };
         let Some(detalle) = detalle else {
             self.quitar_aprobacion(sitio);
-            self.agentes.guarda.armar(Instant::now());
+            self.armar_guarda_tras_cierre(sitio);
             self.mensaje(
                 "la petición ya no existe: la resolvió otra ventana, caducó o se cortó",
                 true,
@@ -839,21 +1206,36 @@ impl App {
         if detalle.peticion != esperada {
             // El servidor contestó con otra petición: no se fía de ella.
             self.quitar_aprobacion(sitio);
-            self.agentes.guarda.armar(Instant::now());
+            self.armar_guarda_tras_cierre(sitio);
             self.mensaje("el servidor contestó con otra petición: no se abre", true);
             return true;
         }
         if detalle.plan.is_some() {
             self.entregar_a_deliberacion(sitio, detalle.clone());
+            // La deliberación MAGI se abre encima del panel de la pestaña: el
+            // panel se aparca debajo hasta que termine.
+            self.aparcar_panel_si_delibera();
             return true;
         }
         let en_memoria = detalle.sudo == NecesidadSudo::ConClave
             && self.servicios_sudo_lectura(detalle.host_id).is_some();
+        let intentos = self
+            .agentes
+            .intentos_sudo(detalle.peticion, detalle.creada_epoca);
         let detalle = detalle.clone();
+        let mut armar = false;
         self.con_aprobacion(sitio, |_, dialogo| {
             dialogo.poner_detalle(detalle, en_memoria);
+            dialogo.sudo.con_intentos(intentos);
+            armar = dialogo.armar_guarda_al_llegar();
             Siguiente::Seguir
         });
+        // Sin campo donde escribir la contraseña (en memoria o bloqueada), o con
+        // lo que se tecleaba mientras cargaba y nada que lo reciba: lo que siga
+        // de corrido no cae en los atajos ni en `x` (C-1 y C-2).
+        if armar {
+            self.armar_guarda_del_sitio(sitio);
+        }
         true
     }
 
@@ -867,11 +1249,20 @@ impl App {
             None
         };
         if detalle.sudo == NecesidadSudo::ConClave && memoria.is_none() {
+            let intentos = self
+                .agentes
+                .intentos_sudo(detalle.peticion, detalle.creada_epoca);
+            let mut armar = false;
             self.con_aprobacion(sitio, |_, dialogo| {
                 dialogo.poner_detalle(detalle, false);
                 dialogo.fase = FaseAprobacion::PideSudo;
+                dialogo.sudo.con_intentos(intentos);
+                armar = dialogo.armar_guarda_al_llegar();
                 Siguiente::Seguir
             });
+            if armar {
+                self.armar_guarda_del_sitio(sitio);
+            }
             return;
         }
         self.quitar_aprobacion(sitio);
@@ -880,17 +1271,22 @@ impl App {
     }
 
     /// Abre la deliberación MAGI de una petición de agente (con la contraseña de
-    /// sudo ya comprobada, si la hay).
-    fn abrir_deliberacion_agente(&mut self, detalle: DetallePeticionAgente, sudo: Option<Secreto>) {
+    /// sudo, si la hay: la de la memoria o la escrita, que prueba el servidor al
+    /// aprobar). Devuelve si la abrió.
+    fn abrir_deliberacion_agente(
+        &mut self,
+        detalle: DetallePeticionAgente,
+        sudo: Option<Secreto>,
+    ) -> bool {
         if self.deliberacion.is_some() {
             self.mensaje(
                 "ya hay una deliberación MAGI abierta: ciérrala y vuelve a revisar la petición",
                 true,
             );
-            return;
+            return false;
         }
         let Some(plan) = PlanAgente::desde_detalle(detalle, sudo) else {
-            return;
+            return false;
         };
         let verificaciones = match self.almacen.verificaciones_por_host() {
             Ok(verificaciones) => verificaciones,
@@ -899,7 +1295,7 @@ impl App {
                     format!("no se pudieron leer las verificaciones previas: {error}"),
                     true,
                 );
-                return;
+                return false;
             }
         };
         let snippet_critico = plan.snippet_id.is_some_and(|id| {
@@ -920,37 +1316,52 @@ impl App {
         );
         let agente = plan.agente.clone();
         self.abrir_deliberacion(plan, motivos);
-        if let Some(abierta) = self.deliberacion.as_mut() {
-            abierta.motivos.insert(0, format!("agente {agente}"));
-        }
         self.sucio = true;
+        let Some(abierta) = self.deliberacion.as_mut() else {
+            return false;
+        };
+        abierta.motivos.insert(0, format!("agente {agente}"));
+        true
     }
 
     /// `Ctrl+K` en la deliberación MAGI de una petición de agente: envía la
     /// aprobación con la deliberación que la autoriza y deja un diálogo
-    /// «aprobando…» hasta que el servidor conteste (en él vive lo que hay que
-    /// cerrar si no se aprueba).
+    /// «aprobando…» hasta que el servidor conteste. La fila de DELIBERACIONES
+    /// (la creó el `Ctrl+K`) no la cierra nunca la ventana, pase lo que pase:
+    /// solo el servidor, con el resultado real (D505).
     pub(super) fn resolver_agente_deliberado(
         &mut self,
         plan: PlanAgente,
         deliberacion: Option<DeliberacionLanzada>,
     ) {
         if self.avisar_si_no_hay_servidor() {
-            if let Some(deliberacion) = &deliberacion {
-                // La fila ya está en la base y nadie más la cerraría.
-                self.cerrar_deliberacion(
-                    deliberacion,
-                    crate::deliberacion::EjecucionResultado::Error,
-                );
-            }
+            // La fila ya está en la base, pero no se cierra aquí: la de una
+            // petición de agente solo la cierra el servidor (D505). Queda sin
+            // resultado («sin confirmar»).
             return;
         }
         // La aprobación es una acción: cuenta como uso de la contraseña de sudo.
-        let _ = self.servicios_sudo_accion(plan.detalle.host_id);
+        let memoria = self.servicios_sudo_accion(plan.detalle.host_id);
         if plan.sudo.is_some() {
             self.agentes
                 .apuntar_aprobacion_con_sudo(plan.peticion, plan.detalle.host_id);
         }
+        // La que viaja es la de la memoria o la que se escribió antes de
+        // deliberar: esta, si el servidor la acepta, pasa a la memoria (como en
+        // la F18); la de la memoria, si sudo la rechaza, se olvida.
+        let de_memoria = matches!(
+            (&plan.sudo, &memoria),
+            (Some(sudo), Some(memoria)) if sudo.como_str() == memoria.as_str()
+        );
+        let escrita = plan
+            .sudo
+            .as_ref()
+            .filter(|_| !de_memoria)
+            .map(|sudo| Zeroizing::new(sudo.como_str().to_string()));
+        drop(memoria);
+        let intentos = self
+            .agentes
+            .intentos_sudo(plan.peticion, plan.detalle.creada_epoca);
         let espera = nueva_peticion();
         self.servidor
             .enviar(MensajeCliente::ResolverPeticionAgente {
@@ -959,10 +1370,31 @@ impl App {
                 decision: DecisionAgente::Aprobar,
                 motivo: None,
                 sudo: plan.sudo.clone(),
-                deliberacion: deliberacion.clone(),
+                deliberacion,
+                // Con vía libre nada delibera: lo deliberado es siempre «solo
+                // esta orden».
+                sudo_hasta_fin: false,
+                // El aviso del arranque que la persona vio entero con `v` (el
+                // servidor no manda la contraseña si ya no es el vigente).
+                aviso_n: plan.detalle.aviso_arranque.as_ref().map(|aviso| aviso.n),
             });
-        let dialogo = DialogoAprobacion::resolviendo(*plan.detalle, espera, deliberacion);
-        self.mostrar_dialogo_servidor(Dialogo::Aprobacion(Box::new(dialogo)));
+        let host_id = plan.detalle.host_id;
+        let mut dialogo = DialogoAprobacion::resolviendo(*plan.detalle, espera);
+        dialogo.sudo.necesidad = dialogo
+            .detalle
+            .as_deref()
+            .map_or(NecesidadSudo::No, |detalle| detalle.sudo);
+        dialogo.sudo.intentos = intentos;
+        dialogo.sudo.enviada = escrita;
+        dialogo.sudo.de_memoria = de_memoria;
+        // Si se deliberaba desde el panel de agentes de la pestaña, el panel
+        // vuelve con la petición «aprobando…» como elegida; si no, el diálogo se
+        // apila sobre lo que haya.
+        let dialogo = Box::new(dialogo);
+        match self.desaparcar_panel_con(host_id, dialogo) {
+            None => {}
+            Some(dialogo) => self.mostrar_dialogo_servidor(Dialogo::Aprobacion(dialogo)),
+        }
         self.sucio = true;
     }
 
@@ -981,17 +1413,52 @@ impl App {
                     FaseAprobacion::Aprobando | FaseAprobacion::Rechazando
                 )
         }) else {
-            return espera >= RANGO_APROBACIONES;
+            return es_de_aprobaciones(espera);
         };
-        let Some(dialogo) = self.quitar_aprobacion(sitio) else {
+        // sudo rechazó la contraseña antes de ejecutar nada: la petición sigue
+        // pendiente y el diálogo vuelve a pedirla.
+        let aprobaba = self
+            .dialogo_en(sitio)
+            .is_some_and(|dialogo| dialogo.fase == FaseAprobacion::Aprobando);
+        if aprobaba && sudo_no_valio(resolucion) {
+            self.sudo_no_valio(sitio, peticion, resolucion);
+            return true;
+        }
+        let Some(mut dialogo) = self.quitar_aprobacion(sitio) else {
             return true;
         };
-        let aprobaba = dialogo.fase == FaseAprobacion::Aprobando;
         let (agente, host) = dialogo
             .detalle
             .as_ref()
             .map(|detalle| (detalle.agente.clone(), detalle.host.clone()))
             .unwrap_or_default();
+        // Aceptada con la contraseña escrita y «solo esta orden»: se guarda en
+        // la memoria de Servicios, como en la F18 (§7.6). Con «hasta que acabe
+        // la ventana» la guarda el servidor, no la ventana.
+        let aceptada = matches!(
+            resolucion.estado,
+            EstadoPeticion::EnCurso | EstadoPeticion::Hecha
+        ) && resolucion.codigo.is_none();
+        let hasta_fin = dialogo.hasta_fin
+            && dialogo
+                .detalle
+                .as_deref()
+                .is_some_and(|detalle| detalle.sudo_libre);
+        if let (true, false, Some(contrasena), Some(detalle)) = (
+            aceptada,
+            hasta_fin,
+            dialogo.sudo.enviada.take(),
+            dialogo.detalle.as_deref(),
+        ) {
+            self.servicios.memoria_sudo.insert(
+                detalle.host_id,
+                MemoriaSudo {
+                    contrasena,
+                    ultimo_uso: Instant::now(),
+                },
+            );
+        }
+        dialogo.sudo.soltar_enviada();
         let (texto, error) = texto_de_resolucion(aprobaba, &agente, &host, peticion, resolucion);
         // Si ya terminó (denegada o fallida al momento), la contraseña de sudo con
         // la que se aprobó tampoco sigue en memoria si el host la rechazó.
@@ -999,44 +1466,14 @@ impl App {
             let codigo = resolucion.codigo.map(|codigo| codigo.como_texto());
             self.terminada_con_sudo(peticion, codigo);
         }
-        // Una aprobación deliberada que el servidor no llevó a cabo: la fila de
-        // DELIBERACIONES no la cerraría nadie.
-        let en_marcha = matches!(
-            resolucion.estado,
-            EstadoPeticion::EnCurso | EstadoPeticion::Hecha
-        );
-        if aprobaba && !en_marcha {
-            if let Some(deliberacion) = &dialogo.deliberacion {
-                self.cerrar_deliberacion(
-                    deliberacion,
-                    crate::deliberacion::EjecucionResultado::Cancelada,
-                );
-            }
-        }
+        // La fila de DELIBERACIONES de una aprobación deliberada la cierra el
+        // servidor en todas las ramas, también si no la llevó a cabo (D505).
         self.mensaje(texto, error);
         true
     }
 
     /// Un `Error` del servidor a una petición de esta ventana.
     fn error_de_aprobacion(&mut self, espera: u64, mensaje: &str) -> bool {
-        // La comprobación de sudo: se enseña en el diálogo y se puede reintentar.
-        if let Some(sitio) = self.sitio_aprobacion(|dialogo| {
-            dialogo
-                .sudo
-                .comprobando
-                .as_ref()
-                .is_some_and(|(id, _)| *id == espera)
-        }) {
-            let texto = mensaje.to_string();
-            self.con_aprobacion(sitio, |_, dialogo| {
-                dialogo.sudo.comprobando = None;
-                dialogo.sudo.aprobar_al_comprobar = false;
-                dialogo.sudo.foco = true;
-                dialogo.sudo.error = Some(texto);
-                Siguiente::Seguir
-            });
-            return true;
-        }
         let Some(sitio) = self.sitio_aprobacion(|dialogo| dialogo.espera == Some(espera)) else {
             return true;
         };
@@ -1045,20 +1482,10 @@ impl App {
             .as_ref()
             .is_some_and(|dialogo| dialogo.fase == FaseAprobacion::Cargando);
         if cargando {
-            self.agentes.guarda.armar(Instant::now());
+            self.armar_guarda_tras_cierre(sitio);
         }
-        // Una aprobación deliberada a la que el servidor contesta con un error
-        // no se ejecutó: su fila de DELIBERACIONES no la cerraría nadie más.
-        if let Some(dialogo) = &quitado {
-            if dialogo.fase == FaseAprobacion::Aprobando {
-                if let Some(deliberacion) = &dialogo.deliberacion {
-                    self.cerrar_deliberacion(
-                        deliberacion,
-                        crate::deliberacion::EjecucionResultado::Cancelada,
-                    );
-                }
-            }
-        }
+        // Ni con un error se cierra aquí la fila de DELIBERACIONES de una
+        // aprobación deliberada: la cierra el servidor (D505).
         let mensaje = para_barra(mensaje);
         self.mensaje(
             if cargando {
@@ -1073,111 +1500,76 @@ impl App {
 
     // ------------------------------------------------------------- sudo
 
-    fn sudo_comprobado(&mut self, espera: u64, resultado: ComprobacionSudo) -> bool {
-        let Some(sitio) = self.sitio_aprobacion(|dialogo| {
-            dialogo
-                .sudo
-                .comprobando
-                .as_ref()
-                .is_some_and(|(id, _)| *id == espera)
-        }) else {
-            // Mía y ya sin diálogo: se descarta. Si no, es de Servicios.
-            return espera >= RANGO_APROBACIONES;
+    /// sudo rechazó la contraseña de la aprobación antes de ejecutar nada (el
+    /// servidor deja la petición pendiente con `necesita_sudo`): el diálogo
+    /// vuelve a pedirla, con el error en el campo, hasta [`INTENTOS_SUDO`]
+    /// veces por petición. Una contraseña de la memoria de Servicios que ya no
+    /// vale se olvida. Si la aprobación venía de la deliberación, vuelve al
+    /// paso de la contraseña (`PideSudo`): con la nueva se delibera otra vez.
+    fn sudo_no_valio(&mut self, sitio: Sitio, peticion: u64, resolucion: &ResolucionAgente) {
+        let Some((host_id, host, agente, creada, de_memoria)) =
+            self.dialogo_en(sitio).and_then(|dialogo| {
+                let detalle = dialogo.detalle.as_deref()?;
+                Some((
+                    detalle.host_id,
+                    detalle.host.clone(),
+                    detalle.agente.clone(),
+                    detalle.creada_epoca,
+                    dialogo.sudo.de_memoria,
+                ))
+            })
+        else {
+            return;
         };
-        // Lo que hay que saber del host antes de tocar el diálogo.
-        let (host_id, host) = match self.detalle_en(sitio) {
-            Some(detalle) => (detalle.host_id, detalle.host.clone()),
-            None => return true,
-        };
-        match resultado {
-            ComprobacionSudo::Ok => {
-                let contrasena = self.con_aprobacion_y_sacar_contrasena(sitio);
-                let Some(contrasena) = contrasena else {
-                    return true;
-                };
-                // Se guarda en la memoria de Servicios (según `sudo_memoria_min`).
-                self.servicios.memoria_sudo.insert(
-                    host_id,
-                    MemoriaSudo {
-                        contrasena: contrasena.clone(),
-                        ultimo_uso: Instant::now(),
-                    },
-                );
-                self.mensaje(
-                    format!("contraseña de sudo comprobada para {}", para_barra(&host)),
-                    false,
-                );
-                let mut seguir = false;
-                let mut a_deliberar = None;
-                self.con_aprobacion(sitio, |_, dialogo| {
-                    dialogo.sudo.verificada = Some(contrasena);
-                    dialogo.sudo.error = None;
-                    dialogo.sudo.foco = false;
-                    seguir = std::mem::take(&mut dialogo.sudo.aprobar_al_comprobar);
-                    if dialogo.fase == FaseAprobacion::PideSudo {
-                        a_deliberar = dialogo.detalle.as_deref().cloned().zip(
-                            dialogo
-                                .sudo
-                                .verificada
-                                .as_ref()
-                                .map(|c| Secreto::nuevo(c.as_str())),
-                        );
-                    }
-                    Siguiente::Seguir
-                });
-                if let Some((detalle, sudo)) = a_deliberar {
-                    // La comprobación era el paso previo de la deliberación.
-                    self.quitar_aprobacion(sitio);
-                    self.abrir_deliberacion_agente(detalle, Some(sudo));
-                } else if seguir {
-                    self.con_aprobacion(sitio, |app, dialogo| {
-                        app.aprobar_desde_dialogo(dialogo);
-                        Siguiente::Seguir
-                    });
-                }
-            }
-            ComprobacionSudo::Rechazada => {
-                self.con_aprobacion(sitio, |_, dialogo| {
-                    dialogo.sudo.comprobando = None;
-                    dialogo.sudo.aprobar_al_comprobar = false;
-                    dialogo.sudo.intentos = dialogo.sudo.intentos.saturating_add(1);
-                    dialogo.sudo.campo.limpiar();
-                    if dialogo.sudo.intentos >= INTENTOS_SUDO {
-                        dialogo.sudo.bloqueado = true;
-                        dialogo.sudo.error = Some(format!(
-                            "sudo rechazó la contraseña {INTENTOS_SUDO} veces: no se puede aprobar"
-                        ));
-                    } else {
-                        dialogo.sudo.foco = true;
-                        dialogo.sudo.error = Some(format!(
-                            "contraseña rechazada (intento {} de {INTENTOS_SUDO})",
-                            dialogo.sudo.intentos
-                        ));
-                    }
-                    Siguiente::Seguir
-                });
-            }
-            ComprobacionSudo::SinSudo => {
-                self.servicios.olvidar_sudo(host_id);
-                self.con_aprobacion(sitio, |_, dialogo| {
-                    dialogo.sudo.comprobando = None;
-                    dialogo.sudo.aprobar_al_comprobar = false;
-                    dialogo.sudo.bloqueado = true;
-                    dialogo.sudo.error = Some(format!(
-                        "el usuario no puede usar sudo en {host}: no se puede aprobar"
-                    ));
-                    Siguiente::Seguir
-                });
-            }
+        if de_memoria {
+            self.servicios.olvidar_sudo(host_id);
         }
-        true
+        // La petición no terminó: lo aprobado con sudo ya no está en vuelo.
+        self.agentes.olvidar_aprobacion_con_sudo(peticion);
+        let intentos = self.agentes.sumar_intento_sudo(peticion, creada);
+        self.con_aprobacion(sitio, |_, dialogo| {
+            dialogo.sudo.soltar_enviada();
+            dialogo.espera = None;
+            dialogo.enviada_en = None;
+            // El servidor dice que hace falta contraseña: se pide aunque el
+            // detalle dijera que `sudo -n` valía.
+            if let Some(detalle) = dialogo.detalle.as_mut() {
+                detalle.sudo = NecesidadSudo::ConClave;
+            }
+            let deliberada = dialogo
+                .detalle
+                .as_deref()
+                .is_some_and(|detalle| detalle.plan.is_some());
+            dialogo.fase = if deliberada {
+                FaseAprobacion::PideSudo
+            } else {
+                FaseAprobacion::Revisando
+            };
+            dialogo.sudo.necesidad = NecesidadSudo::ConClave;
+            dialogo.sudo.en_memoria = false;
+            dialogo.sudo.campo.limpiar();
+            dialogo.sudo.foco = true;
+            dialogo.sudo.error = Some(format!(
+                "contraseña rechazada (intento {intentos} de {INTENTOS_SUDO})"
+            ));
+            dialogo.sudo.con_intentos(intentos);
+            Siguiente::Seguir
+        });
+        let (texto, _) = texto_de_resolucion(true, &agente, &host, peticion, resolucion);
+        self.mensaje(texto, true);
     }
 
     /// El diálogo de un sitio, sin sacarlo.
     fn dialogo_en(&self, sitio: Sitio) -> Option<&DialogoAprobacion> {
+        if sitio.es_de_panel() {
+            return self
+                .panel_en(sitio)
+                .and_then(|panel| panel.elegida.as_deref());
+        }
         let dialogo = match sitio {
             Sitio::Arriba => self.dialogo.as_ref(),
             Sitio::Pila(indice) => self.pila_dialogos.get(indice),
+            Sitio::PanelArriba | Sitio::PanelPila(_) => None,
         };
         match dialogo {
             Some(Dialogo::Aprobacion(dialogo)) => Some(dialogo),
@@ -1186,66 +1578,62 @@ impl App {
     }
 
     /// El detalle del diálogo de un sitio, sin sacarlo.
-    fn detalle_en(&self, sitio: Sitio) -> Option<&DetallePeticionAgente> {
+    fn detalle_de(&self, sitio: Sitio) -> Option<&DetallePeticionAgente> {
         self.dialogo_en(sitio)
             .and_then(|dialogo| dialogo.detalle.as_deref())
     }
 
-    /// La contraseña que se estaba comprobando (el diálogo deja de tenerla en
-    /// la comprobación).
-    fn con_aprobacion_y_sacar_contrasena(&mut self, sitio: Sitio) -> Option<Zeroizing<String>> {
-        let mut sacada = None;
-        self.con_aprobacion(sitio, |_, dialogo| {
-            sacada = dialogo
-                .sudo
-                .comprobando
-                .take()
-                .map(|(_, contrasena)| contrasena);
-            Siguiente::Seguir
-        });
-        sacada
-    }
-
-    /// Manda la comprobación de la contraseña escrita (`↵` en el campo, o
-    /// `Ctrl+K` con la contraseña sin comprobar).
-    fn comprobar_sudo_dialogo(&mut self, dialogo: &mut DialogoAprobacion) {
-        if dialogo.obsoleta.is_some()
-            || dialogo.sudo.necesidad != NecesidadSudo::ConClave
-            || dialogo.sudo.bloqueado
-            || dialogo.sudo.comprobando()
-            || dialogo.sudo.comprobada()
-        {
-            return;
+    /// `↵` en el paso de la contraseña de lo que delibera: abre la deliberación
+    /// MAGI con la contraseña escrita (la prueba el servidor al aprobar).
+    /// Devuelve si el diálogo se cierra (la deliberación ocupa su sitio).
+    fn deliberar_con_la_escrita(&mut self, dialogo: &mut DialogoAprobacion) -> Siguiente {
+        if dialogo.obsoleta.is_some() || dialogo.sudo.bloqueado {
+            return Siguiente::Seguir;
         }
-        let Some(host_id) = dialogo.detalle.as_ref().map(|detalle| detalle.host_id) else {
-            return;
-        };
         if dialogo.sudo.campo.esta_vacio() {
             dialogo.sudo.error = Some("escribe la contraseña de sudo".to_string());
             dialogo.sudo.foco = true;
-            return;
+            return Siguiente::Seguir;
         }
-        if self.avisar_si_no_hay_servidor() {
-            dialogo.sudo.aprobar_al_comprobar = false;
-            return;
+        if self.disposicion.aviso || self.avisar_si_no_hay_servidor() {
+            return Siguiente::Seguir;
         }
+        if self.deliberacion.is_some() {
+            self.mensaje(
+                "ya hay una deliberación MAGI abierta: ciérrala y vuelve a revisar la petición",
+                true,
+            );
+            return Siguiente::Seguir;
+        }
+        let Some(detalle) = dialogo.detalle.as_deref().cloned() else {
+            return Siguiente::Seguir;
+        };
         let contrasena = dialogo.sudo.campo.tomar();
-        let espera = nueva_peticion();
-        self.servidor.enviar(MensajeCliente::ComprobarSudo {
-            peticion_id: espera,
-            host_id,
-            contrasena: Secreto::nuevo(contrasena.as_str()),
-        });
-        dialogo.sudo.comprobando = Some((espera, contrasena));
-        dialogo.sudo.error = None;
+        if self.abrir_deliberacion_agente(detalle, Some(Secreto::nuevo(contrasena.as_str()))) {
+            Siguiente::Cerrar
+        } else {
+            Siguiente::Seguir
+        }
+    }
+
+    /// ¿La última lista del servidor trae para esta petición otro aviso del
+    /// arranque que el que enseña el diálogo? (Solo si la petición sigue en
+    /// la lista y es ella; si no, lo decide el servidor al aprobar.)
+    fn arranque_cambiado_desde(&self, detalle: &DetallePeticionAgente) -> bool {
+        self.agentes.peticiones.iter().any(|info| {
+            es_la_misma(info, detalle)
+                && info.estado == EstadoPeticion::Pendiente
+                && info.aviso_arranque != detalle.aviso_arranque
+        })
     }
 
     // ----------------------------------------------------- aprobar y rechazar
 
-    /// `Ctrl+K` en el diálogo de revisión: aprueba (una sola vez). Con sudo, usa
-    /// la contraseña comprobada o en memoria y, si no la hay, comprueba la
-    /// escrita antes de aprobar.
-    fn aprobar_desde_dialogo(&mut self, dialogo: &mut DialogoAprobacion) {
+    /// `Ctrl+K` en el diálogo de revisión: aprueba (una sola vez). Con sudo,
+    /// usa la contraseña escrita o, si no hay, la de la memoria de Servicios:
+    /// viaja dentro de la aprobación y el servidor la prueba antes de ejecutar
+    /// nada.
+    fn aprobar_desde_dialogo(&mut self, dialogo: &mut DialogoAprobacion, en_panel: bool) {
         if dialogo.fase != FaseAprobacion::Revisando || dialogo.obsoleta.is_some() {
             return;
         }
@@ -1267,10 +1655,48 @@ impl App {
         let con_region = detalle.orden.is_some()
             || detalle.ruta.is_some()
             || detalle.diff.is_some()
-            || detalle.comando.is_some();
+            || detalle.comando.is_some()
+            || detalle.aviso_arranque.is_some();
         if con_region && self.disposicion.lista(Lista::Modal).is_none() {
             self.mensaje(
                 "no se ve lo que se aprueba (la cabecera ocupa todo el diálogo): amplía la ventana",
+                true,
+            );
+            return;
+        }
+        // La lectura de un sensible, además, entera: una ruta larga no puede
+        // dejar sin ver el fichero al que apunta. Lo mismo el aviso del
+        // arranque de una vía libre, que va al final de lo que se aprueba.
+        if crate::ui::agentes_aprobacion::hay_que_verla_entera(detalle) && !dialogo.final_visto {
+            self.mensaje(
+                if let Some(aviso) = &detalle.aviso_arranque {
+                    format!(
+                        "baja hasta el final ({}): también apruebas {}",
+                        tecla_de_bajar(en_panel),
+                        crate::ui::agentes_aprobacion::que_se_aprueba_con_el_aviso(aviso)
+                    )
+                } else {
+                    format!(
+                        "baja hasta el final de la ruta ({}): también apruebas el fichero al que \
+                         apunta",
+                        tecla_de_bajar(en_panel)
+                    )
+                },
+                true,
+            );
+            return;
+        }
+        // El aviso del arranque que se ve ya no es el de la petición (otra
+        // ventana la aprobó y el servidor vio más cambios): no se aprueba lo
+        // que no se ha visto.
+        if self.arranque_cambiado_desde(detalle) {
+            let host = para_barra(&detalle.host);
+            dialogo.marcar_arranque_cambiado();
+            self.mensaje(
+                format!(
+                    "el arranque de {host} cambió: vuelve a abrir la petición para ver el aviso \
+                     nuevo"
+                ),
                 true,
             );
             return;
@@ -1279,20 +1705,17 @@ impl App {
         match detalle.sudo {
             NecesidadSudo::No | NecesidadSudo::SinClave => self.enviar_aprobacion(dialogo, None),
             NecesidadSudo::ConClave => {
-                if dialogo.sudo.comprobando() {
-                    // Se aprobará al llegar la respuesta.
-                    dialogo.sudo.aprobar_al_comprobar = true;
-                    return;
-                }
-                if let Some(contrasena) = dialogo.sudo.verificada.take() {
-                    self.enviar_aprobacion(dialogo, Some(contrasena));
-                    return;
-                }
                 if dialogo.sudo.bloqueado {
                     return;
                 }
+                // Lo escrito manda sobre la memoria.
+                if dialogo.sudo.campo_visible() && !dialogo.sudo.campo.esta_vacio() {
+                    let contrasena = dialogo.sudo.campo.tomar();
+                    self.enviar_aprobacion(dialogo, Some((contrasena, false)));
+                    return;
+                }
                 if let Some(contrasena) = self.servicios_sudo_accion(host_id) {
-                    self.enviar_aprobacion(dialogo, Some(contrasena));
+                    self.enviar_aprobacion(dialogo, Some((contrasena, true)));
                     return;
                 }
                 // La memoria caducó (o nunca la hubo): hay que escribirla.
@@ -1304,23 +1727,21 @@ impl App {
                     ));
                     return;
                 }
-                if dialogo.sudo.campo.esta_vacio() {
-                    dialogo.sudo.foco = true;
-                    dialogo.sudo.error = Some(format!(
-                        "escribe la contraseña de sudo de {host} para aprobar"
-                    ));
-                    return;
-                }
-                dialogo.sudo.aprobar_al_comprobar = true;
-                self.comprobar_sudo_dialogo(dialogo);
+                dialogo.sudo.foco = true;
+                dialogo.sudo.error = Some(format!(
+                    "escribe la contraseña de sudo de {host} para aprobar"
+                ));
             }
         }
     }
 
+    /// Manda la aprobación. Con sudo, la contraseña y si sale de la memoria de
+    /// Servicios: la escrita se guarda en el diálogo (a cero si no vale) hasta
+    /// la respuesta, para pasar a la memoria si el servidor la acepta.
     fn enviar_aprobacion(
         &mut self,
         dialogo: &mut DialogoAprobacion,
-        sudo: Option<Zeroizing<String>>,
+        sudo: Option<(Zeroizing<String>, bool)>,
     ) {
         if dialogo.obsoleta.is_some() || self.avisar_si_no_hay_servidor() {
             return;
@@ -1330,22 +1751,46 @@ impl App {
             self.agentes
                 .apuntar_aprobacion_con_sudo(dialogo.peticion, detalle.host_id);
         }
+        // «Hasta que acabe la ventana» solo con el permiso de sudo de una vía
+        // libre; si no, «solo esta orden».
+        let sudo_hasta_fin = dialogo.hasta_fin
+            && dialogo
+                .detalle
+                .as_deref()
+                .is_some_and(|detalle| detalle.sudo_libre);
+        // El número del aviso del arranque que el diálogo tenía pintado (el que
+        // la persona vio entero): el servidor no manda la contraseña si ya no
+        // es el vigente (hallazgo 31 de la revisión del Sprint 2 de la 18b).
+        let aviso_n = dialogo
+            .detalle
+            .as_deref()
+            .and_then(|detalle| detalle.aviso_arranque.as_ref())
+            .map(|aviso| aviso.n);
         self.servidor
             .enviar(MensajeCliente::ResolverPeticionAgente {
                 peticion_id: espera,
                 peticion: dialogo.peticion,
                 decision: DecisionAgente::Aprobar,
                 motivo: None,
-                sudo: sudo.map(|contrasena| Secreto::nuevo(contrasena.as_str())),
+                sudo: sudo
+                    .as_ref()
+                    .map(|(contrasena, _)| Secreto::nuevo(contrasena.as_str())),
                 deliberacion: None,
+                sudo_hasta_fin,
+                aviso_n,
             });
         dialogo.fase = FaseAprobacion::Aprobando;
         dialogo.espera = Some(espera);
         dialogo.enviada_en = Some(Instant::now());
-        // Ninguna copia de la contraseña sobrevive a la aprobación.
         dialogo.sudo.campo.limpiar();
-        dialogo.sudo.verificada = None;
-        dialogo.sudo.aprobar_al_comprobar = false;
+        dialogo.sudo.error = None;
+        dialogo.sudo.soltar_enviada();
+        if let Some((contrasena, de_memoria)) = sudo {
+            dialogo.sudo.de_memoria = de_memoria;
+            if !de_memoria {
+                dialogo.sudo.enviada = Some(contrasena);
+            }
+        }
     }
 
     /// `↵` en el motivo: rechaza con el motivo escrito (opcional).
@@ -1363,12 +1808,14 @@ impl App {
                 motivo: (!motivo.is_empty()).then_some(motivo),
                 sudo: None,
                 deliberacion: None,
+                sudo_hasta_fin: false,
+                aviso_n: None,
             });
         dialogo.fase = FaseAprobacion::Rechazando;
         dialogo.espera = Some(espera);
         dialogo.enviada_en = Some(Instant::now());
         dialogo.sudo.campo.limpiar();
-        dialogo.sudo.verificada = None;
+        dialogo.sudo.soltar_enviada();
     }
 
     // ------------------------------------------------------------ lista
@@ -1386,14 +1833,46 @@ impl App {
         // reutiliza el número (los ids vuelven a empezar con cada servidor):
         // mismo host, misma herramienta y misma fecha de creación.
         let sigue_siendo = |detalle: &DetallePeticionAgente| {
-            lista.iter().any(|info| {
-                info.id == detalle.peticion
-                    && info.estado == EstadoPeticion::Pendiente
-                    && info.host_id == detalle.host_id
-                    && info.herramienta == detalle.herramienta
-                    && info.creada_epoca == detalle.creada_epoca
-            })
+            lista
+                .iter()
+                .any(|info| es_la_misma(info, detalle) && info.estado == EstadoPeticion::Pendiente)
         };
+        // Sigue pendiente, pero con otro aviso del arranque que el que enseña
+        // el diálogo (lo cambió la aprobación de otra ventana): lo que se
+        // aprobaría no es lo que se ve. Queda obsoleto, escriba o no.
+        let arranque_cambiado = |dialogo: &DialogoAprobacion| {
+            dialogo.obsoleta.is_none()
+                && matches!(
+                    dialogo.fase,
+                    FaseAprobacion::Revisando | FaseAprobacion::Motivo | FaseAprobacion::PideSudo
+                )
+                && dialogo.detalle.as_deref().is_some_and(|detalle| {
+                    lista.iter().any(|info| {
+                        es_la_misma(info, detalle)
+                            && info.estado == EstadoPeticion::Pendiente
+                            && info.aviso_arranque != detalle.aviso_arranque
+                    })
+                })
+        };
+        while let Some(sitio) = self.sitio_aprobacion(arranque_cambiado) {
+            let Some(host) = self
+                .detalle_de(sitio)
+                .map(|detalle| para_barra(&detalle.host))
+            else {
+                break;
+            };
+            self.con_aprobacion(sitio, |_, dialogo| {
+                dialogo.marcar_arranque_cambiado();
+                Siguiente::Seguir
+            });
+            self.mensaje(
+                format!(
+                    "el arranque de {host} cambió: vuelve a abrir la petición para ver el aviso \
+                     nuevo (Esc cierra el diálogo y no se envía nada)"
+                ),
+                true,
+            );
+        }
         let ya_no = |dialogo: &DialogoAprobacion| {
             dialogo.obsoleta.is_none()
                 && matches!(
@@ -1454,8 +1933,10 @@ impl App {
                     false,
                 );
             } else {
+                // Sin nada escrito se quita; en el panel de la pestaña, el panel
+                // sigue abierto sin elegida y no carga la siguiente sola.
                 self.quitar_aprobacion(sitio);
-                self.agentes.guarda.armar(Instant::now());
+                self.armar_guarda_tras_cierre(sitio);
                 self.mensaje(format!("la petición de {agente} en {host} {que}"), false);
             }
         }
@@ -1469,8 +1950,15 @@ impl App {
             let (agente, host) = (para_barra(&agente), para_barra(&host));
             self.deliberacion = None;
             // Quien escribía el motivo de un forzado no debe ver lo que sigue
-            // tecleando convertido en atajos de la vista.
-            self.agentes.guarda.armar(Instant::now());
+            // tecleando convertido en atajos de la vista, ni del panel de la
+            // pestaña que estaba debajo (y vuelve).
+            let ahora = Instant::now();
+            self.agentes.guarda.armar(ahora);
+            if self.desaparcar_panel_agentes() {
+                if let Some(panel) = self.panel_agentes_mut() {
+                    panel.guarda.armar(ahora);
+                }
+            }
             self.mensaje(
                 format!(
                     "la petición de {agente} en {host} ya no está pendiente: deliberación cerrada"
@@ -1491,17 +1979,40 @@ impl App {
         tecla: KeyEvent,
     ) {
         self.sucio = true;
-        if self.manejar_tecla_aprobacion(&mut dialogo, tecla) == Siguiente::Seguir {
+        // La guarda del diálogo suelto es la de la vista Agentes (la que se
+        // arma al llegar el detalle sin campo y tras un cierre que no pidió la
+        // persona). Se saca mientras se atiende la tecla y vuelve la que más
+        // dure (por si algo la armara entretanto).
+        let mut guarda = std::mem::take(&mut self.agentes.guarda);
+        let siguiente = self.manejar_tecla_aprobacion(&mut dialogo, tecla, &mut guarda, false);
+        let otra = self.agentes.guarda;
+        self.agentes.guarda = if otra.hasta > guarda.hasta {
+            otra
+        } else {
+            guarda
+        };
+        if siguiente == Siguiente::Seguir {
             self.dialogo = Some(Dialogo::Aprobacion(dialogo));
         }
     }
 
-    fn manejar_tecla_aprobacion(
+    /// Una tecla de un diálogo de aprobación, suelto o incrustado en el panel
+    /// de agentes de la pestaña (`en_panel`: allí `↑` `↓` eligen petición y lo
+    /// que manda bajar hasta el final dice `PgDn`). `Cerrar` en el panel no lo
+    /// cierra: lo decide el panel. `guarda` es la guarda de teclas de su sitio
+    /// (la del panel o la de la vista): mientras está activa, lo de escribir
+    /// que no va a un campo no hace nada (tampoco `x`, que pasaría al motivo
+    /// del rechazo, que llega al agente) y la renueva; y en una petición de
+    /// sudo sin campo, lo de escribir que no hace nada la vuelve a armar.
+    pub(crate) fn manejar_tecla_aprobacion(
         &mut self,
         dialogo: &mut DialogoAprobacion,
         tecla: KeyEvent,
+        guarda: &mut GuardaDeTeclas,
+        en_panel: bool,
     ) -> Siguiente {
         let control = tecla.modifiers.contains(KeyModifiers::CONTROL);
+        let ahora = Instant::now();
         // Obsoleto: ya no aprueba, rechaza, comprueba ni escribe. Se puede leer
         // (desplazar) y cerrar con `Esc`, `↵` o `Ctrl+K`, sin más efecto: lo que
         // se teclee mientras tanto (el resto de la contraseña) no hace nada.
@@ -1515,11 +2026,61 @@ impl App {
                 _ => Siguiente::Seguir,
             };
         }
+        // En la revisión y en el paso de la contraseña, sin un campo que
+        // reciba el texto: con la guarda activa, lo de escribir (salvo `Esc`)
+        // no hace nada y la renueva. Así una contraseña tecleada de corrido no
+        // cae en `x` (el motivo del rechazo llega al agente) ni en `␣`.
+        if matches!(
+            dialogo.fase,
+            FaseAprobacion::Revisando | FaseAprobacion::PideSudo
+        ) && !escribe_o_obsoleta(dialogo)
+            && tecla.code != KeyCode::Esc
+            && es_de_escribir(&tecla)
+            && guarda.traga(&tecla, ahora)
+        {
+            if dialogo.sudo_sin_campo() {
+                self.mensaje(por_que_no_se_escribe(dialogo), false);
+            }
+            return Siguiente::Seguir;
+        }
+        let siguiente = self.tecla_de_aprobacion_en_su_fase(dialogo, tecla, en_panel);
+        // Lo de escribir que no hizo nada en una petición de sudo sin campo
+        // (la contraseña tecleada por costumbre) vuelve a armar la guarda: la
+        // `x` que venga detrás no abre el motivo.
+        if siguiente == Siguiente::Seguir
+            && tecla.code != KeyCode::Esc
+            && es_de_escribir(&tecla)
+            && dialogo.sudo_sin_campo()
+            && !guarda.activa(ahora)
+            && dialogo.fase != FaseAprobacion::Motivo
+            && !(tecla.code == KeyCode::Char(' ') && dialogo.pide_permiso_libre())
+        {
+            guarda.armar(ahora);
+            self.mensaje(por_que_no_se_escribe(dialogo), false);
+        }
+        siguiente
+    }
+
+    /// Lo que hace una tecla en la fase en que está el diálogo (ya pasada la
+    /// guarda de su sitio).
+    fn tecla_de_aprobacion_en_su_fase(
+        &mut self,
+        dialogo: &mut DialogoAprobacion,
+        tecla: KeyEvent,
+        en_panel: bool,
+    ) -> Siguiente {
+        let control = tecla.modifiers.contains(KeyModifiers::CONTROL);
         match dialogo.fase {
             FaseAprobacion::Cargando => {
                 if tecla.code == KeyCode::Esc {
                     Siguiente::Cerrar
                 } else {
+                    // Lo que se teclea antes de que llegue el detalle no hace
+                    // nada; si lo que llega no lo recibe, se arma la guarda.
+                    if es_de_escribir(&tecla) {
+                        dialogo.tecleado_al_cargar = true;
+                        self.mensaje("todavía se está cargando la petición", false);
+                    }
                     Siguiente::Seguir
                 }
             }
@@ -1549,7 +2110,20 @@ impl App {
             }
             FaseAprobacion::Motivo => {
                 match tecla.code {
-                    KeyCode::Esc => dialogo.fase = FaseAprobacion::Revisando,
+                    // Vuelve al paso del que vino: lo que delibera, al de la
+                    // contraseña (desde la revisión, `Ctrl+K` aprobaría sin
+                    // deliberar).
+                    KeyCode::Esc => {
+                        let delibera = dialogo
+                            .detalle
+                            .as_deref()
+                            .is_some_and(|detalle| detalle.plan.is_some());
+                        dialogo.fase = if delibera {
+                            FaseAprobacion::PideSudo
+                        } else {
+                            FaseAprobacion::Revisando
+                        };
+                    }
                     KeyCode::Enter => self.enviar_rechazo(dialogo),
                     KeyCode::Char(_) if control => {}
                     KeyCode::Char(caracter) => {
@@ -1572,9 +2146,15 @@ impl App {
                 }
                 match tecla.code {
                     KeyCode::Esc => return Siguiente::Cerrar,
-                    KeyCode::Enter => self.comprobar_sudo_dialogo(dialogo),
+                    // `↵` no aprueba: abre la deliberación con la contraseña
+                    // escrita, y allí solo `Ctrl+K` aprueba.
+                    KeyCode::Enter => return self.deliberar_con_la_escrita(dialogo),
+                    // Sin más intentos ya no hay campo: se puede rechazar.
+                    KeyCode::Char('x') if !control && !en_campo => {
+                        dialogo.fase = FaseAprobacion::Motivo;
+                    }
                     _ if control => {}
-                    _ if en_campo && !dialogo.sudo.comprobando() => {
+                    _ if en_campo => {
                         dialogo.sudo.campo.manejar_tecla(&tecla);
                     }
                     _ => {}
@@ -1585,7 +2165,7 @@ impl App {
                 let en_campo = dialogo.sudo.campo_visible() && dialogo.sudo.foco;
                 // Solo `Ctrl+K` aprueba: `↵` no.
                 if control && matches!(tecla.code, KeyCode::Char('k') | KeyCode::Char('K')) {
-                    self.aprobar_desde_dialogo(dialogo);
+                    self.aprobar_desde_dialogo(dialogo, en_panel);
                     return Siguiente::Seguir;
                 }
                 if self.desplazar_aprobacion(dialogo, &tecla, en_campo) {
@@ -1596,16 +2176,28 @@ impl App {
                     KeyCode::Tab | KeyCode::BackTab if dialogo.sudo.campo_visible() => {
                         dialogo.sudo.foco = !dialogo.sudo.foco;
                     }
+                    // `↵` no aprueba ni comprueba nada: la contraseña la prueba
+                    // el servidor al aprobar con `Ctrl+K`.
                     KeyCode::Enter => {
                         if en_campo {
-                            self.comprobar_sudo_dialogo(dialogo);
+                            self.mensaje(
+                                "↵ no aprueba: Ctrl+K aprueba con la contraseña escrita",
+                                false,
+                            );
                         }
                     }
                     KeyCode::Char('x') if !control && !en_campo => {
                         dialogo.fase = FaseAprobacion::Motivo;
                     }
+                    // El permiso de sudo de una vía libre: «solo esta orden» o
+                    // «hasta que acabe la ventana».
+                    KeyCode::Left | KeyCode::Right | KeyCode::Char(' ')
+                        if !control && !en_campo && dialogo.pide_permiso_libre() =>
+                    {
+                        dialogo.hasta_fin = !dialogo.hasta_fin;
+                    }
                     _ if control => {}
-                    _ if en_campo && !dialogo.sudo.comprobando() => {
+                    _ if en_campo => {
                         dialogo.sudo.campo.manejar_tecla(&tecla);
                     }
                     _ => {}
@@ -1618,7 +2210,7 @@ impl App {
     /// `↑` `↓` `PgUp` `PgDn` (y `Inicio` `Fin` si no escribe en un campo) mueven
     /// la orden, el diff o el comando dentro de lo que se vio en el último
     /// pintado. Devuelve si la tecla era de desplazamiento.
-    fn desplazar_aprobacion(
+    pub(crate) fn desplazar_aprobacion(
         &self,
         dialogo: &mut DialogoAprobacion,
         tecla: &KeyEvent,
@@ -1643,6 +2235,25 @@ impl App {
     }
 }
 
+/// ¿Es la fila de la lista la petición que enseña el diálogo, y no otra que
+/// reutiliza su número (los ids vuelven a empezar con cada servidor)? Mismo id,
+/// host, herramienta y fecha de creación.
+fn es_la_misma(info: &InfoPeticionAgente, detalle: &DetallePeticionAgente) -> bool {
+    info.id == detalle.peticion
+        && info.host_id == detalle.host_id
+        && info.herramienta == detalle.herramienta
+        && info.creada_epoca == detalle.creada_epoca
+}
+
+/// ¿Es la respuesta de una aprobación cuya contraseña de sudo rechazó el host
+/// antes de ejecutar nada? El servidor la deja pendiente con `necesita_sudo`
+/// (y su mensaje, `peticiones::MENSAJE_SUDO_NO_VALE`): se mira solo el estado
+/// y el código.
+fn sudo_no_valio(resolucion: &ResolucionAgente) -> bool {
+    resolucion.estado == EstadoPeticion::Pendiente
+        && resolucion.codigo == Some(CodigoError::NecesitaSudo)
+}
+
 // ----------------------------------------------------------------- textos
 
 /// Un texto del servidor o del inventario, listo para la barra: sin caracteres
@@ -1653,7 +2264,7 @@ fn para_barra(texto: &str) -> String {
 
 /// El texto de la barra al llegar la respuesta a una resolución y si es un
 /// error (rojo). Con mensaje del servidor, es el mensaje («ya resuelta en otra
-/// ventana», «el permiso se retiró»…); sin él, el estado en castellano.
+/// ventana», «el modo se quitó»…); sin él, el estado en castellano.
 pub fn texto_de_resolucion(
     aprobaba: bool,
     agente: &str,
@@ -1711,7 +2322,6 @@ pub fn texto_de_resolucion(
 #[cfg(test)]
 mod pruebas {
     use super::*;
-    use crate::agentes::protocolo::CodigoError;
 
     fn tecla(codigo: KeyCode) -> KeyEvent {
         KeyEvent::new(codigo, KeyModifiers::NONE)
@@ -1723,11 +2333,56 @@ mod pruebas {
         campo.insertar_texto("hunter2-clave");
         let texto = format!("{campo:?}");
         assert!(!texto.contains("hunter2"), "{texto}");
+        // Tampoco la que viaja en la aprobación en vuelo.
         let sudo = SudoAprobacion {
             campo,
+            enviada: Some(Zeroizing::new("hunter3-enviada".to_string())),
             ..SudoAprobacion::default()
         };
-        assert!(!format!("{sudo:?}").contains("hunter2"));
+        let depurado = format!("{sudo:?}");
+        assert!(!depurado.contains("hunter2"), "{depurado}");
+        assert!(!depurado.contains("hunter3"), "{depurado}");
+    }
+
+    /// Con [`INTENTOS_SUDO`] contraseñas rechazadas, el campo se va y no se
+    /// manda ninguna más; sin contraseña que pedir, no hay nada que bloquear.
+    #[test]
+    fn los_intentos_rechazados_bloquean_solo_lo_que_pide_contrasena() {
+        let mut con_clave = SudoAprobacion::de(NecesidadSudo::ConClave, false);
+        con_clave.campo.insertar_texto("a-medias");
+        con_clave.con_intentos(INTENTOS_SUDO - 1);
+        assert!(!con_clave.bloqueado && con_clave.campo_visible());
+        con_clave.con_intentos(INTENTOS_SUDO);
+        assert!(con_clave.bloqueado);
+        assert!(!con_clave.campo_visible());
+        assert!(con_clave.campo.esta_vacio(), "lo escrito se pone a cero");
+        let mut sin_clave = SudoAprobacion::de(NecesidadSudo::SinClave, false);
+        sin_clave.con_intentos(INTENTOS_SUDO);
+        assert!(!sin_clave.bloqueado);
+    }
+
+    /// Solo `Pendiente` con `necesita_sudo` vuelve a pedir la contraseña; con
+    /// otro estado u otro código, el diálogo se cierra como siempre.
+    #[test]
+    fn solo_pendiente_con_necesita_sudo_es_una_contrasena_que_no_valio() {
+        let con = |estado, codigo| ResolucionAgente {
+            estado,
+            codigo,
+            mensaje: None,
+        };
+        assert!(sudo_no_valio(&con(
+            EstadoPeticion::Pendiente,
+            Some(CodigoError::NecesitaSudo)
+        )));
+        assert!(!sudo_no_valio(&con(EstadoPeticion::Pendiente, None)));
+        assert!(!sudo_no_valio(&con(
+            EstadoPeticion::Fallida,
+            Some(CodigoError::NecesitaSudo)
+        )));
+        assert!(!sudo_no_valio(&con(
+            EstadoPeticion::Pendiente,
+            Some(CodigoError::SinPermiso)
+        )));
     }
 
     #[test]
@@ -1791,24 +2446,22 @@ mod pruebas {
     }
 
     /// Marcar un diálogo obsoleto pone a cero lo que se escribía (la contraseña,
-    /// la que está comprobándose, la ya comprobada y el motivo) y no deja entrar
-    /// más: ni teclas ni pegado.
+    /// la que viaja en la aprobación y el motivo) y no deja entrar más: ni
+    /// teclas ni pegado.
     #[test]
     fn marcar_obsoleta_pone_a_cero_lo_escrito_y_no_acepta_mas_texto() {
         let mut dialogo = DialogoAprobacion::nuevo(RANGO_APROBACIONES, FaseAprobacion::Revisando);
         dialogo.sudo = SudoAprobacion::de(NecesidadSudo::ConClave, false);
         dialogo.sudo.campo.insertar_texto("hunter2-clave");
         assert!(dialogo.pegar_texto("x"), "antes, el pegado entra");
-        dialogo.sudo.comprobando = Some((7, Zeroizing::new("otra-clave".to_string())));
-        dialogo.sudo.verificada = Some(Zeroizing::new("ya-comprobada".to_string()));
-        dialogo.sudo.aprobar_al_comprobar = true;
+        dialogo.sudo.enviada = Some(Zeroizing::new("otra-clave".to_string()));
+        dialogo.sudo.de_memoria = true;
         dialogo.motivo.texto = "usa reload".to_string();
         dialogo.marcar_obsoleta("ya no está pendiente");
         assert_eq!(dialogo.obsoleta.as_deref(), Some("ya no está pendiente"));
         assert!(dialogo.sudo.campo.esta_vacio());
-        assert!(!dialogo.sudo.comprobando());
-        assert!(!dialogo.sudo.comprobada());
-        assert!(!dialogo.sudo.aprobar_al_comprobar);
+        assert!(dialogo.sudo.enviada.is_none());
+        assert!(!dialogo.sudo.de_memoria);
         assert!(dialogo.motivo.texto.is_empty());
         dialogo.sudo.foco = true;
         assert!(!dialogo.pegar_texto("más"), "el pegado no entra");
@@ -1841,13 +2494,10 @@ mod pruebas {
         let denegada = ResolucionAgente {
             estado: EstadoPeticion::Denegada,
             codigo: Some(CodigoError::SinPermiso),
-            mensaje: Some("el permiso se retiró".into()),
+            mensaje: Some("el modo se quitó".into()),
         };
         let (texto, error) = texto_de_resolucion(true, "claude", "web-01", 1 << 50, &denegada);
-        assert_eq!(
-            texto,
-            "claude en web-01: el permiso se retiró (sin_permiso)"
-        );
+        assert_eq!(texto, "claude en web-01: el modo se quitó (sin_permiso)");
         assert!(error);
 
         let aprobada = ResolucionAgente {

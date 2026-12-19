@@ -490,12 +490,16 @@ _magi() {
             return 0
             ;;
         magi__subcmd__agente)
-            opts="-h --help hosts estado listar leer logs servicios snippets ejecutar escribir servicio snippet esperar cancelar comprobar help"
+            opts="-h --nombre --help hosts estado listar leer logs servicios snippets ejecutar escribir servicio snippet esperar cancelar comprobar help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
             fi
             case "${prev}" in
+                --nombre)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
                 *)
                     COMPREPLY=()
                     ;;
@@ -504,12 +508,16 @@ _magi() {
             return 0
             ;;
         magi__subcmd__agente__subcmd__cancelar)
-            opts="-h --json --help"
+            opts="-h --json --nombre --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
             fi
             case "${prev}" in
+                --nombre)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
                 *)
                     COMPREPLY=()
                     ;;
@@ -518,12 +526,16 @@ _magi() {
             return 0
             ;;
         magi__subcmd__agente__subcmd__comprobar)
-            opts="-h --json --help"
+            opts="-h --json --nombre --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
             fi
             case "${prev}" in
+                --nombre)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
                 *)
                     COMPREPLY=()
                     ;;
@@ -532,13 +544,17 @@ _magi() {
             return 0
             ;;
         magi__subcmd__agente__subcmd__ejecutar)
-            opts="-h --plazo --sudo --json --help"
+            opts="-h --plazo --sudo --json --nombre --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
             fi
             case "${prev}" in
                 --plazo)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --nombre)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;
@@ -550,12 +566,16 @@ _magi() {
             return 0
             ;;
         magi__subcmd__agente__subcmd__escribir)
-            opts="-h --crear --vacio --json --help"
+            opts="-h --crear --vacio --json --nombre --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
             fi
             case "${prev}" in
+                --nombre)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
                 *)
                     COMPREPLY=()
                     ;;
@@ -564,12 +584,16 @@ _magi() {
             return 0
             ;;
         magi__subcmd__agente__subcmd__esperar)
-            opts="-h --json --help"
+            opts="-h --json --nombre --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
             fi
             case "${prev}" in
+                --nombre)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
                 *)
                     COMPREPLY=()
                     ;;
@@ -578,12 +602,16 @@ _magi() {
             return 0
             ;;
         magi__subcmd__agente__subcmd__estado)
-            opts="-h --json --help"
+            opts="-h --json --nombre --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
             fi
             case "${prev}" in
+                --nombre)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
                 *)
                     COMPREPLY=()
                     ;;
@@ -816,12 +844,16 @@ _magi() {
             return 0
             ;;
         magi__subcmd__agente__subcmd__hosts)
-            opts="-h --json --help"
+            opts="-h --json --nombre --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
             fi
             case "${prev}" in
+                --nombre)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
                 *)
                     COMPREPLY=()
                     ;;
@@ -830,7 +862,7 @@ _magi() {
             return 0
             ;;
         magi__subcmd__agente__subcmd__leer)
-            opts="-h --desde --tope --json --help"
+            opts="-h --desde --tope --json --nombre --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -844,6 +876,10 @@ _magi() {
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;
+                --nombre)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
                 *)
                     COMPREPLY=()
                     ;;
@@ -852,12 +888,16 @@ _magi() {
             return 0
             ;;
         magi__subcmd__agente__subcmd__listar)
-            opts="-h --json --help"
+            opts="-h --json --nombre --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
             fi
             case "${prev}" in
+                --nombre)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
                 *)
                     COMPREPLY=()
                     ;;
@@ -866,7 +906,7 @@ _magi() {
             return 0
             ;;
         magi__subcmd__agente__subcmd__logs)
-            opts="-h --lineas --desde --json --help"
+            opts="-h --lineas --desde --json --nombre --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -880,6 +920,10 @@ _magi() {
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;
+                --nombre)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
                 *)
                     COMPREPLY=()
                     ;;
@@ -888,12 +932,16 @@ _magi() {
             return 0
             ;;
         magi__subcmd__agente__subcmd__servicio)
-            opts="-h --json --help"
+            opts="-h --json --nombre --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
             fi
             case "${prev}" in
+                --nombre)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
                 *)
                     COMPREPLY=()
                     ;;
@@ -902,12 +950,16 @@ _magi() {
             return 0
             ;;
         magi__subcmd__agente__subcmd__servicios)
-            opts="-h --json --help"
+            opts="-h --json --nombre --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
             fi
             case "${prev}" in
+                --nombre)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
                 *)
                     COMPREPLY=()
                     ;;
@@ -934,12 +986,16 @@ _magi() {
             return 0
             ;;
         magi__subcmd__agente__subcmd__snippets)
-            opts="-h --json --help"
+            opts="-h --json --nombre --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
             fi
             case "${prev}" in
+                --nombre)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
                 *)
                     COMPREPLY=()
                     ;;
@@ -976,12 +1032,16 @@ _magi() {
             return 0
             ;;
         magi__subcmd__agentes__subcmd__config__subcmd__claude)
-            opts="-h --si --help"
+            opts="-h --nombre --rehacer --si --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
             fi
             case "${prev}" in
+                --nombre)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
                 *)
                     COMPREPLY=()
                     ;;
@@ -990,12 +1050,16 @@ _magi() {
             return 0
             ;;
         magi__subcmd__agentes__subcmd__config__subcmd__generica)
-            opts="-h --si --help"
+            opts="-h --nombre --rehacer --si --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
             fi
             case "${prev}" in
+                --nombre)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
                 *)
                     COMPREPLY=()
                     ;;

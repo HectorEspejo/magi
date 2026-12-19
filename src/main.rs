@@ -152,16 +152,22 @@ enum Comando {
     /// agente trece herramientas (hosts, estado_host, listar_directorio,
     /// leer_fichero, logs, servicios, snippets, ejecutar, escribir_fichero,
     /// accion_servicio, lanzar_snippet, esperar y cancelar) sobre la puerta del
-    /// servidor de sesiones, con la clave de MAGI_AGENTE_CLAVE. Lo que cambia
-    /// algo espera tu aprobación en MAGI; el agente nunca ve claves ni
-    /// contraseñas. Por stdout solo sale JSON-RPC. Sin MAGI_AGENTE_CLAVE sale
-    /// con código 1 y dice cómo configurarla («magi agentes config»).
+    /// servidor de sesiones, según el modo de cada host (mirar, con aprobación
+    /// o vía libre). La clave sale de MAGI_AGENTE_CLAVE o, si no está, de
+    /// agentes.clave (en la carpeta de datos de MAGI, del usuario y 600), y se
+    /// relee si la rehaces; el nombre del agente, de MAGI_AGENTE_NOMBRE o, si
+    /// no está, del cliente MCP. Lo que pide aprobación espera la tuya en MAGI;
+    /// el agente nunca ve claves ni contraseñas. Por stdout solo sale JSON-RPC.
+    /// Sin una clave que se pueda usar sale con código 1, «sin_clave» y el
+    /// motivo («magi agentes config» la crea).
     Mcp,
     /// Usa los hosts de MAGI como un agente de IA, por la línea de órdenes.
     ///
     /// Habla con la puerta del servidor de sesiones (la misma que «magi mcp»)
-    /// con la clave de MAGI_AGENTE_CLAVE. Es para agentes sin MCP y para
-    /// scripts: mismos permisos y misma salida (--json).
+    /// con la clave de MAGI_AGENTE_CLAVE o, si no está, la de agentes.clave.
+    /// Es para agentes sin MCP y para scripts: mismos modos y misma salida
+    /// (--json). El nombre del agente sale de --nombre, de MAGI_AGENTE_NOMBRE
+    /// o, sin ninguno, es «cli».
     ///
     /// Códigos de salida: 0, o el de la orden remota en «ejecutar» y «snippet»;
     /// 75 si la petición sigue pendiente o en curso (el número va en la salida
@@ -171,35 +177,41 @@ enum Comando {
     /// aclara («código de salida de la orden remota»), y con --json no hay
     /// ambigüedad. Una orden que MAGI cortó sin código de salida sale con 1.
     Agente {
+        /// Nombre del agente, para leer la barra y el registro de MAGI (no da
+        /// permisos). Manda sobre MAGI_AGENTE_NOMBRE; sin ninguno, «cli».
+        #[arg(long, global = true, value_name = "NOMBRE")]
+        nombre: Option<String>,
         #[command(subcommand)]
         orden: magi::agentes::cli::OrdenAgente,
     },
-    /// Fichas de los agentes de IA, permisos vigentes y peticiones pendientes;
-    /// «cortar» es el freno de emergencia.
+    /// La clave de los agentes de IA, los modos vigentes, las vías libres,
+    /// los agentes conectados y las peticiones pendientes; «cortar» es el
+    /// freno de emergencia y «config», el bloque para conectar un agente.
     ///
-    /// Sin subórden, lista tres cosas: las fichas de los agentes (con el
-    /// prefijo de su clave, nunca la clave), los permisos vigentes con lo que
-    /// les falta para caducar y las peticiones que esperan tu aprobación o
-    /// corren ahora. Las fichas y los permisos se leen de este equipo; las
-    /// peticiones se piden al servidor de sesiones, sin arrancarlo nunca: si no
-    /// está en marcha dice «el servidor no está arrancado: sin peticiones que
-    /// mostrar» y no es un error. Las aprobaciones se dan en MAGI (F11), nunca
-    /// aquí.
+    /// Sin subórden, lista: la clave de agentes (su prefijo, nunca la clave;
+    /// dónde está agentes.clave y si está bien), los modos vigentes con sus
+    /// destinos y lo que les falta para caducar, las vías libres con su sudo,
+    /// los agentes conectados y las peticiones que esperan tu aprobación o
+    /// corren ahora. La clave y los modos se leen de este equipo; lo demás se
+    /// pide al servidor de sesiones, sin arrancarlo nunca: si no está en marcha
+    /// dice «el servidor no está arrancado: sin peticiones que mostrar» y no es
+    /// un error. Los modos y las aprobaciones se dan en MAGI (F11), nunca aquí.
     ///
     /// «magi agentes cortar» hace lo mismo que X en la vista Agentes, sin
-    /// pedir confirmación: retira todos los permisos vigentes y corta lo
-    /// pendiente y lo que corre. Solo quita acceso; no borra ninguna ficha.
+    /// pedir confirmación: quita todos los modos vigentes (también los libres)
+    /// y corta lo pendiente y lo que corre. Solo quita acceso; no toca la clave.
     ///
-    /// Ninguna de las dos habla con la puerta de los agentes ni usa la clave de
-    /// ningún agente. Códigos de salida: 0; 1 si no se pudo leer la base de
-    /// datos o, al listar, el servidor está en marcha y no contestó; «cortar»
-    /// sale con 1 solo si no pudo retirar los permisos.
+    /// Ninguna habla con la puerta de los agentes ni lee MAGI_AGENTE_CLAVE.
+    /// Códigos de salida: 0; 1 si no se pudo leer la base de datos o, al
+    /// listar, el servidor está en marcha y no contestó; «cortar» sale con 1
+    /// solo si no pudo quitar los modos.
     #[command(args_conflicts_with_subcommands = true)]
     Agentes {
         #[command(subcommand)]
         orden: Option<magi::agentes::cli_gestion::OrdenAgentes>,
-        /// Escribe la lista en JSON (agentes, permisos y peticiones, estas
-        /// últimas null si no se pudo preguntar al servidor).
+        /// Escribe la lista en JSON (clave, modos, vías libres, conectados y
+        /// peticiones; las tres últimas null si no se pudo preguntar al
+        /// servidor).
         #[arg(long)]
         json: bool,
     },
@@ -551,7 +563,7 @@ fn atender_sin_entorno(cli: &Cli) -> anyhow::Result<Option<i32>> {
         Some(Comando::Diagnostico) => Ok(Some(magi::diagnostico::ejecutar()?)),
         // `magi agente comprobar` (Fase 18): no abre log, configuración ni base
         // de datos y no crea la puerta (que quitaría la clave del entorno).
-        Some(Comando::Agente { orden }) if orden.es_comprobar() => {
+        Some(Comando::Agente { orden, .. }) if orden.es_comprobar() => {
             Ok(Some(magi::agentes::comprobar::ejecutar(orden.json())))
         }
         Some(Comando::Autocompletado { shell }) => {
@@ -593,12 +605,6 @@ fn atender_agentes(cli: &Cli, rutas: &Rutas) -> anyhow::Result<Option<i32>> {
     }
     match &cli.comando {
         Some(Comando::Mcp) => {
-            // Sin clave de agente no hay nada que servir: sale con 1 y dice cómo
-            // configurarla, sin arrancar el servidor MCP ni tocar el socket.
-            if magi::agentes::cliente_puerta::clave_de_entorno().is_none() {
-                eprint!("{}", magi::agentes::mcp::MENSAJE_SIN_CLAVE);
-                return Ok(Some(1));
-            }
             // `magi mcp` no abre log: stdout es solo JSON-RPC y lo que
             // devuelven las herramientas (datos de los hosts) no va a ningún
             // log; con un suscriptor, `RUST_LOG=debug` volcaría los mensajes
@@ -606,14 +612,23 @@ fn atender_agentes(cli: &Cli, rutas: &Rutas) -> anyhow::Result<Option<i32>> {
             //
             // La puerta se crea antes del runtime: toma la clave y la quita
             // del entorno (ningún hijo, como el llavero, la hereda), y eso solo
-            // es seguro mientras el proceso no tiene más hilos.
-            let puerta = std::sync::Arc::new(
-                magi::agentes::cliente_puerta::Puerta::desde_entorno(
-                    rutas,
-                    magi::agentes::protocolo::ClientePuerta::Mcp,
-                )
-                .con_llavero(magi::llavero::del_equipo(rutas)),
+            // es seguro mientras el proceso no tiene más hilos. Sin ella, lee
+            // `agentes.clave`.
+            let puerta = magi::agentes::cliente_puerta::Puerta::desde_entorno(
+                rutas,
+                magi::agentes::protocolo::ClientePuerta::Mcp,
             );
+            // Sin una clave que se pueda usar no hay nada que servir: sale con
+            // 1, `sin_clave` y el motivo, sin arrancar el servidor MCP ni tocar
+            // el socket.
+            if !puerta.tiene_clave() {
+                eprint!(
+                    "{}",
+                    magi::agentes::mcp::mensaje_sin_clave(puerta.motivo_sin_clave())
+                );
+                return Ok(Some(1));
+            }
+            let puerta = std::sync::Arc::new(puerta.con_llavero(magi::llavero::del_equipo(rutas)));
             let runtime = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()
@@ -629,10 +644,10 @@ fn atender_agentes(cli: &Cli, rutas: &Rutas) -> anyhow::Result<Option<i32>> {
                 }
             }
         }
-        Some(Comando::Agente { orden }) => {
+        Some(Comando::Agente { orden, nombre }) => {
             // Como en `magi mcp`: la puerta (y con ella, tomar la clave del
             // entorno) antes de crear hilos.
-            let puerta = magi::agentes::cli::puerta_del_entorno(rutas);
+            let puerta = magi::agentes::cli::puerta_del_entorno(rutas, nombre.clone());
             let runtime = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()
@@ -1520,6 +1535,7 @@ fn saludo() -> MensajeCliente {
     MensajeCliente::Hola {
         version: VERSION_PROTOCOLO,
         pid: std::process::id(),
+        interactiva: false,
     }
 }
 

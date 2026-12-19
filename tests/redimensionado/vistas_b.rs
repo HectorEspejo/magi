@@ -761,71 +761,48 @@ fn las_marcas_no_senalan_solo_separadores() {
     assert!(texto.contains('↓') && !texto.contains('↑'), "{texto}");
 }
 
-// --------------------------------------------- bloque AGENTES (Fase 18)
+// ------------------------------------- bloque AGENTES (Fase 18; Fase 18b)
 
-/// Da al almacén de la semilla dos fichas de agente con permisos que cubren a
-/// hetzner-01 (por host, por su grupo `produccion` y por su etiqueta `web`) y
-/// uno que no lo cubre. Las duraciones son de horas enteras: el tiempo que
-/// queda se redondea hacia arriba y sale igual en cada ejecución.
+/// Da al almacén de la semilla modos que cubren a hetzner-01 (*con aprobación*
+/// por host, *mirar* por su grupo `produccion` y por su etiqueta `web`) y uno que
+/// no lo cubre. Las duraciones son de horas enteras: el tiempo que queda se
+/// redondea hacia arriba y sale igual en cada ejecución.
 fn sembrar_agentes(prueba: &AppPrueba, sembrado: &crate::semilla::Sembrado) {
-    use magi::almacen::agentes::{DestinoPermiso, NivelAgente};
+    use magi::almacen::agentes::{DestinoModo, ModoAgente};
     let conexion = prueba.app.almacen.conexion();
-    let hash =
-        |n: u8| magi::agentes::claves::hash_de(&["magi_ag_", &format!("EJEMPLO{n:036}")].concat());
-    let crear = |nombre: &str, n: u8| {
-        prueba
-            .app
-            .almacen
-            .crear_agente(nombre, "", &hash(n), "magi_ag_EJEM")
-            .expect("agente de prueba")
-    };
-    let claude = crear("claude", 1);
-    let opencode = crear("opencode", 2);
     let produccion = magi::almacen::grupos::listar(conexion)
         .expect("grupos")
         .into_iter()
         .find(|grupo| grupo.nombre == "produccion")
         .expect("grupo produccion")
         .id;
-    let dar = |agente, nivel, sensibles, destinos: &[DestinoPermiso], horas| {
+    let dar = |modo, destinos: &[DestinoModo], horas: u32| {
         prueba
             .app
             .almacen
-            .dar_permiso_agente(agente, nivel, sensibles, destinos, horas)
-            .expect("permiso de prueba")
+            .dar_modo_agentes(modo, destinos, horas * 60)
+            .expect("modo de prueba")
     };
     dar(
-        claude,
-        NivelAgente::Shell,
-        false,
-        &[DestinoPermiso::Host(sembrado.host("hetzner-01"))],
+        ModoAgente::ConAprobacion,
+        &[DestinoModo::Host(sembrado.host("hetzner-01"))],
         5,
     );
+    dar(ModoAgente::Mirar, &[DestinoModo::Grupo(produccion)], 2);
     dar(
-        claude,
-        NivelAgente::Mirar,
-        false,
-        &[DestinoPermiso::Grupo(produccion)],
-        2,
-    );
-    dar(
-        opencode,
-        NivelAgente::Operar,
-        true,
-        &[DestinoPermiso::Etiqueta("web".to_string())],
+        ModoAgente::Mirar,
+        &[DestinoModo::Etiqueta("web".to_string())],
         24,
     );
     // Otro host: no lo cubre.
     dar(
-        opencode,
-        NivelAgente::Shell,
-        false,
-        &[DestinoPermiso::Host(sembrado.host("hetzner-02"))],
+        ModoAgente::ConAprobacion,
+        &[DestinoModo::Host(sembrado.host("hetzner-02"))],
         8,
     );
 }
 
-/// Ficha de hetzner-01 con esos permisos y el foco en la casilla «Nunca para
+/// Ficha de hetzner-01 con esos modos y el foco en la casilla «Nunca para
 /// agentes», marcada o no.
 fn ficha_de_host_con_agentes(cols: u16, filas: u16, tema: Tema, marcada: bool) -> AppPrueba {
     let (mut prueba, sembrado) = AppPrueba::con_semilla_y_tema(cols, filas, tema);
@@ -875,21 +852,21 @@ fn bloque_en_una_linea(prueba: &AppPrueba) -> String {
 }
 
 #[test]
-fn ficha_agentes_con_permisos_a_los_tres_tamanos() {
+fn ficha_agentes_con_modos_a_los_tres_tamanos() {
     let mut prueba = ficha_de_host_con_agentes(200, 60, Tema::respaldo(), false);
     let bloque = bloque_agentes(&prueba);
     assert_eq!(bloque.len(), 5, "{bloque:?}");
     assert_eq!(bloque[1], "[ ] Nunca para agentes (etiqueta sin-agentes)");
     assert!(
-        bloque[2].starts_with("claude · shell · por host · quedan 5 h"),
+        bloque[2].starts_with("con aprobación · por host · quedan 5 h"),
         "{bloque:?}"
     );
     assert!(
-        bloque[3].starts_with("claude · mirar · por grupo «produccion» · quedan 2 h"),
+        bloque[3].starts_with("mirar · por grupo «produccion» · quedan 2 h"),
         "{bloque:?}"
     );
     assert!(
-        bloque[4].starts_with("opencode · operar · por etiqueta «web» · sensibles · quedan 1 d"),
+        bloque[4].starts_with("mirar · por etiqueta «web» · quedan 1 d"),
         "{bloque:?}"
     );
     comprobar_foco_a_la_vista(&prueba);
@@ -912,7 +889,7 @@ fn ficha_agentes_con_la_casilla_marcada_a_los_tres_tamanos() {
     let bloque = bloque_agentes(&prueba);
     assert_eq!(bloque[1], "[x] Nunca para agentes (etiqueta sin-agentes)");
     assert_eq!(bloque[2], "ningún agente verá este host (sin-agentes)");
-    assert_eq!(bloque[3], "sus permisos no valen mientras la lleve:");
+    assert_eq!(bloque[3], "sus modos no valen mientras la lleve:");
     assert_eq!(bloque.len(), 7, "{bloque:?}");
     // Lo escrito en las etiquetas es lo mismo que dice la casilla.
     assert!(
@@ -941,12 +918,11 @@ fn ficha_agentes_estrecha_60x20() {
     // En estrecho las filas se parten entre datos y no se pierde ninguno.
     let junto = bloque_en_una_linea(&prueba);
     for dato in [
-        "claude · shell · por host ·",
+        "con aprobación · por host ·",
         "quedan 5 h",
         "quedan 2 h",
         "por grupo «produccion»",
-        "opencode · operar ·",
-        "sensibles",
+        "mirar · por etiqueta «web» ·",
         "quedan 1 d",
     ] {
         assert!(junto.contains(dato), "falta «{dato}»: {bloque:?}");
@@ -961,7 +937,7 @@ fn ficha_agentes_marcada_estrecha_60x20() {
     comprobar_marco_entero(&prueba);
     let junto = bloque_en_una_linea(&prueba);
     assert!(junto.contains("ningún agente verá este host (sin-agentes)"));
-    assert!(junto.contains("sus permisos no valen mientras la lleve:"));
+    assert!(junto.contains("sus modos no valen mientras la lleve:"));
     prueba.instantanea("ficha_agentes_marcada_estrecha_60x20");
 }
 
@@ -982,7 +958,7 @@ fn ficha_agentes_en_ascii_no_pinta_glifos_unicode() {
             if marcada {
                 assert!(junto.contains("ningún agente verá este host"), "{junto}");
             } else {
-                assert!(junto.contains("claude - shell - por host -"), "{junto}");
+                assert!(junto.contains("con aprobación - por host -"), "{junto}");
             }
             // Cambia el tamaño con la casilla enfocada: sigue igual.
             prueba.pasar_por(60, 20);

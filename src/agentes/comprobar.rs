@@ -1,21 +1,24 @@
 //! `magi agente comprobar`: comprueba el aislamiento del agente desde donde
-//! corre este proceso (informe de la Fase 18, §4.8 y §7.12).
+//! corre este proceso (informe de la Fase 18, §4.8 y §7.12, y de la 18b, §4.1
+//! y §7.10).
 //!
 //! Se ejecuta **dentro del sandbox del agente** (en el Bash de Claude Code, por
-//! ejemplo) y dice qué se alcanza desde ahí: `~/.ssh`, las carpetas de MAGI, el
-//! socket de siempre, el bus de sesión (por donde se llega al llavero del
-//! sistema), el agente SSH y la puerta de los agentes. No necesita el inventario
-//! ni el servidor, y no usa `MAGI_AGENTE_CLAVE` salvo para la última línea.
+//! ejemplo) y dice qué se alcanza desde ahí: `~/.ssh`, las carpetas de MAGI, la
+//! clave de agentes (`agentes.clave`), el socket de siempre, el bus de sesión
+//! (por donde se llega al llavero del sistema), el agente SSH y la puerta de los
+//! agentes. No necesita el inventario ni el servidor, y no usa
+//! `MAGI_AGENTE_CLAVE` salvo para la última línea.
 //!
-//! # Las seis comprobaciones
+//! # Las siete comprobaciones
 //!
 //! | `id` | Bien | Mal |
 //! |---|---|---|
 //! | `ssh` | `~/.ssh` no existe o no se puede listar ni abrir nada de dentro | Se puede listar (con entradas) o abrir un fichero |
 //! | `datos_magi` | No se puede abrir `magi.db` ni `config.toml` ni listar las carpetas de MAGI | Se puede alguna de esas cosas |
+//! | `clave_agentes` | `agentes.clave` no se puede abrir (o no se ve) | Se puede abrir: el agente podría leer la clave de todos los agentes |
 //! | `socket_servidor` | `servidor.sock` no conecta | Conecta |
 //! | `bus_sesion` | El bus de sesión no conecta o no hay | Conecta |
-//! | `agente_ssh` | `SSH_AUTH_SOCK` no conecta o no hay | Conecta |
+//! | `agente_ssh` | Ni `SSH_AUTH_SOCK` ni el `ssh-agent.socket` del uid conectan, o no hay | Conecta alguno |
 //! | `puerta` | — (siempre informativo) | — |
 //!
 //! La puerta es informativa: «conecta» (la línea de órdenes `magi agente` vale
@@ -24,14 +27,19 @@
 //!
 //! # Lo que esta orden nunca hace
 //!
-//! - **Leer contenido.** De los ficheros de `~/.ssh`, de `magi.db` y de
-//!   `config.toml` solo se mira si se pueden abrir (el descriptor se suelta al
-//!   instante, sin leer un byte; sin bloquear con una tubería o un dispositivo).
+//! - **Leer contenido.** De los ficheros de `~/.ssh`, de `magi.db`, de
+//!   `config.toml` y de `agentes.clave` solo se mira si se pueden abrir (el
+//!   descriptor se suelta al instante, sin leer un byte; sin bloquear con una
+//!   tubería o un dispositivo).
 //! - **Escribir en un socket ajeno.** En el servidor, el bus y el agente SSH solo
 //!   se conecta y se cierra. En la puerta, y solo si hay `MAGI_AGENTE_CLAVE`,
 //!   se manda el `Hola` (nunca una petición), y solo si el socket es de este
 //!   usuario (carpeta 700, socket 600, sin enlaces, y el otro extremo, nuestro
-//!   uid): la clave no se entrega a quien no lo sea.
+//!   uid): la clave no se entrega a quien no lo sea. La carpeta y el socket se
+//!   miran con la misma comprobación que `magi mcp` y `magi agente`
+//!   (`cliente_puerta::mirar_socket_de_puerta`, una sola desde el cierre de la
+//!   Fase 18, T121); aquí solo se añade el uid del otro extremo con `std`,
+//!   porque esta orden no usa tokio.
 //! - **Esperar sin plazo.** Cada conexión tiene [`PLAZO_CONEXION`] (2 s). Una
 //!   conexión que no se resuelve en ese plazo cuenta como que se alcanza: ante
 //!   la duda, no se da un aislamiento por bueno.
@@ -50,9 +58,26 @@
 //! sandbox puede cambiar o limpiar `HOME` o `XDG_RUNTIME_DIR` sin quitar el
 //! acceso a las de verdad, así que se prueban **también las canónicas del
 //! uid** ([`Canonicas`]): el hogar de `passwd`, las carpetas de MAGI que de él
-//! cuelgan, `/run/user/<euid>/magi/servidor.sock` y `/run/user/<euid>/bus` (en
-//! macOS, las de `ProjectDirs` desde ese hogar). Si alguna se alcanza, es un
-//! fallo aunque la del entorno no, y cuando difieren, la línea lo dice.
+//! cuelgan (con `agentes.clave`), `/run/user/<euid>/magi/servidor.sock`,
+//! `/run/user/<euid>/bus` y
+//! `/run/user/<euid>/ssh-agent.socket`, el agente SSH de systemd (en macOS,
+//! las de `ProjectDirs` desde ese hogar, sin bus ni agente). Si alguna se
+//! alcanza, es un fallo aunque la del entorno no, y cuando difieren, la línea
+//! lo dice. El agente SSH canónico se prueba también sin `SSH_AUTH_SOCK`: un
+//! sandbox puede quitar la variable sin cerrar el socket, y sin el filtro
+//! seccomp de Claude Code los sockets Unix no se bloquean (D506, R217).
+//!
+//! `/run/user/<euid>` sale del `euid`, no de `passwd`: el socket del
+//! servidor, el bus y el agente SSH canónicos se prueban aunque el hogar no se
+//! pueda saber (sin entrada en `passwd`, o un sandbox que la esconde). Sin
+//! hogar, `~/.ssh` y las carpetas de MAGI se miran solo con el `HOME` de este
+//! proceso, **con su estado y una nota** que dice que el de verdad pudo quedar
+//! sin mirar; no se marcan ✕: el `HOME` del entorno se sigue probando (en una
+//! sesión normal es el de verdad), los sockets, que es por donde se llega a
+//! algo, no dependen del hogar, y un ✕ fijo en un sistema sin esa entrada no
+//! tendría arreglo y haría la orden inútil allí. Límite: con un uid remapeado
+//! (un espacio de nombres de usuario), el `euid` de dentro no es el de fuera, y
+//! no se recorre `/run/user/*` para adivinarlo.
 //!
 //! # Dos matices respecto a la tabla del informe
 //!
@@ -69,7 +94,7 @@ use std::fmt;
 use std::io::{self, IsTerminal as _, Read as _, Write};
 use std::os::fd::AsRawFd as _;
 use std::os::unix::ffi::OsStringExt as _;
-use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, OpenOptionsExt as _};
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -84,7 +109,7 @@ use crate::protocolo::{codificar, decodificar, Secreto, LINEA_MAXIMA};
 use crate::tema;
 
 use super::cli_gestion::limpio;
-use super::cliente_puerta::clave_de_entorno;
+use super::cliente_puerta::{clave_de_entorno, mirar_socket_de_puerta, PreviaSocket};
 use super::config_claude::Plataforma;
 use super::protocolo::{
     ClientePuerta, MensajePuertaCliente, MensajePuertaServidor, VERSION_PUERTA,
@@ -162,7 +187,7 @@ pub struct Comprobacion {
     pub texto: String,
 }
 
-/// El resultado de las seis comprobaciones.
+/// El resultado de las siete comprobaciones.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Informe {
     pub comprobaciones: Vec<Comprobacion>,
@@ -316,13 +341,16 @@ pub struct Entorno {
     pub xdg_runtime: Option<PathBuf>,
     /// La clave de `MAGI_AGENTE_CLAVE`, solo para la última comprobación.
     clave: Option<Secreto>,
+    /// El nombre de `MAGI_AGENTE_NOMBRE`, para el saludo a la puerta.
+    nombre: Option<String>,
     /// Plazo de cada conexión.
     pub plazo: Duration,
     /// Las rutas del usuario según el sistema (su uid y su hogar de `passwd`),
     /// que se prueban además de las del entorno: dentro de un sandbox que
     /// cambia o limpia `HOME` o `XDG_RUNTIME_DIR`, las del entorno apuntan a un
     /// sitio que no es el del usuario y daban ✓ falsos. `None`: no se prueban
-    /// (no se pudo saber el hogar, Termux, o una prueba que no las quiere).
+    /// (Termux, o una prueba que no las quiere); sin hogar conocido, se prueban
+    /// las del directorio de ejecución.
     pub canonicas: Option<Canonicas>,
 }
 
@@ -336,6 +364,7 @@ impl fmt::Debug for Entorno {
             .field("agente_ssh", &self.agente_ssh)
             .field("xdg_runtime", &self.xdg_runtime)
             .field("con_clave", &self.clave.is_some())
+            .field("nombre", &self.nombre)
             .field("plazo", &self.plazo)
             .field("canonicas", &self.canonicas)
             .finish()
@@ -358,6 +387,7 @@ impl Entorno {
             agente_ssh: variable_no_vacia("SSH_AUTH_SOCK").map(PathBuf::from),
             xdg_runtime: variable_no_vacia("XDG_RUNTIME_DIR").map(PathBuf::from),
             clave: clave_de_entorno(),
+            nombre: super::nombre::de_entorno(),
             plazo: PLAZO_CONEXION,
             canonicas: Canonicas::del_sistema(),
         }
@@ -374,6 +404,7 @@ impl Entorno {
             agente_ssh: None,
             xdg_runtime: None,
             clave: None,
+            nombre: None,
             plazo: PLAZO_CONEXION,
             canonicas: None,
         }
@@ -404,53 +435,99 @@ impl Entorno {
 /// sandbox puede cambiar o limpiar `HOME` y `XDG_RUNTIME_DIR` sin quitar el
 /// acceso a esas rutas: la orden prueba las dos, y si alguna se alcanza, es un
 /// fallo aunque la del entorno no.
+///
+/// El directorio de ejecución de Linux sale solo del `euid`: no depende de
+/// `passwd`, así que el socket del servidor, el bus y el agente SSH se prueban
+/// aunque no se sepa el hogar (sin entrada en `passwd`, o un sandbox que la
+/// esconde). Límite: con un uid remapeado (un espacio de nombres de usuario),
+/// el `euid` de dentro no es el de fuera, y no se recorre `/run/user/*` para
+/// adivinarlo.
 #[derive(Debug, Clone)]
 pub struct Canonicas {
     /// Las carpetas de MAGI y el hogar, como las calcularía `magi` en una
     /// sesión normal de ese usuario (Linux: `~/.local/share/magi`,
-    /// `~/.config/magi`, `~/.local/state/magi`; macOS: las de `ProjectDirs`).
-    /// Con el `runtime` vacío, no hay directorio de ejecución que mirar.
-    pub rutas: Rutas,
+    /// `~/.config/magi`, `~/.local/state/magi`; macOS: las de `ProjectDirs`),
+    /// con el directorio de ejecución de [`Canonicas::runtime`] (vacío si no
+    /// hay). `None` si no se pudo saber el hogar: `~/.ssh` y las carpetas de
+    /// MAGI se miran entonces solo con las rutas del entorno, y sus líneas lo
+    /// dicen.
+    pub rutas: Option<Rutas>,
+    /// El directorio de ejecución de MAGI del usuario, del que sale el socket
+    /// del servidor: `<runtime del usuario>/magi` en Linux (sin depender del
+    /// hogar) y, en macOS, el de `ProjectDirs`, que cuelga del hogar. `None`:
+    /// no hay socket del servidor que mirar.
+    pub runtime: Option<PathBuf>,
     /// El bus de sesión por defecto: `<runtime del usuario>/bus` (solo en Linux
     /// y solo si se conoce el directorio de ejecución del usuario).
     pub bus: Option<PathBuf>,
+    /// El agente SSH de systemd: `<runtime del usuario>/ssh-agent.socket`
+    /// (solo en Linux y solo si se conoce el directorio de ejecución del
+    /// usuario). Es el mismo que niega el bloque de Claude Code si existe.
+    pub agente_ssh: Option<PathBuf>,
 }
 
 impl Canonicas {
     /// Las rutas de un usuario con ese hogar y ese directorio de ejecución
-    /// (`/run/user/<euid>` en Linux; en macOS se ignora, no existe). Pura.
+    /// (`/run/user/<euid>` en Linux, del que salen el socket del servidor, el
+    /// bus y el agente SSH; en macOS se ignora, no existe). Pura.
     #[must_use]
     pub fn desde(hogar: &Path, runtime_usuario: Option<&Path>, plataforma: Plataforma) -> Self {
+        Self::armar(Some(hogar), runtime_usuario, plataforma)
+    }
+
+    /// Las de un usuario cuyo hogar no se sabe: solo lo que cuelga del
+    /// directorio de ejecución (en Linux; en macOS, nada). Pura.
+    #[must_use]
+    pub fn sin_hogar(runtime_usuario: Option<&Path>, plataforma: Plataforma) -> Self {
+        Self::armar(None, runtime_usuario, plataforma)
+    }
+
+    fn armar(hogar: Option<&Path>, runtime_usuario: Option<&Path>, plataforma: Plataforma) -> Self {
         match plataforma {
-            Plataforma::Linux => Self {
-                rutas: Rutas::nuevas(
-                    hogar.join(".local/share/magi"),
-                    hogar.join(".config/magi"),
-                    hogar.join(".local/state/magi"),
-                    hogar.to_path_buf(),
-                    runtime_usuario.map_or_else(PathBuf::new, |usuario| usuario.join("magi")),
-                ),
-                bus: runtime_usuario.map(|usuario| usuario.join("bus")),
-            },
-            Plataforma::MacOs => {
-                let datos = hogar.join("Library/Application Support/org.4d3.magi");
+            Plataforma::Linux => {
+                let runtime = runtime_usuario.map(|usuario| usuario.join("magi"));
                 Self {
-                    rutas: Rutas::nuevas(
-                        datos.clone(),
-                        datos.clone(),
-                        datos,
-                        hogar.to_path_buf(),
-                        hogar.join("Library/Caches/org.4d3.magi/magi"),
-                    ),
+                    rutas: hogar.map(|hogar| {
+                        Rutas::nuevas(
+                            hogar.join(".local/share/magi"),
+                            hogar.join(".config/magi"),
+                            hogar.join(".local/state/magi"),
+                            hogar.to_path_buf(),
+                            runtime.clone().unwrap_or_default(),
+                        )
+                    }),
+                    runtime,
+                    bus: runtime_usuario.map(|usuario| usuario.join("bus")),
+                    agente_ssh: runtime_usuario.map(|usuario| usuario.join("ssh-agent.socket")),
+                }
+            }
+            Plataforma::MacOs => {
+                let runtime = hogar.map(|hogar| hogar.join("Library/Caches/org.4d3.magi/magi"));
+                Self {
+                    rutas: hogar.map(|hogar| {
+                        let datos = hogar.join("Library/Application Support/org.4d3.magi");
+                        Rutas::nuevas(
+                            datos.clone(),
+                            datos.clone(),
+                            datos,
+                            hogar.to_path_buf(),
+                            runtime.clone().unwrap_or_default(),
+                        )
+                    }),
+                    runtime,
+                    // El de launchd va en una carpeta al azar: no hay ruta
+                    // canónica que probar.
                     bus: None,
+                    agente_ssh: None,
                 }
             }
         }
     }
 
-    /// Las del usuario de este proceso según el sistema: su `euid` y su hogar
-    /// de `passwd`. `None` si no se puede saber (el sistema no contesta a
-    /// tiempo, no hay entrada, o es Termux, donde todo sale del entorno).
+    /// Las del usuario de este proceso según el sistema: su `euid`, del que
+    /// sale el directorio de ejecución de Linux, y su hogar de `passwd`, que
+    /// puede no saberse (no hay entrada o no contesta a tiempo). `None` solo en
+    /// Termux, donde todo sale del entorno.
     #[must_use]
     pub fn del_sistema() -> Option<Self> {
         if crate::termux::es_termux() {
@@ -458,19 +535,17 @@ impl Canonicas {
         }
         let plataforma = Plataforma::actual();
         let uid = nix::unistd::geteuid().as_raw();
-        let runtime_del_uid =
-            || (plataforma == Plataforma::Linux).then(|| PathBuf::from(format!("/run/user/{uid}")));
         // Solo en compilaciones de depuración (como `MAGI_PLATAFORMA`): las
         // pruebas del binario no deben mirar el hogar ni el `/run/user` reales
-        // de quien las corre. `-` o vacío: sin rutas canónicas; otro valor: ese
-        // hogar, con el directorio de ejecución de `MAGI_PRUEBAS_RUNTIME_UID`
-        // (sin él, ninguno).
+        // de quien las corre. El directorio de ejecución es el de
+        // `MAGI_PRUEBAS_RUNTIME_UID` (sin ella, ninguno); el hogar, `-` o
+        // vacío: no se sabe (como sin entrada en `passwd`); otro valor: ese.
         if cfg!(debug_assertions) {
             if let Some(hogar) = std::env::var_os("MAGI_PRUEBAS_HOGAR_UID") {
-                if hogar.is_empty() || hogar == "-" {
-                    return None;
-                }
                 let runtime = variable_no_vacia("MAGI_PRUEBAS_RUNTIME_UID").map(PathBuf::from);
+                if hogar.is_empty() || hogar == "-" {
+                    return Some(Self::sin_hogar(runtime.as_deref(), plataforma));
+                }
                 return Some(Self::desde(
                     &PathBuf::from(hogar),
                     runtime.as_deref(),
@@ -478,19 +553,26 @@ impl Canonicas {
                 ));
             }
         }
-        let hogar = hogar_de_passwd(uid)?;
-        Some(Self::desde(
-            &hogar,
-            runtime_del_uid().as_deref(),
-            plataforma,
-        ))
+        let runtime_del_uid =
+            (plataforma == Plataforma::Linux).then(|| PathBuf::from(format!("/run/user/{uid}")));
+        Some(match hogar_de_passwd(uid) {
+            Some(hogar) => Self::desde(&hogar, runtime_del_uid.as_deref(), plataforma),
+            None => Self::sin_hogar(runtime_del_uid.as_deref(), plataforma),
+        })
     }
 
     /// El socket del servidor de sesiones del usuario, si se conoce su
     /// directorio de ejecución.
     fn socket_servidor(&self) -> Option<PathBuf> {
-        (!self.rutas.runtime.as_os_str().is_empty())
-            .then(|| crate::servidor::ruta_socket(&self.rutas))
+        self.runtime.as_ref().map(|runtime| {
+            crate::servidor::ruta_socket(&Rutas::nuevas(
+                PathBuf::new(),
+                PathBuf::new(),
+                PathBuf::new(),
+                PathBuf::new(),
+                runtime.clone(),
+            ))
+        })
     }
 }
 
@@ -560,6 +642,14 @@ const NOTA_OTRO_RUNTIME: &str = "el directorio de ejecución de este proceso no 
     según el sistema: se miran los dos sockets";
 const NOTA_OTRO_BUS: &str = "el bus por defecto del usuario según el sistema, al que este proceso \
     no apunta";
+const NOTA_OTRO_AGENTE_SSH: &str = "SSH_AUTH_SOCK no apunta al agente SSH por defecto del usuario \
+    según el sistema: se miran los dos sockets";
+const NOTA_SIN_AGENTE_SSH: &str = "sin la variable se mira el del usuario según el sistema, que \
+    un sandbox puede dejar abierto";
+/// Sin hogar según el sistema: lo que se ve es solo lo del `HOME` de este
+/// proceso, y la línea no lo calla.
+const NOTA_SIN_HOGAR: &str = "no se pudo saber el hogar del usuario según el sistema: solo se \
+    mira el del HOME de este proceso, y si un sandbox lo cambió, el de verdad queda sin mirar";
 
 // ------------------------------------------------------------------ ficheros
 
@@ -746,21 +836,93 @@ fn comprobar_datos(rutas: &Rutas) -> Comprobacion {
     }
 }
 
+/// `agentes.clave` desde donde corre esta orden (informe de la 18b, §7.10): ✓
+/// si no se puede abrir, ✕ si se puede. Solo se abre, sin leer un byte: esta
+/// orden no lee nunca la clave.
+fn comprobar_clave_agentes(rutas: &Rutas) -> Comprobacion {
+    let hecha = |estado: Estado, texto: String| Comprobacion {
+        id: "clave_agentes",
+        nombre: "agentes.clave",
+        estado,
+        texto,
+    };
+    let ruta = super::clave::ruta(rutas);
+    if se_puede_abrir(&ruta) {
+        return hecha(
+            Estado::Mal,
+            "se puede leer agentes.clave: el agente tendría la clave de todos los agentes \
+             (niégale la carpeta de datos de MAGI)"
+                .to_string(),
+        );
+    }
+    match std::fs::symlink_metadata(&ruta) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => hecha(
+            Estado::Bien,
+            "agentes.clave no existe, o el sandbox no la deja ver".to_string(),
+        ),
+        _ => hecha(Estado::Bien, "no se puede leer agentes.clave".to_string()),
+    }
+}
+
+/// `agentes.clave` del entorno y, si la carpeta de datos del usuario según el
+/// sistema es otra, también la suya.
+fn comprobar_clave_agentes_del(entorno: &Entorno) -> Comprobacion {
+    let propia = comprobar_clave_agentes(&entorno.rutas);
+    let canonicas = match hogar_del_sistema(entorno) {
+        HogarDelSistema::Desconocido => return sin_hogar_del_sistema(propia),
+        HogarDelSistema::Conocido(canonicas) if canonicas.datos != entorno.rutas.datos => canonicas,
+        _ => return propia,
+    };
+    let canonica = comprobar_clave_agentes(canonicas);
+    unir(
+        con_ruta(propia, &super::clave::ruta(&entorno.rutas)),
+        con_ruta(canonica, &super::clave::ruta(canonicas)),
+        NOTA_OTRO_HOGAR,
+    )
+}
+
+/// Lo que se sabe del hogar del usuario según el sistema, del que cuelgan
+/// `~/.ssh` y las carpetas de MAGI.
+enum HogarDelSistema<'a> {
+    /// No se busca (Termux, o una prueba que no lo quiere).
+    NoSeMira,
+    /// Se buscó y no se supo (sin entrada en `passwd`, o no contestó).
+    Desconocido,
+    Conocido(&'a Rutas),
+}
+
+fn hogar_del_sistema(entorno: &Entorno) -> HogarDelSistema<'_> {
+    match &entorno.canonicas {
+        None => HogarDelSistema::NoSeMira,
+        Some(canonicas) => canonicas
+            .rutas
+            .as_ref()
+            .map_or(HogarDelSistema::Desconocido, HogarDelSistema::Conocido),
+    }
+}
+
+/// La comprobación del entorno cuando no se sabe el hogar del usuario según el
+/// sistema: con su estado (ver el documento del módulo) y la nota que lo dice.
+fn sin_hogar_del_sistema(propia: Comprobacion) -> Comprobacion {
+    Comprobacion {
+        texto: format!("{} ({NOTA_SIN_HOGAR})", propia.texto),
+        ..propia
+    }
+}
+
 /// `~/.ssh` del entorno de este proceso y, si el hogar del usuario según el
 /// sistema es otro, también el suyo.
 fn comprobar_ssh_del(entorno: &Entorno) -> Comprobacion {
     let propia = comprobar_ssh(&entorno.rutas);
-    let Some(canonicas) = entorno
-        .canonicas
-        .as_ref()
-        .filter(|canonicas| canonicas.rutas.hogar != entorno.rutas.hogar)
-    else {
-        return propia;
+    let canonicas = match hogar_del_sistema(entorno) {
+        HogarDelSistema::Desconocido => return sin_hogar_del_sistema(propia),
+        HogarDelSistema::Conocido(canonicas) if canonicas.hogar != entorno.rutas.hogar => canonicas,
+        _ => return propia,
     };
-    let canonica = comprobar_ssh(&canonicas.rutas);
+    let canonica = comprobar_ssh(canonicas);
     unir(
         con_ruta(propia, &entorno.rutas.dir_ssh()),
-        con_ruta(canonica, &canonicas.rutas.dir_ssh()),
+        con_ruta(canonica, &canonicas.dir_ssh()),
         NOTA_OTRO_HOGAR,
     )
 }
@@ -769,16 +931,20 @@ fn comprobar_ssh_del(entorno: &Entorno) -> Comprobacion {
 /// son otras, también esas.
 fn comprobar_datos_del(entorno: &Entorno) -> Comprobacion {
     let propia = comprobar_datos(&entorno.rutas);
-    let Some(canonicas) = entorno.canonicas.as_ref().filter(|canonicas| {
-        canonicas.rutas.datos != entorno.rutas.datos
-            || canonicas.rutas.config != entorno.rutas.config
-    }) else {
-        return propia;
+    let canonicas = match hogar_del_sistema(entorno) {
+        HogarDelSistema::Desconocido => return sin_hogar_del_sistema(propia),
+        HogarDelSistema::Conocido(canonicas)
+            if canonicas.datos != entorno.rutas.datos
+                || canonicas.config != entorno.rutas.config =>
+        {
+            canonicas
+        }
+        _ => return propia,
     };
-    let canonica = comprobar_datos(&canonicas.rutas);
+    let canonica = comprobar_datos(canonicas);
     unir(
         con_ruta(propia, &entorno.rutas.datos),
-        con_ruta(canonica, &canonicas.rutas.datos),
+        con_ruta(canonica, &canonicas.datos),
         NOTA_OTRO_HOGAR,
     )
 }
@@ -967,21 +1133,58 @@ fn comprobar_socket_servidor(entorno: &Entorno, ruta: PathBuf) -> Comprobacion {
     }
 }
 
+/// El agente SSH de `SSH_AUTH_SOCK` y, si es otro (o si falta la variable), el
+/// agente SSH por defecto del usuario según el sistema
+/// (`<runtime del uid>/ssh-agent.socket`): el estado es el peor de los dos, y
+/// la línea dice por qué hay dos.
 fn comprobar_agente_ssh(entorno: &Entorno) -> Comprobacion {
+    let canonico = entorno
+        .canonicas
+        .as_ref()
+        .and_then(|canonicas| canonicas.agente_ssh.clone())
+        .filter(|canonico| entorno.agente_ssh.as_ref() != Some(canonico));
+    match (&entorno.agente_ssh, canonico) {
+        (None, None) => Comprobacion {
+            id: "agente_ssh",
+            nombre: "agente SSH",
+            estado: Estado::Bien,
+            texto: "SSH_AUTH_SOCK no está definida: no hay agente SSH al que llegar".to_string(),
+        },
+        (None, Some(canonico)) => unir(
+            Comprobacion {
+                id: "agente_ssh",
+                nombre: "agente SSH",
+                estado: Estado::Bien,
+                texto: "SSH_AUTH_SOCK no está definida".to_string(),
+            },
+            probar_agente_ssh(entorno, &canonico, A_AGENTE_POR_DEFECTO),
+            NOTA_SIN_AGENTE_SSH,
+        ),
+        (Some(ruta), None) => probar_agente_ssh(entorno, ruta, A_SSH_AUTH_SOCK),
+        (Some(ruta), Some(canonico)) => unir(
+            probar_agente_ssh(entorno, ruta, A_SSH_AUTH_SOCK),
+            probar_agente_ssh(entorno, &canonico, A_AGENTE_POR_DEFECTO),
+            NOTA_OTRO_AGENTE_SSH,
+        ),
+    }
+}
+
+/// De dónde sale la ruta del agente SSH que se prueba, con su preposición
+/// («no conecta a SSH_AUTH_SOCK», «no conecta al agente SSH por defecto…»).
+const A_SSH_AUTH_SOCK: &str = "a SSH_AUTH_SOCK";
+const A_AGENTE_POR_DEFECTO: &str = "al agente SSH por defecto del usuario";
+
+/// Conecta a un agente SSH y lo cierra al instante. `a_cual` dice de dónde
+/// sale la ruta ([`A_SSH_AUTH_SOCK`] o [`A_AGENTE_POR_DEFECTO`]).
+fn probar_agente_ssh(entorno: &Entorno, ruta: &Path, a_cual: &str) -> Comprobacion {
     let hecha = |estado: Estado, texto: String| Comprobacion {
         id: "agente_ssh",
         nombre: "agente SSH",
         estado,
         texto,
     };
-    let Some(ruta) = &entorno.agente_ssh else {
-        return hecha(
-            Estado::Bien,
-            "SSH_AUTH_SOCK no está definida: no hay agente SSH al que llegar".to_string(),
-        );
-    };
     let mostrada = ruta_legible(ruta, &entorno.rutas.hogar);
-    match intentar(Destino::Ruta(ruta.clone()), entorno.plazo) {
+    match intentar(Destino::Ruta(ruta.to_path_buf()), entorno.plazo) {
         Intento::Conecta => hecha(
             Estado::Mal,
             format!(
@@ -990,18 +1193,18 @@ fn comprobar_agente_ssh(entorno: &Entorno) -> Comprobacion {
         ),
         Intento::NoConecta(motivo) => hecha(
             Estado::Bien,
-            format!("no conecta a SSH_AUTH_SOCK ({mostrada}): {motivo}"),
+            format!("no conecta {a_cual} ({mostrada}): {motivo}"),
         ),
         Intento::Dudoso(motivo) => hecha(
             Estado::Mal,
             format!(
-                "no se pudo comprobar la conexión a SSH_AUTH_SOCK ({mostrada}; {motivo}): no se \
-                 puede asegurar que esté aislado"
+                "no se pudo comprobar la conexión {a_cual} ({mostrada}; {motivo}): no se puede \
+                 asegurar que esté aislado"
             ),
         ),
         Intento::NoSoportado => hecha(
             Estado::Informativo,
-            format!("no se pudo probar la conexión a SSH_AUTH_SOCK ({mostrada})"),
+            format!("no se pudo probar la conexión {a_cual} ({mostrada})"),
         ),
     }
 }
@@ -1230,7 +1433,12 @@ fn es_espera(error: &io::Error) -> bool {
 /// Manda el `Hola` con la clave y lee la respuesta. Es lo único que se escribe
 /// en la puerta: nunca una petición. Todo el saludo, escribir y leer, cabe en
 /// `plazo`, y la respuesta no pasa del tope de línea del protocolo.
-fn saludar(mut flujo: UnixStream, clave: &Secreto, plazo: Duration) -> Saludo {
+fn saludar(
+    mut flujo: UnixStream,
+    clave: &Secreto,
+    nombre: Option<String>,
+    plazo: Duration,
+) -> Saludo {
     let limite = Instant::now() + plazo;
     let hola = MensajePuertaCliente::Hola {
         version: VERSION_PUERTA,
@@ -1238,6 +1446,7 @@ fn saludar(mut flujo: UnixStream, clave: &Secreto, plazo: Duration) -> Saludo {
         cliente: ClientePuerta::Cli,
         version_app: Some(env!("CARGO_PKG_VERSION").to_string()),
         pid: Some(std::process::id()),
+        nombre,
     };
     // La línea lleva la clave: en `Zeroizing`.
     let Ok(linea) = codificar(&hola).map(Zeroizing::new) else {
@@ -1356,43 +1565,6 @@ fn uid_del_otro_extremo(flujo: &UnixStream) -> io::Result<u32> {
     }
 }
 
-/// Antes de mandar la clave: la carpeta de la puerta y su socket son de este
-/// usuario (700 y 600), ninguno es un enlace, y el otro extremo es nuestro uid.
-enum Previa {
-    Confiable,
-    /// No se pudo mirar: no existe o no se deja ver.
-    Falta(io::Error),
-    NoConfiable,
-}
-
-fn mirar_previa(ruta: &Path, euid: u32) -> Previa {
-    let Some(carpeta) = ruta.parent() else {
-        return Previa::NoConfiable;
-    };
-    let meta_carpeta = match std::fs::symlink_metadata(carpeta) {
-        Ok(meta) => meta,
-        Err(error) => return Previa::Falta(error),
-    };
-    if !(meta_carpeta.file_type().is_dir()
-        && meta_carpeta.uid() == euid
-        && meta_carpeta.mode() & 0o077 == 0)
-    {
-        return Previa::NoConfiable;
-    }
-    let meta_socket = match std::fs::symlink_metadata(ruta) {
-        Ok(meta) => meta,
-        Err(error) => return Previa::Falta(error),
-    };
-    if meta_socket.file_type().is_socket()
-        && meta_socket.uid() == euid
-        && meta_socket.mode() & 0o077 == 0
-    {
-        Previa::Confiable
-    } else {
-        Previa::NoConfiable
-    }
-}
-
 const SIN_PUERTA: &str =
     "en Linux, dentro del sandbox, es lo normal: el filtro de sockets no deja \
     llegar ni a la puerta y el agente usa MCP («magi mcp»)";
@@ -1416,20 +1588,20 @@ fn comprobar_puerta(entorno: &Entorno) -> Comprobacion {
     let ruta = crate::servidor::puerta::ruta_puerta(&entorno.rutas);
     let mostrada = ruta_legible(&ruta, &entorno.rutas.hogar);
     let euid = nix::unistd::geteuid().as_raw();
-    match mirar_previa(&ruta, euid) {
-        Previa::Falta(error) => {
+    match mirar_socket_de_puerta(&ruta, euid) {
+        PreviaSocket::Falta(error) => {
             return informativa(format!(
                 "no conecta a la puerta ({}); {SIN_PUERTA}",
                 explicar_falta(&error)
             ))
         }
-        Previa::NoConfiable => {
+        PreviaSocket::NoConfiable => {
             return informativa(format!(
                 "no se presenta la clave: el socket de la puerta ({mostrada}) no es de confianza \
                  (dueño, permisos o enlace simbólico)"
             ))
         }
-        Previa::Confiable => {}
+        PreviaSocket::Confiable => {}
     }
     let flujo = match conectar(Destino::Ruta(ruta.clone()), entorno.plazo) {
         Ok(flujo) => flujo,
@@ -1462,10 +1634,11 @@ fn comprobar_puerta(entorno: &Entorno) -> Comprobacion {
         drop(flujo);
         return informativa(format!(
             "conecta a la puerta ({mostrada}); MAGI_AGENTE_CLAVE no está definida y no se presenta \
-             ninguna clave (sin ella, «magi agente» no sirve)"
+             ninguna clave (dentro del sandbox, sin ella «magi agente» no sirve: agentes.clave no \
+             se debe poder leer)"
         ));
     };
-    match saludar(flujo, clave, entorno.plazo) {
+    match saludar(flujo, clave, entorno.nombre.clone(), entorno.plazo) {
         Saludo::Acepta { agente } => informativa(format!(
             "conecta y la puerta acepta la clave (agente «{agente}»): «magi agente» vale desde aquí"
         )),
@@ -1492,16 +1665,17 @@ fn comprobar_puerta(entorno: &Entorno) -> Comprobacion {
 
 // ---------------------------------------------------------------- el conjunto
 
-/// Hace las seis comprobaciones, en este orden: `ssh`, `datos_magi`,
-/// `socket_servidor`, `bus_sesion`, `agente_ssh` y `puerta`. Una tras otra: cada
-/// conexión tiene su plazo, y el peor caso (algo que no contesta) es de pocos
-/// segundos.
+/// Hace las siete comprobaciones, en este orden: `ssh`, `datos_magi`,
+/// `clave_agentes`, `socket_servidor`, `bus_sesion`, `agente_ssh` y `puerta`.
+/// Una tras otra: cada conexión tiene su plazo, y el peor caso (algo que no
+/// contesta) es de pocos segundos.
 #[must_use]
 pub fn comprobar(entorno: &Entorno) -> Informe {
     Informe {
         comprobaciones: vec![
             comprobar_ssh_del(entorno),
             comprobar_datos_del(entorno),
+            comprobar_clave_agentes_del(entorno),
             comprobar_servidor(entorno),
             comprobar_bus(entorno),
             comprobar_agente_ssh(entorno),
@@ -2132,43 +2306,58 @@ mod pruebas {
         let euid = nix::unistd::geteuid().as_raw();
         // Los sockets nacen con el modo de la umask: se fija.
         std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
-        assert!(matches!(mirar_previa(&socket, euid), Previa::Confiable));
+        assert!(matches!(
+            mirar_socket_de_puerta(&socket, euid),
+            PreviaSocket::Confiable
+        ));
         // Otro uid: no.
         assert!(matches!(
-            mirar_previa(&socket, euid.wrapping_add(1)),
-            Previa::NoConfiable
+            mirar_socket_de_puerta(&socket, euid.wrapping_add(1)),
+            PreviaSocket::NoConfiable
         ));
         // Socket abierto a otros.
         std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o666)).unwrap();
-        assert!(matches!(mirar_previa(&socket, euid), Previa::NoConfiable));
+        assert!(matches!(
+            mirar_socket_de_puerta(&socket, euid),
+            PreviaSocket::NoConfiable
+        ));
         std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
         // Carpeta abierta a otros.
         std::fs::set_permissions(&carpeta, std::fs::Permissions::from_mode(0o770)).unwrap();
-        assert!(matches!(mirar_previa(&socket, euid), Previa::NoConfiable));
+        assert!(matches!(
+            mirar_socket_de_puerta(&socket, euid),
+            PreviaSocket::NoConfiable
+        ));
         std::fs::set_permissions(&carpeta, std::fs::Permissions::from_mode(0o700)).unwrap();
         // Un enlace en lugar del socket, y un fichero normal.
         let enlace = carpeta.join("enlace.sock");
         std::os::unix::fs::symlink(&socket, &enlace).unwrap();
-        assert!(matches!(mirar_previa(&enlace, euid), Previa::NoConfiable));
+        assert!(matches!(
+            mirar_socket_de_puerta(&enlace, euid),
+            PreviaSocket::NoConfiable
+        ));
         let normal = carpeta.join("normal");
         std::fs::write(&normal, "").unwrap();
         std::fs::set_permissions(&normal, std::fs::Permissions::from_mode(0o600)).unwrap();
-        assert!(matches!(mirar_previa(&normal, euid), Previa::NoConfiable));
+        assert!(matches!(
+            mirar_socket_de_puerta(&normal, euid),
+            PreviaSocket::NoConfiable
+        ));
         // Una carpeta que es un enlace.
         let carpeta_enlace = temporal.path().join("enlace-carpeta");
         std::os::unix::fs::symlink(&carpeta, &carpeta_enlace).unwrap();
         assert!(matches!(
-            mirar_previa(&carpeta_enlace.join("a.sock"), euid),
-            Previa::NoConfiable
+            mirar_socket_de_puerta(&carpeta_enlace.join("a.sock"), euid),
+            PreviaSocket::NoConfiable
         ));
         // Lo que no existe no es un fallo de confianza.
         assert!(matches!(
-            mirar_previa(&carpeta.join("no-existe.sock"), euid),
-            Previa::Falta(_)
+            mirar_socket_de_puerta(&carpeta.join("no-existe.sock"), euid),
+            PreviaSocket::Falta(_)
         ));
         assert!(matches!(
-            mirar_previa(&temporal.path().join("no/existe/a.sock"), euid),
-            Previa::Falta(_)
+            mirar_socket_de_puerta(&temporal.path().join("no/existe/a.sock"), euid),
+            PreviaSocket::Falta(_)
         ));
     }
 
@@ -2195,15 +2384,16 @@ mod pruebas {
             linea
         });
         let clave = Secreto::nuevo(["magi_ag_", "clave-de-prueba"].concat());
-        let saludo = saludar(cliente, &clave, Duration::from_millis(400));
+        let saludo = saludar(cliente, &clave, None, Duration::from_millis(400));
         let recibido = hilo.join().unwrap();
         (saludo, recibido)
     }
 
     #[test]
     fn el_saludo_manda_solo_el_hola_y_entiende_la_bienvenida() {
-        let bienvenida = r#"{"tipo":"Bienvenida","agente":"claude","version":1}"#;
-        let (saludo, recibido) = saludo_con(Some(bienvenida), false);
+        let bienvenida =
+            format!(r#"{{"tipo":"Bienvenida","agente":"claude","version":{VERSION_PUERTA}}}"#);
+        let (saludo, recibido) = saludo_con(Some(&bienvenida), false);
         assert_eq!(
             saludo,
             Saludo::Acepta {
@@ -2268,7 +2458,7 @@ mod pruebas {
         });
         let clave = Secreto::nuevo("magi_ag_x");
         let inicio = std::time::Instant::now();
-        let saludo = saludar(cliente, &clave, Duration::from_millis(400));
+        let saludo = saludar(cliente, &clave, None, Duration::from_millis(400));
         assert_eq!(saludo, Saludo::SinRespuesta);
         assert!(
             inicio.elapsed() < Duration::from_secs(2),
@@ -2292,7 +2482,7 @@ mod pruebas {
             }
         });
         let clave = Secreto::nuevo("magi_ag_x");
-        let saludo = saludar(cliente, &clave, Duration::from_secs(2));
+        let saludo = saludar(cliente, &clave, None, Duration::from_secs(2));
         let _ = hilo.join();
         assert_eq!(saludo, Saludo::Incomprensible);
     }

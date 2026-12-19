@@ -1,10 +1,14 @@
-//! Protocolo de la puerta para agentes (v1): lo que hablan `magi mcp` y
+//! Protocolo de la puerta para agentes (v2): lo que hablan `magi mcp` y
 //! `magi agente` con el servidor de sesiones por su socket propio
 //! (`magi-agentes/agentes.sock`). No es el protocolo de las ventanas
 //! (`crate::protocolo`): el socket de la puerta no entiende ninguno de sus
 //! mensajes ni al revés.
 //!
-//! Informe de la Fase 18, §5.2 (errores) y §5.3 (mensajes). JSON por líneas,
+//! Informe de la Fase 18, §5.2 (errores) y §5.3 (mensajes), con lo que cambia
+//! la Fase 18b (§5.2 y §5.3): la v2 añade `Hola.nombre` (el nombre declarado del
+//! agente; `Bienvenida.agente` es ese nombre normalizado), cambia lo que lleva
+//! `ListaHosts` por host (`modo`, `libre_hasta` y `sudo` en lugar de `nivel` y
+//! `sensibles`) y quita el código `agente_retirado`. JSON por líneas,
 //! con el mismo códec y tamaño máximo que el de siempre
 //! (`crate::protocolo::{codec, codificar, decodificar}`). Cada petición lleva
 //! un `id` propio de la conexión y su respuesta lo repite.
@@ -24,8 +28,9 @@ use serde_json::Value;
 use crate::protocolo::Secreto;
 
 /// Versión de la puerta; independiente de `VERSION_PROTOCOLO` para no atar los
-/// agentes al protocolo de las ventanas.
-pub const VERSION_PUERTA: u32 = 1;
+/// agentes al protocolo de las ventanas. v2 (Fase 18b): modos y una clave; un
+/// cliente v1 recibe `Rechazo{version_incompatible}` (D521).
+pub const VERSION_PUERTA: u32 = 2;
 
 /// Ninguna llamada de la puerta espera más de este tiempo: devuelve el
 /// resultado o `Pendiente`, y el agente sigue con `Esperar` (informe §7.9).
@@ -77,19 +82,19 @@ impl EstadoPeticion {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CodigoError {
-    /// `magi mcp` o `magi agente` sin `MAGI_AGENTE_CLAVE`.
+    /// `magi mcp` o `magi agente` sin `MAGI_AGENTE_CLAVE` ni un `agentes.clave`
+    /// seguro.
     SinClave,
-    /// La clave no es de ninguna ficha, o se rehízo.
+    /// La clave no es la vigente (se rehízo), también tras releer el fichero.
     ClaveNoValida,
-    /// La ficha está retirada.
-    AgenteRetirado,
-    /// Ningún permiso vigente (también si se retiró o caducó antes de aprobar).
+    /// Ningún modo vigente (también si se quitó o caducó antes de aprobar).
     SinPermiso,
     /// El host no existe, no es `ssh`, no está cubierto o lleva `sin-agentes`.
     HostNoDisponible,
-    /// La herramienta o la orden no caben en el nivel.
+    /// La herramienta o la orden no caben en el modo del host. Conserva el
+    /// nombre de la F18: es contrato.
     NivelInsuficiente,
-    /// Ruta sensible sin permiso de «sensibles».
+    /// Un sensible en un host en *mirar*.
     FicheroSensible,
     /// Ruta que ningún agente escribe.
     RutaProtegida,
@@ -143,7 +148,6 @@ impl CodigoError {
         match self {
             Self::SinClave => "sin_clave",
             Self::ClaveNoValida => "clave_no_valida",
-            Self::AgenteRetirado => "agente_retirado",
             Self::SinPermiso => "sin_permiso",
             Self::HostNoDisponible => "host_no_disponible",
             Self::NivelInsuficiente => "nivel_insuficiente",
@@ -171,11 +175,11 @@ impl CodigoError {
         }
     }
 
-    /// Todos los códigos, en el orden del informe (§5.2).
-    pub const TODOS: [CodigoError; 27] = [
+    /// Todos los códigos, en el orden del informe (§5.2): los 27 de la F18 sin
+    /// `agente_retirado` (Fase 18b).
+    pub const TODOS: [CodigoError; 26] = [
         Self::SinClave,
         Self::ClaveNoValida,
-        Self::AgenteRetirado,
         Self::SinPermiso,
         Self::HostNoDisponible,
         Self::NivelInsuficiente,
@@ -216,6 +220,12 @@ pub enum MensajePuertaCliente {
         version_app: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pid: Option<u32>,
+        /// El nombre que declara el agente (v2): `MAGI_AGENTE_NOMBRE`, el del
+        /// cliente MCP o `--nombre`. El servidor lo normaliza siempre; sin él,
+        /// `agente` (`cli` en la línea de órdenes). Sirve para leer, no da
+        /// permisos.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        nombre: Option<String>,
     },
     Hosts {
         id: u64,
@@ -307,6 +317,12 @@ pub enum MensajePuertaCliente {
         peticion: u64,
         #[serde(default)]
         contrasena: Option<Secreto>,
+        /// Sin contraseña porque el cliente no tiene ahora ninguna llamada en
+        /// vuelo (no porque no esté en el llavero): el servidor lo trata como
+        /// aplazado y vuelve a pedirla en la siguiente llamada, sin recordar el
+        /// fallo (D503). Opcional y aditivo (llegó en la v1).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        aplazar: bool,
     },
 }
 
@@ -319,7 +335,7 @@ pub enum MensajePuertaCliente {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "tipo")]
 pub enum MensajePuertaServidor {
-    /// Contrato estable.
+    /// Contrato estable. `agente` es el nombre declarado, normalizado (v2).
     Bienvenida {
         agente: String,
         version: u32,
@@ -386,6 +402,11 @@ pub enum MensajePuertaServidor {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         codigo_salida: Option<i32>,
     },
+    /// Acuse: la petición `id` quedó registrada con el número `peticion`. Llega
+    /// antes que su `Resultado` o `Pendiente`, para que el cliente pueda
+    /// cancelarla (`Cancelar`) aunque aún no haya respuesta (D503). Es aditivo
+    /// (llegó en la v1).
+    Aceptada { id: u64, peticion: u64 },
     /// La petición sigue esperando aprobación o corriendo; el agente sigue con
     /// `Esperar` (otros 50 s como mucho).
     Pendiente {
@@ -423,8 +444,8 @@ mod pruebas {
     }
 
     #[test]
-    fn la_version_de_la_puerta_es_la_uno() {
-        assert_eq!(VERSION_PUERTA, 1);
+    fn la_version_de_la_puerta_es_la_dos() {
+        assert_eq!(VERSION_PUERTA, 2);
         assert_eq!(TRAMO_ESPERA_SEG, 50);
     }
 
@@ -436,12 +457,14 @@ mod pruebas {
             cliente: ClientePuerta::Mcp,
             version_app: Some("1.7.0".into()),
             pid: Some(4242),
+            nombre: Some("claude-code".into()),
         };
         assert_eq!(
             crate::protocolo::codificar(&hola).unwrap(),
-            r#"{"tipo":"Hola","version":1,"clave":"magi_ag_ejemplo","cliente":"mcp","version_app":"1.7.0","pid":4242}"#
+            r#"{"tipo":"Hola","version":2,"clave":"magi_ag_ejemplo","cliente":"mcp","version_app":"1.7.0","pid":4242,"nombre":"claude-code"}"#
         );
-        // Sin los opcionales sigue valiendo, y los que no conoce se ignoran.
+        // Sin los opcionales sigue valiendo (también el Hola de la v1, que no
+        // trae el nombre), y los que no conoce se ignoran.
         let minimo: MensajePuertaCliente = crate::protocolo::decodificar(
             r#"{"tipo":"Hola","version":1,"clave":"k","cliente":"cli","futuro":1}"#,
         )
@@ -452,6 +475,7 @@ mod pruebas {
                 version: 1,
                 version_app: None,
                 pid: None,
+                nombre: None,
                 ..
             }
         ));
@@ -460,17 +484,19 @@ mod pruebas {
     #[test]
     fn la_clave_no_sale_en_el_depurado() {
         let hola = MensajePuertaCliente::Hola {
-            version: 1,
+            version: VERSION_PUERTA,
             clave: Secreto::nuevo("magi_ag_secreta"),
             cliente: ClientePuerta::Cli,
             version_app: None,
             pid: None,
+            nombre: None,
         };
         let depurado = format!("{hola:?}");
         assert!(!depurado.contains("magi_ag_secreta"), "{depurado}");
         let llavero = MensajePuertaCliente::Llavero {
             peticion: 7,
             contrasena: Some(Secreto::nuevo("hunter2")),
+            aplazar: false,
         };
         assert!(!format!("{llavero:?}").contains("hunter2"));
     }
@@ -484,7 +510,7 @@ mod pruebas {
         };
         assert_eq!(
             crate::protocolo::codificar(&bienvenida).unwrap(),
-            r#"{"tipo":"Bienvenida","agente":"claude","version":1,"version_app":"1.7.0"}"#
+            r#"{"tipo":"Bienvenida","agente":"claude","version":2,"version_app":"1.7.0"}"#
         );
         let rechazo = MensajePuertaServidor::Rechazo {
             codigo: CodigoError::ClaveNoValida,
@@ -502,11 +528,20 @@ mod pruebas {
         variables.insert("version".to_string(), "1.2.3".to_string());
         let mensajes = vec![
             MensajePuertaCliente::Hola {
-                version: 1,
+                version: VERSION_PUERTA,
                 clave: Secreto::nuevo("k"),
                 cliente: ClientePuerta::Mcp,
                 version_app: None,
                 pid: None,
+                nombre: None,
+            },
+            MensajePuertaCliente::Hola {
+                version: VERSION_PUERTA,
+                clave: Secreto::nuevo("k"),
+                cliente: ClientePuerta::Cli,
+                version_app: Some("1.7.0".into()),
+                pid: Some(4242),
+                nombre: Some("Claude Code".into()),
             },
             MensajePuertaCliente::Hosts { id: 1 },
             MensajePuertaCliente::EstadoHost {
@@ -583,10 +618,17 @@ mod pruebas {
             MensajePuertaCliente::Llavero {
                 peticion: 99,
                 contrasena: None,
+                aplazar: false,
+            },
+            MensajePuertaCliente::Llavero {
+                peticion: 99,
+                contrasena: None,
+                aplazar: true,
             },
             MensajePuertaCliente::Llavero {
                 peticion: 99,
                 contrasena: Some(Secreto::nuevo("p")),
+                aplazar: false,
             },
         ];
         for mensaje in &mensajes {
@@ -600,7 +642,7 @@ mod pruebas {
         let mensajes = vec![
             MensajePuertaServidor::Bienvenida {
                 agente: "claude".into(),
-                version: 1,
+                version: VERSION_PUERTA,
                 version_app: None,
             },
             MensajePuertaServidor::Rechazo {
@@ -655,6 +697,10 @@ mod pruebas {
                 peticion: 1 << 50,
                 estado: EstadoPeticion::Pendiente,
             },
+            MensajePuertaServidor::Aceptada {
+                id: 10,
+                peticion: 1 << 50,
+            },
             MensajePuertaServidor::PideLlavero {
                 peticion: 5,
                 host: "web-01".into(),
@@ -681,7 +727,6 @@ mod pruebas {
         let esperados = [
             "sin_clave",
             "clave_no_valida",
-            "agente_retirado",
             "sin_permiso",
             "host_no_disponible",
             "nivel_insuficiente",
@@ -708,6 +753,7 @@ mod pruebas {
             // PROPUESTA-F18-1
             "peticion_invalida",
         ];
+        assert_eq!(CodigoError::TODOS.len(), 26);
         assert_eq!(CodigoError::TODOS.len(), esperados.len());
         for (codigo, texto) in CodigoError::TODOS.iter().zip(esperados) {
             assert_eq!(codigo.como_texto(), texto);
@@ -722,6 +768,9 @@ mod pruebas {
     #[test]
     fn un_codigo_desconocido_no_se_acepta() {
         let r: Result<CodigoError, _> = serde_json::from_str("\"inventado\"");
+        assert!(r.is_err());
+        // El de la F18 que salió en la 18b tampoco.
+        let r: Result<CodigoError, _> = serde_json::from_str("\"agente_retirado\"");
         assert!(r.is_err());
     }
 

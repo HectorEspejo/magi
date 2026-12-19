@@ -1,0 +1,14 @@
+---
+source: tests/redimensionado/vistas_r.rs
+---
+ MAGI · SESIÓN ──────────────── web-01 ─
+▸┌ MODO PARA AGENTES · web-01 ────────┐
+▸│ PREPARADO · 1 host · 1 marcado     │─
+█│ ▸ [x] ✓ web-01                     │
+ │   sudo bloqueado (setpriv) · sudo  │
+ │   pide contraseña                  │
+ │                                    │
+ │ Ctrl+K abrir   espacio marcar      │
+ │ ⇥ campo   ↵ preparar   x quitar    │
+ │ esc cancelar                       │
+ └───────────────────────────── 18/18 ┘

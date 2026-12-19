@@ -10,7 +10,7 @@ expression: bloque
         "mcp"
       ],
       "env": {
-        "MAGI_AGENTE_CLAVE": "magi_ag_EjemploDeClaveDePruebas0123456789abcdefghij",
+        "MAGI_AGENTE_NOMBRE": "agente",
         "XDG_RUNTIME_DIR": "/run/user/1000"
       }
     }

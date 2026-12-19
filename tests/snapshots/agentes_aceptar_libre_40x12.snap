@@ -1,0 +1,15 @@
+---
+source: tests/redimensionado/vistas_r.rs
+---
+┌ MAGI · AGENTES ──────────────────────┐
+│┌ ACEPTAR LA VÍA LIBRE ──────────────┐│
+││ Host      app-01                   ││
+││ Vía libre etiqueta staging         ││
+││ Está suspendida («con aprobación») ││
+││ porque:                            ││
+││ ⚠ grupo docker: con vía libre      ││
+││                                    ││
+││ Ctrl+K aceptar   ↑↓ desplazar      ││
+││ esc cerrar                         ││
+└└──────────────────────────── ↑↓ 1/7 ┘┘
+ ⇥ bloque  m modo  ? más     LIBRE 240m

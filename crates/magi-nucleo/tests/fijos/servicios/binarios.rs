@@ -26,6 +26,33 @@
 //! son los mismos guiones y el mismo formato de estado. `tests/
 //! servicios_servidor.rs` conserva por ahora su copia incrustada (no se toca
 //! en la Fase 14); no se añade ningún juego nuevo.
+//!
+//! Las pruebas de los agentes (Fase 18) usan además tres guiones suyos, que se
+//! portan distinto que los de servicios y viven aquí, también una sola copia
+//! (T121): `falsos/sudo_agentes` ([`BinariosFalsos::instalar_sudo_de_agentes`]),
+//! `falsos/journalctl_agentes`
+//! ([`BinariosFalsos::instalar_journalctl_de_agentes`]) y `falsos/secret-tool`
+//! ([`BinariosFalsos::llavero`]). Cada guion explica en su cabecera los
+//! marcadores de estado que entiende.
+//!
+//! La vía libre (Fase 18b) suma sus dobles, también aquí y una sola copia
+//! ([`BinariosFalsos::instalar_dobles_de_la_via_libre`] y
+//! [`BinariosFalsos::instalar_sudo_malo`]): los envoltorios de `setpriv` y
+//! `python3` (`falsos/envoltorio_libre`: hacen `exec` del de verdad salvo con
+//! `<usuario>/setpriv_roto` o `<usuario>/python3_roto`), el `id` falso
+//! (`falsos/id_libre`: `<usuario>/id_root`, `id_grupos` e `id_cuelga`) y el
+//! `sudo` «malo» de `~/.local/bin` (`falsos/sudo_malo`, T166). Los dos `sudo`
+//! falsos entienden además `sudo_respeta_nnp` (opcional: fallan como el de
+//! verdad si corren con la bandera *no new privileges*) y un `sudo_modo` por host
+//! en `<usuario>/sudo_modo`. Cada host de prueba entra con su usuario
+//! (`MAGI_USUARIO`: `usuario1`, `usuario2`…), así que cada uno se porta distinto.
+//! Con `escenario`, el directorio de los falsos va también delante de
+//! `RUTA_SISTEMA` (`puerta_exec::fijar_ruta_sistema_de_pruebas`): ahí buscan
+//! `sudo`, `id`, `setpriv`, `python3` y `getent` las subórdenes de la vía
+//! libre, y nunca llegan al `sudo` de verdad. El `getent` falso
+//! (`falsos/getent`, entre los de [`BinariosFalsos::nuevos`]) da como hogar de
+//! passwd el HOME del host de prueba (o el de `passwd_hogar`): la foto nunca
+//! mira el hogar de verdad de quien corre las pruebas.
 
 #![allow(dead_code)]
 
@@ -44,29 +71,128 @@ impl BinariosFalsos {
     /// directorio de estado. El estado empieza vacío: ver [`Self::preparar_estado`]
     /// para los valores por defecto de las pruebas.
     pub fn nuevos() -> Self {
-        let temporal = tempfile::tempdir().expect("directorio de binarios falsos");
-        let estado = temporal.path().join("estado");
-        let bin = temporal.path().join("bin");
-        std::fs::create_dir_all(&estado).expect("directorio de estado");
-        std::fs::create_dir_all(&bin).expect("directorio de binarios");
-        let destino = estado.to_string_lossy().to_string();
-        let guiones: [(&str, &str); 6] = [
+        let binarios = Self::vacios();
+        let guiones: [(&str, &str); 7] = [
             ("systemctl", include_str!("falsos/systemctl")),
             ("journalctl", include_str!("falsos/journalctl")),
             ("docker", include_str!("falsos/motor")),
             ("podman", include_str!("falsos/motor")),
             ("sudo", include_str!("falsos/sudo")),
             ("nginx", include_str!("falsos/nginx")),
+            // La foto de la vía libre saca el hogar de passwd (Fase 18b): con
+            // este, el del host de prueba (su HOME), nunca el de verdad.
+            ("getent", include_str!("falsos/getent")),
         ];
         for (nombre, guion) in guiones {
-            let guion = guion.replace("@DIR@", &destino);
-            Self::instalar(&bin.join(nombre), guion.as_bytes());
+            binarios.instalar_guion(nombre, guion);
         }
+        binarios
+    }
+
+    /// Solo el `secret-tool` falso de los agentes (`falsos/secret-tool`), sin
+    /// los de servicios: lo que se pone en el `PATH` de `magi mcp` para que no
+    /// consulte nunca el llavero real. Su estado (`consultas`, `conteo`,
+    /// `entorno.<pid>`, `contrasena_<host>`, `espera`) cuelga de
+    /// [`Self::estado`].
+    pub fn llavero() -> Self {
+        let binarios = Self::vacios();
+        binarios.instalar_guion("secret-tool", include_str!("falsos/secret-tool"));
+        binarios
+    }
+
+    /// Cambia el `sudo` de servicios por el de las pruebas de los agentes
+    /// (`falsos/sudo_agentes`): credencial por proceso padre, `NOPASSWD`, cada
+    /// argumento apuntado y las esperas y fallos de `install`, `mv` y
+    /// `sha256sum`.
+    pub fn instalar_sudo_de_agentes(&self) {
+        self.instalar_guion("sudo", include_str!("falsos/sudo_agentes"));
+    }
+
+    /// Cambia el `journalctl` de servicios por el de las pruebas de los agentes
+    /// (`falsos/journalctl_agentes`): uno que cuelga, uno enorme, un texto fijo
+    /// o la salida de cada unidad.
+    pub fn instalar_journalctl_de_agentes(&self) {
+        self.instalar_guion("journalctl", include_str!("falsos/journalctl_agentes"));
+    }
+
+    /// Los dobles de la vía libre (Fase 18b) en `bin/` (ver la cabecera): el
+    /// `id` falso y los envoltorios de `setpriv` y `python3` que hay en las
+    /// carpetas del sistema (sin uno de verdad, no se instala su envoltorio y
+    /// el host de prueba no tiene ese bloqueo). Devuelve si se instalaron
+    /// `setpriv` y `python3`. Sin el `id` del sistema entra en pánico: sin él,
+    /// no hay host de prueba que preparar.
+    pub fn instalar_dobles_de_la_via_libre(&self) -> (bool, bool) {
+        let id = Self::del_sistema("id").expect("el id del sistema");
+        let guion = include_str!("falsos/id_libre").replace("@ID@", &id.to_string_lossy());
+        self.instalar_guion("id", &guion);
+        let mut hay = [false, false];
+        for (posicion, nombre) in ["setpriv", "python3"].into_iter().enumerate() {
+            if let Some(real) = Self::del_sistema(nombre) {
+                let guion = include_str!("falsos/envoltorio_libre")
+                    .replace("@NOMBRE@", nombre)
+                    .replace("@REAL@", &real.to_string_lossy());
+                self.instalar_guion(nombre, &guion);
+                hay[posicion] = true;
+            }
+        }
+        (hay[0], hay[1])
+    }
+
+    /// El `sudo` «malo» (`falsos/sudo_malo`, T166) en `carpeta`, que debe ir en
+    /// el `PATH` del usuario y nunca en `RUTA_SISTEMA`: apunta cada llamada en
+    /// `sudo_malo`, en el estado ([`Self::llamadas_del_sudo_malo`]).
+    pub fn instalar_sudo_malo(&self, carpeta: &Path) {
+        std::fs::create_dir_all(carpeta).expect("carpeta del sudo malo");
+        let guion =
+            include_str!("falsos/sudo_malo").replace("@DIR@", &self.estado.to_string_lossy());
+        Self::instalar(&carpeta.join("sudo"), guion.as_bytes());
+    }
+
+    /// Lo que apuntó el `sudo` malo (vacío si nadie lo llamó).
+    pub fn llamadas_del_sudo_malo(&self) -> String {
+        std::fs::read_to_string(self.estado.join("sudo_malo")).unwrap_or_default()
+    }
+
+    /// Una orden en las carpetas del sistema (las de `RUTA_SISTEMA`, nunca las
+    /// del usuario: el `python3` de mise o de pyenv no es el del sistema).
+    pub fn del_sistema(nombre: &str) -> Option<PathBuf> {
+        [
+            "/usr/local/sbin",
+            "/usr/local/bin",
+            "/usr/sbin",
+            "/usr/bin",
+            "/sbin",
+            "/bin",
+        ]
+        .iter()
+        .map(|carpeta| Path::new(carpeta).join(nombre))
+        .find(|ruta| {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::metadata(ruta)
+                .map(|datos| datos.is_file() && datos.permissions().mode() & 0o111 != 0)
+                .unwrap_or(false)
+        })
+    }
+
+    /// Los directorios `bin/` y `estado/`, vacíos.
+    fn vacios() -> Self {
+        let temporal = tempfile::tempdir().expect("directorio de binarios falsos");
+        let estado = temporal.path().join("estado");
+        let bin = temporal.path().join("bin");
+        std::fs::create_dir_all(&estado).expect("directorio de estado");
+        std::fs::create_dir_all(&bin).expect("directorio de binarios");
         Self {
             _temporal: temporal,
             estado,
             bin,
         }
+    }
+
+    /// Instala un guion en `bin/` con `@DIR@` sustituido por el directorio de
+    /// estado.
+    fn instalar_guion(&self, nombre: &str, guion: &str) {
+        let guion = guion.replace("@DIR@", &self.estado.to_string_lossy());
+        Self::instalar(&self.bin.join(nombre), guion.as_bytes());
     }
 
     fn instalar(destino: &Path, contenido: &[u8]) {
