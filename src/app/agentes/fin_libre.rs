@@ -537,6 +537,9 @@ pub struct ResumenPendiente {
     pub vista: VistaFin,
     /// La vista en la que no sale (además de la Sesión).
     pub fuera_de: Option<Vista>,
+    /// Los hosts del resumen que ya se vieron en el panel de agentes de la
+    /// pestaña (§6.5: «el panel del host lo enseña»), al cerrarlo.
+    pub vistos_en_panel: HashSet<i64>,
 }
 
 /// Lo que la ventana guarda de los resúmenes: los que esperan a salir y los ya
@@ -548,6 +551,14 @@ pub struct ResumenesLibres {
 }
 
 impl ResumenesLibres {
+    /// Al cerrar el panel de agentes de la pestaña: los resúmenes que esperan
+    /// apuntan que su parte de ese host ya se vio allí.
+    pub fn marcar_vistos_en_panel(&mut self, _host_id: i64) {
+        // CONTRATO-S3-P3: apuntar el host en `vistos_en_panel` de cada
+        // pendiente que lo lleva; la barra de la Sesión deja de decirlo y un
+        // pendiente con todos sus hosts vistos no vuelve a salir.
+    }
+
     /// ¿Se vio ya este resumen (mismo modo y misma hora de armado)? Si no, lo
     /// apunta.
     fn ya_visto(&mut self, modo_id: i64, generado_epoca: i64) -> bool {
@@ -625,6 +636,7 @@ impl App {
                 ResumenPendiente {
                     vista: VistaFin::nueva(resumen),
                     fuera_de: None,
+                    vistos_en_panel: HashSet::new(),
                 },
                 false,
             );
@@ -721,6 +733,7 @@ impl App {
                 ResumenPendiente {
                     vista,
                     fuera_de: None,
+                    vistos_en_panel: HashSet::new(),
                 },
                 true,
             );
@@ -795,6 +808,7 @@ impl App {
                         ResumenPendiente {
                             vista,
                             fuera_de: Some(Vista::Archivos),
+                            vistos_en_panel: HashSet::new(),
                         },
                         true,
                     );
@@ -1144,6 +1158,7 @@ mod pruebas {
                 ResumenPendiente {
                     vista: VistaFin::nueva(resumen(Vec::new(), n as i64)),
                     fuera_de: None,
+                    vistos_en_panel: HashSet::new(),
                 },
                 false,
             );

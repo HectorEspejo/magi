@@ -914,6 +914,7 @@ fn barra_prefijo(app: &App, ancho: u16) -> Line<'static> {
         ("/ buscar", 3),
         ("o enlaces", 3),
         ("E escribir en varios", 3),
+        // CONTRATO-S3-P3: ("k agentes", 2), el panel de agentes del host.
         ("l lista", 4),
         ("c conectar", 5),
         ("x cerrar", 4),

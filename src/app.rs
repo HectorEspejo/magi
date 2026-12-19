@@ -36,6 +36,7 @@ use ratatui::Terminal;
 
 pub mod agentes;
 pub mod agentes_aprobacion;
+pub mod agentes_panel;
 pub mod dialogo_magi;
 pub mod edicion;
 pub mod enlaces;
@@ -3016,6 +3017,9 @@ pub enum Dialogo {
     /// Diálogos de la vista Agentes (Fase 18b): dar un modo, configurar un
     /// agente y lo que vio el agente.
     Agentes(Box<agentes::DialogoAgentes>),
+    /// El panel de agentes de la pestaña (Fase 18b, §6.2): `prefijo k` en la
+    /// Sesión. Coge todas las teclas y el pegado antes que el remoto.
+    PanelAgentes(Box<agentes_panel::PanelAgentes>),
     /// Diálogos de las sesiones persistentes (Fase 16): nueva, ficha,
     /// renombrar, terminar, borrar y limpiar.
     Persistentes(DialogoPersistentes),
@@ -3234,6 +3238,7 @@ impl Dialogo {
             Dialogo::Persistentes(dialogo) => dialogo.pegar_texto(texto),
             Dialogo::Aprobacion(dialogo) => dialogo.pegar_texto(texto),
             Dialogo::Agentes(dialogo) => dialogo.pegar_texto(texto),
+            Dialogo::PanelAgentes(panel) => panel.pegar_texto(texto),
             Dialogo::Llavero(dialogo) => dialogo.pegar_texto(texto),
             Dialogo::ExportarRegistro { estado } => {
                 estado.campo.insertar_texto(texto);
@@ -3390,6 +3395,12 @@ pub enum AccionPaleta {
     ConfigurarAgente,
     /// Paleta: dar un modo para agentes (Fase 18b).
     DarModoAgentes,
+    /// Paleta: el panel de agentes del host de la pestaña (`prefijo k`, Fase
+    /// 18b, §6.2).
+    PanelAgentes,
+    /// Paleta: terminar la vía libre de ese modo (Fase 18b, §4.6), sin
+    /// confirmar: solo quita acceso.
+    TerminarViaLibre(i64),
     OlvidarContrasena(i64),
     /// Fase 12: olvidar la huella del certificado de un escritorio.
     OlvidarHuella(i64),
@@ -7770,6 +7781,10 @@ impl App {
             categoria: "agentes",
             accion: AccionPaleta::DarModoAgentes,
         });
+        // CONTRATO-S3-P3: «panel de agentes del host (^] k)» en la Sesión con
+        // una pestaña de terminal (`AccionPaleta::PanelAgentes`) y «terminar la
+        // vía libre · <destinos>» por cada modo libre vigente
+        // (`AccionPaleta::TerminarViaLibre`).
         entradas.push(EntradaPaleta {
             etiqueta: "ir a identidades".to_string(),
             categoria: "acción",
@@ -8016,6 +8031,15 @@ impl App {
                         if self.vista == Vista::Agentes {
                             self.abrir_dar_modo();
                         }
+                    }
+                    Some(AccionPaleta::PanelAgentes) => {
+                        self.paleta = None;
+                        self.abrir_panel_agentes();
+                    }
+                    Some(AccionPaleta::TerminarViaLibre(modo_id)) => {
+                        let modo_id = *modo_id;
+                        self.paleta = None;
+                        self.terminar_via_libre_de_modo(modo_id);
                     }
                     Some(AccionPaleta::OlvidarContrasena(id)) => {
                         let id = *id;
@@ -10286,6 +10310,7 @@ impl App {
         match dialogo {
             Dialogo::Aprobacion(dialogo) => self.tecla_dialogo_aprobacion(dialogo, tecla),
             Dialogo::Agentes(dialogo) => self.tecla_dialogo_agentes(*dialogo, tecla),
+            Dialogo::PanelAgentes(panel) => self.tecla_panel_agentes(panel, tecla),
             Dialogo::Persistentes(dialogo) => self.tecla_dialogo_persistentes(dialogo, tecla),
             Dialogo::Llavero(dialogo) => self.tecla_dialogo_llavero(dialogo, tecla),
             Dialogo::TeclasTermux(dialogo) => self.tecla_dialogo_de_teclas(dialogo, tecla),

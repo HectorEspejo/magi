@@ -95,7 +95,9 @@ fn texto_para_campo(texto: &str) -> String {
 pub fn pegar_en_dialogo(dialogo: &mut Dialogo, texto: &mut String) -> bool {
     let es_frase = matches!(dialogo, Dialogo::Llavero(llavero) if llavero.modo.es_secreto())
         // La contraseña de sudo de una aprobación de agente (Fase 18).
-        || matches!(dialogo, Dialogo::Aprobacion(aprobacion) if aprobacion.pega_secreto());
+        || matches!(dialogo, Dialogo::Aprobacion(aprobacion) if aprobacion.pega_secreto())
+        // La de la petición elegida del panel de agentes (Fase 18b).
+        || matches!(dialogo, Dialogo::PanelAgentes(panel) if panel.pega_secreto());
     // Siempre se borra el saneado; solo el original si es una frase (el
     // resto de los pegados no son secretos).
     let saneado = Zeroizing::new(texto_para_campo(texto));
@@ -1324,6 +1326,9 @@ impl App {
                 self.dejar_vista_sesion();
                 self.abrir_agentes();
             }
+            // El panel de agentes del host (Fase 18b, §6.2): encima del
+            // terminal y solo con esta tecla (T164).
+            KeyCode::Char('k') => self.abrir_panel_agentes(),
             KeyCode::Char('c') => self.abrir_paleta_conectar(),
             KeyCode::Char('x') => self.preguntar_cerrar_panel(),
             KeyCode::Char('r') => {
@@ -1889,6 +1894,10 @@ impl App {
         if self.vista != Vista::Sesion {
             return;
         }
+        // CONTRATO-S3-P1: con un diálogo (el panel de agentes incluido), la
+        // paleta, la ayuda, una deliberación o un diálogo de Servicios
+        // abiertos, el ratón no llega al remoto ni cambia el foco (fallo de
+        // antes, ligado a T164).
         if self.historial.is_some() {
             self.raton_historial(&evento);
             return;

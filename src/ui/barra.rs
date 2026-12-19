@@ -251,6 +251,8 @@ fn lista_corta(nombres: &[String]) -> String {
 /// La tecla que lleva a la vista Agentes desde donde se está: `F11` o, en la
 /// Sesión (donde `F11` va al remoto), `prefijo a`.
 fn tecla_de_agentes(app: &App) -> String {
+    // CONTRATO-S3-P3: «^] k» para el host de un panel visible (resumen FIN,
+    // vía suspendida y fin de la vía libre), «^] a» para los demás (D-54).
     if app.vista == Vista::Sesion {
         format!("{} a", prefijo_corto(&app.config.prefijo_escape))
     } else {
@@ -640,6 +642,9 @@ fn linea_atajos(app: &App, ancho: u16, disp: &Disposicion) -> Line<'static> {
 /// (T140). Sale de la última lista del servidor, así que se quita solo cuando
 /// ya no hay nada que aprobar.
 fn aviso_peticiones_agentes(app: &App) -> Option<Vec<String>> {
+    // CONTRATO-S3-P3: en la Sesión, «⚠ claude pide sudo en web-01 · ^] k» con
+    // `App::peticion_de_la_pestana` y `clase_de_peticion` (también «(otro
+    // panel)»), y «^] a» en vez de F11 para los demás hosts.
     let pendientes = app.agentes.pendientes();
     let primera = pendientes.first()?;
     let cuantas = pendientes.len();

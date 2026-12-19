@@ -55,7 +55,7 @@ use crate::ui::disposicion::{Disposicion, Lista};
 use crate::ui::Vista;
 
 pub use dialogos::{
-    AccionAceptar, AccionConfigurar, AccionModo, DialogoAgentes, FormularioConfigurar,
+    AccionAceptar, AccionConfigurar, AccionModo, DestinoFijo, DialogoAgentes, FormularioConfigurar,
     FormularioModo, Preparacion, Suspendido, VistaAceptar, VistaSalida,
 };
 
@@ -2855,6 +2855,7 @@ impl App {
                 AccionModo::Dar => self.dar_modo_desde(formulario),
                 AccionModo::Preparar => self.preparar_libre_desde(formulario),
                 AccionModo::Abrir => self.abrir_libre_desde(formulario),
+                AccionModo::QuitarPropio => self.quitar_modo_propio_desde(formulario),
             },
             DialogoAgentes::Aceptar(mut vista) => {
                 let antes = vista.elegido;

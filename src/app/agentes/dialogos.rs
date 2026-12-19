@@ -118,6 +118,26 @@ pub enum AccionModo {
     /// `Ctrl+K` con la vía libre: abrirla con lo preparado (§7.4). `↵` nunca
     /// la abre.
     Abrir,
+    /// `x` con el destino fijo del panel de la pestaña (Fase 18b, §6.2): quitar
+    /// los modos propios del host, sin confirmar (solo quita acceso).
+    QuitarPropio,
+}
+
+/// El destino fijo de MODO PARA AGENTES abierto con `m` desde el panel de
+/// agentes de la pestaña (§6.2): ese host y nada más. `m` cambia el modo del
+/// host (da el nuevo y quita los suyos); lo que le llega por otros destinos se
+/// dice y se cambia en la vista Agentes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DestinoFijo {
+    pub host_id: i64,
+    /// El nombre del host al abrir.
+    pub host: String,
+    /// Los modos vigentes cuyo único destino es este host: se quitan al dar el
+    /// nuevo (o con `x`).
+    pub propios: Vec<i64>,
+    /// Los demás destinos que lo cubren («grupo produccion», «etiqueta web»,
+    /// «todos» o un modo de varios destinos), ya en texto.
+    pub tambien: Vec<String>,
 }
 
 // ------------------------------------------------------- lo preparado
@@ -522,6 +542,9 @@ pub struct FormularioModo {
     pub preparacion: Preparacion,
     /// La fila resaltada de PREPARADO.
     pub cursor_preparado: usize,
+    /// El destino fijo, si se abrió con `m` desde el panel de la pestaña: los
+    /// destinos no se eligen (es ese host) y `x` quita los modos propios.
+    pub fijo: Option<DestinoFijo>,
 }
 
 impl FormularioModo {
@@ -573,7 +596,35 @@ impl FormularioModo {
                 .collect(),
             preparacion: Preparacion::Nada,
             cursor_preparado: 0,
+            fijo: None,
         }
+    }
+
+    /// El diálogo con el destino fijo de un host (`m` en el panel de la
+    /// pestaña): ese host marcado, sin buscador ni más destinos, y el foco en el
+    /// modo.
+    #[must_use]
+    pub fn para_host(
+        inventario: &[Host],
+        grupos: &[Grupo],
+        etiquetas: &[String],
+        horas_por_defecto: u32,
+        libre_por_defecto_min: u32,
+        fijo: DestinoFijo,
+    ) -> Self {
+        // CONTRATO-S3-P1: marcar solo `DestinoModo::Host(fijo.host_id)`,
+        // quitar de las opciones lo demás, foco en `Modo`, y que `manejar`
+        // devuelva `QuitarPropio` con `x` (si hay propios) y no deje tocar los
+        // destinos. P2 pinta el destino fijo y «también lo cubre…».
+        let mut formulario = Self::nuevo(
+            inventario,
+            grupos,
+            etiquetas,
+            horas_por_defecto,
+            libre_por_defecto_min,
+        );
+        formulario.fijo = Some(fijo);
+        formulario
     }
 
     /// Los hosts a los que llegan estos destinos (la misma evaluación que el

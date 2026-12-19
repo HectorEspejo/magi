@@ -179,6 +179,8 @@ fn campo(
 // ------------------------------------------------------ MODO PARA AGENTES
 
 fn hoja_modo(formulario: &FormularioModo, estrecho: bool, ancho_texto: usize, tema: &Tema) -> Hoja {
+    // CONTRATO-S3-P2: con `formulario.fijo`, «Destino  web-01 (este host)» en
+    // lugar del buscador y la lista, «también lo cubre …» y «x quitar el suyo».
     let activo = |campo: CampoModo| formulario.foco == campo;
     let mut cuerpo: Vec<Line<'static>> = Vec::new();
     let mut linea_con_foco = 0;

@@ -210,6 +210,8 @@ fn linea_de(
 /// `ancho_texto`, con el nombre en su columna; si no, seguido («web-01 · 14
 /// órdenes · …»), para que la hoja lo parta entre palabras y no deje el nombre
 /// solo en su renglón (parte antes por los espacios dobles).
+// CONTRATO-S3-P2: `linea_de_host` y `linea_de_detalle` pasan a `pub(crate)` para
+// pintar el FIN del host en el panel de agentes de la pestaña.
 fn linea_de_host(
     vista: &VistaFin,
     host: &ResumenHostLibre,

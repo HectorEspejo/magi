@@ -198,6 +198,7 @@ fn atajos_de(app: &App) -> (&'static str, Vec<(&'static str, &'static str)>) {
                         "^] a",
                         "agentes de IA: peticiones, modos y actividad (F11 en otras vistas)",
                     ),
+                    // CONTRATO-S3-P3: «^] k», el panel de agentes del host.
                     ("^] c", "nueva sesión (paleta de hosts)"),
                     ("^] x", "cerrar la pestaña (confirma)"),
                     ("^] r", "reconectar la pestaña caída (una soltada pregunta antes)"),

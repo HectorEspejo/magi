@@ -104,6 +104,25 @@ pub fn dibujar(
     pintar(marco, area, tema, plano, disp);
 }
 
+/// Pinta la petición de un diálogo de aprobación **dentro** de un área ya
+/// enmarcada (la del panel de agentes de la pestaña), sin su marco ni sus
+/// teclas: la cabecera, la región (orden, diff, ruta o comando, con el aviso del
+/// arranque al final), la contraseña de sudo, las dos opciones de la vía libre
+/// y, si está obsoleta, «YA NO PENDIENTE» o «EL ARRANQUE CAMBIÓ» en rojo. La
+/// región se registra como `Lista::Modal`, igual que en el diálogo: `Ctrl+K`
+/// solo aprueba lo pintado entero.
+pub fn dibujar_incrustado(
+    _marco: &mut Frame,
+    _area: Rect,
+    _app: &App,
+    _dialogo: &DialogoAprobacion,
+    _disp: &mut Disposicion,
+) {
+    // CONTRATO-S3-P2: separar de `pintar` el reparto del alto y la región
+    // (sin `centrar` ni el `Block`) y usarlo aquí y en `dibujar`, sin cambiar
+    // ninguna instantánea del diálogo.
+}
+
 // ------------------------------------------------------------------ saneado
 
 /// Un texto que llega del agente o del host, listo para pintar: los caracteres

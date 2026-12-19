@@ -266,6 +266,13 @@ pub const ESTRECHO_AGENTES: u16 = 80;
 /// ayuda se acortan.
 pub const MINIMO_DIALOGO_AGENTES: Tamano = Tamano::new(40, 12);
 pub const ESTRECHO_DIALOGO_AGENTES: u16 = 60;
+/// Panel de agentes de la pestaña (Fase 18b, §6.2, `prefijo k`): con este
+/// tamaño se ven la cabecera, la petición elegida (su región mínima, la
+/// contraseña y las dos opciones de sudo) y las teclas; por debajo de
+/// `ESTRECHO_PANEL_AGENTES` columnas se ve un bloque cada vez (el de la fila
+/// del cursor).
+pub const MINIMO_PANEL_AGENTES: Tamano = Tamano::new(40, 12);
+pub const ESTRECHO_PANEL_AGENTES: u16 = 60;
 
 /// Mínimo que declara el diálogo abierto, si es de los que lo declaran.
 pub fn minimo_dialogo(dialogo: &crate::app::Dialogo) -> Option<Minimo> {
@@ -273,6 +280,7 @@ pub fn minimo_dialogo(dialogo: &crate::app::Dialogo) -> Option<Minimo> {
     match dialogo {
         Dialogo::Aprobacion(dialogo) => Some(crate::ui::agentes_aprobacion::minimo(dialogo)),
         Dialogo::Agentes(dialogo) => Some(crate::ui::agentes::minimo(dialogo)),
+        Dialogo::PanelAgentes(panel) => Some(crate::ui::agentes_panel::minimo(panel)),
         Dialogo::Persistentes(dialogo) => Some(crate::ui::persistentes::minimo(dialogo)),
         Dialogo::Llavero(dialogo) => Some(crate::ui::llavero::minimo(dialogo)),
         Dialogo::TeclasTermux(dialogo) => Some(crate::ui::termux_teclas::minimo(dialogo)),
@@ -686,6 +694,10 @@ pub enum Lista {
     AgentesConectados,
     /// Actividad en vivo de la vista Agentes.
     AgentesActividad,
+    /// Filas del panel de agentes de la pestaña (Fase 18b): peticiones, FIN y
+    /// ÚLTIMO. La región de la petición elegida va en `Modal`, como en el
+    /// diálogo de aprobación.
+    PanelAgentes,
 }
 
 /// Lo que se ve de una lista en el último pintado.
