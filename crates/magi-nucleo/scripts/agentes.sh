@@ -2702,9 +2702,12 @@ FIN_LISTA
         set -- $fs_rutas
         set +f
         unset IFS
+        # Los patrones con su «(» delante: dentro de «$( )», el bash 3.2 de
+        # macOS toma el «)» de un patrón por el cierre de la sustitución y no
+        # entiende el script entero.
         case "$STAT" in
-            gnu) sudo_orden "$PLAZO_COMPROBACION" stat -c '%f %s %Y %n' -- "$@" ;;
-            *) sudo_orden "$PLAZO_COMPROBACION" stat -f '%p %z %m %N' -- "$@" ;;
+            (gnu) sudo_orden "$PLAZO_COMPROBACION" stat -c '%f %s %Y %n' -- "$@" ;;
+            (*) sudo_orden "$PLAZO_COMPROBACION" stat -f '%p %z %m %N' -- "$@" ;;
         esac 2>"$TMPF/se" </dev/null
     )
     fs_vistas=$NL
@@ -2758,9 +2761,10 @@ FIN_RUTAS
             set -- $fs_sha
             set +f
             unset IFS
+            # «(patrón)»: ver el «stat» de arriba (bash 3.2).
             case "$CALC" in
-                sha256sum) sudo_orden "$PLAZO_LOTE_SHA" sha256sum -- "$@" ;;
-                *) sudo_orden "$PLAZO_LOTE_SHA" shasum -a 256 -- "$@" ;;
+                (sha256sum) sudo_orden "$PLAZO_LOTE_SHA" sha256sum -- "$@" ;;
+                (*) sudo_orden "$PLAZO_LOTE_SHA" shasum -a 256 -- "$@" ;;
             esac 2>/dev/null </dev/null
         )
         while IFS= read -r fs_linea; do
