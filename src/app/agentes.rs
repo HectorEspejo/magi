@@ -1555,9 +1555,11 @@ impl App {
     /// el almacén lo rechaza (un host que no es `ssh`, `sin-agentes`, «todos»
     /// con la vía libre...), enseña su error en el diálogo.
     ///
-    /// CONTRATO-S2-LIBRE: con *libre*, `↵` dará paso a la preparación
-    /// (`PrepararLibre`) y la vía libre se abrirá con `Ctrl+K`. Hasta el Sprint
-    /// 2 se da sin preparar, y el servidor la trata como *con aprobación*.
+    /// CONTRATO-S2-T4: con *libre*, `↵` dará paso a la preparación
+    /// (`PrepararLibre`, con el bloque PREPARADO y sus casillas) y la vía libre
+    /// se abrirá con `Ctrl+K` (y `AceptarLibre` para los rojos marcados, justo
+    /// detrás de `ModosCambiados`). Hasta entonces se da sin preparar, y el
+    /// servidor la trata como *con aprobación*.
     fn dar_modo_desde(&mut self, mut formulario: Box<FormularioModo>) {
         let destinos = formulario.marcados();
         if destinos.is_empty() {

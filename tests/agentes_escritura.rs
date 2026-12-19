@@ -51,7 +51,7 @@ use magi::deliberacion::{
 };
 use magi::protocolo::{DeliberacionLanzada, MensajeCliente, MensajeServidor, Secreto};
 use magi::servidor::puerta::{self, GanchoPruebas};
-use magi::servidor::puerta_exec::{ARRANQUE_CON_ENTRADA, SCRIPT_AGENTES};
+use magi::servidor::puerta_exec::{script_agentes_con_ruta_sistema, ARRANQUE_CON_ENTRADA};
 
 use binarios::BinariosFalsos;
 use comun::agentes::{dar_modo, sembrar_clave};
@@ -3103,6 +3103,9 @@ struct ScriptEnMarcha {
     /// Lo leído de la salida estándar, sin la marca del principio.
     leido: Vec<u8>,
     marca_vista: bool,
+    /// El `PATH` del hijo, que es también su `RUTA_SISTEMA` (T166): las
+    /// subórdenes con sudo nunca llegan al `sudo` real.
+    path: String,
 }
 
 impl ScriptEnMarcha {
@@ -3147,6 +3150,7 @@ impl ScriptEnMarcha {
             errores: Some(errores),
             leido: Vec::new(),
             marca_vista: false,
+            path: path.to_string(),
         }
     }
 
@@ -3154,7 +3158,10 @@ impl ScriptEnMarcha {
     fn enviar_script(&mut self) {
         let mut tuberia = self.entrada.take().expect("entrada del script");
         // El script acaba en su marca y en un solo salto de línea.
-        let script = format!("{}\n", SCRIPT_AGENTES.trim_end_matches('\n'));
+        let script = format!(
+            "{}\n",
+            script_agentes_con_ruta_sistema(&self.path).trim_end_matches('\n')
+        );
         self.escritor = Some(std::thread::spawn(move || {
             let _ = tuberia.write_all(script.as_bytes());
             tuberia

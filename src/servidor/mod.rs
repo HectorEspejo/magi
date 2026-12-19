@@ -220,6 +220,11 @@ pub struct EstadoServidor {
     /// la vía libre, que los rearma con cada `ModosCambiados`. La evaluación de
     /// cada petición no la usa: lee las tablas en el momento.
     pub modos_agentes: puerta::InstantaneaModos,
+    /// Las vías libres de los agentes (Fase 18b): por modo y por host, con su
+    /// preparación, su permiso de sudo, sus fotos y los resúmenes que esperan a
+    /// una ventana. Solo memoria (más el fichero de estado de cada host con
+    /// foto, que escribe `puerta_libre`).
+    pub libres_agentes: puerta_libre::Libres,
 }
 
 impl EstadoServidor {
@@ -319,6 +324,9 @@ impl EstadoServidor {
             .cuenta()
             .saturating_add(retenidas)
             .max(u32::try_from(en_transito).unwrap_or(u32::MAX))
+            // Y las vías libres con actividad o cerrándose (Fase 18b): un
+            // servidor con una no se sustituye sin preguntar (T67).
+            .saturating_add(self.libres_agentes.con_actividad())
     }
 
     /// ¿Tiene la puerta de agentes algo que el apagado por inactividad no debe
@@ -484,6 +492,7 @@ pub async fn arrancar_con(
         puerta_fallos: HashMap::new(),
         peticiones_agentes: puerta_peticiones::Peticiones::default(),
         modos_agentes: puerta::InstantaneaModos::default(),
+        libres_agentes: puerta_libre::Libres::default(),
     }));
 
     // La puerta para agentes (Fase 18): su socket propio, después del de
@@ -525,6 +534,9 @@ pub async fn arrancar_con(
     // La puerta (Fase 18b): `AgentesConectados` agrupado y la relectura de los
     // modos cada 30 s.
     tokio::spawn(puerta::revisar(estado.clone()));
+    // La vía libre (Fase 18b): la recuperación de los ficheros de estado, los
+    // temporizadores, la conciliación y la difusión de `LibreAgentes`.
+    tokio::spawn(puerta_libre::revisar(estado.clone()));
     if termux.is_some() {
         tokio::spawn(android::reconciliar(estado.clone()));
         // Los avisos de Android de las peticiones de agente (Fase 18).
@@ -792,7 +804,10 @@ async fn revisar_inactividad(estado: Arc<tokio::sync::Mutex<EstadoServidor>>) {
                 || estado_bloqueado.peticiones_agentes.hay_vivas()
                 // Tampoco una llamada de la puerta en vuelo ni un resultado que
                 // un agente conectado aún puede pedir con `Esperar`.
-                || estado_bloqueado.puerta_ocupada();
+                || estado_bloqueado.puerta_ocupada()
+                // Ni una vía libre con actividad o cerrándose (Fase 18b): su
+                // foto de después y su resumen.
+                || estado_bloqueado.libres_agentes.mantiene_vivo();
             if !ocupado {
                 match estado_bloqueado.vacio_desde {
                     None => {
@@ -916,8 +931,10 @@ async fn apagar_limpio(estado: &Arc<tokio::sync::Mutex<EstadoServidor>>) {
     escritura_varios::apagar(estado).await;
     tuneles_temporales::apagar(estado).await;
     // Las peticiones de agentes que quedan (pendientes y en curso) se cancelan
-    // y se anotan antes de soltar la red.
+    // y se anotan antes de soltar la red. Después, la vía libre: suelta las
+    // contraseñas y vuelca sus ficheros (no cierra las vías vigentes, §7.12).
     puerta_peticiones::apagar(&mut *estado.lock().await);
+    puerta_libre::apagar(&mut *estado.lock().await);
     let tuneles = tuneles::retirar_todos(estado, "el servidor se apaga").await;
     let (rutas, recursos_escritorios) = {
         let mut estado_bloqueado = estado.lock().await;
@@ -1036,10 +1053,14 @@ async fn tarea_conexion(stream: UnixStream, estado: Arc<tokio::sync::Mutex<Estad
         Ok(Some(Ok(linea))) => decodificar::<MensajeCliente>(&linea),
         _ => return,
     };
-    let pid_cliente = match saludo {
-        // CONTRATO-S2-LIBRE: `interactiva` (v12) decide a quién se entrega un
-        // resumen de la vía libre guardado.
-        Ok(MensajeCliente::Hola { version, pid, .. }) if version == VERSION_PROTOCOLO => pid,
+    // `interactiva` (v12) decide a quién se entrega un resumen de la vía libre
+    // guardado: solo a una ventana de la TUI.
+    let (pid_cliente, interactiva) = match saludo {
+        Ok(MensajeCliente::Hola {
+            version,
+            pid,
+            interactiva,
+        }) if version == VERSION_PROTOCOLO => (pid, interactiva),
         Ok(MensajeCliente::Hola { version, .. }) => {
             info!("un cliente v{version} no coopera con este servidor v{VERSION_PROTOCOLO}");
             // El cliente recibe la versión del servidor (protocolo y app): es
@@ -1095,6 +1116,7 @@ async fn tarea_conexion(stream: UnixStream, estado: Arc<tokio::sync::Mutex<Estad
                 cliente_id,
                 VERSION_PROTOCOLO,
                 pid_cliente,
+                interactiva,
                 tx_escritura.clone(),
                 pendientes,
             ),
@@ -1184,6 +1206,17 @@ fn enviar_bienvenida(estado_bloqueado: &mut EstadoServidor, cliente_id: u32) {
     // cliente: poda lo que pasó su hora.
     let actividad_agentes = estado_bloqueado.peticiones_agentes.lista_actividad();
     let conectados = puerta::conectados(estado_bloqueado);
+    // Las vías libres (Fase 18b) y, solo para una ventana de la TUI, los
+    // resúmenes guardados, que se le entregan a ella (dejan de estar
+    // pendientes). Se toman antes que al cliente: los resúmenes se sacan de la
+    // memoria del servidor.
+    let interactiva = estado_bloqueado
+        .clientes
+        .get(&cliente_id)
+        .is_some_and(|cliente| cliente.interactiva);
+    let (libres, resumenes) = estado_bloqueado
+        .libres_agentes
+        .para_ventana_nueva(interactiva);
     let Some(cliente) = estado_bloqueado.clientes.get(&cliente_id) else {
         return;
     };
@@ -1202,15 +1235,26 @@ fn enviar_bienvenida(estado_bloqueado: &mut EstadoServidor, cliente_id: u32) {
         peticiones_agente: estado_bloqueado.peticiones_agentes.lista(),
     };
     difusion::enviar(cliente, mensaje);
-    // Las conexiones de la puerta (v12) van siempre detrás de la Bienvenida,
-    // aunque no haya ninguna, en este mismo bloqueo: quien las espera (la vista
-    // Agentes, `magi agentes`) sabe que llegan y no tiene que adivinar cuándo.
-    // CONTRATO-S2-LIBRE: después, `LibreAgentes` y los resúmenes de la vía
-    // libre guardados (solo a una ventana interactiva).
+    // Las vías libres (v12), si hay alguna, van ANTES que los conectados y a
+    // toda ventana, también a las órdenes de línea de órdenes: `magi agentes`
+    // deja de leer al llegar `AgentesConectados`, así que lo que llegue antes es
+    // lo que sabe (sin `LibreAgentes` antes, no hay ninguna).
+    if let Some(lista) = libres {
+        difusion::enviar(cliente, MensajeServidor::LibreAgentes { lista });
+    }
+    // Las conexiones de la puerta (v12) van siempre detrás de la Bienvenida
+    // (y de las vías libres), aunque no haya ninguna, en este mismo bloqueo:
+    // quien las espera (la vista Agentes, `magi agentes`) sabe que llegan y no
+    // tiene que adivinar cuándo.
     difusion::enviar(
         cliente,
         MensajeServidor::AgentesConectados { lista: conectados },
     );
+    // Los resúmenes de la vía libre guardados, detrás (solo a una ventana de la
+    // TUI: `para_ventana_nueva` no los da a las demás).
+    for resumen in resumenes {
+        difusion::enviar(cliente, MensajeServidor::ResumenLibre(resumen));
+    }
     // La actividad de los agentes va detrás de la Bienvenida, en el mismo
     // bloqueo, cuando hay alguna (otra difusión completa, T27).
     if !actividad_agentes.is_empty() {
@@ -1910,11 +1954,13 @@ async fn manejar_mensaje(
             }
         }
         MensajeCliente::CortarAgentes { peticion_id } => {
-            // CONTRATO-S2-LIBRE: también corta las vías libres
-            // (`puerta_libre::cortar`) y las cuenta en `libres`.
-            let (pendientes, en_curso) = {
+            // Lo pendiente y lo que corre, y las vías libres (Fase 18b), en el
+            // mismo bloqueo: lo que corre por la vía libre se corta al momento.
+            let (pendientes, en_curso, libres) = {
                 let mut estado_bloqueado = estado.lock().await;
-                puerta_peticiones::cortar(&mut estado_bloqueado)
+                let (pendientes, en_curso) = puerta_peticiones::cortar(&mut estado_bloqueado);
+                let libres = puerta_libre::cortar(&mut estado_bloqueado);
+                (pendientes, en_curso, libres)
             };
             // Las filas de lo cortado ya están encoladas: con la barrera, quien
             // lea REGISTRO al recibir la respuesta las encuentra.
@@ -1927,7 +1973,7 @@ async fn manejar_mensaje(
                         peticion_id,
                         pendientes,
                         en_curso,
-                        libres: 0,
+                        libres,
                     },
                 );
             }
@@ -1987,22 +2033,39 @@ async fn manejar_mensaje(
                 puerta::modos_cambiados(&estado_tarea).await;
             });
         }
-        // La vía libre (v12) llega con el Sprint 2 de la 18b: mientras tanto,
-        // `Error` con su `peticion_id` (CONTRATO-S2-LIBRE).
-        MensajeCliente::PrepararLibre { peticion_id, .. }
-        | MensajeCliente::AceptarLibre { peticion_id, .. }
-        | MensajeCliente::ReintentarComprobacion { peticion_id, .. }
-        | MensajeCliente::OlvidarSudoLibre { peticion_id, .. } => {
-            let estado_bloqueado = estado.lock().await;
-            if let Some(cliente) = estado_bloqueado.clientes.get(&cliente_id) {
-                difusion::enviar(
-                    cliente,
-                    MensajeServidor::Error {
-                        mensaje: puerta_libre::AUN_NO.to_string(),
-                        peticion_id: Some(peticion_id),
-                    },
-                );
-            }
+        // La vía libre (v12). Preparar y reintentar tocan los hosts (10 s y
+        // 15 s por host): van en su propia tarea, para no parar los mensajes de
+        // esta ventana. Aceptar y olvidar el sudo son de memoria y se atienden
+        // en orden (aceptar va justo detrás del `ModosCambiados` que abre la vía
+        // libre: `puerta_libre::aceptar` espera a su relectura).
+        MensajeCliente::PrepararLibre { peticion_id, hosts } => {
+            let estado_tarea = estado.clone();
+            tokio::spawn(async move {
+                puerta_libre::preparar_libre(&estado_tarea, cliente_id, peticion_id, hosts).await;
+            });
+        }
+        MensajeCliente::AceptarLibre {
+            peticion_id,
+            host_id,
+        } => {
+            puerta_libre::aceptar(estado, cliente_id, peticion_id, host_id).await;
+        }
+        MensajeCliente::ReintentarComprobacion {
+            peticion_id,
+            modo_id,
+            host_id,
+        } => {
+            let estado_tarea = estado.clone();
+            tokio::spawn(async move {
+                puerta_libre::reintentar(&estado_tarea, cliente_id, peticion_id, modo_id, host_id)
+                    .await;
+            });
+        }
+        MensajeCliente::OlvidarSudoLibre {
+            peticion_id,
+            host_id,
+        } => {
+            puerta_libre::olvidar_sudo(estado, cliente_id, peticion_id, host_id).await;
         }
         // El saludo ya se consumió en `tarea_conexion`.
         MensajeCliente::Hola { .. } => {

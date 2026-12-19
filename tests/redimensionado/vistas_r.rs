@@ -69,7 +69,8 @@ struct Ids {
 /// Los hosts y el grupo de ejemplo y, con `con_agentes`, la clave (su fila y
 /// su fichero) y cuatro modos: *con aprobación* en web-01, *mirar* en el
 /// grupo, la vía libre en la etiqueta `staging` (sin preparar todavía:
-/// CONTRATO-S2-LIBRE) y uno caducado en «todos».
+/// CONTRATO-S2-T8, con su estado de `LibreAgentes` y la barra) y uno caducado
+/// en «todos».
 fn sembrar(rutas: &Rutas, con_agentes: bool) -> Ids {
     let almacen = magi::almacen::abrir(&rutas.base_datos()).expect("almacén de la semilla");
     let conexion = almacen.conexion();

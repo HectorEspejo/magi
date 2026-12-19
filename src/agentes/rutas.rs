@@ -21,8 +21,8 @@
 //! - **Sensibles** (lo que se puede hacer con ellos lo decide el modo del host,
 //!   `modos::sensibles_permitidos`: en *mirar* no se leen ni se escriben; en
 //!   *con aprobación*, solo lo que aprueba la persona con `Ctrl+K`; con vía
-//!   libre, sin preguntar. CONTRATO-S2-LIBRE: hasta que llegue la vía libre, un
-//!   modo *libre* cuenta como *con aprobación*):
+//!   libre, sin preguntar. CONTRATO-S2-T6: hasta que la vía libre se enganche
+//!   a la evaluación, un modo *libre* cuenta como *con aprobación*):
 //!   - los patrones de `[archivos] avisar` aplicados al nombre del fichero (por
 //!     defecto `.env*`, `*.pem`, `*.key` e `id_*`);
 //!   - `/etc/shadow` y `/etc/gshadow`, y todo nombre de `/etc` que empiece por

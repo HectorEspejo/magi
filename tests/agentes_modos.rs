@@ -708,8 +708,9 @@ async fn quitar_o_caducar_el_modo_da_sin_permiso_en_la_peticion_siguiente() {
 
 #[tokio::test]
 async fn un_modo_libre_cuenta_como_con_aprobacion_en_el_sprint_1() {
-    // CONTRATO-S2-LIBRE: hasta que llegue la vía libre, un modo libre escrito a
-    // mano cuenta como *con aprobación*: nada corre sin Ctrl+K.
+    // LEGADO-S2: hasta que la vía libre se enganche a la evaluación (T6), un
+    // modo libre escrito a mano cuenta como *con aprobación*: nada corre sin
+    // Ctrl+K. T6 retira esta prueba (la vía libre la prueba `agentes_libre`).
     let escenario = montar(1).await;
     let rutas = escenario.rutas().clone();
     let clave = sembrar_clave(&rutas);
@@ -1528,8 +1529,9 @@ async fn cortar_no_cuenta_vias_libres_y_la_via_libre_contesta_error_en_el_sprint
     );
     let _puerta = Puerta::conectada(&rutas, &clave).await;
 
-    // CONTRATO-S2-LIBRE: `CortarAgentes` cuenta las vías libres cortadas, que en
-    // el Sprint 1 no hay.
+    // CONTRATO-S2-T6: `CortarAgentes` cuenta las vías libres cortadas, que aún
+    // no hay (sin preparar ni actividad); y los mensajes de la vía libre que
+    // siguen contestan `Error` hasta T5 (LEGADO-S2).
     let id_corte = magi::protocolo::RANGO_AGENTES + (1 << 46) + 1;
     escenario
         .enviar(&MensajeCliente::CortarAgentes {

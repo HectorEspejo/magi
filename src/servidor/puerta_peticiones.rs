@@ -446,12 +446,15 @@ struct Viva {
     herramienta: &'static str,
     /// El modo efectivo en el host al pedirla (Fase 18b, en lugar del nivel).
     modo: ModoAgente,
-    /// Va por la vía libre (su modo y su host). CONTRATO-S2-LIBRE: en el Sprint 1
-    /// siempre `None`.
+    /// Va por la vía libre (su modo y su host). CONTRATO-S2-T6: hoy siempre
+    /// `None`; con ella, también la foto rápida que vio la persona
+    /// (`foto_rapida_vista: Option<Arc<Foto>>`), el `SudoRegistro` y el
+    /// `puerta_libre::Hecho` de la petición.
     libre: Option<RefLibre>,
-    /// Pide el permiso de sudo del host con vía libre. CONTRATO-S2-LIBRE.
+    /// Pide el permiso de sudo del host con vía libre. CONTRATO-S2-T6.
     sudo_libre: bool,
-    /// El arranque cambió desde la foto de antes. CONTRATO-S2-LIBRE.
+    /// El arranque cambió desde la foto de antes (`puerta_libre::SinPase::
+    /// Arranque`). CONTRATO-S2-T6.
     aviso_arranque: Option<AvisoArranque>,
     /// La petición del agente, para volver a evaluarla al aprobar. El contenido
     /// de una escritura no se guarda aquí (ya está en el plan): se vacía.
@@ -1314,8 +1317,9 @@ pub(super) fn terminar(estado: &mut EstadoServidor, id: u64, desenlace: Desenlac
         ms: duracion.as_millis(),
         bytes,
         tapados,
-        // `si` o `no` según use sudo. CONTRATO-S2-LIBRE: `si_ventana` con el
-        // permiso «hasta que acabe la ventana» de una vía libre.
+        // `si` o `no` según use sudo. CONTRATO-S2-T6: `si_ventana` con el
+        // permiso «hasta que acabe la ventana» de una vía libre
+        // (`PaseSudo::registro`), y la aprobación `libre`.
         sudo: viva
             .preparada
             .as_ref()
@@ -1493,7 +1497,8 @@ pub(super) fn registrar_simple(
         estado: estado_final,
         duracion_ms: Some(u64::try_from(duracion.as_millis()).unwrap_or(u64::MAX)),
         resumen: resumen_de_actividad(estado_final, respuesta, codigo, duracion),
-        // CONTRATO-S2-LIBRE: las lecturas hechas con la vía libre.
+        // CONTRATO-S2-T6: las lecturas hechas con la vía libre (y
+        // `puerta_libre::anotar` con `Hecho::Lectura`).
         libre: false,
     };
     estado
@@ -2572,8 +2577,9 @@ pub(super) async fn tramitar_con_aprobacion(entrada: Entrada<'_>) -> MensajePuer
     // 4. Sin aprobación: se ejecuta ya. Lo decide el modo, no la herramienta
     // (D510): en *con aprobación* todo lo que llega aquí se aprueba, también los
     // snippets que no son críticos y la lectura de un sensible. Solo la vía libre
-    // pasa por aquí (CONTRATO-S2-LIBRE: su aprobación `libre`, su foto de antes y
-    // su bloqueo de sudo).
+    // pasa por aquí (CONTRATO-S2-T6: `puerta_libre::asegurar_host`, su aprobación
+    // `libre`, `antes_de_actuar` con la foto de antes, `preparar_sudo` y su
+    // bloqueo de sudo; diseño del Sprint 2, §2).
     if !entrada.admision.requisito.aprobacion {
         let plan = preparada.plan.clone();
         let nueva = NuevaViva {
@@ -3323,7 +3329,9 @@ async fn resolver_con_cerrojo(
         // «Hasta que acabe la ventana» solo vale para el permiso de sudo de una
         // vía libre (§7.11): una resolución que lo trae para otra cosa está mal
         // formada y no cambia nada, ni para aprobar ni para rechazar.
-        // CONTRATO-S2-LIBRE: con `sudo_libre`, el Sprint 2 guarda el permiso.
+        // CONTRATO-S2-T6: con `sudo_libre`, `puerta_libre::preparar_sudo` (con
+        // `hasta_fin`) guarda el permiso y compara el arranque antes de mandar
+        // la contraseña.
         if sudo_hasta_fin && !viva.sudo_libre {
             return Some(resolucion(
                 EstadoPeticion::Pendiente,

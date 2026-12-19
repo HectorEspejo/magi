@@ -60,9 +60,12 @@
 //! tope menor hasta que cabe (`puerta_herramientas::acotar_respuesta`), en vez
 //! de dar `demasiado_grande` y perder un resultado válido.
 
+use std::borrow::Cow;
+use std::collections::HashMap;
 use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, PoisonError};
 use std::time::Duration;
 
 use russh::client::{Handle, Msg};
@@ -77,12 +80,14 @@ use magi_nucleo::servicios::lectura::PrivilegioLeido;
 use magi_nucleo::terminal::tmux::{linea_de_exec, ARRANQUE};
 use zeroize::Zeroizing;
 
+use crate::agentes::foto::{Foto, Grupos, Procesos};
 use crate::agentes::herramientas::{ErrorPuerta, PeticionRemota, RespuestaHerramienta};
 use crate::agentes::ordenes_lectura::{es_orden_de_lectura, requiere_linux};
-use crate::agentes::peticiones::NecesidadSudo;
+use crate::agentes::peticiones::{Bloqueo, NecesidadSudo};
 use crate::agentes::protocolo::CodigoError;
 use crate::agentes::salida::{salida_para_agente, Origen, SalidaParaAgente};
 use crate::conexion::cliente::Cliente;
+use crate::config::Rutas;
 use crate::modelo::{servicios_de, Host, Sondeo};
 use crate::protocolo::Secreto;
 
@@ -91,6 +96,7 @@ use super::puerta_herramientas::{
     acotar_respuesta, clasificar_error_conexion, tomar_conexion, Estado, Resultado,
     MENSAJE_FALLO_CONEXION, MENSAJE_INALCANZABLE,
 };
+use super::puerta_libre::Preparacion;
 use super::servicios::{ejecutar_suborden_en, SalidaCanal};
 use super::tmux::lanzar_exec_con_entrada;
 
@@ -98,6 +104,107 @@ use super::tmux::lanzar_exec_con_entrada;
 /// la marca `#MAGI-FIN` (sin ella, el arranque sale con 70 sin ejecutar nada).
 /// Sprint 2 le añade `escribir`.
 pub const SCRIPT_AGENTES: &str = include_str!("../../crates/magi-nucleo/scripts/agentes.sh");
+
+/// Las carpetas del sistema que fijan como `PATH` las subórdenes de
+/// `agentes.sh` que llaman a sudo (Fase 18b, T166): la línea `RUTA_SISTEMA=` del
+/// script, que va una sola vez y entera.
+pub const RUTA_SISTEMA: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
+/// El principio de esa línea.
+const LINEA_RUTA_SISTEMA: &str = "RUTA_SISTEMA=";
+
+/// Gancho de pruebas de `RUTA_SISTEMA` (solo en las compilaciones de
+/// depuración): por servidor (por el directorio de su puerta, como
+/// `puerta::GanchoPruebas`, que es `Copy` y por eso no lo lleva), la línea
+/// `RUTA_SISTEMA=` con la que se manda el script.
+static HAY_RUTAS_SISTEMA: AtomicBool = AtomicBool::new(false);
+static RUTAS_SISTEMA: LazyLock<std::sync::Mutex<HashMap<PathBuf, String>>> =
+    LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+/// Gancho de pruebas (`#[doc(hidden)]`): el servidor de esas rutas manda
+/// `agentes.sh` con `delante` antes de las carpetas del sistema en
+/// `RUTA_SISTEMA`, para que las subórdenes con sudo encuentren los binarios
+/// falsos de la prueba (`sudo`, `setpriv`…) y **nunca el `sudo` real** de quien
+/// corre las pruebas (en la CI de GitHub, sin contraseña y como root). `None`
+/// lo quita. Solo actúa en las compilaciones de depuración: en las de release
+/// el script va siempre tal cual. `tests/comun` lo fija solo con
+/// `OpcionesEscenario.binarios`.
+#[doc(hidden)]
+pub fn fijar_ruta_sistema_de_pruebas(rutas: &Rutas, delante: Option<&Path>) {
+    if !cfg!(debug_assertions) {
+        return;
+    }
+    let clave = super::puerta::dir_puerta(rutas);
+    let mut mapa = RUTAS_SISTEMA.lock().unwrap_or_else(PoisonError::into_inner);
+    match delante {
+        Some(directorio) => {
+            mapa.insert(clave, format!("{}:{RUTA_SISTEMA}", directorio.display()));
+            HAY_RUTAS_SISTEMA.store(true, Ordering::SeqCst);
+        }
+        None => {
+            mapa.remove(&clave);
+        }
+    }
+}
+
+/// `script` con su línea `RUTA_SISTEMA=` cambiada por `ruta_sistema` (entre
+/// comillas simples). Si no la tiene (un trozo del script), lo deja igual. Para
+/// las pruebas de caja de `agentes.sh` (`#[doc(hidden)]`) y para el gancho.
+///
+/// # Panics
+///
+/// Si `ruta_sistema` lleva comillas simples, saltos de línea, retornos o NUL:
+/// es un texto de las pruebas y no puede romper el script.
+#[doc(hidden)]
+#[must_use]
+pub fn con_ruta_sistema(script: &str, ruta_sistema: &str) -> String {
+    assert!(
+        !ruta_sistema.contains(['\'', '\n', '\r', '\0']),
+        "RUTA_SISTEMA de pruebas no válida: {ruta_sistema:?}"
+    );
+    let mut resultado = String::with_capacity(script.len() + ruta_sistema.len());
+    let mut cambiada = false;
+    for linea in script.split_inclusive('\n') {
+        if !cambiada && linea.starts_with(LINEA_RUTA_SISTEMA) {
+            resultado.push_str(LINEA_RUTA_SISTEMA);
+            resultado.push('\'');
+            resultado.push_str(ruta_sistema);
+            resultado.push('\'');
+            if linea.ends_with('\n') {
+                resultado.push('\n');
+            }
+            cambiada = true;
+        } else {
+            resultado.push_str(linea);
+        }
+    }
+    resultado
+}
+
+/// `agentes.sh` con `ruta_sistema` en su línea `RUTA_SISTEMA=` (pruebas de caja,
+/// `#[doc(hidden)]`).
+#[doc(hidden)]
+#[must_use]
+pub fn script_agentes_con_ruta_sistema(ruta_sistema: &str) -> String {
+    con_ruta_sistema(SCRIPT_AGENTES, ruta_sistema)
+}
+
+/// El script que se manda a los hosts del servidor de `estado`: el de siempre
+/// o, en las pruebas (solo en depuración), el del gancho de `RUTA_SISTEMA`.
+async fn script_de(estado: &Estado) -> Cow<'static, str> {
+    if cfg!(debug_assertions) && HAY_RUTAS_SISTEMA.load(Ordering::Relaxed) {
+        let clave = super::puerta::dir_puerta(&estado.lock().await.rutas);
+        let ruta = RUTAS_SISTEMA
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&clave)
+            .cloned();
+        if let Some(ruta) = ruta {
+            return Cow::Owned(con_ruta_sistema(SCRIPT_AGENTES, &ruta));
+        }
+    }
+    Cow::Borrowed(SCRIPT_AGENTES)
+}
 
 /// Lo que ve el script en `$0`.
 const PROGRAMA: &str = "magi-agentes";
@@ -342,9 +449,10 @@ pub(super) enum EntradaScript<'a> {
 /// Qué se ejecuta en el canal.
 enum OrdenCanal<'a> {
     /// `agentes.sh`: los argumentos completos (`sh -c <arranque> magi-agentes
-    /// <suborden> <datos…>`) y el script por la entrada estándar. Con
-    /// `EntradaScript::Clave`, los argumentos llevan `ARRANQUE_CON_ENTRADA`.
-    Script(&'a [String], EntradaScript<'a>),
+    /// <suborden> <datos…>`) y el script por la entrada estándar (el texto, el
+    /// de [`script_de`]). Con `EntradaScript::Clave`, los argumentos llevan
+    /// `ARRANQUE_CON_ENTRADA`.
+    Script(&'a [String], EntradaScript<'a>, &'a str),
     /// Una línea de órdenes tal cual, sin entrada estándar (el sondeo de
     /// Flota, que ya viene entrecomillada por el núcleo).
     Linea(&'a str),
@@ -485,7 +593,7 @@ async fn ejecutar_en_canal_con(
         Err(_) => Err(FalloCanal::Plazo),
         Ok(Err(fallo)) => Err(fallo),
         Ok(Ok(())) => {
-            if matches!(orden, OrdenCanal::Script(_, EntradaScript::Clave(_))) {
+            if matches!(orden, OrdenCanal::Script(_, EntradaScript::Clave(_), _)) {
                 quitar_marca_listo(&mut captura.stdout);
             }
             Ok(captura)
@@ -516,8 +624,8 @@ async fn lanzar(
     lanzado: Option<&AtomicBool>,
 ) -> Result<Lanzado, FalloCanal> {
     match orden {
-        OrdenCanal::Script(argumentos, EntradaScript::Ninguna) => {
-            lanzar_exec_con_entrada(canal, argumentos, Some(SCRIPT_AGENTES))
+        OrdenCanal::Script(argumentos, EntradaScript::Ninguna, script) => {
+            lanzar_exec_con_entrada(canal, argumentos, Some(script))
                 .await
                 .map_err(|_| FalloCanal::SinEntrada)?;
             if let Some(lanzado) = lanzado {
@@ -525,10 +633,11 @@ async fn lanzar(
             }
             Ok(Lanzado::Sigue)
         }
-        OrdenCanal::Script(argumentos, EntradaScript::Clave(clave)) => {
+        OrdenCanal::Script(argumentos, EntradaScript::Clave(clave), script) => {
             lanzar_con_clave(
                 canal,
                 argumentos,
+                script,
                 *clave,
                 captura,
                 PLAZO_MARCA_LISTO,
@@ -590,6 +699,7 @@ fn estado_de_la_marca(stdout: &[u8]) -> EstadoMarca {
 async fn lanzar_con_clave<C: CanalExec>(
     canal: &mut C,
     argumentos: &[String],
+    script: &str,
     clave: Option<&Secreto>,
     captura: &mut Captura,
     plazo_marca: Duration,
@@ -601,7 +711,7 @@ async fn lanzar_con_clave<C: CanalExec>(
     if let Some(lanzado) = lanzado {
         lanzado.store(true, Ordering::SeqCst);
     }
-    let mut script = SCRIPT_AGENTES.as_bytes().to_vec();
+    let mut script = script.as_bytes().to_vec();
     if !script.ends_with(b"\n") {
         script.push(b'\n');
     }
@@ -782,11 +892,12 @@ async fn ejecutar_con_suborden(
         &[segundos.to_string(), orden.to_string()],
         EntradaScript::Ninguna,
     );
+    let script = script_de(estado).await;
     let tomada = tomar_conexion(estado, peticion, UsoCanal::Subsistema).await?;
     let resultado = correr_orden(
         &tomada,
         peticion,
-        &argumentos,
+        (&argumentos, &script),
         EntradaScript::Ninguna,
         segundos,
         MARGEN_PLAZO_REMOTO,
@@ -804,7 +915,7 @@ async fn ejecutar_con_suborden(
 async fn correr_orden(
     tomada: &ConexionTomada,
     peticion: &PeticionRemota,
-    argumentos: &[String],
+    (argumentos, script): (&[String], &str),
     entrada: EntradaScript<'_>,
     segundos: u64,
     margen: Duration,
@@ -813,7 +924,7 @@ async fn correr_orden(
     let limite = inicio + Duration::from_secs(segundos) + margen;
     let resultado = ejecutar_en_canal(
         &tomada.handle,
-        OrdenCanal::Script(argumentos, entrada),
+        OrdenCanal::Script(argumentos, entrada, script),
         limite,
     )
     .await;
@@ -1059,6 +1170,7 @@ fn fallo_de_sudo_del_script(codigo: Option<i32>, stderr: &[u8]) -> Option<ErrorP
 /// «terminada». El plazo cubre la apertura, el envío y la lectura.
 async fn correr_suborden(
     tomada: &ConexionTomada,
+    script: &str,
     suborden: &str,
     datos: &[String],
     entrada: EntradaScript<'_>,
@@ -1069,7 +1181,7 @@ async fn correr_suborden(
     let limite = Instant::now() + plazo;
     let captura = ejecutar_en_canal_con(
         &tomada.handle,
-        OrdenCanal::Script(&argumentos, entrada),
+        OrdenCanal::Script(&argumentos, entrada, script),
         limite,
         lanzado,
     )
@@ -1088,9 +1200,11 @@ pub(super) async fn probar_sudo(
     estado: &Estado,
     peticion: &PeticionRemota,
 ) -> Result<NecesidadSudo, ErrorPuerta> {
+    let script = script_de(estado).await;
     let tomada = tomar_conexion(estado, peticion, UsoCanal::Subsistema).await?;
     let resultado = correr_suborden(
         &tomada,
+        &script,
         "sudo_n",
         &[],
         EntradaScript::Ninguna,
@@ -1119,9 +1233,11 @@ pub(super) async fn comprobar_escribible(
     peticion: &PeticionRemota,
     directorio: &str,
 ) -> Result<Option<bool>, ErrorPuerta> {
+    let script = script_de(estado).await;
     let tomada = tomar_conexion(estado, peticion, UsoCanal::Subsistema).await?;
     let resultado = correr_suborden(
         &tomada,
+        &script,
         "escribible",
         &[directorio.to_string()],
         EntradaScript::Ninguna,
@@ -1155,9 +1271,11 @@ pub(super) async fn correr_escribir(
     lanzado: &AtomicBool,
 ) -> Result<Option<i32>, ErrorPuerta> {
     comprobar_clave(clave)?;
+    let script = script_de(estado).await;
     let tomada = tomar_conexion(estado, peticion, UsoCanal::Subsistema).await?;
     let resultado = correr_suborden(
         &tomada,
+        &script,
         "escribir",
         datos,
         EntradaScript::Clave(clave),
@@ -1206,10 +1324,12 @@ pub(super) async fn ejecutar_con_sudo(
     let mut datos = vec![segundos.to_string()];
     datos.extend(argv.iter().cloned());
     let argumentos = argumentos_de_script("ejecutar_sudo", &datos, EntradaScript::Clave(clave));
+    let script = script_de(estado).await;
     let tomada = tomar_conexion(estado, peticion, UsoCanal::Subsistema).await?;
     let resultado = async {
         match correr_suborden(
             &tomada,
+            &script,
             "sudo_validar",
             &[],
             EntradaScript::Clave(clave),
@@ -1232,7 +1352,7 @@ pub(super) async fn ejecutar_con_sudo(
         correr_orden(
             &tomada,
             peticion,
-            &argumentos,
+            (&argumentos, &script),
             EntradaScript::Clave(clave),
             segundos,
             MARGEN_PLAZO_REMOTO + PLAZO_MARCA_LISTO,
@@ -1242,6 +1362,121 @@ pub(super) async fn ejecutar_con_sudo(
     .await;
     tomada.soltar().await;
     resultado
+}
+
+// ------------------------------------------------------ vía libre (Fase 18b)
+//
+// CONTRATO-S2-T3: las subórdenes de la vía libre de `agentes.sh`
+// (`preparar_libre`, `foto`, `foto_sudo` y `ejecutar_libre`, que escribe la
+// pista T1) y su lectura. Las cuatro van con `script_de` (el gancho de
+// `RUTA_SISTEMA`), sin diálogos (`tomar_conexion_para`, en
+// `puerta_herramientas`, con el solicitante de [`DestinoLibre`]) y con plazo.
+// Hoy son stubs que no tocan ningún host: la vía libre aún no las llama.
+
+/// A qué host va lo que la vía libre hace por su cuenta (preparar, las fotos)
+/// y quién contesta al llavero: la ventana que prepara (`PrepararLibre`), la
+/// conexión `mcp` del agente cuya acción lo pide, o nadie (`None`: el cierre
+/// sin una conexión `mcp` viva, que solo puede usar el pool o claves).
+#[derive(Debug, Clone)]
+pub struct DestinoLibre {
+    pub host: Host,
+    /// Todo el inventario, por id (para los saltos).
+    pub hosts: HashMap<i64, Host>,
+    /// El «solicitante» de `PoliticaConexion::NoInteractiva`.
+    pub solicitante: Option<u32>,
+}
+
+/// Plazo de `preparar_libre` por host, para todo (conexión y script).
+// LEGADO-S2: el permiso se quita cuando la vía libre lo use (T5 y T6).
+#[allow(dead_code)]
+pub(super) const PLAZO_PREPARAR_LIBRE: Duration = Duration::from_secs(10);
+
+/// Plazo de `foto` y `foto_sudo` (más la conexión).
+// LEGADO-S2: el permiso se quita cuando la vía libre lo use (T5 y T6).
+#[allow(dead_code)]
+pub(super) const PLAZO_FOTO: Duration = Duration::from_secs(15);
+
+/// `agentes.sh preparar_libre` en el host (diseño del Sprint 2, §3.2): root, los
+/// grupos que equivalen a root, el bloqueo (`setpriv` o `python3`, resueltos con
+/// el `PATH` del sistema; `python3` con `-I -S`), `sudo -n`, la calculadora de
+/// SHA-256 y de dónde salen los procesos. No cambia nada. Con
+/// [`PLAZO_PREPARAR_LIBRE`] para todo; la salida es entrada no fiable (sin su
+/// `FIN`, no vale).
+///
+/// CONTRATO-S2-T3: hoy no toca el host.
+// LEGADO-S2: el permiso se quita cuando la vía libre lo use (T5 y T6).
+#[allow(dead_code)]
+pub(super) async fn preparar_libre(
+    estado: &Estado,
+    destino: &DestinoLibre,
+) -> Result<Preparacion, ErrorPuerta> {
+    let _ = (estado, destino);
+    Err(aun_no_libre())
+}
+
+/// `agentes.sh foto <grupos> <inicio|->`: la foto de los `grupos` (sin E) y, con
+/// F, los procesos del usuario que empezaron desde `inicio_epoca` (época del
+/// host). La lee `foto::parsear_salida`. Con [`PLAZO_FOTO`].
+///
+/// CONTRATO-S2-T3: hoy no toca el host.
+// LEGADO-S2: el permiso se quita cuando la vía libre lo use (T5 y T6).
+#[allow(dead_code)]
+pub(super) async fn tomar_foto(
+    estado: &Estado,
+    destino: &DestinoLibre,
+    grupos: Grupos,
+    inicio_epoca: Option<i64>,
+) -> Result<(Foto, Option<Procesos>), ErrorPuerta> {
+    let _ = (estado, destino, grupos, inicio_epoca);
+    Err(aun_no_libre())
+}
+
+/// `agentes.sh foto_sudo`: el grupo E con sudo, orden a orden, con la
+/// contraseña tras `MAGI-LISTO` (si hace falta: `None` con NOPASSWD o root).
+/// Si sudo no deja, la foto lo dice en su grupo E (`no_disponible`), no es un
+/// error. Con [`PLAZO_FOTO`].
+///
+/// CONTRATO-S2-T3: hoy no toca el host.
+// LEGADO-S2: el permiso se quita cuando la vía libre lo use (T5 y T6).
+#[allow(dead_code)]
+pub(super) async fn tomar_foto_sudo(
+    estado: &Estado,
+    destino: &DestinoLibre,
+    clave: Option<&Secreto>,
+) -> Result<Foto, ErrorPuerta> {
+    let _ = (estado, destino, clave);
+    Err(aun_no_libre())
+}
+
+/// Una orden libre por la vía libre (`agentes.sh ejecutar_libre <plazo>
+/// <bloqueo> <orden>`), con el bloqueo del host (`setpriv`, `python3` o, si se
+/// aceptó sin él, `no`). Como [`ejecutar_texto`] (mismo plazo, topes y
+/// respuesta), y además: la salida 90 con su marca (`MAGI-BLOQUEO 90`, sola en
+/// la salida de error) es `fallo_remoto` con la causa `BloqueoPerdido` y el
+/// texto del informe §7.5; si el bloqueo paró la orden (los textos de «no new
+/// privileges»), la línea de ayuda de §5.1 fuera de las marcas y
+/// `datos.aviso`. Los snippets con vía libre también van por aquí (plazo hasta
+/// 1200 s y orden de 16 KiB como mucho: si no, `peticion_invalida`).
+///
+/// CONTRATO-S2-T3: hoy no ejecuta nada.
+// LEGADO-S2: el permiso se quita cuando la vía libre lo use (T5 y T6).
+#[allow(dead_code)]
+pub(super) async fn ejecutar_libre_texto(
+    estado: &Estado,
+    peticion: &PeticionRemota,
+    orden: &str,
+    plazo: Duration,
+    bloqueo: Bloqueo,
+) -> Resultado {
+    let _ = (estado, peticion, orden, plazo, bloqueo);
+    Err(aun_no_libre())
+}
+
+/// El error de lo que aún no está hecho (los stubs del contrato del Sprint 2).
+// LEGADO-S2: el permiso se quita cuando la vía libre lo use (T5 y T6).
+#[allow(dead_code)]
+fn aun_no_libre() -> ErrorPuerta {
+    ErrorPuerta::nuevo(CodigoError::FalloRemoto, super::puerta_libre::AUN_NO)
 }
 
 // --------------------------------------------------------------------- logs
@@ -1448,11 +1683,12 @@ pub(super) async fn logs(
         datos.push(motores);
     }
     let argumentos = argumentos_de_script("logs", &datos, EntradaScript::Ninguna);
+    let script = script_de(estado).await;
     let tomada = tomar_conexion(estado, peticion, UsoCanal::Servicios).await?;
     let limite = Instant::now() + PLAZO_LOGS;
     let resultado = ejecutar_en_canal(
         &tomada.handle,
-        OrdenCanal::Script(&argumentos, EntradaScript::Ninguna),
+        OrdenCanal::Script(&argumentos, EntradaScript::Ninguna, &script),
         limite,
     )
     .await;
@@ -2311,6 +2547,126 @@ mod pruebas {
         assert_eq!(SCRIPT_AGENTES.matches(MARCA_FIN).count(), 1);
     }
 
+    /// T166: la línea `RUTA_SISTEMA=` va UNA sola vez, entera y con las
+    /// carpetas del sistema (el gancho de las pruebas la sustituye entera).
+    #[test]
+    fn la_ruta_del_sistema_va_una_vez_y_con_las_carpetas_del_sistema() {
+        let lineas: Vec<&str> = SCRIPT_AGENTES
+            .lines()
+            .filter(|linea| linea.starts_with(LINEA_RUTA_SISTEMA))
+            .collect();
+        assert_eq!(lineas, [format!("{LINEA_RUTA_SISTEMA}{RUTA_SISTEMA}")]);
+        // Y ninguna otra línea la define (con espacios delante, por ejemplo).
+        assert_eq!(
+            SCRIPT_AGENTES
+                .lines()
+                .filter(|linea| linea.trim_start().starts_with(LINEA_RUTA_SISTEMA))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn con_ruta_sistema_cambia_solo_esa_linea() {
+        let cambiado = con_ruta_sistema(SCRIPT_AGENTES, "/tmp/falsos:/usr/bin:/bin");
+        assert!(cambiado.contains("\nRUTA_SISTEMA='/tmp/falsos:/usr/bin:/bin'\n"));
+        assert!(!cambiado.contains(&format!("{LINEA_RUTA_SISTEMA}{RUTA_SISTEMA}")));
+        assert_eq!(
+            cambiado.lines().count(),
+            SCRIPT_AGENTES.lines().count(),
+            "solo cambia una línea"
+        );
+        assert!(cambiado.trim_end().ends_with(MARCA_FIN));
+        // Un trozo sin la línea queda igual.
+        assert_eq!(con_ruta_sistema("echo hola\n", "/x"), "echo hola\n");
+        assert_eq!(
+            script_agentes_con_ruta_sistema("/x"),
+            con_ruta_sistema(SCRIPT_AGENTES, "/x")
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "RUTA_SISTEMA de pruebas no válida")]
+    fn con_ruta_sistema_no_admite_comillas_ni_saltos() {
+        let _ = con_ruta_sistema(SCRIPT_AGENTES, "/tmp/a'b");
+    }
+
+    /// Las subórdenes con sudo de la F18 (y `sudo_n`) fijan el PATH del sistema
+    /// antes de nada; las demás, no (la orden de un agente usa el suyo). Con una
+    /// `RUTA_SISTEMA` que no tiene `sudo`, `sudo_n` sale con 78 (no hay sudo)
+    /// aunque el PATH del proceso tenga uno.
+    #[test]
+    fn las_subordenes_con_sudo_usan_la_ruta_del_sistema() {
+        let temporal = tempfile::tempdir().expect("temporal");
+        let falsos = temporal.path().join("falsos");
+        let vacia = temporal.path().join("vacia");
+        std::fs::create_dir_all(&falsos).unwrap();
+        std::fs::create_dir_all(&vacia).unwrap();
+        let marca = temporal.path().join("llamado");
+        let sudo = falsos.join("sudo");
+        std::fs::write(
+            &sudo,
+            format!("#!/bin/sh\necho \"$@\" >> '{}'\nexit 0\n", marca.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&sudo, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        // El script ve en su PATH el sudo falso, pero su RUTA_SISTEMA no lo
+        // tiene (solo lo básico del sistema, sin sudo).
+        let path = format!("{}:/usr/bin:/bin", falsos.display());
+        let ruta_sistema = format!("{}:{}", vacia.display(), "/nada");
+        let script = con_ruta_sistema(SCRIPT_AGENTES, &ruta_sistema);
+        let mut hijo = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(ARRANQUE)
+            .arg(PROGRAMA)
+            .arg("sudo_n")
+            .env_clear()
+            .env("PATH", &path)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("lanzar el script");
+        {
+            use std::io::Write as _;
+            let mut entrada = hijo.stdin.take().unwrap();
+            entrada.write_all(script.as_bytes()).unwrap();
+        }
+        let salida = hijo.wait_with_output().unwrap();
+        assert!(
+            !marca.exists(),
+            "el sudo del PATH del usuario no se llama: {}",
+            String::from_utf8_lossy(&salida.stderr)
+        );
+        assert_eq!(salida.status.code(), Some(78), "sin sudo en RUTA_SISTEMA");
+        // Con el sudo falso en RUTA_SISTEMA, sí (como root no se llama a sudo).
+        if nix::unistd::Uid::effective().is_root() {
+            return;
+        }
+        let script = con_ruta_sistema(SCRIPT_AGENTES, &path);
+        let mut hijo = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(ARRANQUE)
+            .arg(PROGRAMA)
+            .arg("sudo_n")
+            .env_clear()
+            .env("PATH", format!("{}:/bin", vacia.display()))
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("lanzar el script");
+        {
+            use std::io::Write as _;
+            let mut entrada = hijo.stdin.take().unwrap();
+            entrada.write_all(script.as_bytes()).unwrap();
+        }
+        let salida = hijo.wait_with_output().unwrap();
+        assert_eq!(salida.status.code(), Some(0), "{salida:?}");
+        assert!(marca.exists(), "el sudo de RUTA_SISTEMA sí se llama");
+    }
+
     /// Ejecuta `sh -c <arranque> magi-agentes <argumentos>` con esa entrada y
     /// devuelve (salida estándar, código).
     fn correr_arranque(arranque: &str, argumentos: &[&str], entrada: &str) -> (String, i32) {
@@ -2517,6 +2873,7 @@ mod pruebas {
         let resultado = lanzar_con_clave(
             &mut canal,
             &argumentos_de_prueba(),
+            SCRIPT_AGENTES,
             Some(&clave),
             &mut captura,
             Duration::from_secs(5),
@@ -2559,6 +2916,7 @@ mod pruebas {
         let resultado = lanzar_con_clave(
             &mut canal,
             &argumentos_de_prueba(),
+            SCRIPT_AGENTES,
             Some(&clave),
             &mut captura,
             Duration::from_secs(5),
@@ -2589,6 +2947,7 @@ mod pruebas {
         let resultado = lanzar_con_clave(
             &mut canal,
             &argumentos_de_prueba(),
+            SCRIPT_AGENTES,
             Some(&clave),
             &mut captura,
             Duration::from_millis(250),
@@ -2622,6 +2981,7 @@ mod pruebas {
         let resultado = lanzar_con_clave(
             &mut canal,
             &argumentos_de_prueba(),
+            SCRIPT_AGENTES,
             Some(&clave),
             &mut captura,
             Duration::from_secs(5),
@@ -2639,6 +2999,7 @@ mod pruebas {
         let resultado = lanzar_con_clave(
             &mut canal,
             &argumentos_de_prueba(),
+            SCRIPT_AGENTES,
             Some(&clave),
             &mut captura,
             Duration::from_secs(5),
@@ -2658,6 +3019,7 @@ mod pruebas {
         let resultado = lanzar_con_clave(
             &mut canal,
             &argumentos_de_prueba(),
+            SCRIPT_AGENTES,
             Some(&clave),
             &mut captura,
             Duration::from_secs(30),
@@ -2680,6 +3042,7 @@ mod pruebas {
         let resultado = lanzar_con_clave(
             &mut canal,
             &argumentos_de_prueba(),
+            SCRIPT_AGENTES,
             None,
             &mut captura,
             Duration::from_secs(30),

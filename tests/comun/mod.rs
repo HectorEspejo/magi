@@ -1209,6 +1209,7 @@ impl Drop for Escenario {
     fn drop(&mut self) {
         self.tarea_ssh.abort();
         self.tarea_magi.abort();
+        magi::servidor::puerta_exec::fijar_ruta_sistema_de_pruebas(&self.entorno.rutas, None);
     }
 }
 
@@ -1256,6 +1257,20 @@ pub async fn escenario(opciones: OpcionesEscenario) -> Escenario {
         entorno.config = config;
     }
     let rutas = entorno.rutas.clone();
+    // Con binarios falsos, las subórdenes de `agentes.sh` que llaman a sudo
+    // (que fijan el PATH de las carpetas del sistema, T166) los encuentran
+    // delante: nunca el `sudo` real de quien corre las pruebas (en la CI de
+    // GitHub, sin contraseña y como root). El gancho solo existe en las
+    // compilaciones de depuración.
+    if let Some(binarios) = &opciones.binarios {
+        if !cfg!(debug_assertions) {
+            panic!(
+                "las pruebas con binarios falsos necesitan una compilación de depuración: sin el \
+                 gancho de RUTA_SISTEMA llamarían al sudo real"
+            );
+        }
+        magi::servidor::puerta_exec::fijar_ruta_sistema_de_pruebas(&rutas, Some(binarios));
+    }
 
     // 1. Servidor SSH de pruebas, con clave conocida de antemano.
     let clave = ssh_key::PrivateKey::random(

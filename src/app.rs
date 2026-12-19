@@ -5890,8 +5890,12 @@ impl App {
             | protocolo::MensajeServidor::PeticionAgenteResuelta { .. }
             | protocolo::MensajeServidor::SalidaAgente { .. }
             | protocolo::MensajeServidor::AgentesCortados { .. } => {}
-            // Los de la vía libre de la Fase 18b (v12): CONTRATO-S2-LIBRE. Hasta
-            // el Sprint 2 se descartan.
+            // Los de la vía libre de la Fase 18b (v12): se descartan hasta sus
+            // pistas. CONTRATO-S2-T4: `LibrePreparado`, `LibreAceptada`,
+            // `LibreAgentes` (MODOS en rojo, el panel) y `SudoLibreOlvidado`.
+            // CONTRATO-S2-T8: `ResumenLibre` (FIN DE LA VÍA LIBRE fuera de la
+            // Sesión; en ella, la barra y `prefijo k`) y la barra con
+            // `LibreAgentes` («LIBRE 42m»).
             protocolo::MensajeServidor::LibrePreparado { .. }
             | protocolo::MensajeServidor::LibreAceptada { .. }
             | protocolo::MensajeServidor::LibreAgentes { .. }

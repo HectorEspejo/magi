@@ -1323,7 +1323,8 @@ fn m_con_la_via_libre_no_ofrece_todos_y_dura_15_60_o_240_minutos() {
         .listar_modos_agentes()
         .unwrap()
         .is_empty());
-    // Con un host, se da (sin preparar todavía: CONTRATO-S2-LIBRE).
+    // Con un host, se da (sin preparar todavía: CONTRATO-S2-T4, con la vía libre
+    // `↵` prepara y `Ctrl+K` abre).
     prueba.tecla(KeyCode::Tab);
     prueba.escribir("db-01");
     prueba.tecla(KeyCode::Char(' '));

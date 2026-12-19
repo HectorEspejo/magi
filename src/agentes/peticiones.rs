@@ -246,9 +246,9 @@ impl SudoRegistro {
 
 // ------------------------------------------------------- vía libre (v12)
 //
-// CONTRATO-S2-LIBRE: los tipos de la vía libre se fijan aquí con el protocolo
-// v12; los usa el Sprint 2. Dentro de la v12 (sin publicar) solo se les añaden
-// campos con `#[serde(default)]`.
+// Los tipos de la vía libre, fijados con el protocolo v12 (contrato de la ola 0
+// del Sprint 2). Dentro de la v12 (sin publicar) solo se les añaden campos con
+// `#[serde(default)]`.
 
 /// Cómo se bloquea sudo en las órdenes libres de un host (informe §7.5): la
 /// bandera *no new privileges* con `setpriv` o con `python3`, o ninguna (`no`,

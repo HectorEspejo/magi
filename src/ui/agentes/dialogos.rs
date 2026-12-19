@@ -376,9 +376,10 @@ fn hoja_modo(formulario: &FormularioModo, estrecho: bool, ancho_texto: usize, te
         frase,
     )));
     if formulario.modo == ModoAgente::Libre {
-        // CONTRATO-S2-LIBRE: aquí irá el bloque PREPARADO (cada host con su
-        // clase) y `Ctrl+K` abrirá la vía libre. Hasta entonces se da sin
-        // preparar y el servidor la trata como «con aprobación».
+        // CONTRATO-S2-T4: aquí irá el bloque PREPARADO (cada host con su clase,
+        // de `LibrePreparado`, que arma `puerta_libre::clasificar_preparacion`)
+        // y `Ctrl+K` abrirá la vía libre. Hasta entonces se da sin preparar y el
+        // servidor la trata como «con aprobación».
         cuerpo.push(tenue(
             "Por ahora se da sin preparar: hasta que se prepare, cuenta como «con aprobación».",
             tema,

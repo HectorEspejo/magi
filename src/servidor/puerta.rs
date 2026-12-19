@@ -12,8 +12,9 @@
 //! normalizado, prefijo de la clave y cliente, para leer). La evaluación es la
 //! de `agentes::modos`: el modo efectivo del host y la clase de la petición
 //! deciden si se deniega, si se hace sin preguntar o si espera la aprobación
-//! (D510). En el Sprint 1 la vía libre aún no existe: un modo libre cuenta como
-//! *con aprobación* en todos los hosts (`libre_suspendido`, CONTRATO-S2-LIBRE).
+//! (D510). CONTRATO-S2-T6: hasta que la vía libre (`puerta_libre`) se enganche
+//! aquí, un modo libre cuenta como *con aprobación* en todos los hosts
+//! (`libre_suspendido`).
 //!
 //! # Qué hay aquí (el núcleo de la puerta)
 //!
@@ -646,7 +647,9 @@ pub(super) async fn modos_cambiados(estado: &Estado) {
 /// bloqueado mientras lee. Lee los modos vigentes y los hosts.
 ///
 /// Si es el último turno pedido, sube la `generacion` de [`InstantaneaModos`],
-/// avisa a la vía libre (`puerta_libre::modos_releidos`), publica qué hosts
+/// avisa a la vía libre (`puerta_libre::modos_releidos`, con los hosts y los que
+/// tienen verificaciones previas, leídas solo si algún modo vigente es libre),
+/// publica qué hosts
 /// siguen cubiertos ([`CoberturaLeida`]) y corta las lecturas directas en curso
 /// cuyo host ya no lo está (R-1): las órdenes de lectura del registro de
 /// peticiones aquí mismo, y las demás, que lo vigilan, en cuanto ven la
@@ -657,12 +660,15 @@ pub(super) async fn modos_cambiados(estado: &Estado) {
 async fn releer_turno(estado: &Estado, turno: u64) {
     let desde = Instant::now();
     let leidos = leer_propia(estado, |almacen| {
-        Ok((almacen.modos_vigentes_agentes()?, almacen.listar_hosts()?))
+        let modos = almacen.modos_vigentes_agentes()?;
+        let hosts = almacen.listar_hosts()?;
+        let con_verificaciones = hosts_con_verificaciones(almacen, &modos)?;
+        Ok((modos, hosts, con_verificaciones))
     })
     .await;
     let mut estado_bloqueado = estado.lock().await;
     match leidos {
-        Ok((modos, hosts)) => {
+        Ok((modos, hosts, con_verificaciones)) => {
             let ahora = crate::modelo::fecha_ahora();
             let visibles = modos::hosts_visibles(&modos, &hosts, &ahora, |_| CondicionesHost {
                 con_verificaciones: false,
@@ -683,7 +689,7 @@ async fn releer_turno(estado: &Estado, turno: u64) {
             {
                 return;
             }
-            super::puerta_libre::modos_releidos(&mut estado_bloqueado);
+            super::puerta_libre::modos_releidos(&mut estado_bloqueado, &hosts, &con_verificaciones);
             let cobertura = Arc::new(cobertura);
             peticiones::cortar_lecturas_sin_cobertura(
                 &mut estado_bloqueado,
@@ -3124,22 +3130,30 @@ pub(super) struct Lectura {
     pub(super) sondeos: HashMap<i64, Sondeo>,
 }
 
+/// Los hosts con alguna verificación previa activa, solo si algún modo de
+/// `modos` es libre (es lo único para lo que cuentan): si no, vacío y sin leer.
+fn hosts_con_verificaciones(
+    almacen: &Almacen,
+    modos: &[ModoDado],
+) -> Result<HashSet<i64>, anyhow::Error> {
+    if !modos.iter().any(|modo| modo.modo == ModoAgente::Libre) {
+        return Ok(HashSet::new());
+    }
+    Ok(almacen
+        .verificaciones_por_host()?
+        .into_iter()
+        .filter(|(_, verificaciones)| verificaciones.alguna_activa())
+        .map(|(host_id, _)| host_id)
+        .collect())
+}
+
 fn leer_almacen(almacen: &Almacen, necesita: Necesita) -> Result<Lectura, anyhow::Error> {
     // La clave siempre se lee, también para lo que no va a un host: la
     // comparación es lo primero de toda petición.
     let clave = almacen.clave_agentes()?;
     let modos = almacen.modos_vigentes_agentes()?;
     let hosts = almacen.listar_hosts()?;
-    let con_verificaciones = if modos.iter().any(|modo| modo.modo == ModoAgente::Libre) {
-        almacen
-            .verificaciones_por_host()?
-            .into_iter()
-            .filter(|(_, verificaciones)| verificaciones.alguna_activa())
-            .map(|(host_id, _)| host_id)
-            .collect()
-    } else {
-        HashSet::new()
-    };
+    let con_verificaciones = hosts_con_verificaciones(almacen, &modos)?;
     let (grupos, snippets) = if necesita.snippets {
         (almacen.listar_grupos()?, almacen.listar_snippets()?)
     } else {
@@ -3164,9 +3178,11 @@ fn leer_almacen(almacen: &Almacen, necesita: Necesita) -> Result<Lectura, anyhow
 /// Lo que la evaluación sabe de un host además de los modos: si tiene
 /// verificaciones previas y si su vía libre está suspendida.
 ///
-/// CONTRATO-S2-LIBRE: la vía libre llega en el Sprint 2. Hasta entonces está
-/// suspendida en todos los hosts, así que un modo libre (que solo puede escribirse
-/// a mano) cuenta como *con aprobación*, que es lo seguro.
+/// CONTRATO-S2-T6: con la vía libre, `libre_suspendido` sale de
+/// `puerta_libre::VistaLibres` (copiada con el estado bloqueado justo antes de
+/// evaluar, en la petición y al aprobarla), con el modo libre que la lleva
+/// (`modo_preferido`). Hasta entonces está suspendida en todos los hosts, así que
+/// un modo libre cuenta como *con aprobación*, que es lo seguro.
 fn condiciones_de(lectura: &Lectura) -> impl Fn(&Host) -> CondicionesHost + '_ {
     move |host| CondicionesHost {
         con_verificaciones: lectura.con_verificaciones.contains(&host.id),
@@ -3424,9 +3440,9 @@ pub(super) fn evaluar(
         _ => None,
     };
     let con_sudo = matches!(mensaje, MensajePuertaCliente::Ejecutar { sudo: true, .. });
-    // CONTRATO-S2-LIBRE: un snippet cuyo comando lleva sudo cuenta como sudo
-    // (D517); hasta la vía libre da lo mismo (en *con aprobación* todo snippet
-    // se aprueba), y lo decide el Sprint 2 al prepararlo.
+    // CONTRATO-S2-T6: un snippet cuyo comando lleva sudo cuenta como sudo
+    // (D517; `modos::snippet_lleva_sudo`, sobre el comando sin variables); hasta
+    // la vía libre da lo mismo (en *con aprobación* todo snippet se aprueba).
     let contexto = ContextoPeticion {
         orden_de_lectura: es_orden_de_lectura(mensaje),
         ruta_sensible: ruta.as_ref().is_some_and(|ruta| ruta.sensible),
@@ -3449,7 +3465,8 @@ pub(super) fn evaluar(
             modo,
         ))));
     }
-    // CONTRATO-S2-LIBRE: el permiso de sudo del host con vía libre.
+    // CONTRATO-S2-T6: el permiso de sudo del host con vía libre
+    // (`VistaLibres::sudo_permitido`).
     let requisito = modos::requisito(modo, clase, false)
         .map_err(|codigo| en_host(Denegacion::nueva(error_de_modo(codigo, modo))))?;
 
@@ -3684,8 +3701,9 @@ fn respuesta_hosts(lectura: &Lectura, ahora: &str, tope_kib: usize) -> Respuesta
             .get(&host.id)
             .map(|sondeo| sondeo.fecha.clone());
         let etiquetas: Vec<&str> = host.etiquetas.iter().map(String::as_str).collect();
-        // CONTRATO-S2-LIBRE: el permiso de sudo de la vía libre del host lo
-        // guarda `puerta_libre` (en memoria); sin vía libre no hay ninguno.
+        // CONTRATO-S2-T6: el permiso de sudo de la vía libre del host lo
+        // guarda `puerta_libre` (en memoria, `VistaLibres::sudo_permitido`); sin
+        // vía libre no hay ninguno.
         let sudo: Option<SudoLibre> = None;
         let mut libre = String::new();
         if let Some(hasta) = &cobertura.libre_hasta {
@@ -5600,8 +5618,8 @@ mod pruebas {
 
     #[test]
     fn un_modo_libre_cuenta_como_con_aprobacion_hasta_la_via_libre() {
-        // CONTRATO-S2-LIBRE: en el Sprint 1 la vía libre está suspendida en
-        // todos los hosts.
+        // LEGADO-S2: hasta T6 la vía libre está suspendida en todos los hosts.
+        // T6 la cambia por la evaluación con una `VistaLibres` de prueba.
         let mut l = con_modo_en_web(ModoAgente::Libre);
         for mensaje in [
             ejecutar("web-01", "systemctl restart nginx"),
@@ -6005,9 +6023,10 @@ mod pruebas {
         assert!(!respuesta.texto.contains(" · sudo "), "{}", respuesta.texto);
     }
 
-    /// En el Sprint 1 la vía libre no existe: un modo libre se ve como *con
-    /// aprobación*, sin `libre_hasta` ni `sudo` (no se le promete al agente lo
-    /// que la puerta no le dejará hacer). CONTRATO-S2-LIBRE.
+    /// Sin la vía libre enganchada, un modo libre se ve como *con aprobación*,
+    /// sin `libre_hasta` ni `sudo` (no se le promete al agente lo que la puerta
+    /// no le dejará hacer). LEGADO-S2: T6 la rehace con la vía libre abierta y
+    /// con una suspendida.
     #[test]
     fn un_modo_libre_se_lista_como_con_aprobacion_sin_libre_hasta_ni_sudo() {
         let l = con_modo_en_web(ModoAgente::Libre);

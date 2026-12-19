@@ -87,9 +87,9 @@ pub struct ContextoPeticion {
 pub struct CondicionesHost {
     /// Tiene verificaciones previas (VERIFICACIONES_HOST).
     pub con_verificaciones: bool,
-    /// Su vía libre está suspendida (o cerrándose). CONTRATO-S2-LIBRE: en el
-    /// Sprint 1 la puerta lo pone siempre a `true`, así que un modo libre
-    /// cuenta como *con aprobación* hasta que llegue la vía libre.
+    /// Su vía libre está suspendida (o cerrándose). CONTRATO-S2-T6: hoy la
+    /// puerta lo pone siempre a `true`, así que un modo libre cuenta como *con
+    /// aprobación*; T6 lo toma de `puerta_libre::VistaLibres::suspendido`.
     pub libre_suspendido: bool,
 }
 

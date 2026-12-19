@@ -34,6 +34,12 @@
 //! ([`BinariosFalsos::instalar_journalctl_de_agentes`]) y `falsos/secret-tool`
 //! ([`BinariosFalsos::llavero`]). Cada guion explica en su cabecera los
 //! marcadores de estado que entiende.
+//!
+//! CONTRATO-S2-T7: los dobles de la vía libre (Fase 18b): los envoltorios de
+//! `setpriv` y `python3` (con sus marcadores `setpriv_roto` y `python3_roto`), el
+//! `id` falso (`id_root`, `id_grupos`, `id_cuelga`) y `sudo_respeta_nnp`
+//! opcional en el `sudo` falso. Con `escenario`, el directorio de estos falsos
+//! va también delante de `RUTA_SISTEMA` (`puerta_exec::fijar_ruta_sistema_de_pruebas`).
 
 #![allow(dead_code)]
 

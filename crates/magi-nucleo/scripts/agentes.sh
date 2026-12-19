@@ -9,6 +9,9 @@
 # va siempre como argumento: nunca se interpola en una orden. En el host solo se
 # usa sh POSIX y, si existen, coreutils (timeout), systemctl, journalctl, docker,
 # podman y sudo, siempre por el nombre (el del PATH, nunca una ruta absoluta).
+# Las subórdenes que llaman a sudo («sudo_n», «sudo_validar», «ejecutar_sudo» y
+# «escribir») cambian antes de nada su PATH por el de las carpetas del sistema
+# (RUTA_SISTEMA, más abajo; Fase 18b, T166).
 #
 # Sin rangos de caracteres (de la «a» a la «z», del 0 al 9…): dependen del idioma
 # del host, y un canal exec no lo fija. Las listas van escritas carácter a
@@ -191,17 +194,39 @@
 
 set -u
 
+# Las carpetas del sistema (Fase 18b, T166). Las subórdenes que llaman a sudo
+# fijan PATH a esto antes de nada, con o sin vía libre: un «sudo» falso en
+# ~/.local/bin o en ~/bin (que una orden libre pudo dejar ahí) no recibe ni la
+# contraseña ni la orden, y lo mismo vale para lo que esas subórdenes llaman
+# por su nombre («timeout», «install», «sha256sum»…). La orden de un agente en
+# «ejecutar» sigue con el PATH de su usuario. Esta línea va UNA sola vez y
+# entera, sin nada más: las pruebas de MAGI (solo en las compilaciones de
+# depuración) la sustituyen para poner sus binarios falsos delante
+# (puerta_exec::con_ruta_sistema).
+RUTA_SISTEMA=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
 # La contraseña de sudo, lo PRIMERO de todo (ver «La contraseña de sudo» arriba):
 # la marca «MAGI-LISTO» y un solo «read». Antes de definir nada, de validar un
 # argumento o de detectar «timeout»: cuanto menos pase entre el último byte del
 # script y este «read», menos tiempo hay para que otro proceso se cuele en la
 # lectura. Si escribir la marca falla, el canal ya se cerró: no se lee ni se hace
-# nada. CLAVE es una variable del shell (nunca exportada).
+# nada. CLAVE es una variable del shell (nunca exportada). Antes, el PATH del
+# sistema (arriba).
+#
+# CONTRATO-S2-T1: «foto_sudo» entra en la primera rama (marca y contraseña) y
+# «preparar_libre» y «foto», en la segunda (solo el PATH del sistema), con sus
+# subórdenes, su despacho y su línea en «uso» (diseño del Sprint 2, §3).
 CLAVE=
 case "${1:-}" in
     sudo_validar|ejecutar_sudo|escribir)
+        PATH=$RUTA_SISTEMA
+        export PATH
         printf 'MAGI-LISTO\n' || exit 143
         IFS= read -r CLAVE || :
+        ;;
+    sudo_n)
+        PATH=$RUTA_SISTEMA
+        export PATH
         ;;
 esac
 

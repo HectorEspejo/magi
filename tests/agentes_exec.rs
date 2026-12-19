@@ -34,7 +34,7 @@ use magi::config::Rutas;
 use magi::modelo::{DatosHost, IdentidadRef};
 use magi::protocolo::{MensajeServidor, Secreto};
 use magi::servidor::puerta;
-use magi::servidor::puerta_exec::SCRIPT_AGENTES;
+use magi::servidor::puerta_exec::{con_ruta_sistema, SCRIPT_AGENTES};
 use magi_nucleo::terminal::tmux::{ARRANQUE, MARCA_FIN};
 
 use binarios::BinariosFalsos;
@@ -1676,8 +1676,12 @@ struct Salida {
 
 /// Ejecuta una suborden de `agentes.sh` como lo hace MAGI en el host: con el
 /// arranque mínimo en la línea de órdenes y el script ENTERO por la entrada
-/// estándar. `path` es el `PATH` del hijo (los falsos delante).
+/// estándar. `path` es el `PATH` del hijo (los falsos delante) y también su
+/// `RUTA_SISTEMA`, la de las subórdenes con sudo (T166): así nunca llegan al
+/// `sudo` real.
 fn script(argumentos: &[&str], entrada: &str, path: &str) -> Salida {
+    let entrada = con_ruta_sistema(entrada, path);
+    let entrada = entrada.as_str();
     let mut hijo = Command::new("/bin/sh")
         .arg("-c")
         .arg(ARRANQUE)

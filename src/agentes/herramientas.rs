@@ -34,6 +34,24 @@ pub struct RespuestaHerramienta {
 pub struct ErrorPuerta {
     pub codigo: CodigoError,
     pub mensaje: String,
+    /// Lo que el servidor necesita saber del fallo además del código, para la
+    /// vía libre (Fase 18b): **nunca viaja** (el agente solo ve `codigo` y
+    /// `mensaje`) y `nuevo` lo deja en `None`.
+    pub causa: Option<CausaError>,
+}
+
+/// Por qué falló algo, solo para el servidor (Fase 18b): lo que hace con ello
+/// la vía libre (`servidor::puerta_libre`). No se serializa ni llega al agente.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CausaError {
+    /// sudo rechazó la contraseña guardada con el permiso «hasta que acabe la
+    /// ventana» (salida 80): se olvida y el permiso vuelve a «pide permiso»
+    /// (`puerta_libre::clave_rechazada`).
+    ClaveRechazada,
+    /// El bloqueo de sudo con el que se preparó el host ya no está
+    /// (`ejecutar_libre` salió con 90 y su marca): el host se prepara otra vez
+    /// en su siguiente acción (`puerta_libre::bloqueo_perdido`).
+    BloqueoPerdido,
 }
 
 impl ErrorPuerta {
@@ -41,7 +59,15 @@ impl ErrorPuerta {
         Self {
             codigo,
             mensaje: mensaje.into(),
+            causa: None,
         }
+    }
+
+    /// El mismo error, con su causa para el servidor.
+    #[must_use]
+    pub fn con_causa(mut self, causa: CausaError) -> Self {
+        self.causa = Some(causa);
+        self
     }
 }
 

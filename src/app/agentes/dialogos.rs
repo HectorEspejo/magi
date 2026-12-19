@@ -496,8 +496,8 @@ impl FormularioModo {
             }
             _ => {}
         }
-        // Con Ctrl no se escribe nada (y `Ctrl+K` no da nada aquí: en el
-        // Sprint 2 abrirá la vía libre preparada, CONTRATO-S2-LIBRE).
+        // Con Ctrl no se escribe nada (y `Ctrl+K` no da nada aquí: abrirá la
+        // vía libre preparada, CONTRATO-S2-T4).
         if tecla.modifiers.contains(KeyModifiers::CONTROL) {
             return AccionModo::Nada;
         }

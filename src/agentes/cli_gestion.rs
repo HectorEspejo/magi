@@ -385,9 +385,11 @@ pub struct DelServidor {
     /// `AgentesConectados`, que va detrás de la `Bienvenida`; `None` si no
     /// llegó en el plazo.
     pub conectados: Option<Vec<InfoAgenteConectado>>,
-    /// `LibreAgentes`, si llegó antes que `AgentesConectados`.
-    // CONTRATO-S2-LIBRE: el servidor manda las vías libres con la Bienvenida.
-    pub libres: Vec<InfoLibreHost>,
+    /// Las vías libres: el servidor manda `LibreAgentes` (si hay alguna) antes
+    /// que `AgentesConectados`, detrás de la `Bienvenida`. `Some` con la lista
+    /// que llegó (vacía si `AgentesConectados` llegó sin una delante); `None`
+    /// si no se pudo saber (no llegó ninguna de las dos en el plazo).
+    pub libres: Option<Vec<InfoLibreHost>>,
 }
 
 // -------------------------------------------------------------- lo puro
@@ -495,13 +497,11 @@ pub fn armar(
     Vista {
         clave,
         modos,
-        libres: servidor.map(|servidor| {
+        libres: servidor.and_then(|servidor| {
             servidor
                 .libres
-                .iter()
-                .take(TOPE_FILAS)
-                .map(fila_de_libre)
-                .collect()
+                .as_ref()
+                .map(|lista| lista.iter().take(TOPE_FILAS).map(fila_de_libre).collect())
         }),
         conectados: servidor.and_then(|servidor| {
             servidor.conectados.as_ref().map(|lista| {
@@ -1107,10 +1107,12 @@ async fn cerrar(mut conexion: Conexion) {
 }
 
 /// Lo que el servidor sabe de los agentes, sin arrancarlo: las peticiones de
-/// la `Bienvenida` y los conectados de `AgentesConectados`, que va justo
-/// detrás (lo que llegue entre medias se salta, salvo las vías libres). Si
-/// `AgentesConectados` no llega en el plazo, los conectados quedan sin
-/// comprobar, pero las peticiones valen.
+/// la `Bienvenida`, las vías libres de `LibreAgentes` (que el servidor manda,
+/// si hay alguna, antes que los conectados) y los conectados de
+/// `AgentesConectados`, que va justo detrás (lo demás que llegue entre medias
+/// se salta). Si `AgentesConectados` no llega en el plazo, los conectados (y
+/// las vías libres, si tampoco llegó su lista) quedan sin comprobar, pero las
+/// peticiones valen.
 pub async fn consultar(rutas: &Rutas) -> Contestacion<DelServidor> {
     let fin = Instant::now() + PLAZO_SERVIDOR;
     let mut conexion = match conectar(rutas, fin).await {
@@ -1121,15 +1123,17 @@ pub async fn consultar(rutas: &Rutas) -> Contestacion<DelServidor> {
     let mut del_servidor = DelServidor {
         peticiones: std::mem::take(&mut conexion.peticiones),
         conectados: None,
-        libres: Vec::new(),
+        libres: None,
     };
     while let Ok(Some(Ok(linea))) = tokio::time::timeout_at(fin, conexion.lector.next()).await {
         match protocolo::decodificar::<MensajeServidor>(&linea) {
             Ok(MensajeServidor::AgentesConectados { lista }) => {
                 del_servidor.conectados = Some(lista);
+                // Sin `LibreAgentes` delante, no hay ninguna vía libre.
+                del_servidor.libres.get_or_insert_with(Vec::new);
                 break;
             }
-            Ok(MensajeServidor::LibreAgentes { lista }) => del_servidor.libres = lista,
+            Ok(MensajeServidor::LibreAgentes { lista }) => del_servidor.libres = Some(lista),
             _ => {}
         }
     }
@@ -1968,7 +1972,7 @@ mod pruebas {
         DelServidor {
             peticiones,
             conectados: Some(vec![conectado(2, "claude-code", 1_796_557_000)]),
-            libres: Vec::new(),
+            libres: Some(Vec::new()),
         }
     }
 
@@ -2145,7 +2149,7 @@ mod pruebas {
             EstadoPeticion::Pendiente,
             "systemctl restart nginx",
         )]);
-        del_servidor.libres = vec![InfoLibreHost {
+        del_servidor.libres = Some(vec![InfoLibreHost {
             modo_id: 20,
             host_id: 7,
             host: "web-01".into(),
@@ -2158,7 +2162,7 @@ mod pruebas {
             avisos: Vec::new(),
             recuentos: Default::default(),
             agentes: vec!["claude-code".into()],
-        }];
+        }]);
         let vista = armar(&lectura(), Some(&del_servidor), None, AHORA);
         let bruto = json(&vista);
         assert!(bruto.ends_with("}\n"), "{bruto}");
@@ -2266,12 +2270,23 @@ mod pruebas {
         let vacia = armar(&lectura(), Some(&vacio), None, AHORA);
         let valor: serde_json::Value = serde_json::from_str(&json(&vacia)).unwrap();
         assert_eq!(valor["peticiones"], serde_json::json!([]));
-        assert_eq!(valor["libres"], serde_json::json!([]));
-        // Sin `AgentesConectados` a tiempo, los conectados quedan sin comprobar.
+        // Sin `AgentesConectados` a tiempo (ni `LibreAgentes` delante), los
+        // conectados y las vías libres quedan sin comprobar: `null`, no `[]`.
         assert!(valor["conectados"].is_null());
+        assert!(valor["libres"].is_null());
         let salida = texto(&vacia, 0);
         assert!(salida.contains("Conectados: sin comprobar"), "{salida}");
-        assert!(salida.contains("sin vías libres abiertas"), "{salida}");
+        assert!(salida.contains("Vías libres: sin comprobar"), "{salida}");
+        // Con la lista de los conectados y ninguna vía libre delante: `[]`.
+        let sin_libres = DelServidor {
+            conectados: Some(Vec::new()),
+            libres: Some(Vec::new()),
+            ..DelServidor::default()
+        };
+        let vista = armar(&lectura(), Some(&sin_libres), None, AHORA);
+        let valor: serde_json::Value = serde_json::from_str(&json(&vista)).unwrap();
+        assert_eq!(valor["libres"], serde_json::json!([]));
+        assert!(texto(&vista, 0).contains("sin vías libres abiertas"));
     }
 
     #[test]
