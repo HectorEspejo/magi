@@ -46,9 +46,7 @@ const TAMANOS: [(u16, u16); 3] = [(40, 12), (80, 24), (200, 60)];
 /// Los dos del modo estrecho que se miran bloque a bloque.
 const ESTRECHOS: [(u16, u16); 2] = [(40, 12), (60, 20)];
 
-/// Una fecha de partida lejana para los modos: sus caducidades salen en el
-/// futuro y sus horas no dependen del día.
-const FUTURO: &str = "2099-01-01T10:00:00+00:00";
+/// Una fecha de partida pasada para el modo caducado de ejemplo.
 const PASADO: &str = "2020-01-01T10:00:00+00:00";
 
 /// La clave de ejemplo: nada de ella es un valor real.
@@ -110,17 +108,18 @@ fn sembrar(rutas: &Rutas, con_agentes: bool) -> Ids {
         let dar = |modo, destinos: &[DestinoModo], minutos, desde: &str| {
             magi::almacen::agentes::dar_modo(conexion, modo, destinos, minutos, desde).unwrap()
         };
+        let ahora = magi::modelo::fecha_ahora();
         dar(
             ModoAgente::ConAprobacion,
             &[DestinoModo::Host(web01)],
             8 * 60,
-            FUTURO,
+            &ahora,
         );
         dar(
             ModoAgente::Mirar,
             &[DestinoModo::Grupo(produccion)],
             24 * 60,
-            FUTURO,
+            &ahora,
         );
         // La vía libre se da ahora: lo que le queda («4 h») no depende del
         // día.
@@ -128,7 +127,7 @@ fn sembrar(rutas: &Rutas, con_agentes: bool) -> Ids {
             ModoAgente::Libre,
             &[DestinoModo::Etiqueta("staging".to_string())],
             240,
-            &magi::modelo::fecha_ahora(),
+            &ahora,
         );
         dar(ModoAgente::Mirar, &[DestinoModo::Todos], 60, PASADO);
     }
@@ -351,6 +350,7 @@ pub(crate) fn instantanea(prueba: &AppPrueba, nombre: &str) {
     ajustes.add_filter(r"\b\d\d:\d\d:\d\d\b", "HH:MM:SS");
     // Desde cuándo está conectado un agente (hoy: la hora y los minutos).
     ajustes.add_filter(r"desde (\d\d/\d\d )?\d\d:\d\d\b", "desde HH:MM");
+    ajustes.add_filter(r"\b\d\d/\d\d \d\d:\d\d\b", "01/01 12:00");
     // Lo que le queda a la vía libre de ejemplo, que se dio por 4 h al
     // sembrar: «4 h» o, si el minuto cambia en medio, «3 h 59 min» (y en la
     // barra, «LIBRE 240m» o «LIBRE 239m»).
@@ -456,7 +456,7 @@ fn instantaneas_de_modos_con_el_modo_elegido_entero() {
                     ModoAgente::Mirar,
                     &[DestinoModo::Grupo(grupo)],
                     8 * 60,
-                    FUTURO,
+                    &magi::modelo::fecha_ahora(),
                 )
                 .unwrap();
             }
@@ -625,6 +625,7 @@ fn preparacion(
         calculadora: Calculadora::Sha256sum,
         procesos: FuenteProcesos::Proc,
         escribibles: Vec::new(),
+        ptrace: magi::protocolo::Ptrace::Cerrado,
     }
 }
 
@@ -816,6 +817,7 @@ fn libres_de_ejemplo(prueba: &AppPrueba, web01: i64) -> Vec<InfoLibreHost> {
         avisos,
         recuentos: RecuentosLibre::default(),
         agentes: vec!["claude".to_string()],
+        ptrace: false,
     };
     vec![
         host(
@@ -1112,12 +1114,18 @@ pub(crate) fn dialogos() -> Vec<(&'static str, FabricaDialogo)> {
             crate::vistas_t::resumen_de_ejemplo(),
         ))))
     };
+    let retencion = || {
+        let mut dialogo = crate::vistas_v::dialogo_de_ejemplo();
+        dialogo.desplazamiento = 0;
+        Dialogo::Retencion(Box::new(dialogo))
+    };
     vec![
         ("MODO PARA AGENTES", Box::new(modo) as FabricaDialogo),
         ("ACEPTAR LA VÍA LIBRE", Box::new(aceptar)),
         ("CONFIGURAR UN AGENTE", Box::new(configurar)),
         ("LO QUE VIO EL AGENTE", Box::new(salida)),
         ("FIN DE LA VÍA LIBRE", Box::new(fin)),
+        ("SUDO RETENIDO", Box::new(retencion)),
     ]
 }
 

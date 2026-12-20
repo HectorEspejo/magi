@@ -177,8 +177,11 @@ pub const AGENTE_LIBRE_FOTO: &str = "agente_libre_foto";
 /// Acabó una vía libre: por host, recuentos, rutas escritas, cambios de la foto
 /// (rutas y clase), procesos que siguen (tapados) y si se pudo comprobar.
 pub const AGENTE_LIBRE_CERRADO: &str = "agente_libre_cerrado";
+/// Se liberó una retención de la contraseña de sudo (host, motivo, cambios,
+/// procesos, ptrace, sin_respuesta y por qué; Fase 18c).
+pub const SUDO_RETENCION_LIBERADA: &str = "sudo_retencion_liberada";
 
-pub const TIPOS: [&str; 73] = [
+pub const TIPOS: [&str; 74] = [
     CONEXION_ABIERTA,
     CONEXION_FALLIDA,
     HUELLA_ACEPTADA,
@@ -252,6 +255,7 @@ pub const TIPOS: [&str; 73] = [
     AGENTES_MIGRADOS,
     AGENTE_LIBRE_FOTO,
     AGENTE_LIBRE_CERRADO,
+    SUDO_RETENCION_LIBERADA,
 ];
 
 /// Filtros rápidos de la vista Registro (`t` cicla por ellos).
@@ -333,6 +337,7 @@ pub const FILTROS: [(&str, &[&str]); 11] = [
             AGENTES_MIGRADOS,
             AGENTE_LIBRE_FOTO,
             AGENTE_LIBRE_CERRADO,
+            SUDO_RETENCION_LIBERADA,
         ],
     ),
 ];
@@ -507,8 +512,13 @@ mod pruebas {
             (AGENTES_MIGRADOS, "agentes_migrados"),
             (AGENTE_LIBRE_FOTO, "agente_libre_foto"),
             (AGENTE_LIBRE_CERRADO, "agente_libre_cerrado"),
+            (SUDO_RETENCION_LIBERADA, "sudo_retencion_liberada"),
         ];
-        assert_eq!(TIPOS.len(), 73, "65 de antes y los ocho de la Fase 18b");
+        assert_eq!(
+            TIPOS.len(),
+            74,
+            "65 de antes, los ocho de la 18b y uno de la 18c"
+        );
         let filtro_agentes = FILTROS
             .iter()
             .find(|(nombre, _)| *nombre == "agentes")
@@ -516,8 +526,8 @@ mod pruebas {
             .expect("el filtro «agentes» existe");
         assert_eq!(
             filtro_agentes.len(),
-            17,
-            "los nueve de la F18 y los ocho de la 18b"
+            18,
+            "los nueve de la F18, los ocho de la 18b y uno de la 18c"
         );
         for (constante, texto) in nuevos {
             assert_eq!(constante, texto);

@@ -96,6 +96,7 @@ use crate::agentes::foto::{
 };
 use crate::agentes::herramientas::{CausaError, ErrorPuerta, PeticionRemota, RespuestaHerramienta};
 use crate::agentes::ordenes_lectura::{es_orden_de_lectura, requiere_linux};
+use crate::agentes::peticiones::Ptrace;
 use crate::agentes::peticiones::{Bloqueo, NecesidadSudo};
 use crate::agentes::protocolo::CodigoError;
 use crate::agentes::salida::{salida_para_agente, Origen, SalidaParaAgente};
@@ -104,7 +105,7 @@ use crate::config::Rutas;
 use crate::modelo::{servicios_de, Host, Sondeo};
 use crate::protocolo::Secreto;
 
-use super::conexiones::{ConexionTomada, UsoCanal};
+use super::conexiones::{ConexionTomada, HuellaConexion, UsoCanal};
 use super::puerta_herramientas::{
     acotar_respuesta, clasificar_error_conexion, tomar_conexion, tomar_conexion_para, Estado,
     Resultado, MENSAJE_FALLO_CONEXION, MENSAJE_INALCANZABLE,
@@ -116,6 +117,112 @@ use super::servicios::{ejecutar_suborden_en, SalidaCanal};
 /// la marca `#MAGI-FIN` (sin ella, el arranque sale con 70 sin ejecutar nada).
 /// Sprint 2 le añade `escribir`.
 pub const SCRIPT_AGENTES: &str = include_str!("../../crates/magi-nucleo/scripts/agentes.sh");
+
+/// Las pistas de que el shell de acceso es csh o tcsh (Fase 18c): los mensajes
+/// que dan esos shells cuando el script de MAGI no entra en su sintaxis.
+const PISTAS_CSH: [&str; 4] = [
+    "Command not found.",
+    "Undefined variable.",
+    "Illegal variable name.",
+    "Unmatched",
+];
+
+/// ¿La salida de error parece de csh o tcsh?
+pub(crate) fn pistas_csh(salida: &[u8]) -> bool {
+    if salida.is_empty() {
+        return false;
+    }
+    let texto = String::from_utf8_lossy(salida);
+    PISTAS_CSH.iter().any(|pista| texto.contains(pista))
+}
+
+/// ¿Está recordado que el shell de acceso de este host no se soporta? Una hora
+/// o hasta que cambien sus datos de conexión.
+pub(super) fn shell_no_soportado_en_cache(
+    estado: &super::EstadoServidor,
+    host: &Host,
+) -> Option<String> {
+    let (huella, hasta, mensaje) = estado.shell_no_soportado.get(&host.id)?;
+    if std::time::Instant::now() < *hasta && *huella == HuellaConexion::de(host) {
+        Some(mensaje.clone())
+    } else {
+        None
+    }
+}
+
+fn shell_de_passwd(passwd: &str, usuario: &str) -> Option<String> {
+    for linea in passwd.lines() {
+        let campos: Vec<&str> = linea.split(':').collect();
+        if campos.first() == Some(&usuario) {
+            return Some(campos.get(6).copied().unwrap_or("").to_string());
+        }
+    }
+    None
+}
+
+fn mensaje_shell_no_soportado(host: &Host, passwd: Result<String, String>) -> Option<String> {
+    let usuario = host
+        .usuario
+        .clone()
+        .unwrap_or_else(crate::conexion::usuario_local);
+    match passwd {
+        Ok(texto) => match shell_de_passwd(&texto, &usuario) {
+            Some(shell) => {
+                let nombre = shell.rsplit('/').next().unwrap_or("").trim();
+                match nombre {
+                    "csh" | "tcsh" => Some(format!(
+                        "el shell de acceso es {nombre}: MAGI necesita sh, bash, dash, zsh o fish"
+                    )),
+                    "" => Some(
+                        "el shell de acceso es probablemente csh o tcsh: MAGI necesita sh, bash, dash, zsh o fish"
+                            .to_string(),
+                    ),
+                    _ => None,
+                }
+            }
+            None => Some(
+                "el shell de acceso es probablemente csh o tcsh: MAGI necesita sh, bash, dash, zsh o fish"
+                    .to_string(),
+            ),
+        },
+        Err(_) => Some(
+            "el shell de acceso es probablemente csh o tcsh: MAGI necesita sh, bash, dash, zsh o fish"
+                .to_string(),
+        ),
+    }
+}
+
+/// Confirma por SFTP si el shell de acceso del host es csh o tcsh (Fase 18c),
+/// con una conexión que ya está tomada. Lo recuerda una hora o hasta que
+/// cambien los datos de conexión del host.
+pub(super) async fn detectar_shell_no_soportado(
+    estado: &Estado,
+    host: &Host,
+    handle: &Arc<russh::client::Handle<Cliente>>,
+) -> Option<String> {
+    let cached = {
+        let estado_bloqueado = estado.lock().await;
+        shell_no_soportado_en_cache(&estado_bloqueado, host)
+    };
+    if cached.is_some() {
+        return cached;
+    }
+    let passwd =
+        super::sftp::leer_passwd_por_handle(Arc::clone(handle), Duration::from_secs(10)).await;
+    let mensaje = mensaje_shell_no_soportado(host, passwd)?;
+    {
+        let mut estado_bloqueado = estado.lock().await;
+        estado_bloqueado.shell_no_soportado.insert(
+            host.id,
+            (
+                HuellaConexion::de(host),
+                std::time::Instant::now() + Duration::from_secs(60 * 60),
+                mensaje.clone(),
+            ),
+        );
+    }
+    Some(mensaje)
+}
 
 /// Las carpetas del sistema que fijan como `PATH` las subórdenes de
 /// `agentes.sh` que llaman a sudo (Fase 18b, T166): la línea `RUTA_SISTEMA=` del
@@ -130,6 +237,9 @@ pub const RUTA_SISTEMA: &str = "/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/sbin:/u
 /// El principio de esa línea.
 const LINEA_RUTA_SISTEMA: &str = "RUTA_SISTEMA=";
 
+/// El principio de la línea `PTRACE_FORZADO=` de `agentes.sh` (solo pruebas).
+const LINEA_PTRACE_FORZADO: &str = "PTRACE_FORZADO=";
+
 /// El principio de la línea `RAIZ_EJECUCION=` de `agentes.sh` (revisión de
 /// cierre, R5): donde están los directorios de ejecución de los usuarios
 /// (`/run/user`), que el grupo C de la foto mira. Las pruebas la cambian para
@@ -143,6 +253,10 @@ const LINEA_RAIZ_EJECUCION: &str = "RAIZ_EJECUCION=";
 /// manda el script.
 static HAY_RUTAS_SISTEMA: AtomicBool = AtomicBool::new(false);
 static RUTAS_SISTEMA: LazyLock<std::sync::Mutex<HashMap<PathBuf, PathBuf>>> =
+    LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+/// Gancho de ptrace forzado por servidor (solo depuración): valor de la línea
+/// `ptrace` de `preparar_libre` (por ejemplo `0`, `1`, `sin_yama`...).
+static PTRACE_DE_PRUEBAS: LazyLock<std::sync::Mutex<HashMap<PathBuf, String>>> =
     LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 
 /// Gancho de pruebas (`#[doc(hidden)]`): el servidor de esas rutas manda
@@ -169,6 +283,28 @@ pub fn fijar_ruta_sistema_de_pruebas(rutas: &Rutas, delante: Option<&Path>) {
             HAY_RUTAS_SISTEMA.store(true, Ordering::SeqCst);
         }
         None => {
+            mapa.remove(&clave);
+        }
+    }
+}
+
+/// Gancho de pruebas (`#[doc(hidden)]`): fuerza el valor de la línea `ptrace`
+/// de `preparar_libre` en el servidor de esas rutas (`None` lo quita). Solo
+/// actúa en depuración; en release no hace nada.
+#[doc(hidden)]
+pub fn fijar_ptrace_de_pruebas(rutas: &Rutas, valor: Option<&str>) {
+    if !cfg!(debug_assertions) {
+        return;
+    }
+    let clave = super::puerta::dir_puerta(rutas);
+    let mut mapa = PTRACE_DE_PRUEBAS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    match valor {
+        Some(valor) if !valor.contains(['\'', '\n', '\r', '\0']) => {
+            mapa.insert(clave, valor.to_string());
+        }
+        _ => {
             mapa.remove(&clave);
         }
     }
@@ -238,6 +374,13 @@ pub fn con_raiz_ejecucion(script: &str, raiz: &str) -> String {
     con_linea(script, LINEA_RAIZ_EJECUCION, raiz)
 }
 
+/// Sustituye `PTRACE_FORZADO=` por el valor de una prueba de caja.
+#[doc(hidden)]
+#[must_use]
+pub fn con_ptrace_forzado(script: &str, valor: &str) -> String {
+    con_linea(script, LINEA_PTRACE_FORZADO, valor)
+}
+
 /// `agentes.sh` con `ruta_sistema` en su línea `RUTA_SISTEMA=` (pruebas de caja,
 /// `#[doc(hidden)]`).
 #[doc(hidden)]
@@ -251,14 +394,30 @@ pub fn script_agentes_con_ruta_sistema(ruta_sistema: &str) -> String {
 /// su `RAIZ_EJECUCION`).
 async fn script_de(estado: &Estado) -> Cow<'static, str> {
     let rutas = estado.lock().await.rutas.clone();
-    match delante_de_pruebas(&rutas) {
+    let mut script = match delante_de_pruebas(&rutas) {
         Some(delante) => {
             let script = con_ruta_sistema(SCRIPT_AGENTES, &ruta_con_delante(&delante));
             let raiz = raiz_ejecucion_de_pruebas(&delante);
             Cow::Owned(con_raiz_ejecucion(&script, &raiz.to_string_lossy()))
         }
         None => Cow::Borrowed(SCRIPT_AGENTES),
+    };
+    if let Some(ptrace) = ptrace_de_pruebas(&rutas) {
+        script = Cow::Owned(con_ptrace_forzado(script.as_ref(), &ptrace));
     }
+    script
+}
+
+/// Valor de `ptrace` forzado para ese servidor en pruebas, si hay.
+fn ptrace_de_pruebas(rutas: &Rutas) -> Option<String> {
+    if !cfg!(debug_assertions) {
+        return None;
+    }
+    PTRACE_DE_PRUEBAS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&super::puerta::dir_puerta(rutas))
+        .cloned()
 }
 
 /// La carpeta del gancho de pruebas del servidor de esas rutas (solo en las
@@ -1180,6 +1339,7 @@ async fn ejecutar_con_suborden(
     let script = script_de(estado).await;
     let tomada = tomar_conexion(estado, peticion, UsoCanal::Subsistema).await?;
     let resultado = correr_orden(
+        estado,
         &tomada,
         peticion,
         (&argumentos, &script),
@@ -1199,7 +1359,9 @@ async fn ejecutar_con_suborden(
 /// herramienta: la orden terminó. Lo son el plazo vencido (124 con el plazo
 /// cumplido, o el canal sin cerrar a tiempo), el canal cortado sin código de
 /// salida y, en una orden libre, el bloqueo que ya no está (90 con su marca).
+#[allow(clippy::too_many_arguments)]
 async fn correr_orden(
+    estado: &Estado,
     tomada: &ConexionTomada,
     peticion: &PeticionRemota,
     (argumentos, script): (&[String], &str),
@@ -1219,6 +1381,16 @@ async fn correr_orden(
     let duracion = inicio.elapsed();
     let captura = resultado.map_err(|fallo| fallo.como_error(&mensaje_plazo_orden(segundos)))?;
 
+    if pistas_csh(&captura.stderr)
+        && detectar_shell_no_soportado(estado, &peticion.host, &tomada.handle)
+            .await
+            .is_some()
+    {
+        return Err(ErrorPuerta::nuevo(
+            CodigoError::FalloRemoto,
+            crate::agentes::peticiones::MENSAJE_CSH_AGENTE,
+        ));
+    }
     let codigo = captura.codigo_final();
     // Con contraseña (`ejecutar_sudo`), un fallo del propio sudo antes de ejecutar
     // la orden: no es un código de la orden.
@@ -1692,6 +1864,7 @@ pub(super) async fn ejecutar_con_sudo(
         // aunque la orden tenga NOPASSWD).
         let Some(clave_dada) = clave else {
             return correr_orden(
+                estado,
                 &tomada,
                 peticion,
                 (&argumentos, &script),
@@ -1725,6 +1898,7 @@ pub(super) async fn ejecutar_con_sudo(
         // Con la marca de por medio (la contraseña va después de verla), el margen
         // incluye lo que puede tardar en llegar.
         correr_orden(
+            estado,
             &tomada,
             peticion,
             (&argumentos, &script),
@@ -1876,6 +2050,17 @@ async fn capturar_libre(
         limite,
     )
     .await;
+    if let Ok(captura) = &resultado {
+        if pistas_csh(&captura.stderr) {
+            if let Some(mensaje) =
+                detectar_shell_no_soportado(estado, &destino.host, &tomada.handle).await
+            {
+                tomada.soltar().await;
+                return Err(ErrorPuerta::nuevo(CodigoError::FalloRemoto, mensaje)
+                    .con_causa(CausaError::ShellNoSoportado));
+            }
+        }
+    }
     tomada.soltar().await;
     resultado.map_err(|fallo| fallo.como_error(mensaje_plazo))
 }
@@ -1918,6 +2103,13 @@ pub(super) async fn preparar_libre(
     estado: &Estado,
     destino: &DestinoLibre,
 ) -> Result<Preparacion, ErrorPuerta> {
+    if let Some(mensaje) = {
+        let estado_bloqueado = estado.lock().await;
+        shell_no_soportado_en_cache(&estado_bloqueado, &destino.host)
+    } {
+        return Err(ErrorPuerta::nuevo(CodigoError::FalloRemoto, mensaje)
+            .con_causa(CausaError::ShellNoSoportado));
+    }
     let limite = Instant::now() + PLAZO_PREPARAR_LIBRE;
     let captura = capturar_libre(
         estado,
@@ -1948,6 +2140,7 @@ pub(super) async fn preparar_libre(
 /// sudo\tsin_clave|con_clave|no_permitido|sin_sudo|plazo|root|necesita_tty|desconocido|parcial
 /// hash\tsha256sum|shasum|no
 /// procesos\tproc|ps|no
+/// ptrace\t0|1|2|3|sin_yama|ilegible|no_aplica   (Fase 18c)
 /// escribible\t<carpeta>        (ninguna, una o varias; revisión de cierre, R4)
 /// FIN
 /// ```
@@ -1988,6 +2181,7 @@ pub(super) fn leer_preparacion(salida: &[u8]) -> Result<Preparacion, &'static st
     let mut sudo = None;
     let mut calculadora = None;
     let mut procesos = None;
+    let mut ptrace = None;
     let mut escribibles: Vec<String> = Vec::new();
     let mut vistas_escribibles: Vec<&str> = Vec::new();
     let mut fin = false;
@@ -2050,6 +2244,15 @@ pub(super) fn leer_preparacion(salida: &[u8]) -> Result<Preparacion, &'static st
                 &mut procesos,
                 FuenteProcesos::de_texto(valor).ok_or("procesos no válido")?,
             ),
+            "ptrace" => poner(
+                &mut ptrace,
+                match valor {
+                    "0" | "sin_yama" | "ilegible" => Ptrace::Abierto,
+                    "1" | "2" | "3" => Ptrace::Cerrado,
+                    "no_aplica" => Ptrace::NoAplica,
+                    _ => return Err("ptrace no válido"),
+                },
+            ),
             _ => return Err("una clave desconocida"),
         };
         if repetida {
@@ -2068,6 +2271,7 @@ pub(super) fn leer_preparacion(salida: &[u8]) -> Result<Preparacion, &'static st
         calculadora: calculadora.ok_or("falta hash")?,
         procesos: procesos.ok_or("faltan los procesos")?,
         escribibles,
+        ptrace: ptrace.ok_or("falta ptrace")?,
     })
 }
 
@@ -2319,6 +2523,7 @@ async fn correr_con_bloqueo(
     let script = script_de(estado).await;
     let tomada = tomar_conexion(estado, peticion, UsoCanal::Subsistema).await?;
     let resultado = correr_orden(
+        estado,
         &tomada,
         peticion,
         (&argumentos, &script),
@@ -2780,6 +2985,19 @@ pub(super) async fn estado_host(estado: &Estado, peticion: &PeticionRemota) -> R
     let inicio = Instant::now();
     let limite = inicio + PLAZO_SONDEO;
     let resultado = ejecutar_en_canal(&tomada.handle, OrdenCanal::Linea(&comando), limite).await;
+    if let Ok(captura) = &resultado {
+        if pistas_csh(&captura.stderr)
+            && detectar_shell_no_soportado(estado, &peticion.host, &tomada.handle)
+                .await
+                .is_some()
+        {
+            tomada.soltar().await;
+            return Err(ErrorPuerta::nuevo(
+                CodigoError::FalloRemoto,
+                crate::agentes::peticiones::MENSAJE_CSH_AGENTE,
+            ));
+        }
+    }
     tomada.soltar().await;
     let captura = resultado.map_err(|fallo| {
         fallo.como_error("El host no contestó al sondeo a tiempo. Prueba más tarde.")
@@ -3792,6 +4010,19 @@ mod pruebas {
         }
         if let Some(busybox) = std::env::var_os("MAGI_BUSYBOX") {
             accesos.push(vec![busybox.to_string_lossy().into_owned(), "sh".into()]);
+        }
+        for (nombre, previo) in [("fish", "--no-config"), ("zsh", "-f")] {
+            let encontrado = ["/usr/bin", "/bin", "/usr/local/bin"]
+                .into_iter()
+                .map(|carpeta| Path::new(carpeta).join(nombre))
+                .find(|ruta| ruta.exists());
+            match encontrado {
+                Some(ruta) => accesos.push(vec![ruta.display().to_string(), previo.into()]),
+                None if std::env::var_os("CI").is_some() => {
+                    panic!("falta {nombre} en CI para las líneas del exec")
+                }
+                None => {}
+            }
         }
         for acceso in &accesos {
             let correr = |ruta: &Path, path: String| {
@@ -5012,13 +5243,14 @@ mod pruebas {
         texto
     }
 
-    const CLAVES_BUENAS: [&str; 6] = [
+    const CLAVES_BUENAS: [&str; 7] = [
         "root\tno",
         "grupos\tdocker lxd",
         "bloqueo\tsetpriv",
         "sudo\tsin_clave",
         "hash\tsha256sum",
         "procesos\tproc",
+        "ptrace\t1",
     ];
 
     #[test]
@@ -5035,6 +5267,7 @@ mod pruebas {
                 calculadora: Calculadora::Sha256sum,
                 procesos: FuenteProcesos::Proc,
                 escribibles: Vec::new(),
+                ptrace: Ptrace::Cerrado,
             }
         );
         // Las claves, en cualquier orden; sin salto tras FIN también vale.
@@ -5054,6 +5287,7 @@ mod pruebas {
                 "sudo\troot",
                 "hash\tno",
                 "procesos\tps",
+                "ptrace\tno_aplica",
             ])
             .as_bytes(),
         )
@@ -5072,6 +5306,7 @@ mod pruebas {
                 "sudo\tplazo",
                 "hash\tshasum",
                 "procesos\tno",
+                "ptrace\t0",
             ])
             .as_bytes(),
         )
@@ -5158,6 +5393,7 @@ mod pruebas {
             con_linea("sudo\tsin_clave", "sudo\tsiempre"),
             con_linea("hash\tsha256sum", "hash\tmd5sum"),
             con_linea("procesos\tproc", "procesos\ttodos"),
+            con_linea("ptrace\t1", "ptrace\tcuatro"),
             // Grupos: uno que no es de los de root, repetido, vacío o con dos
             // espacios.
             con_linea("grupos\tdocker lxd", "grupos\tdocker wheel"),
@@ -5170,6 +5406,7 @@ mod pruebas {
             con_linea("root\tno\n", "root\tno\notra\tcosa\n"),
             con_linea("root\tno\n", ""),
             con_linea("hash\tsha256sum\n", ""),
+            con_linea("ptrace\t1\n", ""),
             con_linea("root\tno\n", "root no\n"),
             // Escribibles (R4): repetida, relativa, vacía, con «//», con barra
             // final, solo «/», con un campo de más, con control y de más.
@@ -5568,5 +5805,50 @@ running as root.\n";
         assert!(error_de_foto(ErrorFoto::Invalida(7))
             .mensaje
             .contains("línea 7"));
+    }
+
+    #[test]
+    fn csh_y_tcsh_se_reconocen_por_sus_pistas_y_por_passwd() {
+        for pista in [
+            "Command not found.",
+            "Undefined variable.",
+            "Illegal variable name.",
+            "Unmatched '",
+        ] {
+            assert!(pistas_csh(pista.as_bytes()), "{pista}");
+        }
+        assert!(!pistas_csh(b""));
+        assert!(!pistas_csh(b"bash: orden no encontrada"));
+        let host = crate::modelo::host_de_prueba();
+        let passwd = |shell: &str| {
+            Ok(format!(
+                "root:x:0:0:root:/root:/bin/bash\nusuario:x:1000:1000:usuario:/home/usuario:{shell}\n"
+            ))
+        };
+        assert_eq!(
+            mensaje_shell_no_soportado(&host, passwd("/bin/tcsh")),
+            Some(
+                "el shell de acceso es tcsh: MAGI necesita sh, bash, dash, zsh o fish".to_string()
+            )
+        );
+        assert_eq!(
+            mensaje_shell_no_soportado(&host, passwd("/bin/csh")),
+            Some("el shell de acceso es csh: MAGI necesita sh, bash, dash, zsh o fish".to_string())
+        );
+        assert_eq!(mensaje_shell_no_soportado(&host, passwd("/bin/bash")), None);
+        assert_eq!(
+            mensaje_shell_no_soportado(&host, passwd("")),
+            Some(
+                "el shell de acceso es probablemente csh o tcsh: MAGI necesita sh, bash, dash, zsh o fish"
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            mensaje_shell_no_soportado(&host, Err("sin sftp".to_string())),
+            Some(
+                "el shell de acceso es probablemente csh o tcsh: MAGI necesita sh, bash, dash, zsh o fish"
+                    .to_string()
+            )
+        );
     }
 }

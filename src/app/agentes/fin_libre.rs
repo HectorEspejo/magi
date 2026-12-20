@@ -966,6 +966,8 @@ mod pruebas {
             sin_mirar: 0,
             grupos_sin_comprobar: Vec::new(),
             en_rojo: false,
+            retenida: false,
+            ptrace: crate::agentes::peticiones::Ptrace::Cerrado,
         }
     }
 

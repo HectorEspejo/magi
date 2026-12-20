@@ -1,0 +1,15 @@
+---
+source: tests/redimensionado/vistas_r.rs
+---
+┌ MAGI · FLOTA ── 0 hosts · 0 nominal ─┐
+│┌ SUDO RETENIDO · db-03 ─────────────┐│
+││La contraseña de sudo no sale hacia ││
+││db-03 sin que lo veas: una vía libre││
+││hizo algo aquí y dejó procesos      ││
+││vivos; no acabó limpia.             ││
+││                                    ││
+││⚠ cambió   ~/.bashrc                ││
+││ ^K liberar (cuando lo hayas visto  ││
+││entero) · ↑↓ mover · esc cerrar     ││
+└└────────────────────────────────────┘┘
+ ↵ ssh  r sondear  ⇥ detalle  ? más

@@ -1,0 +1,27 @@
+---
+source: tests/redimensionado/vistas_r.rs
+---
+┌ MAGI · AGENTES ──────────────────────────────────────────────────────────────┐
+│ PETICIONES · 0 ──────────────────────────────────────────────────────────────│
+│  sin peticiones                                                              │
+│ MODOS · 0 ──────────────────────────────────│ CONECTADOS · 0 ────────────────│
+│▸⚠ sudo retenido hetzner-01       01/01 12:00│  Sin clave: pulsa c para       │
+│  ▸ sudo retenido · hetzner-01 · desde 01/01 │  configurar un agente          │
+│    13:20 · una vía libre hizo algo aquí y   │                                │
+│    dejó procesos vivos; no acabó limpia · l │                                │
+│    liberar                                  │                                │
+│ ACTIVIDAD · 0 ───────────────────────────────────────────────────────────────│
+│  sin actividad: lo que hagan los agentes sale aquí                           │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
+ m modo  r renovar  x quitar  l liberar sudo  c configurar  X cortar  ? más

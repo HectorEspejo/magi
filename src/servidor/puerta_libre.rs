@@ -124,9 +124,9 @@ use crate::agentes::foto::{
 use crate::agentes::herramientas::{CausaError, ErrorPuerta};
 use crate::agentes::modos;
 use crate::agentes::peticiones::{
-    AvisoArranque, Bloqueo, ClasePreparado, Comprobacion, EstadoLibre, HostPreparado,
-    InfoLibreHost, MotivoFin, NecesidadSudo, RecuentosLibre, ResumenHostLibre, ResumenLibre,
-    SudoLibre, SudoRegistro,
+    motivo_retencion_largo, AvisoArranque, Bloqueo, ClasePreparado, Comprobacion, EstadoLibre,
+    HostPreparado, InfoLibreHost, InfoRetencionSudo, MotivoFin, NecesidadSudo, Ptrace,
+    RecuentosLibre, ResumenHostLibre, ResumenLibre, SudoLibre, SudoRegistro,
 };
 use crate::agentes::protocolo::{ClientePuerta, CodigoError};
 use crate::almacen::agentes::{DestinoModo, ModoAgente, ModoDado};
@@ -244,6 +244,16 @@ const OTRA_CONEXION: &str = "la conexión del host cambió con la vía libre abi
 const MOTIVO_RETENIDA: &str = "este host tiene una vía libre (o tuvo una que no acabó limpia): \
                                la contraseña de sudo solo sale por la aprobación de agentes, que \
                                antes compara su arranque y lo programado";
+use crate::agentes::peticiones::SHELL_NO_SOPORTADO;
+/// La línea de ptrace abierto en PREPARADO y en la aprobación de sudo (Fase
+/// 18c).
+pub(super) const LINEA_PTRACE_PREPARADO: &str = "ptrace abierto: con vía libre, el agente puede \
+     colarse en otros procesos tuyos de este host. Ciérralo: kernel.yama.ptrace_scope=1";
+/// La línea de ptrace en el diálogo SUDO RETENIDO.
+const LINEA_PTRACE_RETENIDA: &str = "⚠ ptrace abierto en este host: un proceso tuyo que ya \
+     existía pudo quedar tomado y leer lo que escribas. Ciérralo con kernel.yama.ptrace_scope=1.";
+const PLAZO_CERROJO_SERVICIOS: Duration = Duration::from_secs(60);
+const MENSAJE_PLAZO_ESPERA: &str = "hay algo de la vía libre corriendo: espera";
 
 /// Lo que se dice cuando la contraseña no sale porque algo corre por la vía
 /// libre del host (el cerrojo de sudo no se consiguió a tiempo).
@@ -440,6 +450,9 @@ struct HostLibre {
     /// L8): mientras tanto, las lecturas siguen con él (dan 90 en vez de
     /// correr sin bloqueo).
     bloqueo_perdido: Option<Bloqueo>,
+    /// ptrace estaba abierto cuando se preparó (Fase 18c): se conserva aunque
+    /// la preparación se pierda, para retener al cerrar.
+    ptrace_abierto: bool,
     recuentos: RecuentosLibre,
     rutas_escritas: Vec<String>,
     acciones: Vec<String>,
@@ -473,6 +486,7 @@ impl HostLibre {
             sudo_ventana: false,
             heredada: false,
             bloqueo_perdido: None,
+            ptrace_abierto: false,
             recuentos: RecuentosLibre::default(),
             rutas_escritas: Vec::new(),
             acciones: Vec::new(),
@@ -605,6 +619,7 @@ impl HostLibre {
     fn aplicar_preparado(&mut self, preparado: &Preparado, aceptada: bool) {
         if preparado.preparacion.is_ok() {
             self.bloqueo_perdido = None;
+            self.ptrace_abierto = preparado.fila.ptrace.es_abierto();
         }
         match (&preparado.preparacion, preparado.fila.clase) {
             (Ok(preparacion), ClasePreparado::Verde | ClasePreparado::Amarillo) => {
@@ -670,6 +685,11 @@ impl HostLibre {
             avisos,
             recuentos: self.recuentos,
             agentes: self.agentes.iter().cloned().collect(),
+            ptrace: self.ptrace_abierto
+                || self
+                    .preparacion
+                    .as_ref()
+                    .is_some_and(|preparacion| preparacion.ptrace.es_abierto()),
         }
     }
 
@@ -823,6 +843,16 @@ struct Recuperado {
     guardado: Option<EstadoGuardado>,
 }
 
+/// El último aviso de retención de un host (Fase 18c): su número y lo que se
+/// comparó, para saber si cambió entre pintarlo y liberar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AvisoGuardado {
+    n: u64,
+    motivo: String,
+    lineas: Vec<String>,
+    sin_respuesta: bool,
+}
+
 /// Lo que concilia la memoria con la base de datos.
 struct Leido<'a> {
     modos: &'a [ModoDado],
@@ -880,6 +910,19 @@ pub struct Libres {
     /// Los ficheros de estado leídos al arrancar, hasta la primera
     /// conciliación.
     recuperados: Vec<Recuperado>,
+    /// Hosts con un fichero de retención que no se pudo leer (Fase 18c): si el
+    /// nombre dice un host del inventario, queda retenido sin base.
+    retenciones_sospechosas: Vec<i64>,
+    /// Último aviso de retención servido a una ventana, por host.
+    avisos_retencion: HashMap<i64, AvisoGuardado>,
+    /// Último número de aviso usado por host (crece siempre, Fase 18c).
+    siguiente_aviso_retencion: HashMap<i64, u64>,
+    /// La última lista de `RetencionesSudo` difundida.
+    ultima_lista_retenciones: Option<Vec<InfoRetencionSudo>>,
+    /// Retenciones que la conciliación quiere borrar/reescribir (hosts que
+    /// salieron del inventario o ficheros malos recuperados sin base).
+    retenciones_por_borrar: Vec<i64>,
+    retenciones_por_guardar: Vec<i64>,
     /// El inventario de la última conciliación (para los cierres).
     inventario: Arc<HashMap<i64, Host>>,
     despertar: Arc<Notify>,
@@ -916,6 +959,12 @@ impl Default for Libres {
             sueltas: HashMap::new(),
             aceptaciones: HashMap::new(),
             recuperados: Vec::new(),
+            retenciones_sospechosas: Vec::new(),
+            avisos_retencion: HashMap::new(),
+            siguiente_aviso_retencion: HashMap::new(),
+            ultima_lista_retenciones: Some(Vec::new()),
+            retenciones_por_borrar: Vec::new(),
+            retenciones_por_guardar: Vec::new(),
             inventario: Arc::new(HashMap::new()),
             despertar: Arc::new(Notify::new()),
             conciliado: watch::channel(0).0,
@@ -1062,6 +1111,12 @@ impl Libres {
                 .then(a.modo_id.cmp(&b.modo_id))
         });
         lista
+    }
+
+    /// La lista de `RetencionesSudo` para una ventana nueva (Fase 18c).
+    #[must_use]
+    pub fn retenciones_para_ventana(&self) -> Vec<InfoRetencionSudo> {
+        self.lista_retenciones()
     }
 
     /// Lo que recibe una ventana nueva detrás de su `Bienvenida`: la lista de
@@ -1249,19 +1304,53 @@ impl Libres {
             .filter(|modo| modo.modo == ModoAgente::Libre && modo.vigente(leido.ahora))
             .map(|modo| (modo.id, modo))
             .collect();
-        let hace_falta = !libres.is_empty()
-            || !self.vias.is_empty()
-            || !self.cierres.is_empty()
-            || !self.recuperados.is_empty()
-            || !self.reintentables.is_empty();
-        if hace_falta {
-            self.inventario = Arc::new(
-                leido
-                    .hosts
-                    .iter()
-                    .map(|host| (host.id, host.clone()))
-                    .collect(),
-            );
+        // El inventario se refresca siempre: las retenciones y los avisos
+        // pueden nombrar hosts aunque no haya ningún modo libre vigente.
+        self.inventario = Arc::new(
+            leido
+                .hosts
+                .iter()
+                .map(|host| (host.id, host.clone()))
+                .collect(),
+        );
+        // 0. Las retenciones (Fase 18c): un host que ya no está en el
+        // inventario pierde su fichero; un fichero de retención que no se pudo
+        // leer deja retenido sin base al host si existe.
+        let ahora_epoca = leido.ahora_epoca;
+        let inventario_ids: HashSet<i64> = leido.hosts.iter().map(|host| host.id).collect();
+        let sobran: Vec<i64> = self
+            .sueltas
+            .keys()
+            .copied()
+            .filter(|host_id| !inventario_ids.contains(host_id))
+            .collect();
+        for host_id in sobran {
+            self.sueltas.remove(&host_id);
+            self.avisos_retencion.remove(&host_id);
+            self.retenciones_por_borrar.push(host_id);
+            self.difusion_sucia = true;
+        }
+        for host_id in std::mem::take(&mut self.retenciones_sospechosas) {
+            if inventario_ids.contains(&host_id) {
+                if !self.tiene_retencion(host_id) {
+                    self.anadir_retencion(
+                        host_id,
+                        RetenidaSuelta {
+                            base: None,
+                            procesos_desde: None,
+                            aceptados: ProcesosVistos::default(),
+                            ptrace: false,
+                            motivo: "recuperada".to_string(),
+                            desde_epoca: ahora_epoca,
+                            por_r: None,
+                        },
+                    );
+                    self.retenciones_por_guardar.push(host_id);
+                    self.difusion_sucia = true;
+                }
+            } else {
+                self.retenciones_por_borrar.push(host_id);
+            }
         }
         // 1. Las vías cuyo modo ya no está vigente se cierran enteras.
         let acabadas: Vec<i64> = self
@@ -1763,6 +1852,12 @@ impl Libres {
         };
         if propio.fase == Fase::SinPreparar {
             if let Err(motivo) = &preparado.preparacion {
+                if preparado.fila.error.as_deref() == Some(SHELL_NO_SOPORTADO) {
+                    return Err(ErrorPuerta::nuevo(
+                        CodigoError::FalloRemoto,
+                        crate::agentes::peticiones::MENSAJE_CSH_AGENTE,
+                    ));
+                }
                 return Err(ErrorPuerta::nuevo(
                     CodigoError::HostInalcanzable,
                     format!(
@@ -2483,6 +2578,9 @@ pub struct Preparacion {
     /// contraseña. Con alguna, el host sale en rojo
     /// ([`clasificar_preparacion`]).
     pub escribibles: Vec<String>,
+    /// ptrace del host (Fase 18c): abierto es amarillo y retiene tras una vía
+    /// con actividad.
+    pub ptrace: Ptrace,
 }
 
 /// El texto de un bloqueo en las filas de PREPARADO.
@@ -2573,6 +2671,7 @@ pub fn clasificar_preparacion(
         verificaciones,
         foto_posible: false,
         error: None,
+        ptrace: Ptrace::Cerrado,
     };
     let preparacion = match resultado {
         Ok(preparacion) => {
@@ -2585,6 +2684,7 @@ pub fn clasificar_preparacion(
             );
             fila.grupos_root.clone_from(&preparacion.grupos_root);
             fila.foto_posible = preparacion.calculadora != Calculadora::No;
+            fila.ptrace = preparacion.ptrace;
             Some(preparacion)
         }
         Err(motivo) => {
@@ -2682,6 +2782,15 @@ pub fn clasificar_preparacion(
             format!("sudo bloqueado ({}) · {sudo_texto}", texto_bloqueo(bloqueo)),
         )
     };
+    let mut clase = clase;
+    let mut texto = texto;
+    if preparacion.ptrace.es_abierto() {
+        if clase == ClasePreparado::Verde {
+            clase = ClasePreparado::Amarillo;
+        }
+        texto.push_str(" · ");
+        texto.push_str(LINEA_PTRACE_PREPARADO);
+    }
     fila.clase = clase;
     fila.texto = texto;
     if !fila.foto_posible {
@@ -2719,18 +2828,30 @@ async fn preparar_compartido(
             let estado_tarea = Arc::clone(estado);
             let propio = receptor.clone();
             tokio::spawn(async move {
-                let resultado = match semaforo.acquire_owned().await {
-                    Ok(_permiso) => puerta_exec::preparar_libre(&estado_tarea, &destino)
-                        .await
-                        .map_err(|error| error.mensaje),
-                    Err(_) => Err("MAGI no pudo preparar la vía libre.".to_string()),
+                let (resultado, shell_no_soportado) = match semaforo.acquire_owned().await {
+                    Ok(_permiso) => {
+                        match puerta_exec::preparar_libre(&estado_tarea, &destino).await {
+                            Ok(preparacion) => (Ok(preparacion), None),
+                            Err(error) => {
+                                let shell = error.causa == Some(CausaError::ShellNoSoportado);
+                                (Err(error.mensaje.clone()), shell.then_some(error.mensaje))
+                            }
+                        }
+                    }
+                    Err(_) => (Err("MAGI no pudo preparar la vía libre.".to_string()), None),
                 };
-                let fila = clasificar_preparacion(
+                let mut fila = clasificar_preparacion(
                     destino.host.id,
                     &destino.host.nombre,
                     false,
                     &resultado,
                 );
+                if let Some(mensaje) = shell_no_soportado {
+                    fila.clase = ClasePreparado::SinRespuesta;
+                    fila.alcanzable = false;
+                    fila.error = Some(SHELL_NO_SOPORTADO.to_string());
+                    fila.texto = format!("sin respuesta: {mensaje}");
+                }
                 let preparado = Preparado {
                     preparacion: resultado,
                     fila,
@@ -2948,6 +3069,7 @@ pub(super) async fn antes_de_actuar(
 /// [`fijar_permiso_hasta_fin`] tras probarla (revisión de cierre, P-1). Sin
 /// contraseña no compara nada. El pase conserva el cerrojo hasta que acabe la
 /// orden.
+#[allow(clippy::result_large_err)]
 pub(super) async fn preparar_sudo(
     estado: &Estado,
     libre: RefLibre,
@@ -3046,40 +3168,77 @@ pub(super) async fn preparar_sudo(
         let igual =
             arranque_sin_cambios(referencia.as_deref(), &vistos, &rapida, procesos.as_ref());
         let mut estado_bloqueado = estado.lock().await;
-        let libres = &mut estado_bloqueado.libres_agentes;
-        match igual {
-            Ok(()) => {
-                // Con la base heredada de una vía anterior que no acabó limpia
-                // (L2), una foto rápida limpia o el aviso visto por la persona
-                // la dejan atrás, como fuera de la vía.
-                let limpia = visto.is_some() || !foto::quiza_procesos_vivos(procesos.as_ref());
-                let mut heredada = false;
-                if let Ok(host) = libres.host_para_actuar(libre) {
-                    host.base_arranque = Some(Arc::new(rapida));
-                    host.procesos_aceptados = ProcesosVistos::de(procesos.as_ref());
-                    heredada = host.heredada;
+        let mut soltada: Option<(String, u32, bool)> = None;
+        {
+            let libres = &mut estado_bloqueado.libres_agentes;
+            match igual {
+                Ok(()) => {
+                    // Con la base heredada de una vía anterior que no acabó limpia
+                    // (L2), una foto rápida limpia o el aviso visto por la persona
+                    // la dejan atrás, como fuera de la vía.
+                    let limpia = visto.is_some() || !foto::quiza_procesos_vivos(procesos.as_ref());
+                    let mut heredada = false;
+                    if let Ok(host) = libres.host_para_actuar(libre) {
+                        host.base_arranque = Some(Arc::new(rapida));
+                        host.procesos_aceptados = ProcesosVistos::de(procesos.as_ref());
+                        heredada = host.heredada;
+                        if heredada && limpia {
+                            host.heredada = false;
+                        }
+                    }
                     if heredada && limpia {
-                        host.heredada = false;
+                        let (motivo, ptrace) = libres
+                            .retencion_corta(libre.host_id)
+                            .map(|(motivo, _, ptrace)| (motivo, ptrace))
+                            .unwrap_or_else(|| ("recuperada".to_string(), false));
+                        if libres.quitar_sueltas_limpias(libre.host_id, visto.is_some()) {
+                            libres.marcar();
+                            soltada = Some((
+                                motivo,
+                                u32::try_from(procesos.as_ref().map_or(0, |p| p.lista.len()))
+                                    .unwrap_or(u32::MAX),
+                                ptrace,
+                            ));
+                        }
                     }
                 }
-                if heredada && limpia {
-                    libres.quitar_sueltas(libre.host_id);
+                Err(mut aviso) => {
+                    aviso.ptrace_abierto = libres.ptrace_abierto(libre.host_id)
+                        || libres.aviso_ptrace_abierto(libre.host_id);
+                    if let Ok(host) = libres.host_para_actuar(libre) {
+                        host.soltar_clave();
+                    }
                     libres.marcar();
+                    return Err(SinPase::Arranque(ArranqueCambiado {
+                        aviso,
+                        visto: ArranqueVisto {
+                            foto: Arc::new(rapida),
+                            procesos: ProcesosVistos::de(procesos.as_ref()),
+                        },
+                    }));
                 }
             }
-            Err(aviso) => {
-                if let Ok(host) = libres.host_para_actuar(libre) {
-                    host.soltar_clave();
-                }
-                libres.marcar();
-                return Err(SinPase::Arranque(ArranqueCambiado {
-                    aviso,
-                    visto: ArranqueVisto {
-                        foto: Arc::new(rapida),
-                        procesos: ProcesosVistos::de(procesos.as_ref()),
-                    },
-                }));
-            }
+        }
+        drop(estado_bloqueado);
+        if let Some((motivo, procesos_n, ptrace)) = soltada {
+            guardar_retenciones(estado, libre.host_id, &destino.host.nombre).await;
+            let por = if visto.is_some() {
+                "aprobacion"
+            } else {
+                "foto_limpia"
+            };
+            anotar_liberacion_simple(
+                estado,
+                libre.host_id,
+                &destino.host.nombre,
+                &motivo,
+                0,
+                procesos_n,
+                ptrace,
+                false,
+                por,
+            )
+            .await;
         }
         Some(clave)
     } else {
@@ -3287,6 +3446,12 @@ struct RetenidaSuelta {
     procesos_desde: Option<i64>,
     /// Los procesos que la persona ya vio y aprobó con esa base.
     aceptados: ProcesosVistos,
+    /// La vía tenía ptrace abierto al prepararse: una foto limpia no la quita.
+    ptrace: bool,
+    /// Motivo canónico (el que va al fichero y a la ventana).
+    motivo: String,
+    /// Cuándo empezó la retención (segundos desde la época).
+    desde_epoca: i64,
     /// La guardó el «sin comprobar» de la vía de ese modo, sin heredar otra:
     /// si `r` sale limpio, se quita.
     por_r: Option<i64>,
@@ -3397,6 +3562,7 @@ impl Libres {
     /// ya las incluye), en lugar de ellas. Por encima de
     /// [`MAX_SUELTAS_POR_HOST`], se funden en una sin base (retiene más).
     fn guardar_suelta(&mut self, host_id: i64, suelta: RetenidaSuelta, sustituir: bool) {
+        self.avisos_retencion.remove(&host_id);
         let lista = self.sueltas.entry(host_id).or_default();
         if sustituir {
             lista.clear();
@@ -3412,6 +3578,15 @@ impl Libres {
                         todos.unir(&una.aceptados);
                         todos
                     }),
+                ptrace: lista.iter().any(|una| una.ptrace),
+                motivo: lista
+                    .first()
+                    .map_or_else(|| "recuperada".to_string(), |una| una.motivo.clone()),
+                desde_epoca: lista
+                    .iter()
+                    .map(|una| una.desde_epoca)
+                    .min()
+                    .unwrap_or_else(crate::modelo::fecha_ahora_epoca),
                 por_r: None,
             };
             *lista = vec![fundida];
@@ -3440,14 +3615,214 @@ impl Libres {
             base: None,
             procesos_desde: desde_el_mas_viejo(sueltas.iter().map(|una| una.procesos_desde)),
             aceptados,
+            ptrace: sueltas.iter().any(|una| una.ptrace),
+            motivo: sueltas
+                .first()
+                .map_or_else(|| "recuperada".to_string(), |una| una.motivo.clone()),
+            desde_epoca: sueltas
+                .iter()
+                .map(|una| una.desde_epoca)
+                .min()
+                .unwrap_or_else(crate::modelo::fecha_ahora_epoca),
             por_r: None,
         })
     }
 
     /// Una foto rápida del host salió limpia, o la persona aprobó con el aviso
     /// a la vista: sus retenciones sueltas se quitan (L2). `true` si había.
+    #[cfg(test)]
     fn quitar_sueltas(&mut self, host_id: i64) -> bool {
         self.sueltas.remove(&host_id).is_some()
+    }
+
+    /// Un aviso limpio quita las retenciones sueltas solo si ninguna es por
+    /// ptrace (Fase 18c); con `visto` (la persona aprobó con el aviso a la
+    /// vista) se quitan todas. `true` si quitó alguna.
+    fn quitar_sueltas_limpias(&mut self, host_id: i64, visto: bool) -> bool {
+        if let Some(lista) = self.sueltas.get(&host_id) {
+            if !visto && lista.iter().any(|una| una.ptrace) {
+                return false;
+            }
+        }
+        let quitada = self.sueltas.remove(&host_id).is_some();
+        if quitada {
+            self.avisos_retencion.remove(&host_id);
+        }
+        quitada
+    }
+
+    /// El motivo y desde cuándo de la retención de un host, para la lista que
+    /// ven las ventanas (`RetencionesSudo`) y el diálogo.
+    fn retencion_corta(&self, host_id: i64) -> Option<(String, i64, bool)> {
+        let lista = self.sueltas.get(&host_id)?;
+        let primera = lista
+            .iter()
+            .min_by_key(|una| (una.desde_epoca, una.motivo.clone()))?;
+        Some((
+            primera.motivo.clone(),
+            primera.desde_epoca,
+            lista.iter().any(|una| una.ptrace),
+        ))
+    }
+
+    /// La lista completa de `RetencionesSudo` (ordenada por host) con los
+    /// nombres del inventario.
+    fn lista_retenciones(&self) -> Vec<InfoRetencionSudo> {
+        let mut lista: Vec<InfoRetencionSudo> = self
+            .sueltas
+            .iter()
+            .filter(|(_, retenciones)| !retenciones.is_empty())
+            .filter(|(host_id, _)| !self.hay_via(**host_id))
+            .filter_map(|(host_id, _)| {
+                let nombre = self
+                    .inventario
+                    .get(host_id)
+                    .map(|host| host.nombre.clone())
+                    .unwrap_or_else(|| format!("host #{host_id}"));
+                let (motivo, desde_epoca, ptrace) = self.retencion_corta(*host_id)?;
+                Some(InfoRetencionSudo {
+                    host_id: *host_id,
+                    host: nombre,
+                    motivo,
+                    desde_epoca,
+                    ptrace,
+                })
+            })
+            .collect();
+        lista.sort_by(|a, b| a.host.cmp(&b.host).then(a.host_id.cmp(&b.host_id)));
+        lista
+    }
+
+    /// ¿Tiene una retención suelta (o recuperada) este host? (No cuenta una vía
+    /// abierta: eso es `hay_via`).
+    fn tiene_retencion(&self, host_id: i64) -> bool {
+        self.sueltas
+            .get(&host_id)
+            .is_some_and(|lista| !lista.is_empty())
+    }
+
+    /// ¿Tiene una vía libre abierta, suspendida o cerrándose este host?
+    fn hay_via(&self, host_id: i64) -> bool {
+        self.vias
+            .values()
+            .any(|via| via.hosts.contains_key(&host_id))
+            || self
+                .cierres
+                .values()
+                .any(|cierre| cierre.via.hosts.contains_key(&host_id))
+    }
+
+    pub(super) fn hay_via_o_retencion(&self, host_id: i64) -> bool {
+        self.hay_via(host_id) || self.tiene_retencion(host_id)
+    }
+
+    /// Lo mismo para un aviso en una vía abierta: si el host tiene ptrace
+    /// abierto en su preparación aunque no haya actividad.
+    fn aviso_ptrace_abierto(&self, host_id: i64) -> bool {
+        self.ptrace_abierto(host_id)
+    }
+
+    /// ¿Se preparó el host (en su vía o en una retención) con ptrace abierto?
+    pub(super) fn ptrace_abierto(&self, host_id: i64) -> bool {
+        self.sueltas
+            .get(&host_id)
+            .is_some_and(|lista| lista.iter().any(|una| una.ptrace))
+            || self
+                .vias
+                .values()
+                .filter_map(|via| via.hosts.get(&host_id))
+                .chain(
+                    self.cierres
+                        .values()
+                        .filter_map(|cierre| cierre.via.hosts.get(&host_id)),
+                )
+                .any(|host| {
+                    host.ptrace_abierto
+                        || host
+                            .preparacion
+                            .as_ref()
+                            .is_some_and(|preparacion| preparacion.ptrace.es_abierto())
+                })
+    }
+
+    /// Quita todas las retenciones de un host (liberación explícita o al
+    /// borrarse del inventario). Devuelve si había alguna.
+    fn quitar_retenciones(&mut self, host_id: i64) -> bool {
+        self.avisos_retencion.remove(&host_id);
+        self.sueltas.remove(&host_id).is_some()
+    }
+
+    /// Añade una retención suelta y olvida el aviso vigente (su número ya no
+    /// vale). Devuelve si se añadió.
+    fn anadir_retencion(&mut self, host_id: i64, suelta: RetenidaSuelta) -> bool {
+        self.avisos_retencion.remove(&host_id);
+        let lista = self.sueltas.entry(host_id).or_default();
+        lista.push(suelta);
+        if lista.len() > MAX_SUELTAS_POR_HOST {
+            let fundida = RetenidaSuelta {
+                base: None,
+                procesos_desde: desde_el_mas_viejo(lista.iter().map(|una| una.procesos_desde)),
+                aceptados: lista
+                    .iter()
+                    .fold(ProcesosVistos::default(), |mut todos, una| {
+                        todos.unir(&una.aceptados);
+                        todos
+                    }),
+                ptrace: lista.iter().any(|una| una.ptrace),
+                motivo: lista
+                    .first()
+                    .map_or_else(|| "recuperada".to_string(), |una| una.motivo.clone()),
+                desde_epoca: lista
+                    .iter()
+                    .map(|una| una.desde_epoca)
+                    .min()
+                    .unwrap_or_else(crate::modelo::fecha_ahora_epoca),
+                por_r: None,
+            };
+            *lista = vec![fundida];
+        }
+        true
+    }
+
+    /// Guarda el número de aviso nuevo de un host: devuelve su número y lo
+    /// apunta para validar después `LiberarRetencion`.
+    fn nuevo_aviso_retencion(
+        &mut self,
+        host_id: i64,
+        motivo: String,
+        lineas: Vec<String>,
+        sin_respuesta: bool,
+    ) -> u64 {
+        let n = self.siguiente_aviso_retencion.entry(host_id).or_insert(0);
+        *n = n.saturating_add(1);
+        let n = *n;
+        self.avisos_retencion.insert(
+            host_id,
+            AvisoGuardado {
+                n,
+                motivo,
+                lineas,
+                sin_respuesta,
+            },
+        );
+        n
+    }
+
+    /// El fichero de retenciones que toca escribir o borrar tras un cambio.
+    fn cambio_retencion(&mut self, host_id: i64, dir: &Path) -> CambioRetencion {
+        self.version_ficheros += 1;
+        let version = self.version_ficheros;
+        let ruta = ruta_retencion(dir, host_id);
+        let texto = self
+            .sueltas
+            .get(&host_id)
+            .filter(|lista| !lista.is_empty())
+            .map(|lista| retencion_a_texto(host_id, lista));
+        CambioRetencion {
+            ruta,
+            texto,
+            version,
+        }
     }
 }
 
@@ -3486,11 +3861,157 @@ impl Libres {
 /// aviso a la vista; revisión de cierre, L2 y L3), o si viene de un fichero de
 /// estado recuperado al arrancar (L7); `None` si la contraseña puede ir como
 /// siempre (nada libre corrió ahí, o su cierre terminó limpio).
-pub fn contrasena_retenida(estado: &EstadoServidor, host_id: i64) -> Option<&'static str> {
-    estado
-        .libres_agentes
-        .retencion(host_id)
-        .map(|_| MOTIVO_RETENIDA)
+pub fn contrasena_retenida(estado: &EstadoServidor, host_id: i64) -> Option<String> {
+    let libres = &estado.libres_agentes;
+    // Mientras la vía del host siga abierta, suspendida o cerrándose vale la
+    // regla de la 18b (aprobación de agentes); SUDO RETENIDO es para lo que
+    // queda después de la vía.
+    if libres.hay_via(host_id) {
+        return libres
+            .retencion(host_id)
+            .map(|_| MOTIVO_RETENIDA.to_string());
+    }
+    if libres.tiene_retencion(host_id) {
+        if let Some((motivo, _, ptrace)) = libres.retencion_corta(host_id) {
+            let frase = if ptrace {
+                "el host tiene ptrace abierto".to_string()
+            } else {
+                motivo_retencion_largo(&motivo).to_string()
+            };
+            let host = libres
+                .inventario
+                .get(&host_id)
+                .map_or_else(|| format!("host #{host_id}"), |host| host.nombre.clone());
+            return Some(format!(
+                "sudo retenido en {host}: {frase} · L para ver y liberar"
+            ));
+        }
+    }
+    if libres.retencion(host_id).is_some() {
+        return Some(MOTIVO_RETENIDA.to_string());
+    }
+    None
+}
+
+/// ¿Este host tiene una vía libre (abierta, suspendida o cerrándose) o una
+/// retención de sudo? Las lecturas de Servicios lo comprueban para no llevar
+/// contraseña y usar el bloqueo (Fase 18c).
+pub fn hay_via_o_retencion(estado: &EstadoServidor, host_id: i64) -> bool {
+    estado.libres_agentes.hay_via_o_retencion(host_id)
+}
+
+/// ¿Este host tiene una retención explícita (no solo una vía abierta)?
+pub fn retencion_de_host(estado: &EstadoServidor, host_id: i64) -> Option<(String, i64, bool)> {
+    estado.libres_agentes.retencion_corta(host_id)
+}
+
+/// El bloqueo con el que correr las lecturas de Servicios (Fase 18c): si hay
+/// vía libre abierta, suspendida o cerrándose, o retención, prepara el host si
+/// no hay una preparación fresca y devuelve su bloqueo (`None` si quedó
+/// aceptado sin bloqueo). `Err` si no se pudo preparar (no responde, csh…).
+pub(super) async fn bloqueo_para_servicios(
+    estado: &Estado,
+    cliente_id: u32,
+    host: &Host,
+) -> Result<Option<Bloqueo>, String> {
+    let (necesita, preparado) = {
+        let mut estado_bloqueado = estado.lock().await;
+        let libres = &mut estado_bloqueado.libres_agentes;
+        let necesita = libres.hay_via_o_retencion(host.id);
+        if !necesita {
+            return Ok(None);
+        }
+        let ahora = Instant::now();
+        let preparado = libres
+            .preparados
+            .get(&host.id)
+            .filter(|preparado| preparado.vale_para(host, ahora) && preparado.preparacion.is_ok())
+            .cloned();
+        (true, preparado)
+    };
+    if !necesita {
+        return Ok(None);
+    }
+    let preparado = match preparado {
+        Some(preparado) => preparado,
+        None => {
+            let hosts = todos_los_hosts_para(estado).await;
+            preparar_compartido(estado, host, &hosts, Some(cliente_id)).await
+        }
+    };
+    match &preparado.preparacion {
+        Ok(preparacion) => Ok((preparacion.bloqueo != Bloqueo::No).then_some(preparacion.bloqueo)),
+        Err(motivo) => {
+            let texto = if preparado.fila.error.as_deref() == Some(SHELL_NO_SOPORTADO) {
+                preparado
+                    .fila
+                    .texto
+                    .strip_prefix("sin respuesta: ")
+                    .unwrap_or(&preparado.fila.texto)
+                    .to_string()
+            } else {
+                format!(
+                    "no se pudo preparar la vía libre en {}: {motivo}",
+                    host.nombre
+                )
+            };
+            Err(texto)
+        }
+    }
+}
+
+/// Los hosts del inventario para preparar desde Servicios (cadena de saltos).
+async fn todos_los_hosts_para(estado: &Estado) -> HashMap<i64, Host> {
+    let lectura = estado.lock().await.lectura.clone();
+    let Ok(lectura) = lectura.lock() else {
+        return HashMap::new();
+    };
+    lectura
+        .listar_hosts()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|host| (host.id, host))
+        .collect()
+}
+
+/// Turno de lectura del cerrojo de sudo para una lectura corta de Servicios
+/// (Fase 18c): espera hasta 60 s o da «ocupado».
+pub(super) async fn turno_lectura_servicios(
+    estado: &Estado,
+    host_id: i64,
+    host_nombre: &str,
+) -> Result<TurnoLibre, String> {
+    let cerrojo = {
+        let mut estado_bloqueado = estado.lock().await;
+        estado_bloqueado.libres_agentes.cerrojo_sudo(host_id)
+    };
+    match tokio::time::timeout(PLAZO_CERROJO_SERVICIOS, cerrojo.read_owned()).await {
+        Ok(lectura) => Ok(TurnoLibre { _lectura: lectura }),
+        Err(_) => Err(format!(
+            "ocupado: hay un sudo en curso en {host_nombre}; prueba en un momento"
+        )),
+    }
+}
+
+/// Turno de escritura del cerrojo de sudo para lo que manda una contraseña por
+/// Servicios (Fase 18c): espera hasta 60 s o da «ocupado».
+pub(super) async fn turno_escritura_servicios(
+    estado: &Estado,
+    host_id: i64,
+    host_nombre: &str,
+) -> Result<GuardaSudo, String> {
+    let cerrojo = {
+        let mut estado_bloqueado = estado.lock().await;
+        estado_bloqueado.libres_agentes.cerrojo_sudo(host_id)
+    };
+    match tokio::time::timeout(PLAZO_CERROJO_SERVICIOS, cerrojo.write_owned()).await {
+        Ok(escritura) => Ok(GuardaSudo {
+            _escritura: escritura,
+        }),
+        Err(_) => Err(format!(
+            "ocupado: hay un sudo en curso en {host_nombre}; prueba en un momento"
+        )),
+    }
 }
 
 /// Antes de mandar la contraseña de sudo a un host por un camino que no es el
@@ -3516,6 +4037,7 @@ pub fn contrasena_retenida(estado: &EstadoServidor, host_id: i64) -> Option<&'st
 /// para esa petición. Sí quita las retenciones sueltas del host (revisión de
 /// cierre, L2) si la foto rápida salió limpia (igual, con los procesos y sin
 /// ninguno de la vía vivo) o si la persona aprobó con el aviso a la vista.
+#[allow(clippy::result_large_err)]
 pub(super) async fn comprobar_fuera_de_via(
     estado: &Estado,
     destino: &DestinoLibre,
@@ -3606,21 +4128,64 @@ pub(super) async fn comprobar_fuera_de_via(
     };
     match igual {
         Ok(()) => {
-            if visto.is_some() || !foto::quiza_procesos_vivos(procesos.as_ref()) {
+            let quitada = if visto.is_some() || !foto::quiza_procesos_vivos(procesos.as_ref()) {
                 let mut estado_bloqueado = estado.lock().await;
-                if estado_bloqueado.libres_agentes.quitar_sueltas(host_id) {
+                let (motivo, ptrace) = estado_bloqueado
+                    .libres_agentes
+                    .retencion_corta(host_id)
+                    .map(|(motivo, _, ptrace)| (motivo, ptrace))
+                    .unwrap_or_else(|| ("recuperada".to_string(), false));
+                let quitada = estado_bloqueado
+                    .libres_agentes
+                    .quitar_sueltas_limpias(host_id, visto.is_some());
+                if quitada {
                     estado_bloqueado.libres_agentes.marcar();
                 }
+                (quitada, Some((motivo, ptrace)))
+            } else {
+                (false, None)
+            };
+            if quitada.0 {
+                guardar_retenciones(estado, host_id, &destino.host.nombre).await;
+                let por = if visto.is_some() {
+                    "aprobacion"
+                } else {
+                    "foto_limpia"
+                };
+                let procesos_n = procesos
+                    .as_ref()
+                    .map_or(0, |p| u32::try_from(p.lista.len()).unwrap_or(0));
+                let (motivo, ptrace) = quitada
+                    .1
+                    .clone()
+                    .unwrap_or_else(|| ("recuperada".to_string(), false));
+                anotar_liberacion_simple(
+                    estado,
+                    host_id,
+                    &destino.host.nombre,
+                    &motivo,
+                    0,
+                    procesos_n,
+                    ptrace,
+                    false,
+                    por,
+                )
+                .await;
+                let mut estado_bloqueado = estado.lock().await;
+                difundir_libres(&mut estado_bloqueado, true);
             }
             Ok(Some(guarda))
         }
-        Err(aviso) => Err(SinPase::Arranque(ArranqueCambiado {
-            aviso,
-            visto: ArranqueVisto {
-                foto: Arc::new(rapida),
-                procesos: ProcesosVistos::de(procesos.as_ref()),
-            },
-        })),
+        Err(mut aviso) => {
+            aviso.ptrace_abierto = estado.lock().await.libres_agentes.ptrace_abierto(host_id);
+            Err(SinPase::Arranque(ArranqueCambiado {
+                aviso,
+                visto: ArranqueVisto {
+                    foto: Arc::new(rapida),
+                    procesos: ProcesosVistos::de(procesos.as_ref()),
+                },
+            }))
+        }
     }
 }
 
@@ -3649,6 +4214,14 @@ static PROCESOS_DE_PRUEBAS: std::sync::LazyLock<MutexSincrono<HashMap<PathBuf, S
 /// ganchos; sin él (siempre, fuera de las pruebas), no se filtra nada. Como el
 /// de `RUTA_SISTEMA`, solo actúa en las compilaciones de depuración: en las de
 /// release la vía libre mira siempre todos los procesos.
+/// Gancho de pruebas (`#[doc(hidden)]`): fuerza el valor de `ptrace` en la
+/// preparación de la vía libre de ese servidor (Fase 18c). Envuelve al de
+/// [`super::puerta_exec::fijar_ptrace_de_pruebas`].
+#[doc(hidden)]
+pub fn fijar_ptrace_de_pruebas(rutas: &Rutas, valor: Option<&str>) {
+    super::puerta_exec::fijar_ptrace_de_pruebas(rutas, valor);
+}
+
 #[doc(hidden)]
 pub fn fijar_procesos_de_pruebas(rutas: &Rutas, valor: Option<&str>) {
     if !cfg!(debug_assertions) {
@@ -3682,17 +4255,30 @@ pub async fn retener_para_pruebas(rutas: &Rutas, host_id: i64) -> bool {
     let Some(estado) = super::puerta::estado_de_pruebas(rutas) else {
         return false;
     };
-    let mut estado_bloqueado = estado.lock().await;
-    estado_bloqueado.libres_agentes.guardar_suelta(
-        host_id,
-        RetenidaSuelta {
-            base: None,
-            procesos_desde: None,
-            aceptados: ProcesosVistos::default(),
-            por_r: None,
-        },
-        false,
-    );
+    let nombre = {
+        let mut estado_bloqueado = estado.lock().await;
+        let libres = &mut estado_bloqueado.libres_agentes;
+        libres.guardar_suelta(
+            host_id,
+            RetenidaSuelta {
+                base: None,
+                procesos_desde: None,
+                aceptados: ProcesosVistos::default(),
+                ptrace: false,
+                motivo: "procesos_vivos".to_string(),
+                desde_epoca: crate::modelo::fecha_ahora_epoca(),
+                por_r: None,
+            },
+            false,
+        );
+        libres.marcar();
+        libres
+            .inventario
+            .get(&host_id)
+            .map(|host| host.nombre.clone())
+            .unwrap_or_else(|| format!("host #{host_id}"))
+    };
+    guardar_retenciones(&estado, host_id, &nombre).await;
     true
 }
 
@@ -3903,13 +4489,27 @@ fn difundir_libres(estado: &mut EstadoServidor, forzar: bool) {
     }
     libres.difusion_sucia = false;
     let lista = libres.lista();
-    if libres.ultima_lista.as_ref() == Some(&lista) {
+    let retenciones = libres.lista_retenciones();
+    let cambia_libre = libres.ultima_lista.as_ref() != Some(&lista);
+    let cambia_retenciones = libres.ultima_lista_retenciones.as_ref() != Some(&retenciones);
+    if !cambia_libre && !cambia_retenciones {
         return;
     }
     libres.ultima_difusion = Some(instante);
-    libres.ultima_lista = Some(lista.clone());
-    if !estado.clientes.is_empty() {
-        difusion::difundir(&estado.clientes, MensajeServidor::LibreAgentes { lista });
+    if cambia_libre {
+        libres.ultima_lista = Some(lista.clone());
+        if !estado.clientes.is_empty() {
+            difusion::difundir(&estado.clientes, MensajeServidor::LibreAgentes { lista });
+        }
+    }
+    if cambia_retenciones {
+        libres.ultima_lista_retenciones = Some(retenciones.clone());
+        if !estado.clientes.is_empty() {
+            difusion::difundir(
+                &estado.clientes,
+                MensajeServidor::RetencionesSudo { lista: retenciones },
+            );
+        }
     }
 }
 
@@ -3918,6 +4518,7 @@ fn difundir_libres(estado: &mut EstadoServidor, forzar: bool) {
 struct Vuelta {
     cierres: Vec<u64>,
     volcados: Vec<Volcado>,
+    cambios_retencion: Vec<CambioRetencion>,
     escritos: Option<Arc<MutexSincrono<HashMap<PathBuf, u64>>>>,
     releer: bool,
 }
@@ -3988,19 +4589,29 @@ fn revisar_vuelta(estado: &mut EstadoServidor) -> Vuelta {
             vuelta.volcados.push(volcado);
         }
     }
-    if !vuelta.volcados.is_empty() {
+    for host_id in std::mem::take(&mut libres.retenciones_por_borrar) {
+        vuelta
+            .cambios_retencion
+            .push(libres.cambio_retencion(host_id, &dir));
+    }
+    for host_id in std::mem::take(&mut libres.retenciones_por_guardar) {
+        vuelta
+            .cambios_retencion
+            .push(libres.cambio_retencion(host_id, &dir));
+    }
+    if !vuelta.volcados.is_empty() || !vuelta.cambios_retencion.is_empty() {
         vuelta.escritos = Some(Arc::clone(&libres.escritos));
     }
     difundir_libres(estado, false);
     vuelta
 }
 
-/// La tarea de la vía libre, desde que arranca el servidor: primero la
-/// recuperación de los ficheros de estado (la primera conciliación los
-/// reparte) y después, en bucle, los temporizadores (caducidad, aviso de
-/// `aviso_libre_min`), los cierres, los ficheros y la difusión agrupada de
-/// `LibreAgentes` (4 por segundo como mucho). Termina con el servidor.
-pub(super) async fn revisar(estado: Estado) {
+/// Recupera al arrancar los ficheros de estado de la vía libre y de las
+/// retenciones (Fase 18b y 18c), antes de aceptar clientes. Así una ventana
+/// que se conecta justo al arrancar ya recibe `RetencionesSudo` y las vías
+/// recuperadas en su `Bienvenida`. La primera conciliación de los modos (con
+/// el inventario) se hace aquí mismo, de forma síncrona con el arranque.
+pub(super) async fn recuperar_al_arrancar(estado: &Estado) {
     let (rutas, despertar, cancelar) = {
         let estado_bloqueado = estado.lock().await;
         let libres = &estado_bloqueado.libres_agentes;
@@ -4010,23 +4621,48 @@ pub(super) async fn revisar(estado: Estado) {
             libres.cancelar.clone(),
         )
     };
+    let _ = (despertar, cancelar);
     let dir = dir_ficheros(&rutas);
-    let recuperados = tokio::task::spawn_blocking(move || recuperar(&dir))
-        .await
-        .unwrap_or_default();
-    if !recuperados.is_empty() {
+    let (recuperados, retenciones, sospechosas) = tokio::task::spawn_blocking(move || {
+        let recuperados = recuperar(&dir);
+        let (retenciones, sospechosas) = recuperar_retenciones(&dir);
+        (recuperados, retenciones, sospechosas)
+    })
+    .await
+    .unwrap_or_default();
+    if !recuperados.is_empty() || !retenciones.is_empty() || !sospechosas.is_empty() {
         {
             let mut estado_bloqueado = estado.lock().await;
             if estado_bloqueado.apagando {
                 return;
             }
-            estado_bloqueado
-                .libres_agentes
-                .recuperados
-                .extend(recuperados);
+            let libres = &mut estado_bloqueado.libres_agentes;
+            libres.recuperados.extend(recuperados);
+            for (host_id, lista) in retenciones {
+                for suelta in lista {
+                    libres.anadir_retencion(host_id, suelta);
+                }
+                libres.difusion_sucia = true;
+            }
+            libres.retenciones_sospechosas.extend(sospechosas);
         }
-        pedir_relectura(&estado);
     }
+    // La primera lectura de modos e inventario: deja `inventario` lleno para
+    // nombrar las retenciones y reparte las vías recuperadas.
+    super::puerta::modos_cambiados(estado).await;
+    pedir_relectura(estado);
+}
+
+/// La tarea de la vía libre, desde que arranca el servidor: los
+/// temporizadores (caducidad, aviso de `aviso_libre_min`), los cierres, los
+/// ficheros y la difusión agrupada de `LibreAgentes` (4 por segundo como
+/// mucho). Termina con el servidor.
+pub(super) async fn revisar(estado: Estado) {
+    let (despertar, cancelar) = {
+        let estado_bloqueado = estado.lock().await;
+        let libres = &estado_bloqueado.libres_agentes;
+        (Arc::clone(&libres.despertar), libres.cancelar.clone())
+    };
     loop {
         let espera = {
             let estado_bloqueado = estado.lock().await;
@@ -4056,9 +4692,15 @@ pub(super) async fn revisar(estado: Estado) {
         }
         if let Some(escritos) = vuelta.escritos {
             let volcados = vuelta.volcados;
+            let cambios_retencion = vuelta.cambios_retencion;
             tokio::task::spawn_blocking(move || {
                 for volcado in &volcados {
                     escribir_volcado(&escritos, volcado);
+                }
+                for cambio in &cambios_retencion {
+                    if let Err(motivo) = aplicar_cambio_retencion(&escritos, cambio) {
+                        warn!("no se pudo guardar o borrar un fichero de retención: {motivo}");
+                    }
                 }
             });
         }
@@ -4114,6 +4756,8 @@ struct DatosCierre {
     procesos_desde: Option<i64>,
     /// La vía había heredado la retención de una anterior (L2).
     heredada: bool,
+    /// ptrace estaba abierto al preparar el host (Fase 18c).
+    ptrace_abierto: bool,
 }
 
 /// Una conexión `magi mcp` viva, para que el llavero tenga a quién preguntar
@@ -4177,6 +4821,11 @@ fn datos_de_cierre(estado: &EstadoServidor, id: u64, host_id: i64) -> Option<Dat
         procesos_aceptados: host.procesos_aceptados.clone(),
         procesos_desde: host.procesos_desde,
         heredada: host.heredada,
+        ptrace_abierto: host
+            .preparacion
+            .as_ref()
+            .is_some_and(|preparacion| preparacion.ptrace.es_abierto())
+            || host.ptrace_abierto,
     })
 }
 
@@ -4185,16 +4834,61 @@ fn datos_de_cierre(estado: &EstadoServidor, id: u64, host_id: i64) -> Option<Dat
 /// comprobación). «Sin comprobar» retiene con la base de la vía (y `r` la
 /// puede quitar si sale limpio, salvo que la vía heredara otra); con otra
 /// conexión o sin inventario, sin base: la primera contraseña dará aviso.
+fn motivo_del_cierre(datos: &DatosCierre, comprobado: &Comprobado) -> String {
+    let motivo = match comprobado {
+        Err(motivo) => {
+            if datos.destino.is_err() {
+                if *motivo == SIN_INVENTARIO {
+                    "fuera_del_inventario"
+                } else {
+                    "otra_conexion"
+                }
+            } else {
+                "sin_comprobar"
+            }
+        }
+        Ok((None, _)) => "sin_foto",
+        Ok((Some(comparacion), procesos)) => {
+            let grupos = Grupos::ANTES_DE_LA_CLAVE;
+            let vivos = foto::quiza_procesos_vivos(procesos.as_ref());
+            let cambios = comparacion
+                .cambios
+                .iter()
+                .any(|cambio| grupos.contiene(cambio.grupo));
+            let sin_comprobar = comparacion
+                .grupos_sin_comprobar
+                .iter()
+                .any(|grupo| grupos.contiene(*grupo));
+            if vivos {
+                "procesos_vivos"
+            } else if cambios {
+                "cambios"
+            } else if sin_comprobar {
+                "sin_comprobar"
+            } else if datos.ptrace_abierto {
+                "ptrace"
+            } else {
+                "recuperada"
+            }
+        }
+    };
+    motivo.to_string()
+}
+
 fn suelta_del_cierre(
     datos: &DatosCierre,
     comprobado: Option<&Comprobado>,
     modo_id: i64,
 ) -> Option<RetenidaSuelta> {
     let comprobado = comprobado?;
-    if cierre_limpio(comprobado) {
+    // Con ptrace abierto, una vía con actividad retiene aunque el cierre salga
+    // limpio (Fase 18c).
+    if cierre_limpio(comprobado) && !datos.ptrace_abierto {
         return None;
     }
     let misma_conexion = datos.destino.is_ok();
+    let motivo = motivo_del_cierre(datos, comprobado);
+    let ptrace = datos.ptrace_abierto || motivo == "ptrace";
     Some(RetenidaSuelta {
         base: if misma_conexion {
             datos.base_arranque.clone()
@@ -4207,6 +4901,9 @@ fn suelta_del_cierre(
         } else {
             ProcesosVistos::default()
         },
+        ptrace,
+        motivo,
+        desde_epoca: crate::modelo::fecha_ahora_epoca(),
         por_r: (comprobado.is_err() && misma_conexion && !datos.heredada).then_some(modo_id),
     })
 }
@@ -4355,7 +5052,7 @@ fn resumen_de_host(host: &HostLibre, comprobado: Option<&Comprobado>) -> Resumen
         },
         Some(Err(motivo)) => ResultadoCierre::SinComprobar { motivo },
     };
-    foto::resumen_host(&DatosResumen {
+    let mut resumen = foto::resumen_host(&DatosResumen {
         host_id: host.host_id,
         host: &host.nombre,
         recuentos: host.recuentos,
@@ -4364,7 +5061,15 @@ fn resumen_de_host(host: &HostLibre, comprobado: Option<&Comprobado>) -> Resumen
         acciones: &host.acciones,
         snippets: &host.snippets,
         resultado,
-    })
+    });
+    resumen.ptrace = if host.ptrace_abierto {
+        Ptrace::Abierto
+    } else {
+        host.preparacion
+            .as_ref()
+            .map_or(Ptrace::Cerrado, |preparacion| preparacion.ptrace)
+    };
+    resumen
 }
 
 /// El cierre de un host: espera a lo que ya corre (salvo con `X`), la foto de
@@ -4434,7 +5139,14 @@ async fn cerrar_host_del_cierre(estado: Estado, id: u64, host_id: i64) {
     };
     // La contraseña se suelta tras la foto E de después.
     host.soltar_clave();
-    let resumen = resumen_de_host(host, comprobado.as_ref());
+    let suelta = suelta_del_cierre(&datos, comprobado.as_ref(), modo_id);
+    let mut resumen = resumen_de_host(host, comprobado.as_ref());
+    if suelta.is_some() {
+        resumen.retenida = true;
+        if suelta.as_ref().is_some_and(|suelta| suelta.ptrace) {
+            resumen.ptrace = Ptrace::Abierto;
+        }
+    }
     let reintentable =
         matches!(comprobado, Some(Err(_)) if datos.destino.is_ok()).then(|| Reintentable {
             nombre: datos.nombre.clone(),
@@ -4460,10 +5172,16 @@ async fn cerrar_host_del_cierre(estado: Estado, id: u64, host_id: i64) {
     // Lo que no salió limpio sigue reteniendo la contraseña después del
     // resumen (L2 y L3); lo limpio deja como estaban las retenciones que la vía
     // hubiera heredado (su foto de antes no las ve).
-    if let Some(suelta) = suelta_del_cierre(&datos, comprobado.as_ref(), modo_id) {
+    let guardar_retencion = suelta.is_some();
+    if let Some(suelta) = suelta {
         libres.guardar_suelta(host_id, suelta, datos.heredada);
     }
     libres.marcar();
+    let nombre = datos.nombre.clone();
+    drop(estado_bloqueado);
+    if guardar_retencion {
+        guardar_retenciones(&estado, host_id, &nombre).await;
+    }
 }
 
 /// El cierre de una vía (o de la parte de un host): difunde el estado antes de
@@ -4906,6 +5624,613 @@ pub(super) async fn olvidar_sudo(estado: &Estado, cliente_id: u32, peticion_id: 
     }
 }
 
+// ------------------------------------------------ retención de sudo (v13)
+
+/// Lo que se calculó para el aviso SUDO RETENIDO de un host.
+#[derive(Debug, Clone)]
+struct AvisoCalculado {
+    motivo: String,
+    lineas: Vec<String>,
+    sin_respuesta: bool,
+    cambios: u32,
+    procesos: u32,
+    ptrace: bool,
+    /// La foto salió limpia y nada es por ptrace: se puede liberar sola.
+    limpia: bool,
+}
+
+/// Recoge las retenciones sueltas del host (clonadas) y su nombre.
+async fn retenciones_de(estado: &Estado, host_id: i64) -> (String, Vec<RetenidaSuelta>, bool) {
+    let estado_bloqueado = estado.lock().await;
+    let libres = &estado_bloqueado.libres_agentes;
+    let nombre = libres
+        .inventario
+        .get(&host_id)
+        .map(|host| host.nombre.clone())
+        .unwrap_or_else(|| format!("host #{host_id}"));
+    let lista = libres.sueltas.get(&host_id).cloned().unwrap_or_default();
+    let via_abierta = libres.hay_via(host_id);
+    (nombre, lista, via_abierta)
+}
+
+fn error_via_sigue_abierta(host: &str) -> String {
+    format!(
+        "la vía libre de {host} sigue abierta o cerrándose: el sudo se libera desde la \
+         aprobación de agentes, no con SUDO RETENIDO"
+    )
+}
+
+fn clase_en_texto(clase: crate::agentes::foto::ClaseCambio) -> &'static str {
+    match clase {
+        crate::agentes::foto::ClaseCambio::Nuevo => "nuevo",
+        crate::agentes::foto::ClaseCambio::Cambiado => "cambió",
+        crate::agentes::foto::ClaseCambio::Borrado => "borrado",
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn calcular_aviso_retencion(
+    estado: &Estado,
+    cliente_id: u32,
+    host_id: i64,
+    host_nombre: &str,
+    retenciones: &[RetenidaSuelta],
+) -> AvisoCalculado {
+    let (host, hosts, solicitante, marca) = {
+        let mut estado_bloqueado = estado.lock().await;
+        let marca = marca_de_procesos_de_pruebas(&estado_bloqueado.rutas);
+        let libres = &mut estado_bloqueado.libres_agentes;
+        let host = libres.inventario.get(&host_id).cloned();
+        let hosts = HashMap::clone(&libres.inventario);
+        let solicitante = Some(cliente_id);
+        (host, hosts, solicitante, marca)
+    };
+    let motivo = retenciones
+        .iter()
+        .min_by_key(|una| (una.desde_epoca, una.motivo.clone()))
+        .map_or_else(|| "recuperada".to_string(), |una| una.motivo.clone());
+    let ptrace = retenciones.iter().any(|una| una.ptrace);
+    let Some(host) = host else {
+        return AvisoCalculado {
+            motivo,
+            lineas: vec![format!(
+                "No se pudo mirar {host_nombre} ahora: si liberas, lo haces sin saber qué cambió"
+            )],
+            sin_respuesta: true,
+            cambios: 0,
+            procesos: 0,
+            ptrace,
+            limpia: false,
+        };
+    };
+    let destino = DestinoLibre {
+        host,
+        hosts,
+        solicitante,
+    };
+    let desde = if retenciones
+        .iter()
+        .all(|retenida| retenida.procesos_desde.is_some())
+    {
+        retenciones
+            .iter()
+            .filter_map(|retenida| retenida.procesos_desde)
+            .min()
+    } else {
+        None
+    };
+    let tomada =
+        puerta_exec::tomar_foto(estado, &destino, grupos_antes_de_la_clave(desde), desde).await;
+    let (rapida, procesos) = match tomada {
+        Ok((rapida, procesos)) => (
+            rapida,
+            filtrar_procesos_de_pruebas(marca.as_deref(), desde, procesos),
+        ),
+        Err(_) => {
+            return AvisoCalculado {
+                motivo,
+                lineas: vec![format!(
+                    "No se pudo mirar {host_nombre} ahora: si liberas, lo haces sin saber qué cambió"
+                )],
+                sin_respuesta: true,
+                cambios: 0,
+                procesos: 0,
+                ptrace,
+                limpia: false,
+            };
+        }
+    };
+    let mut lineas: Vec<String> = Vec::new();
+    let mut cambios = 0u32;
+    let mut procesos_vistos: Vec<crate::agentes::foto::ProcesoVivo> = Vec::new();
+    let mut procesos_mas = 0u32;
+    let mut procesos_sin_comprobar = false;
+    let mut cambios_vistos: std::collections::BTreeSet<(String, String)> =
+        std::collections::BTreeSet::new();
+    for retenida in retenciones {
+        let aviso = match arranque_sin_cambios(
+            retenida.base.as_deref(),
+            &retenida.aceptados,
+            &rapida,
+            procesos.as_ref(),
+        ) {
+            Ok(()) => continue,
+            Err(aviso) => aviso,
+        };
+        if aviso.sin_foto_de_antes {
+            let linea = "⚠ sin foto de antes: no se pudo comparar".to_string();
+            if !lineas.contains(&linea) {
+                lineas.push(linea);
+            }
+        }
+        if aviso.no_comprobado {
+            let linea = "⚠ algún grupo de la foto quedó sin comprobar".to_string();
+            if !lineas.contains(&linea) {
+                lineas.push(linea);
+            }
+        }
+        for cambio in &aviso.cambios {
+            let clave = (format!("{:?}", cambio.clase), cambio.ruta.clone());
+            if cambios_vistos.insert(clave) {
+                lineas.push(format!(
+                    "⚠ {}   {}",
+                    clase_en_texto(cambio.clase),
+                    cambio.ruta
+                ));
+                cambios = cambios.saturating_add(1);
+            }
+        }
+        if aviso.mas > 0 {
+            lineas.push(format!("y {} cambios más", aviso.mas));
+            cambios = cambios.saturating_add(aviso.mas);
+        }
+        for proceso in &aviso.procesos {
+            if !procesos_vistos.iter().any(|visto| visto.pid == proceso.pid) {
+                procesos_vistos.push(proceso.clone());
+            }
+        }
+        procesos_mas = procesos_mas.max(aviso.procesos_mas);
+        procesos_sin_comprobar |= aviso.procesos_sin_comprobar;
+    }
+    let mostrados = procesos_vistos.len().min(foto::MAX_PROCESOS_RESUMEN);
+    if mostrados > 0 {
+        lineas.push("PROCESOS VIVOS DESDE LA VÍA LIBRE".to_string());
+        for proceso in procesos_vistos.iter().take(mostrados) {
+            let hora = proceso
+                .inicio_epoca
+                .and_then(|epoca| chrono::DateTime::from_timestamp(epoca, 0))
+                .map(|fecha| {
+                    fecha
+                        .with_timezone(&chrono::Local)
+                        .format("%H:%M")
+                        .to_string()
+                })
+                .unwrap_or_else(|| "--:--".to_string());
+            lineas.push(format!(
+                "  {:>6}  {}  {}",
+                proceso.pid, hora, proceso.argumentos
+            ));
+        }
+    }
+    let extra = u32::try_from(procesos_vistos.len().saturating_sub(mostrados)).unwrap_or(u32::MAX);
+    procesos_mas = procesos_mas.saturating_add(extra);
+    if procesos_mas > 0 {
+        lineas.push(format!("y {procesos_mas} procesos más"));
+    }
+    if procesos_sin_comprobar {
+        lineas.push("procesos sin comprobar".to_string());
+    }
+    if ptrace {
+        lineas.push(LINEA_PTRACE_RETENIDA.to_string());
+    }
+    let limpia = !ptrace && lineas.is_empty();
+    AvisoCalculado {
+        motivo,
+        lineas,
+        sin_respuesta: false,
+        cambios,
+        procesos: u32::try_from(mostrados)
+            .unwrap_or(u32::MAX)
+            .saturating_add(procesos_mas),
+        ptrace,
+        limpia,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn enviar_aviso_retencion(
+    estado: &Estado,
+    cliente_id: u32,
+    peticion_id: u64,
+    host_id: i64,
+    host: &str,
+    aviso_n: u64,
+    motivo: &str,
+    lineas: Vec<String>,
+    sin_respuesta: bool,
+) {
+    let estado_bloqueado = estado.lock().await;
+    if let Some(cliente) = estado_bloqueado.clientes.get(&cliente_id) {
+        difusion::enviar(
+            cliente,
+            MensajeServidor::AvisoRetencion {
+                peticion_id,
+                host_id,
+                host: host.to_string(),
+                aviso_n,
+                motivo: motivo.to_string(),
+                lineas,
+                sin_respuesta,
+            },
+        );
+    }
+}
+
+fn detalle_liberacion(host: &str, calculado: &AvisoCalculado, por: &str) -> String {
+    format!(
+        "motivo {} · {} cambios · {} procesos · ptrace {} · sin_respuesta {} · por {} · host «{}»",
+        calculado.motivo,
+        calculado.cambios,
+        calculado.procesos,
+        if calculado.ptrace { "si" } else { "no" },
+        if calculado.sin_respuesta { "si" } else { "no" },
+        por,
+        host
+    )
+}
+
+/// Anota la liberación de la retención en REGISTRO (Fase 18c).
+async fn anotar_liberacion(estado: &Estado, host_id: i64, detalle: &str) {
+    let bd = estado.lock().await.bd.clone();
+    let _ = bd.send(OrdenBd::Anotar {
+        tipo: crate::registro::SUDO_RETENCION_LIBERADA.to_string(),
+        host_id: Some(host_id),
+        identidad_id: None,
+        detalle: detalle.to_string(),
+        resultado: ResultadoRegistro::Ok,
+    });
+    super::confirmar_escritura(estado).await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn anotar_liberacion_simple(
+    estado: &Estado,
+    host_id: i64,
+    host: &str,
+    motivo: &str,
+    cambios: u32,
+    procesos: u32,
+    ptrace: bool,
+    sin_respuesta: bool,
+    por: &str,
+) {
+    let detalle = format!(
+        "motivo {} · {} cambios · {} procesos · ptrace {} · sin_respuesta {} · por {} · host «{}»",
+        motivo,
+        cambios,
+        procesos,
+        if ptrace { "si" } else { "no" },
+        if sin_respuesta { "si" } else { "no" },
+        por,
+        host
+    );
+    anotar_liberacion(estado, host_id, &detalle).await;
+}
+
+async fn liberar_retencion_autorizada(
+    estado: &Estado,
+    host_id: i64,
+    host_nombre: &str,
+    calculado: AvisoCalculado,
+    por: &str,
+) {
+    {
+        let mut estado_bloqueado = estado.lock().await;
+        estado_bloqueado.libres_agentes.quitar_retenciones(host_id);
+        estado_bloqueado.libres_agentes.marcar();
+    }
+    guardar_retenciones(estado, host_id, host_nombre).await;
+    anotar_liberacion(
+        estado,
+        host_id,
+        &detalle_liberacion(host_nombre, &calculado, por),
+    )
+    .await;
+    let mut estado_bloqueado = estado.lock().await;
+    difundir_libres(&mut estado_bloqueado, true);
+}
+
+/// `PedirAvisoRetencion` (Fase 18c): con el cerrojo de sudo de escritura, mira
+/// el host con una foto rápida con procesos, compara con la base de sus
+/// retenciones y contesta `AvisoRetencion` (o `RetencionLiberada` si la foto
+/// limpia la libera sola).
+pub(super) async fn pedir_aviso_retencion(
+    estado: &Estado,
+    cliente_id: u32,
+    peticion_id: u64,
+    host_id: i64,
+) {
+    let (host_nombre, lista, via_abierta) = retenciones_de(estado, host_id).await;
+    if via_abierta {
+        contestar_error(
+            estado,
+            cliente_id,
+            peticion_id,
+            &error_via_sigue_abierta(&host_nombre),
+        )
+        .await;
+        return;
+    }
+    if lista.is_empty() {
+        contestar_error(
+            estado,
+            cliente_id,
+            peticion_id,
+            &format!("ya no hay sudo retenido en {host_nombre}"),
+        )
+        .await;
+        return;
+    }
+    let guarda = match turno_escritura_servicios(estado, host_id, &host_nombre).await {
+        Ok(guarda) => guarda,
+        Err(_) => {
+            enviar_aviso_retencion(
+                estado,
+                cliente_id,
+                peticion_id,
+                host_id,
+                &host_nombre,
+                0,
+                "ocupado",
+                vec![MENSAJE_PLAZO_ESPERA.to_string()],
+                false,
+            )
+            .await;
+            return;
+        }
+    };
+    let (host_nombre, lista, via_abierta) = retenciones_de(estado, host_id).await;
+    if via_abierta {
+        drop(guarda);
+        contestar_error(
+            estado,
+            cliente_id,
+            peticion_id,
+            &error_via_sigue_abierta(&host_nombre),
+        )
+        .await;
+        return;
+    }
+    if lista.is_empty() {
+        drop(guarda);
+        contestar_error(
+            estado,
+            cliente_id,
+            peticion_id,
+            &format!("ya no hay sudo retenido en {host_nombre}"),
+        )
+        .await;
+        return;
+    }
+    let calculado =
+        calcular_aviso_retencion(estado, cliente_id, host_id, &host_nombre, &lista).await;
+    if calculado.limpia {
+        liberar_retencion_autorizada(estado, host_id, &host_nombre, calculado, "foto_limpia").await;
+        drop(guarda);
+        let estado_bloqueado = estado.lock().await;
+        if let Some(cliente) = estado_bloqueado.clientes.get(&cliente_id) {
+            difusion::enviar(
+                cliente,
+                MensajeServidor::RetencionLiberada {
+                    peticion_id,
+                    host_id,
+                    host: host_nombre,
+                },
+            );
+        }
+        return;
+    }
+    let (n, motivo) = {
+        let mut estado_bloqueado = estado.lock().await;
+        let libres = &mut estado_bloqueado.libres_agentes;
+        let n = libres.nuevo_aviso_retencion(
+            host_id,
+            calculado.motivo.clone(),
+            calculado.lineas.clone(),
+            calculado.sin_respuesta,
+        );
+        libres.marcar();
+        (n, calculado.motivo.clone())
+    };
+    drop(guarda);
+    enviar_aviso_retencion(
+        estado,
+        cliente_id,
+        peticion_id,
+        host_id,
+        &host_nombre,
+        n,
+        &motivo,
+        calculado.lineas,
+        calculado.sin_respuesta,
+    )
+    .await;
+}
+
+/// `LiberarRetencion` (Fase 18c): solo libera si el `aviso_n` es el vigente y
+/// la foto vuelve a dar lo mismo; si cambió algo, manda el aviso nuevo sin
+/// liberar. La ventana ya vio el aviso entero (`Ctrl+K`).
+pub(super) async fn liberar_retencion(
+    estado: &Estado,
+    cliente_id: u32,
+    peticion_id: u64,
+    host_id: i64,
+    aviso_n: u64,
+) {
+    // El `por` de REGISTRO se deduce del rango de la petición: Servicios usa
+    // el suyo (2^45), la vista el de la vista Agentes (2^50 + 2^44) y el panel
+    // su subrango propio (Fase 18c); cualquier otro es la vista.
+    let por = if (crate::protocolo::RANGO_SERVICIOS..crate::protocolo::RANGO_ESCRITORIOS)
+        .contains(&peticion_id)
+    {
+        "servicios"
+    } else if (crate::app::agentes::RANGO_PANEL_RETENCION
+        ..crate::app::agentes::RANGO_PANEL_RETENCION + (1 << 43))
+        .contains(&peticion_id)
+    {
+        "panel"
+    } else {
+        "vista"
+    };
+    let (host_nombre, lista, via_abierta) = retenciones_de(estado, host_id).await;
+    if via_abierta {
+        contestar_error(
+            estado,
+            cliente_id,
+            peticion_id,
+            &error_via_sigue_abierta(&host_nombre),
+        )
+        .await;
+        return;
+    }
+    if lista.is_empty() {
+        contestar_error(
+            estado,
+            cliente_id,
+            peticion_id,
+            &format!("ya no hay sudo retenido en {host_nombre}"),
+        )
+        .await;
+        return;
+    }
+    let guarda = match turno_escritura_servicios(estado, host_id, &host_nombre).await {
+        Ok(guarda) => guarda,
+        Err(_) => {
+            enviar_aviso_retencion(
+                estado,
+                cliente_id,
+                peticion_id,
+                host_id,
+                &host_nombre,
+                0,
+                "ocupado",
+                vec![MENSAJE_PLAZO_ESPERA.to_string()],
+                false,
+            )
+            .await;
+            return;
+        }
+    };
+    let (host_nombre, lista, via_abierta, vigente) = {
+        let estado_bloqueado = estado.lock().await;
+        let libres = &estado_bloqueado.libres_agentes;
+        (
+            libres
+                .inventario
+                .get(&host_id)
+                .map(|host| host.nombre.clone())
+                .unwrap_or_else(|| host_nombre.clone()),
+            libres.sueltas.get(&host_id).cloned().unwrap_or_default(),
+            libres.hay_via(host_id),
+            libres.avisos_retencion.get(&host_id).cloned(),
+        )
+    };
+    if via_abierta {
+        drop(guarda);
+        contestar_error(
+            estado,
+            cliente_id,
+            peticion_id,
+            &error_via_sigue_abierta(&host_nombre),
+        )
+        .await;
+        return;
+    }
+    if lista.is_empty() {
+        drop(guarda);
+        contestar_error(
+            estado,
+            cliente_id,
+            peticion_id,
+            &format!("ya no hay sudo retenido en {host_nombre}"),
+        )
+        .await;
+        return;
+    }
+    let calculado =
+        calcular_aviso_retencion(estado, cliente_id, host_id, &host_nombre, &lista).await;
+    let mismo = vigente
+        .as_ref()
+        .is_some_and(|guardado| guardado.n == aviso_n);
+    let sin_cambios = match &vigente {
+        Some(guardado) => {
+            guardado.motivo == calculado.motivo
+                && guardado.lineas == calculado.lineas
+                && guardado.sin_respuesta == calculado.sin_respuesta
+        }
+        None => false,
+    };
+    if mismo && sin_cambios {
+        liberar_retencion_autorizada(estado, host_id, &host_nombre, calculado, por).await;
+        drop(guarda);
+        let estado_bloqueado = estado.lock().await;
+        if let Some(cliente) = estado_bloqueado.clientes.get(&cliente_id) {
+            difusion::enviar(
+                cliente,
+                MensajeServidor::RetencionLiberada {
+                    peticion_id,
+                    host_id,
+                    host: host_nombre,
+                },
+            );
+        }
+        return;
+    }
+    if mismo && !sin_cambios && calculado.limpia {
+        liberar_retencion_autorizada(estado, host_id, &host_nombre, calculado, "foto_limpia").await;
+        drop(guarda);
+        let estado_bloqueado = estado.lock().await;
+        if let Some(cliente) = estado_bloqueado.clientes.get(&cliente_id) {
+            difusion::enviar(
+                cliente,
+                MensajeServidor::RetencionLiberada {
+                    peticion_id,
+                    host_id,
+                    host: host_nombre,
+                },
+            );
+        }
+        return;
+    }
+    // Cambió algo (o el aviso pedido no era el vigente): nuevo aviso, sin
+    // liberar.
+    let (n, motivo) = {
+        let mut estado_bloqueado = estado.lock().await;
+        let libres = &mut estado_bloqueado.libres_agentes;
+        let n = libres.nuevo_aviso_retencion(
+            host_id,
+            calculado.motivo.clone(),
+            calculado.lineas.clone(),
+            calculado.sin_respuesta,
+        );
+        libres.marcar();
+        (n, calculado.motivo.clone())
+    };
+    drop(guarda);
+    enviar_aviso_retencion(
+        estado,
+        cliente_id,
+        peticion_id,
+        host_id,
+        &host_nombre,
+        n,
+        &motivo,
+        calculado.lineas,
+        calculado.sin_respuesta,
+    )
+    .await;
+}
+
 /// `ReintentarComprobacion` (en su propia tarea): vuelve a mirar un host «sin
 /// comprobar» de una vía libre acabada (con la foto de antes guardada una hora)
 /// y, si sale, anota otra fila `agente_libre_cerrado` (REGISTRO no se edita) y
@@ -5026,13 +6351,29 @@ pub(super) async fn reintentar(
     libres.reintentables.remove(&clave);
     // Si salió limpio, la retención que dejó ese «sin comprobar» se quita
     // (L3); si no, sigue (con la base de antes de esa vía).
-    if limpio {
+    let (quito_retencion, motivo_quitado) = if limpio {
+        let motivo = libres
+            .retencion_corta(host_id)
+            .map(|(motivo, _, _)| motivo)
+            .unwrap_or_else(|| "recuperada".to_string());
+        let mut cambio = false;
         if let Some(lista) = libres.sueltas.get_mut(&host_id) {
-            lista.retain(|suelta| suelta.por_r != Some(modo_id));
+            let antes_len = lista.len();
+            lista.retain(|suelta| suelta.por_r != Some(modo_id) || suelta.ptrace);
+            if lista.len() != antes_len {
+                cambio = true;
+                libres.avisos_retencion.remove(&host_id);
+            }
             if lista.is_empty() {
                 libres.sueltas.remove(&host_id);
             }
         }
+        (cambio, motivo)
+    } else {
+        (false, String::new())
+    };
+    if quito_retencion {
+        libres.marcar();
     }
     let pide_interactiva = estado_bloqueado
         .clientes
@@ -5044,6 +6385,23 @@ pub(super) async fn reintentar(
         }
     }
     entregar_resumen(&mut estado_bloqueado, resumen);
+    let nombre = guardado.nombre.clone();
+    drop(estado_bloqueado);
+    if quito_retencion {
+        guardar_retenciones(estado, host_id, &nombre).await;
+        anotar_liberacion_simple(
+            estado,
+            host_id,
+            &nombre,
+            &motivo_quitado,
+            0,
+            0,
+            false,
+            false,
+            "r",
+        )
+        .await;
+    }
 }
 
 /// Los hosts de una lista que se pueden preparar (`ssh` y sin repetir), en su
@@ -5077,6 +6435,14 @@ struct Borrado {
     version: u64,
 }
 
+/// Un fichero de retención por escribir (`Some`) o borrar (`None`).
+#[derive(Debug)]
+struct CambioRetencion {
+    ruta: PathBuf,
+    texto: Option<String>,
+    version: u64,
+}
+
 /// La carpeta de los ficheros de estado de la vía libre.
 fn dir_ficheros(rutas: &Rutas) -> PathBuf {
     rutas.estado.join(DIR_FICHEROS)
@@ -5106,6 +6472,328 @@ fn ids_de_nombre(nombre: &str) -> Option<(i64, i64)> {
     let resto = nombre.strip_prefix("foto-")?.strip_suffix(".tsv")?;
     let (modo, host) = resto.split_once('-')?;
     Some((id_de_nombre(modo)?, id_de_nombre(host)?))
+}
+
+/// `retenida-<host>.tsv` (Fase 18c).
+fn ruta_retencion(dir: &Path, host_id: i64) -> PathBuf {
+    dir.join(format!("retenida-{host_id}.tsv"))
+}
+
+/// El host de un nombre `retenida-<host>.tsv`, comprobado carácter a carácter.
+fn host_de_nombre_retencion(nombre: &str) -> Option<i64> {
+    let resto = nombre.strip_prefix("retenida-")?.strip_suffix(".tsv")?;
+    id_de_nombre(resto)
+}
+
+/// Una época tal como va en el fichero de retención: de 0 a `MAX_EPOCA`, sin
+/// signo ni ceros a la izquierda.
+fn leer_epoca_fecha(texto: &str) -> Option<i64> {
+    if texto.is_empty()
+        || texto.len() > 13
+        || !texto.bytes().all(|byte| byte.is_ascii_digit())
+        || (texto.len() > 1 && texto.starts_with('0'))
+    {
+        return None;
+    }
+    texto
+        .parse::<i64>()
+        .ok()
+        .filter(|epoca| (0..=foto::MAX_EPOCA).contains(epoca))
+}
+
+/// Un motivo canónico de retención (Fase 18c).
+fn motivo_retencion_valido(motivo: &str) -> bool {
+    matches!(
+        motivo,
+        "procesos_vivos"
+            | "cambios"
+            | "sin_comprobar"
+            | "sin_foto"
+            | "otra_conexion"
+            | "fuera_del_inventario"
+            | "ptrace"
+            | "recuperada"
+    )
+}
+
+fn huella_retencion_valida(texto: &str) -> bool {
+    !texto.is_empty()
+        && texto.len() <= 128
+        && texto
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// El texto de `agentes/retenida-<host>.tsv`: la versión 1, el host y sus
+/// retenciones (base, procesos aceptados, ptrace y motivo), nunca la
+/// contraseña. La foto de la base va con el formato de `foto::EstadoGuardado`,
+/// cada línea precedida de `B\t`.
+fn retencion_a_texto(host_id: i64, lista: &[RetenidaSuelta]) -> String {
+    let mut cuerpo: Vec<String> = Vec::new();
+    for r in lista.iter().take(MAX_SUELTAS_POR_HOST) {
+        cuerpo.push(format!(
+            "R\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            r.motivo,
+            r.desde_epoca.clamp(0, foto::MAX_EPOCA),
+            u8::from(r.ptrace),
+            r.procesos_desde.map_or_else(
+                || "-".to_string(),
+                |e| e.clamp(0, foto::MAX_EPOCA).to_string()
+            ),
+            r.por_r.map_or_else(|| "-".to_string(), |id| id.to_string()),
+            r.aceptados.mas,
+            u8::from(r.aceptados.sin_comprobar),
+            if r.aceptados.huella.is_empty() || !huella_retencion_valida(&r.aceptados.huella) {
+                "-".to_string()
+            } else {
+                r.aceptados.huella.clone()
+            }
+        ));
+        for (pid, inicio) in &r.aceptados.conocidos {
+            cuerpo.push(format!("A\t{pid}\t{}", (*inicio).clamp(0, foto::MAX_EPOCA)));
+        }
+        if let Some(base) = &r.base {
+            for linea in foto::foto_a_texto(base).lines() {
+                cuerpo.push(format!("B\t{linea}"));
+            }
+        }
+    }
+    let mut texto = format!("MAGI-RETENIDA\t1\t{host_id}\n");
+    for linea in &cuerpo {
+        texto.push_str(linea);
+        texto.push('\n');
+    }
+    texto.push_str(&format!("FIN\t{}\n", cuerpo.len()));
+    texto
+}
+
+fn retenciones_de_texto(
+    bytes: &[u8],
+    host_id_esperado: i64,
+) -> Result<Vec<RetenidaSuelta>, &'static str> {
+    if bytes.len() as u64 > MAX_FICHERO {
+        return Err("es demasiado grande");
+    }
+    let texto = std::str::from_utf8(bytes).map_err(|_| "no es UTF-8")?;
+    if texto.contains('\r') {
+        return Err("lleva retornos de carro");
+    }
+    let cuerpo = texto.strip_suffix('\n').ok_or("sin salto final")?;
+    let mut lineas = cuerpo.split('\n');
+    let cabecera = lineas.next().ok_or("vacío")?;
+    let campos: Vec<&str> = cabecera.split('\t').collect();
+    if campos.len() != 3 || campos[0] != "MAGI-RETENIDA" || campos[1] != "1" {
+        return Err("cabecera no válida");
+    }
+    let host_id = id_de_nombre(campos[2]).ok_or("host_id no válido")?;
+    if host_id != host_id_esperado {
+        return Err("el host_id no coincide con el nombre");
+    }
+    let mut resultado: Vec<RetenidaSuelta> = Vec::new();
+    let mut actual: Option<(RetenidaSuelta, Vec<u8>, bool)> = None;
+    let mut cuantas = 0usize;
+    let mut terminado = false;
+    for linea in lineas {
+        if terminado {
+            return Err("algo detrás de FIN");
+        }
+        if let Some(resto) = linea.strip_prefix("FIN\t") {
+            let n = resto.parse::<usize>().map_err(|_| "FIN no válido")?;
+            if n != cuantas {
+                return Err("el recuento de FIN no cuadra");
+            }
+            terminado = true;
+            continue;
+        }
+        cuantas += 1;
+        if cuantas > 20000 {
+            return Err("demasiadas líneas");
+        }
+        let campos: Vec<&str> = linea.split('\t').collect();
+        match campos.first().copied() {
+            Some("R") => {
+                if let Some((mut anterior, base_bytes, tiene_base)) = actual.take() {
+                    if tiene_base {
+                        anterior.base = Some(Arc::new(
+                            foto::foto_de_texto(&base_bytes).map_err(|_| "base no válida")?,
+                        ));
+                    } else {
+                        anterior.base = None;
+                    }
+                    resultado.push(anterior);
+                }
+                if resultado.len() >= MAX_SUELTAS_POR_HOST {
+                    return Err("más retenciones de las que caben");
+                }
+                if campos.len() != 9 {
+                    return Err("retención mal formada");
+                }
+                let motivo = campos[1];
+                if !motivo_retencion_valido(motivo) {
+                    return Err("motivo no válido");
+                }
+                let desde = leer_epoca_fecha(campos[2]).ok_or("desde no válido")?;
+                let ptrace = match campos[3] {
+                    "0" => false,
+                    "1" => true,
+                    _ => return Err("ptrace no válido"),
+                };
+                let procesos_desde = if campos[4] == "-" {
+                    None
+                } else {
+                    Some(leer_epoca_fecha(campos[4]).ok_or("procesos_desde no válido")?)
+                };
+                let por_r = if campos[5] == "-" {
+                    None
+                } else {
+                    Some(id_de_nombre(campos[5]).ok_or("por_r no válido")?)
+                };
+                let mas = campos[6].parse::<u32>().map_err(|_| "mas no válido")?;
+                let sin_comprobar = match campos[7] {
+                    "0" => false,
+                    "1" => true,
+                    _ => return Err("sin_comprobar no válido"),
+                };
+                let huella = if campos[8] == "-" {
+                    String::new()
+                } else if huella_retencion_valida(campos[8]) {
+                    campos[8].to_string()
+                } else {
+                    return Err("huella no válida");
+                };
+                actual = Some((
+                    RetenidaSuelta {
+                        base: None,
+                        procesos_desde,
+                        aceptados: ProcesosVistos {
+                            conocidos: std::collections::BTreeSet::new(),
+                            mas,
+                            sin_comprobar,
+                            huella,
+                        },
+                        ptrace,
+                        motivo: motivo.to_string(),
+                        desde_epoca: desde,
+                        por_r,
+                    },
+                    Vec::new(),
+                    false,
+                ));
+            }
+            Some("A") => {
+                let Some((retenida, _, _)) = actual.as_mut() else {
+                    return Err("aceptado antes de R");
+                };
+                if campos.len() != 3 {
+                    return Err("aceptado mal formado");
+                }
+                let pid = campos[1].parse::<u32>().map_err(|_| "pid no válido")?;
+                if pid == 0 {
+                    return Err("pid no válido");
+                }
+                let inicio = leer_epoca_fecha(campos[2]).ok_or("inicio no válido")?;
+                if retenida.aceptados.conocidos.len() >= 2048 {
+                    return Err("demasiados aceptados");
+                }
+                retenida.aceptados.conocidos.insert((pid, inicio));
+            }
+            Some("B") => {
+                let Some((_, base_bytes, tiene_base)) = actual.as_mut() else {
+                    return Err("base antes de R");
+                };
+                if campos.len() < 2 {
+                    return Err("línea de base mal formada");
+                }
+                let resto = linea.strip_prefix("B\t").ok_or("base mal formada")?;
+                if !*tiene_base {
+                    *tiene_base = true;
+                    base_bytes.clear();
+                }
+                base_bytes.extend_from_slice(resto.as_bytes());
+                base_bytes.push(b'\n');
+                if base_bytes.len() > foto::MAX_SALIDA {
+                    return Err("base demasiado grande");
+                }
+            }
+            _ => return Err("línea desconocida"),
+        }
+    }
+    if !terminado {
+        return Err("sin FIN");
+    }
+    if let Some((mut ultima, base_bytes, tiene_base)) = actual.take() {
+        if tiene_base {
+            ultima.base = Some(Arc::new(
+                foto::foto_de_texto(&base_bytes).map_err(|_| "base no válida")?,
+            ));
+        }
+        resultado.push(ultima);
+    }
+    if resultado.is_empty() || resultado.len() > MAX_SUELTAS_POR_HOST {
+        return Err("sin retenciones");
+    }
+    Ok(resultado)
+}
+
+/// Aplica un cambio de fichero de retención (con la versión que gana a
+/// escrituras viejas). Devuelve el motivo del fallo para el log o el resumen.
+fn aplicar_cambio_retencion(
+    escritos: &MutexSincrono<HashMap<PathBuf, u64>>,
+    cambio: &CambioRetencion,
+) -> Result<(), String> {
+    let mut hechos = escritos.lock().unwrap_or_else(PoisonError::into_inner);
+    if hechos
+        .get(&cambio.ruta)
+        .is_some_and(|version| *version >= cambio.version)
+    {
+        return Ok(());
+    }
+    match &cambio.texto {
+        Some(texto) => {
+            let dir = cambio
+                .ruta
+                .parent()
+                .ok_or_else(|| "la ruta no tiene carpeta".to_string())?;
+            preparar_dir(dir).map_err(|error| format!("{error:#}"))?;
+            crate::ficheros::escribir_atomico(&cambio.ruta, texto.as_bytes(), 0o600)
+                .map_err(|error| format!("{error:#}"))?;
+        }
+        None => match fs::symlink_metadata(&cambio.ruta) {
+            Ok(metadatos) if metadatos.is_file() => {
+                fs::remove_file(&cambio.ruta).map_err(|error| error.to_string())?;
+            }
+            Ok(_) => return Err("no es un fichero suyo".to_string()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.to_string()),
+        },
+    }
+    hechos.insert(cambio.ruta.clone(), cambio.version);
+    Ok(())
+}
+
+/// Persiste el cambio de retenciones de un host tras mutar la memoria. Si falla,
+/// lo dice el log (la retención sigue en memoria; Fase 18c).
+async fn guardar_retenciones(estado: &Estado, host_id: i64, host_nombre: &str) {
+    let (cambio, escritos) = {
+        let mut estado_bloqueado = estado.lock().await;
+        let dir = dir_ficheros(&estado_bloqueado.rutas);
+        let escritos = Arc::clone(&estado_bloqueado.libres_agentes.escritos);
+        let cambio = estado_bloqueado
+            .libres_agentes
+            .cambio_retencion(host_id, &dir);
+        (cambio, escritos)
+    };
+    let nombre = host_nombre.to_string();
+    let resultado =
+        tokio::task::spawn_blocking(move || aplicar_cambio_retencion(&escritos, &cambio))
+            .await
+            .unwrap_or_else(|_| Err("la tarea de escritura falló".to_string()));
+    if let Err(motivo) = resultado {
+        warn!(
+            host = %nombre,
+            "no se pudo guardar la retención de {nombre}: un reinicio la perderá ({motivo})"
+        );
+    }
 }
 
 /// Prepara la carpeta: la crea con 700 si no está, y comprueba con `lstat` que
@@ -5290,6 +6978,73 @@ fn recuperar(dir: &Path) -> Vec<Recuperado> {
     recuperados
 }
 
+/// Lee los ficheros `retenida-<host>.tsv` al arrancar como entrada no fiable
+/// (Fase 18c). Devuelve las retenciones válidas y los hosts cuyo fichero no se
+/// pudo leer o entender (si están en el inventario, quedan retenidos sin
+/// base). Un nombre raro se ignora con aviso en el log.
+fn recuperar_retenciones(dir: &Path) -> (Vec<(i64, Vec<RetenidaSuelta>)>, Vec<i64>) {
+    let uid = nix::unistd::geteuid().as_raw();
+    let metadatos = match fs::symlink_metadata(dir) {
+        Ok(metadatos) => metadatos,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return (Vec::new(), Vec::new())
+        }
+        Err(error) => {
+            warn!("la vía libre no pudo mirar su carpeta de estado: {error}");
+            return (Vec::new(), Vec::new());
+        }
+    };
+    if metadatos.file_type().is_symlink() || !metadatos.is_dir() || metadatos.uid() != uid {
+        warn!("la carpeta de estado de la vía libre no es una carpeta del usuario: no se lee");
+        return (Vec::new(), Vec::new());
+    }
+    let entradas = match fs::read_dir(dir) {
+        Ok(entradas) => entradas,
+        Err(error) => {
+            warn!("la vía libre no pudo leer su carpeta de estado: {error}");
+            return (Vec::new(), Vec::new());
+        }
+    };
+    let mut validas: Vec<(i64, Vec<RetenidaSuelta>)> = Vec::new();
+    let mut sospechosas: Vec<i64> = Vec::new();
+    for entrada in entradas.flatten().take(MAX_ENTRADAS_DIR) {
+        let nombre = entrada.file_name();
+        let Some(nombre) = nombre.to_str() else {
+            continue;
+        };
+        if !nombre.starts_with("retenida-") {
+            continue;
+        }
+        let Some(host_id) = host_de_nombre_retencion(nombre) else {
+            warn!("la vía libre ignora un nombre raro de retención");
+            continue;
+        };
+        let ruta = ruta_retencion(dir, host_id);
+        let bytes = match leer_fichero_estado(&ruta, uid) {
+            Ok(bytes) => bytes,
+            Err(motivo) => {
+                warn!(
+                    host_id,
+                    "la vía libre ignora un fichero de retención: {motivo}"
+                );
+                sospechosas.push(host_id);
+                continue;
+            }
+        };
+        match retenciones_de_texto(&bytes, host_id) {
+            Ok(lista) => validas.push((host_id, lista)),
+            Err(motivo) => {
+                warn!(host_id, "un fichero de retención no se entiende: {motivo}");
+                sospechosas.push(host_id);
+            }
+        }
+        if validas.len() + sospechosas.len() >= MAX_RECUPERADOS {
+            break;
+        }
+    }
+    (validas, sospechosas)
+}
+
 #[cfg(test)]
 mod pruebas {
     use super::*;
@@ -5306,6 +7061,7 @@ mod pruebas {
             calculadora: Calculadora::Sha256sum,
             procesos: FuenteProcesos::Proc,
             escribibles: Vec::new(),
+            ptrace: Ptrace::Cerrado,
         }
     }
 
@@ -6528,6 +8284,7 @@ mod pruebas {
             disponible: true,
             lista,
             mas: 0,
+            huella: String::new(),
         };
         // Sin procesos y A y B iguales: pasa.
         assert_eq!(
@@ -7294,6 +9051,8 @@ mod pruebas {
             sin_mirar: 0,
             grupos_sin_comprobar: Vec::new(),
             en_rojo,
+            retenida: false,
+            ptrace: Ptrace::Cerrado,
         }
     }
 
@@ -7457,6 +9216,9 @@ mod pruebas {
             base: base.cloned(),
             procesos_desde: desde,
             aceptados: ProcesosVistos::default(),
+            ptrace: false,
+            motivo: "procesos_vivos".to_string(),
+            desde_epoca: 1_700_000_000,
             por_r,
         }
     }
@@ -7553,11 +9315,13 @@ mod pruebas {
             procesos_aceptados: ProcesosVistos::default(),
             procesos_desde: Some(5),
             heredada,
+            ptrace_abierto: false,
         };
         let sin_procesos = Procesos {
             disponible: true,
             lista: Vec::new(),
             mas: 0,
+            huella: String::new(),
         };
         let con = |grupo: Grupo| Comparacion {
             cambios: vec![foto::CambioFoto {
@@ -7625,26 +9389,31 @@ mod pruebas {
             assert!(!cierre_limpio(comprobado), "{comprobado:?}");
             let dejada =
                 suelta_del_cierre(&datos(Ok(()), false), Some(comprobado), 7).expect("retiene");
-            assert_eq!(dejada, suelta(Some(&base), Some(5), None));
+            assert_eq!(dejada.base, Some(Arc::clone(&base)));
+            assert_eq!(dejada.procesos_desde, Some(5));
+            assert_eq!(dejada.por_r, None);
+            assert!(!dejada.ptrace);
         }
         // «Sin comprobar»: con la base y con `r` (si no heredó otra).
         let sin_comprobar: Comprobado = Err("no responde".into());
-        assert_eq!(
-            suelta_del_cierre(&datos(Ok(()), false), Some(&sin_comprobar), 7),
-            Some(suelta(Some(&base), Some(5), Some(7)))
-        );
-        assert_eq!(
-            suelta_del_cierre(&datos(Ok(()), true), Some(&sin_comprobar), 7),
-            Some(suelta(Some(&base), Some(5), None))
-        );
+        let con_r =
+            suelta_del_cierre(&datos(Ok(()), false), Some(&sin_comprobar), 7).expect("retiene");
+        assert_eq!(con_r.base, Some(Arc::clone(&base)));
+        assert_eq!(con_r.procesos_desde, Some(5));
+        assert_eq!(con_r.por_r, Some(7));
+        assert_eq!(con_r.motivo, "sin_comprobar");
+        let sin_r =
+            suelta_del_cierre(&datos(Ok(()), true), Some(&sin_comprobar), 7).expect("retiene");
+        assert_eq!(sin_r.base, Some(Arc::clone(&base)));
+        assert_eq!(sin_r.por_r, None);
         // Otra conexión o fuera del inventario: sin base, sin `r`.
         for motivo in [OTRA_CONEXION, SIN_INVENTARIO] {
             let otra: Comprobado = Err(motivo.into());
-            assert_eq!(
-                suelta_del_cierre(&datos(Err(motivo), false), Some(&otra), 7),
-                Some(suelta(None, Some(5), None)),
-                "{motivo}"
-            );
+            let dejada =
+                suelta_del_cierre(&datos(Err(motivo), false), Some(&otra), 7).expect("retiene");
+            assert_eq!(dejada.base, None, "{motivo}");
+            assert_eq!(dejada.procesos_desde, Some(5));
+            assert_eq!(dejada.por_r, None);
         }
     }
 

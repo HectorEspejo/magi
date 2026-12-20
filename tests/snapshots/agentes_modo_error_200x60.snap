@@ -6,8 +6,8 @@ source: tests/redimensionado/vistas_r.rs
 │  sin peticiones                                                                                                                                                                                      │
 │ MODOS · 3 ───────────────────────────────────────────────────────────────────────────────────────────────────────│ CONECTADOS · 0 ─────────────────────────────────────────────── clave magi_ag_EJEM │
 │▸● libre          etiqueta staging                                                                     4 h        │  ningún agente conectado: c configura uno                                         │
-│ ● con aprobación web-01                                                                               01/01 18:00│                                                                                   │
-│ ● mirar          grupo produccion                                                                     02/01 10:00│                                                                                   │
+│ ● con aprobación web-01                                                                               01/01 12:00│                                                                                   │
+│ ● mirar          grupo produccion                                                                     01/01 12:00│                                                                                   │
 │ ○ mirar          todos los hosts                                                                      caducado   │                                                                                   │
 │ ACTIVIDAD · 0 ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────│
 │  sin actividad: lo que hagan los agentes sale aquí                                                                                                                                                   │

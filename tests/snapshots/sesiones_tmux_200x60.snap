@@ -57,7 +57,7 @@ source: tests/terminal_ui.rs
 
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
   despliegue · web-01 · de tu tmux de siempre · ↵ engancharse · T terminar
-  servidor pid N · protocolo 12 · desde hace NN s
+  servidor pid N · protocolo 13 · desde hace NN s
 
 
  sesiones de tmux en web-01

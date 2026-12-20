@@ -4,8 +4,8 @@ source: tests/redimensionado/vistas_r.rs
 ┌ MAGI · AGENTES ──────────────────────┐
 │ MODOS · 3 ──────────────────── ⇥ 2/4 │
 │▸● libre          etiquet… 4 h        │
-│ ● con aprobación web-01   01/01 18:00│
-│ ● mirar          grupo p… 02/01 10:00│
+│ ● con aprobación web-01   01/01 12:00│
+│ ● mirar          grupo p… 01/01 12:00│
 │ ○ mirar          todos l… caducado   │
 │  ▸ libre · etiqueta staging · quedan │
 │    4 h                               │

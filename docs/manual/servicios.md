@@ -72,7 +72,29 @@ en <host>» y no se le ofrecen las acciones que lo necesitan. Si el host no deja
 saber si sudo vale (un PAM que tarda, `requiretty` o un mensaje que MAGI no
 conoce), la vista avisa «privilegio desconocido» y pide la contraseña como si
 hiciera falta: nunca lo da por «sin sudo». Con Podman nunca se
-usa sudo: se ven los contenedores del usuario SSH.
+usa sudo: se ven los contenedores del usuario SSH. Con una vía libre o una
+retención en el host, las lecturas de Servicios (`listar`, `consumo`, `detalle`
+y `logs`) van con el bloqueo con el que se preparó el host y nunca mandan la
+contraseña; las acciones con sudo sí pueden tomarla, con el cerrojo de sudo
+del host de escritura, y esperan a que acabe una orden libre o dan «ocupado» a
+los 60 s.
+
+**sudo retenido.** Si una vía libre dejó la contraseña de sudo retenida (por
+procesos vivos, cambios, «sin comprobar» o ptrace abierto), la vista enseña
+«⚠ sudo retenido en <host>: … · L para ver y liberar» y no manda la contraseña
+en acciones ni lecturas con sudo. `L` abre **SUDO RETENIDO**: el motivo, una
+foto rápida con procesos bajo el cerrojo de sudo, los cambios y, si toca, la
+línea de ptrace. La retención se guarda en `agentes/retenida-<host>.tsv` (sin
+la contraseña) y sobrevive a un reinicio. `Ctrl+K` solo la libera cuando el
+aviso se ha visto entero y sigue vigente; si algo cambió, se repinta y hay que
+volver a mirarlo; si el host no responde, se puede liberar igual y REGISTRO lo
+anota con `sin_respuesta`. Un aviso limpio sin ptrace la libera solo, y una
+foto rápida limpia de una aprobación de agente también, salvo que la retención
+sea por ptrace: esa solo la quita la persona viendo el aviso o una aprobación
+con el aviso a la vista. Desde `L` no se libera mientras la vía del host siga
+abierta, suspendida o cerrándose: eso vale por la aprobación de agentes. La
+retención se anota en REGISTRO como `sudo_retencion_liberada` con el motivo,
+los cambios, los procesos, ptrace, si fue sin respuesta y desde dónde.
 
 **Comprobación de configuración.** Antes de recargar o reiniciar Nginx
 (`nginx -t`), Caddy (`caddy validate`), Apache (`apachectl configtest`),
@@ -104,15 +126,20 @@ cualquier acción sobre una unidad que apaga, reinicia o suspende el host
 apagado y reposo, `rescue` o `emergency`, entre otras) delibera siempre.
 Mientras una vía libre que hizo algo en un host sigue abierta, suspendida o
 cerrándose, y después de su resumen si el cierre de ese host no salió limpio
-(procesos de la vía vivos, cambios en su arranque o en lo programado, o «sin
-comprobar»), esta vista no le manda la contraseña de sudo: lo dice al pedirla.
-Esto último dura hasta que una aprobación de agentes con sudo en ese host
-compara su arranque y sale limpia (o la apruebas con el aviso a la vista), o
-hasta que se reinicia el servidor: ver [sudo con vía
-libre](agentes.md#sudo-con-vía-libre).
-Desde la 1.7.0, el script de Servicios se lanza con las carpetas del sistema
-delante del `PATH`, así que con `csh` o `tcsh` como shell de acceso la vista no
-puede lanzarlo. Ver [Agentes de IA](agentes.md).
+(procesos de la vía vivos, cambios en su arranque o en lo programado, «sin
+comprobar» o sin foto de antes), o si el host tiene la contraseña retenida,
+esta vista no le manda la contraseña de sudo: lo dice al pedirla y, con
+retención, enseña la línea de `sudo retenido` y `L`. La retención también se
+hereda al reiniciar el servidor y solo se quita con SUDO RETENIDO o una
+aprobación con el aviso a la vista (o una foto rápida limpia sin ptrace): ver
+[sudo con vía libre](agentes.md#sudo-con-vía-libre) y [SUDO
+RETENIDO](agentes.md#sudo-retenido).
+Desde la 1.7.1, las lecturas de Servicios llevan el bloqueo de la vía libre y
+la contraseña de sudo de su cerrojo; la foto vigila también `~/.docker` (o
+`$DOCKER_CONFIG`: `config.json`, `cli-plugins/` y `contexts/meta/`). Si el
+shell de acceso es `csh` o `tcsh`, la vista lo dice claro y no lanza sus
+scripts: MAGI necesita `sh`, `bash`, `dash`, `zsh` o `fish`. Ver [Agentes de
+IA](agentes.md).
 
 **Permisos que hacen falta en el host.** MAGI usa lo que el host ya tiene y no
 instala nada:

@@ -1407,6 +1407,37 @@ async fn sonda_de_su(banco: &Banco, puerta: &mut Puerta, prueba: &str) {
     }
 }
 
+/// Fase 18c (D-88 de la 18b, de punta a punta): un host con sudo parcial
+/// (`sudo -n true` pide contraseña, pero `sudo -n -l` lista una regla NOPASSWD)
+/// sale rojo y sin marcar al preparar, también con bloqueo.
+#[tokio::test]
+async fn con_sudo_parcial_sale_rojo_con_y_sin_bloqueo() {
+    let prueba = "con_sudo_parcial_sale_rojo_con_y_sin_bloqueo";
+    let Some(mut banco) = Banco::montar(
+        prueba,
+        Montaje {
+            hosts: 1,
+            ..Montaje::default()
+        },
+    )
+    .await
+    else {
+        return;
+    };
+    banco.binarios.escribir("nopasswd", "id");
+    let host = banco.host(1);
+    let filas = banco.preparar(&[host]).await;
+    assert_eq!(filas[0].clase, ClasePreparado::Rojo, "{filas:?}");
+    assert!(
+        filas[0]
+            .texto
+            .contains("sudo sin contraseña para algunas órdenes"),
+        "{}",
+        filas[0].texto
+    );
+    assert!(!filas[0].sudo_sin_clave);
+}
+
 /// AC de web-01 con NOPASSWD y `setpriv` (decisión de Hector del 19 dic): al
 /// preparar sale en rojo, con su texto y sin marcar; abierto el modo, queda
 /// suspendido (una orden libre espera la aprobación de la persona) hasta que
@@ -1839,7 +1870,13 @@ async fn al_quitarla_lo_que_corre_termina_y_el_resumen_trae_los_cambios_y_los_pr
     assert_eq!(cerrados.len(), 1, "{cerrados:?}");
     assert!(cerrados[0].contains("~/.bashrc"), "{}", cerrados[0]);
     let ficheros = banco.ficheros_de_estado();
-    assert!(ficheros.is_empty(), "{ficheros:?}");
+    assert!(
+        ficheros
+            .iter()
+            .all(|nombre| nombre.starts_with("retenida-")),
+        "solo queda el fichero de retención: {ficheros:?}"
+    );
+    assert_eq!(ficheros.len(), 1, "{ficheros:?}");
     banco
         .libres_cuando("sin vías libres", |lista| lista.is_empty())
         .await;
@@ -1937,7 +1974,14 @@ async fn si_el_servidor_no_estaba_la_cierra_al_arrancar_con_la_foto_guardada() {
                 && cambio.clase == ClaseCambio::Nuevo),
         "{del_host:#?}"
     );
-    assert!(banco.ficheros_de_estado().is_empty());
+    let ficheros = banco.ficheros_de_estado();
+    assert!(
+        ficheros
+            .iter()
+            .all(|nombre| nombre.starts_with("retenida-")),
+        "solo queda el fichero de retención: {ficheros:?}"
+    );
+    assert_eq!(ficheros.len(), 1, "{ficheros:?}");
     let cerrados = banco.filas("agente_libre_cerrado");
     assert_eq!(cerrados.len(), 1, "{cerrados:?}");
     assert!(

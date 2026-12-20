@@ -398,8 +398,13 @@ destino «todos los hosts».
    (`docker`, `lxd`, `incus`, `libvirt` o `disk`), si se puede bloquear sudo
    (`setpriv` o `python3`), si sudo pide contraseña (y, si la pide, si deja
    alguna orden sin ella: `sudo -n -l`), si tu usuario puede escribir alguna de
-   las carpetas del sistema en las que MAGI busca `sudo` y `sh`, y si se puede
-   tomar la foto (hace falta `sha256sum` o `shasum`).
+   las carpetas del sistema en las que MAGI busca `sudo` y `sh`, si el host
+   tiene `ptrace` abierto (`/proc/sys/kernel/yama/ptrace_scope`: 0, sin Yama o
+   ilegible es abierto; 1, 2 o 3, cerrado; fuera de Linux, no aplica) y si se
+   puede tomar la foto (hace falta `sha256sum` o `shasum`). Si el shell de
+   acceso es `csh` o `tcsh`, lo detecta por la salida de error y `/etc/passwd`
+   (por SFTP) y el host sale sin respuesta y sin marcar, diciendo que el shell
+   no es compatible.
 2. El bloque **PREPARADO** enseña cada host con su clase, en glifo, color y
    texto:
 
@@ -408,7 +413,8 @@ destino «todos los hosts».
    | `✓` verde | Se puede bloquear sudo, sin root, sin grupos que equivalen a root y con sudo que pide contraseña (o sin sudo) | «sudo bloqueado (setpriv) · sudo pide contraseña» | marcada |
    | `⚠` amarillo | No se puede bloquear sudo, pero sudo pide contraseña (o no deja a ese usuario, o no hay sudo) | «sin bloqueo de sudo, pero sudo pide contraseña y el agente no la tiene» | marcada |
    | `⚠` rojo | Entras como root; o tu usuario está en un grupo que equivale a root; o sudo puede ir sin contraseña, **también si se puede bloquear** y también si es solo para algunas órdenes; o tu usuario puede escribir una carpeta del sistema | «entras como root: aquí la vía libre es root», «grupo docker: con vía libre puede ser root», «sudo sin contraseña y no se puede bloquear: aquí la vía libre es root», «sudo bloqueado (setpriv), pero con sudo sin contraseña, la vía libre puede ser root», «sudo sin contraseña para algunas órdenes (sudo -l): aquí la vía libre puede ser root», «/usr/local/bin la puede escribir tu usuario: un sudo o un sh dejados ahí recibirían la contraseña» | sin marcar |
-   | `·` | No responde en 10 s | «no responde: se prepara en su primera acción» | marcada |
+   | `⚠` amarillo | También con todo lo demás bien si el host tiene `ptrace` abierto | «sudo bloqueado (setpriv) · sudo pide contraseña · ptrace abierto: con vía libre, el agente puede colarse en otros procesos tuyos de este host. Ciérralo: kernel.yama.ptrace_scope=1» | marcada |
+   | `·` | No responde en 10 s o el shell es `csh`/`tcsh` | «no responde: se prepara en su primera acción» o «sin respuesta: el shell de acceso es tcsh: MAGI necesita sh, bash, dash, zsh o fish» | marcada (sin casilla útil con csh/tcsh: no se puede marcar) |
    | `✕` | Verificaciones previas | «verificaciones previas: queda con aprobación» | sin casilla |
 
    Con sudo sin contraseña el host sale **rojo aunque se pueda bloquear**: el
@@ -418,7 +424,10 @@ destino «todos los hosts».
    contraseña (ver [Seguridad](seguridad.md#qué-protege-la-vía-libre-y-qué-no)).
    También sale rojo un sudo que pide una terminal (`requiretty`) o que contesta
    algo que MAGI no entiende o no contesta a tiempo. Sin `sha256sum` ni
-   `shasum`, la línea añade que la foto comparará solo tamaño y fecha.
+   `shasum`, la línea añade que la foto comparará solo tamaño y fecha. El
+   `ptrace` abierto no cambia un amarillo o un rojo de clase: les añade la línea
+   de ptrace; a un verde lo pasa a amarillo. Un host con `csh` o `tcsh` sale sin
+   respuesta y sin marcar; no se puede marcar.
 
    **Sudo sin contraseña para algunas órdenes.** Si `sudo -n true` pide
    contraseña (o sudo no deja a ese usuario), MAGI prueba `sudo -n -l`: si
@@ -523,9 +532,11 @@ una vez para este host.»
 - Con vía libre en el host y el host preparado con un bloqueo, **las órdenes de
   lectura** de `ejecutar` también corren con él (`docker info`, por ejemplo,
   ejecuta los plugins de `~/.docker/cli-plugins`, que una orden libre puede
-  dejar ahí). `logs`, `servicios`, `estado_host`, `listar_directorio`,
-  `leer_fichero`, el sondeo y la vista Servicios no lo llevan: son órdenes fijas
-  de MAGI.
+  dejar ahí). Desde la 1.7.1, las lecturas de Servicios (`listar`, `consumo`,
+  `detalle` y `logs`) también lo llevan (las cortas, con el turno de lectura del
+  cerrojo de sudo), y `logs`, `servicios`, `estado_host`, `listar_directorio`,
+  `leer_fichero` y el sondeo de las herramientas de agente siguen sin él porque
+  son de MAGI.
 - Si el bloqueo con el que se preparó el host ya no está (se desinstaló
   `setpriv`), la orden **no corre**: `fallo_remoto` con «El bloqueo de sudo ya
   no está disponible en este host: no se ejecutó nada; el host queda suspendido
@@ -616,22 +627,51 @@ sudo del host** la primera vez:
   antes compara su arranque y lo programado»).
 - **Después del resumen**, si el cierre de ese host **no salió limpio** (quedaban
   procesos de la vía vivos, «y N más» o no se pudieron mirar; cambió algo en A,
-  B o C; o quedó «sin comprobar» o «sin foto de antes»), la contraseña **sigue
-  retenida** para ese host: una aprobación con sudo compara antes con la foto de
-  antes de esa vía y sus procesos, y Servicios (`F9`) sigue sin mandarla. La
-  retención se quita cuando la foto rápida de una aprobación de sudo en ese host
-  sale limpia (nada cambió y no queda ningún proceso de la vía), cuando apruebas
-  con el aviso a la vista, o con `r` sobre un «sin comprobar» que sale limpio;
-  desde `F9` no se puede quitar. Si abres otra vía libre en ese host, la nueva
-  la **hereda**: compara con la misma foto de antes y mira los procesos desde
-  la vía anterior. Si el host cambió de conexión o salió del inventario, no hay
-  foto con la que comparar y la primera contraseña sale con el aviso. Con el
-  cierre limpio, la contraseña vuelve a salir como siempre. Esta retención vive
-  en la **memoria del servidor**: si el servidor se reinicia (o se apaga solo
-  por inactividad), se pierde.
+  B o C; o quedó «sin comprobar» o «sin foto de antes») o si el host tenía
+  `ptrace` abierto, la contraseña **sigue retenida** para ese host: una
+  aprobación con sudo compara antes con la foto de antes de esa vía y sus
+  procesos, y Servicios (`F9`) sigue sin mandarla. La retención se guarda en
+  `agentes/retenida-<host>.tsv` (600, carpeta 700) sin la contraseña y sobrevive
+  a un reinicio; al arrancar se lee como entrada no fiable y un fichero malo de
+  un host del inventario lo deja retenido sin base. La retención se quita cuando
+  la foto rápida de una aprobación de sudo en ese host sale limpia (nada cambió
+  y no queda ningún proceso de la vía) y no es por ptrace, cuando apruebas con
+  el aviso a la vista, con `r` sobre un «sin comprobar» que sale limpio (salvo
+  ptrace) o con SUDO RETENIDO tras verlo entero. Si abres otra vía libre en ese
+  host, la nueva la **hereda**: compara con la misma foto de antes y mira los
+  procesos desde la vía anterior. Si el host cambió de conexión o salió del
+  inventario, no hay foto con la que comparar y la primera contraseña sale con
+  el aviso. Con el cierre limpio y sin ptrace abierto, la contraseña vuelve a
+  salir como siempre.
+- **La línea de ptrace en la aprobación de sudo.** Si el host tiene `ptrace`
+  abierto, la aprobación de sudo (también en el panel) lleva «ptrace abierto en
+  este host: una orden libre puede leer esta contraseña» al final de lo que se
+  aprueba, y `Ctrl+K` exige verlo.
 - Mientras una orden usa la contraseña, nada libre corre en ese host, y al
   revés: la comparación y la orden con la contraseña no se pueden colar entre
   medias de una orden libre.
+
+#### SUDO RETENIDO
+
+Cuando un host tiene la contraseña de sudo retenida, la vista Servicios enseña
+`⚠ sudo retenido en <host>: … · L para ver y liberar` (en lugar de devolver el
+motivo como error), y la vista Agentes (en MODOS), el panel de la pestaña y
+`magi agentes [--json]` listan el host con el motivo y desde cuándo. `L` en
+Servicios o `l` en la vista Agentes y en el panel (sobre un host retenido) pide
+el aviso al servidor, que toma el cerrojo de sudo de escritura y hace una foto
+rápida con procesos. El diálogo **SUDO RETENIDO** enseña el motivo, los cambios
+desde la foto de antes, los procesos vivos (20 como mucho, con «y N más») y la
+línea de ptrace si la retención es por ptrace. `Ctrl+K` libera solo si el aviso
+se ha pintado entero y su número (`aviso_n`) sigue vigente; si cambió algo, se
+repinta con el aviso nuevo y hay que volver a verlo; si el host no responde, el
+diálogo lo dice y se puede liberar igual (REGISTRO lo anota con
+`sin_respuesta`). Un `Ctrl+K` antes de verlo entero no hace nada y da la pista
+«baja hasta el final». `Esc` lo cierra sin liberar. Si el aviso sale limpio y
+no hay ptrace, el servidor libera la retención y la ventana dice «sudo de
+<host> liberado: la foto salió limpia»; lo mismo se anota en REGISTRO como
+`sudo_retencion_liberada`, con el motivo, los cambios, los procesos, `ptrace`,
+`sin_respuesta` y desde dónde (`servicios`, `vista`, `panel`, `aprobacion`,
+`foto_limpia` o `r`). Ningún agente puede liberar una retención.
 - Las subórdenes con sudo de `agentes.sh` (y el `sh` que lo interpreta) buscan
   sus programas primero en las carpetas del sistema, en este orden: las de la
   distribución (`/usr/sbin`, `/usr/bin`, `/sbin` y `/bin`), después
@@ -651,13 +691,17 @@ con el permiso «hasta que acabe la ventana»).
 #### La foto
 
 Una lista fija de lo que puede durar, que no se configura. Guarda tipo, tamaño,
-fecha y SHA-256 de cada entrada, **nunca el contenido**:
+fecha y SHA-256 de cada entrada, **nunca el contenido**. En macOS el hogar de la
+foto sale de `dscl`, no del entorno (si `dscl` no responde, vuelve al del
+entorno y la foto lo dice); en los procesos, el «y N más» lleva una huella
+SHA-256 (o `cksum` si no hay) de los que no se enseñan, y si cambia cuenta como
+cambio aunque el total no crezca:
 
 | Grupo | Qué entra |
 |---|---|
 | A. Accesos | `~/.ssh/authorized_keys`, `~/.ssh/authorized_keys2`, `~/.ssh/rc`, `~/.ssh/environment`, `~/.ssh/config` y lo que hay en `~/.ssh/` |
 | B. Arranque del shell | `~/.bashrc`, `~/.bash_profile`, `~/.bash_login`, `~/.profile`, `~/.bash_logout`, `~/.zshrc`, `~/.zshenv`, `~/.zprofile`, `~/.zlogin`, `~/.pam_environment`, `~/.config/fish/config.fish`, lo que hay en `~/bin`, `~/.local/bin`, `~/.bashrc.d` y `~/.config/fish/conf.d`, y si el `HOME` es el de `passwd` |
-| C. Tareas y servicios del usuario | La salida de `crontab -l` y de `atq` (su SHA-256) y, a dos niveles, las unidades de systemd de tu usuario: `~/.config/systemd/user/`, `~/.local/share/systemd/user/` y, en `/run/user/<uid>/systemd/`, `transient/` (las de `systemd-run --user`, salvo los `*.scope`) y `user/` |
+| C. Tareas y servicios del usuario | La salida de `crontab -l` y de `atq` (su SHA-256); `~/.docker` o `$DOCKER_CONFIG` (`config.json`, `cli-plugins/` a un nivel y `contexts/meta/` a dos niveles); y, a dos niveles, las unidades de systemd de tu usuario: `~/.config/systemd/user/`, `~/.local/share/systemd/user/` y, en `/run/user/<uid>/systemd/`, `transient/` (las de `systemd-run --user`, salvo los `*.scope`) y `user/` |
 | D. Del sistema, legible sin sudo | `/etc/passwd`, `/etc/group`, `/etc/crontab`, `/etc/cron.d/`, `/etc/systemd/system/` (dos niveles), `/etc/ld.so.preload`, `/etc/profile`, `/etc/profile.d/`, `/etc/bash.bashrc` y `/etc/environment` |
 | E. Con sudo en esa vía libre | `/etc/sudoers`, `/etc/sudoers.d/`, `/root/.ssh/authorized_keys` y el crontab de root (sin que su contenido pase por un proceso de tu usuario). La de antes se toma justo antes de la primera orden con sudo de la vía en ese host; la de después, al cerrar, con `sudo -n` o con la contraseña del permiso (que no se usa si quedan procesos de la vía vivos); si no se puede, E queda «sin comprobar» |
 | F. Procesos (al cerrar, y antes de cada contraseña) | Los procesos de tu usuario vivos que empezaron dentro de la ventana: `pid`, cuándo empezaron y sus argumentos tapados y recortados a 200 caracteres (200 procesos y 10 s como mucho; lo que no se mira, en «y N más») |
@@ -1430,7 +1474,7 @@ ventana.
 
 | Orden | Qué hace |
 |---|---|
-| `magi agentes [--json]` | La clave (prefijo, ruta y si su fichero está bien), los modos vigentes con lo que les falta para caducar, las vías libres con su sudo, los agentes conectados y las peticiones pendientes o en curso |
+| `magi agentes [--json]` | La clave (prefijo, ruta y si su fichero está bien), los modos vigentes con lo que les falta para caducar (o «no vale: empieza en el futuro»), las vías libres con su sudo, los hosts con sudo retenido (motivo y desde cuándo), los agentes conectados y las peticiones pendientes o en curso |
 | `magi agentes cortar` | Lo mismo que `X`: quita los modos vigentes (también los libres, cuyas vías se cierran con su resumen) y corta lo pendiente y lo que corre, sin confirmar. Dice «Cortado: 2 modos (1 vía libre), 1 pendiente, 1 en curso». Sale con 0 si quitó los modos (aunque no hubiera ninguno) y con 1 si no pudo, y entonces la salida estándar dice «NO se quitaron los modos: <motivo>» (y, si el servidor sí cortó algo, «· cortado en el servidor: N pendientes, M en curso»); sin servidor, o sin respuesta en 5 s, los quita igual y lo dice por la salida de errores |
 | `magi agentes config claude [--nombre N] [--rehacer] [--si]` | Escribe el bloque de Claude Code; crea la clave si no hay. Con `--rehacer`, la rehace |
 | `magi agentes config generica [--nombre N] [--rehacer] [--si]` | Lo mismo, con el bloque `mcpServers` genérico |
@@ -1452,6 +1496,10 @@ HOST    ACABA      ESTADO   SUDO
 web-01  en 42 min  abierta  permitido hasta el final
 db-01   en 42 min  abierta  pide permiso
 
+Sudo retenido: 1
+HOST    DESDE               MOTIVO            PTRACE
+db-03   2026-12-20 11:42   procesos_vivos    ptrace abierto
+
 Conectados: 1
 AGENTE  CLIENTE  PID    DESDE             ÚLTIMA            VIVAS
 claude  mcp      41234  2026-12-19 13:20  2026-12-19 14:02  1
@@ -1465,17 +1513,20 @@ Si `agentes.clave` falta, no es seguro o no es la clave de MAGI, la línea de la
 clave lo dice y cómo arreglarlo. Sale con 0 si pudo leer `magi.db`, y con 1 si
 no pudo o si hay un servidor en marcha y no contestó. Las horas van en UTC.
 
-**`--json`** da un objeto con cinco campos, en este orden: `clave`, `modos`,
-`libres`, `conectados` y `peticiones`. Los campos de cada objeto y su orden son
-**estables** (solo se añaden campos al final); las horas son segundos Unix o
-`null`. Nunca sale la clave, su huella ni nada del inventario que no sea el
-nombre de un host o de un grupo.
+**`--json`** da un objeto con seis campos, en este orden: `clave`, `modos`,
+`libres`, `retenciones`, `conectados` y `peticiones`. Los campos de cada objeto
+y su orden son **estables** (solo se añaden campos al final); las horas son
+segundos Unix o `null`. Nunca sale la clave, su huella ni nada del inventario
+que no sea el nombre de un host o de un grupo. Un modo con `creado_en` más de un
+minuto en el futuro no autoriza nada y lleva `no_vale: "no vale: empieza en el
+futuro"`.
 
 | Campo | Qué lleva, en orden |
 |---|---|
 | `clave` (un objeto) | `prefijo` (los 12 primeros caracteres, o `null` si el equipo no tiene clave), `ruta` (de `agentes.clave`), `fichero` (`bien`, `falta`, `no_seguro` —enlace, de otro usuario, permisos abiertos, ilegible o sin formato— o `no_coincide` —es otra clave—), `motivo` (por qué no es seguro; `null` si no es `no_seguro`), `creada_en` (la primera) y `cambiada_en` (la vigente) |
 | `modos` (los vigentes, del más antiguo al más nuevo) | `id`, `modo` (`mirar`, `con_aprobacion` o `libre`), `destinos` (lista de `{"tipo": …, "nombre": …}`, con `tipo` `host`, `grupo`, `etiqueta` o `todos` —con `todos`, el nombre es `null`—; vacía si el host o el grupo se borraron), `caduca_en` y `falta_seg` |
 | `libres` (las vías libres, por host; `null` si no se pudo preguntar al servidor) | `modo_id`, `host`, `hasta`, `estado` (`abierta`, `suspendida` o `cerrando`) y `sudo` (`pide_permiso` o `permitido`) |
+| `retenciones` (los hosts con sudo retenido, por host; `null` si no se pudo preguntar al servidor) | `host`, `motivo` (`procesos_vivos`, `cambios`, `sin_comprobar`, `sin_foto`, `otra_conexion`, `fuera_del_inventario`, `ptrace` o `recuperada`), `desde` y `ptrace` |
 | `conectados` (las conexiones de la puerta; `null` si no se pudo preguntar al servidor) | `nombre` (el declarado), `cliente` (`mcp` o `cli`), `pid` (o `null`), `desde`, `ultima_llamada` (o `null`) y `peticiones_vivas` |
 | `peticiones` (pendientes o en curso, de la más antigua a la más nueva; `null` si no se pudo preguntar al servidor, nunca una lista vacía en su lugar) | `id`, `agente` (el nombre declarado), `host`, `herramienta`, `modo` (el efectivo en ese host), `estado` (`pendiente` o `en_curso`), `resumen` (el objetivo en una línea, saneado y tapado), `creada_en`, `caduca_en`, `delibera`, `sudo` (`no`, `sin_clave` o `con_clave`), `libre` (va por la vía libre) y `sudo_libre` (pide el permiso de sudo del host) |
 
@@ -1887,7 +1938,7 @@ en una línea. El `estado` es `denegada` para `clave_no_valida`, `sin_permiso`,
 | `cambiado` | El fichero cambió entre el diff y la escritura: no se escribió nada (o cambió la ruta real de una lectura sensible aprobada) | Volver a pedirlo, para que la persona vea un diff nuevo |
 | `demasiado_grande` | Contenido de más de 1 MiB, diff de más de 2 MiB o que no cabe en el diálogo, `tope` fuera de 1 a `tope_lectura_kib`, o una respuesta que no cabe en un mensaje de la puerta (4 MiB) | Trocearlo o pedir un tramo menor |
 | `plazo_agotado` | La orden pasó su plazo, o la petición pasó el plazo máximo de MAGI (20 min), o el host tardó demasiado | Probar más tarde o con un plazo mayor (hasta 600 s) |
-| `fallo_remoto` | Otro fallo del host (SFTP, el script, sudo rechazó la contraseña, un host que no deja reutilizar la credencial de sudo o que no avisó a tiempo de estar listo para recibirla, el bloqueo de sudo de la vía libre que ya no está), de la base de datos de MAGI, una orden cortada sin código de salida, o un error interno de MAGI que mató la tarea que ejecutaba la petición («La tarea de MAGI que ejecutaba la petición se interrumpió por un error interno y puede haber quedado a medias: comprueba el estado del host antes de repetirla y avisa a la persona.») | Avisar a la persona; el mensaje dice qué. Tras un error interno, comprobar el estado del host antes de repetir |
+| `fallo_remoto` | Otro fallo del host (SFTP, el script, sudo rechazó la contraseña, un host que no deja reutilizar la credencial de sudo o que no avisó a tiempo de estar listo para recibirla, el bloqueo de sudo de la vía libre que ya no está, un shell de acceso `csh` o `tcsh`), de la base de datos de MAGI, una orden cortada sin código de salida, o un error interno de MAGI que mató la tarea que ejecutaba la petición («La tarea de MAGI que ejecutaba la petición se interrumpió por un error interno y puede haber quedado a medias: comprueba el estado del host antes de repetirla y avisa a la persona.») | Avisar a la persona; el mensaje dice qué. Con `csh` o `tcsh`: «El shell de acceso de este host es csh o tcsh: MAGI no puede ejecutar nada en él. Pide a la persona que lo cambie (chsh) o que use otro usuario.». Tras un error interno, comprobar el estado del host antes de repetir |
 | `version_incompatible` | La puerta del servidor es de otra versión que el cliente | Reiniciar el agente (y MAGI) tras actualizar |
 | `peticion_desconocida` | `esperar` o `cancelar` con un número que no es de su clave (también uno pedido con la clave anterior), ya olvidado (10 min después de terminar) o perdido porque el servidor se reinició | Nada: pedir otra vez, comprobando antes si llegó a hacerse |
 | `peticion_invalida` | Argumentos mal formados: ruta relativa o con `..`, `orden` en texto con `sudo`, `orden` y `argv` a la vez o ninguna, `plazo_seg` fuera de 1 a 600, `lineas` fuera de 1 a 500, `desde` mal escrito, objetivo o acción que no existen, host de más de 255 bytes, variable de snippet no válida… | Corregir la petición; el mensaje dice cuál |
@@ -1990,7 +2041,8 @@ ya producido. Nada lleva la salida de un host, un secreto o la clave de agentes
 | `agentes_migrados` | La migración 13 | Solo si una compilación de la Fase 18 dejó fichas o permisos: cuántos se retiraron |
 | `agente_accion` | El servidor | Por cada petición que termina (hecha, fallida, denegada, rechazada, caducada, cancelada o cortada) y, de una escritura que se hizo después de cortarse, una fila más con `hecha_tras_corte` |
 | `agente_libre_foto` | El servidor | Al tomar (o no poder tomar) la foto de antes de un host: el host y el número de entradas, sin rutas |
-| `agente_libre_cerrado` | El servidor | Al cerrar la vía libre en un host: recuentos, rutas escritas, cambios de la foto (ruta y clase), procesos que siguen (tapados) y si se pudo comprobar (`error` si quedó «sin comprobar») |
+| `agente_libre_cerrado` | El servidor | Al cerrar la vía libre en un host: recuentos, rutas escritas, cambios de la foto (ruta y clase), procesos que siguen (tapados), `retenida si|no`, `ptrace abierto|cerrado|no_aplica` y si se pudo comprobar (`error` si quedó «sin comprobar») |
+| `sudo_retencion_liberada` | El servidor | Al liberar una retención de la contraseña de sudo: motivo, número de cambios y de procesos, `ptrace`, `sin_respuesta` y por qué (`servicios`, `vista`, `panel`, `aprobacion`, `foto_limpia` o `r`) |
 | `agente_clave_rechazada` | El servidor | Cuando alguien se presenta en la puerta con una clave que no vale: una fila por minuto y por motivo como mucho, con el prefijo si tiene el formato de una clave |
 
 Los tipos de fichas y permisos de la Fase 18 (`agente_creado`,
@@ -2085,8 +2137,10 @@ interno, la petición termina `fallida` con `fallo_remoto` (REGISTRO anota
   mismos códigos.
 - **Shells de acceso.** Los scripts de MAGI en el host se lanzan con las
   carpetas del sistema delante del `PATH`, con una asignación que entienden los
-  shells POSIX y fish 3.1 o posterior: con csh o tcsh como shell de acceso, los
-  agentes (y la vista Servicios) no pueden lanzar sus scripts.
+  shells POSIX y fish 3.1 o posterior. csh y tcsh no se soportan: MAGI los
+  reconoce por la salida de error y `/etc/passwd` (por SFTP) y lo dice claro en
+  PREPARADO, Servicios, Flota y al agente, que recibe `fallo_remoto`; no se
+  puede marcar un host con ese shell.
 - **Rendimiento de la puerta.** Lee el inventario con su propia conexión de base
   de datos y 4 lecturas a la vez por clave: un agente que la inunde no frena a
   las ventanas, y una petición puede esperar su turno si ya hay 4 lecturas en

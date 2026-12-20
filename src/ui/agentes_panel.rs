@@ -308,6 +308,24 @@ fn lineas_de_cabecera(
             )),
         ));
     }
+    if let Some(retenida) = &cabecera.retenida {
+        let desde = crate::ui::agentes::cuando_de_retencion_actual(retenida.desde_epoca);
+        let motivo = if retenida.motivo == "ptrace" {
+            "ptrace abierto".to_string()
+        } else {
+            let corto = sanear_linea(retenida.motivo_corto(), ascii);
+            if retenida.ptrace {
+                format!("{corto} · ptrace abierto")
+            } else {
+                corto
+            }
+        };
+        let texto = format!("sudo retenido desde {desde} ({motivo})");
+        lineas.push((
+            0,
+            Line::from(Span::styled(texto, negrita(tema.paleta.acento))),
+        ));
+    }
     if let Some(libre) = &cabecera.libre {
         match libre.estado {
             EstadoLibre::Abierta => {
@@ -635,6 +653,9 @@ fn atajos_del_panel(
     }
     if libre.is_some_and(|libre| libre.estado == EstadoLibre::Suspendida) {
         generales.push(("a", "aceptar", 3));
+    }
+    if cabecera.retenida.is_some() {
+        generales.push(("l", corto("liberar sudo", "sudo"), 4));
     }
     if libre.is_some_and(|libre| libre.sudo == SudoLibre::Permitido) {
         generales.push(("s", corto("olvidar sudo", "sudo"), 4));
@@ -1624,6 +1645,8 @@ mod pruebas {
             sin_mirar: 0,
             grupos_sin_comprobar: Vec::new(),
             en_rojo,
+            retenida: false,
+            ptrace: crate::agentes::peticiones::Ptrace::Cerrado,
         }
     }
 
@@ -1641,6 +1664,7 @@ mod pruebas {
             avisos: vec!["grupo docker: con vía libre puede ser root".to_string()],
             recuentos: RecuentosLibre::default(),
             agentes: vec!["claude".to_string()],
+            ptrace: false,
         }
     }
 
@@ -1681,6 +1705,7 @@ mod pruebas {
                 propios: vec![7],
                 tambien: Vec::new(),
                 sin_agentes: false,
+                retenida: None,
             },
             filas,
             fin_motivo: HashMap::from([(7, "caducó · de 13:20 a 14:20".to_string())]),

@@ -316,6 +316,7 @@ fn sin_respuesta_del_servidor(host: &Host) -> HostPreparado {
         verificaciones: false,
         foto_posible: false,
         error: None,
+        ptrace: crate::agentes::peticiones::Ptrace::Cerrado,
     }
 }
 
@@ -739,10 +740,15 @@ impl FormularioModo {
                     .filter(|destino| !matches!(destino, DestinoModo::Host(_)))
                     .find(|destino| modos::cubre(&modo_con(&[(*destino).clone()]), host))
                     .map(|destino| nombre_de_destino(destino, &self.grupos));
-                let marcado = matches!(
-                    preparado.clase,
-                    ClasePreparado::Verde | ClasePreparado::Amarillo | ClasePreparado::SinRespuesta
-                );
+                let shell_no_soportado = preparado.error.as_deref()
+                    == Some(crate::agentes::peticiones::SHELL_NO_SOPORTADO);
+                let marcado = !shell_no_soportado
+                    && matches!(
+                        preparado.clase,
+                        ClasePreparado::Verde
+                            | ClasePreparado::Amarillo
+                            | ClasePreparado::SinRespuesta
+                    );
                 FilaPreparada {
                     host: preparado,
                     marcado,
@@ -841,6 +847,13 @@ impl FormularioModo {
         if !fila.tiene_casilla() {
             self.error = Some(format!(
                 "{} tiene verificaciones previas: la vía libre no entra, queda «con aprobación»",
+                fila.host.host
+            ));
+            return;
+        }
+        if fila.host.error.as_deref() == Some(crate::agentes::peticiones::SHELL_NO_SOPORTADO) {
+            self.error = Some(format!(
+                "{}: no se puede marcar, el shell de acceso no es compatible con MAGI",
                 fila.host.host
             ));
             return;
@@ -1615,6 +1628,7 @@ mod pruebas {
             verificaciones: clase == ClasePreparado::Verificaciones,
             foto_posible: true,
             error: None,
+            ptrace: crate::agentes::peticiones::Ptrace::Cerrado,
         }
     }
 

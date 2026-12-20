@@ -6,8 +6,8 @@ source: tests/redimensionado/vistas_r.rs
 │  sin conexión con el servidor de sesiones: no se sabe de peticiones                                                                                                                                  │
 │ MODOS · 3 ───────────────────────────────────────────────────────────────────────────────────────────────────────│ CONECTADOS · 0 ───────────────────────────────────── sin conexión con el servidor │
 │▸● libre          etiqueta staging                                                                     4 h        │  sin conexión con el servidor de sesiones                                         │
-│ ● con aprobación web-01                                                                               01/01 18:00│                                                                                   │
-│ ● mirar          grupo produccion                                                                     02/01 10:00│                                                                                   │
+│ ● con aprobación web-01                                                                               01/01 12:00│                                                                                   │
+│ ● mirar          grupo produccion                                                                     01/01 12:00│                                                                                   │
 │ ○ mirar          todos los hosts                                                                      caducado   │                                                                                   │
 │ ACTIVIDAD · 0 ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── sin conexión con el servidor │
 │  sin conexión con el servidor de sesiones                                                                                                                                                            │

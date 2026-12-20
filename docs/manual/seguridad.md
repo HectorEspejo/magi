@@ -283,20 +283,24 @@ resumen al acabar.
   sudo ya aceptó, y el servidor no manda más de tres contraseñas por petición.
 - **Antes de mandar una contraseña**, MAGI compara los accesos, el arranque del
   shell y lo programado del host (`~/.ssh`, `~/.bashrc` y compañía,
-  `~/.bashrc.d`, `~/bin`, `~/.local/bin`, `crontab -l`, `atq` y las unidades de
-  systemd del usuario, con el destino de los enlaces) con la foto de antes y
-  mira los procesos de tu usuario que empezaron durante la vía libre y siguen
-  vivos. Si algo cambió, o hay un proceso que no has visto, no la manda y te lo
-  enseña. Si la vía acabó sin salir limpia en ese host (procesos de la vía
-  vivos, cambios o «sin comprobar»), lo sigue haciendo después del resumen, la
-  vista Servicios no la manda y una vía nueva en ese host lo hereda. Las
-  subórdenes con sudo (y el `sh` que las interpreta) buscan sus programas
-  primero en las carpetas del sistema: un `sudo` o un `sh` falsos en
-  `~/.local/bin` no reciben nada. El script se lanza con `command sh` y, si ese
-  `sh` es bash, quita antes que nada las funciones que importó del entorno: una
-  función `sh`, `read` o `printf` exportada desde el arranque no se queda la
-  contraseña. Y nada libre corre en ese host mientras una orden usa la
-  contraseña.
+  `~/.bashrc.d`, `~/bin`, `~/.local/bin`, `~/.docker`, `crontab -l`, `atq` y
+  las unidades de systemd del usuario, con el destino de los enlaces) con la
+  foto de antes y mira los procesos de tu usuario que empezaron durante la vía
+  libre y siguen vivos. Si algo cambió, o hay un proceso que no has visto, no
+  la manda y te lo enseña. Si la vía acabó sin salir limpia en ese host
+  (procesos de la vía vivos, cambios o «sin comprobar») o tenía ptrace abierto,
+  lo sigue haciendo después del resumen, la vista Servicios no la manda y una
+  vía nueva en ese host lo hereda. La retención se guarda en
+  `agentes/retenida-<host>.tsv` (sin la contraseña) y sobrevive a un reinicio;
+  solo la quita una foto rápida limpia sin ptrace, una aprobación con el aviso a
+  la vista o SUDO RETENIDO (`L` en Servicios, `l` en Agentes o en el panel),
+  tras ver el aviso entero. Las subórdenes con sudo (y el `sh` que las
+  interpreta) buscan sus programas primero en las carpetas del sistema: un
+  `sudo` o un `sh` falsos en `~/.local/bin` no reciben nada. El script se lanza
+  con `command sh` y, si ese `sh` es bash, quita antes que nada las funciones
+  que importó del entorno: una función `sh`, `read` o `printf` exportada desde
+  el arranque no se queda la contraseña. Y nada libre corre en ese host
+  mientras una orden usa la contraseña.
 - **Preparar antes.** Ningún host da root sin que lo hayas visto: los que entran
   como root, con un grupo que equivale a root, con sudo sin contraseña (también
   si es solo para algunas órdenes) o con una carpeta del sistema que tu usuario
@@ -351,38 +355,47 @@ resumen al acabar.
   `kernel.yama.ptrace_scope=0` (habitual en Debian y RHEL), una orden libre puede
   meterse por `ptrace` en uno de esos procesos que ya existían: sale del bloqueo
   y no aparece como proceso de la vía, ni antes de la contraseña ni en el
-  resumen. Y lo que mira es una muestra de un instante: un proceso que arranque
+  resumen. Por eso un host con ptrace abierto sale amarillo en PREPARADO, con
+  la línea que dice cómo cerrarlo (`kernel.yama.ptrace_scope=1`), y después de
+  una vía con actividad la contraseña queda retenida aunque la foto salga
+  limpia. Y lo que mira es una muestra de un instante: un proceso que arranque
   justo después tampoco sale.
-- **La retención de la contraseña vive en la memoria del servidor.** Mientras una
-  vía libre que hizo algo en un host está abierta, suspendida o cerrándose, y
-  después del resumen si su cierre no salió limpio en ese host (procesos de la
-  vía vivos o sin poder mirarlos, cambios en el arranque o en lo programado,
-  «sin comprobar» o sin foto de antes), MAGI compara el arranque antes de mandar
-  una contraseña a ese host, y la vista Servicios no la manda. Esa retención no
-  va a disco: si el servidor se reinicia o se apaga por inactividad, se pierde,
-  y la contraseña vuelve a salir sin comparar. Y si la quitas aprobando con el
-  aviso a la vista, los procesos que aceptaste siguen ahí y podrían leer las
-  contraseñas siguientes. El resumen lo enseña en rojo; léelo antes de volver a
-  usar sudo en ese host.
-- **Las órdenes fijas de MAGI no llevan el bloqueo.** La vista Servicios (`F9`)
-  y las herramientas `servicios` y `accion_servicio` usan `servicios.sh`, que
-  ejecuta sin bloqueo, también con vía libre en el host, `docker ps` al listar
-  y `docker compose version` antes de una acción sobre un proyecto Compose (y
-  ese corre el plugin de `~/.docker/cli-plugins`, que una orden libre puede
-  dejar ahí). `logs`, `estado_host`, el sondeo y las demás lecturas fijas
-  tampoco lo llevan. Las órdenes de lectura de `ejecutar` sí, pero un host de la
-  vía que aún no se ha preparado lee sin bloqueo hasta que se prepara (uno que
-  perdió el bloqueo, no: sus lecturas no corren hasta que lo aceptas).
+- **La retención de la contraseña.** Mientras una vía libre que hizo algo en un
+  host está abierta, suspendida o cerrándose, y después del resumen si su cierre
+  no salió limpio en ese host (procesos de la vía vivos o sin poder mirarlos,
+  cambios en el arranque o en lo programado, «sin comprobar» o sin foto de
+  antes) o si el host tenía ptrace abierto, MAGI compara el arranque antes de
+  mandar una contraseña a ese host, y la vista Servicios no la manda. La
+  retención se guarda en `agentes/retenida-<host>.tsv` (600, carpeta 700), sin la
+  contraseña, y sobrevive a un reinicio; esa carpeta no entra en la
+  sincronización ni en las copias: si se pierde, vuelve el comportamiento de la
+  18b. Solo la quitan la persona con SUDO RETENIDO tras ver el aviso entero, una
+  aprobación con el aviso a la vista o, si no es por ptrace, una foto rápida
+  limpia. Y si la quitas aprobando con el aviso a la vista, los procesos que
+  aceptaste siguen ahí y podrían leer las contraseñas siguientes. El resumen lo
+  enseña en rojo; léelo antes de volver a usar sudo en ese host.
+- **Servicios con vía libre o retención.** Desde la 1.7.1, las lecturas de
+  Servicios (`listar`, `consumo`, `detalle` y `logs`) corren con el bloqueo con
+  el que se preparó el host mientras haya vía libre o retención; las cortas
+  toman el turno de lectura del cerrojo de sudo y lo que manda una contraseña,
+  el de escritura. Aun así, las acciones sin sudo de `servicios.sh` y las
+  herramientas `servicios` y `accion_servicio` no llevan el bloqueo, y las
+  lecturas de `estado_host`, el sondeo y las demás lecturas fijas tampoco. Las
+  órdenes de lectura de `ejecutar` sí, pero un host de la vía que aún no se ha
+  preparado lee sin bloqueo hasta que se prepara (uno que perdió el bloqueo, no:
+  sus lecturas no corren hasta que lo aceptas).
 - **Lo que no mira la foto.** Es una lista fija: lo que quede fuera no sale.
-  Otro fichero tuyo que se ejecute solo (un plugin en `~/.docker/cli-plugins`,
-  `~/.tmux.conf`), un binario sustituido en otra carpeta tuya, las unidades
-  `*.scope` transitorias, un servicio de otro usuario, un cambio en un fichero
-  del sistema fuera de la lista o lo que haga un grupo que equivale a root no
-  salen en el resumen. No guarda contenido, así que dice qué cambió, no
+  Otro fichero tuyo que se ejecute solo (`~/.tmux.conf`, un binario sustituido en
+  otra carpeta tuya), las unidades `*.scope` transitorias, un servicio de otro
+  usuario, un cambio en un fichero del sistema fuera de la lista o lo que haga
+  un grupo que equivale a root no salen en el resumen. `~/.docker` (o
+  `$DOCKER_CONFIG`: `config.json`, `cli-plugins/` y `contexts/meta/`) sí se mira
+  en el grupo C desde la 18c. No guarda contenido, así que dice qué cambió, no
   cómo; sin `sha256sum` ni `shasum` compara solo tamaño y fecha; lo que pase de
-  400 entradas (o de 200 procesos) queda «sin mirar»; y si no se pudo tomar la
-  foto de antes, no hay comparación. Tampoco sabe quién hizo qué: lo que hagas tú
-  en tu pestaña durante la vía libre sale igual.
+  400 entradas (o de 200 procesos) queda «sin mirar» (en los procesos, los que
+  sobran llevan una huella para que un cambio con el mismo total cuente); y si
+  no se pudo tomar la foto de antes, no hay comparación. Tampoco sabe quién hizo
+  qué: lo que hagas tú en tu pestaña durante la vía libre sale igual.
 - **Grupos que equivalen a root y errores del host.** El bloqueo no sirve con
   `docker`, `lxd`, `incus`, `libvirt` o `disk`, con reglas de polkit que dejan
   hacer cosas sin contraseña, con servicios de root que ejecutan ficheros que tu
@@ -433,8 +446,11 @@ resumen al acabar.
 - **Una escritura con sudo no conserva ACL ni atributos extendidos.**
 - **Shells de acceso.** Los scripts de MAGI en el host se lanzan con las carpetas
   del sistema delante del `PATH`, con una asignación que entienden los shells
-  POSIX y fish 3.1 o posterior: con csh o tcsh como shell de acceso, los agentes
-  y la vista Servicios no pueden lanzar sus scripts.
+  POSIX y fish 3.1 o posterior. MAGI reconoce csh y tcsh (por la salida de error
+  y `/etc/passwd` por SFTP) y lo dice claro en PREPARADO, Servicios, Flota y al
+  agente, que recibe `fallo_remoto`: no los soporta y no intenta ejecutar en
+  ellos. La app Android y MAGI en Termux no conocen la vía libre ni la retención
+  del servidor del escritorio.
 - **Solo hosts `ssh`, y agentes en el mismo equipo que MAGI.** Los escritorios
   remotos y los agentes de otras máquinas quedan fuera.
 - **Termux y macOS.** En Termux no hay sandbox para el agente y los hosts con

@@ -573,7 +573,10 @@ async fn ventana_nueva(rutas: &Rutas) -> (Ventana, MensajeServidor, Option<Mensa
     while let Ok(mensaje) =
         tokio::time::timeout_at(fin, siguiente_framed::<MensajeServidor, _>(&mut lector)).await
     {
-        if !matches!(mensaje, MensajeServidor::AgentesConectados { .. }) {
+        if !matches!(
+            mensaje,
+            MensajeServidor::AgentesConectados { .. } | MensajeServidor::RetencionesSudo { .. }
+        ) {
             siguiente = Some(mensaje);
             break;
         }

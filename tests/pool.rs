@@ -830,3 +830,60 @@ async fn una_comprobacion_sftp_no_levanta_los_tuneles_automaticos() {
         "el túnel automático no se levantó con Archivos"
     );
 }
+
+/// Fase 18c: cambiar los datos de conexión de un host con conexiones en el pool
+/// aparta las viejas. La sesión que ya usaba la vieja sigue viva; la siguiente
+/// operación abre una conexión nueva con los datos nuevos.
+#[tokio::test]
+async fn cambiar_los_datos_de_conexion_de_un_host_aparta_su_conexion_del_pool() {
+    use magi::modelo::DatosHost;
+
+    let mut escenario = escenario(OpcionesEscenario {
+        multiplexar: true,
+        ..Default::default()
+    })
+    .await;
+    let host_id = escenario.hosts[0];
+    let primera = escenario.abrir_sesion(host_id).await;
+    assert_eq!(escenario.observado.conexiones(), 1);
+
+    {
+        let almacen = magi::almacen::abrir(&escenario.entorno.rutas.base_datos()).expect("almacén");
+        let host =
+            magi::almacen::hosts::obtener(almacen.conexion(), host_id).expect("host del escenario");
+        let datos = DatosHost {
+            nombre: host.nombre,
+            grupo_id: host.grupo_id,
+            direccion: host.direccion,
+            puerto: host.puerto,
+            tipo: host.tipo,
+            escritorio_dominio: host.escritorio_dominio,
+            escritorio_opciones: host.escritorio_opciones,
+            usuario: Some("usuario2".to_string()),
+            identidad_ref: host.identidad_ref,
+            salto_host_id: host.salto_host_id,
+            multiplexar: host.multiplexar,
+            keepalive_seg: host.keepalive_seg,
+            opciones_extra: host.opciones_extra,
+            servicios: host.servicios,
+            etiquetas: host.etiquetas,
+        };
+        magi::almacen::hosts::actualizar(almacen.conexion(), host_id, &datos)
+            .expect("actualizando el host");
+        almacen.cerrar().expect("cerrando el almacén");
+    }
+
+    let segunda = escenario.abrir_sesion(host_id).await;
+    assert_ne!(primera, segunda);
+    assert_eq!(
+        escenario.observado.conexiones(),
+        2,
+        "la segunda operación debía abrir una conexión con los datos nuevos, no reutilizar la vieja"
+    );
+    assert!(
+        escenario.sesiones.iter().any(|sesion| {
+            sesion.id == primera && sesion.estado == magi::protocolo::EstadoSesionRemota::Abierta
+        }),
+        "la sesión que ya usaba la conexión vieja sigue viva"
+    );
+}

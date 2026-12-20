@@ -37,6 +37,7 @@ use ratatui::Terminal;
 pub mod agentes;
 pub mod agentes_aprobacion;
 pub mod agentes_panel;
+pub mod agentes_retencion;
 pub mod dialogo_magi;
 pub mod edicion;
 pub mod enlaces;
@@ -3020,6 +3021,9 @@ pub enum Dialogo {
     /// El panel de agentes de la pestaña (Fase 18b, §6.2): `prefijo k` en la
     /// Sesión. Coge todas las teclas y el pegado antes que el remoto.
     PanelAgentes(Box<agentes_panel::PanelAgentes>),
+    /// SUDO RETENIDO (Fase 18c): liberar la contraseña de sudo retenida de un
+    /// host viendo antes el aviso entero.
+    Retencion(Box<agentes_retencion::DialogoRetencion>),
     /// Diálogos de las sesiones persistentes (Fase 16): nueva, ficha,
     /// renombrar, terminar, borrar y limpiar.
     Persistentes(DialogoPersistentes),
@@ -3239,6 +3243,7 @@ impl Dialogo {
             Dialogo::Aprobacion(dialogo) => dialogo.pegar_texto(texto),
             Dialogo::Agentes(dialogo) => dialogo.pegar_texto(texto),
             Dialogo::PanelAgentes(panel) => panel.pegar_texto(texto),
+            Dialogo::Retencion(_) => true,
             Dialogo::Llavero(dialogo) => dialogo.pegar_texto(texto),
             Dialogo::ExportarRegistro { estado } => {
                 estado.campo.insertar_texto(texto);
@@ -5921,7 +5926,10 @@ impl App {
             | protocolo::MensajeServidor::LibrePreparado { .. }
             | protocolo::MensajeServidor::LibreAceptada { .. }
             | protocolo::MensajeServidor::LibreAgentes { .. }
-            | protocolo::MensajeServidor::SudoLibreOlvidado { .. } => {}
+            | protocolo::MensajeServidor::SudoLibreOlvidado { .. }
+            | protocolo::MensajeServidor::RetencionesSudo { .. }
+            | protocolo::MensajeServidor::AvisoRetencion { .. }
+            | protocolo::MensajeServidor::RetencionLiberada { .. } => {}
             // El resumen de una vía libre que acaba: FIN DE LA VÍA LIBRE fuera
             // de la Sesión; en ella, espera y la barra lo dice (T164).
             protocolo::MensajeServidor::ResumenLibre(resumen) => {
@@ -10356,6 +10364,7 @@ impl App {
             Dialogo::Aprobacion(dialogo) => self.tecla_dialogo_aprobacion(dialogo, tecla),
             Dialogo::Agentes(dialogo) => self.tecla_dialogo_agentes(*dialogo, tecla),
             Dialogo::PanelAgentes(panel) => self.tecla_panel_agentes(panel, tecla),
+            Dialogo::Retencion(dialogo) => self.tecla_retencion(dialogo, tecla),
             Dialogo::Persistentes(dialogo) => self.tecla_dialogo_persistentes(dialogo, tecla),
             Dialogo::Llavero(dialogo) => self.tecla_dialogo_llavero(dialogo, tecla),
             Dialogo::TeclasTermux(dialogo) => self.tecla_dialogo_de_teclas(dialogo, tecla),

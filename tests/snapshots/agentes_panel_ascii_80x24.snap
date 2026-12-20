@@ -13,7 +13,7 @@ source: tests/redimensionado/vistas_r.rs
  |                                                                            |
  |                                                                            |
  |    Contraseña de sudo  [ | ]  (no la verá el agente)                       |
- |  FIN DE LA VÍA LIBRE - web-01       caducó - de 01/01 13:20 a 01/01 14:20  |
+ |  FIN DE LA VÍA LIBRE - web-01       caducó - de 01/01 12:00 a 01/01 12:00  |
  |    web-01 - 14 órdenes - 2 escrituras - 1 acción - sudo hasta el fin - !~  |
  |            escribió  /etc/nginx/conf.d/app.conf                            |
  |                      /etc/fail2ban/jail.local                              |

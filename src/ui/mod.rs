@@ -1,6 +1,7 @@
 pub mod agentes;
 pub mod agentes_aprobacion;
 pub mod agentes_panel;
+pub mod agentes_retencion;
 pub mod archivos;
 pub mod aviso_tamano;
 pub mod ayuda;

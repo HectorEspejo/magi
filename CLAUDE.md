@@ -16,6 +16,7 @@ Desde la Fase 17 MAGI corre también en Android, dentro de Termux: el mismo bina
 Desde la Fase 9c tiene web propia, `https://magi.erratia.com`: GitHub Pages desde `web/`, con el generador `crates/magi-web` y el manual en mdBook.
 Desde la Fase 18 los agentes de IA usan los hosts por una puerta del servidor de sesiones: `magi mcp` (MCP por stdio, con `rmcp`) y `magi agente`, con permisos que caducan, aprobaciones en la vista Agentes (`F11`) y sin ver nunca una credencial.
 Desde la Fase 18b los permisos son tres modos (*mirar*, *con aprobación* y *libre*), hay una sola clave para todos los agentes y una vía libre con plazo en la que las órdenes libres no pueden subir privilegios; lo pendiente se aprueba también desde la pestaña del host (`prefijo k`).
+Desde la Fase 18c, Servicios corre con el bloqueo de la vía libre y toma el cerrojo de sudo, la retención de la contraseña de sudo se guarda en disco y solo se libera a la vista (diálogo SUDO RETENIDO), y PREPARADO avisa de ptrace abierto y de csh o tcsh.
 
 ## Documentación del proyecto
 
@@ -197,7 +198,7 @@ coméntalo con el desarrollador.
 - `peticion_id` por rangos: Archivos (panel) desde 0, túneles 2^40,
   operaciones de Archivos en la `App` (edición, permisos, sincronización) 2^42,
   ejecuciones 2^44, servicios 2^45 (desde la Fase 13), escritorios 2^46 y
-  diálogos que el servidor inicia desde el visor 2^47 (desde la Fase 12), peticiones esperables del cliente 2^48 y terminal (capturas, tmux, túneles temporales y, desde la Fase 16, sesiones persistentes) 2^49 (desde la Fase 15) y peticiones de agente 2^50 (desde la Fase 18; dentro, la vista 2^50 + 2^44, las aprobaciones 2^50 + 2^45, `magi agentes cortar` 2^50 + 2^46 y, desde la Fase 18b, la vía libre 2^50 + 2^47). El contador del
+  diálogos que el servidor inicia desde el visor 2^47 (desde la Fase 12), peticiones esperables del cliente 2^48 y terminal (capturas, tmux, túneles temporales y, desde la Fase 16, sesiones persistentes) 2^49 (desde la Fase 15) y peticiones de agente 2^50 (desde la Fase 18; dentro, la vista 2^50 + 2^44, las aprobaciones en el tramo [2^50 + 2^45, 2^50 + 2^46) (la ventana no toma por suyo nada fuera de él), `magi agentes cortar` 2^50 + 2^46 y, desde la Fase 18b, la vía libre 2^50 + 2^47). El contador del
   panel se reinicia al cambiar de host: lo que deba sobrevivir a eso vive en la
   `App` y usa su propio rango. Un `Hecho` que implica filas de
   `REGISTRO` se envía después de `OrdenBd::Barrera`.
@@ -1147,11 +1148,49 @@ coméntalo con el desarrollador.
   `Ctrl+K`; los hosts en rojo quedan sin marcar. Las órdenes libres corren con
   `agentes.sh ejecutar_libre` y la bandera *no new privileges* (`setpriv
   --no-new-privs` o `python3`): no quites ese bloqueo ni lo hagas opcional. sudo
-  va solo por el camino de MAGI y con el permiso de sudo del host; antes de
-  mandar una contraseña a un host con vía libre se compara su arranque con la
-  foto de antes, y las subórdenes con sudo de `agentes.sh` fijan `PATH` a las
-  carpetas del sistema (T166). La foto es una lista fija y no guarda contenido;
-  los argumentos de procesos se tapan antes de enseñarlos o anotarlos (T165).
+  va solo por el camino de MAGI y con el permiso de sudo del host. Con vía
+  libre, la contraseña sale solo con un `PaseSudo` (constructor privado de
+  `puerta_libre`), que lleva el turno de escritura del cerrojo de sudo del host
+  (un `RwLock` por host; lo libre toma el de lectura) y se da tras comparar
+  accesos, arranque, lo programado y los procesos vivos de la vía con la foto
+  de antes; tras un cierre que no sale limpio, la contraseña queda retenida para
+  ese host, también en Servicios. Un host con sudo sin contraseña (aunque sea
+  parcial), un sudo que pide tty o no se entiende, o una carpeta de
+  `RUTA_SISTEMA` escribible sale en rojo, con bloqueo o sin él. Con vía libre,
+  las órdenes de lectura de `ejecutar` también llevan el bloqueo. La foto es una
+  lista fija, se lee como entrada hostil (topes y `FIN` obligatorio) y no guarda
+  contenido; los argumentos de procesos se tapan antes de enseñarlos o anotarlos
+  (T165).
+- Retención de la contraseña (desde la Fase 18c): vive en memoria y en
+  `agentes/retenida-<host>.tsv` (600, carpeta 700), que se reescribe con un
+  temporal y `rename` y se lee al arrancar como entrada no fiable; nunca lleva
+  la contraseña. Solo la quitan una foto rápida limpia (nunca si es por
+  ptrace), la aprobación de sudo de un agente con el aviso a la vista o el
+  diálogo SUDO RETENIDO, con `Ctrl+K` tras verlo entero y el `aviso_n`
+  vigente; nada de la puerta la quita, y toda liberación va a REGISTRO
+  (`sudo_retencion_liberada`). Con vía libre o retención en un host, Servicios
+  corre con su bloqueo (las lecturas cortas, con el turno de lectura del
+  cerrojo; el seguimiento de `logs`, sin turno) y, al mandar una contraseña,
+  con el cerrojo de escritura (T173). Un host con ptrace abierto sale amarillo
+  y retiene tras toda vía con actividad. csh y tcsh no se soportan: se
+  reconocen por su salida de error y `/etc/passwd` (SFTP) y se dicen; no
+  añadas una línea de `exec` para ellos. Al cambiar los datos de conexión de un
+  host, el pool aparta sus conexiones viejas (no las cierra) y ninguna
+  operación nueva las toma.
+- Línea del `exec` de los scripts de MAGI en un host (`agentes.sh` y
+  `servicios.sh`, desde la Fase 18b): `PATH='<sistema>':"$PATH" command sh -c
+  …`, como asignación delante de la orden (con `export`, fish no la leería); los
+  arranques quitan las funciones importadas si el `sh` es bash y hacen `set
+  +xv`; en el escritorio, `orden::comando_con_ruta`. Las subórdenes con sudo
+  usan `RUTA_SISTEMA` (`/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/sbin:/usr/local/bin`
+  y, al final, las carpetas de root de NixOS y Guix) y corren, como la orden
+  libre, sin `LD_PRELOAD`, `LD_AUDIT`, `LD_LIBRARY_PATH`, `DYLD_*`, `BASH_ENV`
+  ni `ENV`. La orden libre va por la entrada estándar tras el script, hasta
+  `#MAGI-ORDEN-FIN`, nunca en la línea del `exec`. Sin contraseña, sudo se
+  comprueba con `sudo -n -- true`, nunca con `sudo -S -v` y la entrada vacía
+  (cuenta un intento fallido en PAM). Dentro de `$( )`, los patrones de `case`
+  empiezan por `(` (el bash 3.2 de macOS). csh y tcsh no están soportados como
+  shell de acceso (T166, T168).
 - Las aprobaciones se dan solo en MAGI, con `Ctrl+K`, nunca por la puerta: en la
   vista Agentes o, desde la Fase 18b, en el panel de agentes de la pestaña
   (`prefijo k`), que es la misma cola. Nada que pida la atención de la persona
@@ -1206,6 +1245,9 @@ coméntalo con el desarrollador.
   socket de siempre); el agente usa MCP. Desde la Fase 18b, el bloque de Linux
   no lleva la clave (la lee `magi mcp`) y sí `MAGI_AGENTE_NOMBRE`, y `config`
   no rehace la clave salvo con `--rehacer`.
+- Lo que solo debe ver una persona (un `ResumenLibre` guardado) se entrega
+  solo a una ventana de la TUI, que se presenta con `Hola.interactiva`; `magi
+  servidor estado` y `magi sincronizar` no se lo llevan (T171).
 - Avisos del escritorio (desde la Fase 18): sin shell, con plazo y solo con el
   agente y el host; en macOS, el texto va como argumento de `osascript` (`on run
   argv`), nunca dentro del script.
@@ -1222,10 +1264,24 @@ coméntalo con el desarrollador.
   agentes_servicio --test agentes_cli_gestion --test agentes_mcp --test
   agentes_cli --test agentes_ui --test agentes_aprobacion_ui --test
   agentes_config --test agentes_comprobar --test agentes_ficha --test
-  agentes_modos --test agentes_libre --test agentes_panel_ui --test
+  agentes_modos --test agentes_libre --test agentes_retencion --test agentes_panel_ui --test
   agentes_e2e --test redimensionado` (`agentes_servicio` tarda unos 110 s a
   propósito), con el servidor SSH de prueba y los binarios reales de `magi mcp`
-  y `magi agente`. Variables solo de depuración, que una compilación de release
+  y `magi agente`. `agentes_libre` lleva las pruebas de caja del script
+  (`script.rs`, con `sh`, `bash`, `dash` y el `sh` de BusyBox, que se omiten en
+  local si faltan y fallan con `CI`), `correcciones.rs`, `lecturas.rs`,
+  `decisiones.rs` y `cierre.rs`: `TZ=UTC MAGI_BUSYBOX=<ruta de busybox> cargo
+  test -p magi-ssh --test agentes_libre`. Las instantáneas del panel de
+  agentes están en `tests/redimensionado/vistas_u.rs` (en CI,
+  `INSTA_UPDATE=no`). Los dobles de agentes (`sudo_agentes`,
+  `journalctl_agentes` y `secret-tool`) viven una sola vez en
+  `crates/magi-nucleo/tests/fijos/servicios/falsos/`, con sus instaladores en
+  `binarios.rs`. **Ninguna prueba llega al sudo real**: los bancos ponen los
+  dobles delante de `RUTA_SISTEMA` con `fijar_ruta_sistema_de_pruebas`, y las
+  que podrían llamarlo llevan una trampa `sudo`. Ese gancho,
+  `puerta_libre::fijar_procesos_de_pruebas`, `puerta_libre::fijar_ptrace_de_pruebas`
+  (desde la Fase 18c) y `RAIZ_EJECUCION` existen solo en depuración. La CI
+  instala fish y zsh para las pruebas de caja de las líneas del `exec`. Variables solo de depuración, que una compilación de release
   ignora: `MAGI_AGENTE_SIN_ARRANQUE` y `MAGI_AGENTE_PLAZO_ENTRADA_MS`, y
   `MAGI_PRUEBAS_HOGAR_UID` y `MAGI_PRUEBAS_RUNTIME_UID`, para que `magi agente
   comprobar` no mire el `~/.ssh` ni el socket reales de quien corre las pruebas

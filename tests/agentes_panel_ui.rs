@@ -681,6 +681,7 @@ fn libre(
         },
         recuentos: RecuentosLibre::default(),
         agentes: vec!["claude".to_string()],
+        ptrace: false,
     }
 }
 
@@ -700,6 +701,7 @@ fn verde(host_id: i64, host: &str) -> HostPreparado {
             calculadora: Calculadora::Sha256sum,
             procesos: FuenteProcesos::Proc,
             escribibles: Vec::new(),
+            ptrace: magi::protocolo::Ptrace::Cerrado,
         }),
     )
 }
@@ -736,6 +738,8 @@ fn host_del_resumen(host_id: i64, host: &str, ruta: &str) -> ResumenHostLibre {
         sin_mirar: 0,
         grupos_sin_comprobar: Vec::new(),
         en_rojo: true,
+        retenida: false,
+        ptrace: magi::protocolo::Ptrace::Cerrado,
     }
 }
 

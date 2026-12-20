@@ -791,6 +791,15 @@ impl App {
     /// exige, en la revisión y en el detalle, porque lo que se aprueba es la
     /// ruta y el fichero al que apunta, que va debajo.
     pub(crate) fn detalle_visto_tras_pintar(&mut self, disposicion: &Disposicion) {
+        if let Some(Dialogo::Retencion(dialogo)) = self.dialogo.as_mut() {
+            if let Some(ventana) = disposicion.lista(Lista::Modal) {
+                dialogo.desplazamiento = ventana.inicio;
+                if ventana.filas > 0 && ventana.inicio + ventana.filas >= ventana.total {
+                    dialogo.final_visto = true;
+                }
+            }
+            return;
+        }
         // La elegida del panel de agentes de arriba: su región se pinta
         // incrustada y se registra igual (`Lista::Modal`). Y las filas de su
         // resumen FIN que se pintaron, que se juntan con las de antes: al

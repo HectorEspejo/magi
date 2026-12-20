@@ -28,6 +28,7 @@ use zeroize::Zeroizing;
 use magi_nucleo::servicios as nucleo;
 use magi_nucleo::servicios::lectura::PrivilegioLeido;
 
+use crate::agentes::peticiones::Bloqueo;
 use crate::conexion::cliente::Cliente;
 use crate::escritorio::TipoHost;
 use crate::modelo::{Host, ResultadoRegistro};
@@ -837,10 +838,7 @@ impl SalidaCanal {
 /// suspendida o cerrándose en él (Fase 18b, §7.6). Este camino no compara el
 /// arranque del host antes de mandarla, así que se queda en la ventana
 /// (`puerta_libre::contrasena_retenida`).
-async fn contrasena_retenida(
-    estado: &Arc<Mutex<EstadoServidor>>,
-    host_id: i64,
-) -> Option<&'static str> {
+async fn contrasena_retenida(estado: &Arc<Mutex<EstadoServidor>>, host_id: i64) -> Option<String> {
     let estado_bloqueado = estado.lock().await;
     super::puerta_libre::contrasena_retenida(&estado_bloqueado, host_id)
 }
@@ -855,10 +853,14 @@ async fn contrasena_para_lectura(
     sudo: Option<Secreto>,
 ) -> Option<Secreto> {
     let sudo = sudo?;
-    if let Some(motivo) = contrasena_retenida(estado, host_id).await {
+    let bloqueada = {
+        let estado_bloqueado = estado.lock().await;
+        super::puerta_libre::hay_via_o_retencion(&estado_bloqueado, host_id)
+    };
+    if bloqueada {
         debug!(
             host_id,
-            motivo, "lectura de servicios sin la contraseña de sudo"
+            "lectura de servicios sin la contraseña de sudo: hay vía libre o retención"
         );
         return None;
     }
@@ -870,11 +872,39 @@ async fn contrasena_para_lectura(
 /// (Fase 18b, T166: el `sh` que interpreta el script y el `sudo` o el `timeout`
 /// que reciben la contraseña salen antes de ellas que de `~/.local/bin`; en las
 /// pruebas, las del gancho de `puerta_exec`, con sus binarios falsos delante).
+/// El código que pone la bandera *no new privileges* con python3 (el mismo
+/// de `agentes.sh`, Fase 18c): los scripts de servicios lo necesitan cuando
+/// corren bajo el bloqueo sin pasar por `agentes.sh`.
+const PY_NNP: &str = r#"import sys
+try:
+    import ctypes
+    u = ctypes.c_ulong
+    l = ctypes.CDLL(None, use_errno=True)
+    puesto = l.prctl(38, u(1), u(0), u(0), u(0)) == 0 and l.prctl(39, u(0), u(0), u(0), u(0)) == 1
+except Exception:
+    puesto = False
+if not puesto:
+    sys.stderr.write("MAGI-BLOQUEO 90\n")
+    sys.exit(90)
+a = sys.argv[1:]
+if not a:
+    sys.exit(0)
+import os
+try:
+    os.execvp(a[0], a)
+except OSError:
+    sys.exit(127)"#;
+
+/// La línea del `exec` de una suborden de `servicios.sh` en ese host: con la
+/// pista de privilegio que toque y las carpetas del sistema delante del `PATH`
+/// (Fase 18b, T166). Con `bloqueo` (Fase 18c), el script corre con la bandera
+/// *no new privileges* por fuera (`setpriv` o `python3`, delante de `sh -c`).
 async fn comando_de(
     estado: &Arc<Mutex<EstadoServidor>>,
     host: &Host,
     suborden: &nucleo::orden::Suborden,
     con_contrasena: bool,
+    bloqueo: Option<Bloqueo>,
 ) -> String {
     let (privilegio, rutas) = {
         let estado_bloqueado = estado.lock().await;
@@ -884,7 +914,23 @@ async fn comando_de(
         )
     };
     let ruta = super::puerta_exec::ruta_sistema_para(&rutas);
-    nucleo::orden::comando_con_ruta(suborden, privilegio, Some(&ruta))
+    let base = nucleo::orden::comando_con_ruta(suborden, privilegio, Some(&ruta));
+    match bloqueo {
+        None | Some(Bloqueo::No) => base,
+        Some(Bloqueo::Setpriv) => base.replacen(
+            "command sh -c ",
+            "command setpriv --no-new-privs -- sh -c ",
+            1,
+        ),
+        Some(Bloqueo::Python3) => {
+            let py = shell_escape::unix::escape(PY_NNP.into());
+            base.replacen(
+                "command sh -c ",
+                &format!("command python3 -I -S -c {py} sh -c "),
+                1,
+            )
+        }
+    }
 }
 
 /// Ejecuta una suborden de `servicios.sh` en el host y devuelve su salida.
@@ -904,15 +950,86 @@ async fn ejecutar_suborden(
     plazo: Duration,
     tope: usize,
 ) -> Result<SalidaCanal, String> {
-    let tomada = tomar_conexion(estado, cliente_id, host).await?;
+    // Las lecturas cortas de Servicios en un host con vía libre o retención
+    // corren con el bloqueo de ese host y el turno de lectura del cerrojo de
+    // sudo (Fase 18c, §7.1). Los logs van aparte y no toman turno.
+    let es_lectura = contrasena.is_none()
+        && matches!(
+            suborden,
+            nucleo::orden::Suborden::Privilegio
+                | nucleo::orden::Suborden::Listar { .. }
+                | nucleo::orden::Suborden::Consumo { .. }
+                | nucleo::orden::Suborden::Detalle(_)
+        );
+    let bloqueo = if es_lectura {
+        match super::puerta_libre::bloqueo_para_servicios(estado, cliente_id, host).await {
+            Ok(bloqueo) => bloqueo,
+            Err(motivo) => return Err(motivo),
+        }
+    } else {
+        None
+    };
+    // Lo que manda una contraseña por Servicios toma el cerrojo de sudo de
+    // escritura desde antes de reservar la conexión y de la última comprobación
+    // de la retención hasta que acaba la suborden (Fase 18c, T173). Las
+    // lecturas cortas con bloqueo, el de lectura. Si otra cosa lo tiene, espera
+    // 60 s.
+    let mut guarda_escritura = None;
+    let mut turno_lectura = None;
+    if contrasena.is_some() {
+        match super::puerta_libre::turno_escritura_servicios(estado, host.id, &host.nombre).await {
+            Ok(guarda) => guarda_escritura = Some(guarda),
+            Err(motivo) => return Err(motivo),
+        }
+    } else if es_lectura && bloqueo.is_some() {
+        match super::puerta_libre::turno_lectura_servicios(estado, host.id, &host.nombre).await {
+            Ok(turno) => turno_lectura = Some(turno),
+            Err(motivo) => return Err(motivo),
+        }
+    }
+    let tomada = match tomar_conexion(estado, cliente_id, host).await {
+        Ok(tomada) => tomada,
+        Err(motivo) => {
+            drop(turno_lectura);
+            drop(guarda_escritura);
+            return Err(motivo);
+        }
+    };
+    let resultado = ejecutar_suborden_con_conexion(
+        tomada, estado, host, suborden, contrasena, plazo, tope, bloqueo,
+    )
+    .await;
+    drop(turno_lectura);
+    drop(guarda_escritura);
+    resultado
+}
+
+/// Cuerpo de [`ejecutar_suborden`] con la conexión ya tomada: vuelve a mirar la
+/// retención (con el cerrojo de escritura tomado si lleva contraseña) y corre
+/// la suborden. Suelta la conexión en todas las ramas; los cerrojos los suelta
+/// quien llama.
+#[allow(clippy::too_many_arguments)]
+async fn ejecutar_suborden_con_conexion(
+    tomada: ConexionTomada,
+    estado: &Arc<Mutex<EstadoServidor>>,
+    host: &Host,
+    suborden: &nucleo::orden::Suborden,
+    contrasena: Option<&Secreto>,
+    plazo: Duration,
+    tope: usize,
+    bloqueo: Option<Bloqueo>,
+) -> Result<SalidaCanal, String> {
     let retenida = match contrasena {
         Some(_) => contrasena_retenida(estado, host.id).await,
         None => None,
     };
     let resultado = match retenida {
-        Some(motivo) => Err(motivo.to_string()),
+        Some(motivo) => Err(motivo),
         None => {
-            ejecutar_suborden_en(&tomada, estado, host, suborden, contrasena, plazo, tope).await
+            ejecutar_suborden_en_con_bloqueo(
+                &tomada, estado, host, suborden, contrasena, plazo, tope, bloqueo,
+            )
+            .await
         }
     };
     tomada.soltar().await;
@@ -932,7 +1049,24 @@ pub(super) async fn ejecutar_suborden_en(
     plazo: Duration,
     tope: usize,
 ) -> Result<SalidaCanal, String> {
-    let comando = comando_de(estado, host, suborden, contrasena.is_some()).await;
+    ejecutar_suborden_en_con_bloqueo(
+        tomada, estado, host, suborden, contrasena, plazo, tope, None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn ejecutar_suborden_en_con_bloqueo(
+    tomada: &ConexionTomada,
+    estado: &Arc<Mutex<EstadoServidor>>,
+    host: &Host,
+    suborden: &nucleo::orden::Suborden,
+    contrasena: Option<&Secreto>,
+    plazo: Duration,
+    tope: usize,
+    bloqueo: Option<Bloqueo>,
+) -> Result<SalidaCanal, String> {
+    let comando = comando_de(estado, host, suborden, contrasena.is_some(), bloqueo).await;
     let restante = plazo.max(Duration::from_millis(500));
     let mut eventos = lanzar_canal(
         tomada.handle.clone(),
@@ -968,6 +1102,13 @@ pub(super) async fn ejecutar_suborden_en(
             host.nombre,
             plazo.as_secs()
         ));
+    }
+    if super::puerta_exec::pistas_csh(salida.errores().as_bytes()) {
+        if let Some(mensaje) =
+            super::puerta_exec::detectar_shell_no_soportado(estado, host, &tomada.handle).await
+        {
+            return Err(mensaje);
+        }
     }
     if let Some(fallo) = &salida.fallo {
         return Err(fallo.clone());
@@ -1402,36 +1543,66 @@ async fn comprobar_sudo(
             return;
         }
     };
-    // Con una vía libre en el host, la contraseña no sale por aquí (este camino
-    // no compara su arranque): un fallo con el motivo, sin tocar el host.
+    // Con una vía libre que ya hizo algo o una retención, la contraseña no sale
+    // por aquí (este camino no compara su arranque): un fallo con el motivo,
+    // sin tocar el host. Se mira antes de pedir el privilegio.
     if let Some(motivo) = contrasena_retenida(estado, host_id).await {
         responder_error(estado, cliente_id, motivo, Some(peticion_id)).await;
         return;
     }
     // Se pregunta el privilegio para no pisar uno que no pide contraseña, pero
     // la contraseña se prueba igual si no se sabe o no se pudo preguntar: es
-    // justo lo que deja actuar en un host cuyo sudo no se reconoce (D504).
+    // justo lo que deja actuar en un host cuyo sudo no se reconoce (D504). La
+    // suborden de privilegio es una lectura: si el host tiene vía libre o
+    // retención, corre con su bloqueo y su turno de lectura; por eso se hace
+    // antes de tomar el cerrojo de escritura.
     if let Err(motivo) = privilegio_leido(estado, cliente_id, &host).await {
         debug!(host_id, %motivo, "sin privilegio averiguado; se comprueba sudo igual");
     }
-    let suborden = nucleo::orden::Suborden::Sudo;
-    let salida = match ejecutar_suborden(
-        estado,
-        cliente_id,
-        &host,
-        &suborden,
-        Some(&contrasena),
-        Duration::from_secs(nucleo::limites::PLAZO_LISTADO_SEG),
-        TOPE_SUDO,
-    )
-    .await
-    {
-        Ok(salida) => salida,
+    // Lo que manda una contraseña de sudo toma el cerrojo de escritura del
+    // host antes de la última comprobación de retención (Fase 18c, T173): una
+    // orden libre en marcha termina antes o se contesta «ocupado».
+    let guarda =
+        match super::puerta_libre::turno_escritura_servicios(estado, host_id, &host.nombre).await {
+            Ok(guarda) => guarda,
+            Err(motivo) => {
+                responder_error(estado, cliente_id, motivo, Some(peticion_id)).await;
+                return;
+            }
+        };
+    if let Some(motivo) = contrasena_retenida(estado, host_id).await {
+        drop(guarda);
+        responder_error(estado, cliente_id, motivo, Some(peticion_id)).await;
+        return;
+    }
+    let tomada = match tomar_conexion(estado, cliente_id, &host).await {
+        Ok(tomada) => tomada,
         Err(motivo) => {
             responder_error(estado, cliente_id, motivo, Some(peticion_id)).await;
             return;
         }
     };
+    let suborden = nucleo::orden::Suborden::Sudo;
+    let salida = match ejecutar_suborden_con_conexion(
+        tomada,
+        estado,
+        &host,
+        &suborden,
+        Some(&contrasena),
+        Duration::from_secs(nucleo::limites::PLAZO_LISTADO_SEG),
+        TOPE_SUDO,
+        None,
+    )
+    .await
+    {
+        Ok(salida) => salida,
+        Err(motivo) => {
+            drop(guarda);
+            responder_error(estado, cliente_id, motivo, Some(peticion_id)).await;
+            return;
+        }
+    };
+    drop(guarda);
     match nucleo::lectura::sudo(&salida.texto()) {
         Ok(resultado) => {
             if resultado == ComprobacionSudo::Ok {
@@ -1806,33 +1977,61 @@ async fn ejecutar_accion(
             None => None,
         }
     };
+    // Primero, sin tomar el cerrojo: si el host ya está retenido (o su vía
+    // libre ya hizo algo), la acción falla sin esperar a una orden libre ni
+    // tocar el host. Después se toma el cerrojo de escritura y se vuelve a
+    // mirar (Fase 18c, T173).
     let resultado = if let Some(motivo) = retenida().await {
-        Some(Err(motivo.to_string()))
+        Some(Err(motivo))
     } else {
-        match tomar_conexion(&estado, cliente_id, &host).await {
-            Ok(tomada) => {
-                let fin = match retenida().await {
-                    Some(motivo) => Some(Err(motivo.to_string())),
-                    None => {
-                        correr_accion(
-                            &estado,
-                            (cliente_id, peticion_id),
-                            &tomada,
-                            &host,
-                            &suborden,
-                            sudo.clone(),
-                            espera_seg,
-                            &cancelar,
-                        )
-                        .await
-                    }
-                };
-                // Se suelta la conexión por identidad en todas las ramas (T34).
-                tomada.soltar().await;
-                fin
+        // Lo que manda una contraseña de sudo toma el cerrojo de escritura del
+        // host antes de la última comprobación de la retención y lo conserva
+        // hasta que acaba la acción. Una orden libre en marcha termina antes o
+        // se contesta «ocupado».
+        let guarda = if sudo.is_some() {
+            match super::puerta_libre::turno_escritura_servicios(&estado, host.id, &host.nombre)
+                .await
+            {
+                Ok(guarda) => Some(guarda),
+                Err(motivo) => {
+                    terminar_accion(&estado, cliente_id, peticion_id, Err(motivo)).await;
+                    return;
+                }
             }
-            Err(motivo) => Some(Err(motivo)),
-        }
+        } else {
+            None
+        };
+        let resultado = if let Some(motivo) = retenida().await {
+            Some(Err(motivo))
+        } else {
+            match tomar_conexion(&estado, cliente_id, &host).await {
+                Ok(tomada) => {
+                    let fin = match retenida().await {
+                        Some(motivo) => Some(Err(motivo)),
+                        None => {
+                            correr_accion(
+                                &estado,
+                                (cliente_id, peticion_id),
+                                &tomada,
+                                &host,
+                                &suborden,
+                                sudo.clone(),
+                                espera_seg,
+                                &cancelar,
+                            )
+                            .await
+                        }
+                    };
+                    // Se suelta la conexión por identidad en todas las ramas
+                    // (T34).
+                    tomada.soltar().await;
+                    fin
+                }
+                Err(motivo) => Some(Err(motivo)),
+            }
+        };
+        drop(guarda);
+        resultado
     };
     let Some(resultado) = resultado else {
         // Cancelada por el apagado: el efecto sigue en el host y REGISTRO no
@@ -1874,7 +2073,7 @@ pub(super) async fn correr_accion(
     }
     let plazo = Duration::from_secs(espera_seg + nucleo::limites::MARGEN_ACCION_SEG);
     let limite = tokio::time::Instant::now() + plazo;
-    let comando = comando_de(estado, host, suborden, sudo.is_some()).await;
+    let comando = comando_de(estado, host, suborden, sudo.is_some(), None).await;
     let restante = plazo.max(Duration::from_millis(500));
     let mut eventos = lanzar_canal(
         tomada.handle.clone(),
@@ -1923,7 +2122,17 @@ pub(super) async fn correr_accion(
             "sin respuesta de «{}»; la orden puede seguir en el host",
             host.nombre
         ))),
-        Some(Some(salida)) => Some(resultado_de_salida(&salida, suborden)),
+        Some(Some(salida)) => {
+            if super::puerta_exec::pistas_csh(salida.errores().as_bytes()) {
+                if let Some(mensaje) =
+                    super::puerta_exec::detectar_shell_no_soportado(estado, host, &tomada.handle)
+                        .await
+                {
+                    return Some(Err(mensaje));
+                }
+            }
+            Some(resultado_de_salida(&salida, suborden))
+        }
     }
 }
 
@@ -2281,6 +2490,18 @@ async fn seguir_log(
         objetivo: objetivo.clone(),
         lineas_iniciales,
     };
+    let sudo = contrasena_para_lectura(estado, host_id, sudo).await;
+    let bloqueo = if sudo.is_none() {
+        match super::puerta_libre::bloqueo_para_servicios(estado, cliente_id, &host).await {
+            Ok(bloqueo) => bloqueo,
+            Err(motivo) => {
+                responder_error(estado, cliente_id, motivo, Some(peticion_id)).await;
+                return;
+            }
+        }
+    } else {
+        None
+    };
     let cancelar = tokio_util::sync::CancellationToken::new();
     // Una suscripción nueva del mismo cliente al mismo objetivo sustituye a la
     // anterior (§3.8).
@@ -2355,6 +2576,7 @@ async fn seguir_log(
             host,
             suborden,
             sudo,
+            bloqueo,
             cancelar,
         )
         .await;
@@ -2363,6 +2585,7 @@ async fn seguir_log(
 
 /// Cuerpo de una suscripción de log: abre el canal, lee líneas y manda lotes
 /// cada 100 ms hasta que se cierra el panel o termina el proceso remoto.
+#[allow(clippy::too_many_arguments)]
 async fn ejecutar_log(
     estado: Arc<Mutex<EstadoServidor>>,
     peticion_id: u64,
@@ -2370,6 +2593,7 @@ async fn ejecutar_log(
     host: Host,
     suborden: nucleo::orden::Suborden,
     sudo: Option<Secreto>,
+    bloqueo: Option<Bloqueo>,
     cancelar: tokio_util::sync::CancellationToken,
 ) {
     let objetivo = match &suborden {
@@ -2390,9 +2614,9 @@ async fn ejecutar_log(
             return;
         }
     };
-    let sudo = contrasena_para_lectura(&estado, host.id, sudo).await;
-    let comando = comando_de(&estado, &host, &suborden, sudo.is_some()).await;
+    let comando = comando_de(&estado, &host, &suborden, sudo.is_some(), bloqueo).await;
     let handle = tomada.handle.clone();
+    let handle_detect = tomada.handle.clone();
     // La conexión vive con la suscripción mientras dura el seguimiento: así el
     // canal sigue contado en el pool y su gracia no la cierra (crítico 2 de la
     // revisión). Se suelta al quitar la entrada del mapa, en todas las ramas.
@@ -2462,6 +2686,15 @@ async fn ejecutar_log(
         let texto = String::from_utf8_lossy(&pendiente).into_owned();
         if let Some(linea) = linea_de_log(&objetivo, &texto) {
             cola.anadir(linea);
+        }
+    }
+    if super::puerta_exec::pistas_csh(&errores) {
+        if let Some(mensaje) =
+            super::puerta_exec::detectar_shell_no_soportado(&estado, &host, &handle_detect).await
+        {
+            responder_error(&estado, cliente_id, mensaje, Some(peticion_id)).await;
+            terminar_log(&estado, cliente_id, peticion_id, None).await;
+            return;
         }
     }
     mandar_lote(&estado, cliente_id, peticion_id, &mut cola).await;

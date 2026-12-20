@@ -52,6 +52,9 @@ pub enum CausaError {
     /// (`ejecutar_libre` salió con 90 y su marca): el host se prepara otra vez
     /// en su siguiente acción (`puerta_libre::bloqueo_perdido`).
     BloqueoPerdido,
+    /// El shell de acceso es csh o tcsh (Fase 18c): MAGI no puede ejecutar
+    /// scripts en ese host y lo dice claro.
+    ShellNoSoportado,
 }
 
 impl ErrorPuerta {

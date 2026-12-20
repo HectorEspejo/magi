@@ -522,7 +522,7 @@ fn con_arranque(aviso: &AvisoArranque) -> bool {
     arranque_cambiado(aviso)
         || aviso.sin_foto_de_antes
         || aviso.no_comprobado
-        || !con_procesos(aviso)
+        || (!con_procesos(aviso) && !aviso.ptrace_abierto)
 }
 
 /// Lo que también se aprueba con este aviso, para el mensaje de `Ctrl+K` sin
@@ -533,6 +533,7 @@ pub fn que_se_aprueba_con_el_aviso(aviso: &AvisoArranque) -> &'static str {
     match (con_arranque(aviso), con_procesos(aviso)) {
         (true, true) => "con el arranque cambiado y procesos vivos desde la vía libre",
         (false, true) => "con procesos vivos desde la vía libre",
+        (false, false) if aviso.ptrace_abierto => "con ptrace abierto en este host",
         _ => "con el arranque cambiado",
     }
 }
@@ -623,6 +624,11 @@ pub fn lineas_del_aviso_arranque(aviso: &AvisoArranque, host: &str) -> Vec<Strin
                 .to_string(),
         );
     }
+    if aviso.ptrace_abierto {
+        lineas.push(
+            "ptrace abierto en este host: una orden libre puede leer esta contraseña".to_string(),
+        );
+    }
     lineas
 }
 
@@ -637,6 +643,8 @@ fn resumen_del_aviso(aviso: &AvisoArranque, host: &str, estrecho: bool) -> Strin
             "⚠ arranque cambiado: ver al final".to_string()
         } else if procesos {
             "⚠ procesos vivos: ver al final".to_string()
+        } else if aviso.ptrace_abierto {
+            "⚠ ptrace abierto: ver al final".to_string()
         } else {
             "⚠ arranque sin comparar: ver al final".to_string()
         };
@@ -651,6 +659,12 @@ fn resumen_del_aviso(aviso: &AvisoArranque, host: &str, estrecho: bool) -> Strin
         return format!(
             "⚠ En {host} siguen vivos procesos de la vía libre: míralos al final antes de \
              aprobar."
+        );
+    }
+    if !cambio && aviso.ptrace_abierto {
+        return format!(
+            "⚠ ptrace abierto en {host}: una orden libre puede leer esta contraseña: míralo al \
+             final antes de aprobar."
         );
     }
     let que = if cambio {

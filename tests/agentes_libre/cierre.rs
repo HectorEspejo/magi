@@ -93,7 +93,8 @@ async fn comprobar_sudo_f9(banco: &mut Banco, host_id: i64) -> MensajeServidor {
 /// libre (`puerta_libre::contrasena_retenida`)?
 fn retenida_en_f9(respuesta: &MensajeServidor) -> bool {
     matches!(respuesta, MensajeServidor::Error { mensaje, .. }
-        if mensaje.contains("la contraseña de sudo solo sale por la aprobación de agentes"))
+        if mensaje.contains("la contraseña de sudo solo sale por la aprobación de agentes")
+            || mensaje.contains("sudo retenido"))
 }
 
 /// La vía libre abierta en el host 1 (preparada), sobre un modo *con
@@ -676,4 +677,146 @@ async fn servicios_vuelve_a_mirar_la_retencion_con_la_conexion_tomada() {
             .unwrap_or_default()
             .is_empty()
     );
+}
+
+/// Fase 18c: un host con `ptrace` abierto sale amarillo en PREPARADO con su
+/// línea; una vía con actividad que cierra limpia deja la contraseña retenida
+/// por ptrace, con fichero 600, y el aviso SUDO RETENIDO trae la línea de
+/// ptrace; una foto rápida limpia no la libera sola, pero la persona sí tras
+/// ver el aviso.
+#[tokio::test]
+async fn ptrace_abierto_amarillo_y_retencion_tras_cierre_limpio() {
+    let prueba = "ptrace_abierto_amarillo_y_retencion_tras_cierre_limpio";
+    let Some(mut banco) = Banco::montar(
+        prueba,
+        Montaje {
+            hosts: 1,
+            ..Montaje::default()
+        },
+    )
+    .await
+    else {
+        return;
+    };
+    let host = banco.host(1);
+    let rutas = banco.rutas();
+    magi::servidor::puerta_exec::fijar_ptrace_de_pruebas(&rutas, Some("0"));
+    let filas = banco.preparar(&[host]).await;
+    assert_eq!(filas[0].clase, ClasePreparado::Amarillo, "{filas:?}");
+    assert_eq!(filas[0].ptrace, magi::agentes::peticiones::Ptrace::Abierto);
+    assert!(
+        filas[0]
+            .texto
+            .contains("ptrace abierto: con vía libre, el agente puede colarse"),
+        "{}",
+        filas[0].texto
+    );
+    let mut interactiva = banco.ventana_interactiva().await;
+    let modo = banco.abrir(&[DestinoModo::Host(host)]).await;
+    banco
+        .libres_cuando("abierta", |lista| {
+            fila_de(lista, host).is_some_and(|f| f.estado == EstadoLibre::Abierta && f.preparado)
+        })
+        .await;
+    let mut puerta = banco.puerta().await;
+    hecha(&puerta.orden("prueba-1", "true").await);
+    banco.quitar(modo).await;
+    let resumen = interactiva.resumen(Duration::from_secs(90)).await;
+    let del_host = &resumen.hosts[0];
+    assert!(del_host.retenida, "{del_host:#?}");
+    assert_eq!(
+        del_host.ptrace,
+        magi::agentes::peticiones::Ptrace::Abierto,
+        "{del_host:#?}"
+    );
+    assert!(
+        banco.filas("agente_libre_cerrado")[0].contains("retenida si")
+            && banco.filas("agente_libre_cerrado")[0].contains("ptrace abierto"),
+        "{:?}",
+        banco.filas("agente_libre_cerrado")
+    );
+    let ficheros = banco.ficheros_de_estado();
+    assert!(
+        ficheros
+            .iter()
+            .any(|nombre| nombre == &format!("retenida-{host}.tsv")),
+        "{ficheros:?}"
+    );
+    let fichero = rutas
+        .estado
+        .join("agentes")
+        .join(format!("retenida-{host}.tsv"));
+    assert_eq!(
+        std::fs::metadata(&fichero).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    banco
+        .escenario
+        .esperar(|mensaje| {
+            matches!(mensaje, MensajeServidor::RetencionesSudo { lista }
+                if lista.iter().any(|r| r.host_id == host && r.ptrace))
+        })
+        .await;
+    // El aviso se puede pedir: la foto sale limpia, pero ptrace lo impide
+    // liberar solo; trae la línea de ptrace.
+    let peticion = magi::app::agentes::TRAMO_VISTA + 900;
+    banco
+        .escenario
+        .enviar(&MensajeCliente::PedirAvisoRetencion {
+            peticion_id: peticion,
+            host_id: host,
+        })
+        .await;
+    let aviso = banco
+        .escenario
+        .esperar(|mensaje| {
+            matches!(mensaje, MensajeServidor::AvisoRetencion { peticion_id: id, .. } if *id == peticion)
+        })
+        .await;
+    let (aviso_n, lineas) = match aviso {
+        MensajeServidor::AvisoRetencion {
+            aviso_n,
+            lineas,
+            sin_respuesta,
+            ..
+        } => {
+            assert!(!sin_respuesta);
+            (aviso_n, lineas)
+        }
+        otro => panic!("{otro:?}"),
+    };
+    assert!(
+        lineas
+            .iter()
+            .any(|linea| linea.contains("ptrace abierto en este host")),
+        "{lineas:?}"
+    );
+    assert!(
+        fichero.exists(),
+        "la foto limpia no libera una retención por ptrace"
+    );
+    // Con el aviso visto, la persona la libera.
+    let liberar = magi::app::agentes::TRAMO_VISTA + 901;
+    banco
+        .escenario
+        .enviar(&MensajeCliente::LiberarRetencion {
+            peticion_id: liberar,
+            host_id: host,
+            aviso_n,
+        })
+        .await;
+    banco
+        .escenario
+        .esperar(|mensaje| {
+            matches!(mensaje, MensajeServidor::RetencionLiberada { peticion_id: id, .. } if *id == liberar)
+        })
+        .await;
+    assert!(!fichero.exists());
+    assert!(banco
+        .filas("sudo_retencion_liberada")
+        .first()
+        .is_some_and(|detalle| detalle.contains("ptrace si")
+            && detalle.contains("por vista")
+            && !detalle.contains("sin_respuesta si")));
+    magi::servidor::puerta_exec::fijar_ptrace_de_pruebas(&rutas, None);
 }

@@ -80,7 +80,8 @@ formulario, `Ctrl+S` guarda.
 
 Servicios: `↑` `↓` / `j` `k` mover · `Tab` hosts ⇄ lista (en el detalle,
 Estado · Dependencias · Unidad) · `1` `2` `3` sección · `/` filtro · `↵`
-detalle · `l` logs · `A` `P` `R` `G` `H` acciones · `S` shell del
+detalle · `l` logs · `L` abrir SUDO RETENIDO si el host tiene el sudo retenido ·
+`A` `P` `R` `G` `H` acciones · `S` shell del
 contenedor · `c` comprobación propia · `!` contraseña de sudo · `r` refrescar
 · `Esc` volver. En el panel de logs: `/` texto · `n` nivel · `Espacio` pausa ·
 `Fin` al final · `t` pestaña. En «Toda la flota», `↵` va al host y `r`
@@ -98,11 +99,14 @@ en la actividad · `m` dar un modo (mirar, con aprobación o libre) · `r` renov
 el modo elegido en MODOS (cuenta desde ahora) · `x` quitarlo, sin confirmar
 (sobre una vía libre, la termina y dice a qué hosts afecta) · `a` aceptar un
 host suspendido de la vía libre elegida · `s` olvidar su sudo «hasta que acabe
-la ventana» · `c` configurar un agente (crea la clave si no la hay) · `R`
+la ventana» · `l` abrir SUDO RETENIDO del host retenido elegido en MODOS · `c`
+configurar un agente (crea la clave si no la hay) · `R`
 rehacer la clave (confirma) · `X` cortarlo todo, sin confirmar · `/` filtrar el
 bloque (`↵` acepta, `Esc` lo quita) · `q` / `Esc` quitar el filtro o volver. Ya
 no existen `n` (nuevo agente), `p` (dar permiso) ni `D` (retirar la ficha): hay
-una sola clave y los permisos son modos.
+una sola clave y los permisos son modos. En SUDO RETENIDO: `↑` `↓` / `j` `k`,
+`PgUp` `PgDn`, `Inicio` `Fin` desplazar el aviso · `Ctrl+K` liberar solo tras
+verlo entero · `Esc` cerrar sin liberar.
 
 CONFIGURAR UN AGENTE (`c`): `Tab` cambia de campo (para qué cliente y nombre) ·
 `←` `→` o `Espacio` eligen Claude Code u otro cliente MCP · `↵` (y `c`, fuera
@@ -144,7 +148,8 @@ contraseña · `←` `→` `Espacio` «solo esta orden / hasta que acabe la vent
 `↵` abrir la petición, ver lo que vio el agente o abrir una ruta del resumen en
 Archivos · `r` volver a comprobar un host «sin comprobar» · `m` cambiar el modo
 del host · `t` terminar su vía libre (sin confirmar) · `s` olvidar su sudo · `a`
-aceptar el host suspendido · `Esc`, `q` o `prefijo k` cerrar. Mientras está
+aceptar el host suspendido · `l` abrir SUDO RETENIDO si el host lo tiene · `Esc`,
+`q` o `prefijo k` cerrar. Mientras está
 abierto, ninguna tecla, pegado ni clic llega al terminal.
 
 Deliberación: `Ctrl+K` ejecutar (solo con consenso o forzada) · `f` forzar con

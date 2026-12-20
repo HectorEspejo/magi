@@ -225,6 +225,9 @@ pub struct EstadoServidor {
     /// una ventana. Solo memoria (más el fichero de estado de cada host con
     /// foto, que escribe `puerta_libre`).
     pub libres_agentes: puerta_libre::Libres,
+    /// Shell de acceso no soportado (csh o tcsh) recordado por host una hora o
+    /// hasta que cambien sus datos de conexión (Fase 18c).
+    pub shell_no_soportado: HashMap<i64, (conexiones::HuellaConexion, std::time::Instant, String)>,
 }
 
 impl EstadoServidor {
@@ -493,6 +496,7 @@ pub async fn arrancar_con(
         peticiones_agentes: puerta_peticiones::Peticiones::default(),
         modos_agentes: puerta::InstantaneaModos::default(),
         libres_agentes: puerta_libre::Libres::default(),
+        shell_no_soportado: HashMap::new(),
     }));
 
     // La puerta para agentes (Fase 18): su socket propio, después del de
@@ -517,6 +521,10 @@ pub async fn arrancar_con(
     }
     info!(socket = %ruta_socket.display(), "servidor arrancado");
 
+    // Los ficheros de estado de la vía libre y las retenciones se leen antes
+    // de aceptar clientes: una ventana que conecta justo al arrancar ya los ve
+    // en su `Bienvenida` (Fase 18c).
+    puerta_libre::recuperar_al_arrancar(&estado).await;
     // Revisoras de inactividad (servidor) y de vencimiento (pool y canales SFTP).
     tokio::spawn(revisar_inactividad(estado.clone()));
     tokio::spawn(revisar_pool(estado.clone()));
@@ -1217,6 +1225,7 @@ fn enviar_bienvenida(estado_bloqueado: &mut EstadoServidor, cliente_id: u32) {
     let (libres, resumenes) = estado_bloqueado
         .libres_agentes
         .para_ventana_nueva(interactiva);
+    let retenciones = estado_bloqueado.libres_agentes.retenciones_para_ventana();
     let Some(cliente) = estado_bloqueado.clientes.get(&cliente_id) else {
         return;
     };
@@ -1242,6 +1251,12 @@ fn enviar_bienvenida(estado_bloqueado: &mut EstadoServidor, cliente_id: u32) {
     if let Some(lista) = libres {
         difusion::enviar(cliente, MensajeServidor::LibreAgentes { lista });
     }
+    // Las retenciones de sudo (v13): lista completa, también vacía, antes de
+    // los conectados para que `magi agentes` las lea al llegar a ese mensaje.
+    difusion::enviar(
+        cliente,
+        MensajeServidor::RetencionesSudo { lista: retenciones },
+    );
     // Las conexiones de la puerta (v12) van siempre detrás de la Bienvenida
     // (y de las vías libres), aunque no haya ninguna, en este mismo bloqueo:
     // quien las espera (la vista Agentes, `magi agentes`) sabe que llegan y no
@@ -2069,6 +2084,38 @@ async fn manejar_mensaje(
         } => {
             puerta_libre::olvidar_sudo(estado, cliente_id, peticion_id, host_id).await;
         }
+        MensajeCliente::PedirAvisoRetencion {
+            peticion_id,
+            host_id,
+        } => {
+            let estado_tarea = estado.clone();
+            tokio::spawn(async move {
+                puerta_libre::pedir_aviso_retencion(
+                    &estado_tarea,
+                    cliente_id,
+                    peticion_id,
+                    host_id,
+                )
+                .await;
+            });
+        }
+        MensajeCliente::LiberarRetencion {
+            peticion_id,
+            host_id,
+            aviso_n,
+        } => {
+            let estado_tarea = estado.clone();
+            tokio::spawn(async move {
+                puerta_libre::liberar_retencion(
+                    &estado_tarea,
+                    cliente_id,
+                    peticion_id,
+                    host_id,
+                    aviso_n,
+                )
+                .await;
+            });
+        }
         // El saludo ya se consumió en `tarea_conexion`.
         MensajeCliente::Hola { .. } => {
             let estado_bloqueado = estado.lock().await;
@@ -2826,7 +2873,7 @@ async fn ejecutar(
             .and_then(|lectura| lectura.obtener_host(host_id).ok());
         (host, estado_bloqueado.rutas.clone())
     };
-    let tomada = match host {
+    let tomada = match host.clone() {
         Some(host) => {
             conexiones::conexion_para_canal(
                 estado,
@@ -2843,6 +2890,25 @@ async fn ejecutar(
     let respuesta = match tomada {
         Ok(tomada) => {
             let resultado = ejecutar_en_handle(&tomada.handle, comando, PLAZO_EJECUTAR).await;
+            let resultado = match resultado {
+                Ok((salida, codigo)) if puerta_exec::pistas_csh(salida.as_bytes()) => {
+                    // El shell de acceso es csh o tcsh: se confirma por SFTP y
+                    // se dice claro (Fase 18c).
+                    if let Some(host) = host.as_ref() {
+                        if let Some(mensaje) =
+                            puerta_exec::detectar_shell_no_soportado(estado, host, &tomada.handle)
+                                .await
+                        {
+                            Ok((mensaje, 1))
+                        } else {
+                            Ok((salida, codigo))
+                        }
+                    } else {
+                        Ok((salida, codigo))
+                    }
+                }
+                otro => otro,
+            };
             tomada.soltar().await;
             match resultado {
                 Ok((salida, codigo)) => MensajeServidor::Ejecutado {

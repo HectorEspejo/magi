@@ -5,7 +5,44 @@ Todos los cambios visibles de MAGI se anotan en este fichero. El formato sigue
 [Versionado Semántico](https://semver.org/lang/es/) orientado al usuario: la
 política completa está en [`docs/publicar.md`](docs/publicar.md).
 
-## [Sin publicar]
+## [1.7.1] - 2026-12-20
+
+**Resumen.** Cierre de la vía libre: Servicios lee con el bloqueo y el cerrojo de sudo, la contraseña retenida se guarda en disco y se libera con SUDO RETENIDO, PREPARADO avisa de ptrace abierto y se reconocen csh y tcsh. Se corrigen además el pool al editar un host, la huella de los procesos, el hogar de la foto en macOS, los modos con inicio en el futuro y el vigilante de `agentes.sh`.
+
+**Summary.** Closing the free pass: Services reads under the sudo block and lock, the retained sudo password is saved to disk and released through SUDO RETENIDO, PREPARADO warns about open ptrace, and csh and tcsh are recognised. It also fixes the pool when editing a host, the process fingerprint, the photo home on macOS, modes starting in the future and the `agentes.sh` watcher.
+
+### Añadido
+
+- **SUDO RETENIDO (Fase 18c).** La vía libre deja la contraseña de sudo retenida
+  si algo quedó vivo o cambió, si no se pudo comprobar o si el host tiene
+  ptrace abierto. Se guarda en `agentes/retenida-<host>.tsv` (600, carpeta 700),
+  nunca con la contraseña, y sobrevive a un reinicio. Se libera con `L` en
+  Servicios o `l` en la vista Agentes y en el panel de la pestaña, tras ver el
+  aviso entero, o con `Ctrl+K` en él; si el aviso cambia o el host no responde,
+  se dice. El diálogo enseña los cambios, los procesos vivos y la línea de
+  ptrace. La vista Agentes, el panel, Servicios y `magi agentes [--json]`
+  enseñan los hosts retenidos.
+- **Servicios con el bloqueo de la vía libre.** Las lecturas cortas (`listar`,
+  `consumo`, `detalle` y `logs`) corren con el bloqueo con el que se preparó el
+  host (y las cortas con el turno de lectura del cerrojo de sudo) mientras haya
+  vía libre o retención; lo que manda una contraseña toma el cerrojo de
+  escritura. La foto mira `~/.docker` (`config.json`, `cli-plugins/` y
+  `contexts/meta/`, o `$DOCKER_CONFIG`) en el grupo C, también en la foto rápida.
+- **ptrace y shells.** `preparar_libre` lee `kernel.yama.ptrace_scope`: un host
+  con ptrace abierto sale amarillo en PREPARADO con su aviso y cómo cerrarlo, y
+  retiene la contraseña tras la vía; la aprobación de sudo lleva la línea de
+  ptrace. csh y tcsh se reconocen por `/etc/passwd` (SFTP) y se avisan en
+  PREPARADO, Servicios, Flota y al agente, que recibe `fallo_remoto`.
+- **Arreglos de la vía libre.** El pool aparta las conexiones hechas con datos
+  viejos de un host al editarlo; «y N más» de los procesos lleva una huella
+  (SHA-256 o `cksum`); en macOS el hogar de la foto sale de `dscl`; un modo con
+  `creado_en` más de un minuto en el futuro no vale y se marca «no vale: empieza
+  en el futuro»; el vigilante de `agentes.sh` duerme a tramos de 1 s en primer
+  plano.
+- **Protocolo v13.** `RetencionesSudo`, `PedirAvisoRetencion`,
+  `AvisoRetencion`, `LiberarRetencion` y `RetencionLiberada`; `LibrePreparado`
+  gana `ptrace` por host y `shell_no_soportado` en el error, y `ResumenLibre`
+  añade `retenida` y `ptrace`.
 
 ## [1.7.0] - 2026-12-19
 

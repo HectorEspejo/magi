@@ -3150,8 +3150,8 @@ fn los_envoltorios_del_almacen_hacen_el_flujo_completo_con_el_reloj_real() {
 fn el_registro_admite_los_ocho_tipos_de_la_fase_18b() {
     assert_eq!(
         registro::TIPOS.len(),
-        73,
-        "65 de antes y los ocho de la Fase 18b"
+        74,
+        "65 de antes, los ocho de la 18b y uno de la 18c"
     );
     let nuevos = [
         (registro::CLAVE_AGENTES_CREADA, "clave_agentes_creada"),
