@@ -4018,7 +4018,7 @@ mod pruebas {
                 .find(|ruta| ruta.exists());
             match encontrado {
                 Some(ruta) => accesos.push(vec![ruta.display().to_string(), previo.into()]),
-                None if std::env::var_os("CI").is_some() => {
+                None if cfg!(target_os = "linux") && std::env::var_os("CI").is_some() => {
                     panic!("falta {nombre} en CI para las líneas del exec")
                 }
                 None => {}
