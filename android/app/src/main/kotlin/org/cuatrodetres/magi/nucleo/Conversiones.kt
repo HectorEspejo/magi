@@ -105,6 +105,23 @@ import org.cuatrodetres.magi.ui.modelos.VeredictoVista
 import org.cuatrodetres.magi.ui.modelos.VerificacionesVista
 import org.cuatrodetres.magi.ui.modelos.VigiladoVista
 import org.cuatrodetres.magi.ui.modelos.nivelLineaLog
+import org.cuatrodetres.magi.ui.modelos.AccionRatonVista
+import org.cuatrodetres.magi.ui.modelos.AvisoTerminalVista
+import org.cuatrodetres.magi.ui.modelos.BotonRatonVista
+import org.cuatrodetres.magi.ui.modelos.BusquedaHistorialVista
+import org.cuatrodetres.magi.ui.modelos.CoincidenciaHistorialVista
+import org.cuatrodetres.magi.ui.modelos.CopiaHistorialVista
+import org.cuatrodetres.magi.ui.modelos.CopiaRemotaVista
+import org.cuatrodetres.magi.ui.modelos.EnlaceVista
+import org.cuatrodetres.magi.ui.modelos.EstadoReconexionMovilVista
+import org.cuatrodetres.magi.ui.modelos.EstadoReconexionVista
+import org.cuatrodetres.magi.ui.modelos.EventoRatonVista
+import org.cuatrodetres.magi.ui.modelos.EventoTerminalVista
+import org.cuatrodetres.magi.ui.modelos.HistorialAbiertoVista
+import org.cuatrodetres.magi.ui.modelos.LineaHistorialVista
+import org.cuatrodetres.magi.ui.modelos.MarcaSudoVista
+import org.cuatrodetres.magi.ui.modelos.OrigenAvisoVista
+import org.cuatrodetres.magi.ui.modelos.SeleccionHistorialVista
 
 /**
  * Conversión entre los DTO generados por UniFFI (paquete de este mismo módulo)
@@ -150,6 +167,7 @@ fun HostInventario.aVista(): HostVista = HostVista(
     sesionesAbiertas = sesionesAbiertas.toInt(),
     ultimoError = ultimoError,
     ultimaConexionEn = ultimaConexionEn,
+    marcasSudo = marcasSudo.map { it.aVista() },
 )
 
 fun HuellaHost.aVista(): HuellaHostVista = HuellaHostVista(tipo = tipo, sha256 = sha256)
@@ -171,6 +189,7 @@ fun FichaHost.aVista(): FichaHostVista = FichaHostVista(
     flota = flota?.aVista(),
     verificaciones = verificaciones?.aVista(),
     snippetAlConectar = snippetAlConectar?.aVista(),
+    marcasSudo = marcasSudo.map { it.aVista() },
 )
 
 // ===========================================================================
@@ -232,6 +251,7 @@ fun ConflictoHuella.aVista(): ConflictoHuellaVista = ConflictoHuellaVista(
 fun EstadoSesion.aVista(): EstadoSesionVista = when (this) {
     EstadoSesion.ABRIENDO -> EstadoSesionVista.ABRIENDO
     EstadoSesion.ABIERTA -> EstadoSesionVista.ABIERTA
+    EstadoSesion.RECONECTANDO -> EstadoSesionVista.RECONECTANDO
     EstadoSesion.CAIDA -> EstadoSesionVista.CAIDA
 }
 
@@ -242,6 +262,10 @@ fun Sesion.aVista(): SesionVista = SesionVista(
     estado = estado.aVista(),
     detalle = detalle,
     abiertaEn = abiertaEn,
+    tituloRemoto = tituloRemoto,
+    tituloPersonalizado = tituloPersonalizado,
+    orden = orden.toInt(),
+    intentoReconexion = intentoReconexion.toInt(),
 )
 
 fun Color.aVista(): ColorVista = when (this) {
@@ -285,6 +309,7 @@ fun TeclaVista.aNucleo(): Tecla = when (this) {
     TeclaVista.Escape -> Tecla.Escape
     TeclaVista.Tab -> Tecla.Tab
     TeclaVista.Intro -> Tecla.Enter
+    TeclaVista.IntroMayus -> Tecla.Enter
     TeclaVista.Retroceso -> Tecla.Retroceso
     TeclaVista.Arriba -> Tecla.Arriba
     TeclaVista.Abajo -> Tecla.Abajo
@@ -336,6 +361,7 @@ fun TunelVivo.aVista(): TunelVista = TunelVista(
     bytesSubida = bytesSubida.toLong(),
     bytesBajada = bytesBajada.toLong(),
     puertoEfectivo = puertoEfectivo?.toInt(),
+    temporal = temporal,
 )
 
 /** Túneles que cuentan como trabajo vivo para el servicio en primer plano. */
@@ -545,6 +571,7 @@ fun HostFlota.aVista(): HostFlotaVista = HostFlotaVista(
     ultimoSondeoEn = ultimoSondeoEn,
     motivo = motivo,
     duracionMs = duracionMs,
+    marcasSudo = marcasSudo.map { it.aVista() },
 )
 
 fun DetalleFlota.aVista(): DetalleFlotaVista = DetalleFlotaVista(
@@ -766,6 +793,7 @@ fun ListadoServicios.aVista(): ListadoServiciosVista = ListadoServiciosVista(
     incompleto = incompleto,
     sudoEnMemoria = sudoEnMemoria,
     hora = hora,
+    marcasSudo = marcasSudo.map { it.aVista() },
 )
 
 fun Consumo.aVista(): ConsumoVista = ConsumoVista(
@@ -1213,6 +1241,112 @@ fun AjustesMovilVista.aNucleo(): AjustesMovil = AjustesMovil(
     sudoMemoriaMin = sudoMemoriaMin.toULong(),
     deliberacionBackupHoras = deliberacionBackupHoras.toULong(),
     deliberacionSaludMaxMin = deliberacionSaludMaxMin.toULong(),
+    equipoDePruebas = equipoDePruebas,
+    terminalHistorialLineas = terminalHistorialLineas.toULong(),
+    terminalHistorialMib = terminalHistorialMib.toULong(),
+    avisosActivados = avisosActivados,
+    avisosHostsApagados = avisosHostsApagados,
+)
+
+fun MarcaSudoMovil.aVista(): MarcaSudoVista = MarcaSudoVista(
+    equipo = equipo,
+    hostUuid = hostUuid,
+    hostNombre = hostNombre,
+    tipo = tipo,
+    motivo = motivo,
+    desde = desde,
+    ptrace = ptrace,
+    texto = texto,
+)
+
+fun HistorialVista.aVista(): HistorialAbiertoVista = HistorialAbiertoVista(
+    sesion = sesion.toLong(),
+    lineas = lineas.map { LineaHistorialVista(texto = it.texto, envuelta = it.envuelta) },
+    historial = historial.toInt(),
+    alterna = alterna,
+)
+
+fun BusquedaHistorial.aVista(): BusquedaHistorialVista = BusquedaHistorialVista(
+    coincidencias = coincidencias.map {
+        CoincidenciaHistorialVista(
+            linea = it.linea.toInt(),
+            inicio = it.inicio.toInt(),
+            fin = it.fin.toInt(),
+        )
+    },
+    error = error,
+)
+
+fun SeleccionHistorialVista.aNucleo(): SeleccionHistorial = SeleccionHistorial(
+    linea = linea.coerceAtLeast(0).toUInt(),
+    columna = columna.coerceAtLeast(0).toUInt(),
+)
+
+fun CopiaHistorial.aVista(): CopiaHistorialVista = CopiaHistorialVista(
+    texto = texto,
+    bytes = bytes.toLong(),
+    demasiado = demasiado,
+)
+
+fun EnlaceMovil.aVista(): EnlaceVista = EnlaceVista(
+    linea = linea.toInt(),
+    lineaVisible = lineaVisible?.toInt(),
+    columna = columna.toInt(),
+    url = url,
+)
+
+fun EventoRatonVista.aNucleo(): EventoRaton = EventoRaton(
+    accion = when (accion) {
+        AccionRatonVista.PULSAR -> AccionRaton.PULSAR
+        AccionRatonVista.SOLTAR -> AccionRaton.SOLTAR
+        AccionRatonVista.ARRASTRAR -> AccionRaton.ARRASTRAR
+        AccionRatonVista.RUEDA_ARRIBA -> AccionRaton.RUEDA_ARRIBA
+        AccionRatonVista.RUEDA_ABAJO -> AccionRaton.RUEDA_ABAJO
+    },
+    boton = when (boton) {
+        BotonRatonVista.IZQUIERDA -> BotonRaton.IZQUIERDA
+        BotonRatonVista.MEDIA -> BotonRaton.MEDIA
+        BotonRatonVista.DERECHA -> BotonRaton.DERECHA
+        BotonRatonVista.NINGUNO -> BotonRaton.NINGUNO
+    },
+    columna = columna.coerceAtLeast(0).toUInt(),
+    fila = fila.coerceAtLeast(0).toUInt(),
+    modificadores = modificadores.aNucleo(),
+)
+
+fun AvisoMovil.aVista(): AvisoTerminalVista = AvisoTerminalVista(
+    sesion = sesion.toLong(),
+    hostUuid = hostUuid,
+    hostNombre = hostNombre,
+    texto = texto,
+    origen = when (origen) {
+        OrigenAviso.CAMPANA -> OrigenAvisoVista.CAMPANA
+        OrigenAviso.OSC9 -> OrigenAvisoVista.OSC9
+        OrigenAviso.OSC777 -> OrigenAvisoVista.OSC777
+    },
+    hora = hora,
+)
+
+fun CopiaRemotaMovil.aVista(): CopiaRemotaVista = CopiaRemotaVista(
+    sesion = sesion.toLong(),
+    hostUuid = hostUuid,
+    hostNombre = hostNombre,
+    texto = texto,
+    bytes = bytes.toLong(),
+    permitida = permitida,
+    demasiado = demasiado,
+)
+
+fun EstadoReconexionMovil.aVista(): EstadoReconexionMovilVista = EstadoReconexionMovilVista(
+    sesion = sesion.toLong(),
+    estado = when (estado) {
+        EstadoReconexion.RECONECTANDO -> EstadoReconexionVista.RECONECTANDO
+        EstadoReconexion.CONECTADA -> EstadoReconexionVista.CONECTADA
+        EstadoReconexion.PARADA -> EstadoReconexionVista.PARADA
+        EstadoReconexion.CERRADA -> EstadoReconexionVista.CERRADA
+    },
+    intento = intento.toInt(),
+    detalle = detalle,
 )
 
 

@@ -115,6 +115,20 @@ class VistaModeloFlota(
                 _estado.update { it.copy(sincronizacion = sincronizacion) }
             }
         }
+        alcance.launch {
+            fuente.marcasSudo.collect { marcas ->
+                _estado.update { actual ->
+                    actual.copy(
+                        hosts = actual.hosts.map { host ->
+                            host.copy(marcasSudo = marcas.filter { it.hostUuid == host.uuid })
+                        },
+                        ficha = actual.ficha?.let { ficha ->
+                            ficha.copy(marcasSudo = marcas.filter { it.hostUuid == ficha.uuid })
+                        },
+                    )
+                }
+            }
+        }
     }
 
     /** Abre Flota: carga grupos y hosts y sondea todos (motivo manual). */

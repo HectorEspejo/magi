@@ -45,6 +45,8 @@ data class AjustesMagi(
      * con aplicar_ajustes.
      */
     val ajustesMovil: AjustesMovilVista = AjustesMovilVista.POR_DEFECTO,
+    /** Ya se pidió el permiso de notificaciones con su porqué. */
+    val permisoAvisosPedido: Boolean = false,
 )
 
 /** Reglas puras de los ajustes: saneado y conversión desde DataStore. */
@@ -86,6 +88,7 @@ object ReglasPreferencias {
             ),
             guiaBateriaVista = preferencias[CLAVE_GUIA_BATERIA_VISTA] ?: false,
             ajustesMovil = aAjustesMovil(preferencias),
+            permisoAvisosPedido = preferencias[CLAVE_AVISOS_PERMISO_PEDIDO] ?: false,
         )
     }
 
@@ -119,6 +122,18 @@ object ReglasPreferencias {
                 ?: AjustesMovilVista.POR_DEFECTO.deliberacionBackupHoras,
             deliberacionSaludMaxMin = preferencias[CLAVE_DELIBERACION_SALUD_MAX_MIN]
                 ?: AjustesMovilVista.POR_DEFECTO.deliberacionSaludMaxMin,
+            equipoDePruebas = preferencias[CLAVE_EQUIPO_DE_PRUEBAS]?.takeIf { it.isNotBlank() },
+            terminalHistorialLineas = preferencias[CLAVE_TERMINAL_HISTORIAL_LINEAS]
+                ?: AjustesMovilVista.POR_DEFECTO.terminalHistorialLineas,
+            terminalHistorialMib = preferencias[CLAVE_TERMINAL_HISTORIAL_MIB]
+                ?: AjustesMovilVista.POR_DEFECTO.terminalHistorialMib,
+            avisosActivados = preferencias[CLAVE_AVISOS_ACTIVADOS]
+                ?: AjustesMovilVista.POR_DEFECTO.avisosActivados,
+            avisosHostsApagados = preferencias[CLAVE_AVISOS_HOSTS_APAGADOS]
+                ?.split(',')
+                ?.map { it.trim() }
+                ?.filter { it.isNotEmpty() }
+                ?: AjustesMovilVista.POR_DEFECTO.avisosHostsApagados,
         )
         return acotarAjustes(leidos).ajustes
     }
@@ -147,6 +162,12 @@ object ReglasPreferencias {
     val CLAVE_SUDO_MEMORIA_MIN = intPreferencesKey("sudo_memoria_min")
     val CLAVE_DELIBERACION_BACKUP_HORAS = intPreferencesKey("deliberacion_backup_horas")
     val CLAVE_DELIBERACION_SALUD_MAX_MIN = intPreferencesKey("deliberacion_salud_max_min")
+    val CLAVE_EQUIPO_DE_PRUEBAS = stringPreferencesKey("equipo_de_pruebas")
+    val CLAVE_TERMINAL_HISTORIAL_LINEAS = intPreferencesKey("terminal_historial_lineas")
+    val CLAVE_TERMINAL_HISTORIAL_MIB = intPreferencesKey("terminal_historial_mib")
+    val CLAVE_AVISOS_ACTIVADOS = booleanPreferencesKey("avisos_activados")
+    val CLAVE_AVISOS_HOSTS_APAGADOS = stringPreferencesKey("avisos_hosts_apagados")
+    val CLAVE_AVISOS_PERMISO_PEDIDO = booleanPreferencesKey("avisos_permiso_pedido")
 }
 
 /** Un solo almacén por proceso: DataStore exige una instancia única por fichero. */
@@ -206,8 +227,29 @@ class PreferenciasMagi(private val almacen: DataStore<Preferences>) {
                 normalizados.deliberacionBackupHoras
             preferencias[ReglasPreferencias.CLAVE_DELIBERACION_SALUD_MAX_MIN] =
                 normalizados.deliberacionSaludMaxMin
+            if (normalizados.equipoDePruebas.isNullOrBlank()) {
+                preferencias.remove(ReglasPreferencias.CLAVE_EQUIPO_DE_PRUEBAS)
+            } else {
+                preferencias[ReglasPreferencias.CLAVE_EQUIPO_DE_PRUEBAS] =
+                    normalizados.equipoDePruebas
+            }
+            preferencias[ReglasPreferencias.CLAVE_TERMINAL_HISTORIAL_LINEAS] =
+                normalizados.terminalHistorialLineas
+            preferencias[ReglasPreferencias.CLAVE_TERMINAL_HISTORIAL_MIB] =
+                normalizados.terminalHistorialMib
+            preferencias[ReglasPreferencias.CLAVE_AVISOS_ACTIVADOS] =
+                normalizados.avisosActivados
+            preferencias[ReglasPreferencias.CLAVE_AVISOS_HOSTS_APAGADOS] =
+                normalizados.avisosHostsApagados.joinToString(",")
         }
         return resultado.avisos
+    }
+
+    suspend fun permisoNotificacionesPedido(): Boolean =
+        primeraLectura().permisoAvisosPedido
+
+    suspend fun marcarPermisoNotificacionesPedido() {
+        almacen.edit { it[ReglasPreferencias.CLAVE_AVISOS_PERMISO_PEDIDO] = true }
     }
 
     suspend fun guardarClaveAnteriorHasta(segundos: Long?) {

@@ -100,4 +100,21 @@ pub trait OyenteNucleo: Send + Sync {
     /// Lista completa de ejecuciones de snippets (sin la salida), en cada
     /// cambio.
     fn ejecuciones(&self, lista: Vec<EjecucionMovil>);
+
+    // -------------------- Fase 25 --------------------
+
+    /// Lista completa de marcas de sudo de otros equipos, cuando cambia.
+    fn marcas_cambiadas(&self, lista: Vec<crate::api::MarcaSudoMovil>);
+
+    /// Título del remoto (OSC 0/2) de una pestaña.
+    fn titulo(&self, sesion: u64, titulo: String);
+
+    /// Aviso del remoto (campana, OSC 9 u OSC 777).
+    fn aviso(&self, aviso: crate::api::AvisoMovil);
+
+    /// Copia del remoto por OSC 52 (con o sin permiso).
+    fn copia_remota(&self, copia: crate::api::CopiaRemotaMovil);
+
+    /// Estado de la reconexión automática de una pestaña.
+    fn estado_reconexion(&self, estado: crate::api::EstadoReconexionMovil);
 }

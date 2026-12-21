@@ -156,6 +156,7 @@ fn documento_vacio(equipo: &str, nombre: &str) -> Documento {
         lapidas: Vec::new(),
         huellas: Vec::new(),
         equipos_quitados: Vec::new(),
+        marca_sudo: Vec::new(),
     }
 }
 

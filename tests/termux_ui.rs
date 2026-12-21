@@ -1894,6 +1894,7 @@ fn escribir_fichero_ajeno(
         lapidas: Vec::new(),
         huellas: Vec::new(),
         equipos_quitados: Vec::new(),
+        marca_sudo: Vec::new(),
     };
     let json = formato::serializar(&documento).unwrap();
     let firma = clave.firmar(json.as_bytes()).unwrap();

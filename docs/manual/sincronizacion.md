@@ -96,6 +96,20 @@ suma. La primera pasada importa todo.
   pausa, clave nueva, error o sincronizando (en ASCII, «sync ok», «sync N!»,
   «sync pausa», «sync clave», «sync error», «sync …»).
 
+### Marcas de sudo (`formato` 5)
+
+Desde la 1.8.0 el escritorio publica en su propio fichero las marcas de sudo
+de sus hosts (una vía libre viva o una contraseña retenida), con host, tipo,
+motivo, hora y si había ptrace. El fichero sale con `formato` 5 solo si lleva
+alguna marca; sin marcas se escribe el formato mínimo de siempre. Los demás
+equipos leen el formato 5 y los anteriores (1 a 4), rehacen `MARCAS_SUDO` en
+cada pasada, ignoran las marcas de hosts que no existen, conservan las últimas
+buenas si un fichero no se puede leer y borran las de un equipo al quitarlo.
+Mientras un equipo tenga marcas, los equipos con versiones anteriores a la
+1.8.0 o a la app 0.3.0 lo verán como `formato_nuevo` y dejarán de leerlo hasta
+actualizarse; el escritorio lo avisa en el log la primera vez. El formato
+completo está en [`docs/formato-sincronizacion.md`](../formato-sincronizacion.md#79-marca-de-sudo-formato-5).
+
 ### Abrir un fichero fuera de MAGI
 
 El fichero `magi-<uuid>.age` es un age estándar. Guarda la clave en un fichero

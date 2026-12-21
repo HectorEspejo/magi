@@ -14,6 +14,10 @@ import org.cuatrodetres.magi.nucleo.LlaveroMovil
 import org.cuatrodetres.magi.nucleo.Nucleo
 import org.cuatrodetres.magi.nucleo.NucleoRepositorio
 import org.cuatrodetres.magi.nucleo.OyenteNucleo
+import org.cuatrodetres.magi.nucleo.EstadoReconexionMovil
+import org.cuatrodetres.magi.nucleo.CopiaRemotaMovil
+import org.cuatrodetres.magi.nucleo.AvisoMovil
+import org.cuatrodetres.magi.nucleo.MarcaSudoMovil
 import org.cuatrodetres.magi.nucleo.AccionServicioMovil
 import org.cuatrodetres.magi.nucleo.EjecucionMovil
 import org.cuatrodetres.magi.nucleo.EstadoLogs
@@ -294,5 +298,15 @@ class PruebaHumoNucleo {
         fun limpiar() {
             ultimaSincronizacion = null
         }
+
+    override fun marcasCambiadas(lista: List<MarcaSudoMovil>) = Unit
+
+    override fun titulo(sesion: ULong, titulo: String) = Unit
+
+    override fun aviso(aviso: AvisoMovil) = Unit
+
+    override fun copiaRemota(copia: CopiaRemotaMovil) = Unit
+
+    override fun estadoReconexion(estado: EstadoReconexionMovil) = Unit
     }
 }

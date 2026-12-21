@@ -3,9 +3,12 @@ package org.cuatrodetres.magi.nucleo
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.sync.Mutex
@@ -63,6 +66,14 @@ import org.cuatrodetres.magi.ui.modelos.TunelVista
 import org.cuatrodetres.magi.ui.modelos.UbicacionClaveVista
 import org.cuatrodetres.magi.ui.modelos.VersionVista
 import org.cuatrodetres.magi.ui.modelos.ZOOM_POR_DEFECTO
+import org.cuatrodetres.magi.ui.modelos.BusquedaHistorialVista
+import org.cuatrodetres.magi.ui.modelos.CopiaHistorialVista
+import org.cuatrodetres.magi.ui.modelos.EnlaceVista
+import org.cuatrodetres.magi.ui.modelos.EventoRatonVista
+import org.cuatrodetres.magi.ui.modelos.EventoTerminalVista
+import org.cuatrodetres.magi.ui.modelos.HistorialAbiertoVista
+import org.cuatrodetres.magi.ui.modelos.MarcaSudoVista
+import org.cuatrodetres.magi.ui.modelos.SeleccionHistorialVista
 import org.cuatrodetres.magi.ui.modelos.acotarZoom
 
 /**
@@ -149,6 +160,17 @@ class FuenteNucleoReal(
     private val _tamanoLetra = MutableStateFlow(ZOOM_POR_DEFECTO)
     override val tamanoLetra: StateFlow<Int> = _tamanoLetra.asStateFlow()
 
+    private val _marcasSudo = MutableStateFlow<List<MarcaSudoVista>>(emptyList())
+    override val marcasSudo: StateFlow<List<MarcaSudoVista>> = _marcasSudo.asStateFlow()
+
+    // Varios consumidores (notificaciones en MagiApp y barra/diálogos en la
+    // interfaz): es un flujo compartido, no un canal de un solo lector.
+    private val _eventosTerminal = MutableSharedFlow<EventoTerminalVista>(
+        extraBufferCapacity = 256,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST,
+    )
+    override val eventosTerminal: Flow<EventoTerminalVista> = _eventosTerminal.asSharedFlow()
+
     /**
      * Arranca el núcleo una sola vez y engancha el oyente. Se llama cuando la
      * interfaz ya está desbloqueada; si el teléfono no tiene bloqueo de
@@ -174,6 +196,8 @@ class FuenteNucleoReal(
                     alRecibirAccionHecha = { canalAccionesHechas.trySend(it) },
                     alRecibirAvisoLogs = { canalAvisosLogs.trySend(it) },
                     alRecibirEjecuciones = { _ejecuciones.value = it },
+                    alRecibirMarcas = { _marcasSudo.value = it },
+                    alRecibirEventoTerminal = { _eventosTerminal.tryEmit(it) },
                 )
                 val instancia = iniciarNucleo(oyente)
                 nucleo = instancia
@@ -208,6 +232,13 @@ class FuenteNucleoReal(
                         // Sin estado todavía: se queda el último conocido.
                     }
                     _tamanoLetra.value = preferencias.primeraLectura().tamanoLetra
+                    try {
+                        _marcasSudo.value = instancia.marcasSudo().map { it.aVista() }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Throwable) {
+                        // Las marcas llegan también por el evento marcas_cambiadas.
+                    }
                 }
                 ResultadoAccion.Ok
             } catch (e: CancellationException) {
@@ -298,7 +329,8 @@ class FuenteNucleoReal(
         tecla: TeclaVista,
         modificadores: ModificadoresVista,
     ): ResultadoAccion = accion {
-        it.tecla(sesion.toULong(), tecla.aNucleo(), modificadores.aNucleo())
+        val mods = if (tecla == TeclaVista.IntroMayus) modificadores.copy(mayus = true) else modificadores
+        it.tecla(sesion.toULong(), tecla.aNucleo(), mods.aNucleo())
     }
 
     override suspend fun pegar(sesion: Long, texto: String): ResultadoAccion =
@@ -311,6 +343,90 @@ class FuenteNucleoReal(
     } catch (_: Throwable) {
         false
     }
+
+    override suspend fun necesitaAvisoPegado(sesion: Long, texto: String): Boolean = try {
+        withContext(Dispatchers.IO) {
+            nucleo?.necesitaAvisoPegado(sesion.toULong(), texto) ?: false
+        }
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Throwable) {
+        false
+    }
+
+    override suspend fun foco(sesion: Long, si: Boolean): ResultadoAccion =
+        accion { it.foco(sesion.toULong(), si) }
+
+    override suspend fun ratonActivo(sesion: Long): Boolean = try {
+        withContext(Dispatchers.IO) { nucleo?.ratonActivo(sesion.toULong()) ?: false }
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Throwable) {
+        false
+    }
+
+    override suspend fun raton(sesion: Long, evento: EventoRatonVista): ResultadoAccion =
+        accion { it.raton(sesion.toULong(), evento.aNucleo()) }
+
+    override suspend fun renombrarSesion(sesion: Long, nombre: String?): ResultadoAccion =
+        accion { it.renombrarSesion(sesion.toULong(), nombre) }
+
+    override suspend fun moverSesion(sesion: Long, posicion: Int): ResultadoAccion =
+        accion { it.moverSesion(sesion.toULong(), posicion.coerceAtLeast(0).toUInt()) }
+
+    override suspend fun reanudarReconexiones(): ResultadoAccion = accion { it.reanudarReconexiones() }
+
+    override suspend fun historialAbrir(sesion: Long): ResultadoNucleoVista<HistorialAbiertoVista> =
+        consulta { it.historialAbrir(sesion.toULong()).aVista() }
+
+    override suspend fun historialBuscar(
+        texto: String,
+        regex: Boolean,
+        sentido: Boolean,
+    ): ResultadoNucleoVista<BusquedaHistorialVista> = consulta {
+        it.historialBuscar(texto, regex, sentido).aVista()
+    }
+
+    override suspend fun historialSeleccionar(
+        desde: SeleccionHistorialVista,
+        hasta: SeleccionHistorialVista,
+    ): ResultadoAccion = accion {
+        it.historialSeleccionar(desde.aNucleo(), hasta.aNucleo())
+    }
+
+    override suspend fun historialCopiar(): ResultadoNucleoVista<CopiaHistorialVista> = consulta {
+        it.historialCopiar().aVista()
+    }
+
+    override suspend fun historialGuardar(destino: Long): ResultadoNucleoVista<Long> = consulta {
+        it.historialGuardar(destino.coerceAtLeast(0).toULong()).toLong()
+    }
+
+    override suspend fun enlacesVisibles(sesion: Long): ResultadoNucleoVista<List<EnlaceVista>> =
+        consulta { actual -> actual.enlacesVisibles(sesion.toULong()).map { it.aVista() } }
+
+    override suspend fun abrirTunelTemporal(
+        sesion: Long,
+        puerto: Int,
+    ): ResultadoNucleoVista<Int> = consulta { actual ->
+        actual.abrirTunelTemporal(sesion.toULong(), puerto.coerceAtLeast(0).toUInt()).toInt()
+    }
+
+    override suspend fun permitirPortapapeles(hostUuid: String): ResultadoAccion =
+        accion { it.permitirPortapapeles(hostUuid) }
+
+    override suspend fun portapapelesPermitido(hostUuid: String): Boolean = try {
+        withContext(Dispatchers.IO) { nucleo?.portapapelesPermitido(hostUuid) ?: false }
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Throwable) {
+        false
+    }
+
+    override suspend fun equipoDePruebas(): String? = leerONulo { it.equipoDePruebas() }
+
+    override suspend fun fijarEquipoDePruebas(hostUuid: String?): ResultadoAccion =
+        accion { it.fijarEquipoDePruebas(hostUuid) }
 
     override suspend fun redimensionar(sesion: Long, columnas: Int, filas: Int): ResultadoAccion =
         accion {

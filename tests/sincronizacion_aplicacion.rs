@@ -1479,6 +1479,7 @@ fn documento_con(
         lapidas,
         huellas: Vec::new(),
         equipos_quitados: Vec::new(),
+        marca_sudo: Vec::new(),
     }
 }
 

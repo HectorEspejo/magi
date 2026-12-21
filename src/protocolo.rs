@@ -118,7 +118,7 @@ use crate::archivos::{Entrada, Propietario, TipoEntrada};
 /// `Bienvenida` ni `TrabajoServidor` cambian: las vías libres con actividad
 /// cuentan dentro de `agentes`. Mientras la v12 no se publique, solo se le
 /// añaden campos con `#[serde(default)]`.
-pub const VERSION_PROTOCOLO: u32 = 13;
+pub const VERSION_PROTOCOLO: u32 = 14;
 
 /// Los `peticion_id` de las peticiones de agente (Fase 18) viven desde 2^50,
 /// por encima de todo lo demás. Los asigna el servidor.
@@ -285,6 +285,22 @@ pub struct InfoTunelTemporal {
     pub destino: String,
     pub puerto: u16,
     pub conexiones: u32,
+}
+
+/// Marca de sudo de otro equipo que el servidor manda a las ventanas (v14).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InfoMarcaSudo {
+    /// Nombre del equipo que la puso.
+    pub equipo: String,
+    pub host_id: i64,
+    pub host: String,
+    /// `via_libre` o `retenida`.
+    pub tipo: String,
+    pub motivo: String,
+    /// Época en segundos en que empezó, según el equipo que la puso.
+    pub desde_epoca: i64,
+    #[serde(default)]
+    pub ptrace: bool,
 }
 
 /// Bytes ya codificados de una pestaña en la escritura en varios.
@@ -2019,6 +2035,11 @@ pub enum MensajeServidor {
     RetencionesSudo {
         lista: Vec<InfoRetencionSudo>,
     },
+    /// Difusión de las marcas de sudo de otros equipos (v14), lista completa
+    /// en cada cambio y al conectarse una ventana.
+    MarcasSudo {
+        lista: Vec<InfoMarcaSudo>,
+    },
     /// Aviso para liberar la retención de la contraseña de sudo de un host
     /// (v13). `lineas` son los cambios, los procesos vivos, «y N más» y la
     /// línea de ptrace; `sin_respuesta` si ahora no se pudo mirar el host.
@@ -2458,8 +2479,8 @@ mod pruebas {
     }
 
     #[test]
-    fn la_version_del_protocolo_es_la_doce() {
-        assert_eq!(VERSION_PROTOCOLO, 13);
+    fn la_version_del_protocolo_es_la_catorce() {
+        assert_eq!(VERSION_PROTOCOLO, 14);
     }
 
     /// Un servidor anterior a la v4 no manda su pid: se lee como ninguno.
@@ -3577,7 +3598,7 @@ mod pruebas {
     fn los_agentes_estrenan_su_rango_y_la_version_12() {
         assert_eq!(RANGO_AGENTES, 1 << 50);
         assert_eq!(RANGO_LIBRE, (1 << 50) + (1 << 47));
-        assert_eq!(VERSION_PROTOCOLO, 13);
+        assert_eq!(VERSION_PROTOCOLO, 14);
         const {
             assert!(RANGO_AGENTES > RANGO_TERMINAL);
             assert!(RANGO_LIBRE > RANGO_AGENTES);

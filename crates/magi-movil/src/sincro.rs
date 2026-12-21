@@ -352,6 +352,9 @@ async fn pasada_en_segundo_plano(estado: Arc<EstadoNucleo>) -> Result<(), ErrorN
     // lista completa. Sin esto, una Flota abierta con el inventario vacío no se
     // enteraba nunca (solo el sondeo la difundía, y sin hosts no se sondea).
     crate::flota::emitir_flota(&estado).await;
+    // Marcas de sudo (Fase 25): se emite la lista si cambió y se olvidan las
+    // contraseñas en memoria de los hosts marcados.
+    crate::marcas::actualizar_y_emitir(&estado);
     Ok(())
 }
 
@@ -373,8 +376,10 @@ pub async fn dejar_de_sincronizar(estado: &Arc<EstadoNucleo>) -> Result<(), Erro
         *sincro = Default::default();
     }
     estado.emitir_sincronizacion();
-    // El inventario se ha vaciado: Flota recibe la lista (vacía).
+    // El inventario se ha vaciado: Flota recibe la lista (vacía) y las
+    // marcas de sudo se emiten vacías.
     crate::flota::emitir_flota(estado).await;
+    crate::marcas::actualizar_y_emitir(estado);
     Ok(())
 }
 
@@ -422,8 +427,10 @@ pub async fn borrar_datos(
         *sincro = Default::default();
     }
     estado.emitir_sincronizacion();
-    // El inventario se ha vaciado: Flota recibe la lista (vacía).
+    // El inventario se ha vaciado: Flota recibe la lista (vacía) y las
+    // marcas de sudo se emiten vacías.
     crate::flota::emitir_flota(estado).await;
+    crate::marcas::actualizar_y_emitir(estado);
     Ok(())
 }
 
@@ -456,6 +463,7 @@ fn borrar_inventario(estado: &EstadoNucleo) -> Result<(), ErrorNucleo> {
                  DELETE FROM SINCRONIZACIONES_DIR;
                  DELETE FROM LAPIDAS;
                  DELETE FROM CONFLICTOS;
+                 DELETE FROM MARCAS_SUDO;
                  DELETE FROM EQUIPOS WHERE es_este = 0;",
             )
             .context("vaciando el inventario")?;

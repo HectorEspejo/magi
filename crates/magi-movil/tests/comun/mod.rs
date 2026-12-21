@@ -21,8 +21,9 @@ use std::time::{Duration, Instant};
 
 use magi_movil::api::{
     AccionServicioMovil, EjecucionMovil, Equipo as EquipoApi, ErrorNucleo, EstadoLogs,
-    EstadoSincronizacion, HostFlota, Nucleo, Pantalla, PeticionDialogo, ResultadoServicioMovil,
-    Retrollamadas, Retrollamadas as RetrollamadasApi, Rutas as RutasApi, Sesion, TunelVivo,
+    EstadoSincronizacion, HostFlota, MarcaSudoMovil, Nucleo, Pantalla, PeticionDialogo,
+    ResultadoServicioMovil, Retrollamadas, Retrollamadas as RetrollamadasApi, Rutas as RutasApi,
+    Sesion, TunelVivo,
 };
 use magi_movil::estado::{con_almacen, EstadoNucleo};
 use magi_movil::retrollamadas::{
@@ -192,6 +193,7 @@ pub struct OyenteGuardado {
     logs: Mutex<Vec<EstadoLogs>>,
     ejecuciones: Mutex<Vec<EjecucionMovil>>,
     dialogos: Mutex<Vec<PeticionDialogo>>,
+    marcas: Mutex<Vec<MarcaSudoMovil>>,
 }
 
 impl OyenteGuardado {
@@ -225,6 +227,10 @@ impl OyenteGuardado {
 
     pub fn dialogos(&self) -> Vec<PeticionDialogo> {
         self.dialogos.lock().expect("oyente").clone()
+    }
+
+    pub fn marcas(&self) -> Vec<MarcaSudoMovil> {
+        self.marcas.lock().expect("oyente").clone()
     }
 }
 
@@ -265,6 +271,18 @@ impl OyenteNucleo for OyenteGuardado {
     fn ejecuciones(&self, lista: Vec<EjecucionMovil>) {
         *self.ejecuciones.lock().expect("oyente") = lista;
     }
+
+    fn marcas_cambiadas(&self, lista: Vec<MarcaSudoMovil>) {
+        *self.marcas.lock().expect("oyente") = lista;
+    }
+
+    fn titulo(&self, _sesion: u64, _titulo: String) {}
+
+    fn aviso(&self, _aviso: magi_movil::api::AvisoMovil) {}
+
+    fn copia_remota(&self, _copia: magi_movil::api::CopiaRemotaMovil) {}
+
+    fn estado_reconexion(&self, _estado: magi_movil::api::EstadoReconexionMovil) {}
 }
 
 // ---------------------------------------------------------------------------

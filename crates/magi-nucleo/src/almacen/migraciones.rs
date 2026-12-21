@@ -25,9 +25,9 @@ pub const MIGRACIONES: &[&str] = &[
 /// más la 7, que necesita Rust para rellenar uuid, versión y vector, la 8 de
 /// los escritorios remotos, la 9 de los servicios de la Fase 13, la 10 del
 /// terminal de la Fase 15, la 11 de las sesiones persistentes de la Fase 16,
-/// la 12 de los agentes de IA de la Fase 18 y la 13 de la clave y los modos de
-/// la Fase 18b).
-pub const VERSION_BD: i64 = MIGRACIONES.len() as i64 + 7;
+/// la 12 de los agentes de IA de la Fase 18, la 13 de la clave y los modos de
+/// la Fase 18b y la 14 de las marcas de sudo de la Fase 25).
+pub const VERSION_BD: i64 = MIGRACIONES.len() as i64 + 8;
 
 /// Rechaza una base de datos creada por una versión más nueva de MAGI: las
 /// migraciones solo van hacia delante y el fichero no se toca. Se llama antes
@@ -641,6 +641,26 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_modo_destinos_todos_unico
     ON MODO_DESTINOS(modo_id) WHERE todos <> 0;
 "#;
 
+/// Fase 25: marcas de sudo de los demás equipos. El equipo que puso la marca y
+/// el host caen en cascada. Única por (equipo, host, tipo). `tipo` se valida en
+/// código (`via_libre` o `retenida`), nunca con `CHECK`.
+const MIGRACION_14_MARCAS_SUDO: &str = r#"
+CREATE TABLE IF NOT EXISTS MARCAS_SUDO (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    equipo_id   INTEGER NOT NULL REFERENCES EQUIPOS(id) ON DELETE CASCADE,
+    host_id     INTEGER NOT NULL REFERENCES HOSTS(id) ON DELETE CASCADE,
+    tipo        TEXT    NOT NULL,
+    motivo      TEXT    NOT NULL DEFAULT '',
+    desde       INTEGER NOT NULL DEFAULT 0,
+    ptrace      INTEGER NOT NULL DEFAULT 0,
+    recibida_en INTEGER NOT NULL DEFAULT 0,
+    UNIQUE (equipo_id, host_id, tipo)
+);
+
+CREATE INDEX IF NOT EXISTS idx_marcas_sudo_host ON MARCAS_SUDO(host_id);
+CREATE INDEX IF NOT EXISTS idx_marcas_sudo_equipo ON MARCAS_SUDO(equipo_id);
+"#;
+
 /// Rellena la migración 7: crea la fila de este equipo y da uuid, versión y
 /// vector a todo lo que ya existía. En las identidades el uuid es UUIDv5 de la
 /// huella; en el resto, un v4 nuevo. Se ejecuta dentro de la transacción de
@@ -882,6 +902,17 @@ pub fn aplicar(
                 )?;
             }
             transaccion.pragma_update(None, "user_version", 13)?;
+        }
+        transaccion.commit()?;
+    }
+    if version < 14 {
+        let transaccion =
+            conexion.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let actual: i64 = transaccion.query_row("PRAGMA user_version", [], |fila| fila.get(0))?;
+        rechazar_si_es_mas_nueva(actual)?;
+        if actual < 14 {
+            transaccion.execute_batch(MIGRACION_14_MARCAS_SUDO)?;
+            transaccion.pragma_update(None, "user_version", 14)?;
         }
         transaccion.commit()?;
     }

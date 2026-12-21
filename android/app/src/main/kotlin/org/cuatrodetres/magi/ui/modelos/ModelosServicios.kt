@@ -397,6 +397,8 @@ data class ListadoServiciosVista(
     val sudoEnMemoria: Boolean = false,
     /** Instante de la lectura (epoch en segundos); null si no se ha leído. */
     val hora: Long? = null,
+    /** Marcas de sudo de otros equipos en este host (Fase 25). */
+    val marcasSudo: List<MarcaSudoVista> = emptyList(),
 ) {
     /** Secciones elegibles: un host sin systemd solo abre Contenedores. */
     val secciones: List<SeccionServiciosVista>

@@ -48,7 +48,9 @@ import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import org.cuatrodetres.magi.R
 import org.cuatrodetres.magi.plataforma.RecintoSeguro
+import org.cuatrodetres.magi.ui.componentes.BarraAviso
 import org.cuatrodetres.magi.ui.componentes.BotonCabina
+import org.cuatrodetres.magi.ui.componentes.TipoBarra
 import org.cuatrodetres.magi.ui.componentes.BotonGlifo
 import org.cuatrodetres.magi.ui.componentes.CabeceraMagi
 import org.cuatrodetres.magi.ui.componentes.CabeceraVolver
@@ -469,6 +471,16 @@ private fun ListaHost(
                 }
             },
         )
+        estado.marcasSudo.forEach { marca ->
+            val hora = org.cuatrodetres.magi.ui.modelos.horaDeEpoca(marca.desde)
+            BarraAviso(
+                texto = stringResource(
+                    R.string.marca_sudo_aviso_servicios,
+                    marca.resumen(hora),
+                ),
+                tipo = TipoBarra.AVISO,
+            )
+        }
         estado.listado?.let { listado ->
             if (listado.avisos.isNotEmpty()) {
                 Text(

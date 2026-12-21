@@ -50,6 +50,14 @@ import org.cuatrodetres.magi.ui.modelos.SesionVista
 import org.cuatrodetres.magi.ui.modelos.TeclaVista
 import org.cuatrodetres.magi.ui.modelos.TunelVista
 import org.cuatrodetres.magi.ui.modelos.VersionVista
+import org.cuatrodetres.magi.ui.modelos.BusquedaHistorialVista
+import org.cuatrodetres.magi.ui.modelos.CopiaHistorialVista
+import org.cuatrodetres.magi.ui.modelos.EnlaceVista
+import org.cuatrodetres.magi.ui.modelos.EventoRatonVista
+import org.cuatrodetres.magi.ui.modelos.EventoTerminalVista
+import org.cuatrodetres.magi.ui.modelos.HistorialAbiertoVista
+import org.cuatrodetres.magi.ui.modelos.MarcaSudoVista
+import org.cuatrodetres.magi.ui.modelos.SeleccionHistorialVista
 
 /**
  * Puerta de la interfaz al núcleo (informe §5.1).
@@ -95,6 +103,12 @@ interface FuenteNucleo {
 
     /** Tamaño de letra por defecto del terminal (8-24 sp), persistido. */
     val tamanoLetra: StateFlow<Int>
+
+    /** Marcas de sudo de otros equipos (Fase 25), lista completa. */
+    val marcasSudo: StateFlow<List<MarcaSudoVista>>
+
+    /** Título, aviso, copia remota y estado de reconexión del terminal. */
+    val eventosTerminal: Flow<EventoTerminalVista>
 
     // -----------------------------------------------------------------------
     // Arranque e inventario
@@ -161,6 +175,67 @@ interface FuenteNucleo {
 
     /** Si el remoto activó el pegado entre corchetes (modo 2004) en esa sesión. */
     fun pegadoEntreCorchetes(sesion: Long): Boolean
+
+    /** ¿Hace falta avisar antes de pegar (varias líneas sin modo 2004)? */
+    suspend fun necesitaAvisoPegado(sesion: Long, texto: String): Boolean
+
+    /** Envía foco (modo 1004) al remoto si lo pidió. */
+    suspend fun foco(sesion: Long, si: Boolean): ResultadoAccion
+
+    /** ¿El remoto pidió el ratón? */
+    suspend fun ratonActivo(sesion: Long): Boolean
+
+    /** Envía un evento de ratón al remoto. */
+    suspend fun raton(sesion: Long, evento: EventoRatonVista): ResultadoAccion
+
+    /** Renombra una pestaña (null quita el nombre propio). */
+    suspend fun renombrarSesion(sesion: Long, nombre: String?): ResultadoAccion
+
+    /** Mueve una pestaña a una posición (0 = primera). */
+    suspend fun moverSesion(sesion: Long, posicion: Int): ResultadoAccion
+
+    /** Despierta las reconexiones automáticas (red o app al frente). */
+    suspend fun reanudarReconexiones(): ResultadoAccion
+
+    /** Abre una captura de la pestaña en el modo historial. */
+    suspend fun historialAbrir(sesion: Long): ResultadoNucleoVista<HistorialAbiertoVista>
+
+    /** Busca en el historial abierto (texto o expresión regular). */
+    suspend fun historialBuscar(
+        texto: String,
+        regex: Boolean,
+        sentido: Boolean = true,
+    ): ResultadoNucleoVista<BusquedaHistorialVista>
+
+    /** Guarda la selección del historial (base 0). */
+    suspend fun historialSeleccionar(
+        desde: SeleccionHistorialVista,
+        hasta: SeleccionHistorialVista,
+    ): ResultadoAccion
+
+    /** Copia la selección; más de 1 MiB no se copia. */
+    suspend fun historialCopiar(): ResultadoNucleoVista<CopiaHistorialVista>
+
+    /** Guarda la captura en el descriptor de fichero que da Android. */
+    suspend fun historialGuardar(destino: Long): ResultadoNucleoVista<Long>
+
+    /** Enlaces http/https visibles en la captura de una pestaña. */
+    suspend fun enlacesVisibles(sesion: Long): ResultadoNucleoVista<List<EnlaceVista>>
+
+    /** Abre un túnel temporal a 127.0.0.1:<puerto> del host y devuelve el puerto local. */
+    suspend fun abrirTunelTemporal(sesion: Long, puerto: Int): ResultadoNucleoVista<Int>
+
+    /** Permite al host copiar al portapapeles (OSC 52). */
+    suspend fun permitirPortapapeles(hostUuid: String): ResultadoAccion
+
+    /** ¿Tiene el host permiso para copiar al portapapeles? */
+    suspend fun portapapelesPermitido(hostUuid: String): Boolean
+
+    /** Equipo de pruebas de CASPER-3 (uuid de host) o null. */
+    suspend fun equipoDePruebas(): String?
+
+    /** Fija o quita el equipo de pruebas de CASPER-3. */
+    suspend fun fijarEquipoDePruebas(hostUuid: String?): ResultadoAccion
 
     /** Redimensiona el PTY (el núcleo sanea y agrupa 50 ms). */
     suspend fun redimensionar(sesion: Long, columnas: Int, filas: Int): ResultadoAccion

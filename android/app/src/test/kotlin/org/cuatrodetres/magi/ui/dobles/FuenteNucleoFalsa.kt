@@ -45,6 +45,13 @@ import org.cuatrodetres.magi.ui.modelos.EstadoSincronizacionVista
 import org.cuatrodetres.magi.ui.modelos.FichaHostVista
 import org.cuatrodetres.magi.ui.modelos.InventarioVista
 import org.cuatrodetres.magi.ui.modelos.ModificadoresVista
+import org.cuatrodetres.magi.ui.modelos.MarcaSudoVista
+import org.cuatrodetres.magi.ui.modelos.HistorialAbiertoVista
+import org.cuatrodetres.magi.ui.modelos.BusquedaHistorialVista
+import org.cuatrodetres.magi.ui.modelos.CopiaHistorialVista
+import org.cuatrodetres.magi.ui.modelos.EnlaceVista
+import org.cuatrodetres.magi.ui.modelos.SeleccionHistorialVista
+import org.cuatrodetres.magi.ui.modelos.EventoRatonVista
 import org.cuatrodetres.magi.ui.modelos.PantallaVista
 import org.cuatrodetres.magi.ui.modelos.PeticionDialogoVista
 import org.cuatrodetres.magi.ui.modelos.PosicionVista
@@ -84,6 +91,9 @@ class FuenteNucleoFalsa : FuenteNucleo by FuenteNucleoVacia {
     private val _tamanoLetra = MutableStateFlow(ZOOM_POR_DEFECTO)
     override val tamanoLetra: StateFlow<Int> = _tamanoLetra.asStateFlow()
 
+    private val _marcas = MutableStateFlow<List<MarcaSudoVista>>(emptyList())
+    override val marcasSudo: StateFlow<List<MarcaSudoVista>> = _marcas.asStateFlow()
+
     // Datos que devuelven las llamadas.
     var inventarioRespuesta: InventarioVista = InventarioVista()
     var fichas: MutableMap<String, FichaHostVista> = mutableMapOf()
@@ -95,6 +105,22 @@ class FuenteNucleoFalsa : FuenteNucleo by FuenteNucleoVacia {
     var instalacionResultado: ResultadoInstalacionVista = ResultadoInstalacionVista.InstaladaAceptada
     var errorRespuesta: ResultadoAccion.Error? = null
     var pegadoEntreCorchetesActivo: Boolean = false
+    var historialRespuesta: HistorialAbiertoVista = HistorialAbiertoVista()
+    var busquedaRespuesta: BusquedaHistorialVista = BusquedaHistorialVista()
+    var copiaRespuesta: CopiaHistorialVista = CopiaHistorialVista()
+    var enlacesRespuesta: List<EnlaceVista> = emptyList()
+    var puertoTunelRespuesta: Int = 41873
+    var ratonActivoRespuesta: Boolean = false
+    val seleccionesHistorial: MutableList<Pair<SeleccionHistorialVista, SeleccionHistorialVista>> = mutableListOf()
+    val focos: MutableList<Pair<Long, Boolean>> = mutableListOf()
+    val ratones: MutableList<Pair<Long, EventoRatonVista>> = mutableListOf()
+    var renombres: MutableList<Pair<Long, String?>> = mutableListOf()
+    var movimientos: MutableList<Pair<Long, Int>> = mutableListOf()
+    var historialGuardadoFd: Long? = null
+    var portapapelesPermitidoRespuesta: Boolean = false
+    var permitidosPortapapeles: MutableList<String> = mutableListOf()
+    var reanudaciones: Int = 0
+    var tunelesTemporalesAbiertos: MutableList<Pair<Long, Int>> = mutableListOf()
 
     // Llamadas registradas.
     val llamadas: MutableList<String> = mutableListOf()
@@ -134,6 +160,10 @@ class FuenteNucleoFalsa : FuenteNucleo by FuenteNucleoVacia {
 
     fun emitirTamanoLetra(tamano: Int) {
         _tamanoLetra.value = tamano
+    }
+
+    fun emitirMarcas(lista: List<MarcaSudoVista>) {
+        _marcas.value = lista
     }
 
     private fun respuesta(): ResultadoAccion = errorRespuesta ?: ResultadoAccion.Ok
@@ -631,4 +661,85 @@ class FuenteNucleoFalsa : FuenteNucleo by FuenteNucleoVacia {
         llamadas.add("registroDetalle:" + id)
         return registroDetalleRespuesta
     }
+
+    // =======================================================================
+    // Fase 25 · terminal, marcas y CASPER-3
+    // =======================================================================
+
+    override suspend fun necesitaAvisoPegado(sesion: Long, texto: String): Boolean =
+        !pegadoEntreCorchetesActivo && (texto.contains('\n') || texto.contains('\r'))
+
+    override suspend fun foco(sesion: Long, si: Boolean): ResultadoAccion {
+        focos.add(sesion to si)
+        return respuesta()
+    }
+
+    override suspend fun ratonActivo(sesion: Long): Boolean = ratonActivoRespuesta
+
+    override suspend fun raton(sesion: Long, evento: EventoRatonVista): ResultadoAccion {
+        ratones.add(sesion to evento)
+        return respuesta()
+    }
+
+    override suspend fun renombrarSesion(sesion: Long, nombre: String?): ResultadoAccion {
+        renombres.add(sesion to nombre)
+        return respuesta()
+    }
+
+    override suspend fun moverSesion(sesion: Long, posicion: Int): ResultadoAccion {
+        movimientos.add(sesion to posicion)
+        return respuesta()
+    }
+
+    override suspend fun reanudarReconexiones(): ResultadoAccion {
+        reanudaciones++
+        return respuesta()
+    }
+
+    override suspend fun historialAbrir(sesion: Long): ResultadoNucleoVista<HistorialAbiertoVista> =
+        lectura(historialRespuesta)
+
+    override suspend fun historialBuscar(
+        texto: String,
+        regex: Boolean,
+        sentido: Boolean,
+    ): ResultadoNucleoVista<BusquedaHistorialVista> = lectura(busquedaRespuesta)
+
+    override suspend fun historialSeleccionar(
+        desde: SeleccionHistorialVista,
+        hasta: SeleccionHistorialVista,
+    ): ResultadoAccion {
+        seleccionesHistorial.add(desde to hasta)
+        return respuesta()
+    }
+
+    override suspend fun historialCopiar(): ResultadoNucleoVista<CopiaHistorialVista> =
+        lectura(copiaRespuesta)
+
+    override suspend fun historialGuardar(descriptor: Long): ResultadoNucleoVista<Long> {
+        historialGuardadoFd = descriptor
+        return lectura(1234L)
+    }
+
+    override suspend fun enlacesVisibles(sesion: Long): ResultadoNucleoVista<List<EnlaceVista>> =
+        lectura(enlacesRespuesta)
+
+    override suspend fun abrirTunelTemporal(
+        sesion: Long,
+        puerto: Int,
+    ): ResultadoNucleoVista<Int> {
+        tunelesTemporalesAbiertos.add(sesion to puerto)
+        return lectura(puertoTunelRespuesta)
+    }
+
+    override suspend fun permitirPortapapeles(hostUuid: String): ResultadoAccion {
+        permitidosPortapapeles.add(hostUuid)
+        portapapelesPermitidoRespuesta = true
+        return respuesta()
+    }
+
+    override suspend fun portapapelesPermitido(hostUuid: String): Boolean =
+        portapapelesPermitidoRespuesta
+
+    override suspend fun equipoDePruebas(): String? = null
 }

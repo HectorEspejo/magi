@@ -275,6 +275,8 @@ pub fn ejecutar_pasada(
     let opciones = OpcionesPasada {
         politica_borrados: PoliticaBorrados::Preguntar,
         trabajo_vivo: &trabajo_vivo,
+        marcas_sudo: &[],
+        conservar_marcas_propias: true,
     };
     match crate::sincronizacion::pasada(conexion, rutas, config, &claves, &opciones) {
         Ok(resultado) => {

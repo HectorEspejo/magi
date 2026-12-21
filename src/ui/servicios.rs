@@ -431,7 +431,7 @@ fn dibujar_lista(marco: &mut Frame, area: Rect, app: &App, disp: &mut Disposicio
         .unwrap_or(0);
     let aviso = app.servicios_aviso(host_id);
     let retenido = app.agentes.retencion(host_id).is_some();
-    let lineas_retencion = if retenido {
+    let mut lineas_retencion = if retenido {
         let texto = app
             .texto_sudo_retenido(host_id)
             .unwrap_or_else(|| "sudo retenido · L para ver y liberar".to_string());
@@ -451,6 +451,52 @@ fn dibujar_lista(marco: &mut Frame, area: Rect, app: &App, disp: &mut Disposicio
     } else {
         Vec::new()
     };
+    // Marcas de sudo de otros equipos (Fase 25): arriba de la lista, en ámbar
+    // y con texto (nunca solo color).
+    for marca in app
+        .marcas_sudo
+        .iter()
+        .filter(|marca| marca.host_id == host_id)
+    {
+        let hora = chrono::DateTime::from_timestamp(marca.desde_epoca, 0)
+            .map(|fecha| {
+                fecha
+                    .with_timezone(&chrono::Local)
+                    .format("%H:%M")
+                    .to_string()
+            })
+            .unwrap_or_else(|| "--:--".to_string());
+        let que = if marca.tipo == "via_libre" {
+            "vía libre"
+        } else {
+            "sudo retenido"
+        };
+        let mut texto = format!("{que} · {} · desde {hora}", marca.equipo);
+        if marca.tipo == "via_libre" && !marca.motivo.is_empty() {
+            texto.push_str(&format!(" ({})", marca.motivo));
+        }
+        if marca.ptrace {
+            texto.push_str(" · ptrace abierto");
+        }
+        texto.push_str(": el sudo no sale desde aquí");
+        let texto = if tema.ascii {
+            disposicion::texto_ascii(&texto)
+        } else {
+            texto
+        };
+        let simbolo = if tema.ascii { '!' } else { '⚠' };
+        let linea = Line::from(Span::styled(
+            format!(" {simbolo} {texto}"),
+            Style::default()
+                .fg(tema.paleta.acento)
+                .add_modifier(Modifier::BOLD),
+        ));
+        lineas_retencion.extend(crate::ui::dialogos::envolver(
+            &linea,
+            usize::from(area.width),
+            2,
+        ));
+    }
     let pie = 1 + usize::from(aviso.is_some()) + lineas_retencion.len();
     let alto_filas = usize::from(area.height)
         .saturating_sub(lineas.len() + pie)

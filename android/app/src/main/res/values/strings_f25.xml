@@ -1,0 +1,117 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- MAGI · app Android (Fase 25): Android, Seguridad y Terminal. -->
+<resources>
+    <string name="estado_sesion_reconectando">reconectando</string>
+
+    <!-- Marcas de sudo -->
+    <string name="marca_sudo_resumen">%1$s · %2$s · desde %3$s</string>
+    <string name="marca_sudo_ptrace">ptrace abierto</string>
+    <string name="marca_sudo_via_libre">vía libre</string>
+    <string name="marca_sudo_retenida">sudo retenido</string>
+    <string name="marca_sudo_aviso_servicios">%1$s. El sudo no sale desde aquí.</string>
+
+    <!-- Teclas y terminal -->
+    <string name="tecla_intro_mayus">⇧⏎</string>
+    <string name="tecla_intro_mayus_descripcion">Mayús e Intro: salto de línea</string>
+    <string name="terminal_menu_historial">⋯ Historial</string>
+    <string name="terminal_menu_dos_paneles">⋯ Dos paneles</string>
+    <string name="terminal_menu_un_panel">⋯ Un panel</string>
+    <string name="terminal_menu_pegar">Pegar</string>
+    <string name="terminal_menu_reconectar_ahora">Reconectar ahora</string>
+    <string name="terminal_menu_renombrar">Renombrar pestaña</string>
+    <string name="terminal_reconectando">reconectando… intento %1$d</string>
+    <string name="terminal_reconectada">── reconectada %1$s ──</string>
+    <string name="terminal_panel_enfocado">panel enfocado: %1$s</string>
+    <string name="terminal_dos_paneles_titulo">MAGI · dos paneles</string>
+    <string name="terminal_panel_vacio">Elige una pestaña para este panel.</string>
+    <string name="terminal_pegar_varias">Vas a pegar %1$d líneas: el shell las ejecutará una a una</string>
+    <string name="terminal_pegar_confirmar">Pegar</string>
+    <string name="terminal_pegar_cancelar">Cancelar</string>
+    <string name="terminal_titulo_pestana_renombrar">Renombrar pestaña</string>
+    <string name="terminal_titulo_pestana_campo">Nombre de la pestaña</string>
+    <string name="terminal_titulo_pestana_quitar">Quitar nombre propio</string>
+    <string name="terminal_mover_izquierda">Mover a la izquierda</string>
+    <string name="terminal_mover_derecha">Mover a la derecha</string>
+
+    <!-- Historial -->
+    <string name="historial_titulo">HISTORIAL · %1$s</string>
+    <string name="historial_buscar">Buscar</string>
+    <string name="historial_regex">.*</string>
+    <string name="historial_anterior">▲</string>
+    <string name="historial_siguiente">▼</string>
+    <string name="historial_cerrar_busqueda">✕</string>
+    <string name="historial_copiar">Copiar</string>
+    <string name="historial_guardar">Guardar…</string>
+    <string name="historial_vivo">Volver al vivo</string>
+    <string name="historial_salida_nueva">↓ salida nueva</string>
+    <string name="historial_alterna">este programa tiene su propio historial</string>
+    <string name="historial_contador">%1$d / %2$d</string>
+    <string name="historial_seleccion">%1$d líneas seleccionadas</string>
+    <string name="historial_sin_seleccion">Mantén pulsado para seleccionar</string>
+    <string name="historial_expresion_invalida">Expresión no válida: %1$s</string>
+    <string name="historial_demasiado">La selección pasa de 1 MiB: guárdala en un fichero</string>
+    <string name="historial_guardado">Historial guardado (%1$d bytes)</string>
+    <string name="historial_error_guardar">No se pudo guardar: %1$s</string>
+    <string name="historial_copiado">Texto copiado</string>
+    <string name="historial_vacio">Sin líneas en el historial.</string>
+
+    <!-- Enlaces -->
+    <string name="enlace_titulo">ENLACE</string>
+    <string name="enlace_apunta_local">Apunta a un puerto de %1$s, no de este móvil.</string>
+    <string name="enlace_abrir">Abrir</string>
+    <string name="enlace_abrir_tunel">Abrir con túnel temporal</string>
+    <string name="enlace_copiar">Copiar</string>
+    <string name="enlace_cancelar">Cancelar</string>
+    <string name="enlace_tunel_local">127.0.0.1:%1$d → %2$s:%3$d</string>
+    <string name="enlace_tunel_error">%1$s no deja abrir el puerto %2$d</string>
+    <string name="enlace_copiado">Enlace copiado</string>
+
+    <!-- Portapapeles del remoto (OSC 52) -->
+    <string name="portapapeles_quiere">%1$s quiere copiar al portapapeles · Permitir</string>
+    <string name="portapapeles_permitir">Permitir</string>
+    <string name="portapapeles_ahora_no">Ahora no</string>
+    <string name="portapapeles_copiado">%1$s copió %2$s al portapapeles</string>
+    <string name="portapapeles_grande">%1$s intentó copiar más de 1 MiB: se descartó</string>
+    <string name="portapapeles_permitido">Portapapeles permitido a %1$s en este equipo</string>
+
+    <!-- Avisos y notificaciones -->
+    <string name="avisos_canal">Avisos de sesiones</string>
+    <string name="avisos_canal_descripcion">Campana y avisos del remoto (OSC 9 y OSC 777) de las sesiones vivas</string>
+    <string name="avisos_titulo">%1$s · %2$s</string>
+    <string name="avisos_permiso_titulo">Permitir notificaciones</string>
+    <string name="avisos_permiso_porque">MAGI te avisa cuando una sesión termina o pide atención con la app en segundo plano. Las notificaciones solo llevan el host, la pestaña y el texto recortado, y son privadas en la pantalla de bloqueo.</string>
+    <string name="avisos_permiso_pedir">Permitir</string>
+    <string name="avisos_permiso_ahora_no">Ahora no</string>
+    <string name="avisos_ajustes">Avisos</string>
+    <string name="avisos_ajustes_detalle">activados, por host y permiso de notificaciones</string>
+    <string name="avisos_activados">Avisos activados</string>
+    <string name="avisos_por_host">AVISOS POR HOST</string>
+    <string name="avisos_permiso_estado">Permiso de notificaciones: %1$s</string>
+    <string name="avisos_permiso_concedido">concedido</string>
+    <string name="avisos_permiso_denegado">denegado</string>
+    <string name="avisos_permiso_abrir">ABRIR AJUSTES DE NOTIFICACIONES</string>
+    <string name="avisos_apagar_host">%1$s: avisos apagados</string>
+    <string name="avisos_encender_host">%1$s: avisos encendidos</string>
+    <string name="avisos_barra">%1$s · %2$s: %3$s</string>
+
+    <!-- Ajustes nuevos -->
+    <string name="ajustes_equipo_pruebas">Equipo de pruebas</string>
+    <string name="ajustes_equipo_pruebas_ayuda">Host SSH del inventario donde CASPER-3 ejecuta el tests_comando de destino. No viaja con la sincronización.</string>
+    <string name="ajustes_equipo_pruebas_ninguno">Ninguno (solo en el escritorio)</string>
+    <string name="ajustes_terminal_historial_lineas">Líneas de historial</string>
+    <string name="ajustes_terminal_historial_lineas_ayuda">Líneas que guarda cada pestaña (0-100 000; 0 = sin historial).</string>
+    <string name="ajustes_terminal_historial_mib">Tope de memoria del historial</string>
+    <string name="ajustes_terminal_historial_mib_ayuda">MiB por pestaña (8-512). Manda sobre las líneas.</string>
+    <string name="ajustes_terminal_nota">Los cambios se aplican a las pestañas nuevas.</string>
+    <string name="ajustes_deliberacion_equipo_nota">Con equipo de pruebas, CASPER-3 ejecuta por SSH en él el tests_comando del host de destino.</string>
+    <string name="ajustes_deliberacion_detalle_con_equipo">backup &lt; %1$s · salud &lt; %2$s · pruebas %3$s</string>
+
+    <!-- Pestañas -->
+    <string name="sesiones_renombrar_a">Renombrar %1$s</string>
+    <string name="sesiones_mover_izquierda_a">Mover %1$s a la izquierda</string>
+    <string name="sesiones_mover_derecha_a">Mover %1$s a la derecha</string>
+
+    <!-- Túneles temporales -->
+    <string name="tunel_temporal">temporal</string>
+    <string name="tunel_temporal_nombre">temporal · :%1$d → %2$s:%3$d</string>
+</resources>

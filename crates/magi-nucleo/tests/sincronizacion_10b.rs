@@ -203,6 +203,7 @@ impl Maqueta {
             trabajo_vivo,
             al_aplicar: None,
             copia_previa: None,
+            marcas_sudo: &[],
         };
         sincronizacion::pasada(
             self.conexion(),

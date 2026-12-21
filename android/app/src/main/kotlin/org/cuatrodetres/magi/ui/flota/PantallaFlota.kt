@@ -65,6 +65,7 @@ import org.cuatrodetres.magi.ui.modelos.FichaHostVista
 import org.cuatrodetres.magi.ui.modelos.HostFlotaVista
 import org.cuatrodetres.magi.ui.modelos.PasoAsistente
 import org.cuatrodetres.magi.ui.modelos.TunelVista
+import org.cuatrodetres.magi.ui.modelos.horaDeEpoca
 import org.cuatrodetres.magi.ui.modelos.textoSegundaLineaFlota
 import org.cuatrodetres.magi.ui.tema.Paleta
 
@@ -393,6 +394,13 @@ private fun FilaFlota(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f, fill = false),
                 )
+                if (host.marcasSudo.isNotEmpty()) {
+                    Text(
+                        text = "⚠",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = Paleta.AMBAR,
+                    )
+                }
                 if (host.numFallos > 0) {
                     Text(
                         text = "⚠" + host.numFallos,
@@ -413,6 +421,15 @@ private fun FilaFlota(
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
+            host.marcasSudo.forEach { marca ->
+                Text(
+                    text = "⚠ " + marca.resumen(horaDeEpoca(marca.desde)),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = Paleta.AMBAR,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
         }
         if (host.esSondeable) {
             BotonGlifo(

@@ -4245,6 +4245,23 @@ async fn aprobar(
     };
 
     // 3. La contraseña de sudo, si hace falta: llega aquí, se usa y se suelta.
+    // Con una marca de otro equipo en el host, la contraseña no sale (Fase 25).
+    if usa_sudo || instantanea.sudo == NecesidadSudo::ConClave {
+        if let Some(marca) = super::marcas_sudo::bloqueo(estado, host.id).await {
+            let estado_bloqueado = estado.lock().await;
+            super::marcas_sudo::anotar_respetada(
+                &estado_bloqueado,
+                host.id,
+                &marca.host_nombre,
+                &marca,
+            );
+            return Some(resolucion(
+                EstadoPeticion::Pendiente,
+                Some(CodigoError::NecesitaSudo),
+                Some(super::marcas_sudo::texto_bloqueo(&marca)),
+            ));
+        }
+    }
     let clave_dada = match instantanea.sudo {
         NecesidadSudo::ConClave => match sudo {
             Some(secreto) if !secreto.como_str().is_empty() => Some(secreto),

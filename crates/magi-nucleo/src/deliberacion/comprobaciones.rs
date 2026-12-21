@@ -232,7 +232,7 @@ async fn comprobar(
                 Ok(Ok((aprueba, detalle))) => (aprueba, detalle),
                 Ok(Err(no_disponible)) => (
                     false,
-                    crate::snippets::salida::sanear_linea(&no_disponible.motivo, 60),
+                    crate::snippets::salida::sanear_linea(&no_disponible.motivo, 200),
                 ),
                 Err(_) => (false, "plazo vencido".to_string()),
             };

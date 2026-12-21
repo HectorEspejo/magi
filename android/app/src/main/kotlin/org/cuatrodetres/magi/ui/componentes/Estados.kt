@@ -38,12 +38,14 @@ fun colorEstadoHost(estado: EstadoHostVista): Color = when (estado) {
 fun textoEstadoSesion(estado: EstadoSesionVista): String = when (estado) {
     EstadoSesionVista.ABRIENDO -> stringResource(R.string.estado_sesion_abriendo)
     EstadoSesionVista.ABIERTA -> stringResource(R.string.estado_sesion_abierta)
+    EstadoSesionVista.RECONECTANDO -> stringResource(R.string.estado_sesion_reconectando)
     EstadoSesionVista.CAIDA -> stringResource(R.string.estado_sesion_caida)
 }
 
 fun colorEstadoSesion(estado: EstadoSesionVista): Color = when (estado) {
     EstadoSesionVista.ABRIENDO -> Paleta.AMBAR
     EstadoSesionVista.ABIERTA -> Paleta.VERDE
+    EstadoSesionVista.RECONECTANDO -> Paleta.AMBAR
     EstadoSesionVista.CAIDA -> Paleta.ROJO
 }
 

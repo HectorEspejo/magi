@@ -13,6 +13,7 @@ pub mod escritorios;
 pub mod escritura_varios;
 pub mod historial;
 mod limpiezas;
+pub mod marcas_sudo;
 pub mod puerta;
 pub mod puerta_acciones;
 pub mod puerta_escritura;
@@ -228,6 +229,17 @@ pub struct EstadoServidor {
     /// Shell de acceso no soportado (csh o tcsh) recordado por host una hora o
     /// hasta que cambien sus datos de conexión (Fase 18c).
     pub shell_no_soportado: HashMap<i64, (conexiones::HuellaConexion, std::time::Instant, String)>,
+    /// Última lista de `MarcasSudo` difundida (Fase 25).
+    pub marcas_sudo_ultima: Option<Vec<crate::protocolo::InfoMarcaSudo>>,
+    /// Firma de las marcas propias la última vez que se miró (Fase 25).
+    pub marcas_propias_ultima:
+        Option<Vec<magi_nucleo::sincronizacion::formato::MarcaSudoDocumento>>,
+    /// Cambio de marcas pendiente de pasar a la sincronización (agrupado 10 s).
+    pub marcas_sync_desde: Option<std::time::Instant>,
+    /// Hay una pasada de sincronización de marcas en curso.
+    pub marcas_sync_en_curso: bool,
+    /// Aviso de `formato_nuevo` por la primera marca ya dado.
+    pub aviso_formato_nuevo_dado: bool,
 }
 
 impl EstadoServidor {
@@ -497,6 +509,11 @@ pub async fn arrancar_con(
         modos_agentes: puerta::InstantaneaModos::default(),
         libres_agentes: puerta_libre::Libres::default(),
         shell_no_soportado: HashMap::new(),
+        marcas_sudo_ultima: Some(Vec::new()),
+        marcas_propias_ultima: None,
+        marcas_sync_desde: None,
+        marcas_sync_en_curso: false,
+        aviso_formato_nuevo_dado: false,
     }));
 
     // La puerta para agentes (Fase 18): su socket propio, después del de
@@ -545,6 +562,9 @@ pub async fn arrancar_con(
     // La vía libre (Fase 18b): la recuperación de los ficheros de estado, los
     // temporizadores, la conciliación y la difusión de `LibreAgentes`.
     tokio::spawn(puerta_libre::revisar(estado.clone()));
+    // Marcas de sudo (Fase 25): difusión a las ventanas y pasada de
+    // sincronización sin ventanas cuando cambian las propias.
+    tokio::spawn(marcas_sudo::revisar(estado.clone()));
     if termux.is_some() {
         tokio::spawn(android::reconciliar(estado.clone()));
         // Los avisos de Android de las peticiones de agente (Fase 18).
@@ -1256,6 +1276,14 @@ fn enviar_bienvenida(estado_bloqueado: &mut EstadoServidor, cliente_id: u32) {
     difusion::enviar(
         cliente,
         MensajeServidor::RetencionesSudo { lista: retenciones },
+    );
+    // Las marcas de sudo de otros equipos (v14): lista completa, antes de los
+    // conectados, como las retenciones.
+    difusion::enviar(
+        cliente,
+        MensajeServidor::MarcasSudo {
+            lista: marcas_sudo::listar_info(estado_bloqueado),
+        },
     );
     // Las conexiones de la puerta (v12) van siempre detrás de la Bienvenida
     // (y de las vías libres), aunque no haya ninguna, en este mismo bloqueo:

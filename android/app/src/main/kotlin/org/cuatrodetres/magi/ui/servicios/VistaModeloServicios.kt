@@ -18,6 +18,7 @@ import org.cuatrodetres.magi.ui.modelos.DetalleServiciosVista
 import org.cuatrodetres.magi.ui.modelos.FiltroLogsVista
 import org.cuatrodetres.magi.ui.modelos.InfoAccionVista
 import org.cuatrodetres.magi.ui.modelos.ListadoServiciosVista
+import org.cuatrodetres.magi.ui.modelos.MarcaSudoVista
 import org.cuatrodetres.magi.ui.modelos.MotorNombreVista
 import org.cuatrodetres.magi.ui.modelos.ObjetivoVista
 import org.cuatrodetres.magi.ui.modelos.PestanaDetalleVista
@@ -69,6 +70,8 @@ data class EstadoServiciosUi(
     val hostUuid: String? = null,
     val hostNombre: String = "",
     val listado: ListadoServiciosVista? = null,
+    /** Marcas de sudo de otros equipos en el host abierto. */
+    val marcasSudo: List<MarcaSudoVista> = emptyList(),
     val detalle: DetalleServiciosVista? = null,
     /** Objetivo cuyo detalle se está viendo (null = la lista del host). */
     val objetivo: ObjetivoVista? = null,
@@ -185,6 +188,17 @@ class VistaModeloServicios(
 
     init {
         alcance.launch {
+            fuente.marcasSudo.collect { marcas ->
+                _estado.update { actual ->
+                    actual.copy(
+                        marcasSudo = actual.hostUuid?.let { uuid ->
+                            marcas.filter { it.hostUuid == uuid }
+                        } ?: emptyList(),
+                    )
+                }
+            }
+        }
+        alcance.launch {
             fuente.accionesServicio.collect { acciones ->
                 _estado.update { it.copy(acciones = acciones) }
             }
@@ -261,6 +275,7 @@ class VistaModeloServicios(
                 filtro = "",
                 aviso = null,
                 consumo = emptyMap(),
+                marcasSudo = fuente.marcasSudo.value.filter { it.hostUuid == hostUuid },
             )
         }
         cargarListado(manual = true)
@@ -341,6 +356,7 @@ class VistaModeloServicios(
                             val seccion = if (actual.listado == null) leido.valor.seccionInicial else actual.seccion
                             actual.copy(
                                 listado = leido.valor,
+                                marcasSudo = leido.valor.marcasSudo,
                                 cargando = false,
                                 refrescando = false,
                                 aviso = null,

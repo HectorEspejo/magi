@@ -71,12 +71,20 @@ diálogos.
 |---|---|---|
 | MELCHIOR-1 · salud | El último sondeo es NOMINAL y tiene menos de 5 min, o lo es uno nuevo | CARGA (con los culpables), ALCANZABLE, CAÍDA o sin datos a tiempo |
 | BALTHASAR-2 · backup | El fichero más reciente de la ruta que casa con el patrón tiene menos de 24 h | Más viejo, directorio vacío, sin acceso SFTP o plazo vencido |
-| CASPER-3 · tests | `sh -c <comando>` **en local** termina con 0 | Otro código (con la última línea de stderr) o plazo vencido (el proceso se mata) |
+| CASPER-3 · tests | `sh -c <comando>` **en local** (o por SSH en el equipo de pruebas del móvil) termina con 0 | Otro código (con la salida recortada) o plazo vencido (el proceso se mata) |
 
 Qué comprueba cada host se elige en su ficha, bloque «Verificaciones previas»:
 salud, backup (ruta remota y patrón, p. ej. `*.sql.gz`) y tests (comando
 local, p. ej. `gh run list … | grep -qx success`). El SFTP de BALTHASAR-2 no
 dialoga ni levanta los túneles automáticos del host.
+
+En el móvil (app 0.3.0), CASPER-3 ejecuta el comando del host de destino por
+SSH en el **equipo de pruebas** elegido en Ajustes → Deliberación (un host SSH
+del inventario o ninguno; no viaja). Sin equipo dice «solo en el escritorio
+(elige un equipo de pruebas en Ajustes)»; si no responde, «equipo de pruebas
+inalcanzable», y si vence el plazo, «plazo vencido». DELIBERACIONES y el
+Registro del móvil anotan el equipo y la salida recortada. En el escritorio,
+CASPER-3 sigue ejecutando en local.
 
 El diálogo enseña una tabla host × comprobación (`✓` aprueba, `✕` rechaza,
 `—` no activa, `◐` comprobando) con el dato de cada veredicto, la barra de

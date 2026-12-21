@@ -1088,6 +1088,69 @@ impl Libres {
         u32::try_from(vias + self.cierres.len() + self.recuperados.len()).unwrap_or(u32::MAX)
     }
 
+    /// Las marcas de sudo que este equipo publica en su fichero de
+    /// sincronización (Fase 25): una `via_libre` por host con vía viva
+    /// (abierta, suspendida o cerrándose) y una `retenida` por host con la
+    /// contraseña retenida y sin vía. El motivo nunca lleva rutas ni salidas.
+    #[must_use]
+    pub fn marcas_sudo_propias(&self) -> Vec<MarcaSudoPropia> {
+        let mut por_host: BTreeMap<i64, MarcaSudoPropia> = BTreeMap::new();
+        let ptrace_de = |host_id: i64| self.ptrace_abierto(host_id);
+        for via in self.vias.values() {
+            for host in via.hosts.values() {
+                let agente = host
+                    .agentes
+                    .iter()
+                    .next()
+                    .cloned()
+                    .unwrap_or_else(|| "agente".to_string());
+                por_host.entry(host.host_id).or_insert(MarcaSudoPropia {
+                    host_id: host.host_id,
+                    tipo: "via_libre".to_string(),
+                    motivo: format!("{agente} · libre"),
+                    desde: via.desde_epoca,
+                    ptrace: host.ptrace_abierto || ptrace_de(host.host_id),
+                });
+            }
+        }
+        for cierre in self.cierres.values() {
+            for host in cierre.via.hosts.values() {
+                let agente = host
+                    .agentes
+                    .iter()
+                    .next()
+                    .cloned()
+                    .unwrap_or_else(|| "agente".to_string());
+                por_host.entry(host.host_id).or_insert(MarcaSudoPropia {
+                    host_id: host.host_id,
+                    tipo: "via_libre".to_string(),
+                    motivo: format!("{agente} · libre"),
+                    desde: cierre.via.desde_epoca,
+                    ptrace: host.ptrace_abierto || ptrace_de(host.host_id),
+                });
+            }
+        }
+        for host_id in self.sueltas.keys() {
+            if por_host.contains_key(host_id) || self.hay_via(*host_id) {
+                continue;
+            }
+            let Some((motivo, desde, ptrace)) = self.retencion_corta(*host_id) else {
+                continue;
+            };
+            por_host.insert(
+                *host_id,
+                MarcaSudoPropia {
+                    host_id: *host_id,
+                    tipo: "retenida".to_string(),
+                    motivo,
+                    desde,
+                    ptrace: ptrace || ptrace_de(*host_id),
+                },
+            );
+        }
+        por_host.into_values().collect()
+    }
+
     /// La lista completa de `LibreAgentes`: un `InfoLibreHost` por host con vía
     /// libre (abierta, suspendida o cerrándose), por nombre de host.
     #[must_use]
@@ -3076,6 +3139,19 @@ pub(super) async fn preparar_sudo(
     destino: &DestinoLibre,
     peticion: PeticionSudo,
 ) -> Result<PaseSudo, SinPase> {
+    if let Some(marca) = super::marcas_sudo::bloqueo(estado, libre.host_id).await {
+        let estado_bloqueado = estado.lock().await;
+        super::marcas_sudo::anotar_respetada(
+            &estado_bloqueado,
+            libre.host_id,
+            &marca.host_nombre,
+            &marca,
+        );
+        return Err(SinPase::Error(ErrorPuerta::nuevo(
+            CodigoError::SinPermiso,
+            super::marcas_sudo::texto_bloqueo(&marca),
+        )));
+    }
     let PeticionSudo {
         necesidad,
         clave_nueva,
@@ -3419,6 +3495,18 @@ pub(super) async fn lectura_con_bloqueo(
         .libres_agentes
         .bloqueo_de_lectura(host_id);
     Ok(bloqueo.map(|bloqueo| (bloqueo, turno)))
+}
+
+/// Una marca de sudo del propio equipo, antes de resolver el uuid del host
+/// (Fase 25).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MarcaSudoPropia {
+    pub host_id: i64,
+    /// `via_libre` o `retenida`.
+    pub tipo: String,
+    pub motivo: String,
+    pub desde: i64,
+    pub ptrace: bool,
 }
 
 /// Lo que se compara antes de mandar la contraseña de sudo a un host por un
@@ -4044,6 +4132,20 @@ pub(super) async fn comprobar_fuera_de_via(
     visto: Option<ArranqueVisto>,
     espera: Duration,
 ) -> Result<Option<GuardaSudo>, SinPase> {
+    if let Some(marca) = super::marcas_sudo::bloqueo(estado, destino.host.id).await {
+        let estado_bloqueado = estado.lock().await;
+        super::marcas_sudo::anotar_respetada(
+            &estado_bloqueado,
+            destino.host.id,
+            &marca.host_nombre,
+            &marca,
+        );
+        return Err(SinPase::Error(ErrorPuerta::nuevo(
+            CodigoError::SinPermiso,
+            super::marcas_sudo::texto_bloqueo(&marca),
+        )));
+    }
+
     let host_id = destino.host.id;
     let cerrojo = {
         let mut estado_bloqueado = estado.lock().await;

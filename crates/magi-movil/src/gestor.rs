@@ -10,25 +10,32 @@ use magi_nucleo::almacen::{hosts as hosts_bd, movil as movil_bd};
 use magi_nucleo::conexion::cliente::abrir_canal;
 use magi_nucleo::conexion::reenvios::{Contadores, Reenvio};
 use magi_nucleo::conexion::salto::construir_cadena;
-use magi_nucleo::conexion::terminal::Pantalla;
 use magi_nucleo::modelo::{Host, TipoTunel};
 use magi_nucleo::registro::{self, ResultadoRegistro};
+use magi_nucleo::terminal::emulador::{OrigenAviso as OrigenAvisoNucleo, SALIDA_SINCRONIZADA_MAX};
+use magi_nucleo::terminal::emulador::{MAX_COLUMNAS, MAX_FILAS};
+use magi_nucleo::terminal::historial::lineas_de_historial;
 use magi_nucleo::terminal::teclas::{self, ModoTerminal};
 use magi_nucleo::terminal::tramos::GeneradorTramos;
+use magi_nucleo::terminal::PantallaEmulada;
+use magi_nucleo::terminal::{enlaces, historial, pegado, raton};
 use magi_nucleo::tuneles::escucha::{
-    abrir_escucha_movil, escucha_movil, partir_escucha, validar_puerto_movil,
+    abrir_escucha_movil, escucha_movil, partir_escucha, validar_puerto_movil, EscuchaMovil,
 };
 use magi_nucleo::tuneles::local::{servir_local, servir_socks};
 use russh::ChannelMsg;
 use tokio::sync::{mpsc, watch};
 
 use crate::api::{
-    Color, ErrorNucleo, EstadoSesion, EstadoTunel, FilaPantalla, Modificadores,
-    Pantalla as PantallaDto, Posicion, ResultadoInstalacionClave, Tecla, Tramo, TunelVivo,
+    AvisoMovil, Color, CopiaRemotaMovil, EnlaceMovil, ErrorNucleo, EstadoReconexion,
+    EstadoReconexionMovil, EstadoSesion, EstadoTunel, EventoRaton, FilaPantalla, Modificadores,
+    OrigenAviso, Pantalla as PantallaDto, Posicion, ResultadoInstalacionClave, Tecla, Tramo,
+    TunelVivo,
 };
 use crate::conexiones::{self, Politica, UsoConexion};
 use crate::estado::{
-    con_almacen, ComandoSesion, EstadoNucleo, EstadoTunelVivo, SesionViva, TunelActivo,
+    con_almacen, ComandoSesion, CopiaPendiente, EstadoNucleo, EstadoTunelVivo, HistorialActivo,
+    SesionViva, TunelActivo,
 };
 
 /// Plazo de las operaciones con el host (pedir reenvíos, abrir canales).
@@ -172,7 +179,7 @@ async fn abrir_sesion_interna(
         (comando_inicial, None)
     };
     let id = estado.siguiente_id();
-    let pantalla = nueva_pantalla(24, 80);
+    let pantalla = nueva_pantalla(24, 80, estado);
     let sesion = nueva_sesion(
         id,
         host_uuid,
@@ -182,6 +189,7 @@ async fn abrir_sesion_interna(
         Some("resolviendo".to_string()),
         comando_inicial,
         aviso_al_conectar,
+        siguiente_orden(estado),
     );
     estado
         .sesiones
@@ -198,11 +206,34 @@ async fn abrir_sesion_interna(
     Ok(id)
 }
 
-/// Parser de la sesión con 1000 líneas de historial (checklist de la Fase 11).
-fn nueva_pantalla(filas: u16, columnas: u16) -> Pantalla {
-    std::sync::Arc::new(std::sync::Mutex::new(vt100::Parser::new(
-        filas, columnas, 1000,
-    )))
+/// Parser de la sesión con el historial configurado en Ajustes de terminal
+/// (Fase 25: 10 000 líneas y tope de memoria del escritorio). El emulador
+/// responde a las consultas del remoto (DA1, DA2, XTVERSION…).
+fn nueva_pantalla(
+    filas: u16,
+    columnas: u16,
+    estado: &EstadoNucleo,
+) -> Arc<std::sync::Mutex<PantallaEmulada>> {
+    let ajustes = crate::ajustes::actuales(estado);
+    let lineas = lineas_de_historial(
+        ajustes.terminal_historial_lineas as usize,
+        ajustes.terminal_historial_mib,
+        columnas.max(2),
+    );
+    let mut pantalla = PantallaEmulada::nueva(filas.max(1), columnas.max(2), lineas, true);
+    pantalla
+        .emulador_mut()
+        .fijar_version(env!("CARGO_PKG_VERSION"));
+    Arc::new(std::sync::Mutex::new(pantalla))
+}
+
+fn tope_historial_de(estado: &EstadoNucleo, columnas: u16) -> usize {
+    let ajustes = crate::ajustes::actuales(estado);
+    lineas_de_historial(
+        ajustes.terminal_historial_lineas as usize,
+        ajustes.terminal_historial_mib,
+        columnas.max(2),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -210,11 +241,12 @@ fn nueva_sesion(
     id: u64,
     host_uuid: &str,
     host_nombre: &str,
-    pantalla: Pantalla,
+    pantalla: Arc<std::sync::Mutex<PantallaEmulada>>,
     estado_inicial: EstadoSesion,
     detalle: Option<String>,
     comando_inicial: Option<String>,
     aviso_al_conectar: Option<String>,
+    orden: u64,
 ) -> Arc<SesionViva> {
     let (comandos, receptor) = mpsc::unbounded_channel();
     Arc::new(SesionViva {
@@ -227,9 +259,30 @@ fn nueva_sesion(
         receptor: std::sync::Mutex::new(Some(receptor)),
         pantalla,
         abierta_en: Some(chrono::Utc::now().timestamp()),
+        titulo_remoto: std::sync::Mutex::new(None),
+        titulo_personalizado: std::sync::Mutex::new(None),
+        orden: std::sync::Mutex::new(orden),
+        reconexion: Arc::new(tokio::sync::Notify::new()),
+        intento_reconexion: std::sync::atomic::AtomicU32::new(0),
+        reconexion_activa: std::sync::atomic::AtomicBool::new(false),
         comando_inicial,
         aviso_al_conectar,
     })
+}
+
+fn siguiente_orden(estado: &EstadoNucleo) -> u64 {
+    estado
+        .sesiones
+        .lock()
+        .ok()
+        .map(|sesiones| {
+            sesiones
+                .values()
+                .filter_map(|sesion| sesion.orden.lock().ok().map(|orden| *orden))
+                .max()
+                .map_or(1, |maximo| maximo.saturating_add(1))
+        })
+        .unwrap_or(1)
 }
 
 async fn abrir_y_servir(estado: Arc<EstadoNucleo>, sesion: Arc<SesionViva>) {
@@ -246,15 +299,21 @@ async fn abrir_y_servir(estado: Arc<EstadoNucleo>, sesion: Arc<SesionViva>) {
     if let Some(receptor) = receptor.as_mut() {
         while let Ok(comando) = receptor.try_recv() {
             match comando {
-                ComandoSesion::Datos(bytes) => bytes_tempranos.extend_from_slice(&bytes),
+                ComandoSesion::Datos(bytes) => {
+                    let hueco = 64 * 1024usize.saturating_sub(bytes_tempranos.len());
+                    if hueco > 0 {
+                        bytes_tempranos.extend_from_slice(&bytes[..bytes.len().min(hueco)]);
+                    }
+                }
                 ComandoSesion::Redimensionar(columnas, filas) => {
-                    tamano_pedido = Some((columnas.max(2), filas.max(1)));
+                    tamano_pedido =
+                        Some((columnas.clamp(2, MAX_COLUMNAS), filas.clamp(1, MAX_FILAS)));
                 }
                 ComandoSesion::Cerrar => {
                     fallar_sesion(&estado, &sesion, "cerrada antes de abrir").await;
                     return;
                 }
-                ComandoSesion::Desplazar(_) => {}
+                ComandoSesion::Desplazar(_) | ComandoSesion::Foco(_) => {}
             }
         }
     }
@@ -282,24 +341,15 @@ async fn abrir_y_servir(estado: Arc<EstadoNucleo>, sesion: Arc<SesionViva>) {
     // del shell.
     if let Some(aviso) = sesion.aviso_al_conectar.clone() {
         if let Ok(mut pantalla) = sesion.pantalla.lock() {
-            pantalla.process(format!("\r\n[aviso] {aviso}\r\n").as_bytes());
+            pantalla.procesar(format!("\r\n[aviso] {aviso}\r\n").as_bytes());
         }
     }
-    let mut canal = match tokio::time::timeout(
-        Duration::from_secs(10),
-        abrir_canal(&uso.handle, columnas, filas),
-    )
-    .await
-    {
-        Err(_) => {
-            fallar_sesion(&estado, &sesion, "se agotó el plazo abriendo el PTY (10 s)").await;
+    let canal = match abrir_canal_sesion(&estado, &sesion, &uso).await {
+        Ok(canal) => canal,
+        Err(motivo) => {
+            fallar_sesion(&estado, &sesion, &motivo).await;
             return;
         }
-        Ok(Err(error)) => {
-            fallar_sesion(&estado, &sesion, &error.to_string()).await;
-            return;
-        }
-        Ok(Ok(canal)) => canal,
     };
     if !bytes_tempranos.is_empty() {
         let _ = canal.data_bytes(bytes_tempranos).await;
@@ -329,7 +379,29 @@ async fn abrir_y_servir(estado: Arc<EstadoNucleo>, sesion: Arc<SesionViva>) {
     estado.limpiar_error(&host_uuid);
     estado.emitir_sesiones();
     actualizar_automaticos(&estado, &host_uuid);
-    bucle_sesion(estado, sesion, &mut canal, rx_comandos, uso).await;
+    bucle_con_reconexion(estado, sesion, canal, rx_comandos, uso).await;
+}
+
+/// Abre el canal PTY con el tamaño actual de la pantalla (plazo 10 s).
+async fn abrir_canal_sesion(
+    _estado: &EstadoNucleo,
+    sesion: &SesionViva,
+    uso: &UsoConexion,
+) -> Result<russh::Channel<russh::client::Msg>, String> {
+    let (columnas, filas) = match sesion.pantalla.lock() {
+        Ok(pantalla) => pantalla.screen().size(),
+        Err(_) => (80, 24),
+    };
+    match tokio::time::timeout(
+        Duration::from_secs(10),
+        abrir_canal(&uso.handle, columnas, filas),
+    )
+    .await
+    {
+        Err(_) => Err("se agotó el plazo abriendo el PTY (10 s)".to_string()),
+        Ok(Err(error)) => Err(error.to_string()),
+        Ok(Ok(canal)) => Ok(canal),
+    }
 }
 
 async fn fallar_sesion(estado: &Arc<EstadoNucleo>, sesion: &SesionViva, motivo: &str) {
@@ -350,13 +422,287 @@ async fn fallar_sesion(estado: &Arc<EstadoNucleo>, sesion: &SesionViva, motivo: 
     estado.emitir_sesiones();
 }
 
-async fn bucle_sesion(
+/// Fin de un bucle de canal abierto.
+enum FinCanal {
+    Cerrar,
+    Eof,
+    Perdida(String),
+}
+
+/// Bucle de vida de una sesión: sirve el canal y, si la red cae y el host lo
+/// permite, reconecta sola conservando el historial (Fase 25).
+async fn bucle_con_reconexion(
     estado: Arc<EstadoNucleo>,
     sesion: Arc<SesionViva>,
-    canal: &mut russh::Channel<russh::client::Msg>,
+    mut canal: russh::Channel<russh::client::Msg>,
     mut comandos: mpsc::UnboundedReceiver<ComandoSesion>,
-    _uso: UsoConexion,
+    mut uso: UsoConexion,
 ) {
+    loop {
+        match servir_canal(&estado, &sesion, &mut canal, &mut comandos).await {
+            FinCanal::Cerrar => {
+                let _ = canal.eof().await;
+                let _ = canal.close().await;
+                cerrar_sesion_definitiva(&estado, &sesion).await;
+                return;
+            }
+            FinCanal::Eof => {
+                cerrar_sesion_definitiva(&estado, &sesion).await;
+                return;
+            }
+            FinCanal::Perdida(motivo) => {
+                let handle_cerrado = uso.handle.is_closed();
+                drop(uso);
+                if handle_cerrado {
+                    estado.conexiones.forzar_cierre(&sesion.host_uuid);
+                }
+                // Si el host no tiene reconexión automática, se queda caída y
+                // se ofrece «Reconectar».
+                if !host_reconectar(&estado, &sesion.host_uuid) {
+                    sesion.fijar_estado(EstadoSesion::Caida, Some(motivo));
+                    estado.emitir_sesiones();
+                    actualizar_automaticos(&estado, &sesion.host_uuid);
+                    return;
+                }
+                match reconectar_con_esperas(&estado, &sesion, &mut comandos, false).await {
+                    Ok((nuevo_uso, nuevo_canal)) => {
+                        uso = nuevo_uso;
+                        canal = nuevo_canal;
+                    }
+                    Err(FinReconexion::Cerrar) => {
+                        cerrar_sesion_definitiva(&estado, &sesion).await;
+                        return;
+                    }
+                    Err(FinReconexion::Fatal(motivo)) => {
+                        cerrar_por_reconexion(&estado, &sesion, &motivo).await;
+                        return;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Cierra una pestaña que no puede volver (credenciales rechazadas o host
+/// borrado), sin reintentos.
+async fn cerrar_por_reconexion(estado: &Arc<EstadoNucleo>, sesion: &SesionViva, motivo: &str) {
+    if let Ok(mut sesiones) = estado.sesiones.lock() {
+        sesiones.remove(&sesion.id);
+    }
+    let _ = estado.escritor.con_almacen({
+        let host_uuid = sesion.host_uuid.clone();
+        let motivo = motivo.to_string();
+        move |almacen| {
+            let conexion = almacen.conexion();
+            let host_id: Option<i64> = conexion
+                .query_row(
+                    "SELECT id FROM HOSTS WHERE uuid = ?1",
+                    [&host_uuid],
+                    |fila| fila.get(0),
+                )
+                .ok();
+            if let Some(host_id) = host_id {
+                let _ = registro::anotar(
+                    conexion,
+                    registro::SESION_CERRADA,
+                    Some(host_id),
+                    None,
+                    &format!("la pestaña se cerró al reconectar: {motivo}"),
+                    ResultadoRegistro::Error,
+                );
+            }
+        }
+    });
+    estado
+        .retrollamadas
+        .oyente
+        .estado_reconexion(EstadoReconexionMovil {
+            sesion: sesion.id,
+            estado: EstadoReconexion::Cerrada,
+            intento: sesion.intento_reconexion(),
+            detalle: Some(motivo.to_string()),
+        });
+    estado.emitir_sesiones();
+    actualizar_automaticos(estado, &sesion.host_uuid);
+    cerrar_tuneles_temporales_de_sesion(estado, sesion.id).await;
+}
+
+fn host_reconectar(estado: &EstadoNucleo, host_uuid: &str) -> bool {
+    let uuid = host_uuid.to_string();
+    con_almacen(estado, move |almacen| {
+        movil_bd::host_por_uuid(almacen.conexion(), &uuid)
+            .ok()
+            .flatten()
+            .map(|host| host.reconectar)
+            .unwrap_or(false)
+    })
+    .unwrap_or(false)
+}
+
+enum FinReconexion {
+    Cerrar,
+    Fatal(String),
+}
+
+/// Esperas crecientes de la reconexión automática: 1, 2, 5, 10 y 30 s.
+const ESPERAS_RECONEXION: [u64; 5] = [1, 2, 5, 10, 30];
+
+/// Reintenta conectar con esperas crecientes, despertando antes si vuelve la
+/// red, la app pasa al frente o se pulsa «Reconectar ahora». Conserva el
+/// historial y añade la línea «── reconectada HH:MM ──» sin mandarla al
+/// remoto. `manual` salta la espera inicial y puede dialogar.
+async fn reconectar_con_esperas(
+    estado: &Arc<EstadoNucleo>,
+    sesion: &Arc<SesionViva>,
+    comandos: &mut mpsc::UnboundedReceiver<ComandoSesion>,
+    manual: bool,
+) -> Result<(UsoConexion, russh::Channel<russh::client::Msg>), FinReconexion> {
+    sesion
+        .reconexion_activa
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let mut intento = 0u32;
+    let mut huella_pedida = false;
+    loop {
+        // Cierre pedido por la persona mientras se espera o se reintenta.
+        while let Ok(comando) = comandos.try_recv() {
+            if matches!(comando, ComandoSesion::Cerrar) {
+                sesion
+                    .reconexion_activa
+                    .store(false, std::sync::atomic::Ordering::Relaxed);
+                return Err(FinReconexion::Cerrar);
+            }
+        }
+        if intento > 0 || !manual {
+            let espera = if manual {
+                0
+            } else {
+                ESPERAS_RECONEXION[usize::try_from(intento).unwrap_or(0).min(4)]
+            };
+            if espera > 0 {
+                let dormir = tokio::time::sleep(Duration::from_secs(espera));
+                tokio::pin!(dormir);
+                tokio::select! {
+                    _ = &mut dormir => {}
+                    _ = sesion.reconexion.notified() => {}
+                    comando = comandos.recv() => {
+                        if matches!(comando, Some(ComandoSesion::Cerrar) | None) {
+                            sesion.reconexion_activa.store(false, std::sync::atomic::Ordering::Relaxed);
+                            return Err(FinReconexion::Cerrar);
+                        }
+                    }
+                }
+            }
+        }
+        intento = intento.saturating_add(1);
+        sesion.fijar_intento_reconexion(intento);
+        sesion.fijar_estado(
+            EstadoSesion::Reconectando,
+            Some(format!("reconectando… intento {intento}")),
+        );
+        estado
+            .retrollamadas
+            .oyente
+            .estado_reconexion(EstadoReconexionMovil {
+                sesion: sesion.id,
+                estado: EstadoReconexion::Reconectando,
+                intento,
+                detalle: Some(format!("reconectando… intento {intento}")),
+            });
+        estado.emitir_sesiones();
+
+        let politica = if manual || huella_pedida {
+            Politica::Interactiva
+        } else {
+            Politica::Automatica
+        };
+        let resultado = conexiones::conexion_para_host(estado, &sesion.host_uuid, politica).await;
+        match resultado {
+            Ok(uso) => match abrir_canal_sesion(estado, sesion, &uso).await {
+                Ok(canal) => {
+                    sesion
+                        .reconexion_activa
+                        .store(false, std::sync::atomic::Ordering::Relaxed);
+                    sesion.fijar_intento_reconexion(0);
+                    sesion.fijar_estado(EstadoSesion::Abierta, None);
+                    // La línea de reconexión es local: nunca llega al remoto.
+                    let hora = chrono::Local::now().format("%H:%M");
+                    if let Ok(mut pantalla) = sesion.pantalla.lock() {
+                        pantalla.procesar(format!("\r\n── reconectada {hora} ──\r\n").as_bytes());
+                    }
+                    estado.limpiar_error(&sesion.host_uuid);
+                    estado.emitir_sesiones();
+                    estado
+                        .retrollamadas
+                        .oyente
+                        .estado_reconexion(EstadoReconexionMovil {
+                            sesion: sesion.id,
+                            estado: EstadoReconexion::Conectada,
+                            intento,
+                            detalle: None,
+                        });
+                    return Ok((uso, canal));
+                }
+                Err(motivo) => {
+                    drop(uso);
+                    if !manual && !huella_pedida {
+                        // Sigue con la espera creciente.
+                        let _ = motivo;
+                    } else {
+                        sesion
+                            .reconexion_activa
+                            .store(false, std::sync::atomic::Ordering::Relaxed);
+                        return Err(FinReconexion::Fatal(motivo));
+                    }
+                }
+            },
+            Err(ErrorNucleo::HuellaSinAceptar) if !manual && !huella_pedida => {
+                // Una huella cambiada nunca se acepta sola: se para el reintento
+                // automático y se abre el diálogo de huella de siempre.
+                huella_pedida = true;
+                sesion.fijar_estado(
+                    EstadoSesion::Reconectando,
+                    Some("huella cambiada: esperando confirmación".to_string()),
+                );
+                estado.emitir_sesiones();
+                continue;
+            }
+            Err(ErrorNucleo::NoEncontrado { .. }) => {
+                sesion
+                    .reconexion_activa
+                    .store(false, std::sync::atomic::Ordering::Relaxed);
+                return Err(FinReconexion::Fatal(
+                    "el host ya no está en el inventario".to_string(),
+                ));
+            }
+            Err(ErrorNucleo::SinCredenciales) => {
+                sesion
+                    .reconexion_activa
+                    .store(false, std::sync::atomic::Ordering::Relaxed);
+                return Err(FinReconexion::Fatal(
+                    "credenciales rechazadas: no se puede reconectar".to_string(),
+                ));
+            }
+            Err(error) if manual || huella_pedida => {
+                sesion
+                    .reconexion_activa
+                    .store(false, std::sync::atomic::Ordering::Relaxed);
+                return Err(FinReconexion::Fatal(error.to_string()));
+            }
+            Err(_) => {
+                // Error de red: se reintenta con la siguiente espera.
+            }
+        }
+        // Si la persona pulsó «Reconectar ahora» o llegó un aviso de red, no
+        // se espera la espera completa en la siguiente vuelta.
+    }
+}
+
+async fn servir_canal(
+    estado: &Arc<EstadoNucleo>,
+    sesion: &Arc<SesionViva>,
+    canal: &mut russh::Channel<russh::client::Msg>,
+    comandos: &mut mpsc::UnboundedReceiver<ComandoSesion>,
+) -> FinCanal {
     let mut generador = GeneradorTramos::nuevo(sesion.id);
     let mut intervalo = tokio::time::interval(Duration::from_millis(33));
     let mut sucio = true;
@@ -366,46 +712,78 @@ async fn bucle_sesion(
     // abrirse o cerrarse el teclado y el remoto recibe el último.
     let mut redimension_pendiente: Option<(u16, u16)> = None;
     let mut ultimo_redimension = std::time::Instant::now();
+    let mut sincronizada_desde: Option<std::time::Instant> = None;
     loop {
         tokio::select! {
             comando = comandos.recv() => match comando {
                 Some(ComandoSesion::Datos(bytes)) => {
                     if canal.data_bytes(bytes).await.is_err() {
-                        sesion.fijar_estado(EstadoSesion::Caida, Some("la conexión se ha perdido".to_string()));
-                        estado.emitir_sesiones();
-                        marcar_tuneles_caidos(
-                            &estado,
-                            &sesion.host_uuid,
-                            "la conexión se ha perdido",
-                        );
-                        actualizar_automaticos(&estado, &sesion.host_uuid);
-                        return;
+                        return FinCanal::Perdida("la conexión se ha perdido".to_string());
                     }
                 }
                 Some(ComandoSesion::Redimensionar(columnas, filas)) => {
-                    redimension_pendiente = Some((columnas.max(2), filas.max(1)));
+                    redimension_pendiente = Some((
+                        columnas.clamp(2, MAX_COLUMNAS),
+                        filas.clamp(1, MAX_FILAS),
+                    ));
                 }
                 Some(ComandoSesion::Desplazar(filas)) => {
                     if let Ok(mut pantalla) = sesion.pantalla.lock() {
                         let actual = pantalla.screen().scrollback() as i32;
                         let nuevo = (actual + filas).max(0) as usize;
-                        pantalla.screen_mut().set_scrollback(nuevo);
+                        pantalla.desplazar_historial(nuevo);
                     }
                     completa = true;
                     sucio = true;
                 }
+                Some(ComandoSesion::Foco(si)) => {
+                    let foco = sesion
+                        .pantalla
+                        .lock()
+                        .map(|pantalla| pantalla.emulador().modos().foco)
+                        .unwrap_or(false);
+                    if foco {
+                        let bytes: &[u8] = if si { b"\x1b[I" } else { b"\x1b[O" };
+                        if canal.data_bytes(bytes.to_vec()).await.is_err() {
+                            return FinCanal::Perdida("la conexión se ha perdido".to_string());
+                        }
+                    }
+                }
                 Some(ComandoSesion::Cerrar) | None => {
-                    let _ = canal.eof().await;
-                    let _ = canal.close().await;
-                    cerrar_sesion_definitiva(&estado, &sesion).await;
-                    return;
+                    return FinCanal::Cerrar;
                 }
             },
             mensaje = canal.wait() => match mensaje {
                 Some(ChannelMsg::Data { data }) | Some(ChannelMsg::ExtendedData { data, .. }) => {
+                    let mut respuestas = Vec::new();
+                    let mut titulo = None;
+                    let mut aviso = None;
+                    let mut portapapeles = None;
+                    let mut portapapeles_descartado = false;
+                    let mut pedido = false;
                     if let Ok(mut pantalla) = sesion.pantalla.lock() {
-                        pantalla.process(&data);
+                        respuestas = pantalla.procesar(&data);
+                        titulo = pantalla.emulador_mut().tomar_titulo();
+                        aviso = pantalla.emulador_mut().tomar_aviso();
+                        portapapeles = pantalla.emulador_mut().tomar_portapapeles();
+                        portapapeles_descartado =
+                            pantalla.emulador_mut().tomar_portapapeles_descartado();
+                        pedido = pantalla.emulador_mut().tomar_portapapeles_pedido();
                     }
+                    if !respuestas.is_empty()
+                        && canal.data_bytes(respuestas).await.is_err()
+                    {
+                        return FinCanal::Perdida("la conexión se ha perdido".to_string());
+                    }
+                    procesar_eventos_pantalla(
+                        estado,
+                        sesion,
+                        titulo,
+                        aviso,
+                        portapapeles,
+                        portapapeles_descartado,
+                        pedido,
+                    );
                     sucio = true;
                 }
                 Some(ChannelMsg::Eof) => {
@@ -413,16 +791,9 @@ async fn bucle_sesion(
                 }
                 Some(ChannelMsg::Close) | None => {
                     if vio_eof {
-                        cerrar_sesion_definitiva(&estado, &sesion).await;
-                    } else {
-                        sesion.fijar_estado(
-                            EstadoSesion::Caida,
-                            Some("la conexión se ha perdido; pulsa Reconectar".to_string()),
-                        );
-                        estado.emitir_sesiones();
-                        actualizar_automaticos(&estado, &sesion.host_uuid);
+                        return FinCanal::Eof;
                     }
-                    return;
+                    return FinCanal::Perdida("la conexión se ha perdido".to_string());
                 }
                 _ => {}
             },
@@ -430,10 +801,20 @@ async fn bucle_sesion(
                 if let Some((columnas, filas)) = redimension_pendiente {
                     if ultimo_redimension.elapsed() >= Duration::from_millis(50) {
                         let _ = canal
-                            .window_change(u32::from(columnas), u32::from(filas), 0, 0)
+                            .window_change(
+                                u32::from(columnas.min(MAX_COLUMNAS)),
+                                u32::from(filas.min(MAX_FILAS)),
+                                0,
+                                0,
+                            )
                             .await;
                         if let Ok(mut pantalla) = sesion.pantalla.lock() {
-                            pantalla.screen_mut().set_size(filas, columnas);
+                            let tope = tope_historial_de(estado, columnas);
+                            pantalla.redimensionar(
+                                filas.min(MAX_FILAS),
+                                columnas.min(MAX_COLUMNAS),
+                                tope,
+                            );
                         }
                         redimension_pendiente = None;
                         ultimo_redimension = std::time::Instant::now();
@@ -441,9 +822,25 @@ async fn bucle_sesion(
                         sucio = true;
                     }
                 }
+                // Modo 2026 (salida sincronizada): no se pinta un bloque a
+                // medias; como mucho se espera SALIDA_SINCRONIZADA_MAX.
+                let sincronizada = sesion
+                    .pantalla
+                    .lock()
+                    .map(|pantalla| pantalla.emulador().modos().salida_sincronizada)
+                    .unwrap_or(false);
+                if sincronizada {
+                    let desde = *sincronizada_desde.get_or_insert_with(std::time::Instant::now);
+                    if desde.elapsed() < SALIDA_SINCRONIZADA_MAX {
+                        continue;
+                    }
+                } else {
+                    sincronizada_desde = None;
+                }
                 if sucio {
                     let pantalla = sesion.pantalla.lock().ok().and_then(|pantalla| {
-                        generador.actualizar(&pantalla, completa)
+                        let ahora = std::time::Instant::now();
+                        generador.actualizar_screen(pantalla.screen(), completa, ahora)
                     });
                     if let Some(pantalla) = pantalla {
                         estado.retrollamadas.oyente.pantalla(mapear_pantalla(&pantalla));
@@ -454,6 +851,133 @@ async fn bucle_sesion(
             }
         }
     }
+}
+
+fn procesar_eventos_pantalla(
+    estado: &Arc<EstadoNucleo>,
+    sesion: &Arc<SesionViva>,
+    titulo: Option<String>,
+    aviso: Option<magi_nucleo::terminal::emulador::Aviso>,
+    portapapeles: Option<String>,
+    portapapeles_descartado: bool,
+    pedido_lectura: bool,
+) {
+    if let Some(titulo) = titulo {
+        if let Ok(mut actual) = sesion.titulo_remoto.lock() {
+            *actual = Some(titulo.clone());
+        }
+        estado.retrollamadas.oyente.titulo(sesion.id, titulo);
+        estado.emitir_sesiones();
+    }
+    if let Some(aviso) = aviso {
+        let origen = match aviso.origen {
+            OrigenAvisoNucleo::Campana => OrigenAviso::Campana,
+            OrigenAvisoNucleo::Osc9 => OrigenAviso::Osc9,
+            OrigenAvisoNucleo::Osc777 => OrigenAviso::Osc777,
+        };
+        estado.retrollamadas.oyente.aviso(AvisoMovil {
+            sesion: sesion.id,
+            host_uuid: sesion.host_uuid.clone(),
+            host_nombre: sesion.host_nombre.clone(),
+            texto: aviso.texto,
+            origen,
+            hora: aviso.hora,
+        });
+    }
+    // El remoto nunca lee el portapapeles: una lectura no se contesta.
+    let _ = pedido_lectura;
+    if let Some(texto) = portapapeles {
+        entregar_copia_remota(estado, sesion, texto);
+    }
+    if portapapeles_descartado {
+        estado.retrollamadas.oyente.copia_remota(CopiaRemotaMovil {
+            sesion: sesion.id,
+            host_uuid: sesion.host_uuid.clone(),
+            host_nombre: sesion.host_nombre.clone(),
+            texto: String::new(),
+            bytes: 0,
+            permitida: false,
+            demasiado: true,
+        });
+    }
+}
+
+/// Entrega o deja pendiente una copia del remoto (OSC 52) según el permiso
+/// del host (columna propia del equipo `HOSTS.portapapeles_remoto`).
+fn entregar_copia_remota(estado: &Arc<EstadoNucleo>, sesion: &SesionViva, texto: String) {
+    let bytes = texto.len() as u64;
+    let host_uuid = sesion.host_uuid.clone();
+    let permitido = con_almacen(estado, move |almacen| {
+        movil_bd::host_por_uuid(almacen.conexion(), &host_uuid)
+            .ok()
+            .flatten()
+            .map(|host| host.portapapeles_remoto)
+            .unwrap_or(false)
+    })
+    .unwrap_or(false);
+    if permitido {
+        estado.retrollamadas.oyente.copia_remota(CopiaRemotaMovil {
+            sesion: sesion.id,
+            host_uuid: sesion.host_uuid.clone(),
+            host_nombre: sesion.host_nombre.clone(),
+            texto,
+            bytes,
+            permitida: true,
+            demasiado: false,
+        });
+        return;
+    }
+    if let Ok(mut pendientes) = estado.copias_pendientes.lock() {
+        // Caducan a los 60 s y se acotan en número y bytes: lo pendiente vive
+        // en memoria sin permiso y el remoto no puede llenarla.
+        pendientes.retain(|_, pendiente| pendiente.instante.elapsed() <= Duration::from_secs(60));
+        if pendientes.len() >= 16 {
+            let viejo = pendientes
+                .iter()
+                .min_by_key(|(_, pendiente)| pendiente.instante)
+                .map(|(host, _)| host.clone());
+            if let Some(viejo) = viejo {
+                pendientes.remove(&viejo);
+            }
+        }
+        let mut bytes_totales: usize = pendientes
+            .values()
+            .map(|pendiente| pendiente.texto.len())
+            .sum();
+        while bytes_totales.saturating_add(texto.len()) > 4 * 1024 * 1024 && !pendientes.is_empty()
+        {
+            let viejo = pendientes
+                .iter()
+                .min_by_key(|(_, pendiente)| pendiente.instante)
+                .map(|(host, _)| host.clone());
+            let Some(viejo) = viejo else {
+                break;
+            };
+            if let Some(quitado) = pendientes.remove(&viejo) {
+                bytes_totales = bytes_totales.saturating_sub(quitado.texto.len());
+            }
+        }
+        if texto.len() <= 4 * 1024 * 1024 {
+            pendientes.insert(
+                sesion.host_uuid.clone(),
+                CopiaPendiente {
+                    texto: texto.clone(),
+                    sesion: sesion.id,
+                    host_nombre: sesion.host_nombre.clone(),
+                    instante: std::time::Instant::now(),
+                },
+            );
+        }
+    }
+    estado.retrollamadas.oyente.copia_remota(CopiaRemotaMovil {
+        sesion: sesion.id,
+        host_uuid: sesion.host_uuid.clone(),
+        host_nombre: sesion.host_nombre.clone(),
+        texto,
+        bytes,
+        permitida: false,
+        demasiado: false,
+    });
 }
 
 async fn cerrar_sesion_definitiva(estado: &Arc<EstadoNucleo>, sesion: &SesionViva) {
@@ -485,6 +1009,7 @@ async fn cerrar_sesion_definitiva(estado: &Arc<EstadoNucleo>, sesion: &SesionViv
     });
     estado.emitir_sesiones();
     actualizar_automaticos(estado, &sesion.host_uuid);
+    cerrar_tuneles_temporales_de_sesion(estado, sesion.id).await;
 }
 
 fn mapear_pantalla(pantalla: &magi_nucleo::terminal::tramos::PantallaTramos) -> PantallaDto {
@@ -532,7 +1057,7 @@ fn mapear_color(color: magi_nucleo::terminal::tramos::Color) -> Color {
     }
 }
 
-fn sesion_de(estado: &EstadoNucleo, id: u64) -> Result<Arc<SesionViva>, ErrorNucleo> {
+pub(crate) fn sesion_de(estado: &EstadoNucleo, id: u64) -> Result<Arc<SesionViva>, ErrorNucleo> {
     estado
         .sesiones
         .lock()
@@ -549,7 +1074,8 @@ pub fn escribir(estado: &EstadoNucleo, id: u64, bytes: Vec<u8>) -> Result<(), Er
     Ok(())
 }
 
-/// Codifica una tecla según el modo del terminal y la escribe.
+/// Codifica una tecla según el modo del terminal (kitty, modifyOtherKeys,
+/// cursor de aplicación) y la escribe.
 pub fn tecla(
     estado: &EstadoNucleo,
     id: u64,
@@ -560,7 +1086,7 @@ pub fn tecla(
     let modo = sesion
         .pantalla
         .lock()
-        .map(|pantalla| ModoTerminal::desde_parser(&pantalla))
+        .map(|pantalla| ModoTerminal::desde_emulador(&pantalla))
         .unwrap_or_default();
     let tecla = mapear_tecla(tecla)?;
     let modificadores = teclas::Modificadores {
@@ -605,17 +1131,35 @@ fn mapear_tecla(tecla: Tecla) -> Result<teclas::Tecla, ErrorNucleo> {
     })
 }
 
-/// Pega texto (pegado entre corchetes si el remoto lo activó).
+/// Pega texto saneado (pegado entre corchetes si el remoto lo activó).
 pub fn pegar(estado: &EstadoNucleo, id: u64, texto: String) -> Result<(), ErrorNucleo> {
     let sesion = sesion_de(estado, id)?;
     let modo = sesion
         .pantalla
         .lock()
-        .map(|pantalla| ModoTerminal::desde_parser(&pantalla))
+        .map(|pantalla| ModoTerminal::desde_emulador(&pantalla))
         .unwrap_or_default();
-    let bytes = teclas::pegar(&texto, modo);
-    sesion.ordenar(ComandoSesion::Datos(bytes));
+    let saneado = pegado::sanear(&texto);
+    if let Some(bytes) = pegado::pegar(&saneado, modo.pegado_corchetes) {
+        sesion.ordenar(ComandoSesion::Datos(bytes));
+    }
     Ok(())
+}
+
+/// ¿Hace falta avisar antes de pegar (varias líneas sin pegado entre
+/// corchetes)?
+pub fn necesita_aviso_pegado(
+    estado: &EstadoNucleo,
+    id: u64,
+    texto: &str,
+) -> Result<bool, ErrorNucleo> {
+    let sesion = sesion_de(estado, id)?;
+    let modo = sesion
+        .pantalla
+        .lock()
+        .map(|pantalla| ModoTerminal::desde_emulador(&pantalla))
+        .unwrap_or_default();
+    Ok(!modo.pegado_corchetes && pegado::varias_lineas(&pegado::sanear(texto)))
 }
 
 pub fn pegado_entre_corchetes(estado: &EstadoNucleo, id: u64) -> Result<bool, ErrorNucleo> {
@@ -629,14 +1173,67 @@ pub fn redimensionar(
     filas: u32,
 ) -> Result<(), ErrorNucleo> {
     sesion_de(estado, id)?.ordenar(ComandoSesion::Redimensionar(
-        columnas.min(u32::from(u16::MAX)) as u16,
-        filas.min(u32::from(u16::MAX)) as u16,
+        columnas.clamp(2u32, u32::from(MAX_COLUMNAS)) as u16,
+        filas.clamp(1u32, u32::from(MAX_FILAS)) as u16,
     ));
     Ok(())
 }
 
 pub fn desplazar(estado: &EstadoNucleo, id: u64, filas: i32) -> Result<(), ErrorNucleo> {
     sesion_de(estado, id)?.ordenar(ComandoSesion::Desplazar(filas));
+    Ok(())
+}
+
+pub fn foco(estado: &EstadoNucleo, id: u64, si: bool) -> Result<(), ErrorNucleo> {
+    sesion_de(estado, id)?.ordenar(ComandoSesion::Foco(si));
+    Ok(())
+}
+
+pub fn raton_activo(estado: &EstadoNucleo, id: u64) -> Result<bool, ErrorNucleo> {
+    let sesion = sesion_de(estado, id)?;
+    let activo = sesion
+        .pantalla
+        .lock()
+        .map(|pantalla| raton::ModoRaton::desde_pantalla(pantalla.screen()).pedido())
+        .unwrap_or(false);
+    Ok(activo)
+}
+
+pub fn raton(estado: &EstadoNucleo, id: u64, evento: EventoRaton) -> Result<(), ErrorNucleo> {
+    let sesion = sesion_de(estado, id)?;
+    let (modo, bytes) = {
+        let pantalla = sesion.pantalla.lock().map_err(|_| ErrorNucleo::General {
+            detalle: "la pantalla de la sesión no está disponible".to_string(),
+        })?;
+        let modo = raton::ModoRaton::desde_pantalla(pantalla.screen());
+        let evento = raton::Evento {
+            accion: match evento.accion {
+                crate::api::AccionRaton::Pulsar => raton::Accion::Pulsar,
+                crate::api::AccionRaton::Soltar => raton::Accion::Soltar,
+                crate::api::AccionRaton::Arrastrar => raton::Accion::Arrastrar,
+                crate::api::AccionRaton::RuedaArriba => raton::Accion::RuedaArriba,
+                crate::api::AccionRaton::RuedaAbajo => raton::Accion::RuedaAbajo,
+            },
+            boton: match evento.boton {
+                crate::api::BotonRaton::Izquierda => raton::Boton::Izquierda,
+                crate::api::BotonRaton::Media => raton::Boton::Media,
+                crate::api::BotonRaton::Derecha => raton::Boton::Derecha,
+                crate::api::BotonRaton::Ninguno => raton::Boton::Ninguno,
+            },
+            columna: evento.columna.saturating_add(1).min(u32::from(u16::MAX)) as u16,
+            fila: evento.fila.saturating_add(1).min(u32::from(u16::MAX)) as u16,
+            modificadores: teclas::Modificadores {
+                mayusculas: evento.modificadores.mayus,
+                alt: evento.modificadores.alt,
+                ctrl: evento.modificadores.ctrl,
+            },
+        };
+        (modo, raton::codificar(&evento, modo))
+    };
+    let _ = modo;
+    if let Some(bytes) = bytes {
+        sesion.ordenar(ComandoSesion::Datos(bytes));
+    }
     Ok(())
 }
 
@@ -665,8 +1262,12 @@ pub fn texto_seleccion(
 
 pub fn cerrar_sesion(estado: &EstadoNucleo, id: u64) -> Result<(), ErrorNucleo> {
     let sesion = sesion_de(estado, id)?;
-    if sesion.estado() == EstadoSesion::Caida {
-        // Una sesión caída ya no tiene tarea que atienda el cierre.
+    if matches!(
+        sesion.estado(),
+        EstadoSesion::Caida | EstadoSesion::Reconectando
+    ) {
+        // Una sesión caída o reconectando no tiene tarea que atienda el cierre
+        // en el canal; se quita ya del mapa.
         if let Ok(mut sesiones) = estado.sesiones.lock() {
             sesiones.remove(&id);
         }
@@ -677,54 +1278,576 @@ pub fn cerrar_sesion(estado: &EstadoNucleo, id: u64) -> Result<(), ErrorNucleo> 
     Ok(())
 }
 
-/// Reconecta una sesión caída con el mismo nombre.
+/// Renombra una pestaña (o quita el nombre propio con None). El nombre dura lo
+/// que la pestaña y gana al título del remoto.
+pub fn renombrar_sesion(
+    estado: &EstadoNucleo,
+    id: u64,
+    nombre: Option<String>,
+) -> Result<(), ErrorNucleo> {
+    let sesion = sesion_de(estado, id)?;
+    let limpio = nombre
+        .map(|nombre| {
+            nombre
+                .chars()
+                .filter(|caracter| !caracter.is_control())
+                .collect::<String>()
+                .trim()
+                .chars()
+                .take(80)
+                .collect::<String>()
+        })
+        .filter(|nombre| !nombre.is_empty());
+    if let Ok(mut actual) = sesion.titulo_personalizado.lock() {
+        *actual = limpio;
+    }
+    estado.emitir_sesiones();
+    Ok(())
+}
+
+/// Mueve una pestaña a la posición indicada (0 = primera).
+pub fn mover_sesion(estado: &EstadoNucleo, id: u64, posicion: u32) -> Result<(), ErrorNucleo> {
+    let sesion = sesion_de(estado, id)?;
+    let mut ids: Vec<(u64, u64)> = estado
+        .sesiones
+        .lock()
+        .ok()
+        .map(|sesiones| {
+            sesiones
+                .values()
+                .map(|sesion| {
+                    let orden = sesion
+                        .orden
+                        .lock()
+                        .ok()
+                        .map(|orden| *orden)
+                        .unwrap_or(sesion.id);
+                    (orden, sesion.id)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    ids.sort();
+    ids.retain(|(_, sesion_id)| *sesion_id != id);
+    let posicion = (posicion as usize).min(ids.len());
+    ids.insert(posicion, (0, id));
+    for (indice, (_, sesion_id)) in ids.into_iter().enumerate() {
+        if let Some(sesion) = estado
+            .sesiones
+            .lock()
+            .ok()
+            .and_then(|sesiones| sesiones.get(&sesion_id).cloned())
+        {
+            if let Ok(mut orden) = sesion.orden.lock() {
+                *orden = indice as u64 + 1;
+            }
+        }
+    }
+    let _ = sesion;
+    estado.emitir_sesiones();
+    Ok(())
+}
+
+/// Reconecta una sesión caída con el mismo nombre, conservando su historial.
 pub async fn reconectar(estado: &Arc<EstadoNucleo>, id: u64) -> Result<(), ErrorNucleo> {
     let sesion = sesion_de(estado, id)?;
-    if sesion.estado() != EstadoSesion::Caida {
+    let actual = sesion.estado();
+    if actual == EstadoSesion::Reconectando {
+        sesion.despertar_reconexion();
+        return Ok(());
+    }
+    if actual != EstadoSesion::Caida {
         return Err(ErrorNucleo::EstadoInvalido {
             detalle: "solo se reconecta una sesión caída".to_string(),
         });
     }
-    // D277: hay una sola conexión por host para todo. No se fuerza su cierre al
-    // reconectar: si sigue viva (o en gracia) se reutiliza, y si el host la
-    // cerró, el vigilante ya la retiró. Cerrarla aquí tiraría las sesiones y
-    // los túneles de otros que comparten la conexión (aviso de revisión
-    // adversarial de la F14).
-    if let Ok(mut sesiones) = estado.sesiones.lock() {
-        sesiones.remove(&id);
+    // Nuevo canal de comandos para la tarea que vuelve a abrir.
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    if let Ok(mut comandos) = sesion.comandos.lock() {
+        *comandos = tx;
     }
-    // Al reconectar se vuelve a resolver el snippet al conectar del host (una
-    // sesión normal no guarda comando); las ordenadas reescriben el suyo.
-    let (comando_inicial, aviso_al_conectar) = match sesion.comando_inicial.clone() {
-        Some(comando) => (Some(comando), None),
-        None => match resolver_snippet_al_conectar(estado, &sesion.host_uuid) {
-            AlConectar::Comando(comando) => (Some(comando), None),
-            AlConectar::Invalido(nombre_snippet) => {
-                (None, Some(aviso_al_conectar(&nombre_snippet)))
-            }
-            AlConectar::Nada => (None, None),
-        },
-    };
-    let pantalla = nueva_pantalla(24, 80);
-    let nueva = nueva_sesion(
-        id,
-        &sesion.host_uuid,
-        &sesion.host_nombre,
-        pantalla,
-        EstadoSesion::Abriendo,
-        Some("resolviendo".to_string()),
-        comando_inicial,
-        aviso_al_conectar,
+    sesion.fijar_estado(
+        EstadoSesion::Reconectando,
+        Some("reconectando…".to_string()),
     );
-    if let Ok(mut sesiones) = estado.sesiones.lock() {
-        sesiones.insert(id, nueva.clone());
-    }
     estado.emitir_sesiones();
     let estado_tarea = estado.clone();
+    let sesion_tarea = sesion.clone();
     estado.runtime.spawn(async move {
-        abrir_y_servir(estado_tarea, nueva).await;
+        match reconectar_con_esperas(&estado_tarea, &sesion_tarea, &mut rx, true).await {
+            Ok((uso, canal)) => {
+                // El comando inicial se reescribe al reconectar (como la F11):
+                // snippet al conectar o comando de la pestaña ordenada.
+                let comando_inicial = match sesion_tarea.comando_inicial.clone() {
+                    Some(comando) => Some(comando),
+                    None => {
+                        match resolver_snippet_al_conectar(&estado_tarea, &sesion_tarea.host_uuid) {
+                            AlConectar::Comando(comando) => Some(comando),
+                            _ => None,
+                        }
+                    }
+                };
+                if let Some(comando) = comando_inicial {
+                    let mut bytes = comando.into_bytes();
+                    if !bytes.ends_with(b"\n") {
+                        bytes.push(b'\n');
+                    }
+                    let _ = canal.data_bytes(bytes).await;
+                }
+                sesion_tarea.fijar_estado(EstadoSesion::Abierta, None);
+                estado_tarea.emitir_sesiones();
+                bucle_con_reconexion(estado_tarea, sesion_tarea, canal, rx, uso).await;
+            }
+            Err(FinReconexion::Cerrar) => {
+                cerrar_sesion_definitiva(&estado_tarea, &sesion_tarea).await;
+            }
+            Err(FinReconexion::Fatal(motivo)) => {
+                sesion_tarea.fijar_estado(EstadoSesion::Caida, Some(motivo));
+                estado_tarea.emitir_sesiones();
+            }
+        }
     });
     Ok(())
+}
+
+// ------------------------------------------------------- historial y enlaces
+
+/// Abre una captura de la pestaña en el modo historial (Fase 25).
+pub fn historial_abrir(
+    estado: &EstadoNucleo,
+    id: u64,
+) -> Result<crate::api::HistorialVista, ErrorNucleo> {
+    let sesion = sesion_de(estado, id)?;
+    let (captura, alterna) = {
+        let mut pantalla = sesion.pantalla.lock().map_err(|_| ErrorNucleo::General {
+            detalle: "la pantalla de la sesión no está disponible".to_string(),
+        })?;
+        let alterna = pantalla.screen().alternate_screen();
+        (historial::capturar(&mut pantalla), alterna)
+    };
+    let lineas = captura.lineas.clone();
+    if let Ok(mut activo) = estado.historial_activo.lock() {
+        *activo = Some(HistorialActivo {
+            sesion: id,
+            lineas,
+            alterna,
+            seleccion: None,
+        });
+    }
+    Ok(crate::api::HistorialVista {
+        sesion: id,
+        lineas: captura
+            .lineas
+            .iter()
+            .map(|linea| crate::api::LineaHistorialMovil {
+                texto: linea.texto(),
+                envuelta: linea.envuelta,
+            })
+            .collect(),
+        historial: u32::try_from(captura.historial).unwrap_or(u32::MAX),
+        alterna,
+    })
+}
+
+/// Busca en la captura abierta (texto o expresión regular). Devuelve las
+/// coincidencias o el error de la expresión.
+pub fn historial_buscar(
+    estado: &EstadoNucleo,
+    texto: &str,
+    regex: bool,
+    _sentido: bool,
+) -> Result<crate::api::BusquedaHistorial, ErrorNucleo> {
+    let activo = estado
+        .historial_activo
+        .lock()
+        .map_err(|_| ErrorNucleo::General {
+            detalle: "el modo historial no está disponible".to_string(),
+        })?;
+    let Some(activo) = activo.as_ref() else {
+        return Err(ErrorNucleo::EstadoInvalido {
+            detalle: "abre primero el historial".to_string(),
+        });
+    };
+    let clase = if regex {
+        historial::ClaseBusqueda::Expresion
+    } else {
+        historial::ClaseBusqueda::Texto
+    };
+    let desde = activo.lineas.len().saturating_sub(1);
+    match historial::buscar(&activo.lineas, texto, clase, desde) {
+        Ok(coincidencias) => Ok(crate::api::BusquedaHistorial {
+            coincidencias: coincidencias
+                .into_iter()
+                .map(|c| crate::api::CoincidenciaHistorial {
+                    linea: c.linea as u32,
+                    inicio: c.inicio as u32,
+                    fin: c.fin as u32,
+                })
+                .collect(),
+            error: None,
+        }),
+        Err(historial::ErrorBusqueda::Vacio) => Ok(crate::api::BusquedaHistorial {
+            coincidencias: Vec::new(),
+            error: Some("escribe un texto para buscar".to_string()),
+        }),
+        Err(historial::ErrorBusqueda::DemasiadoLargo) => Ok(crate::api::BusquedaHistorial {
+            coincidencias: Vec::new(),
+            error: Some("el patrón es demasiado largo".to_string()),
+        }),
+        Err(historial::ErrorBusqueda::Invalida(motivo)) => Ok(crate::api::BusquedaHistorial {
+            coincidencias: Vec::new(),
+            error: Some(motivo),
+        }),
+    }
+}
+
+/// Guarda la selección del historial (base 0).
+pub fn historial_seleccionar(
+    estado: &EstadoNucleo,
+    desde: crate::api::SeleccionHistorial,
+    hasta: crate::api::SeleccionHistorial,
+) -> Result<(), ErrorNucleo> {
+    let mut activo = estado
+        .historial_activo
+        .lock()
+        .map_err(|_| ErrorNucleo::General {
+            detalle: "el modo historial no está disponible".to_string(),
+        })?;
+    let Some(activo) = activo.as_mut() else {
+        return Err(ErrorNucleo::EstadoInvalido {
+            detalle: "abre primero el historial".to_string(),
+        });
+    };
+    activo.seleccion = Some((
+        (desde.linea as usize, desde.columna as usize),
+        (hasta.linea as usize, hasta.columna as usize),
+    ));
+    Ok(())
+}
+
+/// Copia la selección del historial. Más de 1 MiB no se copia: se propone
+/// guardar.
+pub fn historial_copiar(estado: &EstadoNucleo) -> Result<crate::api::CopiaHistorial, ErrorNucleo> {
+    let activo = estado
+        .historial_activo
+        .lock()
+        .map_err(|_| ErrorNucleo::General {
+            detalle: "el modo historial no está disponible".to_string(),
+        })?;
+    let Some(activo) = activo.as_ref() else {
+        return Err(ErrorNucleo::EstadoInvalido {
+            detalle: "abre primero el historial".to_string(),
+        });
+    };
+    let Some((desde, hasta)) = activo.seleccion else {
+        return Ok(crate::api::CopiaHistorial {
+            texto: None,
+            bytes: 0,
+            demasiado: false,
+        });
+    };
+    let texto = historial::texto_seleccion(&activo.lineas, desde, hasta, false);
+    let bytes = texto.len() as u64;
+    if bytes > 1024 * 1024 {
+        return Ok(crate::api::CopiaHistorial {
+            texto: None,
+            bytes,
+            demasiado: true,
+        });
+    }
+    Ok(crate::api::CopiaHistorial {
+        texto: Some(texto),
+        bytes,
+        demasiado: false,
+    })
+}
+
+/// Guarda la captura del historial en el descriptor que da Android (nunca
+/// sobrescribe: el selector crea el documento). Anota `historial_guardado` en
+/// REGISTRO sin el contenido.
+pub fn historial_guardar(estado: &EstadoNucleo, destino: u64) -> Result<u64, ErrorNucleo> {
+    let activo = estado
+        .historial_activo
+        .lock()
+        .map_err(|_| ErrorNucleo::General {
+            detalle: "el modo historial no está disponible".to_string(),
+        })?;
+    let Some(activo) = activo.as_ref() else {
+        return Err(ErrorNucleo::EstadoInvalido {
+            detalle: "abre primero el historial".to_string(),
+        });
+    };
+    let texto = historial::texto_plano(&activo.lineas);
+    let bytes = texto.len() as u64;
+    let fd = i32::try_from(destino).map_err(|_| ErrorNucleo::EstadoInvalido {
+        detalle: "descriptor de fichero no válido".to_string(),
+    })?;
+    use std::io::Write as _;
+    use std::os::unix::io::FromRawFd as _;
+    let mut fichero = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(fd) });
+    fichero
+        .write_all(texto.as_bytes())
+        .and_then(|()| fichero.flush())
+        .map_err(|error| ErrorNucleo::General {
+            detalle: format!("no se pudo guardar el historial: {error}"),
+        })?;
+    let sesion = activo.sesion;
+    let lineas = activo.lineas.len();
+    let host_uuid = sesion_de(estado, sesion)
+        .map(|sesion| sesion.host_uuid.clone())
+        .unwrap_or_default();
+    let _ = estado.escritor.con_almacen(move |almacen| {
+        let conexion = almacen.conexion();
+        let host_id: Option<i64> = conexion
+            .query_row(
+                "SELECT id FROM HOSTS WHERE uuid = ?1",
+                [&host_uuid],
+                |fila| fila.get(0),
+            )
+            .ok();
+        let _ = registro::anotar(
+            conexion,
+            registro::HISTORIAL_GUARDADO,
+            host_id,
+            None,
+            &format!("historial guardado · {lineas} líneas · {bytes} bytes"),
+            ResultadoRegistro::Ok,
+        );
+    });
+    Ok(bytes)
+}
+
+/// Enlaces http/https visibles en la captura de una pestaña (Fase 25).
+pub fn enlaces_visibles(estado: &EstadoNucleo, id: u64) -> Result<Vec<EnlaceMovil>, ErrorNucleo> {
+    let sesion = sesion_de(estado, id)?;
+    let mut pantalla = sesion.pantalla.lock().map_err(|_| ErrorNucleo::General {
+        detalle: "la pantalla de la sesión no está disponible".to_string(),
+    })?;
+    let desplazamiento = pantalla.screen().scrollback();
+    let captura = historial::capturar(&mut pantalla);
+    // Consultar enlaces no debe mover la vista del terminal.
+    pantalla.desplazar_historial(desplazamiento);
+    // Une las líneas envueltas en líneas lógicas y busca en ellas; la fila
+    // devuelta es la primera de la línea lógica.
+    let mut logicas: Vec<(usize, String)> = Vec::new();
+    let mut indice = 0;
+    while indice < captura.lineas.len() {
+        let inicio = indice;
+        let mut texto = String::new();
+        loop {
+            texto.push_str(&captura.lineas[indice].texto());
+            let envuelta = captura.lineas[indice].envuelta;
+            indice += 1;
+            if !envuelta || indice >= captura.lineas.len() {
+                break;
+            }
+        }
+        logicas.push((inicio, texto));
+    }
+    let filas_pantalla = usize::from(pantalla.screen().size().0);
+    let inicio_pantalla = captura.lineas.len().saturating_sub(filas_pantalla);
+    Ok(enlaces::enlaces(&logicas)
+        .into_iter()
+        .map(|enlace| EnlaceMovil {
+            linea: enlace.linea as u32,
+            linea_visible: enlace
+                .linea
+                .checked_sub(inicio_pantalla)
+                .and_then(|fila| u32::try_from(fila).ok()),
+            columna: enlace.columna as u32,
+            url: enlace.url,
+        })
+        .collect())
+}
+
+/// Permite al host copiar al portapapeles (OSC 52) y entrega la copia
+/// pendiente si sigue dentro de los 60 s.
+pub fn permitir_portapapeles(estado: &EstadoNucleo, host_uuid: &str) -> Result<(), ErrorNucleo> {
+    let uuid = host_uuid.to_string();
+    con_almacen(estado, move |almacen| {
+        let Some(host) = movil_bd::host_por_uuid(almacen.conexion(), &uuid)? else {
+            return Ok::<_, anyhow::Error>(false);
+        };
+        hosts_bd::fijar_portapapeles_remoto(almacen.conexion(), host.id, true)?;
+        Ok(true)
+    })?
+    .map_err(|error| ErrorNucleo::General {
+        detalle: format!("guardando el permiso del portapapeles: {error:#}"),
+    })?;
+    let pendiente = estado
+        .copias_pendientes
+        .lock()
+        .ok()
+        .and_then(|mut pendientes| pendientes.remove(host_uuid));
+    if let Some(pendiente) = pendiente {
+        if pendiente.instante.elapsed() <= Duration::from_secs(60) {
+            let bytes = pendiente.texto.len() as u64;
+            estado.retrollamadas.oyente.copia_remota(CopiaRemotaMovil {
+                sesion: pendiente.sesion,
+                host_uuid: host_uuid.to_string(),
+                host_nombre: pendiente.host_nombre,
+                texto: pendiente.texto,
+                bytes,
+                permitida: true,
+                demasiado: false,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// ¿Tiene el host permiso para copiar al portapapeles?
+pub fn portapapeles_permitido(estado: &EstadoNucleo, host_uuid: &str) -> Result<bool, ErrorNucleo> {
+    let uuid = host_uuid.to_string();
+    con_almacen(estado, move |almacen| {
+        Ok::<_, anyhow::Error>(
+            movil_bd::host_por_uuid(almacen.conexion(), &uuid)?
+                .map(|host| host.portapapeles_remoto)
+                .unwrap_or(false),
+        )
+    })?
+    .map_err(|error| ErrorNucleo::General {
+        detalle: format!("leyendo el permiso del portapapeles: {error:#}"),
+    })
+}
+
+/// Despierta las reconexiones en espera (vuelve la red o la app al frente).
+pub fn reanudar_reconexiones(estado: &EstadoNucleo) {
+    if let Ok(sesiones) = estado.sesiones.lock() {
+        for sesion in sesiones.values() {
+            if sesion.estado() == EstadoSesion::Reconectando {
+                sesion.despertar_reconexion();
+            }
+        }
+    }
+}
+
+/// Abre un túnel temporal de un enlace a `127.0.0.1:<puerto>` del host de la
+/// pestaña, en un puerto libre de `127.0.0.1` del móvil. Devuelve el puerto
+/// local. Si el host rechaza el puerto, no queda nada abierto.
+pub async fn abrir_tunel_temporal(
+    estado: &Arc<EstadoNucleo>,
+    sesion_id: u64,
+    puerto: u16,
+) -> Result<u16, ErrorNucleo> {
+    if puerto == 0 {
+        return Err(ErrorNucleo::EstadoInvalido {
+            detalle: "puerto no válido".to_string(),
+        });
+    }
+    let sesion = sesion_de(estado, sesion_id)?;
+    if sesion.estado() != EstadoSesion::Abierta {
+        return Err(ErrorNucleo::EstadoInvalido {
+            detalle: "la pestaña no está abierta".to_string(),
+        });
+    }
+    let host_uuid = sesion.host_uuid.clone();
+    let host_nombre = sesion.host_nombre.clone();
+    let uso = conexiones::conexion_para_host(estado, &host_uuid, Politica::Interactiva)
+        .await
+        .map_err(|error| ErrorNucleo::General {
+            detalle: error.to_string(),
+        })?;
+    // Comprueba que el host acepta el puerto antes de escuchar en el móvil.
+    let preflight = tokio::time::timeout(
+        Duration::from_secs(10),
+        uso.handle.channel_open_direct_tcpip(
+            "127.0.0.1".to_string(),
+            u32::from(puerto),
+            "127.0.0.1".to_string(),
+            0,
+        ),
+    )
+    .await;
+    match preflight {
+        Ok(Ok(canal)) => {
+            let _ = tokio::time::timeout(Duration::from_secs(2), canal.close()).await;
+        }
+        Ok(Err(_)) => {
+            return Err(ErrorNucleo::EstadoInvalido {
+                detalle: format!("{host_nombre} no deja abrir el puerto {puerto}"),
+            });
+        }
+        Err(_) => {
+            return Err(ErrorNucleo::General {
+                detalle: "se agotó el plazo abriendo el túnel temporal".to_string(),
+            });
+        }
+    }
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .map_err(|error| ErrorNucleo::General {
+            detalle: format!("no se pudo escuchar en 127.0.0.1: {error}"),
+        })?;
+    let puerto_local = listener
+        .local_addr()
+        .map_err(|error| ErrorNucleo::General {
+            detalle: format!("no se pudo leer el puerto local: {error}"),
+        })?
+        .port();
+    let (cancelacion, aviso) = tokio::sync::watch::channel(false);
+    let contadores = Arc::new(Contadores::default());
+    let parada = servir_local(
+        listener,
+        uso.handle.clone(),
+        format!("127.0.0.1:{puerto}"),
+        contadores.clone(),
+        aviso,
+    );
+    let uuid = format!("temporal-{}", estado.siguiente_id());
+    let activo = Arc::new(TunelActivo {
+        uuid: uuid.clone(),
+        host_uuid: host_uuid.clone(),
+        host_nombre: host_nombre.clone(),
+        nombre: format!("temporal · :{puerto_local} → {host_nombre}:{puerto}"),
+        tipo: TipoTunel::Local,
+        escucha: escucha_movil(TipoTunel::Local, &format!("127.0.0.1:{puerto_local}"))
+            .unwrap_or_else(|_| EscuchaMovil {
+                direccion: "127.0.0.1".to_string(),
+                puerto: puerto_local,
+                aviso: false,
+            }),
+        escucha_efectiva: std::sync::Mutex::new(format!("127.0.0.1:{puerto_local}")),
+        destino: Some(format!("127.0.0.1:{puerto}")),
+        automatico: false,
+        estado: std::sync::Mutex::new(EstadoTunelVivo::Activo),
+        contadores,
+        parada: std::sync::Mutex::new(Some(parada)),
+        cancelacion,
+        reenvio: std::sync::Mutex::new(None),
+        puerto_efectivo: std::sync::Mutex::new(Some(puerto_local)),
+        id_numerico: estado.siguiente_id() as i64,
+        uso: std::sync::Mutex::new(Some(uso)),
+        temporal: true,
+        sesion: Some(sesion_id),
+    });
+    if let Ok(mut tuneles) = estado.tuneles.lock() {
+        tuneles.insert(uuid, activo);
+    }
+    emitir_tuneles(estado);
+    Ok(puerto_local)
+}
+
+/// Cierra los túneles temporales de una pestaña (al cerrarla).
+pub(crate) async fn cerrar_tuneles_temporales_de_sesion(
+    estado: &Arc<EstadoNucleo>,
+    sesion_id: u64,
+) {
+    let uuids: Vec<String> = estado
+        .tuneles
+        .lock()
+        .ok()
+        .map(|tuneles| {
+            tuneles
+                .values()
+                .filter(|tunel| tunel.temporal && tunel.sesion == Some(sesion_id))
+                .map(|tunel| tunel.uuid.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+    for uuid in uuids {
+        let _ = parar_tunel(estado, &uuid).await;
+    }
 }
 
 // ---------------------------------------------------------------- túneles
@@ -875,6 +1998,58 @@ pub fn tuneles(
             bytes_subida: subidos,
             bytes_bajada: bajados,
             puerto_efectivo,
+            temporal: false,
+        });
+    }
+    // Túneles temporales de enlaces (Fase 25): no están en el inventario,
+    // salen marcados como temporales y se cierran con su pestaña o a mano.
+    for activo in vivos.values().filter(|tunel| tunel.temporal) {
+        if let Some(filtro) = host_uuid {
+            if activo.host_uuid != filtro {
+                continue;
+            }
+        }
+        let (conexiones, aceptadas, subidos, bajados) = activo.contadores.instantanea();
+        let (ultimo_error, ultimo_error_en) = activo.contadores.error_con_fecha();
+        let estado_tunel = match activo.estado() {
+            EstadoTunelVivo::Inactivo => EstadoTunel::Inactivo,
+            EstadoTunelVivo::Activando => EstadoTunel::Activando,
+            EstadoTunelVivo::Activo => EstadoTunel::Activo,
+            EstadoTunelVivo::Caido(_) => EstadoTunel::Caido,
+        };
+        let error = match activo.estado() {
+            EstadoTunelVivo::Caido(motivo) => Some(motivo),
+            _ => None,
+        };
+        let puerto = activo
+            .puerto_efectivo
+            .lock()
+            .map(|puerto| *puerto)
+            .unwrap_or(None);
+        lista.push(TunelVivo {
+            uuid: activo.uuid.clone(),
+            host_uuid: activo.host_uuid.clone(),
+            host_nombre: activo.host_nombre.clone(),
+            nombre: activo.nombre.clone(),
+            tipo: mapear_tipo_tunel(activo.tipo),
+            escucha: activo
+                .escucha_efectiva
+                .lock()
+                .map(|texto| texto.clone())
+                .unwrap_or_else(|_| activo.escucha.texto()),
+            escucha_aviso: false,
+            destino: activo.destino.clone().unwrap_or_default(),
+            automatico: false,
+            estado: estado_tunel,
+            error,
+            conexiones,
+            aceptadas: aceptadas.min(u64::from(u32::MAX)) as u32,
+            ultimo_error,
+            ultimo_error_en,
+            bytes_subida: subidos,
+            bytes_bajada: bajados,
+            puerto_efectivo: puerto.map(u32::from),
+            temporal: true,
         });
     }
     Ok(lista)
@@ -989,6 +2164,8 @@ pub async fn activar_tunel(
         puerto_efectivo: std::sync::Mutex::new(None),
         id_numerico: estado.siguiente_id() as i64,
         uso: std::sync::Mutex::new(None),
+        temporal: false,
+        sesion: None,
     });
     {
         let mut activos = estado.tuneles.lock().map_err(|_| ErrorNucleo::General {

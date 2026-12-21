@@ -38,6 +38,7 @@ import org.cuatrodetres.magi.ui.modelos.FichaHostVista
 import org.cuatrodetres.magi.ui.modelos.HostFlotaVista
 import org.cuatrodetres.magi.ui.modelos.TunelVista
 import org.cuatrodetres.magi.ui.modelos.VerificacionesVista
+import org.cuatrodetres.magi.ui.modelos.horaDeEpoca
 import org.cuatrodetres.magi.ui.modelos.keepaliveEfectivo
 import org.cuatrodetres.magi.ui.modelos.keepaliveEsDelMovil
 import org.cuatrodetres.magi.ui.modelos.porcentaje
@@ -90,6 +91,12 @@ fun PantallaFichaFlota(
         if (conflicto != null) {
             BarraAviso(
                 texto = stringResource(R.string.ficha_conflicto_huella, conflicto.hostNombre),
+                tipo = TipoBarra.AVISO,
+            )
+        }
+        ficha.marcasSudo.forEach { marca ->
+            BarraAviso(
+                texto = marca.texto + " · " + marca.resumen(horaDeEpoca(marca.desde)),
                 tipo = TipoBarra.AVISO,
             )
         }

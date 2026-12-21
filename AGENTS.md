@@ -17,6 +17,7 @@ Desde la Fase 9c tiene web propia, `https://magi.erratia.com`: GitHub Pages desd
 Desde la Fase 18 los agentes de IA usan los hosts por una puerta del servidor de sesiones: `magi mcp` (MCP por stdio, con `rmcp`) y `magi agente`, con permisos que caducan, aprobaciones en la vista Agentes (`F11`) y sin ver nunca una credencial.
 Desde la Fase 18b los permisos son tres modos (*mirar*, *con aprobación* y *libre*), hay una sola clave para todos los agentes y una vía libre con plazo en la que las órdenes libres no pueden subir privilegios; lo pendiente se aprueba también desde la pestaña del host (`prefijo k`).
 Desde la Fase 18c, Servicios corre con el bloqueo de la vía libre y toma el cerrojo de sudo, la retención de la contraseña de sudo se guarda en disco y solo se libera a la vista (diálogo SUDO RETENIDO), y PREPARADO avisa de ptrace abierto y de csh o tcsh.
+Desde la Fase 25, primera de la serie F25-F30 que lleva la app Android al nivel del escritorio, las marcas de sudo viajan por la sincronización y las respetan todos los equipos, CASPER-3 corre en el móvil por SSH y la terminal del móvil usa la lógica de la F15 del núcleo.
 
 ## Documentación del proyecto
 
@@ -1162,21 +1163,41 @@ coméntalo con el desarrollador.
   contenido; los argumentos de procesos se tapan antes de enseñarlos o anotarlos
   (T165).
 - Retención de la contraseña (desde la Fase 18c): vive en memoria y en
-  `agentes/retenida-<host>.tsv` (600, carpeta 700), que se reescribe con un
-  temporal y `rename` y se lee al arrancar como entrada no fiable; nunca lleva
-  la contraseña. Solo la quitan una foto rápida limpia (nunca si es por
-  ptrace), la aprobación de sudo de un agente con el aviso a la vista o el
-  diálogo SUDO RETENIDO, con `Ctrl+K` tras verlo entero y el `aviso_n`
-  vigente; nada de la puerta la quita, y toda liberación va a REGISTRO
-  (`sudo_retencion_liberada`). Con vía libre o retención en un host, Servicios
-  corre con su bloqueo (las lecturas cortas, con el turno de lectura del
-  cerrojo; el seguimiento de `logs`, sin turno) y, al mandar una contraseña,
-  con el cerrojo de escritura (T173). Un host con ptrace abierto sale amarillo
-  y retiene tras toda vía con actividad. csh y tcsh no se soportan: se
-  reconocen por su salida de error y `/etc/passwd` (SFTP) y se dicen; no
-  añadas una línea de `exec` para ellos. Al cambiar los datos de conexión de un
-  host, el pool aparta sus conexiones viejas (no las cierra) y ninguna
-  operación nueva las toma.
+  `agentes/retenida-<host>.tsv` de la carpeta de estado (`~/.local/state/magi/`
+  o `$XDG_STATE_HOME/magi/`; 600, carpeta 700): un TSV con cabecera
+  `MAGI-RETENIDA 1 <host_id>` y líneas `R`, `A` y `B`, que se reescribe con
+  `ficheros::escribir_atomico` y se lee como entrada no fiable antes de aceptar
+  clientes; nunca lleva la contraseña. Solo la quitan una foto rápida limpia
+  (nunca si es por ptrace), la aprobación de sudo de un agente con el aviso a
+  la vista o el diálogo SUDO RETENIDO, con `Ctrl+K` tras verlo entero y el
+  `aviso_n` vigente; nada de la puerta la quita, y toda liberación va a
+  REGISTRO (`sudo_retencion_liberada`, con el porqué sacado del rango del
+  `peticion_id`). Mientras la vía del host está viva, `RetencionesSudo` no lo
+  lista y no se libera por ahí. Con vía libre o retención en un host, Servicios
+  corre con su bloqueo (las lecturas cortas, `privilegio` incluido, con el
+  turno de lectura del cerrojo; el seguimiento de `logs`, sin turno) y, al
+  mandar una contraseña, con el cerrojo de escritura (T173). Un host con
+  ptrace abierto sale amarillo y retiene tras toda vía con actividad. csh y
+  tcsh no se soportan: se reconocen por su salida de error y `/etc/passwd`
+  (SFTP) y se dicen; no añadas una línea de `exec` para ellos. Cada conexión
+  del pool guarda su `HuellaConexion`: con otra huella se aparta (no se
+  cierra) y ninguna operación nueva la toma (T174).
+- Marcas de sudo (desde la Fase 25): el servidor publica las suyas (vías libres
+  vivas y retenciones) en `marca_sudo` de su fichero de sincronización, con
+  `formato` 5 solo si hay alguna, y hace una pasada aunque no haya ventanas
+  (agrupando 10 s). MARCAS_SUDO (migración 14, en el núcleo) guarda solo las de
+  otros equipos y se rehace en cada pasada; un fichero ilegible no borra las
+  últimas buenas. Ningún camino que mande una contraseña de sudo (en el
+  escritorio, Servicios, `ComprobarSudo` y el sudo de los agentes; en el móvil,
+  Servicios, snippets y `sudo_comprobar`) la manda a un host con marca de otro
+  equipo: se dice con el equipo, se olvida la contraseña en memoria y se anota
+  `marca_sudo_respetada` (T175).
+- Terminal del móvil (desde la Fase 25): la lógica (historial, búsqueda,
+  enlaces, pegado, teclas, ratón) vive en `crates/magi-nucleo/src/terminal/` y
+  `magi-movil` la expone; la app Kotlin solo pone gestos, notificaciones,
+  portapapeles y ficheros (T176). No escribas lógica de terminal en Kotlin.
+  CASPER-3 en el móvil corre por SSH en el equipo de pruebas, con la línea
+  endurecida del `exec`, la entrada vacía y su `limite_seg`.
 - Línea del `exec` de los scripts de MAGI en un host (`agentes.sh` y
   `servicios.sh`, desde la Fase 18b): `PATH='<sistema>':"$PATH" command sh -c
   …`, como asignación delante de la orden (con `export`, fish no la leería); los
@@ -1264,7 +1285,7 @@ coméntalo con el desarrollador.
   agentes_servicio --test agentes_cli_gestion --test agentes_mcp --test
   agentes_cli --test agentes_ui --test agentes_aprobacion_ui --test
   agentes_config --test agentes_comprobar --test agentes_ficha --test
-  agentes_modos --test agentes_libre --test agentes_retencion --test agentes_panel_ui --test
+  agentes_modos --test agentes_libre --test agentes_retencion --test pool --test agentes_panel_ui --test
   agentes_e2e --test redimensionado` (`agentes_servicio` tarda unos 110 s a
   propósito), con el servidor SSH de prueba y los binarios reales de `magi mcp`
   y `magi agente`. `agentes_libre` lleva las pruebas de caja del script
@@ -1273,15 +1294,21 @@ coméntalo con el desarrollador.
   `decisiones.rs` y `cierre.rs`: `TZ=UTC MAGI_BUSYBOX=<ruta de busybox> cargo
   test -p magi-ssh --test agentes_libre`. Las instantáneas del panel de
   agentes están en `tests/redimensionado/vistas_u.rs` (en CI,
-  `INSTA_UPDATE=no`). Los dobles de agentes (`sudo_agentes`,
+  `INSTA_UPDATE=no`).
+  Las de la 18c (SUDO RETENIDO, ptrace en PREPARADO y «sudo retenido»), en
+  `vistas_v.rs`; csh, tcsh y las líneas del `exec`, en las unitarias de
+  `cargo test -p magi-ssh --lib servidor::puerta_exec`. Los dobles de agentes (`sudo_agentes`,
   `journalctl_agentes` y `secret-tool`) viven una sola vez en
   `crates/magi-nucleo/tests/fijos/servicios/falsos/`, con sus instaladores en
   `binarios.rs`. **Ninguna prueba llega al sudo real**: los bancos ponen los
   dobles delante de `RUTA_SISTEMA` con `fijar_ruta_sistema_de_pruebas`, y las
   que podrían llamarlo llevan una trampa `sudo`. Ese gancho,
-  `puerta_libre::fijar_procesos_de_pruebas`, `puerta_libre::fijar_ptrace_de_pruebas`
-  (desde la Fase 18c) y `RAIZ_EJECUCION` existen solo en depuración. La CI
-  instala fish y zsh para las pruebas de caja de las líneas del `exec`. Variables solo de depuración, que una compilación de release
+  `puerta_libre::fijar_procesos_de_pruebas`, desde la Fase 18c
+  `fijar_ptrace_de_pruebas`, `con_ptrace_forzado`, `PTRACE_FORZADO=` y
+  `retener_para_pruebas` (`#[doc(hidden)]`), y `RAIZ_EJECUCION` existen solo en
+  depuración. La CI instala fish y zsh para las pruebas de caja de las líneas
+  del `exec`.
+  Variables solo de depuración, que una compilación de release
   ignora: `MAGI_AGENTE_SIN_ARRANQUE` y `MAGI_AGENTE_PLAZO_ENTRADA_MS`, y
   `MAGI_PRUEBAS_HOGAR_UID` y `MAGI_PRUEBAS_RUNTIME_UID`, para que `magi agente
   comprobar` no mire el `~/.ssh` ni el socket reales de quien corre las pruebas

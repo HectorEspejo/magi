@@ -62,6 +62,8 @@ data class HostVista(
     val sesionesAbiertas: Int = 0,
     val ultimoError: String? = null,
     val ultimaConexionEn: Long? = null,
+    /** Marcas de sudo de otros equipos en este host (Fase 25). */
+    val marcasSudo: List<MarcaSudoVista> = emptyList(),
 )
 
 /** Grupo del inventario con su número de hosts y el plegado del móvil. */
@@ -122,6 +124,8 @@ data class FichaHostVista(
     val verificaciones: VerificacionesVista? = null,
     /** Snippet que se escribe al conectar (solo lectura), si lo hay. */
     val snippetAlConectar: SnippetAlConectarVista? = null,
+    /** Marcas de sudo de otros equipos en este host (Fase 25). */
+    val marcasSudo: List<MarcaSudoVista> = emptyList(),
 )
 
 /** Si el host es un escritorio: el móvil lo enseña pero no lo abre. */

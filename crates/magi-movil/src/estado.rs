@@ -2,7 +2,7 @@
 //! firmante, sesiones, conexiones por host, túneles, sincronización y diálogos.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use magi_nucleo::almacen::Almacen;
@@ -10,6 +10,8 @@ use magi_nucleo::conexion::reenvios::Contadores;
 use magi_nucleo::modelo::TipoTunel;
 use magi_nucleo::rutas::{Equipo as EquipoNucleo, Rutas as RutasNucleo};
 use magi_nucleo::servicios::Privilegio;
+use magi_nucleo::terminal::historial::LineaHistorial;
+use magi_nucleo::terminal::PantallaEmulada;
 use magi_nucleo::trabajo_vivo::TrabajoVivo;
 use magi_nucleo::tuneles::escucha::EscuchaMovil;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -37,6 +39,8 @@ pub enum ComandoSesion {
     Datos(Vec<u8>),
     Redimensionar(u16, u16),
     Desplazar(i32),
+    /// El panel ganó o perdió el foco (modo 1004 del remoto).
+    Foco(bool),
     Cerrar,
 }
 
@@ -52,8 +56,23 @@ pub struct SesionViva {
     /// Receptor de comandos mientras la sesión aún está abriendo; la tarea lo
     /// toma al empezar el bucle para no perder teclas, cierres ni tamaños.
     pub receptor: Mutex<Option<mpsc::UnboundedReceiver<ComandoSesion>>>,
-    pub pantalla: Arc<Mutex<vt100::Parser>>,
+    /// Pantalla del emulador del núcleo (Fase 25): historial, modos, avisos,
+    /// título, OSC 52 y respuestas.
+    pub pantalla: Arc<Mutex<PantallaEmulada>>,
     pub abierta_en: Option<i64>,
+    /// Título que puso el remoto (OSC 0/2).
+    pub titulo_remoto: Mutex<Option<String>>,
+    /// Nombre puesto por la persona; gana al del remoto.
+    pub titulo_personalizado: Mutex<Option<String>>,
+    /// Posición de la pestaña en la lista.
+    pub orden: Mutex<u64>,
+    /// Despierta la espera de la reconexión automática (red, app al frente o
+    /// «Reconectar ahora»).
+    pub reconexion: Arc<tokio::sync::Notify>,
+    /// Intento de reconexión en curso.
+    pub intento_reconexion: AtomicU32,
+    /// La tarea de reconexión está viva.
+    pub reconexion_activa: AtomicBool,
     /// Comando que se escribe al abrir el PTY en las sesiones ordenadas de
     /// Servicios (shell de un contenedor, seguimiento de logs; D286) o el
     /// snippet al conectar del host (F14, §7.9). También se reescribe al
@@ -86,8 +105,36 @@ impl SesionViva {
     pub fn pegado_entre_corchetes(&self) -> bool {
         self.pantalla
             .lock()
-            .map(|parser| parser.screen().bracketed_paste())
+            .map(|pantalla| pantalla.screen().bracketed_paste())
             .unwrap_or(false)
+    }
+
+    /// Título efectivo: el puesto por la persona, si no el del remoto.
+    pub fn titulo(&self) -> Option<String> {
+        self.titulo_personalizado
+            .lock()
+            .ok()
+            .and_then(|titulo| titulo.clone())
+            .or_else(|| {
+                self.titulo_remoto
+                    .lock()
+                    .ok()
+                    .and_then(|titulo| titulo.clone())
+            })
+    }
+
+    pub fn intento_reconexion(&self) -> u32 {
+        self.intento_reconexion.load(Ordering::Relaxed)
+    }
+
+    pub fn fijar_intento_reconexion(&self, intento: u32) {
+        self.intento_reconexion.store(intento, Ordering::Relaxed);
+    }
+
+    pub fn despertar_reconexion(&self) {
+        // `notify_one` deja un permiso si el aviso llega antes de que la tarea
+        // empiece a esperar: la red o la app al frente no se pierden.
+        self.reconexion.notify_one();
     }
 
     /// Envía una orden a la tarea de la sesión.
@@ -99,8 +146,8 @@ impl SesionViva {
 
     /// Texto de una selección rectangular de celdas (base 0).
     pub fn texto_seleccion(&self, desde: (u16, u16), hasta: (u16, u16)) -> Option<String> {
-        let parser = self.pantalla.lock().ok()?;
-        let pantalla = parser.screen();
+        let pantalla = self.pantalla.lock().ok()?;
+        let pantalla = pantalla.screen();
         let (filas, columnas) = pantalla.size();
         let (mut fila_a, mut col_a) = (desde.1, desde.0);
         let (mut fila_b, mut col_b) = (hasta.1, hasta.0);
@@ -160,6 +207,10 @@ pub struct TunelActivo {
     /// Uso de la conexión del host mientras el túnel está activo o
     /// activándose (F14, D277): se suelta al pararse o caerse.
     pub uso: Mutex<Option<UsoConexion>>,
+    /// Túnel temporal de un enlace (Fase 25): no está en el inventario.
+    pub temporal: bool,
+    /// Pestaña que lo abrió (solo temporal).
+    pub sesion: Option<u64>,
 }
 
 impl TunelActivo {
@@ -213,6 +264,22 @@ impl Default for EstadoSincro {
     }
 }
 
+/// Captura viva del modo historial: las líneas de la pestaña y la selección.
+pub struct HistorialActivo {
+    pub sesion: u64,
+    pub lineas: Vec<LineaHistorial>,
+    pub alterna: bool,
+    pub seleccion: Option<((usize, usize), (usize, usize))>,
+}
+
+/// Copia del remoto pendiente de permiso (OSC 52 sin permiso del host).
+pub struct CopiaPendiente {
+    pub texto: String,
+    pub sesion: u64,
+    pub host_nombre: String,
+    pub instante: std::time::Instant,
+}
+
 /// Todo el estado del núcleo móvil, compartido por las llamadas de la app.
 pub struct EstadoNucleo {
     pub retrollamadas: Retrollamadas,
@@ -259,6 +326,12 @@ pub struct EstadoNucleo {
     pub clave_publica: Mutex<Option<ClavePublicaMovil>>,
     /// Último error legible por host (solo para la lista; no va a magi.db).
     pub ultimo_error: Mutex<HashMap<String, String>>,
+    /// Última lista de marcas de sudo publicada (para emitir solo si cambia).
+    pub marcas_publicadas: Mutex<Vec<crate::api::MarcaSudoMovil>>,
+    /// Captura abierta en el modo historial (Fase 25).
+    pub historial_activo: Mutex<Option<HistorialActivo>>,
+    /// Copias del remoto (OSC 52) pendientes de permiso, por host.
+    pub copias_pendientes: Mutex<HashMap<String, CopiaPendiente>>,
     // ------------------------------------------------------------------
     // Bloque de la Fase 14 a cargo de task-6 (Flota y ajustes): ajustes del
     // móvil normalizados. No tocar desde otras pistas sin avisar.
@@ -320,6 +393,9 @@ impl EstadoNucleo {
             sincro: tokio::sync::Mutex::new(EstadoSincro::default()),
             clave_publica: Mutex::new(None),
             ultimo_error: Mutex::new(HashMap::new()),
+            marcas_publicadas: Mutex::new(Vec::new()),
+            historial_activo: Mutex::new(None),
+            copias_pendientes: Mutex::new(HashMap::new()),
             ajustes: std::sync::RwLock::new(crate::ajustes::AjustesNucleo::por_defecto()),
             siguiente_id: AtomicU64::new(1),
         }))
@@ -381,7 +457,7 @@ impl EstadoNucleo {
                 }
                 match sesion.estado() {
                     EstadoSesion::Abierta => abiertas += 1,
-                    EstadoSesion::Abriendo => abriendo += 1,
+                    EstadoSesion::Abriendo | EstadoSesion::Reconectando => abriendo += 1,
                     EstadoSesion::Caida => caidas += 1,
                 }
             }
@@ -391,25 +467,49 @@ impl EstadoNucleo {
 
     /// Publica la lista completa de sesiones al oyente.
     pub fn emitir_sesiones(&self) {
-        let mut lista: Vec<Sesion> = match self.sesiones.lock() {
+        let mut lista: Vec<(u64, Sesion)> = match self.sesiones.lock() {
             Ok(sesiones) => sesiones
                 .values()
-                .map(|sesion| Sesion {
-                    id: sesion.id,
-                    host_uuid: sesion.host_uuid.clone(),
-                    host_nombre: sesion.host_nombre.clone(),
-                    estado: sesion.estado(),
-                    detalle: sesion
-                        .detalle
+                .map(|sesion| {
+                    let orden = sesion
+                        .orden
                         .lock()
                         .ok()
-                        .and_then(|detalle| detalle.clone()),
-                    abierta_en: sesion.abierta_en,
+                        .map(|orden| *orden)
+                        .unwrap_or(sesion.id);
+                    (
+                        orden,
+                        Sesion {
+                            id: sesion.id,
+                            host_uuid: sesion.host_uuid.clone(),
+                            host_nombre: sesion.host_nombre.clone(),
+                            estado: sesion.estado(),
+                            detalle: sesion
+                                .detalle
+                                .lock()
+                                .ok()
+                                .and_then(|detalle| detalle.clone()),
+                            abierta_en: sesion.abierta_en,
+                            titulo_remoto: sesion
+                                .titulo_remoto
+                                .lock()
+                                .ok()
+                                .and_then(|titulo| titulo.clone()),
+                            titulo_personalizado: sesion
+                                .titulo_personalizado
+                                .lock()
+                                .ok()
+                                .and_then(|titulo| titulo.clone()),
+                            orden: orden.min(u64::from(u32::MAX)) as u32,
+                            intento_reconexion: sesion.intento_reconexion(),
+                        },
+                    )
                 })
                 .collect(),
             Err(_) => return,
         };
-        lista.sort_by_key(|sesion| sesion.id);
+        lista.sort_by_key(|(orden, sesion)| (*orden, sesion.id));
+        let lista: Vec<Sesion> = lista.into_iter().map(|(_, sesion)| sesion).collect();
         self.retrollamadas.oyente.sesiones(lista);
     }
 

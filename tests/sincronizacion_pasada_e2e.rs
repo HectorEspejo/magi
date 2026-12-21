@@ -474,6 +474,8 @@ fn un_borrado_con_trabajo_vivo_se_aplaza_y_queda_como_conflicto() {
     let opciones = OpcionesPasada {
         politica_borrados: PoliticaBorrados::Preguntar,
         trabajo_vivo: &|tipo, _uuid| tipo == "host",
+        marcas_sudo: &[],
+        conservar_marcas_propias: false,
     };
     let resultado = sincronizacion::pasada(
         a.almacen.conexion(),
@@ -507,6 +509,8 @@ fn un_borrado_con_trabajo_vivo_se_aplaza_y_queda_como_conflicto() {
     let opciones = OpcionesPasada {
         politica_borrados: PoliticaBorrados::Preguntar,
         trabajo_vivo: &|tipo, _uuid| tipo == "host",
+        marcas_sudo: &[],
+        conservar_marcas_propias: false,
     };
     let resultado = sincronizacion::pasada(
         a.almacen.conexion(),
@@ -575,6 +579,8 @@ fn un_borrado_aplazado_no_se_da_por_recuperado_con_un_plan_parcial() {
             &OpcionesPasada {
                 politica_borrados: PoliticaBorrados::Preguntar,
                 trabajo_vivo: &|tipo, _uuid| tipo == "host",
+                marcas_sudo: &[],
+                conservar_marcas_propias: false,
             },
         )
         .unwrap()
@@ -761,6 +767,8 @@ fn un_borrado_aplazado_no_vacia_las_referencias_de_otros_hosts() {
     let opciones = OpcionesPasada {
         politica_borrados: PoliticaBorrados::Preguntar,
         trabajo_vivo: &|tipo, _uuid| tipo == "host",
+        marcas_sudo: &[],
+        conservar_marcas_propias: false,
     };
     let resultado = sincronizacion::pasada(
         a.almacen.conexion(),
@@ -801,6 +809,8 @@ fn un_borrado_aplazado_y_un_host_nuevo_con_el_mismo_nombre_no_atascan() {
     let opciones = OpcionesPasada {
         politica_borrados: PoliticaBorrados::Preguntar,
         trabajo_vivo: &|tipo, _uuid| tipo == "host",
+        marcas_sudo: &[],
+        conservar_marcas_propias: false,
     };
     let resultado = sincronizacion::pasada(
         a.almacen.conexion(),
@@ -865,6 +875,8 @@ fn un_tunel_nuevo_con_el_nombre_de_uno_aplazado_se_renombra() {
     let opciones = OpcionesPasada {
         politica_borrados: PoliticaBorrados::Preguntar,
         trabajo_vivo: &|tipo, _uuid| tipo == "tunel",
+        marcas_sudo: &[],
+        conservar_marcas_propias: false,
     };
     let resultado = sincronizacion::pasada(
         a.almacen.conexion(),
@@ -934,4 +946,78 @@ fn un_equipo_quitado_no_se_importa_en_la_pasada_que_descubre_la_baja() {
         b.host_por_nombre("base").is_some(),
         "lo que ya estaba se conserva"
     );
+}
+
+#[test]
+fn una_pasada_del_cliente_conserva_las_marcas_propias_del_fichero() {
+    use magi::sincronizacion::formato::MarcaSudoDocumento;
+
+    let (_temporal, carpeta) = carpeta_compartida();
+    let clave = ClaveSincronizacion::generar().texto().to_string();
+    let a = equipo(&carpeta, &clave);
+    let host = a.crear_host("web", "192.0.2.5");
+    let uuid_host: String = a
+        .almacen
+        .conexion()
+        .query_row("SELECT uuid FROM HOSTS WHERE id = ?1", [host], |fila| {
+            fila.get(0)
+        })
+        .expect("uuid del host");
+    let marca = MarcaSudoDocumento {
+        host: uuid_host,
+        tipo: "via_libre".to_string(),
+        motivo: "claude · libre".to_string(),
+        desde: 1_700_000_000,
+        ptrace: false,
+    };
+    // La pasada del servidor escribe las marcas propias.
+    let opciones = OpcionesPasada {
+        politica_borrados: PoliticaBorrados::Preguntar,
+        trabajo_vivo: &|_, _| false,
+        marcas_sudo: std::slice::from_ref(&marca),
+        conservar_marcas_propias: false,
+    };
+    let resultado = sincronizacion::pasada(
+        a.almacen.conexion(),
+        &a.rutas,
+        &a.config,
+        &[a.clave()],
+        &opciones,
+    )
+    .expect("pasada con marcas");
+    assert!(resultado.exportado);
+
+    // Una pasada del cliente que cambia el inventario no las borra.
+    a.editar_host("web", "192.0.2.7");
+    let opciones_cliente = OpcionesPasada {
+        politica_borrados: PoliticaBorrados::Preguntar,
+        trabajo_vivo: &|_, _| false,
+        marcas_sudo: &[],
+        conservar_marcas_propias: true,
+    };
+    let resultado = sincronizacion::pasada(
+        a.almacen.conexion(),
+        &a.rutas,
+        &a.config,
+        &[a.clave()],
+        &opciones_cliente,
+    )
+    .expect("pasada del cliente");
+    assert!(resultado.exportado);
+
+    let uuid_este: String = a
+        .almacen
+        .conexion()
+        .query_row("SELECT uuid FROM EQUIPOS WHERE es_este = 1", [], |fila| {
+            fila.get(0)
+        })
+        .expect("uuid de este equipo");
+    let ruta = carpeta.join(magi::sincronizacion::carpeta::nombre_fichero(&uuid_este));
+    let bytes = std::fs::read(&ruta).expect("leyendo el fichero propio");
+    let clave = a.clave();
+    let plano = clave.descifrar(&bytes).expect("descifrando");
+    let claro = formato::separar(&plano).expect("separando");
+    assert_eq!(claro.formato, formato::FORMATO_5);
+    let documento = formato::parsear(&claro.json).expect("parseando");
+    assert_eq!(documento.marca_sudo, vec![marca]);
 }

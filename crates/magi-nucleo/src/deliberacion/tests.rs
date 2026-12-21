@@ -39,6 +39,27 @@ impl Drop for GrupoProceso {
     }
 }
 
+/// Ruta del sistema para la línea endurecida del `exec` de CASPER-3 por SSH
+/// (la misma de la Fase 18b, T168).
+pub const RUTA_SISTEMA: &str = "/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/sbin:/usr/local/bin:\
+/run/wrappers/bin:/run/current-system/sw/bin:/run/setuid-programs:/run/current-system/profile/bin";
+
+/// Línea endurecida para ejecutar el `tests_comando` de CASPER-3 por SSH en el
+/// equipo de pruebas (Fase 25): `PATH` del sistema delante, `command sh -c`,
+/// sin funciones importadas ni `LD_*`/`DYLD_*` y con `set +xv`. La entrada
+/// estándar va vacía (el ejecutor manda EOF) y el plazo lo pone quien llama.
+#[must_use]
+pub fn linea_endurecida(comando: &str) -> String {
+    let script = format!(
+        "set +xv; case ${{BASH_VERSION-}} in ?*) unset -f unset set compgen; set +o posix; \
+unset -f -- $(compgen -A function 2>/dev/null); set -o posix;; esac; \
+unset LD_PRELOAD LD_AUDIT LD_LIBRARY_PATH DYLD_INSERT_LIBRARIES DYLD_LIBRARY_PATH BASH_ENV ENV 2>/dev/null; {comando}"
+    );
+    let ruta = crate::servicios::orden::entrecomillar(RUTA_SISTEMA);
+    let script = crate::servicios::orden::entrecomillar(&script);
+    format!("PATH={ruta}:\"$PATH\" command sh -c {script}")
+}
+
 /// Ejecuta el comando de tests en dir con plazo hasta limite. Devuelve si
 /// aprueba y el dato que lo justifica.
 pub async fn ejecutar(comando: &str, limite: tokio::time::Instant, dir: &Path) -> (bool, String) {
@@ -260,5 +281,30 @@ mod pruebas {
             .parse()
             .unwrap();
         assert!(nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_err());
+    }
+    #[test]
+    fn linea_endurecida_lleva_el_path_del_sistema_y_limpia_el_entorno() {
+        let linea = linea_endurecida("printf hola");
+        assert!(linea.starts_with("PATH='"), "{linea}");
+        assert!(linea.contains(RUTA_SISTEMA), "{linea}");
+        assert!(linea.contains("command sh -c"), "{linea}");
+        assert!(linea.contains("set +xv"), "{linea}");
+        assert!(linea.contains("unset LD_PRELOAD"), "{linea}");
+        assert!(linea.contains("DYLD_INSERT_LIBRARIES"), "{linea}");
+        assert!(linea.contains("unset -f"), "{linea}");
+        assert!(linea.contains("printf hola"), "{linea}");
+    }
+
+    #[test]
+    fn linea_endurecida_ejecuta_el_comando_en_sh() {
+        let salida = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(linea_endurecida("printf '%s' \"$((6 * 7))-verde\""))
+            .env("LD_PRELOAD", "/no/existe.so")
+            .env("BASH_ENV", "/no/existe.sh")
+            .output()
+            .expect("lanzando sh");
+        assert!(salida.status.success(), "{salida:?}");
+        assert_eq!(String::from_utf8_lossy(&salida.stdout), "42-verde");
     }
 }

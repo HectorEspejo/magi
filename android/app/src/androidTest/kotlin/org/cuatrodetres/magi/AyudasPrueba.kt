@@ -1,5 +1,9 @@
 package org.cuatrodetres.magi
 
+import org.cuatrodetres.magi.nucleo.AvisoMovil
+import org.cuatrodetres.magi.nucleo.CopiaRemotaMovil
+import org.cuatrodetres.magi.nucleo.EstadoReconexionMovil
+import org.cuatrodetres.magi.nucleo.MarcaSudoMovil
 import androidx.test.platform.app.InstrumentationRegistry
 import java.io.File
 import java.net.InetSocketAddress
@@ -126,6 +130,11 @@ fun ajustesDePrueba(): AjustesMovil = AjustesMovil(
     sudoMemoriaMin = 5uL,
     deliberacionBackupHoras = 24uL,
     deliberacionSaludMaxMin = 5uL,
+    equipoDePruebas = null,
+    terminalHistorialLineas = 10_000uL,
+    terminalHistorialMib = 64uL,
+    avisosActivados = true,
+    avisosHostsApagados = emptyList(),
 )
 
 /** Conexiones que el móvil abrió con ese host (evento conexion_abierta). */
@@ -377,4 +386,10 @@ class OyenteDePrueba : OyenteNucleo {
     override fun ejecuciones(lista: List<EjecucionMovil>) {
         ultimasEjecuciones = lista
     }
+
+    override fun marcasCambiadas(lista: List<MarcaSudoMovil>) = Unit
+    override fun titulo(sesion: ULong, titulo: String) = Unit
+    override fun aviso(aviso: AvisoMovil) = Unit
+    override fun copiaRemota(copia: CopiaRemotaMovil) = Unit
+    override fun estadoReconexion(estado: EstadoReconexionMovil) = Unit
 }

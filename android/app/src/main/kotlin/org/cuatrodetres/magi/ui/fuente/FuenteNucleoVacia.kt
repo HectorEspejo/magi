@@ -55,6 +55,14 @@ import org.cuatrodetres.magi.ui.modelos.TeclaVista
 import org.cuatrodetres.magi.ui.modelos.TunelVista
 import org.cuatrodetres.magi.ui.modelos.VersionVista
 import org.cuatrodetres.magi.ui.modelos.ZOOM_POR_DEFECTO
+import org.cuatrodetres.magi.ui.modelos.BusquedaHistorialVista
+import org.cuatrodetres.magi.ui.modelos.CopiaHistorialVista
+import org.cuatrodetres.magi.ui.modelos.EnlaceVista
+import org.cuatrodetres.magi.ui.modelos.EventoRatonVista
+import org.cuatrodetres.magi.ui.modelos.EventoTerminalVista
+import org.cuatrodetres.magi.ui.modelos.HistorialAbiertoVista
+import org.cuatrodetres.magi.ui.modelos.MarcaSudoVista
+import org.cuatrodetres.magi.ui.modelos.SeleccionHistorialVista
 
 /**
  * Fuente sin núcleo: la app arranca y se puede revisar la interfaz mientras
@@ -85,6 +93,11 @@ object FuenteNucleoVacia : FuenteNucleo {
 
     private val _tamanoLetra = MutableStateFlow(ZOOM_POR_DEFECTO)
     override val tamanoLetra: StateFlow<Int> = _tamanoLetra.asStateFlow()
+
+    private val _marcasSudo = MutableStateFlow<List<MarcaSudoVista>>(emptyList())
+    override val marcasSudo: StateFlow<List<MarcaSudoVista>> = _marcasSudo.asStateFlow()
+
+    override val eventosTerminal: Flow<EventoTerminalVista> = emptyFlow()
 
     override suspend fun iniciar(): ResultadoAccion = ResultadoAccion.Ok
 
@@ -136,6 +149,59 @@ object FuenteNucleoVacia : FuenteNucleo {
         ResultadoAccion.Error(SIN_NUCLEO)
 
     override fun pegadoEntreCorchetes(sesion: Long): Boolean = false
+
+    override suspend fun necesitaAvisoPegado(sesion: Long, texto: String): Boolean = false
+
+    override suspend fun foco(sesion: Long, si: Boolean): ResultadoAccion = ResultadoAccion.Error(SIN_NUCLEO)
+
+    override suspend fun ratonActivo(sesion: Long): Boolean = false
+
+    override suspend fun raton(sesion: Long, evento: EventoRatonVista): ResultadoAccion =
+        ResultadoAccion.Error(SIN_NUCLEO)
+
+    override suspend fun renombrarSesion(sesion: Long, nombre: String?): ResultadoAccion =
+        ResultadoAccion.Error(SIN_NUCLEO)
+
+    override suspend fun moverSesion(sesion: Long, posicion: Int): ResultadoAccion =
+        ResultadoAccion.Error(SIN_NUCLEO)
+
+    override suspend fun reanudarReconexiones(): ResultadoAccion = ResultadoAccion.Error(SIN_NUCLEO)
+
+    override suspend fun historialAbrir(sesion: Long): ResultadoNucleoVista<HistorialAbiertoVista> =
+        sinNucleo()
+
+    override suspend fun historialBuscar(
+        texto: String,
+        regex: Boolean,
+        sentido: Boolean,
+    ): ResultadoNucleoVista<BusquedaHistorialVista> = sinNucleo()
+
+    override suspend fun historialSeleccionar(
+        desde: SeleccionHistorialVista,
+        hasta: SeleccionHistorialVista,
+    ): ResultadoAccion = ResultadoAccion.Error(SIN_NUCLEO)
+
+    override suspend fun historialCopiar(): ResultadoNucleoVista<CopiaHistorialVista> = sinNucleo()
+
+    override suspend fun historialGuardar(destino: Long): ResultadoNucleoVista<Long> = sinNucleo()
+
+    override suspend fun enlacesVisibles(sesion: Long): ResultadoNucleoVista<List<EnlaceVista>> =
+        sinNucleo()
+
+    override suspend fun abrirTunelTemporal(
+        sesion: Long,
+        puerto: Int,
+    ): ResultadoNucleoVista<Int> = sinNucleo()
+
+    override suspend fun permitirPortapapeles(hostUuid: String): ResultadoAccion =
+        ResultadoAccion.Error(SIN_NUCLEO)
+
+    override suspend fun portapapelesPermitido(hostUuid: String): Boolean = false
+
+    override suspend fun equipoDePruebas(): String? = null
+
+    override suspend fun fijarEquipoDePruebas(hostUuid: String?): ResultadoAccion =
+        ResultadoAccion.Error(SIN_NUCLEO)
 
     override suspend fun redimensionar(sesion: Long, columnas: Int, filas: Int): ResultadoAccion =
         ResultadoAccion.Error(SIN_NUCLEO)

@@ -7,12 +7,68 @@ usuario: la política completa está en
 [`docs/publicar-android.md`](../docs/publicar-android.md) y la del escritorio
 en [`docs/publicar.md`](../docs/publicar.md).
 
-## [Sin publicar]
+## [0.3.0] - 2026-12-21
+
+**Resumen.** La app respeta las marcas de sudo de otros equipos, CASPER-3 corre por SSH en un equipo de pruebas y la terminal gana historial con búsqueda y guardado, reconexión automática, dos paneles, enlaces con túnel temporal, ratón, OSC 52 con permiso, notificaciones, pestañas que se renombran y se mueven y la tecla ⇧⏎.
+
+**Summary.** The app respects other devices' sudo marks, CASPER-3 runs over SSH on a test device and the terminal gains searchable and savable history, automatic reconnection, two panes, links with temporary tunnels, mouse, OSC 52 with permission, notifications, renameable and movable tabs and the ⇧⏎ key.
+
+### Añadido
+
+- **Marcas de sudo.** Lee `MARCAS_SUDO` de la sincronización (`formato` 5),
+  rehace las marcas de cada equipo en cada pasada y conserva las últimas buenas
+  si un fichero no se puede leer. Con una marca de otro equipo en el host no
+  manda la contraseña de sudo (Servicios, snippets con sudo y comprobación de
+  sudo), la olvida en memoria y anota `marca_sudo_respetada`; las lecturas de
+  Servicios siguen sin contraseña. Flota, la ficha y Servicios enseñan tipo,
+  equipo, desde y ptrace.
+- **CASPER-3 en el móvil.** Ajuste «Equipo de pruebas» en Ajustes de
+  deliberación; ejecuta el `tests_comando` por SSH en ese equipo con la línea
+  endurecida, la entrada vacía y el plazo de la comprobación, y lo anota en
+  DELIBERACIONES y en el Registro. Sin equipo dice «solo en el escritorio (elige
+  un equipo de pruebas en Ajustes)».
+- **Historial de la terminal.** Hasta 10 000 líneas por pestaña con el tope de
+  memoria del escritorio, ajustable en Ajustes de terminal; modo historial con
+  búsqueda por texto o expresión regular, resaltado, contador, anterior y
+  siguiente, selección manteniendo pulsado, copia que une líneas envueltas y
+  guardado con el selector de Android sin sobrescribir (`historial_guardado` en
+  REGISTRO), aviso en pantalla alternativa y «── reconectada HH:MM ──» al
+  reconectar.
+- **Reconexión automática.** Sin diálogos al volver la red o la app al frente,
+  con esperas de 1, 2, 5, 10 y 30 s, «reconectando… intento N» y «Reconectar
+  ahora»; una huella cambiada pide confirmación y las credenciales rechazadas o
+  el host borrado cierran la pestaña con su motivo.
+- **Dos paneles en el plegable.** Lado a lado en ventana ancha, con foco, borde
+  de acento, tamaño propio por panel y conservación al plegar y desplegar.
+- **Enlaces.** Diálogo ENLACE con la URL completa y el host resaltado, Abrir o
+  Copiar y «Abrir con túnel temporal» para localhost, 127.0.0.1 y [::1], con
+  túnel en `127.0.0.1` marcado como temporal y cerrado con la pestaña o a mano.
+- **Claude Code y el teclado.** Pegado entre corchetes de punta a punta, aviso
+  con el número de líneas sin él, teclado de kitty y `modifyOtherKeys`, tecla
+  `⇧⏎`, salida sincronizada (modo 2026), foco (1004), título del remoto (OSC 0
+  y 2), ED 3 y respuestas a DA1, DA2 y XTVERSION.
+- **Ratón y portapapeles.** Toque, arrastre y rueda con los modos 1000, 1002 y
+  1006; mantener pulsado selecciona siempre; permiso por host para OSC 52, aviso
+  «<host> quiere copiar al portapapeles · Permitir» sin permiso, entrega de la
+  copia pendiente antes de 60 s, aviso con host y tamaño y descarte de más de
+  1 MiB; el remoto nunca lee el portapapeles.
+- **Avisos y notificaciones.** Campana, OSC 9 y OSC 777 con la app en segundo
+  plano y la sesión viva dan una notificación privada en el canal «Avisos de
+  sesiones» con host, pestaña y texto recortado a 80 caracteres; tocarla abre la
+  pestaña tras el bloqueo. Con la app delante, el aviso de una pestaña que no se
+  ve sale en la barra. Ajustes de avisos (activados, apagados por host y permiso
+  de notificaciones pedido la primera vez con su porqué).
+- **Pestañas.** Renombrar manteniendo pulsada una pestaña en Sesiones (el nombre
+  dura lo que la pestaña y gana al título del remoto) y moverlas arrastrando en
+  Sesiones o en la tira de pestañas.
 
 ### Cambiado
 
-- El `applicationId` pasa a `io.github.hectorespejo.magi` antes de la primera
+- **Sincronización.** Lee el `formato` 5 y sigue leyendo del 1 al 4; un formato
+  mayor avisa de que hay que actualizar MAGI.
+- **`applicationId`.** Pasa a `io.github.hectorespejo.magi` antes de la primera
   publicación; el namespace y el paquete Kotlin no cambian.
+- **Versión.** La app pasa a 0.3.0 (código 3009).
 
 ## [0.2.0] - 2026-11-20
 

@@ -1,8 +1,8 @@
 # Formato del fichero de sincronización de MAGI
 
-**Formato:** 4 (el 1, el 2 y el 3 se siguen leyendo y se siguen escribiendo cuando no hacen falta las novedades)
-**Fase:** 10 (sincronización cifrada del inventario); formato 2 en la Fase 12 (escritorios remotos); formato 3 en la Fase 13 (comprobaciones propias de servicio o proyecto); formato 4 en la Fase 16 (fichas de sesiones persistentes y marca «todas las sesiones persistentes» del host)
-**Lectores previstos:** MAGI de escritorio 1.1 (solo formato 1), 1.2 (formatos 1 y 2), 1.3 y 1.4 (formatos 1, 2 y 3) y 1.5 (formatos 1, 2, 3 y 4), y app Android 0.2 en adelante (formatos 1 y 2), la actualizada para el formato 3 y la actualizada para el formato 4
+**Formato:** 5 (del 1 al 4 se siguen leyendo y se siguen escribiendo cuando no hacen falta las novedades)
+**Fase:** 10 (sincronización cifrada del inventario); formato 2 en la Fase 12 (escritorios remotos); formato 3 en la Fase 13 (comprobaciones propias de servicio o proyecto); formato 4 en la Fase 16 (fichas de sesiones persistentes y marca «todas las sesiones persistentes» del host); formato 5 en la Fase 25 (marcas de sudo del equipo)
+**Lectores previstos:** MAGI de escritorio 1.1 (solo formato 1), 1.2 (formatos 1 y 2), 1.3 y 1.4 (formatos 1, 2 y 3), 1.5 y 1.7 (formatos 1 a 4) y 1.8 (formatos 1 a 5), y app Android 0.2 en adelante (formatos 1 y 2), la actualizada para el formato 3, la actualizada para el formato 4 y la 0.3 en adelante (formatos 1 a 5)
 **Estado:** estable dentro de cada formato. Cualquier cambio de significado sube el número de formato.
 
 Este documento describe el fichero que cada equipo de MAGI escribe en la carpeta
@@ -27,17 +27,19 @@ en esa carpeta.
   llavero del sistema de cada equipo.
 - El formato está pensado para ser leído y escrito por la app Android (F11) con
   una biblioteca de age y SHA-256/HMAC/HKDF estándar.
-- **Número de formato.** La exportación escribe **formato 4** solo si hay alguna
-  ficha de sesión persistente (elemento `sesion_persistente`, Fase 16) o algún
-  host marcado «todas las sesiones persistentes» (campo `sesiones_persistentes`
-  del host); si no, **formato 3** si hay alguna comprobación propia de servicio
-  o proyecto (elemento `comprobacion_servicio`, Fase 13); si no, **formato 2**
-  si el inventario tiene algún host que no sea SSH (un escritorio RDP, VNC o
-  voxl) y **formato 1** si todos los hosts son SSH, para que MAGI 1.1 siga
-  leyendo el fichero (D220). Al leer se aceptan los cuatro formatos, y un
-  formato mayor que el máximo conocido se rechaza entero como `formato_nuevo`:
-  nunca se interpreta un formato 4 como si fuera 3, ni uno 3 como si fuera 2,
-  ni uno 2 como si fueran hosts SSH.
+- **Número de formato.** La exportación escribe **formato 5** solo si lleva
+  alguna marca de sudo (`marca_sudo`, Fase 25); si no, **formato 4** solo si hay
+  alguna ficha de sesión persistente (elemento `sesion_persistente`, Fase 16) o
+  algún host marcado «todas las sesiones persistentes» (campo
+  `sesiones_persistentes` del host); si no, **formato 3** si hay alguna
+  comprobación propia de servicio o proyecto (elemento `comprobacion_servicio`,
+  Fase 13); si no, **formato 2** si el inventario tiene algún host que no sea
+  SSH (un escritorio RDP, VNC o voxl) y **formato 1** si todos los hosts son
+  SSH, para que MAGI 1.1 siga leyendo el fichero (D220). Al leer se aceptan los
+  cinco formatos, y un formato mayor que el máximo conocido se rechaza entero
+  como `formato_nuevo`: nunca se interpreta un formato 5 como si fuera 4, ni
+  uno 4 como si fuera 3, ni uno 3 como si fuera 2, ni uno 2 como si fueran
+  hosts SSH.
 
 El fichero **no contiene** el historial (REGISTRO), los sondeos, las
 deliberaciones, `config.toml`, contraseñas del llavero, claves privadas ni la
@@ -137,13 +139,14 @@ coincide con el nombre del fichero y que el equipo no está en `equipos_quitados
   "elementos": [ ... ],
   "lapidas": [ ... ],
   "huellas": [ ... ],
-  "equipos_quitados": [ ... ]
+  "equipos_quitados": [ ... ],
+  "marca_sudo": [ ... ]
 }
 ```
 
 | Campo | Tipo | Obligatorio | Descripción |
 |---|---|---|---|
-| `formato` | entero | sí | Número de formato: 1 (todos los hosts son SSH), 2 (puede haber escritorios), 3 (viajan comprobaciones propias de servicio o proyecto) o 4 (viajan las fichas de sesiones persistentes y la marca del host). MAGI 1.1.0 conoce solo el 1; MAGI 1.2 y la app Android anterior leen el 1 y el 2; MAGI 1.3 y 1.4 leen hasta el 3; MAGI 1.5 y la app actual leen del 1 al 4. Un número mayor que el máximo conocido se rechaza como `formato_nuevo`. |
+| `formato` | entero | sí | Número de formato: 1 (todos los hosts son SSH), 2 (puede haber escritorios), 3 (viajan comprobaciones propias de servicio o proyecto), 4 (viajan las fichas de sesiones persistentes y la marca del host) o 5 (viajan las marcas de sudo del equipo). MAGI 1.1.0 conoce solo el 1; MAGI 1.2 y la app Android anterior leen el 1 y el 2; MAGI 1.3 y 1.4 leen hasta el 3; MAGI 1.5 y 1.7 leen hasta el 4; MAGI 1.8 y la app 0.3 leen del 1 al 5. Un número mayor que el máximo conocido se rechaza como `formato_nuevo`. |
 | `app` | texto | sí | Versión de MAGI que escribió el fichero. Informativo. |
 | `equipo` | objeto | sí | Dueño del fichero: `uuid` (el del nombre del fichero), `nombre` y `plataforma` (`linux`, `macos`, `android`). |
 | `generado_en` | texto | sí | Fecha ISO 8601 con milisegundos y zona del momento de la exportación. |
@@ -152,6 +155,7 @@ coincide con el nombre del fichero y que el equipo no está en `equipos_quitados
 | `lapidas` | array | sí | Lápidas (elementos borrados). Puede ser vacío. |
 | `huellas` | array | sí | Huellas de `known_hosts` de los hosts del inventario. Puede ser vacío. |
 | `equipos_quitados` | array | sí | Equipos que este equipo ha quitado. Puede ser vacío. |
+| `marca_sudo` | array | no | **Desde el formato 5.** Marcas de sudo de este equipo (§7.9). Solo se serializa cuando hay alguna: un fichero sin marcas no lleva el campo ni cambia su JSON canónico. |
 
 Los arrays pueden ir en cualquier orden; los lectores **no** deben depender de él.
 MAGI los escribe ordenados por tipo y uuid.
@@ -484,6 +488,48 @@ Reglas:
 
 ---
 
+### 7.9 Marca de sudo (formato 5)
+
+Las marcas de sudo son estado del equipo que las pone, no elementos del
+inventario: no tienen `version` ni `vector` y no se fusionan con los hosts. Cada
+equipo las publica en su propio fichero, en el array `marca_sudo` de primer
+nivel:
+
+```json
+"marca_sudo": [
+  {
+    "host": "0f1e…",
+    "tipo": "via_libre",
+    "motivo": "claude · libre",
+    "desde": 1793873500,
+    "ptrace": false
+  }
+]
+```
+
+| Campo | Tipo | Descripción |
+|---|---|---|
+| `host` | uuid | Host marcado, con la referencia de sincronización de siempre (el `uuid` del host). Si no existe en el inventario fusionado, la marca se ignora. |
+| `tipo` | texto | `via_libre` (vía libre viva: abierta, suspendida o cerrándose) o `retenida` (la contraseña de sudo está retenida en ese equipo). Un tipo desconocido se ignora. |
+| `motivo` | texto | Motivo corto, sin secretos ni rutas: el código de la Fase 18c (`procesos_vivos`, `cambios`, `ptrace`…) o el agente y el modo de la vía libre. Se sanea y se recorta a 200 caracteres. |
+| `desde` | entero | Época en segundos en que empezó, según el equipo que la puso. Se enseña tal cual. |
+| `ptrace` | booleano | El host tenía `ptrace` abierto. |
+
+Reglas:
+
+- Un fichero sale con **formato 5** solo si lleva alguna marca. Sin marcas, se
+  escribe el formato mínimo de siempre (§1) y el campo `marca_sudo` no aparece.
+- Las marcas de un equipo se rehacen en cada pasada con las del fichero leído:
+  se borran las suyas y se insertan las nuevas en la misma transacción que el
+  resto. Un fichero que no se puede leer (firma, `formato_nuevo`, dañado) **no
+  toca** sus últimas marcas buenas. Quitar un equipo borra las suyas.
+- Las marcas del propio equipo no se guardan en `MARCAS_SUDO`: salen de su
+  estado de vías libres y retenciones.
+- Un fichero del formato 5 que no trae `marca_sudo` es válido (array vacío).
+  Los formatos 1 a 4 no llevan marcas.
+
+---
+
 ## 8. Lápidas
 
 Una lápida es un elemento borrado. Se conservan **siempre** (son pocas) para que
@@ -696,7 +742,7 @@ Orden obligatorio al leer un fichero ajeno:
 3. Comprobar que `equipo.uuid` coincide con el uuid del nombre del fichero y que
    el equipo no está en `equipos_quitados`.
 4. Comprobar `formato` (en la cabecera y en el JSON). Si es mayor que el
-   máximo conocido (4): `formato_nuevo`, se ignora con el aviso «actualiza
+   máximo conocido (5): `formato_nuevo`, se ignora con el aviso «actualiza
    MAGI» y no se aplica nada del fichero.
 5. Parsear el JSON y validar los campos que se usan (tipos, uuids, versiones). Un
    fichero inválido se descarta entero: nunca se aplica a medias.
@@ -723,13 +769,20 @@ Estados de un equipo conocido: `al_dia`, `ilegible`, `danado`,
   fichero del formato 4 como `formato_nuevo` (no pierde las fichas ni la marca
   sin saberlo, y no importa nada de ese fichero). MAGI 1.5 y la app Android
   actualizada leen los cuatro formatos.
+- **Formato 4 → formato 5 (Fase 25).** Aparece el array `marca_sudo` con las
+  marcas de sudo del equipo que escribe (§7.9). Un MAGI 1.7 o anterior lee un
+  fichero del formato 5 como `formato_nuevo` y no importa nada de ese fichero:
+  mientras este equipo tenga marcas, los demás equipos con versiones anteriores
+  dejarán de leerlo hasta actualizarse. MAGI 1.8 y la app 0.3 leen los cinco
+  formatos.
 - **Qué escribe cada versión:** MAGI 1.1 escribe siempre formato 1; MAGI 1.2
   escribe formato 1 si todos los hosts son SSH y formato 2 si hay algún
   escritorio; MAGI 1.3 escribe formato 3 si hay alguna comprobación propia y,
   si no, 2 o 1 como la 1.2; MAGI 1.5 escribe formato 4 si hay alguna ficha de
   sesión persistente o algún host marcado y, si no, 3, 2 o 1 como la 1.3 (así
   los inventarios que no necesitan lo nuevo siguen siendo legibles por las
-  versiones anteriores).
+  versiones anteriores); MAGI 1.8 escribe formato 5 solo si tiene alguna marca
+  de sudo y, si no, 4, 3, 2 o 1 como la 1.5.
 - Añadir campos opcionales nuevos o nuevos tipos de elemento no obliga a subir el
   formato, pero un lector antiguo los ignorará y un escritor nuevo no debe
   asumir que el otro los entiende.
@@ -744,9 +797,12 @@ Estados de un equipo conocido: `al_dia`, `ilegible`, `danado`,
   guarda las fichas de sesiones persistentes (la tabla `SESIONES_PERSISTENTES`
   de la migración 11) y la marca `sesiones_persistentes` del host, y no las usa
   ni las enseña: la lista de sesiones persistentes en el móvil queda para una
-  fase futura (D326). Aplica la misma unión de fichas que el escritorio (§11,
-  regla 7), porque es el mismo código del núcleo. El QR de la clave contiene el
-  texto `AGE-SECRET-KEY-1…`, que se guarda en el Android Keystore.
+  fase futura (D326). Con el formato 5 lee las marcas de sudo en su tabla
+  `MARCAS_SUDO` (migración 14), las rehace en cada pasada y las respeta antes
+  de mandar una contraseña de sudo; no las escribe ni exporta. Aplica la misma
+  unión de fichas que el escritorio (§11, regla 7), porque es el mismo código
+  del núcleo. El QR de la clave contiene el texto `AGE-SECRET-KEY-1…`, que se
+  guarda en el Android Keystore.
 
 ---
 

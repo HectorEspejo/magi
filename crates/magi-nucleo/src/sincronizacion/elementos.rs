@@ -29,7 +29,7 @@ use serde_json::Value;
 use crate::almacen::versiones::{vector_desde_json, Tabla};
 use crate::escritorio::{OpcionesEscritorio, TipoHost};
 use crate::sesiones_persistentes::OrigenFicha;
-use crate::sincronizacion::formato::{FORMATO_1, FORMATO_2, FORMATO_3, FORMATO_4};
+use crate::sincronizacion::formato::{FORMATO_1, FORMATO_2, FORMATO_3, FORMATO_4, FORMATO_5};
 use crate::sincronizacion::fusion::{nombre_de_contenido, Candidato};
 
 /// Datos de un grupo que viajan (sin `plegado`).
@@ -113,7 +113,9 @@ pub fn opciones_desde_valor(valor: &Value, tipo: TipoHost) -> Result<OpcionesEsc
 
 /// Formato que se escribe en el fichero propio.
 ///
-/// - 4 si hay alguna ficha de sesión persistente o algún host con la marca
+/// - 5 si el equipo publica alguna marca de sudo (Fase 25): un MAGI anterior
+///   lo verá como formato_nuevo en vez de ignorar las marcas sin saberlo.
+/// - si no, 4 si hay alguna ficha de sesión persistente o algún host con la marca
 ///   `sesiones_persistentes` (Fase 16, T68): un MAGI anterior lo verá como
 ///   formato_nuevo en vez de perder las fichas o la marca sin saberlo. Un
 ///   inventario sin fichas ni hosts marcados no pasa al 4.
@@ -122,6 +124,15 @@ pub fn opciones_desde_valor(valor: &Value, tipo: TipoHost) -> Result<OpcionesEsc
 /// - si no, 2 si el inventario tiene algún host que no es SSH (Fase 12, D220).
 /// - si no, 1 para que MAGI 1.1 siga leyendo los inventarios sin escritorios.
 pub fn formato_a_escribir(conexion: &Connection) -> Result<u32> {
+    formato_a_escribir_con_marcas(conexion, false)
+}
+
+/// Como [`formato_a_escribir`], diciendo si el fichero llevará alguna marca de
+/// sudo (Fase 25).
+pub fn formato_a_escribir_con_marcas(conexion: &Connection, hay_marcas: bool) -> Result<u32> {
+    if hay_marcas {
+        return Ok(FORMATO_5);
+    }
     let fichas: i64 =
         conexion.query_row("SELECT COUNT(*) FROM SESIONES_PERSISTENTES", [], |fila| {
             fila.get(0)

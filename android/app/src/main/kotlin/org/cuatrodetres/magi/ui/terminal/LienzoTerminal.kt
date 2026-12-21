@@ -38,7 +38,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.withTimeoutOrNull
 import org.cuatrodetres.magi.R
+import org.cuatrodetres.magi.ui.modelos.AccionRatonVista
+import org.cuatrodetres.magi.ui.modelos.BotonRatonVista
 import org.cuatrodetres.magi.ui.modelos.ColorVista
+import org.cuatrodetres.magi.ui.modelos.EventoRatonVista
 import org.cuatrodetres.magi.ui.modelos.PantallaVista
 import org.cuatrodetres.magi.ui.modelos.PosicionVista
 import org.cuatrodetres.magi.ui.modelos.SeleccionVista
@@ -70,6 +73,9 @@ fun LienzoTerminal(
     alExtenderSeleccion: (Int, Int) -> Unit,
     alMoverTiradorInicio: (Int, Int) -> Unit,
     alMoverTiradorFin: (Int, Int) -> Unit,
+    ratonActivo: Boolean = false,
+    alTocarCelda: (Int, Int) -> Unit = { _, _ -> },
+    alRaton: (EventoRatonVista) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val medidor = rememberTextMeasurer()
@@ -102,7 +108,7 @@ fun LienzoTerminal(
         Canvas(
             modifier = Modifier
                 .fillMaxSize()
-                .pointerInput(pantalla?.sesion, anchoCelda, altoFila, seleccion) {
+                .pointerInput(pantalla?.sesion, anchoCelda, altoFila, seleccion, ratonActivo) {
                     if (pantalla == null) return@pointerInput
                     val radioTirador = with(densidad) { 28.dp.toPx() }
                     fun celdaDe(posicion: Offset): PosicionVista {
@@ -125,6 +131,9 @@ fun LienzoTerminal(
                         var ultimo = abajo.position
                         var arrastre = 0f
                         var distanciaAnterior = 0f
+                        var ratonPulsado = false
+                        var ruedaAcumulada = 0f
+                        val inicioGesto = System.currentTimeMillis()
 
                         if (seleccion != null) {
                             val radio = radioTirador
@@ -145,7 +154,8 @@ fun LienzoTerminal(
                             }
                             primerEvento = false
                             if (evento == null) {
-                                // 400 ms sin mover: mantener pulsado = seleccionar palabra.
+                                // 400 ms sin mover: mantener pulsado = seleccionar
+                                // siempre, también con el ratón del remoto activo.
                                 modo = MODO_SELECCION
                                 alIniciarSeleccion(celdaInicial.fila, celdaInicial.columna)
                                 continue
@@ -174,7 +184,35 @@ fun LienzoTerminal(
                             if (modo == MODO_PENDIENTE) {
                                 val distanciaDesdeInicio = (cambio.position - abajo.position).getDistance()
                                 if (distanciaDesdeInicio > viewConfiguration.touchSlop) {
-                                    modo = MODO_DESPLAZAR
+                                    if (ratonActivo) {
+                                        val celda = celdaDe(cambio.position)
+                                        val vertical = kotlin.math.abs(delta.y) >= kotlin.math.abs(delta.x)
+                                        val rapido = System.currentTimeMillis() - inicioGesto < 260
+                                        if (vertical && rapido) {
+                                            modo = MODO_RUEDA
+                                        } else {
+                                            modo = MODO_RATON_ARRASTRE
+                                            alRaton(
+                                                EventoRatonVista(
+                                                    accion = AccionRatonVista.PULSAR,
+                                                    boton = BotonRatonVista.IZQUIERDA,
+                                                    columna = celdaInicial.columna,
+                                                    fila = celdaInicial.fila,
+                                                ),
+                                            )
+                                            ratonPulsado = true
+                                            alRaton(
+                                                EventoRatonVista(
+                                                    accion = AccionRatonVista.ARRASTRAR,
+                                                    boton = BotonRatonVista.IZQUIERDA,
+                                                    columna = celda.columna,
+                                                    fila = celda.fila,
+                                                ),
+                                            )
+                                        }
+                                    } else {
+                                        modo = MODO_DESPLAZAR
+                                    }
                                 }
                             }
                             when (modo) {
@@ -185,6 +223,35 @@ fun LienzoTerminal(
                                         alDesplazar(filas)
                                         arrastre -= filas * altoFila
                                     }
+                                }
+                                MODO_RUEDA -> {
+                                    ruedaAcumulada += delta.y
+                                    val pasos = (ruedaAcumulada / (altoFila * 1.5f)).toInt()
+                                    if (pasos != 0) {
+                                        val accion = if (pasos > 0) AccionRatonVista.RUEDA_ARRIBA else AccionRatonVista.RUEDA_ABAJO
+                                        repeat(kotlin.math.abs(pasos)) {
+                                            alRaton(
+                                                EventoRatonVista(
+                                                    accion = accion,
+                                                    boton = BotonRatonVista.NINGUNO,
+                                                    columna = celdaInicial.columna,
+                                                    fila = celdaInicial.fila,
+                                                ),
+                                            )
+                                        }
+                                        ruedaAcumulada -= pasos * altoFila * 1.5f
+                                    }
+                                }
+                                MODO_RATON_ARRASTRE -> {
+                                    val celda = celdaDe(cambio.position)
+                                    alRaton(
+                                        EventoRatonVista(
+                                            accion = AccionRatonVista.ARRASTRAR,
+                                            boton = BotonRatonVista.IZQUIERDA,
+                                            columna = celda.columna,
+                                            fila = celda.fila,
+                                        ),
+                                    )
                                 }
                                 MODO_SELECCION -> {
                                     val celda = celdaDe(cambio.position)
@@ -202,7 +269,44 @@ fun LienzoTerminal(
                             }
                             cambio.consume()
                         }
-                        if (modo == MODO_PENDIENTE) alTocar()
+                        when (modo) {
+                            MODO_PENDIENTE -> {
+                                if (ratonActivo) {
+                                    alRaton(
+                                        EventoRatonVista(
+                                            accion = AccionRatonVista.PULSAR,
+                                            boton = BotonRatonVista.IZQUIERDA,
+                                            columna = celdaInicial.columna,
+                                            fila = celdaInicial.fila,
+                                        ),
+                                    )
+                                    alRaton(
+                                        EventoRatonVista(
+                                            accion = AccionRatonVista.SOLTAR,
+                                            boton = BotonRatonVista.IZQUIERDA,
+                                            columna = celdaInicial.columna,
+                                            fila = celdaInicial.fila,
+                                        ),
+                                    )
+                                }
+                                alTocar()
+                                alTocarCelda(celdaInicial.fila, celdaInicial.columna)
+                            }
+                            MODO_RATON_ARRASTRE -> {
+                                if (ratonPulsado) {
+                                    val celda = celdaDe(ultimo)
+                                    alRaton(
+                                        EventoRatonVista(
+                                            accion = AccionRatonVista.SOLTAR,
+                                            boton = BotonRatonVista.IZQUIERDA,
+                                            columna = celda.columna,
+                                            fila = celda.fila,
+                                        ),
+                                    )
+                                }
+                            }
+                            else -> Unit
+                        }
                     }
                 },
         ) {
@@ -234,6 +338,8 @@ private const val MODO_SELECCION = 2
 private const val MODO_TIRADOR_INICIO = 3
 private const val MODO_TIRADOR_FIN = 4
 private const val MODO_ZOOM = 5
+private const val MODO_RATON_ARRASTRE = 6
+private const val MODO_RUEDA = 7
 
 /** Pinta la pantalla completa por celdas (filas, tramos y estilos). */
 private fun DrawScope.dibujarTerminal(

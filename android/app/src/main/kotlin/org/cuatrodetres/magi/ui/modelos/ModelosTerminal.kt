@@ -12,6 +12,8 @@ package org.cuatrodetres.magi.ui.modelos
 enum class EstadoSesionVista {
     ABRIENDO,
     ABIERTA,
+    /** Reconectando sola tras una caída (Fase 25). */
+    RECONECTANDO,
     CAIDA,
 }
 
@@ -26,10 +28,20 @@ data class SesionVista(
     val abiertaEn: Long? = null,
     /** Número de sesión de ese host: 1, 2… (nombre `host (n)`). */
     val numero: Int = 1,
+    /** Título que puso el remoto (OSC 0/2). */
+    val tituloRemoto: String? = null,
+    /** Nombre puesto por la persona; gana al del remoto. */
+    val tituloPersonalizado: String? = null,
+    /** Posición en la lista de pestañas (0 = primera). */
+    val orden: Int = 0,
+    /** Intento de reconexión automática en curso. */
+    val intentoReconexion: Int = 0,
 ) {
-    /** Nombre visible: `host` o `host (2)` (F3). */
+    /** Nombre visible: el renombrado, el del remoto o `host (n)` (F3/F25). */
     val titulo: String
-        get() = if (numero > 1) hostNombre + " (" + numero + ")" else hostNombre
+        get() = tituloPersonalizado?.takeIf { it.isNotBlank() }
+            ?: tituloRemoto?.takeIf { it.isNotBlank() }
+            ?: if (numero > 1) hostNombre + " (" + numero + ")" else hostNombre
 }
 
 /** Resultado de abrir una sesión (§4.3): id de la sesión o el motivo del fallo. */
@@ -52,6 +64,7 @@ fun numerarSesiones(sesiones: List<SesionVista>): List<SesionVista> {
 fun glifoSesion(estado: EstadoSesionVista): String = when (estado) {
     EstadoSesionVista.ABRIENDO -> "◐"
     EstadoSesionVista.ABIERTA -> "●"
+    EstadoSesionVista.RECONECTANDO -> "↻"
     EstadoSesionVista.CAIDA -> "✕"
 }
 
@@ -214,6 +227,8 @@ sealed interface TeclaVista {
     data object Escape : TeclaVista
     data object Tab : TeclaVista
     data object Intro : TeclaVista
+    /** Mayús+Intro (⇧⏎): la tecla de salto de línea de Claude Code. */
+    data object IntroMayus : TeclaVista
     data object Retroceso : TeclaVista
     data object Arriba : TeclaVista
     data object Abajo : TeclaVista

@@ -89,6 +89,12 @@ pub fn permisos_de_esta_plataforma() -> PermisosCarpeta {
 pub struct OpcionesPasada<'a> {
     pub politica_borrados: PoliticaBorrados,
     pub trabajo_vivo: &'a dyn Fn(&str, &str) -> bool,
+    /// Marcas de sudo del propio equipo que van en su fichero (Fase 25).
+    pub marcas_sudo: &'a [magi_nucleo::sincronizacion::formato::MarcaSudoDocumento],
+    /// Si `marcas_sudo` viene vacío, conservar las marcas del fichero propio
+    /// existente (pasadas del cliente; el servidor publica las suyas con la
+    /// lista explícita, también vacía para retirarlas).
+    pub conservar_marcas_propias: bool,
 }
 
 impl<'a> OpcionesPasada<'a> {
@@ -99,6 +105,8 @@ impl<'a> OpcionesPasada<'a> {
         Self {
             politica_borrados: politica,
             trabajo_vivo: &ninguno,
+            marcas_sudo: &[],
+            conservar_marcas_propias: false,
         }
     }
 }
@@ -148,6 +156,42 @@ pub fn pasada_con_aviso(
     )
 }
 
+/// Lee las marcas del fichero propio ya escrito (para que una pasada del
+/// cliente que solo cambia el inventario no las borre). Cualquier fallo se
+/// traduce en vacío: el servidor volverá a publicar las suyas.
+fn marcas_propias_del_fichero(
+    conexion: &Connection,
+    rutas: &Rutas,
+    config: &Config,
+    claves: &[cifrado::ClaveSincronizacion],
+) -> Vec<magi_nucleo::sincronizacion::formato::MarcaSudoDocumento> {
+    let Some(carpeta) = config.sincronizacion.ruta_carpeta(&rutas.hogar) else {
+        return Vec::new();
+    };
+    let Some(clave) = claves.first() else {
+        return Vec::new();
+    };
+    let Ok(este) = crate::almacen::equipos::este(conexion) else {
+        return Vec::new();
+    };
+    let ruta = carpeta.join(magi_nucleo::sincronizacion::carpeta::nombre_fichero(
+        &este.uuid,
+    ));
+    let Ok(bytes) = magi_nucleo::sincronizacion::carpeta::leer(&ruta) else {
+        return Vec::new();
+    };
+    let Ok(plano) = clave.descifrar(&bytes) else {
+        return Vec::new();
+    };
+    let Ok(claro) = magi_nucleo::sincronizacion::formato::separar(&plano) else {
+        return Vec::new();
+    };
+    let Ok(documento) = magi_nucleo::sincronizacion::formato::parsear(&claro.json) else {
+        return Vec::new();
+    };
+    documento.marca_sudo
+}
+
 /// Cuerpo de las pasadas del escritorio, con el `chmod` del fichero propio
 /// inyectable (superficie de pruebas, ver `ficheros::escribir_atomico_con`).
 #[doc(hidden)]
@@ -168,9 +212,16 @@ pub fn pasada_con_aviso_y_ajuste(
     let copia_previa = |conn: &Connection| -> Result<PathBuf> {
         crate::copias::copiar(conn, rutas, config.sincronizacion.copias)
     };
+    let propias: Vec<magi_nucleo::sincronizacion::formato::MarcaSudoDocumento> =
+        if opciones.conservar_marcas_propias && opciones.marcas_sudo.is_empty() {
+            marcas_propias_del_fichero(conexion, rutas, config, claves)
+        } else {
+            opciones.marcas_sudo.to_vec()
+        };
     let nucleo = magi_nucleo::sincronizacion::OpcionesPasada {
         politica_borrados: opciones.politica_borrados,
         trabajo_vivo: opciones.trabajo_vivo,
+        marcas_sudo: &propias,
         al_aplicar: if config.exportar_al_guardar {
             Some(&exportar as &dyn Fn(&Connection))
         } else {

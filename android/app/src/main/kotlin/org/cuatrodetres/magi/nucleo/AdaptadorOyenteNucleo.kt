@@ -4,7 +4,12 @@ import org.cuatrodetres.magi.ui.modelos.AccionEnCursoVista
 import org.cuatrodetres.magi.ui.modelos.EjecucionVista
 import org.cuatrodetres.magi.ui.modelos.EstadoLogsVista
 import org.cuatrodetres.magi.ui.modelos.EstadoSincronizacionVista
+import org.cuatrodetres.magi.ui.modelos.AvisoTerminalVista
+import org.cuatrodetres.magi.ui.modelos.CopiaRemotaVista
+import org.cuatrodetres.magi.ui.modelos.EstadoReconexionMovilVista
+import org.cuatrodetres.magi.ui.modelos.EventoTerminalVista
 import org.cuatrodetres.magi.ui.modelos.HostFlotaVista
+import org.cuatrodetres.magi.ui.modelos.MarcaSudoVista
 import org.cuatrodetres.magi.ui.modelos.PantallaVista
 import org.cuatrodetres.magi.ui.modelos.PeticionDialogoVista
 import org.cuatrodetres.magi.ui.modelos.ResultadoServicioVista
@@ -39,6 +44,8 @@ class AdaptadorOyenteNucleo(
     private val alRecibirAccionHecha: (ResultadoServicioVista) -> Unit = {},
     private val alRecibirAvisoLogs: (EstadoLogsVista) -> Unit = {},
     private val alRecibirEjecuciones: (List<EjecucionVista>) -> Unit = {},
+    private val alRecibirMarcas: (List<MarcaSudoVista>) -> Unit = {},
+    private val alRecibirEventoTerminal: (EventoTerminalVista) -> Unit = {},
 ) : OyenteNucleo {
 
     @Volatile
@@ -97,5 +104,29 @@ class AdaptadorOyenteNucleo(
 
     override fun ejecuciones(lista: List<EjecucionMovil>) {
         alRecibirEjecuciones(lista.map { it.aVista() })
+    }
+
+    // -----------------------------------------------------------------------
+    // Fase 25: marcas de sudo y eventos del terminal.
+    // -----------------------------------------------------------------------
+
+    override fun marcasCambiadas(lista: List<MarcaSudoMovil>) {
+        alRecibirMarcas(lista.map { it.aVista() })
+    }
+
+    override fun titulo(sesion: ULong, titulo: String) {
+        alRecibirEventoTerminal(EventoTerminalVista.Titulo(sesion.toLong(), titulo))
+    }
+
+    override fun aviso(aviso: AvisoMovil) {
+        alRecibirEventoTerminal(EventoTerminalVista.Aviso(aviso.aVista()))
+    }
+
+    override fun copiaRemota(copia: CopiaRemotaMovil) {
+        alRecibirEventoTerminal(EventoTerminalVista.CopiaRemota(copia.aVista()))
+    }
+
+    override fun estadoReconexion(estado: EstadoReconexionMovil) {
+        alRecibirEventoTerminal(EventoTerminalVista.Reconexion(estado.aVista()))
     }
 }
