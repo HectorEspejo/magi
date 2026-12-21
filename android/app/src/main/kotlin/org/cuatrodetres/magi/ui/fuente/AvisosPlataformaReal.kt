@@ -49,4 +49,28 @@ class AvisosPlataformaReal(
 
     override suspend fun guardarAjustesMovil(ajustes: AjustesMovilVista): List<String> =
         preferencias.guardarAjustesMovil(ajustes)
+
+    override suspend fun carpetaEscrituraPedida(): Boolean =
+        preferencias.carpetaEscrituraPedida()
+
+    override suspend fun marcarCarpetaEscrituraPedida() =
+        preferencias.marcarCarpetaEscrituraPedida()
+
+    override suspend fun avisoSyncthingVisto(): Boolean =
+        preferencias.avisoSyncthingVisto()
+
+    override suspend fun marcarAvisoSyncthingVisto() =
+        preferencias.marcarAvisoSyncthingVisto()
+
+    override suspend fun seguirEquipoUuid(): String? =
+        preferencias.primeraLectura().seguirEquipoUuid
+
+    override suspend fun guardarSeguirEquipo(uuid: String?) =
+        preferencias.guardarSeguirEquipo(uuid)
+
+    override suspend fun ajustesPropios(): Set<String> =
+        preferencias.primeraLectura().ajustesPropios
+
+    override suspend fun guardarAjustesPropios(claves: Set<String>) =
+        preferencias.guardarAjustesPropios(claves)
 }

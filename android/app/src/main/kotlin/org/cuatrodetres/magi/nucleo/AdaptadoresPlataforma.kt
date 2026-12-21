@@ -51,6 +51,28 @@ class CarpetaMovilAdaptada(
             throw e.aNucleo()
         }
     }
+
+    override fun puedeEscribir(): Boolean = try {
+        carpeta.puedeEscribir()
+    } catch (e: ErrorPlataforma) {
+        throw e.aNucleo()
+    }
+
+    override fun escribirPropio(nombre: String, bytes: ByteArray) {
+        try {
+            carpeta.escribirPropio(nombre, bytes)
+        } catch (e: ErrorPlataforma) {
+            throw e.aNucleo()
+        }
+    }
+
+    override fun borrarPropio(nombre: String) {
+        try {
+            carpeta.borrarPropio(nombre)
+        } catch (e: ErrorPlataforma) {
+            throw e.aNucleo()
+        }
+    }
 }
 
 /** LlaveroMovil del núcleo sobre el llavero AES-GCM del Keystore. */
@@ -105,4 +127,38 @@ class FirmanteMovilAdaptado(
             throw e.aNucleo()
         }
     }
+
+    override fun aliasLegado(): String = firmante.aliasLegado()
+
+    override fun admiteEd25519(): Boolean = firmante.admiteEd25519()
+
+    override fun crear(alias: String, tipo: String): ByteArray = try {
+        firmante.crear(alias, tipo)
+    } catch (e: ErrorPlataforma) {
+        throw e.aNucleo()
+    }
+
+    override fun importar(alias: String, tipo: String, pkcs8: ByteArray, publicaSpki: ByteArray) {
+        try {
+            firmante.importar(alias, tipo, pkcs8, publicaSpki)
+        } catch (e: ErrorPlataforma) {
+            throw e.aNucleo()
+        }
+    }
+
+    override fun firmarAlias(alias: String, algoritmo: String, datos: ByteArray): ByteArray = try {
+        firmante.firmarAlias(alias, algoritmo, datos)
+    } catch (e: ErrorPlataforma) {
+        throw e.aNucleo()
+    }
+
+    override fun borrarClave(alias: String) {
+        try {
+            firmante.borrarClave(alias)
+        } catch (e: ErrorPlataforma) {
+            throw e.aNucleo()
+        }
+    }
+
+    override fun seguridad(alias: String): String = firmante.seguridad(alias)
 }

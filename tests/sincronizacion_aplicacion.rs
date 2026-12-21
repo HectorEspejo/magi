@@ -1480,6 +1480,7 @@ fn documento_con(
         huellas: Vec::new(),
         equipos_quitados: Vec::new(),
         marca_sudo: Vec::new(),
+        ajustes_deliberacion: None,
     }
 }
 

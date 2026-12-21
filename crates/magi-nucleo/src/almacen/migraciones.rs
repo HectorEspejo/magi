@@ -26,8 +26,9 @@ pub const MIGRACIONES: &[&str] = &[
 /// los escritorios remotos, la 9 de los servicios de la Fase 13, la 10 del
 /// terminal de la Fase 15, la 11 de las sesiones persistentes de la Fase 16,
 /// la 12 de los agentes de IA de la Fase 18, la 13 de la clave y los modos de
-/// la Fase 18b y la 14 de las marcas de sudo de la Fase 25).
-pub const VERSION_BD: i64 = MIGRACIONES.len() as i64 + 8;
+/// la Fase 18b, la 14 de las marcas de sudo de la Fase 25 y la 15 de las
+/// claves del móvil y los ajustes publicados de la Fase 26).
+pub const VERSION_BD: i64 = MIGRACIONES.len() as i64 + 9;
 
 /// Rechaza una base de datos creada por una versión más nueva de MAGI: las
 /// migraciones solo van hacia delante y el fichero no se toca. Se llama antes
@@ -661,6 +662,31 @@ CREATE INDEX IF NOT EXISTS idx_marcas_sudo_host ON MARCAS_SUDO(host_id);
 CREATE INDEX IF NOT EXISTS idx_marcas_sudo_equipo ON MARCAS_SUDO(equipo_id);
 "#;
 
+/// Fase 26: claves del móvil (propias del equipo; el escritorio deja la tabla
+/// vacía), la clave elegida por host (propia del móvil, no viaja, SET NULL) y
+/// los ajustes de deliberación del último fichero bueno de cada equipo. Sin
+/// `CHECK` sobre las enumeraciones: se validan en código.
+const MIGRACION_15_CLAVES_MOVIL: &str = r#"
+CREATE TABLE IF NOT EXISTS CLAVES_MOVIL (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    alias         TEXT    NOT NULL UNIQUE,
+    nombre        TEXT    NOT NULL UNIQUE,
+    tipo          TEXT    NOT NULL,
+    bits          INTEGER,
+    origen        TEXT    NOT NULL,
+    publica       TEXT    NOT NULL,
+    huella        TEXT    NOT NULL UNIQUE,
+    seguridad     TEXT    NOT NULL DEFAULT 'tee',
+    por_defecto   INTEGER NOT NULL DEFAULT 0,
+    creada_en     INTEGER NOT NULL,
+    ultimo_uso_en INTEGER,
+    invalidada_en INTEGER
+);
+
+ALTER TABLE HOSTS ADD COLUMN clave_movil_id INTEGER REFERENCES CLAVES_MOVIL(id) ON DELETE SET NULL;
+ALTER TABLE EQUIPOS ADD COLUMN ajustes_json TEXT;
+"#;
+
 /// Rellena la migración 7: crea la fila de este equipo y da uuid, versión y
 /// vector a todo lo que ya existía. En las identidades el uuid es UUIDv5 de la
 /// huella; en el resto, un v4 nuevo. Se ejecuta dentro de la transacción de
@@ -913,6 +939,17 @@ pub fn aplicar(
         if actual < 14 {
             transaccion.execute_batch(MIGRACION_14_MARCAS_SUDO)?;
             transaccion.pragma_update(None, "user_version", 14)?;
+        }
+        transaccion.commit()?;
+    }
+    if version < 15 {
+        let transaccion =
+            conexion.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let actual: i64 = transaccion.query_row("PRAGMA user_version", [], |fila| fila.get(0))?;
+        rechazar_si_es_mas_nueva(actual)?;
+        if actual < 15 {
+            transaccion.execute_batch(MIGRACION_15_CLAVES_MOVIL)?;
+            transaccion.pragma_update(None, "user_version", 15)?;
         }
         transaccion.commit()?;
     }

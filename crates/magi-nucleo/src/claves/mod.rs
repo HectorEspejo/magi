@@ -6,6 +6,8 @@ mod comun;
 
 pub mod der_a_ssh;
 pub mod firmante;
+pub mod movil;
+pub mod spki;
 pub mod x509_a_openssh;
 
 pub use firmante::Firmante;

@@ -2,7 +2,7 @@
 //! firmante, sesiones, conexiones por host, túneles, sincronización y diálogos.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use magi_nucleo::almacen::Almacen;
@@ -237,6 +237,16 @@ pub enum FaseSincro {
     Sincronizando,
     EsperandoClave,
     ErrorCarpeta,
+    ActivaSinEscritura,
+    EnPausa,
+    Quitado,
+}
+
+/// Borrados masivos que esperan decisión (Fase 26).
+pub struct PendientesSincro {
+    pub hosts: Vec<String>,
+    pub total_hosts: usize,
+    pub copia: std::path::PathBuf,
 }
 
 /// Estado en memoria de la sincronización del móvil.
@@ -248,6 +258,10 @@ pub struct EstadoSincro {
     pub ultima_pasada: Option<i64>,
     pub avisos: Vec<String>,
     pub error: Option<String>,
+    pub permiso_escritura: bool,
+    pub en_pausa: bool,
+    pub pendientes: Option<PendientesSincro>,
+    pub quitado_por: Option<String>,
 }
 
 impl Default for EstadoSincro {
@@ -260,6 +274,10 @@ impl Default for EstadoSincro {
             ultima_pasada: None,
             avisos: Vec::new(),
             error: None,
+            permiso_escritura: false,
+            en_pausa: false,
+            pendientes: None,
+            quitado_por: None,
         }
     }
 }
@@ -330,6 +348,14 @@ pub struct EstadoNucleo {
     pub marcas_publicadas: Mutex<Vec<crate::api::MarcaSudoMovil>>,
     /// Captura abierta en el modo historial (Fase 25).
     pub historial_activo: Mutex<Option<HistorialActivo>>,
+    /// Borrados pendientes con «Deshacer» (Fase 26).
+    pub borrados_pendientes: Mutex<Vec<crate::inventario::PendienteBorrado>>,
+    /// Ajustes de deliberación publicados por los equipos, para emitir solo si
+    /// cambian (Fase 26).
+    pub ajustes_publicados: Mutex<Vec<crate::api::AjustesEquipoMovil>>,
+    /// Instante (ms epoch) en que vence la pasada programada tras un cambio
+    /// local; 0 = ninguna (Fase 26).
+    pub pasada_programada_ms: AtomicI64,
     /// Copias del remoto (OSC 52) pendientes de permiso, por host.
     pub copias_pendientes: Mutex<HashMap<String, CopiaPendiente>>,
     // ------------------------------------------------------------------
@@ -395,6 +421,9 @@ impl EstadoNucleo {
             ultimo_error: Mutex::new(HashMap::new()),
             marcas_publicadas: Mutex::new(Vec::new()),
             historial_activo: Mutex::new(None),
+            borrados_pendientes: Mutex::new(Vec::new()),
+            ajustes_publicados: Mutex::new(Vec::new()),
+            pasada_programada_ms: AtomicI64::new(0),
             copias_pendientes: Mutex::new(HashMap::new()),
             ajustes: std::sync::RwLock::new(crate::ajustes::AjustesNucleo::por_defecto()),
             siguiente_id: AtomicU64::new(1),

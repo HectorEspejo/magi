@@ -298,7 +298,6 @@ fun agruparFlota(
 ): List<BloqueFlotaVista> {
     val porGrupo = hosts.groupBy { it.grupoUuid }
     val bloques = grupos
-        .sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it.nombre })
         .mapNotNull { grupo ->
             val delGrupo = porGrupo[grupo.uuid].orEmpty()
                 .sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it.nombre })

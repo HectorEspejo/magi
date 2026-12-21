@@ -150,6 +150,59 @@ impl Firmante for FirmanteNucleo {
             .firmar(datos.to_vec())
             .map_err(|error| error.to_string())
     }
+
+    fn admite_ed25519(&self) -> bool {
+        self.movil.admite_ed25519()
+    }
+
+    fn crear(&self, alias: &str, tipo: &str) -> Result<Vec<u8>, String> {
+        self.movil
+            .crear(alias.to_string(), tipo.to_string())
+            .map_err(|error| error.to_string())
+    }
+
+    fn importar(
+        &self,
+        alias: &str,
+        tipo: &str,
+        pkcs8: &[u8],
+        publica_spki: &[u8],
+    ) -> Result<(), String> {
+        self.movil
+            .importar(
+                alias.to_string(),
+                tipo.to_string(),
+                pkcs8.to_vec(),
+                publica_spki.to_vec(),
+            )
+            .map_err(|error| error.to_string())
+    }
+
+    fn firmar_alias(&self, alias: &str, algoritmo: &str, datos: &[u8]) -> Result<Vec<u8>, String> {
+        self.movil
+            .firmar_alias(alias.to_string(), algoritmo.to_string(), datos.to_vec())
+            .map_err(|error| error.to_string())
+    }
+
+    fn borrar_clave(&self, alias: &str) -> Result<(), String> {
+        self.movil
+            .borrar_clave(alias.to_string())
+            .map_err(|error| error.to_string())
+    }
+
+    fn seguridad(&self, alias: &str) -> String {
+        self.movil.seguridad(alias.to_string())
+    }
+
+    fn alias_legado(&self) -> String {
+        self.movil.alias_legado()
+    }
+
+    fn olvidar_clave(&self) -> Result<(), String> {
+        self.movil
+            .olvidar_clave()
+            .map_err(|error| error.to_string())
+    }
 }
 
 /// Línea OpenSSH y huella SHA256 de la clave del móvil (informe §7.2).

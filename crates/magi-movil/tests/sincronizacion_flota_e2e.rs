@@ -55,14 +55,16 @@ async fn la_sincronizacion_difunde_la_flota_con_los_hosts_que_trae() {
     nombres.sort_unstable();
     assert_eq!(nombres, ["caido", "db-01", "web-01"]);
 
-    // Dejar de sincronizar vacía el inventario y Flota también se entera.
+    // Desde la Fase 26, dejar de sincronizar conserva el inventario propio:
+    // se borra el fichero y la clave, pero los hosts siguen en Flota.
     nucleo
         .dejar_de_sincronizar()
         .await
         .expect("dejando de sincronizar");
-    esperar_flota(prueba.oyente(), Duration::from_secs(5), |lista| {
-        lista.is_empty()
+    let lista = esperar_flota(prueba.oyente(), Duration::from_secs(5), |lista| {
+        lista.len() == 3
     })
     .await;
-    assert!(nucleo.flota(None).expect("flota").is_empty());
+    assert_eq!(lista.len(), 3);
+    assert_eq!(nucleo.flota(None).expect("flota").len(), 3);
 }

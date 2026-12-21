@@ -19,6 +19,8 @@ pub const IMPORTACION: &str = "importacion";
 pub const EXPORTACION: &str = "exportacion";
 pub const CLAVE_GENERADA: &str = "clave_generada";
 pub const CLAVE_IMPORTADA: &str = "clave_importada";
+/// Fase 26: se borró una clave del móvil (nombre y huella).
+pub const CLAVE_BORRADA: &str = "clave_borrada";
 pub const REFERENCIA_REVOCADA: &str = "referencia_revocada";
 pub const SONDEO_FALLIDO: &str = "sondeo_fallido";
 pub const SONDEO_RECUPERADO: &str = "sondeo_recuperado";
@@ -184,7 +186,7 @@ pub const SUDO_RETENCION_LIBERADA: &str = "sudo_retencion_liberada";
 /// equipo (host, equipo, tipo y si tenía ptrace).
 pub const MARCA_SUDO_RESPETADA: &str = "marca_sudo_respetada";
 
-pub const TIPOS: [&str; 75] = [
+pub const TIPOS: [&str; 76] = [
     CONEXION_ABIERTA,
     CONEXION_FALLIDA,
     HUELLA_ACEPTADA,
@@ -193,6 +195,7 @@ pub const TIPOS: [&str; 75] = [
     EXPORTACION,
     CLAVE_GENERADA,
     CLAVE_IMPORTADA,
+    CLAVE_BORRADA,
     REFERENCIA_REVOCADA,
     SONDEO_FALLIDO,
     SONDEO_RECUPERADO,
@@ -286,7 +289,12 @@ pub const FILTROS: [(&str, &[&str]); 11] = [
     ),
     (
         "claves",
-        &[CLAVE_GENERADA, CLAVE_IMPORTADA, REFERENCIA_REVOCADA],
+        &[
+            CLAVE_GENERADA,
+            CLAVE_IMPORTADA,
+            CLAVE_BORRADA,
+            REFERENCIA_REVOCADA,
+        ],
     ),
     ("importación", &[IMPORTACION, EXPORTACION]),
     (
@@ -522,8 +530,8 @@ mod pruebas {
         ];
         assert_eq!(
             TIPOS.len(),
-            75,
-            "65 de antes, los ocho de la 18b, uno de la 18c y uno de la 25"
+            76,
+            "65 de antes, los ocho de la 18b, uno de la 18c, uno de la 25 y clave_borrada de la 26"
         );
         let filtro_agentes = FILTROS
             .iter()

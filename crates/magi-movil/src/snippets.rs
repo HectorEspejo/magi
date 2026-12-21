@@ -174,9 +174,11 @@ pub fn snippets(
         let inventario = leer_inventario(almacen)?;
         Ok::<_, anyhow::Error>(filtrar_snippets(&inventario, filtro.as_deref(), None))
     })?;
-    resultado.map_err(|error| ErrorNucleo::General {
+    let mut lista = resultado.map_err(|error| ErrorNucleo::General {
         detalle: format!("leyendo los snippets: {error:#}"),
-    })
+    })?;
+    lista.retain(|snippet| !crate::inventario::esta_pendiente(estado, "snippet", &snippet.uuid));
+    Ok(lista)
 }
 
 /// Los snippets que tienen ese host entre sus destinos (informe §6.2).
@@ -204,6 +206,11 @@ pub fn snippets_de_host(
 
 /// Detalle de un snippet por su uuid de sincronización (informe §5.1).
 pub fn snippet(estado: &EstadoNucleo, uuid: &str) -> Result<SnippetMovil, ErrorNucleo> {
+    if crate::inventario::esta_pendiente(estado, "snippet", uuid) {
+        return Err(ErrorNucleo::NoEncontrado {
+            detalle: format!("el snippet {uuid}"),
+        });
+    }
     let uuid_pedido = uuid.to_string();
     let resultado = con_almacen(estado, move |almacen| {
         let inventario = leer_inventario(almacen)?;

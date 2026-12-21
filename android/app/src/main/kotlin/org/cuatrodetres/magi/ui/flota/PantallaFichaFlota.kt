@@ -66,6 +66,9 @@ fun PantallaFichaFlota(
     alAbrirSnippets: () -> Unit,
     alAlternarTunel: (TunelVista) -> Unit,
     modifier: Modifier = Modifier,
+    alEditar: (() -> Unit)? = null,
+    alBorrar: (() -> Unit)? = null,
+    alProbarInstalar: (() -> Unit)? = null,
 ) {
     val escritorio = ficha.tipo.esEscritorio
     val detalleFlota = ficha.flota
@@ -141,6 +144,33 @@ fun PantallaFichaFlota(
                         modifier = Modifier.weight(1f),
                     )
                 }
+                if (alProbarInstalar != null) {
+                    BotonCabina(
+                        texto = stringResource(R.string.edicion_probar_instalar),
+                        alPulsar = alProbarInstalar,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            }
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            alEditar?.let {
+                BotonCabina(
+                    texto = stringResource(R.string.tunel_editar),
+                    alPulsar = it,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+            alBorrar?.let {
+                BotonCabina(
+                    texto = stringResource(R.string.claves_borrar),
+                    alPulsar = it,
+                    destructivo = true,
+                    modifier = Modifier.weight(1f),
+                )
             }
         }
 

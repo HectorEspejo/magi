@@ -51,6 +51,8 @@ fun FilaTunel(
     alDescartar: (TunelVista) -> Unit,
     modifier: Modifier = Modifier,
     mostrarHost: Boolean = false,
+    alEditar: ((TunelVista) -> Unit)? = null,
+    alBorrar: ((TunelVista) -> Unit)? = null,
 ) {
     val descripcion = stringResource(
         R.string.tuneles_descripcion_fila,
@@ -214,6 +216,10 @@ fun FilaTunel(
                     alPulsar = { alAbrirNavegador(tunel) },
                     habilitado = urlNavegador(tunel) != null,
                 )
+            }
+            if (!tunel.temporal) {
+                alEditar?.let { BotonCabina(stringResource(R.string.tunel_editar), alPulsar = { it(tunel) }) }
+                alBorrar?.let { BotonCabina(stringResource(R.string.tunel_borrar), alPulsar = { it(tunel) }, destructivo = true) }
             }
         }
     }

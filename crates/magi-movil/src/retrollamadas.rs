@@ -29,6 +29,17 @@ pub trait CarpetaMovil: Send + Sync {
 
     /// Lee un fichero de la carpeta, como mucho maximo bytes.
     fn leer(&self, nombre: String, maximo: u64) -> Result<Vec<u8>, ErrorNucleo>;
+
+    /// ¿El permiso SAF actual incluye escritura?
+    fn puede_escribir(&self) -> bool;
+
+    /// Escribe el fichero propio (`nombre` = magi-<uuid>.age) de forma atómica:
+    /// la app usa un temporal con un nombre que no casa con magi-<uuid>.age y
+    /// luego sustituye. Nunca escribe el fichero de otro equipo.
+    fn escribir_propio(&self, nombre: String, bytes: Vec<u8>) -> Result<(), ErrorNucleo>;
+
+    /// Borra el fichero propio (nunca el de otro equipo). No falla si no está.
+    fn borrar_propio(&self, nombre: String) -> Result<(), ErrorNucleo>;
 }
 
 /// Llavero del móvil: ficheros cifrados con AES-256-GCM y una clave del
@@ -46,19 +57,54 @@ pub trait LlaveroMovil: Send + Sync {
     fn borrar(&self, clave: String) -> Result<(), ErrorNucleo>;
 }
 
-/// Firmante de la clave del móvil: la clave privada vive en el Android Keystore
-/// (ECDSA P-256) y nunca sale de él. El núcleo pide la firma DER fuera del hilo
-/// de tokio (informe §7.2).
+/// Firmante de las claves del móvil: las privadas viven en el Android Keystore
+/// y nunca salen de él (Fase 26). Los métodos de la Fase 11 (`clave_publica_x509`,
+/// `firmar`, `olvidar_clave`) se conservan para la clave heredada.
 #[uniffi::export(foreign)]
 pub trait FirmanteMovil: Send + Sync {
-    /// Clave pública X.509 (DER) de la clave del móvil.
+    /// Clave pública X.509 (DER) de la clave heredada de la Fase 11.
     fn clave_publica_x509(&self) -> Result<Vec<u8>, ErrorNucleo>;
 
-    /// Firma con SHA256withECDSA; devuelve la firma DER.
+    /// Firma SHA256withECDSA de la clave heredada; devuelve la firma DER.
     fn firmar(&self, datos: Vec<u8>) -> Result<Vec<u8>, ErrorNucleo>;
 
-    /// Borra del Keystore la clave del móvil (solo para «borrar todos los datos»).
+    /// Borra del Keystore la clave heredada (solo para «borrar todos los datos»).
     fn olvidar_clave(&self) -> Result<(), ErrorNucleo>;
+
+    /// Alias de la clave heredada en el Keystore.
+    fn alias_legado(&self) -> String;
+
+    /// ¿Este Keystore crea e importa claves Ed25519?
+    fn admite_ed25519(&self) -> bool;
+
+    /// Crea una clave (`ed25519` o `ecdsa-p256`) y devuelve la pública X.509
+    /// (DER). StrongBox si existe; si no, TEE.
+    fn crear(&self, alias: String, tipo: String) -> Result<Vec<u8>, ErrorNucleo>;
+
+    /// Importa una clave PKCS#8 DER al Keystore. Falla con `NoAdmitido` si el
+    /// movil no la admite.
+    fn importar(
+        &self,
+        alias: String,
+        tipo: String,
+        pkcs8: Vec<u8>,
+        publica_spki: Vec<u8>,
+    ) -> Result<(), ErrorNucleo>;
+
+    /// Firma con la clave del alias y el algoritmo SSH indicado; devuelve la
+    /// firma en bruto (DER para ECDSA, bytes para RSA y Ed25519).
+    fn firmar_alias(
+        &self,
+        alias: String,
+        algoritmo: String,
+        datos: Vec<u8>,
+    ) -> Result<Vec<u8>, ErrorNucleo>;
+
+    /// Borra la clave del alias del Keystore.
+    fn borrar_clave(&self, alias: String) -> Result<(), ErrorNucleo>;
+
+    /// `strongbox` o `tee`.
+    fn seguridad(&self, alias: String) -> String;
 }
 
 /// Oyente del núcleo: pantallas en tramos (como mucho a 30 fps), listas
@@ -117,4 +163,13 @@ pub trait OyenteNucleo: Send + Sync {
 
     /// Estado de la reconexión automática de una pestaña.
     fn estado_reconexion(&self, estado: crate::api::EstadoReconexionMovil);
+
+    // -------------------- Fase 26 --------------------
+
+    /// Ajustes de deliberación publicados por los equipos, cuando cambian.
+    fn ajustes_cambiados(&self, lista: Vec<crate::api::AjustesEquipoMovil>);
+
+    /// Avisos de la sincronización que la app debe enseñar (por ejemplo, el
+    /// aviso único al pasar a escritor o la falta de permiso de escritura).
+    fn aviso_sincronizacion(&self, texto: String);
 }

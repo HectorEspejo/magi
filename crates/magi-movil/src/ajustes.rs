@@ -413,6 +413,99 @@ fn normalizar_motores(motores: Vec<String>, avisos: &mut Vec<String>) -> Vec<Str
     limpios
 }
 
+// ===========================================================================
+// Ajustes de deliberación publicados por los escritorios (Fase 26)
+// ===========================================================================
+
+use crate::api::AjustesEquipoMovil;
+
+fn leer_publicados(estado: &EstadoNucleo) -> Result<Vec<AjustesEquipoMovil>, ErrorNucleo> {
+    let filas = crate::estado::con_almacen(estado, |almacen| {
+        magi_nucleo::almacen::equipos::listar(almacen.conexion())
+    })
+    .map_err(|e| ErrorNucleo::General {
+        detalle: e.to_string(),
+    })?
+    .map_err(|e| ErrorNucleo::General {
+        detalle: format!("{e:#}"),
+    })?;
+    let mut lista = Vec::new();
+    for equipo in filas {
+        let publica = equipo.ajustes_json.is_some();
+        if !publica && !matches!(equipo.plataforma.as_str(), "linux" | "macos") {
+            continue;
+        }
+        if equipo.estado == magi_nucleo::almacen::equipos::ESTADO_QUITADO {
+            continue;
+        }
+        let ajustes = equipo.ajustes_json.as_deref().and_then(|json| {
+            magi_nucleo::sincronizacion::formato::AjustesDeliberacionDocumento::desde_json(json)
+        });
+        lista.push(AjustesEquipoMovil {
+            equipo_uuid: equipo.uuid,
+            equipo_nombre: equipo.nombre,
+            plataforma: equipo.plataforma,
+            carga_por_nucleo: ajustes.as_ref().map(|a| a.carga_por_nucleo),
+            memoria_pct: ajustes.as_ref().map(|a| a.memoria_pct),
+            disco_pct: ajustes.as_ref().map(|a| a.disco_pct),
+            backup_horas: ajustes.as_ref().map(|a| a.backup_horas),
+            salud_max_min: ajustes.as_ref().map(|a| a.salud_max_min),
+        });
+    }
+    lista.sort_by(|a, b| a.equipo_nombre.cmp(&b.equipo_nombre));
+    Ok(lista)
+}
+
+/// Equipos que se pueden seguir: los escritorios (linux y macOS) y los que
+/// publican ajustes, más este equipo si los publicara (no es el caso).
+pub fn equipos_para_seguir(estado: &EstadoNucleo) -> Result<Vec<AjustesEquipoMovil>, ErrorNucleo> {
+    let lista = leer_publicados(estado)?;
+    Ok(lista
+        .into_iter()
+        .filter(|equipo| {
+            matches!(equipo.plataforma.as_str(), "linux" | "macos")
+                || equipo.carga_por_nucleo.is_some()
+        })
+        .collect())
+}
+
+/// Ajustes publicados por un equipo, o None si no publica (valen los de por
+/// defecto).
+pub fn ajustes_publicados(
+    estado: &EstadoNucleo,
+    equipo_uuid: String,
+) -> Result<Option<AjustesEquipoMovil>, ErrorNucleo> {
+    let lista = leer_publicados(estado)?;
+    Ok(lista
+        .into_iter()
+        .find(|equipo| equipo.equipo_uuid == equipo_uuid)
+        .filter(|equipo| equipo.carga_por_nucleo.is_some()))
+}
+
+/// Publica la lista de ajustes publicados en el oyente si cambió.
+pub fn emitir_ajustes_publicados(estado: &EstadoNucleo) {
+    let Ok(lista) = leer_publicados(estado) else {
+        return;
+    };
+    let cambiada = match estado.ajustes_publicados.lock() {
+        Ok(mut anteriores) => {
+            if *anteriores == lista {
+                false
+            } else {
+                *anteriores = lista.clone();
+                true
+            }
+        }
+        Err(_) => true,
+    };
+    if cambiada {
+        estado.retrollamadas.oyente.ajustes_cambiados(lista);
+    }
+}
+
+/// Evita un aviso de importación cuando el módulo se usa sin el helper.
+pub fn _tipo_temporal() {}
+
 #[cfg(test)]
 mod pruebas {
     use super::*;

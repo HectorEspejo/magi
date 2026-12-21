@@ -494,13 +494,23 @@ struct FilaFlota {
 }
 
 fn recoger_filas_de(estado: &EstadoNucleo) -> Result<Vec<FilaFlota>, ErrorNucleo> {
-    con_almacen(estado, recoger_filas)
+    let filas = con_almacen(estado, recoger_filas)
         .map_err(|error| ErrorNucleo::General {
             detalle: error.to_string(),
         })?
         .map_err(|error| ErrorNucleo::General {
             detalle: format!("leyendo la flota: {error:#}"),
+        })?;
+    Ok(filas
+        .into_iter()
+        .filter(|fila| !crate::inventario::esta_pendiente(estado, "host", &fila.uuid))
+        .filter(|fila| {
+            fila.grupo_uuid
+                .as_deref()
+                .map(|grupo| !crate::inventario::esta_pendiente(estado, "grupo", grupo))
+                .unwrap_or(true)
         })
+        .collect())
 }
 
 fn recoger_filas(almacen: &mut Almacen) -> anyhow::Result<Vec<FilaFlota>> {

@@ -3,6 +3,7 @@ package org.cuatrodetres.magi.ui.ajustes
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
@@ -10,6 +11,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.material3.Text
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.res.stringResource
@@ -17,6 +19,8 @@ import org.cuatrodetres.magi.R
 import org.cuatrodetres.magi.ui.componentes.CabeceraVolver
 import org.cuatrodetres.magi.ui.componentes.BotonCabina
 import org.cuatrodetres.magi.ui.componentes.EncabezadoSeccion
+import org.cuatrodetres.magi.ui.modelos.AjusteDeliberacion
+import org.cuatrodetres.magi.ui.modelos.AjustesEquipoVista
 import org.cuatrodetres.magi.ui.modelos.AjustesMovilVista
 import org.cuatrodetres.magi.ui.modelos.HostVista
 import org.cuatrodetres.magi.ui.modelos.TipoHostVista
@@ -40,7 +44,25 @@ fun PantallaAjustesDeliberacion(
     alGuardar: (AjustesMovilVista) -> Unit,
     alVolver: () -> Unit,
     modifier: Modifier = Modifier,
+    equipos: List<AjustesEquipoVista> = emptyList(),
+    seguido: String? = null,
+    propios: Set<String> = emptySet(),
+    alElegirEquipo: (String?) -> Unit = {},
+    alMarcarPropio: (String) -> Unit = {},
+    alVolverAlEquipo: (String) -> Unit = {},
 ) {
+    val equipoSeguido = equipos.firstOrNull { it.equipoUuid == seguido }
+    val valorEquipo: (AjusteDeliberacion) -> String? = { ajuste ->
+        equipoSeguido?.let { eq ->
+            when (ajuste) {
+                AjusteDeliberacion.CARGA -> eq.cargaPorNucleo?.let { "%.2f".format(it) }
+                AjusteDeliberacion.MEMORIA -> eq.memoriaPct?.let { "%.0f".format(it) }
+                AjusteDeliberacion.DISCO -> eq.discoPct?.let { "%.0f".format(it) }
+                AjusteDeliberacion.BACKUP -> eq.backupHoras?.let { "$it h" }
+                AjusteDeliberacion.SALUD -> eq.saludMaxMin?.let { "$it min" }
+            }
+        }
+    }
     var equipoElegido by remember(ajustes) { mutableStateOf(ajustes.equipoDePruebas) }
     var backupTexto by remember(ajustes) {
         mutableStateOf(ajustes.deliberacionBackupHoras.toString())
@@ -85,6 +107,61 @@ fun PantallaAjustesDeliberacion(
                 },
             )
             TextoAyuda(stringResource(R.string.ajustes_deliberacion_nota))
+            EncabezadoSeccion(stringResource(R.string.ajustes_seguir_titulo))
+            BotonCabina(
+                texto = stringResource(R.string.ajustes_seguir_ninguno),
+                alPulsar = { alElegirEquipo(null) },
+                primario = seguido == null,
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 2.dp),
+            )
+            equipos.forEach { equipo ->
+                BotonCabina(
+                    texto = equipo.equipoNombre + " (" + equipo.plataforma + ")" +
+                        if (!equipo.publica) " · valores por defecto" else "",
+                    alPulsar = { alElegirEquipo(equipo.equipoUuid) },
+                    primario = seguido == equipo.equipoUuid,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 2.dp),
+                )
+            }
+            if (equipoSeguido != null) {
+                for (ajuste in AjusteDeliberacion.entries) {
+                    val valor = valorEquipo(ajuste)
+                    if (valor != null) {
+                        val esPropio = ajuste.clave in propios
+                        Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 2.dp)) {
+                            val actual = when (ajuste) {
+                                AjusteDeliberacion.CARGA -> "%.2f".format(ajustes.umbralCargaPorNucleo)
+                                AjusteDeliberacion.MEMORIA -> "%.0f".format(ajustes.umbralMemoriaPct)
+                                AjusteDeliberacion.DISCO -> "%.0f".format(ajustes.umbralDiscoPct)
+                                AjusteDeliberacion.BACKUP -> ajustes.deliberacionBackupHoras.toString() + " h"
+                                AjusteDeliberacion.SALUD -> ajustes.deliberacionSaludMaxMin.toString() + " min"
+                            }
+                            val origen = if (esPropio) {
+                                actual + " · " + stringResource(R.string.ajustes_propio) +
+                                    " (" + equipoSeguido.equipoNombre + ": " + valor + ")"
+                            } else {
+                                valor + " · " + stringResource(R.string.ajustes_de_equipo, equipoSeguido.equipoNombre)
+                            }
+                            Text(
+                                text = ajuste.etiqueta + ": " + origen,
+                                style = androidx.compose.material3.MaterialTheme.typography.bodyMedium,
+                                color = org.cuatrodetres.magi.ui.tema.Paleta.TEXTO,
+                            )
+                            if (esPropio) {
+                                BotonCabina(
+                                    texto = stringResource(R.string.ajustes_volver, equipoSeguido.equipoNombre),
+                                    alPulsar = { alVolverAlEquipo(ajuste.clave) },
+                                )
+                            } else {
+                                BotonCabina(
+                                    texto = stringResource(R.string.ajustes_propio),
+                                    alPulsar = { alMarcarPropio(ajuste.clave) },
+                                )
+                            }
+                        }
+                    }
+                }
+            }
             EncabezadoSeccion(stringResource(R.string.ajustes_equipo_pruebas))
             TextoAyuda(stringResource(R.string.ajustes_equipo_pruebas_ayuda))
             BotonCabina(
@@ -108,6 +185,15 @@ fun PantallaAjustesDeliberacion(
                 alGuardar = {
                     val backupValido = backup ?: return@PieGuardarAjustes
                     val saludValida = salud ?: return@PieGuardarAjustes
+                    val equipo = equipos.firstOrNull { it.equipoUuid == seguido }
+                    if (equipo != null) {
+                        if (equipo.backupHoras != null && backupValido.toLong() != equipo.backupHoras) {
+                            alMarcarPropio(AjusteDeliberacion.BACKUP.clave)
+                        }
+                        if (equipo.saludMaxMin != null && saludValida.toLong() != equipo.saludMaxMin) {
+                            alMarcarPropio(AjusteDeliberacion.SALUD.clave)
+                        }
+                    }
                     alGuardar(
                         ajustes.copy(
                             deliberacionBackupHoras = backupValido,

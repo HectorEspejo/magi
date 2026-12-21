@@ -27,13 +27,17 @@
 //! - **Formato 5** (Fase 25): aparece `marca_sudo` (marcas de sudo del equipo
 //!   que lo escribe: vía libre viva o contraseña retenida). MAGI 1.7 lo rechaza
 //!   como `formato_nuevo` en vez de ignorarlas sin saberlo (T74).
+//! - **Formato 6** (Fase 26): aparece `ajustes_deliberacion` (los cinco
+//!   ajustes que publica un escritorio si difieren de los valores por defecto).
+//!   MAGI 1.8 lo rechaza como `formato_nuevo` en vez de ignorarlos.
 //!
 //! El formato que se escribe lo decide el inventario al exportar (ver
-//! `elementos::formato_a_escribir`): 5 si hay alguna marca de sudo, si no 4 si
-//! hay alguna ficha de sesión persistente o algún host marcado, si no 3 si hay
-//! alguna comprobación propia, si no 2 si hay algún host que no es SSH y si no
-//! 1, para que las versiones anteriores sigan leyendo los inventarios que no
-//! necesitan lo nuevo (D220). Al leer se aceptan del 1 al 5.
+//! `elementos::formato_a_escribir`): 6 si hay ajustes de deliberación
+//! publicados, si no 5 si hay alguna marca de sudo, si no 4 si hay alguna ficha
+//! de sesión persistente o algún host marcado, si no 3 si hay alguna
+//! comprobación propia, si no 2 si hay algún host que no es SSH y si no 1, para
+//! que las versiones anteriores sigan leyendo los inventarios que no necesitan
+//! lo nuevo (D220). Al leer se aceptan del 1 al 6.
 //!
 //! La firma es HMAC-SHA256 del JSON (los bytes que empiezan en la llave de
 //! apertura y acaban en la de cierre, sin el salto de línea final) con una
@@ -47,7 +51,7 @@ use serde::{Deserialize, Serialize};
 
 /// Formato más nuevo que entiende este binario. Un fichero con un formato
 /// mayor se rechaza como `formato_nuevo` (T74): nunca se malinterpreta.
-pub const FORMATO_MAXIMO: u32 = 5;
+pub const FORMATO_MAXIMO: u32 = 6;
 
 /// Formato 1: todos los hosts del fichero son SSH. Es el que lee MAGI 1.1.
 pub const FORMATO_1: u32 = 1;
@@ -65,6 +69,9 @@ pub const FORMATO_4: u32 = 4;
 
 /// Formato 5: viajan las marcas de sudo del equipo (`marca_sudo`, Fase 25).
 pub const FORMATO_5: u32 = 5;
+
+/// Formato 6: viajan los ajustes de deliberación publicados (`ajustes_deliberacion`, Fase 26).
+pub const FORMATO_6: u32 = 6;
 
 /// Primera línea del contenido en claro, antes del número de formato.
 pub const CABECERA: &str = "MAGI-SINCRONIZACION";
@@ -111,6 +118,72 @@ pub struct Documento {
     /// JSON canónico ni sube de formato.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub marca_sudo: Vec<MarcaSudoDocumento>,
+    /// Ajustes de deliberación que publica este equipo (Fase 26, formato 6).
+    /// Solo se serializa cuando difieren de los valores por defecto; el móvil
+    /// nunca los escribe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ajustes_deliberacion: Option<AjustesDeliberacionDocumento>,
+}
+
+/// Los cinco ajustes de deliberación que publica un escritorio (Fase 26).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AjustesDeliberacionDocumento {
+    pub carga_por_nucleo: f64,
+    pub memoria_pct: f64,
+    pub disco_pct: f64,
+    pub backup_horas: u64,
+    pub salud_max_min: u64,
+}
+
+impl Default for AjustesDeliberacionDocumento {
+    fn default() -> Self {
+        Self {
+            carga_por_nucleo: 1.0,
+            memoria_pct: 90.0,
+            disco_pct: 90.0,
+            backup_horas: 24,
+            salud_max_min: 5,
+        }
+    }
+}
+
+impl AjustesDeliberacionDocumento {
+    /// ¿Son exactamente los valores por defecto? Se comparan con una tolerancia
+    /// mínima en los flotantes para que `0.1 + 0.2` no cuente como distinto.
+    pub fn es_por_defecto(&self) -> bool {
+        let defecto = Self::default();
+        (self.carga_por_nucleo - defecto.carga_por_nucleo).abs() < 1e-9
+            && (self.memoria_pct - defecto.memoria_pct).abs() < 1e-9
+            && (self.disco_pct - defecto.disco_pct).abs() < 1e-9
+            && self.backup_horas == defecto.backup_horas
+            && self.salud_max_min == defecto.salud_max_min
+    }
+
+    /// Lee los ajustes guardados en `EQUIPOS.ajustes_json`; un JSON corrupto
+    /// o inválido se trata como «sin ajustes».
+    pub fn desde_json(texto: &str) -> Option<Self> {
+        let ajustes: Self = serde_json::from_str(texto).ok()?;
+        ajustes.validar().ok()?;
+        Some(ajustes)
+    }
+
+    /// Comprueba que los valores publicados por otro equipo son utilizables
+    /// (números finitos y rangos razonables) antes de guardarlos.
+    pub fn validar(&self) -> Result<(), String> {
+        if !self.carga_por_nucleo.is_finite() || self.carga_por_nucleo < 0.0 {
+            return Err("ajustes_deliberacion: carga_por_nucleo no válida".to_string());
+        }
+        if !self.memoria_pct.is_finite() || !(0.0..=100.0).contains(&self.memoria_pct) {
+            return Err("ajustes_deliberacion: memoria_pct no válida".to_string());
+        }
+        if !self.disco_pct.is_finite() || !(0.0..=100.0).contains(&self.disco_pct) {
+            return Err("ajustes_deliberacion: disco_pct no válida".to_string());
+        }
+        if self.backup_horas == 0 || self.salud_max_min == 0 {
+            return Err("ajustes_deliberacion: horas o minutos a cero".to_string());
+        }
+        Ok(())
+    }
 }
 
 /// Una marca de sudo publicada por el equipo que escribe: un host con una vía
@@ -255,6 +328,11 @@ pub fn parsear(json: &str) -> Result<Documento> {
             documento.formato,
             FORMATO_MAXIMO
         );
+    }
+    if let Some(ajustes) = &documento.ajustes_deliberacion {
+        ajustes
+            .validar()
+            .map_err(|motivo| anyhow::anyhow!(motivo))?;
     }
     Ok(documento)
 }

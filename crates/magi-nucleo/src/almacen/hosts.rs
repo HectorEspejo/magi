@@ -26,7 +26,7 @@ const SELECCION: &str = "
            h.sftp_dir_local, h.sftp_dir_remoto, h.snippet_al_conectar_id,
            h.tipo, h.escritorio_dominio, h.escritorio_opciones, h.huella_escritorio,
            h.reconectar, h.tmux_persistente, h.portapapeles_remoto,
-           h.sesiones_persistentes
+           h.sesiones_persistentes, h.clave_movil_id
       FROM HOSTS h
       LEFT JOIN GRUPOS g ON g.id = h.grupo_id
       LEFT JOIN HOSTS  s ON s.id = h.salto_host_id";
@@ -72,6 +72,7 @@ fn mapear(fila: &Row<'_>) -> rusqlite::Result<Host> {
         tmux_persistente: fila.get::<_, i64>(27)? != 0,
         portapapeles_remoto: fila.get::<_, i64>(28)? != 0,
         sesiones_persistentes: fila.get::<_, i64>(29)? != 0,
+        clave_movil_id: fila.get(30)?,
     })
 }
 
@@ -526,6 +527,20 @@ pub fn contar(conexion: &Connection) -> Result<i64> {
         .query_row("SELECT COUNT(*) FROM HOSTS", [], |fila| fila.get(0))
         .context("contando hosts")?;
     Ok(total)
+}
+
+/// Fija la clave del móvil que usa este host. Es propia del móvil: no sube la
+/// versión del host ni viaja (Fase 26).
+pub fn fijar_clave_movil(
+    conexion: &Connection,
+    id: i64,
+    clave_movil_id: Option<i64>,
+) -> Result<()> {
+    conexion.execute(
+        "UPDATE HOSTS SET clave_movil_id = ?1 WHERE id = ?2",
+        params![clave_movil_id, id],
+    )?;
+    Ok(())
 }
 
 /// Fija (o quita) el «snippet al conectar» de un host. Va aparte de

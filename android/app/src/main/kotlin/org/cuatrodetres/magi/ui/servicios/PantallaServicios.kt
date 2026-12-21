@@ -46,6 +46,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
+import kotlinx.coroutines.launch
 import org.cuatrodetres.magi.R
 import org.cuatrodetres.magi.plataforma.RecintoSeguro
 import org.cuatrodetres.magi.ui.componentes.BarraAviso
@@ -65,6 +66,7 @@ import org.cuatrodetres.magi.ui.fuente.FuenteNucleoVacia
 import org.cuatrodetres.magi.ui.logs.PantallaLogs
 import org.cuatrodetres.magi.ui.modelos.AccionServicioVista
 import org.cuatrodetres.magi.ui.modelos.AjustesMovilVista
+import org.cuatrodetres.magi.ui.modelos.ComprobacionServicioVista
 import org.cuatrodetres.magi.ui.modelos.ContenedorVista
 import org.cuatrodetres.magi.ui.modelos.EstadoContenedorVista
 import org.cuatrodetres.magi.ui.modelos.EstadoFlotaVista
@@ -75,6 +77,7 @@ import org.cuatrodetres.magi.ui.modelos.ObjetivoVista
 import org.cuatrodetres.magi.ui.modelos.OrdenPestanaVista
 import org.cuatrodetres.magi.ui.modelos.PestanaDetalleVista
 import org.cuatrodetres.magi.ui.modelos.ProyectoVista
+import org.cuatrodetres.magi.ui.modelos.ResultadoAccion
 import org.cuatrodetres.magi.ui.modelos.ResultadoAccionServicioVista
 import org.cuatrodetres.magi.ui.modelos.SeccionServiciosVista
 import org.cuatrodetres.magi.ui.modelos.TimerVista
@@ -209,6 +212,7 @@ fun PantallaServicios(
                 if (estado.enDetalle) {
                     DetalleServicio(
                         estado = estado,
+                        fuente = fuente,
                         alCambiarPestana = vistaModelo::cambiarPestana,
                         alPedirAccion = vistaModelo::pedirAccion,
                         alVolver = vistaModelo::volverALista,
@@ -229,6 +233,7 @@ fun PantallaServicios(
             else -> if (estado.enDetalle) {
                 DetalleServicio(
                     estado = estado,
+                    fuente = fuente,
                     alCambiarPestana = vistaModelo::cambiarPestana,
                     alPedirAccion = vistaModelo::pedirAccion,
                     alVolver = vistaModelo::volverALista,
@@ -770,6 +775,7 @@ private fun FilaContenedor(
 @Composable
 private fun DetalleServicio(
     estado: EstadoServiciosUi,
+    fuente: FuenteNucleo,
     alCambiarPestana: (PestanaDetalleVista) -> Unit,
     alPedirAccion: (ObjetivoVista, AccionServicioVista) -> Unit,
     alVolver: () -> Unit,
@@ -783,6 +789,29 @@ private fun DetalleServicio(
     val detalle = estado.detalle
     val acciones = accionesPermitidas(estado, objetivo)
     val hostUuid = estado.hostUuid.orEmpty()
+    val tipoComprobacion = when (objetivo.tipo) {
+        TipoObjetivoVista.UNIDAD -> "unidad"
+        TipoObjetivoVista.TIMER -> "timer"
+        TipoObjetivoVista.CONTENEDOR -> "contenedor"
+        TipoObjetivoVista.PROYECTO -> "proyecto"
+    }
+    var comprobacion by remember(objetivo, hostUuid) { mutableStateOf<ComprobacionServicioVista?>(null) }
+    var editandoComprobacion by remember { mutableStateOf(false) }
+    var comandoComprobacion by remember { mutableStateOf("") }
+    var errorComprobacion by remember { mutableStateOf<String?>(null) }
+    val alcanceComp = androidx.compose.runtime.rememberCoroutineScope()
+    suspend fun recargarComprobacion() {
+        comprobacion = runCatching {
+            fuente.comprobacionesDeHost(hostUuid).firstOrNull {
+                it.objetivoTipo == tipoComprobacion && it.objetivo == objetivo.nombre
+            }
+        }.getOrNull()
+    }
+    LaunchedEffect(objetivo, hostUuid) {
+        editandoComprobacion = false
+        errorComprobacion = null
+        recargarComprobacion()
+    }
     Column(modifier = modifier) {
         CabeceraVolver(
             titulo = objetivo.nombre,
@@ -887,6 +916,20 @@ private fun DetalleServicio(
                         modifier = Modifier.weight(1f),
                     )
                 }
+                if (objetivo.tipo != TipoObjetivoVista.TIMER) {
+                    BotonCabina(
+                        texto = stringResource(
+                            if (comprobacion == null) R.string.comprobacion_anadir
+                            else R.string.comprobacion_editar,
+                        ),
+                        alPulsar = {
+                            comandoComprobacion = comprobacion?.comando.orEmpty()
+                            errorComprobacion = null
+                            editandoComprobacion = true
+                        },
+                        modifier = Modifier.weight(1f),
+                    )
+                }
                 if (objetivo.tipo == org.cuatrodetres.magi.ui.modelos.TipoObjetivoVista.CONTENEDOR) {
                     val motor = estado.listado?.motor?.motorUtilizable
                     if (motor != null) {
@@ -900,7 +943,60 @@ private fun DetalleServicio(
                     }
                 }
             }
+            errorComprobacion?.let { error ->
+                Text(error, color = Paleta.ROJO, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(horizontal = 12.dp))
+            }
+            if (comprobacion != null && objetivo.tipo != TipoObjetivoVista.TIMER) {
+                BotonCabina(
+                    texto = stringResource(R.string.comprobacion_borrar),
+                    alPulsar = {
+                        alcanceComp.launch {
+                            val r = fuente.borrarComprobacion(hostUuid, tipoComprobacion, objetivo.nombre)
+                            if (r is ResultadoAccion.Error) errorComprobacion = r.mensaje
+                            recargarComprobacion()
+                        }
+                    },
+                    destructivo = true,
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+                )
+            }
         }
+    }
+    if (editandoComprobacion) {
+        AlertDialog(
+            onDismissRequest = { editandoComprobacion = false },
+            title = { Text(stringResource(R.string.comprobacion_titulo)) },
+            text = {
+                Column {
+                    Text(objetivo.tipo.texto + ": " + objetivo.nombre, color = Paleta.GRIS)
+                    CampoTextoMagi(
+                        valor = comandoComprobacion,
+                        alCambiar = { comandoComprobacion = it },
+                        etiqueta = stringResource(R.string.comprobacion_orden),
+                    )
+                    errorComprobacion?.let { Text(it, color = Paleta.ROJO) }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    alcanceComp.launch {
+                        val r = fuente.guardarComprobacion(
+                            hostUuid,
+                            tipoComprobacion,
+                            objetivo.nombre,
+                            comandoComprobacion,
+                        )
+                        if (r is ResultadoAccion.Error) {
+                            errorComprobacion = r.mensaje
+                        } else {
+                            editandoComprobacion = false
+                            recargarComprobacion()
+                        }
+                    }
+                }) { Text("Guardar") }
+            },
+            dismissButton = { TextButton(onClick = { editandoComprobacion = false }) { Text("Cancelar") } },
+        )
     }
 }
 

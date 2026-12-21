@@ -41,13 +41,22 @@ data class FicheroCarpeta(
     val modificadoEn: Long,
 )
 
-/** Listado y lectura de los ficheros `magi-<uuid>.age` de la carpeta elegida. */
+/** Listado, lectura y escritura del fichero propio en la carpeta elegida (Fase 26). */
 interface CarpetaMovil {
     /** Lista solo los ficheros `magi-<uuid>.age` canónicos y de tamaño válido. */
     fun listar(): List<FicheroCarpeta>
 
     /** Lee un fichero entero; falla sin leerlo si supera [maximo] bytes. */
     fun leer(nombre: String, maximo: Long): ByteArray
+
+    /** ¿El permiso SAF actual incluye escritura? */
+    fun puedeEscribir(): Boolean
+
+    /** Escribe el fichero propio de forma atómica (temporal y sustitución). */
+    fun escribirPropio(nombre: String, bytes: ByteArray)
+
+    /** Borra el fichero propio; no falla si no existe. */
+    fun borrarPropio(nombre: String)
 }
 
 /** Clave de sincronización y contraseñas de host, siempre cifradas. */
@@ -62,16 +71,37 @@ interface LlaveroMovil {
     fun borrar(clave: String)
 }
 
-/** Firma ECDSA P-256 con la clave del Keystore (StrongBox si existe; si no, TEE). */
+/** Firma con las claves del Keystore (varias claves y tipos, Fase 26). */
 interface FirmanteMovil {
-    /** Clave pública X.509 (DER) de la clave del móvil. */
+    /** Clave pública X.509 (DER) de la clave heredada de la Fase 11. */
     fun clavePublicaX509(): ByteArray
 
-    /** Firma con SHA256withECDSA; devuelve la firma DER. */
+    /** Firma con SHA256withECDSA de la clave heredada; devuelve la firma DER. */
     fun firmar(datos: ByteArray): ByteArray
 
-    /** Borra la clave del móvil del Keystore (solo para «borrar todos los datos»). */
+    /** Borra la clave heredada del Keystore (solo para «borrar todos los datos»). */
     fun olvidarClave()
+
+    /** Alias de la clave heredada. */
+    fun aliasLegado(): String
+
+    /** ¿Este Keystore crea e importa Ed25519? */
+    fun admiteEd25519(): Boolean
+
+    /** Crea una clave (`ed25519` o `ecdsa-p256`) y devuelve su pública X.509. */
+    fun crear(alias: String, tipo: String): ByteArray
+
+    /** Importa una clave PKCS#8 DER al Keystore, con su pública SPKI DER. */
+    fun importar(alias: String, tipo: String, pkcs8: ByteArray, publicaSpki: ByteArray)
+
+    /** Firma con el alias y el algoritmo SSH indicado. */
+    fun firmarAlias(alias: String, algoritmo: String, datos: ByteArray): ByteArray
+
+    /** Borra la clave del alias. */
+    fun borrarClave(alias: String)
+
+    /** `strongbox` o `tee`. */
+    fun seguridad(alias: String): String
 }
 
 /** Desbloqueo de MAGI: huella o PIN del teléfono, con 5 minutos de margen. */

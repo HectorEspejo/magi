@@ -866,17 +866,23 @@ fn acortar_hogar(ruta: &Path, hogar: &Path) -> String {
 
 // ---------------------------------------------------------------- móvil
 
-/// Clave del móvil lista para autenticar: la línea OpenSSH pública (derivada
-/// de la X.509 del Keystore) y el firmante que firma sin sacar la privada.
+/// Clave del móvil lista para autenticar: la línea OpenSSH pública, su tipo,
+/// el alias en el Keystore (None para la heredada de la Fase 11) y el firmante
+/// que firma sin sacar la privada.
 pub struct ClaveMovil {
     pub linea_publica: String,
+    /// `ed25519`, `ecdsa-p256`, `ecdsa-p384`, `ecdsa-p521` o `rsa`.
+    pub tipo: String,
+    pub alias: Option<String>,
     pub firmante: Arc<dyn crate::claves::Firmante>,
 }
 
 /// Firmante de russh sobre el Firmante de la plataforma: firma con el
-/// Keystore y convierte la firma DER al formato de SSH.
+/// Keystore y compone la firma SSH del tipo de clave.
 struct FirmanteSigner {
     firmante: Arc<dyn crate::claves::Firmante>,
+    tipo: String,
+    alias: Option<String>,
 }
 
 #[derive(Debug)]
@@ -908,29 +914,64 @@ impl russh::Signer for FirmanteSigner {
     fn auth_sign(
         &mut self,
         _key: &AgentIdentity,
-        _hash_alg: Option<russh::keys::HashAlg>,
+        hash_alg: Option<russh::keys::HashAlg>,
         to_sign: Vec<u8>,
     ) -> impl std::future::Future<Output = Result<Vec<u8>, Self::Error>> + Send {
         let firmante = self.firmante.clone();
+        let tipo = self.tipo.clone();
+        let alias = self.alias.clone();
         async move {
             // El Keystore puede tardar y la firma no debe ocupar un hilo de
             // tokio: se firma fuera y después se compone el mensaje.
             let para_firmar = to_sign.clone();
-            let der = tokio::task::spawn_blocking(move || firmante.firmar(&para_firmar))
-                .await
-                .map_err(|error| {
-                    ErrorFirma::Fallo(format!("la firma del móvil se interrumpió: {error}"))
-                })?
+            let hash_rsa = match hash_alg {
+                Some(russh::keys::HashAlg::Sha512) => Some("sha2-512"),
+                Some(russh::keys::HashAlg::Sha256) | None => Some("sha2-256"),
+                _ => Some("sha2-256"),
+            };
+            let (algoritmo, maximo) = crate::claves::spki::algoritmo_de_firma(&tipo, hash_rsa)
                 .map_err(ErrorFirma::Fallo)?;
-            let firma = crate::claves::der_a_ssh::der_a_ssh(&der).map_err(ErrorFirma::Fallo)?;
+            let firma = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
+                match &alias {
+                    Some(alias) => {
+                        let bruta = firmante.firmar_alias(alias, algoritmo, &para_firmar)?;
+                        match tipo.as_str() {
+                            "ed25519" | "rsa" => {
+                                let mut blob = Vec::new();
+                                crear_cadena_ssh(&mut blob, algoritmo.as_bytes());
+                                crear_cadena_ssh(&mut blob, &bruta);
+                                Ok(blob)
+                            }
+                            _ => crate::claves::der_a_ssh::der_a_ssh_cadena(
+                                &bruta, algoritmo, maximo,
+                            ),
+                        }
+                    }
+                    None => {
+                        // Clave heredada de la Fase 11: ECDSA P-256 en DER.
+                        let der = firmante.firmar(&para_firmar)?;
+                        crate::claves::der_a_ssh::der_a_ssh(&der)
+                    }
+                }
+            })
+            .await
+            .map_err(|error| {
+                ErrorFirma::Fallo(format!("la firma del móvil se interrumpió: {error}"))
+            })?
+            .map_err(ErrorFirma::Fallo)?;
             let mut datos = to_sign;
             // El campo signature del mensaje es una cadena SSH que envuelve el
-            // blob (algoritmo + r/s), como lo escribe cualquier firmante.
+            // blob (algoritmo + firma), como lo escribe cualquier firmante.
             datos.extend_from_slice(&(firma.len() as u32).to_be_bytes());
             datos.extend_from_slice(&firma);
             Ok(datos)
         }
     }
+}
+
+fn crear_cadena_ssh(salida: &mut Vec<u8>, datos: &[u8]) {
+    salida.extend_from_slice(&(datos.len() as u32).to_be_bytes());
+    salida.extend_from_slice(datos);
 }
 
 /// Autentica en el móvil con la cadena fija de la Fase 11: clave del móvil,
@@ -940,7 +981,7 @@ pub async fn autenticar_movil(
     handle: &mut Handle<Cliente>,
     host: &Host,
     contexto: &Contexto,
-    clave: &ClaveMovil,
+    clave: Option<&ClaveMovil>,
 ) -> Result<IdentidadUsada, ErrorCliente> {
     emitir_estado(&contexto.tx, host.id, EstadoSesion::Autenticando);
     let usuario = host
@@ -951,45 +992,54 @@ pub async fn autenticar_movil(
     // 1. Clave del móvil. Si el host la rechaza, se sigue con contraseña; un
     // fallo del firmante (teléfono bloqueado) también deja probar contraseña.
     let mut quedan = russh::MethodSet::empty();
-    match russh::keys::PublicKey::from_openssh(clave.linea_publica.trim()) {
-        Ok(publica) => {
-            let huella = huellas::huella(&publica);
-            let mut firmante = FirmanteSigner {
-                firmante: clave.firmante.clone(),
-            };
-            match handle
-                .authenticate_publickey_with(usuario.as_str(), publica, None, &mut firmante)
-                .await
-            {
-                Ok(resultado) => {
-                    if resultado.success() {
-                        return Ok(IdentidadUsada {
-                            descripcion: super::DESCRIPCION_CLAVE_MOVIL.to_string(),
-                            huella: Some(huella),
+    if let Some(clave) = clave {
+        match russh::keys::PublicKey::from_openssh(clave.linea_publica.trim()) {
+            Ok(publica) => {
+                let huella = huellas::huella(&publica);
+                let mut firmante = FirmanteSigner {
+                    firmante: clave.firmante.clone(),
+                    tipo: clave.tipo.clone(),
+                    alias: clave.alias.clone(),
+                };
+                let hash_alg = if clave.tipo == "rsa" {
+                    Some(russh::keys::HashAlg::Sha256)
+                } else {
+                    None
+                };
+                match handle
+                    .authenticate_publickey_with(usuario.as_str(), publica, hash_alg, &mut firmante)
+                    .await
+                {
+                    Ok(resultado) => {
+                        if resultado.success() {
+                            return Ok(IdentidadUsada {
+                                descripcion: super::DESCRIPCION_CLAVE_MOVIL.to_string(),
+                                huella: Some(huella),
+                            });
+                        }
+                        if let russh::client::AuthResult::Failure {
+                            remaining_methods, ..
+                        } = resultado
+                        {
+                            quedan = remaining_methods;
+                        }
+                    }
+                    Err(error) => {
+                        let _ = contexto.tx.send(EventoConexion::ContrasenaGuardada {
+                            host_id: host.id,
+                            ok: false,
+                            motivo: Some(format!(
+                                "la clave del móvil no se pudo usar ({error}); desbloquea el teléfono"
+                            )),
                         });
                     }
-                    if let russh::client::AuthResult::Failure {
-                        remaining_methods, ..
-                    } = resultado
-                    {
-                        quedan = remaining_methods;
-                    }
-                }
-                Err(error) => {
-                    let _ = contexto.tx.send(EventoConexion::ContrasenaGuardada {
-                        host_id: host.id,
-                        ok: false,
-                        motivo: Some(format!(
-                            "la clave del móvil no se pudo usar ({error}); desbloquea el teléfono"
-                        )),
-                    });
                 }
             }
-        }
-        Err(error) => {
-            return Err(ErrorCliente::Mensaje(format!(
-                "la clave pública del móvil no es válida: {error}"
-            )));
+            Err(error) => {
+                return Err(ErrorCliente::Mensaje(format!(
+                    "la clave pública del móvil no es válida: {error}"
+                )));
+            }
         }
     }
 

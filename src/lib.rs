@@ -28,7 +28,7 @@ pub mod visor;
 
 // ------------------------------------------------------- versión y metadatos
 
-/// Versión de la aplicación: la del paquete (1.8.0 desde la Fase 25).
+/// Versión de la aplicación: la del paquete (1.9.0 desde la Fase 26).
 pub const VERSION_APP: &str = env!("CARGO_PKG_VERSION");
 
 /// Commit corto con el que se compiló el binario. Lo saca build.rs del
@@ -38,7 +38,7 @@ pub const COMMIT: &str = match option_env!("MAGI_COMMIT") {
     None => "desconocido",
 };
 
-/// Fecha de la versión 1.8.0 (Fase 25). Fija la cabecera de la página man: la
+/// Fecha de la versión 1.9.0 (Fase 26). Fija la cabecera de la página man: la
 /// generación de recursos no puede cambiar en cada compilación.
 pub const FECHA_DE_VERSION: &str = "2026-12-21";
 

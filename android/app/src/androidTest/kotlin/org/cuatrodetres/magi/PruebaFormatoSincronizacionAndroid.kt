@@ -153,6 +153,15 @@ class PruebaFormatoSincronizacionAndroid {
             )
         }
 
+        override fun puedeEscribir(): Boolean = false
+
+
+        override fun escribirPropio(nombre: String, bytes: ByteArray) {}
+
+
+        override fun borrarPropio(nombre: String) {}
+
+
         override fun leer(nombre: String, maximo: ULong): ByteArray {
             check(nombre == FICHERO) { "nombre inesperado: " + nombre }
             val contenido = fixture()
@@ -196,6 +205,20 @@ class PruebaFormatoSincronizacionAndroid {
         override fun firmar(datos: ByteArray): ByteArray = throw error()
 
         override fun olvidarClave() = Unit
+
+        override fun aliasLegado(): String = "magi-clave-movil"
+
+        override fun admiteEd25519(): Boolean = false
+
+        override fun crear(alias: String, tipo: String): ByteArray = throw error()
+
+        override fun importar(alias: String, tipo: String, pkcs8: ByteArray, publicaSpki: ByteArray) = throw error()
+
+        override fun firmarAlias(alias: String, algoritmo: String, datos: ByteArray): ByteArray = throw error()
+
+        override fun borrarClave(alias: String) = Unit
+
+        override fun seguridad(alias: String): String = "tee"
     }
 
     /** El núcleo avisa del estado de sincronización; esta prueba no pinta nada. */
@@ -222,6 +245,10 @@ class PruebaFormatoSincronizacionAndroid {
         override fun sincronizacion(estado: EstadoSincronizacion) = Unit
 
         override fun marcasCambiadas(lista: List<MarcaSudoMovil>) = Unit
+
+        override fun ajustesCambiados(lista: List<org.cuatrodetres.magi.nucleo.AjustesEquipoMovil>) = Unit
+
+        override fun avisoSincronizacion(texto: String) = Unit
 
         override fun titulo(sesion: ULong, titulo: String) = Unit
 

@@ -110,6 +110,7 @@ fn host_de_prueba(puerto: u16) -> Host {
         tmux_persistente: false,
         portapapeles_remoto: false,
         sesiones_persistentes: false,
+        clave_movil_id: None,
     }
 }
 

@@ -140,7 +140,7 @@ async fn conectar_tcp(direccion: &str, puerto: u16) -> Result<tokio::net::TcpStr
 pub async fn conectar_cadena_movil(
     cadena: &[Host],
     contexto: &Contexto,
-    clave: &super::cliente::ClaveMovil,
+    clave: Option<&super::cliente::ClaveMovil>,
 ) -> Result<Transporte, ErrorCliente> {
     let mut saltos: Vec<Handle<Cliente>> = Vec::new();
     let mut canal: Option<russh::Channel<russh::client::Msg>> = None;

@@ -151,6 +151,31 @@ class PruebaVistaModeloFlota {
     }
 
     @Test
+    fun la_seleccion_multiple_cuenta_y_selecciona_lo_filtrado() {
+        val fuente = fuenteCon(
+            listOf(
+                host("h1", "web-01", etiquetas = listOf("web")),
+                host("h2", "db-01", etiquetas = listOf("db")),
+            ),
+        )
+        val vm = VistaModeloFlota(fuente, ambito())
+        vm.iniciar()
+        vm.iniciarSeleccion()
+        assertTrue(vm.estado.value.seleccion)
+        vm.alternarSeleccion("h1")
+        assertEquals(setOf("h1"), vm.estado.value.seleccionados)
+        vm.cambiarFiltro("db")
+        vm.seleccionarTodoFiltrado()
+        assertEquals(setOf("h2"), vm.estado.value.seleccionados)
+        vm.cambiarFiltro("")
+        vm.seleccionarTodoFiltrado()
+        assertEquals(setOf("h1", "h2"), vm.estado.value.seleccionados)
+        vm.salirSeleccion()
+        assertFalse(vm.estado.value.seleccion)
+        assertTrue(vm.estado.value.seleccionados.isEmpty())
+    }
+
+    @Test
     fun el_contador_de_sondeo_sale_de_los_estados() {
         val fuente = fuenteCon(
             listOf(

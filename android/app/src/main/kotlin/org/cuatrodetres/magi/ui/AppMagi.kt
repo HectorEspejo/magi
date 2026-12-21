@@ -89,6 +89,9 @@ import org.cuatrodetres.magi.ui.fuente.FuenteNucleoVacia
 import org.cuatrodetres.magi.ui.hosts.PantallaFicha
 import org.cuatrodetres.magi.ui.mas.PantallaMas
 import org.cuatrodetres.magi.ui.modelos.AvisoVista
+import org.cuatrodetres.magi.ui.modelos.DecisionBorradosVista
+import org.cuatrodetres.magi.ui.modelos.ElementoBorradoVista
+import org.cuatrodetres.magi.ui.modelos.FaseSincronizacionVista
 import org.cuatrodetres.magi.ui.registro.PantallaRegistro
 import org.cuatrodetres.magi.ui.resultados.PantallaResultados
 import org.cuatrodetres.magi.ui.modelos.AvisosPlataforma
@@ -112,6 +115,12 @@ import org.cuatrodetres.magi.ui.modelos.urlNavegador
 import org.cuatrodetres.magi.ui.servicios.PantallaServicios
 import org.cuatrodetres.magi.ui.sesiones.PantallaSesiones
 import org.cuatrodetres.magi.ui.snippets.PantallaSnippets
+import org.cuatrodetres.magi.ui.f26.PantallaClaves
+import org.cuatrodetres.magi.ui.f26.PantallaConflictos
+import org.cuatrodetres.magi.ui.f26.PantallaEdicionHost
+import org.cuatrodetres.magi.ui.f26.PantallaEdicionSnippet
+import org.cuatrodetres.magi.ui.f26.PantallaEdicionTunel
+import org.cuatrodetres.magi.ui.f26.PantallaEtiquetas
 import org.cuatrodetres.magi.ui.terminal.PantallaTerminal
 import org.cuatrodetres.magi.ui.tema.Paleta
 import org.cuatrodetres.magi.ui.tuneles.PantallaTuneles
@@ -301,20 +310,27 @@ fun AppMagi(
                     runCatching {
                         contexto.contentResolver.takePersistableUriPermission(
                             uri,
-                            Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                            Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
                         )
                     }
                 }
-                vm.carpetaElegida(uri.toString(), nombreCarpeta(uri))
+                if (estado.asistente != null) {
+                    vm.carpetaElegida(uri.toString(), nombreCarpeta(uri))
+                } else {
+                    vm.carpetaConEscrituraElegida(uri.toString())
+                }
             }
         }
     }
     val elegirCarpeta: () -> Unit = {
         val intent = crearIntentCarpeta?.invoke() ?: Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
             addFlags(Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
             addFlags(Intent.FLAG_GRANT_PREFIX_URI_PERMISSION)
         }
+        // El selector de árbol exige ambos permisos también en el intent.
+        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
         runCatching { launcherCarpeta.launch(intent) }
     }
 
@@ -338,7 +354,11 @@ fun AppMagi(
     }
 
     BackHandler(enabled = estado.detalle != null || estado.asistente != null) {
-        if (estado.asistente != null) vm.cerrarAsistente() else vm.volver()
+        when {
+            estado.asistente != null -> vm.cerrarAsistente()
+            estado.edicionSucio -> vm.pedirDescartarEdicion()
+            else -> vm.volver()
+        }
     }
 
     // La sesión ocupa toda la pantalla: se ocultan las barras del sistema
@@ -507,6 +527,7 @@ fun AppMagi(
                 alCerrar = vm::cerrarAsistente,
                 alElegirCarpeta = elegirCarpeta,
                 alUnirConClave = vm::unirConClave,
+                avisoInventarioPropio = estado.inventario.hosts.isNotEmpty(),
             )
         }
 
@@ -543,6 +564,130 @@ fun AppMagi(
             alAbrirGuiaBateria = vm::abrirGuiaBateria,
             alDescartarGuia = vm::descartarGuiaBateria,
         )
+
+        // Fase 26: confirmación de borrado con alcance y «Deshacer» de 10 s.
+        estado.confirmacionBorrado?.let { conf ->
+            AlertDialog(
+                onDismissRequest = vm::cancelarBorrado,
+                title = { Text("Borrar") },
+                text = {
+                    Column {
+                        Text(conf.alcance.resumen)
+                        if (conf.alcance.elementos.isNotEmpty()) {
+                            Text(conf.alcance.elementos.take(12).joinToString("\n"), color = Paleta.GRIS)
+                        }
+                        if (conf.alcance.avisoSinAgentes) {
+                            Text(stringResource(R.string.etiquetas_sin_agentes), color = Paleta.AMBAR)
+                        }
+                    }
+                },
+                confirmButton = { TextButton(onClick = vm::confirmarBorrado) { Text("Borrar") } },
+                dismissButton = { TextButton(onClick = vm::cancelarBorrado) { Text("Cancelar") } },
+            )
+        }
+
+        // Fase 26: descartar cambios de una ficha en edición.
+        estado.cambioEdicionPendiente?.let {
+            AlertDialog(
+                onDismissRequest = vm::cancelarCambioEdicion,
+                title = { Text("Cambios sin guardar") },
+                text = { Text(stringResource(R.string.edicion_descartar)) },
+                confirmButton = { TextButton(onClick = vm::confirmarCambioEdicion) { Text("Descartar") } },
+                dismissButton = { TextButton(onClick = vm::cancelarCambioEdicion) { Text("Cancelar") } },
+            )
+        }
+
+        // Fase 26: aviso único para dar permiso de escritura a la carpeta.
+        if (estado.iniciado &&
+            estado.sincronizacion.tieneCarpeta &&
+            !estado.sincronizacion.permisoEscritura &&
+            !estado.carpetaEscrituraPedida &&
+            estado.detalle == null &&
+            estado.asistente == null
+        ) {
+            AlertDialog(
+                onDismissRequest = {},
+                title = { Text(stringResource(R.string.sync_configurar_escritura)) },
+                text = { Text(stringResource(R.string.sync_aviso_actualizar)) },
+                confirmButton = {
+                    TextButton(onClick = {
+                        vm.marcarCarpetaEscrituraPedida()
+                        elegirCarpeta()
+                    }) { Text(stringResource(R.string.sync_configurar_escritura)) }
+                },
+                dismissButton = {
+                    TextButton(onClick = { vm.marcarCarpetaEscrituraPedida() }) {
+                        Text(stringResource(R.string.edicion_ahora_no))
+                    }
+                },
+            )
+        }
+
+        // Fase 26: aviso único de Syncthing al pasar a escritor.
+        if (estado.sincronizacion.permisoEscritura && !estado.avisoSyncthingVisto) {
+            AlertDialog(
+                onDismissRequest = {},
+                title = { Text("Syncthing") },
+                text = { Text(stringResource(R.string.sync_aviso_syncthing)) },
+                confirmButton = {
+                    TextButton(onClick = vm::marcarAvisoSyncthingVisto) { Text("Entendido") }
+                },
+            )
+        }
+
+        // Fase 26: decisión ante borrados masivos que llegan de otro equipo.
+        val claveBorrados = estado.sincronizacion.hostsBorradosPendientes.joinToString(",") +
+            ":" + (estado.sincronizacion.copiaBorrados ?: "")
+        var borradosDescartados by remember { mutableStateOf<String?>(null) }
+        if (estado.sincronizacion.enPausa &&
+            estado.sincronizacion.hostsBorradosPendientes.isNotEmpty() &&
+            borradosDescartados != claveBorrados
+        ) {
+            AlertDialog(
+                onDismissRequest = { borradosDescartados = claveBorrados },
+                title = { Text(stringResource(R.string.sync_importacion_titulo)) },
+                text = {
+                    Text(
+                        stringResource(
+                            R.string.sync_importacion_texto,
+                            estado.sincronizacion.hostsBorradosPendientes.size,
+                            estado.inventario.hosts.size + estado.sincronizacion.hostsBorradosPendientes.size,
+                            estado.sincronizacion.copiaBorrados ?: "",
+                        ),
+                    )
+                },
+                confirmButton = {
+                    TextButton(onClick = {
+                        borradosDescartados = claveBorrados
+                        vm.decidirBorrados(DecisionBorradosVista.APLICAR)
+                    }) { Text(stringResource(R.string.sync_importacion_aplicar)) }
+                },
+                dismissButton = {
+                    Row {
+                        TextButton(onClick = {
+                            borradosDescartados = claveBorrados
+                            vm.decidirBorrados(DecisionBorradosVista.MANTENER)
+                        }) { Text(stringResource(R.string.sync_importacion_mantener)) }
+                        TextButton(onClick = {
+                            borradosDescartados = claveBorrados
+                            vm.decidirBorrados(DecisionBorradosVista.LUEGO)
+                        }) { Text(stringResource(R.string.sync_importacion_luego)) }
+                    }
+                },
+            )
+        }
+
+        // Fase 26: barra de «Deshacer» (10 s) de un borrado recién hecho.
+        estado.borradoPendiente?.let { pendiente ->
+            Box(modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth()) {
+                BarraAviso(
+                    texto = stringResource(R.string.borrado_pendiente_barra) + " · " + pendiente.alcance,
+                    tipo = TipoBarra.AVISO,
+                    textoAccion = "Deshacer",
+                    alAccion = vm::deshacerBorrado,
+                )
+            }
+        }
 
         // Deliberación MAGI a pantalla completa (§6.6): el usuario mantiene
         // pulsado 1 s para aprobar o forzar; cancelar vuelve a la confirmación.
@@ -670,11 +815,13 @@ private fun SuperficieCompacta(
         if (detalle != null) {
             ContenidoDetalle(
                 estado = estado,
+                fuente = fuente,
                 detalle = detalle,
                 vm = vm,
                 vmTerminal = vmTerminal,
                 alAbrirBateria = alAbrirBateria,
                 alAbrirNavegador = alAbrirNavegador,
+                alElegirCarpeta = alElegirCarpeta,
                 modifier = Modifier.weight(1f),
             )
         } else {
@@ -752,11 +899,13 @@ private fun SuperficieAncha(
             )
             ContenidoDetalle(
                 estado = estado,
+                fuente = fuente,
                 detalle = detalle,
                 vm = vm,
                 vmTerminal = vmTerminal,
                 alAbrirBateria = alAbrirBateria,
                 alAbrirNavegador = alAbrirNavegador,
+                alElegirCarpeta = alElegirCarpeta,
                 modifier = Modifier.weight(0.58f),
             )
         }
@@ -786,6 +935,14 @@ private fun ContenidoDestino(
             alAbrirSnippets = vm::abrirSnippetsDeHost,
             alAbrirAsistente = vm::abrirAsistente,
             alAbrirAjustes = { vm.abrirSeccionMas(SeccionMas.AJUSTES) },
+            alEditarHost = vm::abrirEdicionHost,
+            alPedirBorrar = vm::pedirBorrar,
+            alAbrirConflictos = vm::abrirConflictos,
+            alProbarInstalar = { uuid -> vm.probarEInstalar(uuid) },
+            alAbrirFicha = { uuid ->
+                if (estado.detalle is DetalleVista.FichaEdicion) vm.abrirEdicionHost(uuid)
+                else vm.abrirFicha(uuid)
+            },
             modifier = modifier,
         )
         Destino.SESIONES -> PantallaSesiones(
@@ -801,12 +958,15 @@ private fun ContenidoDestino(
         )
         Destino.TUNELES -> PantallaTuneles(
             tuneles = estado.tuneles,
+            fuente = fuente,
             alAlternar = vm::alternarTunel,
             alRelanzar = vm::relanzarTunel,
             alPuertoLibre = vm::tunelEnPuertoLibre,
             alAbrirNavegador = alAbrirNavegador,
             alDescartar = vm::descartarTunel,
             alIrAHosts = { vm.elegirDestino(Destino.FLOTA) },
+            alEditar = vm::abrirEdicionTunel,
+            alPedirBorrar = vm::pedirBorrar,
             modifier = modifier,
         )
         Destino.SERVICIOS -> PantallaServicios(
@@ -830,6 +990,33 @@ private fun ContenidoDestino(
                 hostInicial = estado.hostSnippetsInicial,
                 alVerResultados = vm::abrirResultadosDeEjecucion,
                 alVolver = vm::volver,
+                alEditarSnippet = vm::abrirEdicionSnippet,
+                modifier = modifier,
+            )
+            SeccionMas.ETIQUETAS -> PantallaEtiquetas(
+                fuente = fuente,
+                alVolver = vm::volver,
+                alCambio = vm::refrescarF26,
+                modifier = modifier,
+            )
+            SeccionMas.CLAVES -> PantallaClaves(
+                fuente = fuente,
+                alVolver = vm::volver,
+                alCambio = vm::refrescarF26,
+                modifier = modifier,
+            )
+            SeccionMas.SINCRONIZACION -> PantallaSincronizacion(
+                estado = estado,
+                fuente = fuente,
+                alVolver = vm::volver,
+                alSincronizar = vm::sincronizarAhora,
+                alEscanearClave = { vm.abrirAsistente(PasoAsistente.UNIR_CLAVE) },
+                alDejarDeSincronizar = vm::dejarDeSincronizar,
+                alResolverConflicto = vm::resolverConflicto,
+                alElegirCarpeta = {},
+                alAbrirConflictos = vm::abrirConflictos,
+                alRenombrarEquipo = vm::renombrarEsteEquipo,
+                alDecidirBorrados = vm::decidirBorrados,
                 modifier = modifier,
             )
             SeccionMas.RESULTADOS -> PantallaResultados(
@@ -855,12 +1042,14 @@ private fun ContenidoDestino(
 @Composable
 private fun ContenidoDetalle(
     estado: EstadoMagi,
+    fuente: FuenteNucleo,
     detalle: DetalleVista,
     vm: VistaModeloMagi,
     vmTerminal: VistaModeloTerminal,
     alAbrirBateria: () -> Unit,
     alAbrirNavegador: (TunelVista) -> Unit,
     modifier: Modifier = Modifier,
+    alElegirCarpeta: () -> Unit = {},
 ) {
     val contexto = androidx.compose.ui.platform.LocalContext.current
     when (detalle) {
@@ -883,7 +1072,7 @@ private fun ContenidoDetalle(
                     alVolver = vm::volver,
                     alConectar = { vm.abrirSesion(ficha.uuid) },
                     alOtraSesion = { vm.abrirSesion(ficha.uuid) },
-                    alInstalarClave = { vm.instalarClave(ficha.uuid, ficha.nombre) },
+                    alInstalarClave = { vm.probarEInstalar(ficha.uuid, ficha.claveMovilId) },
                     alOlvidarContrasena = { vm.pedirOlvidarContrasena(ficha.uuid, ficha.nombre) },
                     alResolverConflicto = {
                         estado.conflictos.firstOrNull { it.hostUuid == ficha.uuid }?.let(vm::resolverConflicto)
@@ -893,6 +1082,8 @@ private fun ContenidoDetalle(
                     alTunelPuertoLibre = vm::tunelEnPuertoLibre,
                     alAbrirNavegador = alAbrirNavegador,
                     alDescartarTunel = vm::descartarTunel,
+                    alEditar = { vm.abrirEdicionHost(ficha.uuid) },
+                    alBorrar = { vm.pedirBorrar(listOf(ElementoBorradoVista("host", ficha.uuid))) },
                     modifier = modifier,
                 )
             }
@@ -940,14 +1131,72 @@ private fun ContenidoDetalle(
             detalle = stringResource(R.string.en_construccion),
             modifier = modifier,
         )
+        is DetalleVista.FichaEdicion -> PantallaEdicionHost(
+            fuente = fuente,
+            hostUuid = detalle.hostUuid,
+            alVolver = { vm.cambiarSucioEdicion(false); vm.volver() },
+            alGuardado = { vm.edicionGuardada() },
+            alSucioCambio = vm::cambiarSucioEdicion,
+            modifier = modifier,
+        )
+        DetalleVista.Conflictos -> PantallaConflictos(
+            fuente = fuente,
+            alVolver = vm::volver,
+            alCambio = {
+                vm.refrescarF26()
+                vm.refrescarSincronizacion()
+                vm.refrescarInventario()
+            },
+            modifier = modifier,
+        )
+        DetalleVista.Claves -> PantallaClaves(
+            fuente = fuente,
+            alVolver = vm::volver,
+            alCambio = vm::refrescarF26,
+            modifier = modifier,
+        )
+        DetalleVista.Etiquetas -> PantallaEtiquetas(
+            fuente = fuente,
+            alVolver = vm::volver,
+            alCambio = { vm.refrescarF26(); vm.refrescarInventario() },
+            modifier = modifier,
+        )
+        is DetalleVista.EdicionSnippet -> PantallaEdicionSnippet(
+            fuente = fuente,
+            uuid = detalle.uuid,
+            alVolver = { vm.cambiarSucioEdicion(false); vm.volver() },
+            alGuardado = {
+                vm.edicionGuardada()
+                vm.abrirSeccionMas(SeccionMas.SNIPPETS)
+            },
+            alSucioCambio = vm::cambiarSucioEdicion,
+            modifier = modifier,
+        )
+        is DetalleVista.EdicionTunel -> PantallaEdicionTunel(
+            fuente = fuente,
+            hostUuid = detalle.hostUuid,
+            uuid = detalle.uuid,
+            alVolver = { vm.cambiarSucioEdicion(false); vm.volver() },
+            alGuardado = {
+                vm.edicionGuardada()
+                vm.elegirDestino(Destino.TUNELES)
+            },
+            alSucioCambio = vm::cambiarSucioEdicion,
+            modifier = modifier,
+        )
         is DetalleVista.Ajustes -> when (detalle.seccion) {
             SeccionAjustes.SINCRONIZACION -> PantallaSincronizacion(
                 estado = estado,
+                fuente = fuente,
                 alVolver = vm::volver,
                 alSincronizar = vm::sincronizarAhora,
                 alEscanearClave = { vm.abrirAsistente(PasoAsistente.UNIR_CLAVE) },
                 alDejarDeSincronizar = vm::dejarDeSincronizar,
                 alResolverConflicto = vm::resolverConflicto,
+                alElegirCarpeta = alElegirCarpeta,
+                alAbrirConflictos = vm::abrirConflictos,
+                alRenombrarEquipo = vm::renombrarEsteEquipo,
+                alDecidirBorrados = vm::decidirBorrados,
                 modifier = modifier,
             )
             SeccionAjustes.CLAVE_MOVIL -> PantallaClaveMovil(
@@ -1005,6 +1254,12 @@ private fun ContenidoDetalle(
                 hosts = estado.inventario.hosts,
                 alGuardar = vm::guardarAjustesMovil,
                 alVolver = vm::volver,
+                equipos = estado.equiposAjustes,
+                seguido = estado.seguirEquipoUuid,
+                propios = estado.ajustesPropios,
+                alElegirEquipo = vm::elegirEquipoSeguido,
+                alMarcarPropio = vm::marcarAjustePropio,
+                alVolverAlEquipo = vm::volverAlEquipo,
                 modifier = modifier,
             )
             SeccionAjustes.AVISOS -> PantallaAjustesAvisos(

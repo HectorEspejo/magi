@@ -30,6 +30,9 @@ enum class SeccionAjustes {
 /** Secciones que agrupa el destino Más (D265). */
 enum class SeccionMas {
     SNIPPETS,
+    ETIQUETAS,
+    SINCRONIZACION,
+    CLAVES,
     RESULTADOS,
     REGISTRO,
     AJUSTES,
@@ -59,6 +62,24 @@ sealed interface DetalleVista {
     /** Detalle de una entrada del registro. */
     data class EntradaRegistro(val id: Long) : DetalleVista
 
+    /** Ficha de edición de host (nueva si hostUuid es null). */
+    data class FichaEdicion(val hostUuid: String?) : DetalleVista
+
+    /** Pantalla Conflictos de la sincronización (F26). */
+    data object Conflictos : DetalleVista
+
+    /** Pantalla Claves del móvil (F26). */
+    data object Claves : DetalleVista
+
+    /** Pantalla Etiquetas (F26). */
+    data object Etiquetas : DetalleVista
+
+    /** Edición de un snippet (nuevo si uuid es null). */
+    data class EdicionSnippet(val uuid: String?) : DetalleVista
+
+    /** Edición de un túnel de un host (nuevo si uuid es null). */
+    data class EdicionTunel(val hostUuid: String, val uuid: String?) : DetalleVista
+
     /** Clave estable para conservar el panel entre recomposiciones. */
     val clave: String
         get() = when (this) {
@@ -71,5 +92,11 @@ sealed interface DetalleVista {
             is Snippet -> "snippet:" + uuid
             is Ejecucion -> "ejecucion:" + id
             is EntradaRegistro -> "registro:" + id
+            is FichaEdicion -> "ficha-edicion:" + (hostUuid ?: "nuevo")
+            Conflictos -> "conflictos"
+            Claves -> "claves"
+            Etiquetas -> "etiquetas"
+            is EdicionSnippet -> "edicion-snippet:" + (uuid ?: "nuevo")
+            is EdicionTunel -> "edicion-tunel:" + hostUuid + ":" + (uuid ?: "nuevo")
         }
 }

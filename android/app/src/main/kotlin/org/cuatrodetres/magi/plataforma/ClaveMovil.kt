@@ -10,6 +10,7 @@ import android.security.keystore.KeyProperties
 import android.security.keystore.StrongBoxUnavailableException
 import android.security.keystore.UserNotAuthenticatedException
 import org.cuatrodetres.magi.R
+import java.io.ByteArrayInputStream
 import java.security.GeneralSecurityException
 import java.security.KeyFactory
 import java.security.KeyPairGenerator
@@ -17,8 +18,10 @@ import java.security.KeyStore
 import java.security.PrivateKey
 import java.security.Signature
 import java.security.UnrecoverableKeyException
+import java.security.cert.CertificateFactory
 import java.security.cert.X509Certificate
 import java.security.spec.ECGenParameterSpec
+import java.security.spec.PKCS8EncodedKeySpec
 
 /**
  * Clave del móvil (informe §7.2 y §9): ECDSA P-256 en el Android Keystore,
@@ -162,6 +165,7 @@ class ClaveMovil(private val contexto: Context) : FirmanteMovil {
                 val almacen = almacenDeClaves()
                 almacen.deleteEntry(ALIAS_ACTUAL)
                 almacen.deleteEntry(ALIAS)
+                ed25519Comprobado = null
             } catch (e: GeneralSecurityException) {
                 throw ErrorPlataforma.Firmante(
                     contexto.getString(R.string.plataforma_clave_no_borrada),
@@ -247,6 +251,357 @@ class ClaveMovil(private val contexto: Context) : FirmanteMovil {
         } catch (e: RuntimeException) {
             throw errorDeFirma(e)
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Fase 26: varias claves y tipos en el Keystore
+    // -----------------------------------------------------------------------
+
+    override fun aliasLegado(): String = synchronized(cerrojo) {
+        try {
+            val almacen = almacenDeClaves()
+            if (almacen.containsAlias(ALIAS_ACTUAL) || almacen.containsAlias(ALIAS)) {
+                aliasActivo(almacen)
+            } else {
+                ALIAS_ACTUAL
+            }
+        } catch (_: Exception) {
+            ALIAS_ACTUAL
+        }
+    }
+
+    @Volatile
+    private var ed25519Comprobado: Boolean? = null
+
+    override fun admiteEd25519(): Boolean = synchronized(cerrojo) {
+        ed25519Comprobado?.let { return@synchronized it }
+        val admitido = if (Build.VERSION.SDK_INT < 33) {
+            false
+        } else {
+            val prueba = "magi-prueba-ed25519-${java.util.UUID.randomUUID()}"
+            try {
+                generarClave(prueba, "ed25519", conStrongBox = false)
+                true
+            } catch (_: Exception) {
+                false
+            } finally {
+                runCatching { almacenDeClaves().deleteEntry(prueba) }
+            }
+        }
+        ed25519Comprobado = admitido
+        admitido
+    }
+
+    override fun crear(alias: String, tipo: String): ByteArray = synchronized(cerrojo) {
+        if (!elTelefonoTieneBloqueo()) {
+            throw ErrorPlataforma.Firmante(
+                contexto.getString(R.string.plataforma_clave_sin_bloqueo_pantalla)
+            )
+        }
+        try {
+            try {
+                generarClave(alias, tipo, conStrongBox = true)
+            } catch (_: StrongBoxUnavailableException) {
+                generarClave(alias, tipo, conStrongBox = false)
+            } catch (_: Exception) {
+                runCatching { almacenDeClaves().deleteEntry(alias) }
+                generarClave(alias, tipo, conStrongBox = false)
+            }
+            val almacen = almacenDeClaves()
+            val certificado = almacen.getCertificate(alias) as? X509Certificate
+                ?: throw ErrorPlataforma.Firmante(
+                    contexto.getString(R.string.plataforma_clave_sin_publica)
+                )
+            certificado.publicKey.encoded ?: throw ErrorPlataforma.Firmante(
+                contexto.getString(R.string.plataforma_clave_sin_publica)
+            )
+        } catch (e: ErrorPlataforma.Firmante) {
+            throw e
+        } catch (e: Exception) {
+            throw errorDeCreacion(e)
+        }
+    }
+
+    override fun importar(
+        alias: String,
+        tipo: String,
+        pkcs8: ByteArray,
+        publicaSpki: ByteArray,
+    ) {
+        synchronized(cerrojo) {
+            if (!elTelefonoTieneBloqueo()) {
+                throw ErrorPlataforma.Firmante(
+                    contexto.getString(R.string.plataforma_clave_sin_bloqueo_pantalla)
+                )
+            }
+            val algoritmo = when (tipo) {
+                "rsa" -> "RSA"
+                "ed25519" -> "Ed25519"
+                else -> "EC"
+            }
+            try {
+                val almacen = almacenDeClaves()
+                val fabrica = KeyFactory.getInstance(algoritmo)
+                val privada = fabrica.generatePrivate(PKCS8EncodedKeySpec(pkcs8))
+                val certificado = certificadoAutofirmado(tipo, publicaSpki, privada)
+                almacen.setKeyEntry(alias, privada, null, arrayOf<X509Certificate>(certificado))
+                if (!almacen.containsAlias(alias)) {
+                    throw ErrorPlataforma.Firmante(
+                        "NoAdmitido: el Keystore no admite claves $tipo importadas"
+                    )
+                }
+            } catch (e: ErrorPlataforma.Firmante) {
+                throw e
+            } catch (e: Exception) {
+                throw ErrorPlataforma.Firmante(
+                    "NoAdmitido: este móvil no guarda claves $tipo en el Keystore",
+                    e,
+                )
+            }
+        }
+    }
+
+    /**
+     * El Android Keystore exige un certificado X.509 para guardar una clave
+     * privada importada. Se fabrica uno autofirmado mínimo con la propia clave
+     * y la pública SPKI que ya se validó en el núcleo; no se usa para TLS ni
+     * para identificar a nadie: la identidad SSH es la línea pública.
+     */
+    private fun certificadoAutofirmado(
+        tipo: String,
+        publicaSpki: ByteArray,
+        privada: PrivateKey,
+    ): X509Certificate {
+        val (algoritmoFirma, oidFirma, parametrosNulos) = when (tipo) {
+            "rsa" -> Triple("SHA256withRSA", bytesDe("2a864886f70d01010b"), true)
+            "ed25519" -> Triple("Ed25519", bytesDe("2b6570"), false)
+            "ecdsa-p384" -> Triple("SHA384withECDSA", bytesDe("2a8648ce3d040303"), false)
+            "ecdsa-p521" -> Triple("SHA512withECDSA", bytesDe("2a8648ce3d040304"), false)
+            else -> Triple("SHA256withECDSA", bytesDe("2a8648ce3d040302"), false)
+        }
+        val oidComun = bytesDe("550403")
+        val nombre = derSecuencia(
+            listOf(
+                derTlv(0x31, derSecuencia(listOf(derTlv(0x06, oidComun), derTlv(0x0C, "MAGI".toByteArray())))),
+            ),
+        )
+        val algoritmo = if (parametrosNulos) {
+            derSecuencia(listOf(derTlv(0x06, oidFirma), derTlv(0x05, ByteArray(0))))
+        } else {
+            derSecuencia(listOf(derTlv(0x06, oidFirma)))
+        }
+        val tbs = derSecuencia(
+            listOf(
+                derTlv(0xA0, derTlv(0x02, byteArrayOf(2))),
+                derTlv(0x02, byteArrayOf(1)),
+                algoritmo,
+                nombre,
+                derSecuencia(
+                    listOf(
+                        derTlv(0x17, "260101000000Z".toByteArray()),
+                        derTlv(0x17, "491231235959Z".toByteArray()),
+                    ),
+                ),
+                nombre,
+                publicaSpki,
+            ),
+        )
+        val firma = Signature.getInstance(algoritmoFirma).run {
+            initSign(privada)
+            update(tbs)
+            sign()
+        }
+        val certificado = derSecuencia(
+            listOf(tbs, algoritmo, derTlv(0x03, byteArrayOf(0) + firma)),
+        )
+        return CertificateFactory.getInstance("X.509")
+            .generateCertificate(ByteArrayInputStream(certificado)) as X509Certificate
+    }
+
+    private fun bytesDe(hex: String): ByteArray {
+        val salida = ByteArray(hex.length / 2)
+        for (indice in salida.indices) {
+            salida[indice] = hex.substring(indice * 2, indice * 2 + 2).toInt(16).toByte()
+        }
+        return salida
+    }
+
+    private fun derLongitud(longitud: Int, salida: java.io.ByteArrayOutputStream) {
+        if (longitud < 0x80) {
+            salida.write(longitud)
+            return
+        }
+        val bytes = mutableListOf<Int>()
+        var valor = longitud
+        while (valor > 0) {
+            bytes.add(valor and 0xff)
+            valor = valor ushr 8
+        }
+        salida.write(0x80 or bytes.size)
+        for (indice in bytes.indices.reversed()) salida.write(bytes[indice])
+    }
+
+    private fun derTlv(etiqueta: Int, contenido: ByteArray): ByteArray {
+        val salida = java.io.ByteArrayOutputStream()
+        salida.write(etiqueta)
+        derLongitud(contenido.size, salida)
+        salida.write(contenido)
+        return salida.toByteArray()
+    }
+
+    private fun derSecuencia(partes: List<ByteArray>): ByteArray {
+        val salida = java.io.ByteArrayOutputStream()
+        for (parte in partes) salida.write(parte)
+        return derTlv(0x30, salida.toByteArray())
+    }
+
+    override fun firmarAlias(alias: String, algoritmo: String, datos: ByteArray): ByteArray =
+        synchronized(cerrojo) {
+            val algoritmoFirma = when (algoritmo) {
+                "ssh-ed25519" -> "Ed25519"
+                "ecdsa-sha2-nistp256" -> "SHA256withECDSA"
+                "ecdsa-sha2-nistp384" -> "SHA384withECDSA"
+                "ecdsa-sha2-nistp521" -> "SHA512withECDSA"
+                "rsa-sha2-256" -> "SHA256withRSA"
+                "rsa-sha2-512" -> "SHA512withRSA"
+                else -> throw ErrorPlataforma.Firmante(
+                    "algoritmo de firma no admitido: $algoritmo"
+                )
+            }
+            val almacen = try {
+                almacenDeClaves()
+            } catch (e: GeneralSecurityException) {
+                throw ErrorPlataforma.Firmante(
+                    contexto.getString(R.string.plataforma_llavero_keystore_no_disponible),
+                    e,
+                )
+            }
+            val aliasReal = if (alias == ALIAS || alias == ALIAS_ACTUAL) {
+                aliasActivo(almacen)
+            } else {
+                alias
+            }
+            val privada = try {
+                almacen.getKey(aliasReal, null) as? PrivateKey
+            } catch (e: UnrecoverableKeyException) {
+                throw ErrorPlataforma.Firmante(
+                    contexto.getString(R.string.plataforma_clave_invalidada),
+                    e,
+                )
+            } catch (e: KeyPermanentlyInvalidatedException) {
+                throw ErrorPlataforma.Firmante(
+                    contexto.getString(R.string.plataforma_clave_invalidada),
+                    e,
+                )
+            } catch (e: GeneralSecurityException) {
+                throw errorDeFirma(e)
+            }
+            if (privada == null) {
+                throw ErrorPlataforma.Firmante(
+                    contexto.getString(R.string.plataforma_clave_sin_crear)
+                )
+            }
+            try {
+                val firma = if (algoritmoFirma == "Ed25519") {
+                    try {
+                        Signature.getInstance("Ed25519")
+                    } catch (_: Exception) {
+                        Signature.getInstance("EdDSA")
+                    }
+                } else {
+                    Signature.getInstance(algoritmoFirma)
+                }
+                firma.initSign(privada)
+                firma.update(datos)
+                firma.sign()
+            } catch (e: UserNotAuthenticatedException) {
+                throw ErrorPlataforma.Firmante(
+                    contexto.getString(R.string.plataforma_clave_telefono_bloqueado),
+                    e,
+                )
+            } catch (e: KeyPermanentlyInvalidatedException) {
+                throw ErrorPlataforma.Firmante(
+                    contexto.getString(R.string.plataforma_clave_invalidada),
+                    e,
+                )
+            } catch (e: GeneralSecurityException) {
+                throw errorDeFirma(e)
+            } catch (e: RuntimeException) {
+                throw errorDeFirma(e)
+            }
+        }
+
+    override fun borrarClave(alias: String) {
+        synchronized(cerrojo) {
+            try {
+                val almacen = almacenDeClaves()
+                if (almacen.containsAlias(alias)) almacen.deleteEntry(alias)
+            } catch (e: GeneralSecurityException) {
+                throw ErrorPlataforma.Firmante(
+                    contexto.getString(R.string.plataforma_clave_no_borrada),
+                    e,
+                )
+            }
+        }
+    }
+
+    override fun seguridad(alias: String): String = synchronized(cerrojo) {
+        try {
+            val almacen = almacenDeClaves()
+            val aliasReal = if (alias == ALIAS || alias == ALIAS_ACTUAL) {
+                aliasActivo(almacen)
+            } else {
+                alias
+            }
+            val privada = almacen.getKey(aliasReal, null) as? PrivateKey
+                ?: return@synchronized "tee"
+            if (ubicacionDe(privada) == Ubicacion.STRONGBOX) "strongbox" else "tee"
+        } catch (_: Exception) {
+            "tee"
+        }
+    }
+
+    private fun generarClave(alias: String, tipo: String, conStrongBox: Boolean) {
+        if (tipo == "ed25519") {
+            val constructor = KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_SIGN)
+                .setDigests(KeyProperties.DIGEST_NONE)
+                .setUserAuthenticationRequired(false)
+            if (conStrongBox) constructor.setIsStrongBoxBacked(true)
+            val generador = KeyPairGenerator.getInstance("Ed25519", PROVEEDOR)
+            generador.initialize(constructor.build())
+            generador.generateKeyPair()
+            return
+        }
+        if (tipo == "rsa") {
+            val constructor = KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_SIGN)
+                .setKeySize(2048)
+                .setDigests(KeyProperties.DIGEST_SHA256, KeyProperties.DIGEST_SHA512)
+                .setSignaturePaddings(KeyProperties.SIGNATURE_PADDING_RSA_PKCS1)
+                .setUserAuthenticationRequired(false)
+            if (conStrongBox) constructor.setIsStrongBoxBacked(true)
+            val generador = KeyPairGenerator.getInstance(KeyProperties.KEY_ALGORITHM_RSA, PROVEEDOR)
+            generador.initialize(constructor.build())
+            generador.generateKeyPair()
+            return
+        }
+        val curva = when (tipo) {
+            "ecdsa-p384" -> "secp384r1"
+            "ecdsa-p521" -> "secp521r1"
+            else -> "secp256r1"
+        }
+        val digerir = when (tipo) {
+            "ecdsa-p384" -> KeyProperties.DIGEST_SHA384
+            "ecdsa-p521" -> KeyProperties.DIGEST_SHA512
+            else -> KeyProperties.DIGEST_SHA256
+        }
+        val constructor = KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_SIGN)
+            .setAlgorithmParameterSpec(ECGenParameterSpec(curva))
+            .setDigests(digerir)
+            .setUserAuthenticationRequired(false)
+        if (conStrongBox) constructor.setIsStrongBoxBacked(true)
+        val generador = KeyPairGenerator.getInstance(KeyProperties.KEY_ALGORITHM_EC, PROVEEDOR)
+        generador.initialize(constructor.build())
+        generador.generateKeyPair()
     }
 
     // -----------------------------------------------------------------------

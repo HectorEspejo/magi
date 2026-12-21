@@ -46,6 +46,8 @@ class AdaptadorOyenteNucleo(
     private val alRecibirEjecuciones: (List<EjecucionVista>) -> Unit = {},
     private val alRecibirMarcas: (List<MarcaSudoVista>) -> Unit = {},
     private val alRecibirEventoTerminal: (EventoTerminalVista) -> Unit = {},
+    private val alRecibirAjustes: (List<AjustesEquipoMovil>) -> Unit = {},
+    private val alRecibirAvisoSincronizacion: (String) -> Unit = {},
 ) : OyenteNucleo {
 
     @Volatile
@@ -128,5 +130,13 @@ class AdaptadorOyenteNucleo(
 
     override fun estadoReconexion(estado: EstadoReconexionMovil) {
         alRecibirEventoTerminal(EventoTerminalVista.Reconexion(estado.aVista()))
+    }
+
+    override fun ajustesCambiados(lista: List<AjustesEquipoMovil>) {
+        alRecibirAjustes(lista)
+    }
+
+    override fun avisoSincronizacion(texto: String) {
+        alRecibirAvisoSincronizacion(texto)
     }
 }

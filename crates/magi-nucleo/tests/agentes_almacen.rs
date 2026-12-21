@@ -219,7 +219,10 @@ fn dejar_en_la_doce(almacen: &Almacen) {
 fn dejar_en_la_doce_sin_tablas(almacen: &Almacen) {
     sql(
         almacen,
-        "DROP TABLE MODO_DESTINOS; DROP TABLE MODOS_AGENTES; DROP TABLE CLAVE_AGENTES;",
+        "DROP TABLE MODO_DESTINOS; DROP TABLE MODOS_AGENTES; DROP TABLE CLAVE_AGENTES;
+         DROP TABLE IF EXISTS CLAVES_MOVIL;
+         ALTER TABLE HOSTS DROP COLUMN clave_movil_id;
+         ALTER TABLE EQUIPOS DROP COLUMN ajustes_json;",
     );
     almacen
         .conexion()
@@ -486,7 +489,7 @@ fn con_avisos<T>(cuerpo: impl FnOnce() -> T) -> (T, Vec<String>) {
 #[test]
 fn una_base_nueva_nace_en_la_trece_con_las_tablas_de_la_fase_18b() {
     let (_directorio, _ruta, almacen) = base_en_fichero();
-    assert_eq!(user_version(&almacen), 13);
+    assert_eq!(user_version(&almacen), VERSION_BD);
     comprobar_esquema_18b(&almacen, "base nueva");
     for tabla in TABLAS_18B {
         assert_eq!(contar(&almacen, tabla), 0, "{tabla} nace vacía");
@@ -499,7 +502,7 @@ fn una_base_nueva_nace_en_la_trece_con_las_tablas_de_la_fase_18b() {
     assert!(almacen.listar_modos_agentes().unwrap().is_empty());
     // También en memoria (la de las pruebas y la del móvil sin fichero).
     let en_memoria = almacen_en_memoria_comprobado();
-    assert_eq!(user_version(&en_memoria), 13);
+    assert_eq!(user_version(&en_memoria), VERSION_BD);
 }
 
 fn almacen_en_memoria_comprobado() -> Almacen {
@@ -514,8 +517,8 @@ fn almacen_en_memoria_comprobado() -> Almacen {
 /// toca.
 #[test]
 fn la_version_de_esquema_es_la_trece_y_una_base_en_la_catorce_no_se_abre() {
-    assert_eq!(VERSION_BD, 13);
-    assert_eq!(VERSION_BD, MIGRACIONES.len() as i64 + 7);
+    assert_eq!(VERSION_BD, 15);
+    assert_eq!(VERSION_BD, MIGRACIONES.len() as i64 + 9);
 
     let (directorio, ruta, almacen) = base_en_fichero();
     assert_eq!(user_version(&almacen), VERSION_BD);
@@ -528,7 +531,7 @@ fn la_version_de_esquema_es_la_trece_y_una_base_en_la_catorce_no_se_abre() {
         conexion
             .execute_batch(
                 "CREATE TABLE MARCA (valor TEXT); INSERT INTO MARCA VALUES ('intacta'); \
-                 PRAGMA user_version = 14;",
+                 PRAGMA user_version = 16;",
             )
             .unwrap();
     }
@@ -558,7 +561,7 @@ fn una_base_en_la_doce_sin_fichas_pasa_a_la_trece_sin_anotar_nada() {
     almacen.cerrar().unwrap();
 
     let almacen = otra_conexion(&ruta);
-    assert_eq!(user_version(&almacen), 13);
+    assert_eq!(user_version(&almacen), VERSION_BD);
     comprobar_esquema_18b(&almacen, "desde una 12 vacía");
     assert!(
         agentes_migrados(&almacen).is_empty(),
@@ -583,14 +586,14 @@ fn una_base_en_la_doce_sin_las_tablas_de_la_fase_18_pasa_a_la_trece() {
     almacen.cerrar().unwrap();
 
     let almacen = otra_conexion(&ruta);
-    assert_eq!(user_version(&almacen), 13);
+    assert_eq!(user_version(&almacen), VERSION_BD);
     comprobar_esquema_18b(&almacen, "desde una 12 sin tablas");
     assert!(agentes_migrados(&almacen).is_empty());
     assert_eq!(almacen.obtener_host(host).unwrap().nombre, "web-01");
     // Y la base sirve: se puede dar un modo.
     dar(&almacen, ModoAgente::Mirar, &[DestinoModo::Host(host)], 60);
     almacen.cerrar().unwrap();
-    assert_eq!(user_version(&otra_conexion(&ruta)), 13);
+    assert_eq!(user_version(&otra_conexion(&ruta)), VERSION_BD);
 }
 
 /// Desde una base de la 1.6 (user_version 11): la 12 crea las tablas de la
@@ -607,7 +610,7 @@ fn una_base_en_la_once_pasa_por_la_doce_y_llega_a_la_trece() {
     almacen.cerrar().unwrap();
 
     let almacen = otra_conexion(&ruta);
-    assert_eq!(user_version(&almacen), 13);
+    assert_eq!(user_version(&almacen), VERSION_BD);
     comprobar_esquema_18b(&almacen, "desde la 11");
     assert!(agentes_migrados(&almacen).is_empty());
     assert_eq!(almacen.obtener_host(host).unwrap().nombre, "web-01");
@@ -628,7 +631,7 @@ fn una_base_en_la_doce_con_dos_fichas_y_tres_permisos_anota_que_se_retiraron() {
     almacen.cerrar().unwrap();
 
     let almacen = otra_conexion(&ruta);
-    assert_eq!(user_version(&almacen), 13);
+    assert_eq!(user_version(&almacen), VERSION_BD);
     comprobar_esquema_18b(&almacen, "AC");
     assert_eq!(
         agentes_migrados(&almacen),
@@ -671,7 +674,7 @@ fn una_base_en_la_doce_con_dos_fichas_y_tres_permisos_anota_que_se_retiraron() {
     // Es idempotente: volver a abrir no anota otra vez ni cambia nada.
     almacen.cerrar().unwrap();
     let otra_vez = otra_conexion(&ruta);
-    assert_eq!(user_version(&otra_vez), 13);
+    assert_eq!(user_version(&otra_vez), VERSION_BD);
     assert_eq!(agentes_migrados(&otra_vez).len(), 1);
 }
 
@@ -693,7 +696,7 @@ fn solo_fichas_o_solo_permisos_tambien_se_anotan_y_las_referencias_rotas_no_esto
     );
     almacen.cerrar().unwrap();
     let almacen = otra_conexion(&ruta);
-    assert_eq!(user_version(&almacen), 13);
+    assert_eq!(user_version(&almacen), VERSION_BD);
     assert_eq!(
         agentes_migrados(&almacen),
         vec![(
@@ -719,7 +722,7 @@ fn solo_fichas_o_solo_permisos_tambien_se_anotan_y_las_referencias_rotas_no_esto
     );
     almacen.cerrar().unwrap();
     let almacen = otra_conexion(&ruta);
-    assert_eq!(user_version(&almacen), 13);
+    assert_eq!(user_version(&almacen), VERSION_BD);
     comprobar_esquema_18b(&almacen, "referencias rotas");
     assert_eq!(
         agentes_migrados(&almacen),
@@ -782,7 +785,7 @@ fn si_la_anotacion_falla_la_base_se_queda_en_la_doce_entera() {
     }
 
     let almacen = otra_conexion(&ruta);
-    assert_eq!(user_version(&almacen), 13);
+    assert_eq!(user_version(&almacen), VERSION_BD);
     comprobar_esquema_18b(&almacen, "tras el reintento");
     assert_eq!(agentes_migrados(&almacen).len(), 1);
 }
@@ -801,6 +804,12 @@ fn volver_a_aplicar_la_trece_no_falla_ni_vacia_lo_que_ya_hay() {
         &[DestinoModo::Host(host), DestinoModo::Todos],
         8 * 60,
     );
+    sql(
+        &almacen,
+        "DROP TABLE IF EXISTS CLAVES_MOVIL;
+         ALTER TABLE HOSTS DROP COLUMN clave_movil_id;
+         ALTER TABLE EQUIPOS DROP COLUMN ajustes_json;",
+    );
     almacen
         .conexion()
         .pragma_update(None, "user_version", 12)
@@ -808,7 +817,7 @@ fn volver_a_aplicar_la_trece_no_falla_ni_vacia_lo_que_ya_hay() {
     almacen.cerrar().unwrap();
 
     let almacen = otra_conexion(&ruta);
-    assert_eq!(user_version(&almacen), 13);
+    assert_eq!(user_version(&almacen), VERSION_BD);
     comprobar_esquema_18b(&almacen, "otra vez");
     assert!(agentes_migrados(&almacen).is_empty());
     assert_eq!(
@@ -854,7 +863,7 @@ fn abrir_a_la_vez_una_base_en_la_doce_migra_y_anota_una_sola_vez() {
                 .unwrap();
         }
         let almacen = otra_conexion(&ruta);
-        assert_eq!(user_version(&almacen), 13, "ronda {ronda}");
+        assert_eq!(user_version(&almacen), VERSION_BD, "ronda {ronda}");
         assert_eq!(agentes_migrados(&almacen).len(), 1, "ronda {ronda}");
         comprobar_esquema_18b(&almacen, &format!("ronda {ronda}"));
     }
@@ -899,7 +908,7 @@ fn una_base_que_pasa_a_la_catorce_mientras_se_espera_para_migrar_no_se_abre() {
 
         let nueva = rusqlite::Connection::open(&ruta).unwrap();
         nueva
-            .execute_batch("BEGIN IMMEDIATE; PRAGMA user_version = 14;")
+            .execute_batch("BEGIN IMMEDIATE; PRAGMA user_version = 16;")
             .unwrap();
         MIGRACION_ESPERA.store(false, Ordering::SeqCst);
         let mut la_que_migra = rusqlite::Connection::open(&ruta).unwrap();
@@ -935,7 +944,7 @@ fn una_base_que_pasa_a_la_catorce_mientras_se_espera_para_migrar_no_se_abre() {
                 .query_row(consulta, [], |fila| fila.get(0))
                 .unwrap_or_else(|error| panic!("{consulta}: {error}"))
         };
-        assert_eq!(valor("PRAGMA user_version"), 14, "desde la {desde}");
+        assert_eq!(valor("PRAGMA user_version"), 16, "desde la {desde}");
         let tablas = |nombres: [&str; 3]| -> i64 {
             valor(&format!(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('{}')",
@@ -3150,8 +3159,8 @@ fn los_envoltorios_del_almacen_hacen_el_flujo_completo_con_el_reloj_real() {
 fn el_registro_admite_los_ocho_tipos_de_la_fase_18b() {
     assert_eq!(
         registro::TIPOS.len(),
-        74,
-        "65 de antes, los ocho de la 18b y uno de la 18c"
+        76,
+        "los tipos de las fases anteriores, los ocho de la 18b, uno de la 18c y los dos de la 26"
     );
     let nuevos = [
         (registro::CLAVE_AGENTES_CREADA, "clave_agentes_creada"),

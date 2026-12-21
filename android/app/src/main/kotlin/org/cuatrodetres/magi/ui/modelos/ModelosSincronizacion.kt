@@ -16,6 +16,9 @@ enum class FaseSincronizacionVista {
     SINCRONIZANDO,
     ESPERANDO_CLAVE,
     ERROR_CARPETA,
+    ACTIVA_SIN_ESCRITURA,
+    EN_PAUSA,
+    QUITADO,
 }
 
 /** Estado de otro equipo, igual que en la Fase 10. */
@@ -67,12 +70,25 @@ data class EstadoSincronizacionVista(
     val conflictosHuella: Int = 0,
     /** Error legible de la última pasada, si lo hubo. */
     val error: String? = null,
+    val permisoEscritura: Boolean = false,
+    val enPausa: Boolean = false,
+    val esteEquipo: String? = null,
+    val esteEquipoUuid: String? = null,
+    /** Conflictos pendientes de cualquier tipo. */
+    val conflictosPendientes: Int = 0,
+    val hostsBorradosPendientes: List<String> = emptyList(),
+    val copiaBorrados: String? = null,
+    val quitadoPor: String? = null,
 ) {
     /** Si ya hay una carpeta elegida (aunque falte la clave). */
     val tieneCarpeta: Boolean get() = fase != FaseSincronizacionVista.SIN_CONFIGURAR
 
-    /** Si la app escribe en la carpeta: siempre no (D172). */
-    val esLectora: Boolean get() = true
+    /** El móvil escribe en la carpeta desde la 0.4.0. */
+    val esLectora: Boolean get() = false
+
+    /** Aviso de que los cambios se quedan en el móvil hasta dar escritura. */
+    val sinEscritura: Boolean
+        get() = fase == FaseSincronizacionVista.ACTIVA_SIN_ESCRITURA
 }
 
 /** Glifo del indicador ⇅. Va siempre acompañado de su texto (T5). */
@@ -87,9 +103,12 @@ fun faseRequiereAccion(fase: FaseSincronizacionVista): Boolean = when (fase) {
     FaseSincronizacionVista.SIN_CLAVE,
     FaseSincronizacionVista.ESPERANDO_CLAVE,
     FaseSincronizacionVista.ERROR_CARPETA,
+    FaseSincronizacionVista.EN_PAUSA,
+    FaseSincronizacionVista.QUITADO,
     -> true
     FaseSincronizacionVista.ACTIVA,
     FaseSincronizacionVista.SINCRONIZANDO,
+    FaseSincronizacionVista.ACTIVA_SIN_ESCRITURA,
     -> false
 }
 
@@ -97,6 +116,9 @@ fun faseRequiereAccion(fase: FaseSincronizacionVista): Boolean = when (fase) {
 fun faseEsAviso(fase: FaseSincronizacionVista): Boolean = when (fase) {
     FaseSincronizacionVista.ESPERANDO_CLAVE,
     FaseSincronizacionVista.ERROR_CARPETA,
+    FaseSincronizacionVista.ACTIVA_SIN_ESCRITURA,
+    FaseSincronizacionVista.EN_PAUSA,
+    FaseSincronizacionVista.QUITADO,
     -> true
     else -> false
 }

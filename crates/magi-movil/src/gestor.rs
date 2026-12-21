@@ -1865,17 +1865,19 @@ pub fn tuneles(
     estado: &EstadoNucleo,
     host_uuid: Option<&str>,
 ) -> Result<Vec<TunelVivo>, ErrorNucleo> {
-    let (tuneles, uuids_hosts, tipos_hosts) = con_almacen(estado, |almacen| {
+    let (tuneles, uuids_hosts, tipos_hosts, uuids_tuneles) = con_almacen(estado, |almacen| {
         let conexion = almacen.conexion();
         let tuneles = almacen.listar_tuneles()?;
         let uuids = movil_bd::uuid_por_id(conexion, magi_nucleo::almacen::versiones::Tabla::Hosts)?;
+        let uuids_tuneles =
+            movil_bd::uuid_por_id(conexion, magi_nucleo::almacen::versiones::Tabla::Tuneles)?;
         // Un túnel solo cuelga de un host SSH; el resto (un escritorio) no
         // debe salir en la vista ni poder activarse desde el móvil.
         let tipos = hosts_bd::listar(conexion)?
             .into_iter()
             .map(|host| (host.id, host.tipo))
             .collect::<HashMap<_, _>>();
-        Ok::<_, anyhow::Error>((tuneles, uuids, tipos))
+        Ok::<_, anyhow::Error>((tuneles, uuids, tipos, uuids_tuneles))
     })
     .map_err(|error| ErrorNucleo::General {
         detalle: error.to_string(),
@@ -1902,20 +1904,10 @@ pub fn tuneles(
                 continue;
             }
         }
-        let uuid = con_almacen(estado, {
-            let id = tunel.id;
-            move |almacen| {
-                movil_bd::uuid_por_id(
-                    almacen.conexion(),
-                    magi_nucleo::almacen::versiones::Tabla::Tuneles,
-                )
-                .ok()
-                .and_then(|mapa| mapa.get(&id).cloned())
-            }
-        })
-        .ok()
-        .flatten()
-        .unwrap_or_default();
+        let uuid = uuids_tuneles.get(&tunel.id).cloned().unwrap_or_default();
+        if crate::inventario::esta_pendiente(estado, "tunel", &uuid) {
+            continue;
+        }
         let vivo = vivos.get(&uuid).cloned();
         let escucha = escucha_movil(tunel.tipo, &tunel.escucha);
         let (
@@ -2538,12 +2530,20 @@ pub fn actualizar_automaticos(estado: &Arc<EstadoNucleo>, host_uuid: &str) {
 
 // ------------------------------------------------------- instalar mi clave
 
-/// Instala la clave del móvil en el host (flujo §4.4): entra con contraseña,
-/// ejecuta el script embebido y comprueba que la clave entra.
-pub async fn instalar_clave_en_host(
+fn clave_publica_de_fila(
+    clave: &magi_nucleo::almacen::claves_movil::ClaveMovil,
+) -> crate::api::ClavePublicaMovil {
+    crate::api::ClavePublicaMovil {
+        linea_openssh: clave.publica.clone(),
+        huella_sha256: clave.huella.clone(),
+    }
+}
+
+async fn instalar_clave_con(
     estado: &Arc<EstadoNucleo>,
     host_uuid: &str,
-) -> Result<ResultadoInstalacionClave, ErrorNucleo> {
+    clave_elegida: Option<&magi_nucleo::almacen::claves_movil::ClaveMovil>,
+) -> Result<(ResultadoInstalacionClave, String, String, String), ErrorNucleo> {
     let (host, otros) = con_almacen(estado, {
         let host_uuid = host_uuid.to_string();
         move |almacen| {
@@ -2565,7 +2565,6 @@ pub async fn instalar_clave_en_host(
             detalle: format!("el host {host_uuid}"),
         });
     };
-    // Instalar una clave SSH no tiene sentido en un escritorio.
     if !host.tipo.es_ssh() {
         return Err(ErrorNucleo::EstadoInvalido {
             detalle: format!(
@@ -2575,7 +2574,22 @@ pub async fn instalar_clave_en_host(
             ),
         });
     }
-    let linea = estado.clave_publica()?.linea_openssh;
+    let clave = match clave_elegida {
+        Some(clave) => clave.clone(),
+        None => crate::claves::clave_de_host_efectiva(estado, host_uuid)?
+            .map(|(clave, _)| clave)
+            .ok_or_else(|| ErrorNucleo::Firmante {
+                detalle: "no hay ninguna clave del móvil válida para instalar".to_string(),
+            })?,
+    };
+    if clave.esta_invalidada() {
+        return Err(ErrorNucleo::Firmante {
+            detalle: format!("la clave «{}» está invalidada por Android", clave.nombre),
+        });
+    }
+    let publica = clave_publica_de_fila(&clave);
+    let clave_nucleo = crate::claves::clave_para_autenticar(estado, &clave);
+    let linea = publica.linea_openssh.clone();
     magi_nucleo::instalar_clave::validar_linea_publica(&linea)
         .map_err(|detalle| ErrorNucleo::Firmante { detalle })?;
     let comando = magi_nucleo::instalar_clave::comando_instalar_clave(&linea)
@@ -2592,7 +2606,7 @@ pub async fn instalar_clave_en_host(
         })
         .collect();
     let transporte =
-        conexiones::conectar_efimera(estado, &cadena, &host, Politica::Interactiva, false).await?;
+        conexiones::conectar_efimera(estado, &cadena, &host, Politica::Interactiva, None).await?;
     let mut canal = tokio::time::timeout(
         Duration::from_secs(10),
         transporte.handle.channel_open_session(),
@@ -2642,34 +2656,86 @@ pub async fn instalar_clave_en_host(
     if instalada {
         let nombre = host.nombre.clone();
         let host_id = host.id;
+        let nombre_clave = clave.nombre.clone();
         let _ = estado.escritor.con_almacen(move |almacen| {
             registro::anotar(
                 almacen.conexion(),
                 registro::CLAVE_INSTALADA,
                 Some(host_id),
                 None,
-                &format!("clave del móvil instalada en «{nombre}»"),
+                &format!("clave «{nombre_clave}» instalada en «{nombre}»"),
                 ResultadoRegistro::Ok,
             )
         });
     }
-    let aceptada = comprobar_clave_movil(estado, &host, &mapa).await;
-    Ok(match (ya_estaba, aceptada) {
+    let aceptada = comprobar_clave_movil(estado, &host, &mapa, &clave_nucleo).await;
+    let resultado = match (ya_estaba, aceptada) {
         (true, true) => ResultadoInstalacionClave::YaEstaba,
         (false, true) => ResultadoInstalacionClave::InstaladaYAceptada,
         _ => ResultadoInstalacionClave::InstaladaPeroNoAceptada,
-    })
+    };
+    Ok((resultado, host.nombre, clave.nombre, clave.alias))
+}
+
+/// Instala la clave del móvil elegida para el host (o la de por defecto) en el
+/// host (flujo §4.4): entra con contraseña, ejecuta el script embebido y
+/// comprueba que la clave entra.
+pub async fn instalar_clave_en_host(
+    estado: &Arc<EstadoNucleo>,
+    host_uuid: &str,
+) -> Result<ResultadoInstalacionClave, ErrorNucleo> {
+    let (resultado, _, _, _) = instalar_clave_con(estado, host_uuid, None).await?;
+    Ok(resultado)
+}
+
+/// «Probar e instalar mi clave» (Fase 26): conecta con contraseña, instala la
+/// clave elegida y comprueba que la segunda conexión entra solo con ella. Un
+/// fallo no deshace el alta del host.
+pub async fn probar_e_instalar(
+    estado: &Arc<EstadoNucleo>,
+    host_uuid: &str,
+    clave_ref: Option<String>,
+) -> Result<crate::api::ResultadoProbarInstalar, ErrorNucleo> {
+    let clave = match clave_ref.as_deref().filter(|texto| !texto.is_empty()) {
+        Some(referencia) => Some(crate::claves::clave_por_id_o_nombre(estado, referencia)?),
+        None => None,
+    };
+    match instalar_clave_con(estado, host_uuid, clave.as_ref()).await {
+        Ok((resultado, host_nombre, clave_nombre, _alias)) => {
+            let (aceptada, mensaje) = match resultado {
+                ResultadoInstalacionClave::YaEstaba
+                | ResultadoInstalacionClave::InstaladaYAceptada => (
+                    true,
+                    format!("listo: {host_nombre} entra con la clave «{clave_nombre}»"),
+                ),
+                ResultadoInstalacionClave::InstaladaPeroNoAceptada => (
+                    false,
+                    "la clave no se aceptó (por ejemplo, sshd sin claves públicas)".to_string(),
+                ),
+            };
+            Ok(crate::api::ResultadoProbarInstalar {
+                conectado: true,
+                instalada: true,
+                aceptada,
+                mensaje,
+            })
+        }
+        Err(error) => Err(error),
+    }
 }
 
 async fn comprobar_clave_movil(
     estado: &Arc<EstadoNucleo>,
     host: &Host,
     mapa: &HashMap<i64, Host>,
+    clave: &magi_nucleo::conexion::cliente::ClaveMovil,
 ) -> bool {
     let Ok(cadena) = construir_cadena(host, mapa) else {
         return false;
     };
-    match conexiones::conectar_efimera(estado, &cadena, host, Politica::Interactiva, true).await {
+    match conexiones::conectar_efimera(estado, &cadena, host, Politica::Interactiva, Some(clave))
+        .await
+    {
         Ok(transporte) => {
             let con_clave =
                 transporte.identidad.descripcion == magi_nucleo::conexion::DESCRIPCION_CLAVE_MOVIL;

@@ -9,6 +9,13 @@ const LONGITUD_MAXIMA_ENTERO: usize = 32;
 /// Convierte una firma DER en el blob de firma SSH que espera russh: el
 /// algoritmo y, como una cadena, los dos mpint de la firma.
 pub fn der_a_ssh(der: &[u8]) -> Result<Vec<u8>, String> {
+    der_a_ssh_cadena(der, ALGORITMO, LONGITUD_MAXIMA_ENTERO)
+}
+
+/// Convierte una firma DER de cualquier curva NIST a la firma SSH del
+/// algoritmo indicado (`ecdsa-sha2-nistp384`, `-nistp521`…). `maximo` es el
+/// tamaño máximo de r o s en bytes (32, 48 o 66).
+pub fn der_a_ssh_cadena(der: &[u8], algoritmo: &str, maximo: usize) -> Result<Vec<u8>, String> {
     let mut lector = Lector::nuevo(der);
     let secuencia = lector.leer(0x30, "firma DER")?;
     lector.terminar("firma DER")?;
@@ -16,12 +23,11 @@ pub fn der_a_ssh(der: &[u8]) -> Result<Vec<u8>, String> {
     let r = interior.leer(0x02, "firma DER: r")?;
     let s = interior.leer(0x02, "firma DER: s")?;
     interior.terminar("firma DER")?;
-    let mut firma =
-        Vec::with_capacity(4 + ALGORITMO.len() + 4 + 2 * (4 + LONGITUD_MAXIMA_ENTERO + 1));
-    escribir_cadena(&mut firma, ALGORITMO.as_bytes());
-    let mut enteros = Vec::with_capacity(2 * (4 + LONGITUD_MAXIMA_ENTERO + 1));
-    escribir_mpint(&mut enteros, r)?;
-    escribir_mpint(&mut enteros, s)?;
+    let mut firma = Vec::with_capacity(4 + algoritmo.len() + 4 + 2 * (4 + maximo + 1));
+    escribir_cadena(&mut firma, algoritmo.as_bytes());
+    let mut enteros = Vec::with_capacity(2 * (4 + maximo + 1));
+    escribir_mpint_maximo(&mut enteros, r, maximo)?;
+    escribir_mpint_maximo(&mut enteros, s, maximo)?;
     escribir_cadena(&mut firma, &enteros);
     Ok(firma)
 }
@@ -30,7 +36,11 @@ pub fn der_a_ssh(der: &[u8]) -> Result<Vec<u8>, String> {
 ///
 /// Quita los ceros a la izquierda del DER y vuelve a poner el 0x00 de positivo
 /// si el bit alto del primer byte significativo está a 1.
-fn escribir_mpint(salida: &mut Vec<u8>, entero_der: &[u8]) -> Result<(), String> {
+fn escribir_mpint_maximo(
+    salida: &mut Vec<u8>,
+    entero_der: &[u8],
+    maximo: usize,
+) -> Result<(), String> {
     let Some((&primero, _)) = entero_der.split_first() else {
         return Err("firma DER: INTEGER vacío".to_string());
     };
@@ -44,8 +54,8 @@ fn escribir_mpint(salida: &mut Vec<u8>, entero_der: &[u8]) -> Result<(), String>
     if bytes.iter().all(|byte| *byte == 0) {
         return Err("firma DER: r o s vale cero".to_string());
     }
-    if bytes.len() > LONGITUD_MAXIMA_ENTERO {
-        return Err("firma DER: r o s no cabe en P-256".to_string());
+    if bytes.len() > maximo {
+        return Err("firma DER: r o s no cabe en la curva".to_string());
     }
     let mut valor = Vec::with_capacity(bytes.len() + 1);
     if bytes[0] & 0x80 != 0 {

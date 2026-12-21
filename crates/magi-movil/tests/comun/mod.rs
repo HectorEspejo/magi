@@ -55,6 +55,20 @@ impl CarpetaMovil for CarpetaVacia {
             detalle: "carpeta vacía".to_string(),
         })
     }
+
+    fn puede_escribir(&self) -> bool {
+        false
+    }
+
+    fn escribir_propio(&self, _nombre: String, _bytes: Vec<u8>) -> Result<(), ErrorNucleo> {
+        Err(ErrorNucleo::Carpeta {
+            detalle: "carpeta sin escritura".to_string(),
+        })
+    }
+
+    fn borrar_propio(&self, _nombre: String) -> Result<(), ErrorNucleo> {
+        Ok(())
+    }
 }
 
 /// Carpeta compartida con ficheros fijos en memoria (nombre y bytes), para las
@@ -94,6 +108,108 @@ impl CarpetaMovil for CarpetaConFicheros {
             });
         }
         Ok(datos.clone())
+    }
+
+    fn puede_escribir(&self) -> bool {
+        false
+    }
+
+    fn escribir_propio(&self, _nombre: String, _bytes: Vec<u8>) -> Result<(), ErrorNucleo> {
+        Err(ErrorNucleo::Carpeta {
+            detalle: "carpeta de solo lectura".to_string(),
+        })
+    }
+
+    fn borrar_propio(&self, _nombre: String) -> Result<(), ErrorNucleo> {
+        Ok(())
+    }
+}
+
+/// Carpeta compartida en memoria con permiso de escritura (Fase 26): sirve
+/// para probar que el móvil exporta su propio fichero y nunca toca los ajenos.
+#[derive(Clone)]
+pub struct CarpetaEscritura {
+    ficheros: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+}
+
+impl CarpetaEscritura {
+    pub fn nueva(ficheros: Vec<(String, Vec<u8>)>) -> Self {
+        Self {
+            ficheros: Arc::new(Mutex::new(ficheros.into_iter().collect())),
+        }
+    }
+
+    pub fn leer_archivo(&self, nombre: &str) -> Option<Vec<u8>> {
+        self.ficheros.lock().expect("carpeta").get(nombre).cloned()
+    }
+
+    pub fn poner(&self, nombre: &str, bytes: Vec<u8>) {
+        self.ficheros
+            .lock()
+            .expect("carpeta")
+            .insert(nombre.to_string(), bytes);
+    }
+
+    pub fn nombres(&self) -> Vec<String> {
+        let mut nombres: Vec<String> = self
+            .ficheros
+            .lock()
+            .expect("carpeta")
+            .keys()
+            .cloned()
+            .collect();
+        nombres.sort();
+        nombres
+    }
+}
+
+impl CarpetaMovil for CarpetaEscritura {
+    fn listar(&self) -> Result<Vec<FicheroCarpeta>, ErrorNucleo> {
+        let ficheros = self.ficheros.lock().expect("carpeta");
+        let mut lista: Vec<FicheroCarpeta> = ficheros
+            .iter()
+            .map(|(nombre, datos)| FicheroCarpeta {
+                nombre: nombre.clone(),
+                tamano: datos.len() as u64,
+                modificado_en: 1_700_000_000,
+            })
+            .collect();
+        lista.sort_by(|a, b| a.nombre.cmp(&b.nombre));
+        Ok(lista)
+    }
+
+    fn leer(&self, nombre: String, maximo: u64) -> Result<Vec<u8>, ErrorNucleo> {
+        let ficheros = self.ficheros.lock().expect("carpeta");
+        let Some(datos) = ficheros.get(&nombre) else {
+            return Err(ErrorNucleo::Carpeta {
+                detalle: format!("no existe {nombre}"),
+            });
+        };
+        if datos.len() as u64 > maximo {
+            return Err(ErrorNucleo::Carpeta {
+                detalle: format!("{nombre} supera el máximo"),
+            });
+        }
+        Ok(datos.clone())
+    }
+
+    fn puede_escribir(&self) -> bool {
+        true
+    }
+
+    fn escribir_propio(&self, nombre: String, bytes: Vec<u8>) -> Result<(), ErrorNucleo> {
+        if !nombre.starts_with("magi-") || !nombre.ends_with(".age") {
+            return Err(ErrorNucleo::Carpeta {
+                detalle: "nombre ajeno".to_string(),
+            });
+        }
+        self.ficheros.lock().expect("carpeta").insert(nombre, bytes);
+        Ok(())
+    }
+
+    fn borrar_propio(&self, nombre: String) -> Result<(), ErrorNucleo> {
+        self.ficheros.lock().expect("carpeta").remove(&nombre);
+        Ok(())
     }
 }
 
@@ -173,6 +289,49 @@ impl FirmanteMovil for FirmantePrueba {
 
     fn olvidar_clave(&self) -> Result<(), ErrorNucleo> {
         Ok(())
+    }
+
+    fn alias_legado(&self) -> String {
+        "magi-clave-movil".to_string()
+    }
+
+    fn admite_ed25519(&self) -> bool {
+        false
+    }
+
+    fn crear(&self, _alias: String, _tipo: String) -> Result<Vec<u8>, ErrorNucleo> {
+        Err(ErrorNucleo::Firmante {
+            detalle: "el firmante de prueba no crea claves".to_string(),
+        })
+    }
+
+    fn importar(
+        &self,
+        _alias: String,
+        _tipo: String,
+        _pkcs8: Vec<u8>,
+        _publica_spki: Vec<u8>,
+    ) -> Result<(), ErrorNucleo> {
+        Err(ErrorNucleo::Firmante {
+            detalle: "el firmante de prueba no importa claves".to_string(),
+        })
+    }
+
+    fn firmar_alias(
+        &self,
+        _alias: String,
+        _algoritmo: String,
+        datos: Vec<u8>,
+    ) -> Result<Vec<u8>, ErrorNucleo> {
+        self.firmar(datos)
+    }
+
+    fn borrar_clave(&self, _alias: String) -> Result<(), ErrorNucleo> {
+        Ok(())
+    }
+
+    fn seguridad(&self, _alias: String) -> String {
+        "tee".to_string()
     }
 }
 
@@ -283,6 +442,10 @@ impl OyenteNucleo for OyenteGuardado {
     fn copia_remota(&self, _copia: magi_movil::api::CopiaRemotaMovil) {}
 
     fn estado_reconexion(&self, _estado: magi_movil::api::EstadoReconexionMovil) {}
+
+    fn ajustes_cambiados(&self, _lista: Vec<magi_movil::api::AjustesEquipoMovil>) {}
+
+    fn aviso_sincronizacion(&self, _texto: String) {}
 }
 
 // ---------------------------------------------------------------------------
@@ -491,11 +654,17 @@ impl PruebaNucleo {
     /// Arranca el núcleo como lo hace la app: `Nucleo::iniciar` con las rutas,
     /// el equipo y las retrollamadas.
     pub fn arrancar(&mut self) {
+        self.arrancar_con_firmante(Arc::new(FirmantePrueba::nuevo()));
+    }
+
+    /// Arranca el núcleo con un firmante propio de la prueba (por ejemplo, un
+    /// Keystore falso que crea e importa claves).
+    pub fn arrancar_con_firmante(&mut self, firmante: Arc<dyn FirmanteMovil>) {
         assert!(self.nucleo.is_none(), "el núcleo ya está arrancado");
         let retrollamadas = RetrollamadasApi {
             carpeta: self.carpeta.clone(),
             llavero: Arc::new(self.llavero.clone()),
-            firmante: Arc::new(FirmantePrueba::nuevo()),
+            firmante,
             oyente: self.oyente.clone(),
         };
         let equipo = EquipoApi {

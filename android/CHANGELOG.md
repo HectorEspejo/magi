@@ -7,6 +7,27 @@ usuario: la política completa está en
 [`docs/publicar-android.md`](../docs/publicar-android.md) y la del escritorio
 en [`docs/publicar.md`](../docs/publicar.md).
 
+## [0.4.0] - 2026-12-21
+
+**Resumen.** El móvil deja de ser lector y pasa a ser un equipo escritor: edita todo el inventario con la validación del escritorio, exporta su propio fichero, pregunta los borrados masivos, guarda conflictos recuperables, tiene varias claves en el Keystore (creadas o importadas) y sigue los ajustes de deliberación publicados por un escritorio.
+
+**Summary.** The phone is no longer a reader but a full writer: it edits the whole inventory with the desktop validation, exports its own file, asks about bulk deletions, keeps recoverable conflicts, supports several Keystore keys (created or imported) and follows the deliberation settings published by a desktop.
+
+### Añadido
+
+- **Móvil escritor.** Hace la pasada del escritorio sobre SAF con permiso de escritura: importa, fusiona, copia antes de cambiar (`VACUUM INTO`), pide confirmación ante borrados masivos («Aplicar», «Mantener los míos» o «Decidir luego», en pausa), guarda conflictos recuperables y exporta `magi-<uuid>.age` con temporal y sustitución; nunca toca el fichero de otro equipo. Sin permiso de escritura hace todo menos exportar y Flota lo avisa; al actualizar pide una vez la carpeta con escritura y avisa de Syncthing. El fichero propio no lleva `marca_sudo` ni `ajustes_deliberacion`.
+- **Inventario editable.** Crear y editar hosts por secciones (tipo fijo, conexión, autenticación, organización, servicios y comprobaciones, sesiones, avanzado), con validación campo a campo desde el núcleo y aviso de nombre repetido; salir con cambios pregunta. También grupos (crear, renombrar, reordenar, borrar), etiquetas (pantalla con usos, renombrar, quitar), snippets, túneles, comprobaciones propias de servicio, selección múltiple en Flota (mover, etiquetar, borrar) y «Probar e instalar mi clave» al guardar un host nuevo.
+- **Borrados y conflictos.** Confirmación con alcance y «Deshacer» durante 10 s (se aplica al vencer o al pasar a segundo plano); un host con sesiones o túneles vivos no se borra y un túnel activo no se borra hasta pararlo. Pantalla Conflictos con detalle campo a campo, recuperar mi versión, aceptar, descartar y aplicar un borrado aplazado.
+- **Claves del móvil.** Varias claves en el Keystore: crear (Ed25519 si se admite; si no, P-256), importar OpenSSH o PEM con o sin frase sin copia en disco, renombrar, marcar por defecto, copiar y compartir la pública, borrar avisando de sus hosts y elegir clave por host; la autenticación prueba primero la clave elegida, luego la contraseña guardada y luego el diálogo; una clave invalidada se marca.
+- **Ajustes de deliberación.** Sigue los ajustes publicados por un escritorio (o ninguno), muestra el origen de cada valor («de portatil» o «propio»), permite quedarse con el propio y volver al del escritorio; aplica los cambios en la siguiente pasada acotados con aviso. La sincronización lee `formato` 6 (y del 1 al 5).
+- **Pantallas nuevas.** Ficha de edición, Conflictos, Claves, Etiquetas, edición de snippet y túnel, y sección Sincronización con equipos, permiso, pausa, conflictos, renombrar este equipo, enseñar la clave con QR y `FLAG_SECURE`, y copiar como sensible con borrado a los 60 s.
+
+### Cambiado
+
+- **Sincronización.** Deja de ser lectora: escribe su fichero y aparece en los escritorios como un equipo `android`; se puede quitar y se reincorpora con uuid nuevo al unirse con la clave nueva. «Dejar de sincronizar» conserva el inventario.
+- **Versión.** La app pasa a 0.4.0 (código 4009) y `magi-movil` a 0.4.0. Migración 15.
+- **Syncthing.** La carpeta compartida debe estar en «Enviar y recibir» en el móvil.
+
 ## [0.3.0] - 2026-12-21
 
 **Resumen.** La app respeta las marcas de sudo de otros equipos, CASPER-3 corre por SSH en un equipo de pruebas y la terminal gana historial con búsqueda y guardado, reconexión automática, dos paneles, enlaces con túnel temporal, ratón, OSC 52 con permiso, notificaciones, pestañas que se renombran y se mueven y la tecla ⇧⏎.

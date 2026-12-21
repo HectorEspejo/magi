@@ -64,6 +64,12 @@ pub enum ErrorNucleo {
     /// sistema o para el motor de contenedores (informe §6.3).
     #[error("sin permiso: pide la contraseña de sudo")]
     SinPermiso,
+    /// La clave privada importada está cifrada y hace falta su frase.
+    #[error("la clave necesita frase")]
+    NecesitaFrase,
+    /// La frase no abre la clave privada.
+    #[error("la frase no abre la clave")]
+    FraseIncorrecta,
     /// Cualquier otro error con su motivo legible.
     #[error("{detalle}")]
     General { detalle: String },
@@ -231,6 +237,11 @@ pub struct FichaHost {
     pub snippet_al_conectar: Option<SnippetAlConectarMovil>,
     /// Marcas de sudo de otros equipos en este host (Fase 25).
     pub marcas_sudo: Vec<MarcaSudoMovil>,
+    /// Clave del móvil elegida para este host (Fase 26); None = por defecto.
+    pub clave_movil_id: Option<String>,
+    pub clave_movil_nombre: Option<String>,
+    /// Permiso OSC 52 del remoto (propio del móvil).
+    pub portapapeles_remoto: bool,
 }
 
 // ===========================================================================
@@ -246,6 +257,12 @@ pub enum FaseSincronizacion {
     Sincronizando,
     EsperandoClave,
     ErrorCarpeta,
+    /// El móvil puede editar pero la carpeta no tiene permiso de escritura.
+    ActivaSinEscritura,
+    /// La sincronización está en pausa hasta decidir los borrados masivos.
+    EnPausa,
+    /// Este equipo fue quitado desde un escritorio.
+    Quitado,
 }
 
 /// Estado de otro equipo en la pantalla Sincronización (F10 §3).
@@ -260,7 +277,7 @@ pub enum EstadoEquipo {
 }
 
 /// Un equipo de la carpeta compartida, tal como lo enseña Ajustes.
-#[derive(Debug, Clone, uniffi::Record)]
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct EquipoSincronizacion {
     pub nombre: String,
     pub plataforma: String,
@@ -288,6 +305,14 @@ pub struct EstadoSincronizacion {
     pub conflictos_huella: u32,
     /// Error legible de la última pasada, si lo hubo.
     pub error: Option<String>,
+    pub permiso_escritura: bool,
+    pub en_pausa: bool,
+    pub este_equipo: Option<String>,
+    pub este_equipo_uuid: Option<String>,
+    pub conflictos_pendientes: u32,
+    pub hosts_borrados_pendientes: Vec<String>,
+    pub copia_borrados: Option<String>,
+    pub quitado_por: Option<String>,
 }
 
 /// Conflicto de huella de un host que llega de otro equipo (informe §3).
@@ -1849,6 +1874,270 @@ pub struct DetalleRegistro {
 }
 
 // ===========================================================================
+// Fase 26: Móvil escritor, claves y ajustes publicados
+// ===========================================================================
+
+/// Una clave del móvil guardada en CLAVES_MOVIL (la privada vive en el Keystore).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct ClaveMovilMovil {
+    pub id: u64,
+    pub alias: String,
+    pub nombre: String,
+    pub tipo: String,
+    pub bits: Option<u32>,
+    pub origen: String,
+    pub publica: String,
+    pub huella: String,
+    pub seguridad: String,
+    pub por_defecto: bool,
+    pub invalidada: bool,
+    pub creada_en: i64,
+    pub ultimo_uso_en: Option<i64>,
+    pub invalidada_en: Option<i64>,
+    pub hosts: u32,
+    pub hosts_nombres: Vec<String>,
+}
+
+/// Error de validación de un campo del inventario.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct ErrorCampoMovilF26 {
+    pub campo: String,
+    pub mensaje: String,
+}
+
+/// Resultado de una validación con avisos (túneles y comprobaciones).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct ValidacionMovil {
+    pub errores: Vec<ErrorCampoMovilF26>,
+    pub avisos: Vec<String>,
+}
+
+/// Grupo del inventario para editar (uuid y nombre).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct GrupoEdicionMovil {
+    pub uuid: String,
+    pub nombre: String,
+    pub orden: i64,
+}
+
+/// Etiqueta con cuántos hosts y snippets la usan.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct EtiquetaMovil {
+    pub nombre: String,
+    pub hosts: u32,
+    pub snippets: u32,
+}
+
+/// Resultado de renombrar o quitar una etiqueta.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct ResultadoEtiquetaMovil {
+    pub hosts: u32,
+    pub snippets: u32,
+    pub aviso_sin_agentes: bool,
+}
+
+/// Comprobación propia de servicio o contenedor de un host.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct ComprobacionServicioMovil {
+    pub uuid: String,
+    pub host_uuid: String,
+    pub objetivo_tipo: String,
+    pub objetivo: String,
+    pub comando: String,
+}
+
+/// Borrador de la ficha de un host (Fase 26). Las referencias van por uuid.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct BorradorHostMovil {
+    pub nombre: String,
+    pub direccion: String,
+    pub puerto: u32,
+    pub tipo: TipoHostMovil,
+    pub usuario: Option<String>,
+    pub escritorio_dominio: Option<String>,
+    /// Opciones del escritorio según el tipo, como objeto JSON serializado.
+    pub escritorio_opciones_json: String,
+    /// auto, contrasena, agente:<huella> o fichero:<ruta>.
+    pub identidad: String,
+    pub salto_uuid: Option<String>,
+    pub grupo_uuid: Option<String>,
+    pub multiplexar: bool,
+    pub keepalive_seg: Option<u32>,
+    pub opciones_extra: String,
+    pub servicios: String,
+    pub etiquetas: Vec<String>,
+    pub verificaciones: Option<DatosVerificacionesMovil>,
+    pub snippet_al_conectar_uuid: Option<String>,
+    pub sesiones_persistentes: bool,
+    /// Clave del móvil propia del equipo (None = por defecto); no viaja.
+    pub clave_movil_id: Option<String>,
+    /// Permiso OSC 52 del host (propio del móvil); no viaja.
+    pub portapapeles_remoto: bool,
+}
+
+/// Detalle editable de las verificaciones previas de un host.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct DatosVerificacionesMovil {
+    pub salud: bool,
+    pub backup: bool,
+    pub backup_ruta: Option<String>,
+    pub backup_patron: Option<String>,
+    pub tests: bool,
+    pub tests_comando: Option<String>,
+}
+
+/// Borrador de un snippet, con destinos ya resueltos por uuid o etiqueta.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct BorradorSnippetMovil {
+    pub nombre: String,
+    pub comando: String,
+    pub descripcion: String,
+    pub etiquetas: Vec<String>,
+    pub critico: bool,
+    pub timeout_seg: u32,
+    pub parar_al_fallo: bool,
+    pub etiquetas_destino: Vec<String>,
+    pub hosts_destino: Vec<String>,
+}
+
+/// Borrador de un túnel de un host.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct BorradorTunelMovil {
+    pub host_uuid: String,
+    pub nombre: String,
+    pub tipo: TipoTunel,
+    pub escucha: String,
+    pub destino: Option<String>,
+    pub automatico: bool,
+}
+
+/// Elemento que se quiere borrar (tipo y uuid).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct ElementoBorradoMovil {
+    /// host, grupo, etiqueta, snippet, tunel o comprobacion.
+    pub tipo: String,
+    pub uuid: String,
+    /// Para comprobaciones: tipo de objetivo y objetivo si hace falta.
+    pub extra: Option<String>,
+}
+
+/// Alcance de un borrado calculado por el núcleo para la confirmación.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct AlcanceBorradoMovil {
+    pub resumen: String,
+    pub elementos: Vec<String>,
+    pub aviso_sin_agentes: bool,
+}
+
+/// Borrado pendiente con su ventana de «Deshacer».
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct BorradoPendienteMovil {
+    pub id: u64,
+    pub alcance: String,
+    pub segundos: u32,
+}
+
+/// Conflicto pendiente de la sincronización (Fase 26).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct ConflictoMovil {
+    pub id: u64,
+    /// elemento, nombre, huella, borrado u huerfano.
+    pub tipo: String,
+    pub elemento_tipo: String,
+    pub uuid: String,
+    pub nombre: String,
+    pub quien_gano: Option<String>,
+    pub cuando: i64,
+    pub resuelto: bool,
+    pub resolucion: Option<String>,
+}
+
+/// Diferencia campo a campo de un conflicto de elemento.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct DiferenciaCampoMovil {
+    pub campo: String,
+    pub mi_version: String,
+    pub gano: String,
+}
+
+/// Detalle de un conflicto para la pantalla Conflictos.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct DetalleConflictoMovil {
+    pub conflicto: ConflictoMovil,
+    pub diferencias: Vec<DiferenciaCampoMovil>,
+    pub explicacion: String,
+    pub recuperable: bool,
+    pub aceptable: bool,
+}
+
+/// Decisión ante una importación con borrados masivos.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum DecisionBorradosMovil {
+    Aplicar,
+    Mantener,
+    Luego,
+}
+
+/// Acción para resolver un conflicto.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum AccionConflictoMovil {
+    Recuperar,
+    Aceptar,
+    Descartar,
+}
+
+/// Ajustes de deliberación publicados por un equipo.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct AjustesEquipoMovil {
+    pub equipo_uuid: String,
+    pub equipo_nombre: String,
+    pub plataforma: String,
+    /// Valores publicados; None si no publica (valen los de por defecto).
+    pub carga_por_nucleo: Option<f64>,
+    pub memoria_pct: Option<f64>,
+    pub disco_pct: Option<f64>,
+    pub backup_horas: Option<u64>,
+    pub salud_max_min: Option<u64>,
+}
+
+/// Estado ampliado de la sincronización del móvil escritor.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct EstadoSincronizacionF26 {
+    pub fase: FaseSincronizacion,
+    pub carpeta_uri: Option<String>,
+    pub carpeta_nombre: Option<String>,
+    pub huella_corta_clave: Option<String>,
+    pub ultima_pasada: Option<i64>,
+    pub equipos: Vec<EquipoSincronizacion>,
+    pub conflictos_huella: u32,
+    pub conflictos_pendientes: u32,
+    pub error: Option<String>,
+    pub permiso_escritura: bool,
+    pub en_pausa: bool,
+    pub este_equipo: Option<String>,
+    pub este_equipo_uuid: Option<String>,
+    pub hosts_borrados_pendientes: Vec<String>,
+    pub copia_borrados: Option<String>,
+    pub quitado_por: Option<String>,
+}
+
+/// Petición de «Probar e instalar mi clave» (Fase 26).
+/// Opción de identidad para la ficha del móvil (Fase 26).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct IdentidadOpcionMovil {
+    pub valor: String,
+    pub etiqueta: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct ResultadoProbarInstalar {
+    pub conectado: bool,
+    pub instalada: bool,
+    pub aceptada: bool,
+    pub mensaje: String,
+}
+
+// ===========================================================================
 // El objeto que consume la app
 // ===========================================================================
 
@@ -1880,6 +2169,9 @@ impl Nucleo {
         let equipo_nucleo = magi_nucleo::rutas::Equipo::nuevo(equipo.nombre, equipo.plataforma);
         let estado =
             crate::estado::EstadoNucleo::nuevo(rutas_nucleo, equipo_nucleo, retrollamadas)?;
+        // Migración 15 en el móvil: la clave heredada de la F11 es la primera
+        // fila de CLAVES_MOVIL («móvil», por defecto), sin tocar el Keystore.
+        crate::claves::asegurar_clave_legado(&estado);
         // La purga del registro de más de 90 días sigue como en la F11 y se
         // hace al arrancar (informe §7.10). Un fallo de la purga no impide
         // arrancar: el registro se queda como estaba y se reintenta al volver.
@@ -1889,6 +2181,9 @@ impl Nucleo {
         let _ = estado
             .escritor
             .con_almacen(move |almacen| almacen.purgar_registro(&corte));
+        let _ = estado.escritor.con_almacen(|almacen| {
+            let _ = magi_nucleo::almacen::conflictos::purgar_resueltos(almacen.conexion());
+        });
         let ya_anotada = estado
             .escritor
             .con_almacen(|almacen| {
@@ -1905,6 +2200,42 @@ impl Nucleo {
         if ya_anotada == 0 && estado.clave_publica().is_ok() {
             crate::sincro::anotar_clave_generada(&estado);
         }
+        // Bucle de fondo: aplica los borrados vencidos, lanza la pasada
+        // programada 5 s tras un cambio local y emite los ajustes publicados.
+        let estado_bucle = estado.clone();
+        estado.runtime.spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                if estado_bucle
+                    .borrados_pendientes
+                    .lock()
+                    .map(|pendientes| !pendientes.is_empty())
+                    .unwrap_or(false)
+                {
+                    let _ = crate::inventario::aplicar_borrados_pendientes(&estado_bucle, false);
+                }
+                let vence = estado_bucle
+                    .pasada_programada_ms
+                    .load(std::sync::atomic::Ordering::SeqCst);
+                if vence != 0
+                    && chrono::Utc::now().timestamp_millis() >= vence
+                    && estado_bucle
+                        .pasada_programada_ms
+                        .compare_exchange(
+                            vence,
+                            0,
+                            std::sync::atomic::Ordering::SeqCst,
+                            std::sync::atomic::Ordering::SeqCst,
+                        )
+                        .is_ok()
+                {
+                    let estado_pasada = estado_bucle.clone();
+                    estado_bucle.runtime.spawn(async move {
+                        let _ = crate::sincro::sincronizar_ahora(&estado_pasada).await;
+                    });
+                }
+            }
+        });
         Ok(Arc::new(Self { estado }))
     }
 
@@ -1938,6 +2269,269 @@ impl Nucleo {
     /// Guarda el plegado de un grupo (campo propio del móvil; no viaja).
     pub fn plegar_grupo(&self, uuid: String, plegado: bool) -> Result<(), ErrorNucleo> {
         crate::inventario::plegar(&self.estado, &uuid, plegado)
+    }
+
+    // -------------------- Fase 26: inventario editable --------------------
+
+    pub fn validar_host(
+        &self,
+        borrador: BorradorHostMovil,
+    ) -> Result<Vec<ErrorCampoMovilF26>, ErrorNucleo> {
+        crate::edicion::validar_host(&self.estado, None, &borrador)
+    }
+
+    pub fn validar_host_edicion(
+        &self,
+        uuid: String,
+        borrador: BorradorHostMovil,
+    ) -> Result<Vec<ErrorCampoMovilF26>, ErrorNucleo> {
+        crate::edicion::validar_host(&self.estado, Some(&uuid), &borrador)
+    }
+
+    pub fn crear_host(&self, borrador: BorradorHostMovil) -> Result<String, ErrorNucleo> {
+        crate::edicion::crear_host(&self.estado, borrador)
+    }
+
+    pub fn editar_host(
+        &self,
+        uuid: String,
+        borrador: BorradorHostMovil,
+    ) -> Result<(), ErrorNucleo> {
+        crate::edicion::editar_host(&self.estado, uuid, borrador)
+    }
+
+    pub fn borrador_host(&self, uuid: String) -> Result<BorradorHostMovil, ErrorNucleo> {
+        crate::edicion::borrador_host(&self.estado, &uuid)
+    }
+
+    pub fn borrador_host_nuevo(&self, tipo: TipoHostMovil) -> BorradorHostMovil {
+        crate::edicion::borrador_host_nuevo(tipo)
+    }
+
+    pub fn alcance_borrado(
+        &self,
+        elementos: Vec<ElementoBorradoMovil>,
+    ) -> Result<AlcanceBorradoMovil, ErrorNucleo> {
+        crate::inventario::alcance_borrado(&self.estado, elementos)
+    }
+
+    pub fn borrar(
+        &self,
+        elementos: Vec<ElementoBorradoMovil>,
+    ) -> Result<BorradoPendienteMovil, ErrorNucleo> {
+        crate::inventario::borrar(&self.estado, elementos)
+    }
+
+    pub fn deshacer_borrado(&self, id: u64) -> Result<(), ErrorNucleo> {
+        crate::inventario::deshacer_borrado(&self.estado, id)
+    }
+
+    pub fn aplicar_borrados_pendientes(&self) -> Result<u32, ErrorNucleo> {
+        crate::inventario::aplicar_borrados_pendientes(&self.estado, false)
+    }
+
+    pub fn aplicar_borrados_pendientes_segundo_plano(&self) -> Result<u32, ErrorNucleo> {
+        crate::inventario::aplicar_borrados_pendientes(&self.estado, true)
+    }
+
+    pub fn mover_a_grupo(
+        &self,
+        hosts: Vec<String>,
+        grupo: Option<String>,
+    ) -> Result<(), ErrorNucleo> {
+        crate::edicion::mover_a_grupo(&self.estado, hosts, grupo)
+    }
+
+    pub fn etiquetar(
+        &self,
+        hosts: Vec<String>,
+        poner: Vec<String>,
+        quitar: Vec<String>,
+    ) -> Result<(), ErrorNucleo> {
+        crate::edicion::etiquetar(&self.estado, hosts, poner, quitar)
+    }
+
+    pub fn crear_grupo(&self, nombre: String) -> Result<String, ErrorNucleo> {
+        crate::edicion::crear_grupo(&self.estado, nombre)
+    }
+
+    pub fn renombrar_grupo(&self, uuid: String, nombre: String) -> Result<(), ErrorNucleo> {
+        crate::edicion::renombrar_grupo(&self.estado, uuid, nombre)
+    }
+
+    pub fn ordenar_grupos(&self, orden: Vec<String>) -> Result<(), ErrorNucleo> {
+        crate::edicion::ordenar_grupos(&self.estado, orden)
+    }
+
+    pub fn etiquetas(&self) -> Result<Vec<EtiquetaMovil>, ErrorNucleo> {
+        crate::edicion::etiquetas(&self.estado)
+    }
+
+    pub fn renombrar_etiqueta(
+        &self,
+        vieja: String,
+        nueva: String,
+    ) -> Result<ResultadoEtiquetaMovil, ErrorNucleo> {
+        crate::edicion::renombrar_etiqueta(&self.estado, vieja, nueva)
+    }
+
+    pub fn quitar_etiqueta(&self, nombre: String) -> Result<ResultadoEtiquetaMovil, ErrorNucleo> {
+        crate::edicion::quitar_etiqueta(&self.estado, nombre)
+    }
+
+    pub fn validar_snippet(
+        &self,
+        borrador: BorradorSnippetMovil,
+    ) -> Result<Vec<ErrorCampoMovilF26>, ErrorNucleo> {
+        crate::edicion::validar_snippet(&self.estado, None, &borrador)
+    }
+
+    pub fn validar_snippet_edicion(
+        &self,
+        uuid: String,
+        borrador: BorradorSnippetMovil,
+    ) -> Result<Vec<ErrorCampoMovilF26>, ErrorNucleo> {
+        crate::edicion::validar_snippet(&self.estado, Some(&uuid), &borrador)
+    }
+
+    pub fn crear_snippet(&self, borrador: BorradorSnippetMovil) -> Result<String, ErrorNucleo> {
+        crate::edicion::crear_snippet(&self.estado, borrador)
+    }
+
+    pub fn editar_snippet(
+        &self,
+        uuid: String,
+        borrador: BorradorSnippetMovil,
+    ) -> Result<(), ErrorNucleo> {
+        crate::edicion::editar_snippet(&self.estado, uuid, borrador)
+    }
+
+    pub fn borrador_snippet(&self, uuid: String) -> Result<BorradorSnippetMovil, ErrorNucleo> {
+        crate::edicion::borrador_snippet(&self.estado, &uuid)
+    }
+
+    pub fn validar_tunel(
+        &self,
+        borrador: BorradorTunelMovil,
+    ) -> Result<ValidacionMovil, ErrorNucleo> {
+        crate::edicion::validar_tunel(&self.estado, None, &borrador)
+    }
+
+    pub fn validar_tunel_edicion(
+        &self,
+        uuid: String,
+        borrador: BorradorTunelMovil,
+    ) -> Result<ValidacionMovil, ErrorNucleo> {
+        crate::edicion::validar_tunel(&self.estado, Some(&uuid), &borrador)
+    }
+
+    pub fn crear_tunel(&self, borrador: BorradorTunelMovil) -> Result<String, ErrorNucleo> {
+        crate::edicion::crear_tunel(&self.estado, borrador)
+    }
+
+    pub fn editar_tunel(
+        &self,
+        uuid: String,
+        borrador: BorradorTunelMovil,
+    ) -> Result<Vec<String>, ErrorNucleo> {
+        crate::edicion::editar_tunel(&self.estado, uuid, borrador)
+    }
+
+    pub fn guardar_comprobacion(
+        &self,
+        host: String,
+        objetivo_tipo: String,
+        objetivo: String,
+        comando: String,
+    ) -> Result<(), ErrorNucleo> {
+        crate::edicion::guardar_comprobacion(&self.estado, host, objetivo_tipo, objetivo, comando)
+    }
+
+    pub fn borrar_comprobacion(
+        &self,
+        host: String,
+        objetivo_tipo: String,
+        objetivo: String,
+    ) -> Result<(), ErrorNucleo> {
+        crate::edicion::borrar_comprobacion(&self.estado, host, objetivo_tipo, objetivo)
+    }
+
+    pub fn comprobaciones_de_host(
+        &self,
+        host: String,
+    ) -> Result<Vec<ComprobacionServicioMovil>, ErrorNucleo> {
+        crate::edicion::comprobaciones_de_host(&self.estado, host)
+    }
+
+    pub fn identidades_disponibles(&self) -> Result<Vec<IdentidadOpcionMovil>, ErrorNucleo> {
+        crate::edicion::identidades_disponibles(&self.estado)
+    }
+
+    // -------------------- Fase 26: sincronización --------------------
+
+    pub fn conflictos(&self) -> Result<Vec<ConflictoMovil>, ErrorNucleo> {
+        crate::inventario::conflictos(&self.estado)
+    }
+
+    pub fn detalle_conflicto(&self, id: u64) -> Result<DetalleConflictoMovil, ErrorNucleo> {
+        crate::inventario::detalle_conflicto(&self.estado, id)
+    }
+
+    pub fn clave_para_ensenar(&self) -> Result<String, ErrorNucleo> {
+        crate::sincro::clave_para_ensenar(&self.estado)
+    }
+
+    pub fn renombrar_este_equipo(&self, nombre: String) -> Result<(), ErrorNucleo> {
+        crate::sincro::renombrar_este_equipo(&self.estado, nombre)
+    }
+
+    pub fn equipos_para_seguir(&self) -> Result<Vec<AjustesEquipoMovil>, ErrorNucleo> {
+        crate::ajustes::equipos_para_seguir(&self.estado)
+    }
+
+    pub fn ajustes_publicados(
+        &self,
+        equipo: String,
+    ) -> Result<Option<AjustesEquipoMovil>, ErrorNucleo> {
+        crate::ajustes::ajustes_publicados(&self.estado, equipo)
+    }
+
+    // -------------------- Fase 26: claves del móvil --------------------
+
+    pub fn claves_movil(&self) -> Result<Vec<ClaveMovilMovil>, ErrorNucleo> {
+        crate::claves::claves_movil(&self.estado)
+    }
+
+    pub fn crear_clave(&self, nombre: String) -> Result<ClaveMovilMovil, ErrorNucleo> {
+        crate::claves::crear_clave(&self.estado, nombre)
+    }
+
+    pub fn importar_clave(
+        &self,
+        contenido: Vec<u8>,
+        frase: Option<String>,
+    ) -> Result<ClaveMovilMovil, ErrorNucleo> {
+        crate::claves::importar_clave(&self.estado, contenido, frase)
+    }
+
+    pub fn renombrar_clave(&self, id: u64, nombre: String) -> Result<ClaveMovilMovil, ErrorNucleo> {
+        crate::claves::renombrar_clave(&self.estado, id, nombre)
+    }
+
+    pub fn clave_por_defecto(&self, id: u64) -> Result<(), ErrorNucleo> {
+        crate::claves::marcar_por_defecto(&self.estado, id)
+    }
+
+    pub fn borrar_clave(&self, id: u64) -> Result<(), ErrorNucleo> {
+        crate::claves::borrar_clave(&self.estado, id)
+    }
+
+    pub fn publica_de_clave(&self, id: u64) -> Result<ClavePublicaMovil, ErrorNucleo> {
+        crate::claves::publica_de_clave(&self.estado, id)
+    }
+
+    pub fn clave_de_host(&self, host: String, clave: Option<String>) -> Result<(), ErrorNucleo> {
+        crate::claves::clave_de_host(&self.estado, host, clave)
     }
 
     /// Estado de la sincronización en el móvil.
@@ -2313,6 +2907,35 @@ impl Nucleo {
     /// Guarda el árbol SAF elegido y comprueba que hay ficheros de MAGI.
     pub async fn elegir_carpeta(&self, uri: String) -> Result<(), ErrorNucleo> {
         crate::sincro::elegir_carpeta(&self.estado, uri).await
+    }
+
+    /// Elige la carpeta con permiso de escritura y comprueba que es la misma
+    /// sincronización (la clave abre sus ficheros).
+    pub async fn carpeta_con_escritura(&self, uri: String) -> Result<(), ErrorNucleo> {
+        crate::sincro::carpeta_con_escritura(&self.estado, uri).await
+    }
+
+    pub async fn decidir_borrados(
+        &self,
+        decision: DecisionBorradosMovil,
+    ) -> Result<(), ErrorNucleo> {
+        crate::sincro::decidir_borrados(&self.estado, decision).await
+    }
+
+    pub async fn resolver_conflicto(
+        &self,
+        id: u64,
+        accion: AccionConflictoMovil,
+    ) -> Result<(), ErrorNucleo> {
+        crate::inventario::resolver_conflicto(&self.estado, id, accion).await
+    }
+
+    pub async fn probar_e_instalar(
+        &self,
+        host: String,
+        clave: Option<String>,
+    ) -> Result<ResultadoProbarInstalar, ErrorNucleo> {
+        crate::gestor::probar_e_instalar(&self.estado, &host, clave).await
     }
 
     /// Normaliza y valida la clave de sincronización, la guarda y sincroniza.
