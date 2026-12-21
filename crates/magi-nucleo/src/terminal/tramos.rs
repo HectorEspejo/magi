@@ -133,7 +133,18 @@ impl GeneradorTramos {
         forzar_completa: bool,
         ahora: Instant,
     ) -> Option<PantallaTramos> {
-        let pantalla = parser.screen();
+        self.actualizar_screen(parser.screen(), forzar_completa, ahora)
+    }
+
+    /// Como [`GeneradorTramos::actualizar_en`], sobre la pantalla de un
+    /// [`PantallaEmulada`](crate::terminal::PantallaEmulada) (Fase 25): la
+    /// pantalla de vt100 es la misma.
+    pub fn actualizar_screen(
+        &mut self,
+        pantalla: &vt100::Screen,
+        forzar_completa: bool,
+        ahora: Instant,
+    ) -> Option<PantallaTramos> {
         let (filas, columnas) = pantalla.size();
         if filas == 0 || columnas == 0 {
             return None;

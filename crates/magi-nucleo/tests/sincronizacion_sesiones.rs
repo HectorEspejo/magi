@@ -17,7 +17,7 @@ use serde_json::json;
 
 use magi_nucleo::almacen::lapidas;
 use magi_nucleo::almacen::versiones::{self, formatear_version, Tabla};
-use magi_nucleo::almacen::{conflictos, equipos as equipos_bd, Almacen};
+use magi_nucleo::almacen::{conflictos, equipos as equipos_bd, marcas_sudo, Almacen};
 use magi_nucleo::configuracion::SeccionSincronizacion;
 use magi_nucleo::escritorio::TipoHost;
 use magi_nucleo::llavero::{LlaveroEnMemoria, LlaveroSecreto, CUENTA_SINCRONIZACION};
@@ -31,7 +31,8 @@ use magi_nucleo::sincronizacion::cifrado::ClaveSincronizacion;
 use magi_nucleo::sincronizacion::documento_propio;
 use magi_nucleo::sincronizacion::elementos::{estado_local, formato_a_escribir};
 use magi_nucleo::sincronizacion::formato::{
-    self, Documento, ElementoDocumento, EquipoDocumento, LapidaDocumento,
+    self, Documento, ElementoDocumento, EquipoDocumento, EquipoQuitadoDocumento, LapidaDocumento,
+    MarcaSudoDocumento,
 };
 use magi_nucleo::sincronizacion::fusion::{fusionar, Candidato, PlanFusion};
 use magi_nucleo::sincronizacion::{self, EstadoPasada, OpcionesPasada, PoliticaBorrados};
@@ -385,6 +386,7 @@ fn documento_con(
         lapidas,
         huellas: Vec::new(),
         equipos_quitados: Vec::new(),
+        marca_sudo: Vec::new(),
     }
 }
 
@@ -481,6 +483,41 @@ impl Entorno {
         assert_eq!(resultado.estado, EstadoPasada::AlDia, "{resultado:?}");
     }
 
+    /// Una pasada con las marcas de sudo propias indicadas.
+    fn pasada_con_marcas(&self, marcas: &[MarcaSudoDocumento]) {
+        let ajustes = SeccionSincronizacion {
+            carpeta: Some(self.carpeta.to_string_lossy().to_string()),
+            umbral_borrado_hosts: 1000,
+            umbral_borrado_pct: 1000,
+            ..SeccionSincronizacion::default()
+        };
+        let clave = ClaveSincronizacion::desde_texto(&self.texto_clave).expect("clave de prueba");
+        let mut opciones = OpcionesPasada::sin_trabajo_vivo(PoliticaBorrados::Preguntar);
+        opciones.marcas_sudo = marcas;
+        let resultado = sincronizacion::pasada(
+            self.conexion(),
+            &self.rutas,
+            &ajustes,
+            "1.5.0",
+            &[clave],
+            &opciones,
+        )
+        .expect("la pasada falla");
+        assert_eq!(resultado.estado, EstadoPasada::AlDia, "{resultado:?}");
+    }
+
+    /// El documento propio descifrado tal como está en la carpeta.
+    fn documento_propio(&self) -> Documento {
+        let ruta = self
+            .carpeta
+            .join(carpeta::nombre_fichero(&self.uuid_este()));
+        let bytes = std::fs::read(&ruta).expect("leyendo el fichero propio");
+        let clave = ClaveSincronizacion::desde_texto(&self.texto_clave).expect("clave de prueba");
+        let plano = clave.descifrar(&bytes).expect("descifrando el fichero");
+        let claro = formato::separar(&plano).expect("separando el fichero");
+        formato::parsear(&claro.json).expect("parseando el fichero propio")
+    }
+
     /// El número de formato del fichero propio tal como está en la carpeta.
     fn formato_del_fichero_propio(&self) -> u32 {
         let ruta = self
@@ -493,6 +530,19 @@ impl Entorno {
             .expect("separando el fichero")
             .formato
     }
+}
+
+/// Escribe un documento de otro equipo cifrado y firmado en la carpeta.
+fn escribir_documento(entorno: &Entorno, documento: &Documento) {
+    let json = formato::serializar(documento).expect("serializando el documento");
+    let clave = ClaveSincronizacion::desde_texto(&entorno.texto_clave).expect("clave de prueba");
+    let firma = clave
+        .firmar(json.as_bytes())
+        .expect("firmando el documento");
+    let plano = formato::componer(&json, &firma, documento.formato);
+    let cifrado = clave.cifrar(&plano).expect("cifrando el documento");
+    carpeta::escribir(&entorno.carpeta, &documento.equipo.uuid, &cifrado)
+        .expect("escribiendo el fichero del otro equipo");
 }
 
 fn carpeta_compartida() -> (tempfile::TempDir, PathBuf) {
@@ -1965,10 +2015,17 @@ fn recuperar_una_ficha_cuyo_nombre_ya_esta_ocupado_da_un_error_claro() {
 #[test]
 fn la_documentacion_describe_el_formato_4_y_los_campos_que_viajan() {
     let doc = include_str!("../../../docs/formato-sincronizacion.md");
-    assert!(doc.contains("**Formato:** 4"), "la cabecera dice formato 4");
+    assert!(doc.contains("**Formato:** 5"), "la cabecera dice formato 5");
+    assert!(doc.contains("### 7.9 Marca de sudo (formato 5)"));
+    assert!(doc.contains("| `host` | uuid |"));
+    assert!(doc.contains("| `tipo` | texto |"));
+    assert!(doc.contains("| `motivo` | texto |"));
+    assert!(doc.contains("| `desde` | entero |"));
+    assert!(doc.contains("| `ptrace` | booleano |"));
+    assert!(doc.contains("Formato 4 → formato 5"));
     assert!(doc.contains("`sesion_persistente`"));
     assert!(doc.contains("### 7.8 Sesión persistente (formato 4)"));
-    assert!(doc.contains("máximo conocido (4)"), "§13 con el máximo 4");
+    assert!(doc.contains("máximo conocido (5)"), "§13 con el máximo 5");
     assert!(
         doc.contains("Formato 3 → formato 4"),
         "§14 con la viñeta 3→4"
@@ -2051,17 +2108,17 @@ fn un_lector_con_el_maximo_anterior_ve_el_4_como_formato_nuevo_y_solo_cuando_toc
 }
 
 #[test]
-fn el_formato_maximo_conocido_es_el_4_y_un_formato_5_se_rechaza() {
-    assert_eq!(formato::FORMATO_MAXIMO, 4);
-    let documento = documento_con(EQUIPO_AJENO, 4, Vec::new(), Vec::new());
-    let json = formato::serializar(&documento).expect("serializando");
-    assert_eq!(formato::parsear(&json).expect("el 4 se lee").formato, 4);
+fn el_formato_maximo_conocido_es_el_5_y_un_formato_6_se_rechaza() {
+    assert_eq!(formato::FORMATO_MAXIMO, 5);
     let documento = documento_con(EQUIPO_AJENO, 5, Vec::new(), Vec::new());
+    let json = formato::serializar(&documento).expect("serializando");
+    assert_eq!(formato::parsear(&json).expect("el 5 se lee").formato, 5);
+    let documento = documento_con(EQUIPO_AJENO, 6, Vec::new(), Vec::new());
     let json = formato::serializar(&documento).expect("serializando");
     let error = formato::parsear(&json)
         .expect_err("un formato más nuevo no se lee")
         .to_string();
-    assert!(error.contains("formato 5"), "{error}");
+    assert!(error.contains("formato 6"), "{error}");
 }
 
 // -------------------------------------------------- tipos que usa la fusión pura
@@ -2362,4 +2419,86 @@ fn dos_fichas_creadas_con_el_crud_con_el_mismo_nombre_se_unen() {
         assert_eq!(en_a[0].carpeta.as_deref(), Some("~/proyectos/api"));
         assert_eq!(en_a[0].comando.as_deref(), Some("claude"));
     }
+}
+
+// --------------------------------------------------- marcas de sudo (Fase 25)
+
+#[test]
+fn las_marcas_de_sudo_salen_en_formato_5_y_desaparecen_al_quitarlas() {
+    let (_temporal, carpeta) = carpeta_compartida();
+    let clave = ClaveSincronizacion::generar().texto().to_string();
+    let entorno = Entorno::nuevo(&carpeta, "sobremesa", &clave);
+    let host = crear_host(&entorno.almacen, "web-01");
+    let uuid = uuid_host(&entorno.almacen, host);
+    let marca = MarcaSudoDocumento {
+        host: uuid.clone(),
+        tipo: "via_libre".to_string(),
+        motivo: "claude · libre".to_string(),
+        desde: 1_700_000_000,
+        ptrace: false,
+    };
+    entorno.pasada_con_marcas(std::slice::from_ref(&marca));
+    assert_eq!(entorno.formato_del_fichero_propio(), formato::FORMATO_5);
+    let documento = entorno.documento_propio();
+    assert_eq!(documento.marca_sudo, vec![marca]);
+
+    entorno.pasada_con_marcas(&[]);
+    assert_eq!(entorno.formato_del_fichero_propio(), formato::FORMATO_1);
+    assert!(entorno.documento_propio().marca_sudo.is_empty());
+}
+
+#[test]
+fn importar_marcas_de_sudo_las_rehace_y_un_fichero_ilegible_no_las_toca() {
+    let (_temporal, carpeta) = carpeta_compartida();
+    let clave = ClaveSincronizacion::generar().texto().to_string();
+    let a = Entorno::nuevo(&carpeta, "sobremesa", &clave);
+    let host = crear_host(&a.almacen, "web-01");
+    let uuid = uuid_host(&a.almacen, host);
+    a.pasada();
+    let b = Entorno::nuevo(&carpeta, "portatil", &clave);
+    b.pasada();
+    assert!(marcas_sudo::listar(b.conexion()).unwrap().is_empty());
+
+    let mut documento = documento_con(EQUIPO_AJENO, formato::FORMATO_5, Vec::new(), Vec::new());
+    documento.marca_sudo = vec![MarcaSudoDocumento {
+        host: uuid.clone(),
+        tipo: "retenida".to_string(),
+        motivo: "procesos_vivos".to_string(),
+        desde: 1_700_000_000,
+        ptrace: true,
+    }];
+    escribir_documento(&b, &documento);
+    b.pasada();
+    let marcas = marcas_sudo::listar(b.conexion()).unwrap();
+    assert_eq!(marcas.len(), 1, "{marcas:?}");
+    assert_eq!(marcas[0].equipo, "equipo-ajeno");
+    assert_eq!(marcas[0].tipo, "retenida");
+    assert_eq!(marcas[0].motivo, "procesos_vivos");
+    assert!(marcas[0].ptrace);
+    assert_eq!(marcas[0].host_uuid, uuid);
+
+    // Un fichero con un formato que no se entiende no toca las últimas buenas.
+    let mut futuro = documento.clone();
+    futuro.formato = formato::FORMATO_MAXIMO + 1;
+    futuro.marca_sudo[0].motivo = "no debe aplicarse".to_string();
+    escribir_documento(&b, &futuro);
+    b.pasada();
+    let marcas = marcas_sudo::listar(b.conexion()).unwrap();
+    assert_eq!(marcas.len(), 1);
+    assert_eq!(marcas[0].motivo, "procesos_vivos");
+
+    // Quitar el equipo (desde el fichero de otro) borra sus marcas.
+    let mut quita = documento_con(
+        "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+        formato::FORMATO_5,
+        Vec::new(),
+        Vec::new(),
+    );
+    quita.equipos_quitados = vec![EquipoQuitadoDocumento {
+        uuid: EQUIPO_AJENO.to_string(),
+        quitado_en: "2026-12-01T10:00:00+01:00".to_string(),
+    }];
+    escribir_documento(&b, &quita);
+    b.pasada();
+    assert!(marcas_sudo::listar(b.conexion()).unwrap().is_empty());
 }

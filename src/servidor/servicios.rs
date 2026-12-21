@@ -839,6 +839,16 @@ impl SalidaCanal {
 /// arranque del host antes de mandarla, así que se queda en la ventana
 /// (`puerta_libre::contrasena_retenida`).
 async fn contrasena_retenida(estado: &Arc<Mutex<EstadoServidor>>, host_id: i64) -> Option<String> {
+    if let Some(marca) = super::marcas_sudo::bloqueo(estado, host_id).await {
+        let estado_bloqueado = estado.lock().await;
+        super::marcas_sudo::anotar_respetada(
+            &estado_bloqueado,
+            host_id,
+            &marca.host_nombre,
+            &marca,
+        );
+        return Some(super::marcas_sudo::texto_bloqueo(&marca));
+    }
     let estado_bloqueado = estado.lock().await;
     super::puerta_libre::contrasena_retenida(&estado_bloqueado, host_id)
 }
@@ -853,6 +863,11 @@ async fn contrasena_para_lectura(
     sudo: Option<Secreto>,
 ) -> Option<Secreto> {
     let sudo = sudo?;
+    // Una marca de otro equipo en el host: las lecturas siguen sin contraseña
+    // (se lee lo que se pueda leer sin sudo).
+    if super::marcas_sudo::bloqueo(estado, host_id).await.is_some() {
+        return None;
+    }
     let bloqueada = {
         let estado_bloqueado = estado.lock().await;
         super::puerta_libre::hay_via_o_retencion(&estado_bloqueado, host_id)

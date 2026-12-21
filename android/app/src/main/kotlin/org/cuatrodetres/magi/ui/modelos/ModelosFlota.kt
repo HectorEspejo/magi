@@ -175,6 +175,8 @@ data class HostFlotaVista(
     val motivo: String? = null,
     /** Duración del último sondeo en milisegundos. */
     val duracionMs: Long? = null,
+    /** Marcas de sudo de otros equipos en este host (Fase 25). */
+    val marcasSudo: List<MarcaSudoVista> = emptyList(),
 ) {
     /** Número de fallos para la marca ⚠N. */
     val numFallos: Int get() = fallos.total

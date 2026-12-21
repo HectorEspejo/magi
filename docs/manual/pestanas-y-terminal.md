@@ -188,6 +188,21 @@ Con un diálogo, la paleta, la ayuda, una deliberación o el panel de agentes
 encima del terminal, el ratón no llega al remoto: ni clics, ni rueda, ni cambio
 de panel. Lo que está encima es lo que se usa.
 
+### El terminal del móvil (0.3.0)
+
+La app Android lleva la lógica del terminal del núcleo y añade lo propio del
+móvil: historial por pestaña de hasta 10 000 líneas (ajustable en Ajustes →
+Terminal), modo historial deslizando desde el borde derecho o con «⋯
+Historial», búsqueda por texto o expresión regular con coincidencias resaltadas,
+selección manteniendo pulsado, copia y guardado con el selector de Android sin
+sobrescribir; reconexión automática sin diálogos (1, 2, 5, 10 y 30 s) con
+«Reconectar ahora» y «── reconectada HH:MM ──»; dos paneles lado a lado en
+ventana ancha; diálogo ENLACE con túnel temporal para localhost; pegado entre
+corchetes, aviso de varias líneas, teclado de kitty, `modifyOtherKeys`, tecla
+`⇧⏎`, salida sincronizada, foco, título del remoto, ED 3, ratón por gestos,
+OSC 52 con permiso por host, notificaciones de los avisos del remoto y pestañas
+que se renombran y se mueven. El detalle está en [App Android](app-android.md).
+
 ### Agentes de IA en la pestaña
 
 Desde la 1.7.0, lo que un [agente de IA](agentes.md#agentes-de-ia) pide en el

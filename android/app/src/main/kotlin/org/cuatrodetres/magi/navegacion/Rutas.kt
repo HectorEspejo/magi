@@ -20,6 +20,7 @@ enum class SeccionAjustes {
     FLOTA,
     SERVICIOS,
     DELIBERACION,
+    AVISOS,
     BATERIA,
     BORRAR_DATOS,
     ACERCA_DE,

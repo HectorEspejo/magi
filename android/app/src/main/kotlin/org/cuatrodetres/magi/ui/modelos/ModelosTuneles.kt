@@ -58,6 +58,8 @@ data class TunelVista(
     val bytesBajada: Long = 0,
     /** Puerto asignado cuando se abrió en un puerto libre (no se guarda). */
     val puertoEfectivo: Int? = null,
+    /** Túnel temporal de un enlace (Fase 25): se cierra con su pestaña o a mano. */
+    val temporal: Boolean = false,
 )
 
 /** Bloque de la pantalla Túneles: un host y sus túneles. */

@@ -15,6 +15,7 @@ pub mod grupos;
 pub mod hosts;
 pub mod identidades;
 pub mod lapidas;
+pub mod marcas_sudo;
 pub mod migraciones;
 pub mod movil;
 pub mod registro;

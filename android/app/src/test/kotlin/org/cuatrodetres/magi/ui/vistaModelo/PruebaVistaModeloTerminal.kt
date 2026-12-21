@@ -11,6 +11,18 @@ import org.cuatrodetres.magi.ui.modelos.TramoVista
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.runBlocking
+import org.cuatrodetres.magi.ui.modelos.BusquedaHistorialVista
+import org.cuatrodetres.magi.ui.modelos.CoincidenciaHistorialVista
+import org.cuatrodetres.magi.ui.modelos.CopiaHistorialVista
+import org.cuatrodetres.magi.ui.modelos.EnlaceVista
+import org.cuatrodetres.magi.ui.modelos.HistorialAbiertoVista
+import org.cuatrodetres.magi.ui.modelos.LineaHistorialVista
+import org.cuatrodetres.magi.ui.modelos.SesionVista
+import org.cuatrodetres.magi.ui.modelos.EstadoSesionVista
+import org.cuatrodetres.magi.ui.modelos.SeleccionHistorialVista
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /** ViewModel del terminal con el doble del núcleo (sin Compose ni Android). */
@@ -140,6 +152,121 @@ class PruebaVistaModeloTerminal {
         vm.alRedimensionar(0, 0)
         assertEquals(2, fuente.redimensiones.size)
         assertEquals(Triple(1L, 2, 1), fuente.redimensiones[1])
+    }
+
+    @Test
+    fun historialAbreBuscaSeleccionaCopiaYGuarda() = runBlocking {
+        val fuente = FuenteNucleoFalsa().apply {
+            historialRespuesta = HistorialAbiertoVista(
+                sesion = 1,
+                lineas = listOf(
+                    LineaHistorialVista("inicio", envuelta = false),
+                    LineaHistorialVista("502 bad gateway", envuelta = false),
+                    LineaHistorialVista("fin", envuelta = false),
+                ),
+                historial = 1,
+                alterna = false,
+            )
+            busquedaRespuesta = BusquedaHistorialVista(
+                coincidencias = listOf(CoincidenciaHistorialVista(linea = 1, inicio = 0, fin = 3)),
+                error = null,
+            )
+            copiaRespuesta = CopiaHistorialVista(texto = "502 bad gateway", bytes = 15, demasiado = false)
+        }
+        val vm = VistaModeloTerminal(fuente, ambito())
+        vm.mostrarSesion(1)
+        vm.abrirHistorial()
+        assertNotNull(vm.estado.value.historial)
+        assertEquals(3, vm.estado.value.historial?.lineas?.size)
+
+        vm.cambiarBusquedaHistorial("502")
+        delay(250)
+        assertEquals(1, vm.estado.value.coincidencias.size)
+        assertEquals(0, vm.estado.value.indiceCoincidencia)
+        vm.coincidenciaSiguiente()
+        assertEquals(0, vm.estado.value.indiceCoincidencia)
+
+        vm.seleccionarHistorial(1, 1)
+        assertEquals(
+            SeleccionHistorialVista(1, 0) to SeleccionHistorialVista(1, Int.MAX_VALUE),
+            fuente.seleccionesHistorial.last(),
+        )
+        vm.copiarHistorial()
+        assertEquals("502 bad gateway", vm.estado.value.textoParaCopiar)
+        vm.limpiarTextoParaCopiar()
+        vm.guardarHistorial(42)
+        assertEquals(42L, fuente.historialGuardadoFd)
+        vm.cerrarHistorial()
+        assertNull(vm.estado.value.historial)
+    }
+
+    @Test
+    fun losEnlacesAbrenDialogoYElTunelTemporalReescribeLaUrl() = runBlocking {
+        val fuente = FuenteNucleoFalsa().apply {
+            enlacesRespuesta = listOf(
+                EnlaceVista(
+                    linea = 4,
+                    lineaVisible = 0,
+                    columna = 0,
+                    url = "http://localhost:5173/informe",
+                ),
+            )
+            puertoTunelRespuesta = 41873
+        }
+        val vm = VistaModeloTerminal(fuente, ambito())
+        vm.mostrarSesion(1)
+        vm.tocarCelda(0, 0)
+        assertEquals("http://localhost:5173/informe", vm.estado.value.enlaceDialogo?.url)
+        var abierta: String? = null
+        vm.abrirTunelTemporal(5173) { url -> abierta = url }
+        assertEquals(listOf(1L to 5173), fuente.tunelesTemporalesAbiertos)
+        assertEquals("http://127.0.0.1:41873/informe", abierta)
+        assertNull(vm.estado.value.enlaceDialogo)
+    }
+
+    @Test
+    fun dosPanelesMantienenLasDosSesionesYElFoco() {
+        val fuente = FuenteNucleoFalsa()
+        val vm = VistaModeloTerminal(fuente, ambito())
+        vm.mostrarSesion(1)
+        val sesiones = listOf(
+            SesionVista(id = 1, hostUuid = "h1", hostNombre = "web", estado = EstadoSesionVista.ABIERTA),
+            SesionVista(id = 2, hostUuid = "h2", hostNombre = "db", estado = EstadoSesionVista.ABIERTA),
+        )
+        vm.activarDosPaneles(sesiones)
+        assertTrue(vm.estado.value.dosPaneles)
+        assertEquals(1L, vm.estado.value.sesionPanelIzquierdo)
+        assertEquals(2L, vm.estado.value.sesionPanelDerecho)
+        vm.enfocarPanel(2)
+        assertEquals(1, vm.estado.value.panelEnfocado)
+        assertEquals(2L, vm.estado.value.sesionVisible)
+        vm.desactivarDosPaneles()
+        assertEquals(2L, vm.estado.value.sesionVisible)
+        assertNull(vm.estado.value.sesionPanelDerecho)
+    }
+
+    @Test
+    fun introMayusLlegaComoTeclaPropiaYElFocoAcompanaElCicloDeVida() {
+        val fuente = FuenteNucleoFalsa()
+        val vm = VistaModeloTerminal(fuente, ambito())
+        vm.mostrarSesion(1)
+        vm.alPulsarTecla(TeclaVista.IntroMayus)
+        assertEquals(TeclaVista.IntroMayus, fuente.teclas.last().first)
+        vm.alVolverAlFrente()
+        assertEquals(1, fuente.reanudaciones)
+        assertEquals(1L to true, fuente.focos.last())
+        vm.alSalirDeLaApp()
+        assertEquals(1L to false, fuente.focos.last())
+    }
+
+    @Test
+    fun renombrarYMoverPestanasLleganAlNucleo() {
+        val fuente = FuenteNucleoFalsa()
+        val vm = VistaModeloTerminal(fuente, ambito())
+        vm.renombrarSesion(1, "claude")
+        vm.moverSesion(1, 2)
+        assertEquals(1L to "claude", fuente.renombres.last())
+        assertEquals(1L to 2, fuente.movimientos.last())
     }
 
     @Test

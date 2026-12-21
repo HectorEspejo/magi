@@ -1,6 +1,9 @@
 package org.cuatrodetres.magi
 
 import android.app.Application
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -10,7 +13,11 @@ import org.cuatrodetres.magi.nucleo.InfoClavePlataforma
 import org.cuatrodetres.magi.nucleo.NucleoRepositorio
 import org.cuatrodetres.magi.plataforma.ClaveMovil
 import org.cuatrodetres.magi.plataforma.ContenedorPlataforma
+import org.cuatrodetres.magi.plataforma.Notificaciones
 import org.cuatrodetres.magi.plataforma.ServicioSesiones
+import org.cuatrodetres.magi.ui.modelos.AjustesMovilVista
+import org.cuatrodetres.magi.ui.modelos.EstadoReconexionVista
+import org.cuatrodetres.magi.ui.modelos.EventoTerminalVista
 import org.cuatrodetres.magi.ui.modelos.UbicacionClaveVista
 
 /**
@@ -54,6 +61,11 @@ class MagiApp : Application() {
     @Volatile
     private var ejecucionesVivas: Int = 0
 
+    /** Últimos ajustes del móvil, para filtrar avisos en segundo plano. */
+    @Volatile
+    var ajustesActuales: AjustesMovilVista = AjustesMovilVista.POR_DEFECTO
+        private set
+
     /** Refresca la notificación del servicio con los recuentos vivos. */
     private fun actualizarServicioSesiones() {
         ServicioSesiones.actualizar(
@@ -77,6 +89,7 @@ class MagiApp : Application() {
     override fun onCreate() {
         super.onCreate()
         plataforma = ContenedorPlataforma(this)
+        Notificaciones.crearCanal(this)
         fuente = FuenteNucleoReal(
             iniciarNucleo = { oyente ->
                 // A4: restaura la carpeta SAF recordada antes de arrancar, para
@@ -121,6 +134,51 @@ class MagiApp : Application() {
             olvidarCarpeta = { plataforma.carpeta.olvidarCarpeta() },
         )
         alcance.launch { plataforma.iniciar() }
+        // Ajustes vigentes para los avisos en segundo plano y el canal de
+        // notificaciones (Fase 25).
+        alcance.launch {
+            plataforma.preferencias.ajustes.collect { ajustes ->
+                ajustesActuales = ajustes.ajustesMovil
+            }
+        }
+        // Eventos del terminal que deben funcionar con la app en segundo plano:
+        // avisos del remoto como notificación de Android.
+        alcance.launch {
+            fuente.eventosTerminal.collect { evento ->
+                if (evento !is EventoTerminalVista.Aviso) return@collect
+                val aviso = evento.aviso
+                val ajustes = ajustesActuales
+                if (!ajustes.avisosActivados) return@collect
+                if (aviso.hostUuid in ajustes.avisosHostsApagados) return@collect
+                val sesion = fuente.sesiones.value.firstOrNull { it.id == aviso.sesion } ?: return@collect
+                if (sesion.estado.name == "CAIDA") return@collect
+                if (plataforma.visibilidad.estaALaVista()) return@collect
+                Notificaciones.avisar(
+                    contexto = this@MagiApp,
+                    sesionId = aviso.sesion,
+                    hostNombre = aviso.hostNombre,
+                    tituloPestana = sesion.titulo,
+                    texto = aviso.texto,
+                )
+            }
+        }
+        // Red: al volver la red o cambiar de wifi a datos se despiertan las
+        // reconexiones automáticas (Fase 25).
+        try {
+            val conectividad = getSystemService(ConnectivityManager::class.java)
+            conectividad?.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    alcance.launch { fuente.reanudarReconexiones() }
+                }
+
+                override fun onCapabilitiesChanged(network: Network, capacidades: NetworkCapabilities) {
+                    alcance.launch { fuente.reanudarReconexiones() }
+                }
+            })
+        } catch (_: Throwable) {
+            // Sin ConnectitivityManager (pruebas o ROM sin servicio): la
+            // reconexión sigue con sus esperas y al volver la app al frente.
+        }
         // El servicio en primer plano cuenta también las acciones y las
         // ejecuciones de la Fase 14, que siguen con la app en segundo plano
         // (D279). Las sesiones y los túneles llegan por el oyente del núcleo.

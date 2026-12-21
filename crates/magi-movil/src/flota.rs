@@ -582,6 +582,7 @@ fn construir_flota(
                 .and_then(|sondeo| crate::inventario::fecha_a_epoca(&sondeo.fecha)),
             motivo,
             duracion_ms: sondeo.and_then(duracion_de_sondeo),
+            marcas_sudo: crate::marcas::marcas_de_host(estado, &fila.uuid).unwrap_or_default(),
         });
     }
     lista

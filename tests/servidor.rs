@@ -289,8 +289,13 @@ async fn un_mensaje_mal_formado_cierra_solo_ese_cliente() {
     // Detrás de la Bienvenida van las retenciones de sudo (v13) y siempre los
     // agentes conectados a la puerta, aunque no haya ninguno.
     let mut conectados: MensajeServidor = siguiente(&mut lector).await;
-    if matches!(conectados, MensajeServidor::RetencionesSudo { .. }) {
-        conectados = siguiente(&mut lector).await;
+    for _ in 0..2 {
+        if matches!(
+            conectados,
+            MensajeServidor::RetencionesSudo { .. } | MensajeServidor::MarcasSudo { .. }
+        ) {
+            conectados = siguiente(&mut lector).await;
+        }
     }
     assert!(
         matches!(&conectados, MensajeServidor::AgentesConectados { lista } if lista.is_empty()),

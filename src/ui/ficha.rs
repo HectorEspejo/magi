@@ -1584,6 +1584,59 @@ pub fn dibujar(marco: &mut Frame, area: Rect, app: &App, disp: &mut Disposicion)
     }
     // En ventanas muy anchas el formulario no crece sin límite: se centra.
     let contenido = disposicion::limitar_ancho(interior, disposicion::ANCHO_MAX_DETALLE);
+    // Marcas de sudo de otros equipos en el host (Fase 25): en ámbar y con
+    // texto, arriba de la ficha.
+    let marcas_sudo: Vec<Line> = ficha
+        .host_id
+        .map(|host_id| {
+            app.marcas_sudo
+                .iter()
+                .filter(|marca| marca.host_id == host_id)
+                .map(|marca| {
+                    let hora = chrono::DateTime::from_timestamp(marca.desde_epoca, 0)
+                        .map(|fecha| {
+                            fecha
+                                .with_timezone(&chrono::Local)
+                                .format("%H:%M")
+                                .to_string()
+                        })
+                        .unwrap_or_else(|| "--:--".to_string());
+                    let que = if marca.tipo == "via_libre" {
+                        "vía libre"
+                    } else {
+                        "sudo retenido"
+                    };
+                    let mut texto = format!("{que} · {} · desde {hora}", marca.equipo);
+                    if marca.tipo == "via_libre" && !marca.motivo.is_empty() {
+                        texto.push_str(&format!(" ({})", marca.motivo));
+                    }
+                    if marca.ptrace {
+                        texto.push_str(" · ptrace abierto");
+                    }
+                    let simbolo = super::tecla(tema, "⚠", "!");
+                    Line::from(Span::styled(
+                        format!(" {simbolo} {texto}"),
+                        Style::default()
+                            .fg(tema.paleta.acento)
+                            .add_modifier(Modifier::BOLD),
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let contenido = if marcas_sudo.is_empty() {
+        contenido
+    } else {
+        let trozos = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(marcas_sudo.len() as u16),
+                Constraint::Min(1),
+            ])
+            .split(contenido);
+        marco.render_widget(Paragraph::new(marcas_sudo), trozos[0]);
+        trozos[1]
+    };
     let agente_no_disponible =
         app.identidades.agente.is_none() && app.identidades.aviso_agente.is_some();
     // La última columna queda libre para las marcas de «hay más arriba o

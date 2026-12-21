@@ -361,6 +361,16 @@ pub fn detalle_registro(
         detalle.push_str(&format!(" · motivo «{motivo}»"));
     }
     detalle.push_str(&format!(" · usuario {}", deliberacion.usuario));
+    // CASPER-3 en el móvil anota el equipo de pruebas y la salida recortada
+    // en el propio detalle de la celda («en <equipo>: …»): que conste también
+    // en la anotación de REGISTRO (Fase 25).
+    for host in &deliberacion.comprobaciones {
+        if let Some(texto) = host.tests.detalle() {
+            if texto.starts_with("en ") {
+                detalle.push_str(&format!(" · CASPER-3 {texto}"));
+            }
+        }
+    }
     if let Some(resultado) = resultado {
         detalle.push_str(&format!(" · resultado {}", resultado.como_texto()));
     }

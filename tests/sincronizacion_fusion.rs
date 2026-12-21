@@ -129,6 +129,7 @@ fn documento(equipo: &str, elementos: &[&Candidato], lapidas: &[&Candidato]) -> 
             .collect(),
         huellas: Vec::new(),
         equipos_quitados: Vec::new(),
+        marca_sudo: Vec::new(),
     }
 }
 

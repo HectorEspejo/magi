@@ -180,8 +180,11 @@ pub const AGENTE_LIBRE_CERRADO: &str = "agente_libre_cerrado";
 /// Se liberó una retención de la contraseña de sudo (host, motivo, cambios,
 /// procesos, ptrace, sin_respuesta y por qué; Fase 18c).
 pub const SUDO_RETENCION_LIBERADA: &str = "sudo_retencion_liberada";
+/// Fase 25: no se mandó la contraseña de sudo a un host con una marca de otro
+/// equipo (host, equipo, tipo y si tenía ptrace).
+pub const MARCA_SUDO_RESPETADA: &str = "marca_sudo_respetada";
 
-pub const TIPOS: [&str; 74] = [
+pub const TIPOS: [&str; 75] = [
     CONEXION_ABIERTA,
     CONEXION_FALLIDA,
     HUELLA_ACEPTADA,
@@ -256,6 +259,7 @@ pub const TIPOS: [&str; 74] = [
     AGENTE_LIBRE_FOTO,
     AGENTE_LIBRE_CERRADO,
     SUDO_RETENCION_LIBERADA,
+    MARCA_SUDO_RESPETADA,
 ];
 
 /// Filtros rápidos de la vista Registro (`t` cicla por ellos).
@@ -338,6 +342,7 @@ pub const FILTROS: [(&str, &[&str]); 11] = [
             AGENTE_LIBRE_FOTO,
             AGENTE_LIBRE_CERRADO,
             SUDO_RETENCION_LIBERADA,
+            MARCA_SUDO_RESPETADA,
         ],
     ),
 ];
@@ -513,11 +518,12 @@ mod pruebas {
             (AGENTE_LIBRE_FOTO, "agente_libre_foto"),
             (AGENTE_LIBRE_CERRADO, "agente_libre_cerrado"),
             (SUDO_RETENCION_LIBERADA, "sudo_retencion_liberada"),
+            (MARCA_SUDO_RESPETADA, "marca_sudo_respetada"),
         ];
         assert_eq!(
             TIPOS.len(),
-            74,
-            "65 de antes, los ocho de la 18b y uno de la 18c"
+            75,
+            "65 de antes, los ocho de la 18b, uno de la 18c y uno de la 25"
         );
         let filtro_agentes = FILTROS
             .iter()
@@ -526,8 +532,8 @@ mod pruebas {
             .expect("el filtro «agentes» existe");
         assert_eq!(
             filtro_agentes.len(),
-            18,
-            "los nueve de la F18, los ocho de la 18b y uno de la 18c"
+            19,
+            "los nueve de la F18, los ocho de la 18b, uno de la 18c y uno de la 25"
         );
         for (constante, texto) in nuevos {
             assert_eq!(constante, texto);

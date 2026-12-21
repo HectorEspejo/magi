@@ -81,7 +81,11 @@ fun FilaTunel(
             Switch(
                 checked = tunel.estado == EstadoTunelVista.ACTIVO || tunel.estado == EstadoTunelVista.ACTIVANDO,
                 onCheckedChange = { alAlternar(tunel) },
-                enabled = tunel.estado != EstadoTunelVista.ACTIVANDO,
+                enabled = if (tunel.temporal) {
+                    tunel.estado == EstadoTunelVista.ACTIVO || tunel.estado == EstadoTunelVista.ACTIVANDO
+                } else {
+                    tunel.estado != EstadoTunelVista.ACTIVANDO
+                },
                 colors = SwitchDefaults.colors(
                     checkedThumbColor = Paleta.FONDO,
                     checkedTrackColor = Paleta.VERDE,
@@ -103,6 +107,15 @@ fun FilaTunel(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f, fill = false),
                     )
+                    if (tunel.temporal) {
+                        Text(
+                            text = stringResource(R.string.tunel_temporal),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Paleta.AMBAR,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    }
                     if (tunel.automatico) {
                         Text(
                             text = stringResource(R.string.tunel_automatico),
@@ -175,7 +188,7 @@ fun FilaTunel(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            if (tunel.estado == EstadoTunelVista.CAIDO) {
+            if (tunel.estado == EstadoTunelVista.CAIDO && !tunel.temporal) {
                 BotonCabina(
                     texto = stringResource(R.string.accion_relanzar),
                     alPulsar = { alRelanzar(tunel) },
@@ -187,6 +200,12 @@ fun FilaTunel(
                 BotonCabina(
                     texto = stringResource(R.string.accion_puerto_libre),
                     alPulsar = { alPuertoLibre(tunel) },
+                )
+            }
+            if (tunel.estado == EstadoTunelVista.CAIDO && tunel.temporal) {
+                BotonCabina(
+                    texto = stringResource(R.string.accion_cerrar),
+                    alPulsar = { alDescartar(tunel) },
                 )
             }
             if (tunel.estado == EstadoTunelVista.ACTIVO && tunel.tipo == TipoTunelVista.LOCAL) {

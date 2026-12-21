@@ -404,6 +404,34 @@ resumen al acabar.
 - **MAGI enseña, no deshace.** Lo que el agente cambió se queda cambiado; el
   resumen y REGISTRO dicen qué fue.
 
+### Marcas de sudo, CASPER-3 y terminal del móvil (0.3.0)
+
+- **Marcas de sudo entre equipos.** Cada equipo publica en su fichero de
+  sincronización las marcas de sus vías libres y retenciones (`formato` 5 solo
+  mientras tiene alguna). Los demás las guardan en `MARCAS_SUDO` y no mandan la
+  contraseña de sudo a un host marcado por otro equipo (Servicios, snippets con
+  sudo, `ComprobarSudo` y aprobaciones de agentes), aunque la tuvieran en
+  memoria; lo dicen con el equipo y anotan `marca_sudo_respetada`. Las marcas
+  no llevan secretos ni rutas. Un fichero que no se puede leer (firma o
+  `formato_nuevo`) no toca las últimas marcas buenas; quitar un equipo borra
+  las suyas.
+- **CASPER-3 por SSH.** En el móvil, el `tests_comando` de un host se ejecuta
+  en el «equipo de pruebas» elegido en Ajustes, por SSH, con la línea
+  endurecida (`PATH` del sistema, `command sh -c`, sin funciones importadas ni
+  `LD_*`/`DYLD_*`), la entrada estándar vacía y el plazo de la comprobación. Sin
+  equipo no se ejecuta y se dice «solo en el escritorio».
+- **Portapapeles y avisos.** OSC 52 solo escribe y solo con permiso por host
+  (propio de cada equipo, no viaja); el remoto nunca lee el portapapeles y más
+  de 1 MiB se descarta. Las notificaciones de avisos son privadas en la
+  pantalla de bloqueo, solo llevan host, pestaña y texto recortado a 80
+  caracteres, y no se piden sin explicar antes el porqué. Los túneles
+  temporales de enlaces escuchan solo en `127.0.0.1` y se cierran con su
+  pestaña o a mano; si el host rechaza el puerto no queda nada abierto.
+- **El terminal del móvil** no guarda el historial en disco salvo que se pida
+  «Guardar…» (con el selector de Android, sin sobrescribir, y el Registro anota
+  `historial_guardado` sin el contenido). La reconexión automática nunca acepta
+  una huella cambiada: se para y pide confirmación.
+
 ### Lo que no cubre
 
 - **Sin aislar al agente, la puerta frena errores, no a un agente engañado.**

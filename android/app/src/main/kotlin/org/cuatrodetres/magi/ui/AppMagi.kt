@@ -1,5 +1,6 @@
 package org.cuatrodetres.magi.ui
 
+import android.Manifest
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
@@ -66,6 +67,7 @@ import org.cuatrodetres.magi.ui.ajustes.PantallaAjustes
 import org.cuatrodetres.magi.ui.ajustes.PantallaAjustesDeliberacion
 import org.cuatrodetres.magi.ui.ajustes.PantallaAjustesFlota
 import org.cuatrodetres.magi.ui.ajustes.PantallaAjustesServicios
+import org.cuatrodetres.magi.ui.ajustes.PantallaAjustesAvisos
 import org.cuatrodetres.magi.ui.ajustes.PantallaAjustesTerminal
 import org.cuatrodetres.magi.ui.ajustes.PantallaBateria
 import org.cuatrodetres.magi.ui.ajustes.PantallaBorrarDatos
@@ -90,6 +92,12 @@ import org.cuatrodetres.magi.ui.modelos.AvisoVista
 import org.cuatrodetres.magi.ui.registro.PantallaRegistro
 import org.cuatrodetres.magi.ui.resultados.PantallaResultados
 import org.cuatrodetres.magi.ui.modelos.AvisosPlataforma
+import org.cuatrodetres.magi.ui.modelos.AjustesMovilVista
+import org.cuatrodetres.magi.ui.modelos.CopiaRemotaVista
+import org.cuatrodetres.magi.ui.modelos.EventoTerminalVista
+import org.cuatrodetres.magi.ui.modelos.HostFlotaVista
+import org.cuatrodetres.magi.ui.modelos.MarcaSudoVista
+import org.cuatrodetres.magi.ui.modelos.formatoBytes
 import org.cuatrodetres.magi.ui.modelos.ControlBloqueo
 import org.cuatrodetres.magi.ui.modelos.ControlBloqueoPermitido
 import org.cuatrodetres.magi.ui.modelos.EstadoBloqueoVista
@@ -130,6 +138,9 @@ fun AppMagi(
     crearIntentCarpeta: (() -> Intent?)? = null,
     recordarCarpeta: (suspend (Uri) -> Unit)? = null,
     alAbrirBateria: (() -> Unit)? = null,
+    /** Pestaña que abre una notificación (Fase 25); se consume al abrirla. */
+    sesionInicial: Long? = null,
+    alConsumirSesionInicial: () -> Unit = {},
 ) {
     val contexto = LocalContext.current
     // Si MainActivity no pasa los avisos del segundo plano, se toman del
@@ -152,6 +163,86 @@ fun AppMagi(
     val estadoTerminal by vmTerminal.estado.collectAsStateWithLifecycle()
     val alcance = rememberCoroutineScope()
     val propietarioCiclo = LocalLifecycleOwner.current
+    val aplicacionMagi = contexto.applicationContext as? org.cuatrodetres.magi.MagiApp
+    var copiaPendiente by remember { mutableStateOf<CopiaRemotaVista?>(null) }
+    var avisoTerminalBarra by remember { mutableStateOf<String?>(null) }
+    var mostrarDialogoPermisoAvisos by remember { mutableStateOf(false) }
+    val launcherPermisoAvisos = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { concedido ->
+        if (concedido) {
+            // El canal ya está creado; los avisos siguientes se notifican.
+        }
+    }
+
+    // Permiso de notificaciones: se pide la primera vez, con su porqué.
+    LaunchedEffect(estado.bloqueo) {
+        if (estado.bloqueo != EstadoBloqueoVista.DESBLOQUEADA) return@LaunchedEffect
+        if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.TIRAMISU) return@LaunchedEffect
+        val app = aplicacionMagi ?: return@LaunchedEffect
+        val concedido = org.cuatrodetres.magi.plataforma.ServicioSesiones.notificacionesPermitidas(contexto)
+        if (!concedido && !app.plataforma.preferencias.permisoNotificacionesPedido()) {
+            mostrarDialogoPermisoAvisos = true
+        }
+    }
+
+    // Eventos del terminal (Fase 25): copias OSC 52 y avisos del remoto en la
+    // barra cuando la app está delante.
+    LaunchedEffect(fuente) {
+        fuente.eventosTerminal.collect { evento ->
+            when (evento) {
+                is EventoTerminalVista.CopiaRemota -> {
+                    val copia = evento.copia
+                    if (copia.demasiado) {
+                        avisoTerminalBarra = contexto.getString(
+                            R.string.portapapeles_grande,
+                            copia.hostNombre,
+                        )
+                        return@collect
+                    }
+                    if (copia.permitida) {
+                        runCatching {
+                            val gestor = contexto.getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                            gestor.setPrimaryClip(android.content.ClipData.newPlainText("MAGI", copia.texto))
+                        }
+                        avisoTerminalBarra = contexto.getString(
+                            R.string.portapapeles_copiado,
+                            copia.hostNombre,
+                            formatoBytes(copia.bytes),
+                        )
+                    } else {
+                        copiaPendiente = copia
+                    }
+                }
+                is EventoTerminalVista.Aviso -> {
+                    if (!propietarioCiclo.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return@collect
+                    val aviso = evento.aviso
+                    val visible = (estado.detalle as? DetalleVista.Terminal)?.sesionId
+                    if (visible == aviso.sesion) return@collect
+                    val sesion = estado.sesiones.firstOrNull { it.id == aviso.sesion }
+                    val pestaña = sesion?.titulo ?: aviso.hostNombre
+                    avisoTerminalBarra = contexto.getString(
+                        R.string.avisos_barra,
+                        aviso.hostNombre,
+                        pestaña,
+                        aviso.texto,
+                    )
+                }
+                is EventoTerminalVista.Titulo, is EventoTerminalVista.Reconexion -> Unit
+            }
+        }
+    }
+
+    // Abre la pestaña que pidió una notificación cuando ya está desbloqueada y
+    // la sesión existe.
+    LaunchedEffect(sesionInicial, estado.bloqueo, estado.sesiones) {
+        val id = sesionInicial ?: return@LaunchedEffect
+        if (estado.bloqueo != EstadoBloqueoVista.DESBLOQUEADA) return@LaunchedEffect
+        if (estado.sesiones.any { it.id == id }) {
+            vm.abrirTerminal(id)
+            alConsumirSesionInicial()
+        }
+    }
 
     // Diálogo MAGI (informe §6.6): PantallaServicios pide deliberar con su plan
     // y AppMagi pinta el diálogo; al resolverse se le devuelve el id de
@@ -163,8 +254,14 @@ fun AppMagi(
     DisposableEffect(propietarioCiclo) {
         val observador = LifecycleEventObserver { _, evento ->
             when (evento) {
-                Lifecycle.Event.ON_START -> vm.alVolverALaApp()
-                Lifecycle.Event.ON_STOP -> vm.alSalirDeLaApp()
+                Lifecycle.Event.ON_START -> {
+                    vm.alVolverALaApp()
+                    vmTerminal.alVolverAlFrente()
+                }
+                Lifecycle.Event.ON_STOP -> {
+                    vm.alSalirDeLaApp()
+                    vmTerminal.alSalirDeLaApp()
+                }
                 else -> Unit
             }
         }
@@ -472,6 +569,61 @@ fun AppMagi(
             )
         }
 
+        // Permiso de notificaciones con su porqué (F25).
+        if (mostrarDialogoPermisoAvisos) {
+            AlertDialog(
+                onDismissRequest = { mostrarDialogoPermisoAvisos = false },
+                title = { Text(stringResource(R.string.avisos_permiso_titulo)) },
+                text = { Text(stringResource(R.string.avisos_permiso_porque)) },
+                confirmButton = {
+                    TextButton(onClick = {
+                        mostrarDialogoPermisoAvisos = false
+                        alcance.launch {
+                            aplicacionMagi?.plataforma?.preferencias?.marcarPermisoNotificacionesPedido()
+                        }
+                        launcherPermisoAvisos.launch(Manifest.permission.POST_NOTIFICATIONS)
+                    }) { Text(stringResource(R.string.avisos_permiso_pedir)) }
+                },
+                dismissButton = {
+                    TextButton(onClick = {
+                        mostrarDialogoPermisoAvisos = false
+                        alcance.launch {
+                            aplicacionMagi?.plataforma?.preferencias?.marcarPermisoNotificacionesPedido()
+                        }
+                    }) { Text(stringResource(R.string.avisos_permiso_ahora_no)) }
+                },
+            )
+        }
+
+        // Copia del remoto sin permiso (OSC 52): aviso con Permitir.
+        copiaPendiente?.let { copia ->
+            Box(modifier = Modifier.align(Alignment.TopCenter).fillMaxWidth()) {
+                BarraAviso(
+                    texto = stringResource(R.string.portapapeles_quiere, copia.hostNombre),
+                    tipo = TipoBarra.AVISO,
+                    textoAccion = stringResource(R.string.portapapeles_permitir),
+                    alAccion = {
+                        copiaPendiente = null
+                        alcance.launch {
+                            runCatching { fuente.permitirPortapapeles(copia.hostUuid) }
+                        }
+                    },
+                    alCerrar = { copiaPendiente = null },
+                )
+            }
+        }
+
+        // Aviso del remoto en la barra con la app delante.
+        avisoTerminalBarra?.let { texto ->
+            Box(modifier = Modifier.align(Alignment.TopCenter).fillMaxWidth()) {
+                BarraAviso(
+                    texto = texto,
+                    tipo = TipoBarra.AVISO,
+                    alCerrar = { avisoTerminalBarra = null },
+                )
+            }
+        }
+
         // Aviso efímero (errores del núcleo o avisos de la interfaz).
         val aviso: AvisoVista? = estado.aviso ?: estadoTerminal.aviso
         if (aviso != null) {
@@ -531,6 +683,7 @@ private fun SuperficieCompacta(
                 fuente = fuente,
                 destino = estado.destino,
                 vm = vm,
+                vmTerminal = vmTerminal,
                 alElegirCarpeta = alElegirCarpeta,
                 alAbrirNavegador = alAbrirNavegador,
                 alAbrirBateria = alAbrirBateria,
@@ -571,6 +724,7 @@ private fun SuperficieAncha(
                 fuente = fuente,
                 destino = estado.destino,
                 vm = vm,
+                vmTerminal = vmTerminal,
                 alElegirCarpeta = alElegirCarpeta,
                 alAbrirNavegador = alAbrirNavegador,
                 alAbrirBateria = alAbrirBateria,
@@ -583,6 +737,7 @@ private fun SuperficieAncha(
                 fuente = fuente,
                 destino = estado.destino,
                 vm = vm,
+                vmTerminal = vmTerminal,
                 alElegirCarpeta = alElegirCarpeta,
                 alAbrirNavegador = alAbrirNavegador,
                 alAbrirBateria = alAbrirBateria,
@@ -615,6 +770,7 @@ private fun ContenidoDestino(
     fuente: FuenteNucleo,
     destino: Destino,
     vm: VistaModeloMagi,
+    vmTerminal: VistaModeloTerminal,
     alElegirCarpeta: () -> Unit,
     alAbrirNavegador: (TunelVista) -> Unit,
     alAbrirBateria: () -> Unit,
@@ -639,6 +795,8 @@ private fun ContenidoDestino(
             alReconectar = vm::reconectarSesion,
             alCerrar = vm::cerrarSesion,
             alIrAHosts = { vm.elegirDestino(Destino.FLOTA) },
+            alRenombrar = { id, nombre -> vmTerminal.renombrarSesion(id, nombre) },
+            alMover = { id, posicion -> vmTerminal.moverSesion(id, posicion) },
             modifier = modifier,
         )
         Destino.TUNELES -> PantallaTuneles(
@@ -704,6 +862,7 @@ private fun ContenidoDetalle(
     alAbrirNavegador: (TunelVista) -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val contexto = androidx.compose.ui.platform.LocalContext.current
     when (detalle) {
         is DetalleVista.Ficha -> {
             val ficha = estado.ficha
@@ -801,6 +960,8 @@ private fun ContenidoDetalle(
             SeccionAjustes.TERMINAL -> PantallaAjustesTerminal(
                 zoom = estado.tamanoLetra,
                 alCambiarZoom = vm::cambiarTamanoLetra,
+                ajustes = estado.ajustesMovil,
+                alGuardarAjustes = vm::guardarAjustesMovil,
                 alVolver = vm::volver,
                 modifier = modifier,
             )
@@ -841,7 +1002,25 @@ private fun ContenidoDetalle(
             SeccionAjustes.DELIBERACION -> PantallaAjustesDeliberacion(
                 ajustes = estado.ajustesMovil,
                 avisos = estado.avisosAjustes,
+                hosts = estado.inventario.hosts,
                 alGuardar = vm::guardarAjustesMovil,
+                alVolver = vm::volver,
+                modifier = modifier,
+            )
+            SeccionAjustes.AVISOS -> PantallaAjustesAvisos(
+                ajustes = estado.ajustesMovil,
+                hosts = estado.inventario.hosts,
+                permisoConcedido = org.cuatrodetres.magi.plataforma.ServicioSesiones
+                    .notificacionesPermitidas(contexto),
+                alGuardar = vm::guardarAjustesMovil,
+                alPedirPermiso = {
+                    runCatching {
+                        contexto.startActivity(
+                            org.cuatrodetres.magi.plataforma.ServicioSesiones
+                                .crearIntentPermisoNotificaciones(contexto),
+                        )
+                    }
+                },
                 alVolver = vm::volver,
                 modifier = modifier,
             )

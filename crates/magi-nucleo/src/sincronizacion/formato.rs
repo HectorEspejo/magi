@@ -24,13 +24,16 @@
 //!   de sesiones persistentes) y el host gana el campo `sesiones_persistentes`.
 //!   MAGI 1.4 lo rechaza como `formato_nuevo` en vez de perderlos sin saberlo
 //!   (D328).
+//! - **Formato 5** (Fase 25): aparece `marca_sudo` (marcas de sudo del equipo
+//!   que lo escribe: vía libre viva o contraseña retenida). MAGI 1.7 lo rechaza
+//!   como `formato_nuevo` en vez de ignorarlas sin saberlo (T74).
 //!
 //! El formato que se escribe lo decide el inventario al exportar (ver
-//! `elementos::formato_a_escribir`): 4 si hay alguna ficha de sesión
-//! persistente o algún host marcado, si no 3 si hay alguna comprobación propia,
-//! si no 2 si hay algún host que no es SSH y si no 1, para que las versiones
-//! anteriores sigan leyendo los inventarios que no necesitan lo nuevo (D220).
-//! Al leer se aceptan los cuatro.
+//! `elementos::formato_a_escribir`): 5 si hay alguna marca de sudo, si no 4 si
+//! hay alguna ficha de sesión persistente o algún host marcado, si no 3 si hay
+//! alguna comprobación propia, si no 2 si hay algún host que no es SSH y si no
+//! 1, para que las versiones anteriores sigan leyendo los inventarios que no
+//! necesitan lo nuevo (D220). Al leer se aceptan del 1 al 5.
 //!
 //! La firma es HMAC-SHA256 del JSON (los bytes que empiezan en la llave de
 //! apertura y acaban en la de cierre, sin el salto de línea final) con una
@@ -44,7 +47,7 @@ use serde::{Deserialize, Serialize};
 
 /// Formato más nuevo que entiende este binario. Un fichero con un formato
 /// mayor se rechaza como `formato_nuevo` (T74): nunca se malinterpreta.
-pub const FORMATO_MAXIMO: u32 = 4;
+pub const FORMATO_MAXIMO: u32 = 5;
 
 /// Formato 1: todos los hosts del fichero son SSH. Es el que lee MAGI 1.1.
 pub const FORMATO_1: u32 = 1;
@@ -59,6 +62,9 @@ pub const FORMATO_3: u32 = 3;
 /// Formato 4: viajan las fichas de sesiones persistentes
 /// (`sesion_persistente`) y la marca `sesiones_persistentes` del host (Fase 16).
 pub const FORMATO_4: u32 = 4;
+
+/// Formato 5: viajan las marcas de sudo del equipo (`marca_sudo`, Fase 25).
+pub const FORMATO_5: u32 = 5;
 
 /// Primera línea del contenido en claro, antes del número de formato.
 pub const CABECERA: &str = "MAGI-SINCRONIZACION";
@@ -100,6 +106,25 @@ pub struct Documento {
     pub huellas: Vec<HuellaDocumento>,
     #[serde(default)]
     pub equipos_quitados: Vec<EquipoQuitadoDocumento>,
+    /// Marcas de sudo del equipo que escribe el fichero (Fase 25, formato 5).
+    /// Solo se serializa cuando hay alguna: un fichero sin marcas no cambia su
+    /// JSON canónico ni sube de formato.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub marca_sudo: Vec<MarcaSudoDocumento>,
+}
+
+/// Una marca de sudo publicada por el equipo que escribe: un host con una vía
+/// libre viva o la contraseña retenida. `host` es el uuid de sincronización.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarcaSudoDocumento {
+    pub host: String,
+    pub tipo: String,
+    #[serde(default)]
+    pub motivo: String,
+    #[serde(default)]
+    pub desde: i64,
+    #[serde(default)]
+    pub ptrace: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

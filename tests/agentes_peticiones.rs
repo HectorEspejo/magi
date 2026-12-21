@@ -575,7 +575,9 @@ async fn ventana_nueva(rutas: &Rutas) -> (Ventana, MensajeServidor, Option<Mensa
     {
         if !matches!(
             mensaje,
-            MensajeServidor::AgentesConectados { .. } | MensajeServidor::RetencionesSudo { .. }
+            MensajeServidor::AgentesConectados { .. }
+                | MensajeServidor::RetencionesSudo { .. }
+                | MensajeServidor::MarcasSudo { .. }
         ) {
             siguiente = Some(mensaje);
             break;

@@ -634,6 +634,14 @@ async fn ejecutar_en_host(
         return;
     }
     emitir(estado);
+    if crate::marcas::comando_usa_sudo(&plan.comando) {
+        if let Some(motivo) = crate::marcas::bloqueo_sudo(estado, &host_uuid) {
+            let mut fin_host = FinHost::nuevo(EstadoHostEjecucion::Error, Some(Instant::now()));
+            fin_host.error = Some(motivo);
+            finalizar(estado, id, indice, fin_host);
+            return;
+        }
+    }
     let resultado = conexiones::ejecutar_remoto_cancelable(
         &uso,
         &plan.comando,

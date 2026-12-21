@@ -107,6 +107,7 @@ fn generar_fixture_android() {
         lapidas: Vec::new(),
         huellas: Vec::new(),
         equipos_quitados: Vec::new(),
+        marca_sudo: Vec::new(),
     };
     let json = formato::serializar(&documento).expect("JSON del documento");
     let firma = clave.firmar(json.as_bytes()).expect("firma");
@@ -222,6 +223,7 @@ fn generar_fixture_android_formato3() {
         lapidas: Vec::new(),
         huellas: Vec::new(),
         equipos_quitados: Vec::new(),
+        marca_sudo: Vec::new(),
     };
     let json = formato::serializar(&documento).expect("JSON del documento");
     let firma = clave.firmar(json.as_bytes()).expect("firma");
@@ -346,6 +348,7 @@ fn generar_fixture_android_formato4() {
         lapidas: Vec::new(),
         huellas: Vec::new(),
         equipos_quitados: Vec::new(),
+        marca_sudo: Vec::new(),
     };
     let json = formato::serializar(&documento).expect("JSON del documento");
     let firma = clave.firmar(json.as_bytes()).expect("firma");

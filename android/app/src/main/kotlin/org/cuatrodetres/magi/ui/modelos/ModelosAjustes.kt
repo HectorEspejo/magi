@@ -156,6 +156,13 @@ const val SALUD_MAX_MIN_MAX: Int = 1_440
 /** Motores de contenedores que admite el ajuste, por orden de preferencia. */
 val MOTORES_POR_DEFECTO: List<String> = listOf("docker", "podman")
 
+/** Historial de terminal por defecto (10 000 líneas y 64 MiB, como el escritorio). */
+const val TERMINAL_HISTORIAL_LINEAS_POR_DEFECTO: Int = 10_000
+const val TERMINAL_HISTORIAL_LINEAS_MAX: Int = 100_000
+const val TERMINAL_HISTORIAL_MIB_POR_DEFECTO: Int = 64
+const val TERMINAL_HISTORIAL_MIB_MIN: Int = 8
+const val TERMINAL_HISTORIAL_MIB_MAX: Int = 512
+
 /** Ajustes del móvil que en el escritorio viven en config.toml (§5.4). */
 data class AjustesMovilVista(
     /** Auto-refresco de Flota: 0 (apagado) o 15-300 s; por defecto 30. */
@@ -178,6 +185,16 @@ data class AjustesMovilVista(
     val deliberacionBackupHoras: Int = BACKUP_HORAS_POR_DEFECTO,
     /** MELCHIOR-1: antigüedad máxima del último sondeo en minutos. */
     val deliberacionSaludMaxMin: Int = SALUD_MAX_MIN_POR_DEFECTO,
+    /** Equipo de pruebas de CASPER-3 (uuid de host); null = solo en el escritorio. */
+    val equipoDePruebas: String? = null,
+    /** Líneas de historial por pestaña (0-100 000). */
+    val terminalHistorialLineas: Int = TERMINAL_HISTORIAL_LINEAS_POR_DEFECTO,
+    /** Tope de memoria del historial por pestaña (8-512 MiB). */
+    val terminalHistorialMib: Int = TERMINAL_HISTORIAL_MIB_POR_DEFECTO,
+    /** Avisos del remoto como notificaciones. */
+    val avisosActivados: Boolean = true,
+    /** Hosts (uuid) con los avisos apagados. */
+    val avisosHostsApagados: List<String> = emptyList(),
 ) {
     /** Motores válidos del ajuste, ya como enum. */
     val motores: List<MotorNombreVista>
@@ -285,6 +302,28 @@ fun acotarAjustes(ajustes: AjustesMovilVista): ResultadoAjustesVista {
             "min",
             avisos,
         ),
+        equipoDePruebas = ajustes.equipoDePruebas?.trim()?.takeIf { it.isNotEmpty() },
+        terminalHistorialLineas = acotarEntero(
+            ajustes.terminalHistorialLineas,
+            0,
+            TERMINAL_HISTORIAL_LINEAS_MAX,
+            "terminal_historial_lineas",
+            "líneas",
+            avisos,
+        ),
+        terminalHistorialMib = acotarEntero(
+            ajustes.terminalHistorialMib,
+            TERMINAL_HISTORIAL_MIB_MIN,
+            TERMINAL_HISTORIAL_MIB_MAX,
+            "terminal_historial_mib",
+            "MiB",
+            avisos,
+        ),
+        avisosActivados = ajustes.avisosActivados,
+        avisosHostsApagados = ajustes.avisosHostsApagados
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct(),
     )
     return ResultadoAjustesVista(normalizados, avisos)
 }

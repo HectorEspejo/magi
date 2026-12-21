@@ -138,6 +138,9 @@ impl SudoEnMemoria {
 /// La contraseña de sudo vigente de un host, sin renovarla (para el listado y
 /// como interfaz interna de otras pistas, informe §5.1).
 pub fn sudo_en_memoria(estado: &EstadoNucleo, host_uuid: &str) -> Option<Zeroizing<String>> {
+    if crate::marcas::bloqueo_lectura(estado, host_uuid).is_some() {
+        return None;
+    }
     let minutos = crate::ajustes::actuales(estado).sudo_memoria_min;
     estado
         .sudo_en_memoria
@@ -152,6 +155,9 @@ pub(crate) fn password_para(
     host_uuid: &str,
     renovar: bool,
 ) -> Option<Zeroizing<String>> {
+    if crate::marcas::bloqueo_lectura(estado, host_uuid).is_some() {
+        return None;
+    }
     let minutos = crate::ajustes::actuales(estado).sudo_memoria_min;
     let mut memoria = estado.sudo_en_memoria.lock().ok()?;
     if renovar {
@@ -746,7 +752,8 @@ async fn ejecutar_listado(
     }
     let hora = Some(chrono::Utc::now().timestamp());
     let sudo = sudo_en_memoria(estado, host_uuid).is_some();
-    let vista = listado_a_vista(&listado, sudo, hora);
+    let marcas = crate::marcas::marcas_de_host(estado, host_uuid).unwrap_or_default();
+    let vista = listado_a_vista_con_marcas(&listado, sudo, hora, marcas);
     cachear_listado(estado, host_uuid, vista.clone());
     Ok(vista)
 }
@@ -878,6 +885,23 @@ pub fn preparar_accion(
     let host = host_ssh(estado, host_uuid)?;
     let objetivo = objetivo_a_nucleo(objetivo_vista);
     let accion = accion_a_nucleo(accion_vista);
+    if let Some(motivo) = crate::marcas::bloqueo_lectura(estado, host_uuid) {
+        // Con una marca de otro equipo, la contraseña de sudo no sale: una
+        // acción que la necesita se dice y no se ejecuta.
+        let necesita_sudo = listado_cacheado(estado, host_uuid)
+            .is_some_and(|listado| listado.privilegio == PrivilegioMovil::SudoConClave);
+        if necesita_sudo {
+            return Ok(InfoAccionMovil {
+                permitida: false,
+                motivo: Some(motivo),
+                delibera: false,
+                pide_sudo: false,
+                comprobacion: None,
+                critica: false,
+                hosts_criticos: Vec::new(),
+            });
+        }
+    }
     if nucleo_orden::validar_objetivo(&objetivo).is_err() || !accion_valida(objetivo.tipo, accion) {
         return Ok(InfoAccionMovil {
             permitida: false,
@@ -1093,6 +1117,11 @@ pub async fn accion(
     // acción por objetivo. No se confía en lo que decidió la app.
     let info = preparar_accion(estado, host_uuid, objetivo_vista, accion_vista)?;
     if !info.permitida {
+        // Si la acción la paró una marca de otro equipo, se anota
+        // `marca_sudo_respetada` y se dice con su texto.
+        if let Some(motivo) = crate::marcas::bloqueo_sudo(estado, host_uuid) {
+            return Err(ErrorNucleo::EstadoInvalido { detalle: motivo });
+        }
         return Err(ErrorNucleo::EstadoInvalido {
             detalle: info
                 .motivo
@@ -1101,6 +1130,14 @@ pub async fn accion(
     }
     if info.pide_sudo {
         return Err(ErrorNucleo::SinPermiso);
+    }
+    if let Some(motivo) = crate::marcas::bloqueo_sudo(estado, host_uuid) {
+        if info.motivo.as_deref() == Some(motivo.as_str())
+            || listado_cacheado(estado, host_uuid)
+                .is_some_and(|listado| listado.privilegio == PrivilegioMovil::SudoConClave)
+        {
+            return Err(ErrorNucleo::EstadoInvalido { detalle: motivo });
+        }
     }
     let exige = nucleo_acciones::exige_deliberacion(&objetivo, accion);
     if exige && deliberacion_id.is_none() {
@@ -1558,6 +1595,9 @@ pub async fn sudo_comprobar(
     contrasena: Vec<u8>,
 ) -> Result<ResultadoSudo, ErrorNucleo> {
     host_ssh(estado, host_uuid)?;
+    if let Some(motivo) = crate::marcas::bloqueo_sudo(estado, host_uuid) {
+        return Err(ErrorNucleo::EstadoInvalido { detalle: motivo });
+    }
     let contrasena = Zeroizing::new(contrasena);
     let texto = std::str::from_utf8(&contrasena).map_err(|_| ErrorNucleo::EstadoInvalido {
         detalle: "la contraseña de sudo no es texto UTF-8".to_string(),
@@ -1831,10 +1871,20 @@ fn props_a_vista(props: &BTreeMap<String, String>) -> Vec<PropiedadMovil> {
 
 /// El listado del núcleo al contrato de la app, con las acciones ya calculadas,
 /// la contraseña de sudo en memoria y la hora de la lectura.
+#[cfg(test)]
 fn listado_a_vista(
     listado: &Listado,
     sudo_en_memoria: bool,
     hora: Option<i64>,
+) -> ListadoServicios {
+    listado_a_vista_con_marcas(listado, sudo_en_memoria, hora, Vec::new())
+}
+
+fn listado_a_vista_con_marcas(
+    listado: &Listado,
+    sudo_en_memoria: bool,
+    hora: Option<i64>,
+    marcas_sudo: Vec<crate::api::MarcaSudoMovil>,
 ) -> ListadoServicios {
     let reloj = listado.reloj;
     // Orden de la F13 (§7.1): fallidas primero, luego las vigiladas (★) y
@@ -1969,6 +2019,7 @@ fn listado_a_vista(
         incompleto: listado.incompleto,
         sudo_en_memoria,
         hora,
+        marcas_sudo,
     }
 }
 

@@ -25,7 +25,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::Result;
 use rusqlite::Connection;
 
-use crate::almacen::{conflictos, equipos as equipos_bd, versiones};
+use crate::almacen::{conflictos, equipos as equipos_bd, marcas_sudo, versiones};
 use crate::modelo::ResultadoRegistro;
 use crate::registro;
 use crate::rutas::Rutas;
@@ -39,8 +39,9 @@ use super::formato::Documento;
 use super::fusion::{self, ConflictoFusion, PlanFusion};
 use super::huellas;
 use super::{
-    anterior_permitida, aplicar_equipos_quitados, aviso_danado, aviso_rechazado,
-    interpretar_fichero, plan_cambia, FalloLectura, FicheroLeido, ResumenImportacion,
+    anterior_permitida, aplicar_equipos_quitados, aplicar_marcas_leidas, aviso_danado,
+    aviso_rechazado, interpretar_fichero, marcas_de_documento, plan_cambia, FalloLectura,
+    FicheroLeido, ResumenImportacion,
 };
 
 /// Estado final de una pasada en modo lector, en los términos de la pantalla
@@ -331,9 +332,14 @@ pub fn pasada_lector(
                 fila.get(0)
             })
             .unwrap_or(0);
+        let marcas_sudo: Vec<(String, Vec<marcas_sudo::MarcaEntrante>)> = leidos
+            .iter()
+            .map(|leido| (leido.uuid.clone(), marcas_de_documento(&leido.documento)))
+            .collect();
         let opciones = OpcionesAplicacion {
             borrados_aplazados: aplazados,
             tipos_conflicto: Some(tipos_de_conflicto_que_se_guardan()),
+            marcas_sudo,
         };
         let aplicado = aplicacion::aplicar(conexion, &plan, &opciones, &rutas.hogar)?;
         resumen.creados = aplicado.creados;
@@ -371,6 +377,12 @@ pub fn pasada_lector(
             ),
             ResultadoRegistro::Ok,
         )?;
+    }
+
+    // Marcas de sudo (Fase 25): si no hubo cambios de inventario, se rehacen
+    // igualmente; si los hubo, ya fueron dentro de `aplicar`.
+    if !cambia && !leidos.is_empty() {
+        aplicar_marcas_leidas(conexion, &leidos)?;
     }
 
     // 6. Huellas: añadir solo si no hay ninguna de ese tipo; conflicto si hay

@@ -3713,6 +3713,8 @@ pub struct App {
     // ------------------------------------------------ servicios (Fase 13)
     /// Estado de la vista Servicios: listados, selecciones, logs y sudo.
     pub servicios: servicios::EstadoServicios,
+    /// Marcas de sudo de otros equipos (Fase 25, v14).
+    pub marcas_sudo: Vec<protocolo::InfoMarcaSudo>,
     /// Peticiones de servicios en vuelo, por peticion_id (desde 2^45).
     pub peticiones_servicio: HashMap<u64, servicios::PeticionServicio>,
     siguiente_peticion_servicios: u64,
@@ -3956,6 +3958,7 @@ impl App {
             enlace_visible: None,
             contrasenas_escritorio_pendientes: HashMap::new(),
             servicios: servicios::EstadoServicios::default(),
+            marcas_sudo: Vec::new(),
             peticiones_servicio: HashMap::new(),
             siguiente_peticion_servicios: protocolo::RANGO_SERVICIOS,
             paneles: paneles::Paneles::nueva(),
@@ -5916,6 +5919,12 @@ impl App {
             // PARA AGENTES que lo pidió, `LibreAceptada` y `SudoLibreOlvidado`
             // a la barra, y `LibreAgentes` queda en `agentes.libres` (MODOS en
             // rojo, la barra y el panel de la pestaña la leen de ahí).
+            protocolo::MensajeServidor::MarcasSudo { lista } => {
+                for marca in &lista {
+                    self.servicios.olvidar_sudo(marca.host_id);
+                }
+                self.marcas_sudo = lista;
+            }
             protocolo::MensajeServidor::PeticionesAgente { .. }
             | protocolo::MensajeServidor::ActividadAgentes { .. }
             | protocolo::MensajeServidor::AgentesConectados { .. }
@@ -11549,6 +11558,8 @@ impl App {
         let opciones = crate::sincronizacion::OpcionesPasada {
             politica_borrados: crate::sincronizacion::PoliticaBorrados::Preguntar,
             trabajo_vivo: &|tipo, uuid| self.hay_trabajo_vivo(tipo, uuid),
+            marcas_sudo: &[],
+            conservar_marcas_propias: true,
         };
         let _ = crate::sincronizacion::pasada(
             self.almacen.conexion(),
@@ -11641,6 +11652,8 @@ impl App {
             let opciones = crate::sincronizacion::OpcionesPasada {
                 politica_borrados: politica,
                 trabajo_vivo: &|tipo, uuid| self.hay_trabajo_vivo(tipo, uuid),
+                marcas_sudo: &[],
+                conservar_marcas_propias: true,
             };
             crate::sincronizacion::pasada(
                 self.almacen.conexion(),

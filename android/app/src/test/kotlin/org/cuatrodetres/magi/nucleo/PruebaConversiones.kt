@@ -46,6 +46,7 @@ class PruebaConversiones {
             sesionesAbiertas = 2U,
             ultimoError = null,
             ultimaConexionEn = 1_700_000_000L,
+            marcasSudo = emptyList(),
         ).aVista()
         assertEquals(22, host.puerto)
         assertEquals(2, host.sesionesAbiertas)
@@ -89,6 +90,7 @@ class PruebaConversiones {
             flota = null,
             verificaciones = null,
             snippetAlConectar = null,
+            marcasSudo = emptyList(),
         ).aVista()
         assertEquals(2222, ficha.puerto)
         assertEquals(30, ficha.keepaliveSegundos)
@@ -132,6 +134,10 @@ class PruebaConversiones {
             estado = EstadoSesion.ABRIENDO,
             detalle = "conectando",
             abiertaEn = null,
+            tituloRemoto = null,
+            tituloPersonalizado = null,
+            orden = 0U,
+            intentoReconexion = 0U,
         ).aVista()
         assertEquals(3L, sesion.id)
         assertEquals(EstadoSesionVista.ABRIENDO, sesion.estado)
@@ -199,6 +205,7 @@ class PruebaConversiones {
             bytesSubida = 14_000UL,
             bytesBajada = 1_200_000UL,
             puertoEfectivo = 41_873U,
+            temporal = false,
         ).aVista()
         assertEquals(TipoTunelVista.LOCAL, activo.tipo)
         assertEquals(EstadoTunelVista.ACTIVO, activo.estado)
@@ -364,6 +371,10 @@ class PruebaConversiones {
             estado = EstadoSesion.ABIERTA,
             detalle = null,
             abiertaEn = 1_700_000_000L,
+            tituloRemoto = null,
+            tituloPersonalizado = null,
+            orden = 0U,
+            intentoReconexion = 0U,
         ).aVista()
         assertNull(sesion.detalle)
         assertEquals(EstadoSesionVista.ABIERTA, sesion.estado)

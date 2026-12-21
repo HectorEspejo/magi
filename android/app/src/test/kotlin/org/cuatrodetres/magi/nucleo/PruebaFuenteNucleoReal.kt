@@ -39,6 +39,8 @@ class PruebaFuenteNucleoReal {
     // -----------------------------------------------------------------------
 
     private class NucleoFalso : NucleoInterface {
+        var portapapelesPermitidoHost: String? = null
+        var equipoPruebasFijado: String? = null
         var falloAlAbrir: Throwable? = null
         var falloAlPlegar: Throwable? = null
         var versionLlamada: Int = 0
@@ -61,6 +63,7 @@ class PruebaFuenteNucleoReal {
                 sesionesAbiertas = 0U,
                 ultimoError = null,
                 ultimaConexionEn = null,
+                marcasSudo = emptyList(),
             ),
         )
 
@@ -263,6 +266,54 @@ class PruebaFuenteNucleoReal {
 
         override fun registroDetalle(id: ULong): DetalleRegistro = noUsado()
 
+        // Fase 25: métodos nuevos del contrato UniFFI.
+        override fun marcasSudo(): List<MarcaSudoMovil> = emptyList()
+
+        override fun equipoDePruebas(): String? = null
+
+        override fun fijarEquipoDePruebas(host: String?) {
+            equipoPruebasFijado = host
+        }
+
+        override fun necesitaAvisoPegado(sesion: ULong, texto: String): Boolean = false
+
+        override fun foco(sesion: ULong, si: Boolean) = Unit
+
+        override fun ratonActivo(sesion: ULong): Boolean = false
+
+        override fun raton(sesion: ULong, evento: EventoRaton) = Unit
+
+        override fun renombrarSesion(sesion: ULong, nombre: String?) = Unit
+
+        override fun moverSesion(sesion: ULong, posicion: UInt) = Unit
+
+        override fun historialAbrir(sesion: ULong): HistorialVista = noUsado()
+
+        override fun historialBuscar(
+            texto: String,
+            regex: Boolean,
+            sentido: Boolean,
+        ): BusquedaHistorial = noUsado()
+
+        override fun historialSeleccionar(desde: SeleccionHistorial, hasta: SeleccionHistorial) =
+            Unit
+
+        override fun historialCopiar(): CopiaHistorial = noUsado()
+
+        override fun historialGuardar(destino: ULong): ULong = 0UL
+
+        override fun enlacesVisibles(sesion: ULong): List<EnlaceMovil> = emptyList()
+
+        override fun permitirPortapapeles(host: String) {
+            portapapelesPermitidoHost = host
+        }
+
+        override fun portapapelesPermitido(host: String): Boolean = false
+
+        override fun reanudarReconexiones() = Unit
+
+        override suspend fun abrirTunelTemporal(sesion: ULong, puerto: UInt): UInt = noUsado()
+
         private fun <T> noUsado(): T = throw ErrorNucleo.General("no usado en las pruebas")
     }
 
@@ -315,6 +366,10 @@ class PruebaFuenteNucleoReal {
             estado = estado,
             detalle = null,
             abiertaEn = null,
+            tituloRemoto = null,
+            tituloPersonalizado = null,
+            orden = 0U,
+            intentoReconexion = 0U,
         )
 
     private fun peticionContrasena(id: Long): PeticionDialogo = PeticionDialogo.Contrasena(
@@ -356,6 +411,7 @@ class PruebaFuenteNucleoReal {
         bytesSubida = 0UL,
         bytesBajada = 0UL,
         puertoEfectivo = null,
+        temporal = false,
     )
 
     // -----------------------------------------------------------------------
@@ -680,4 +736,16 @@ class PruebaFuenteNucleoReal {
         val error = runCatching { fuente.plegarGrupo("g1", true) }.exceptionOrNull()
         assertTrue("la cancelación debe propagarse", error is CancellationException)
     }
+    @Test
+    fun portapapelesPorHostYEquipoDePruebasLleganAlNucleo() = runBlocking {
+        val nucleo = NucleoFalso()
+        val fuente = fuente(nucleo)
+        fuente.iniciar()
+        assertEquals(ResultadoAccion.Ok, fuente.permitirPortapapeles("h1"))
+        assertEquals("h1", nucleo.portapapelesPermitidoHost)
+        assertNull(fuente.equipoDePruebas())
+        assertEquals(ResultadoAccion.Ok, fuente.fijarEquipoDePruebas("h1"))
+        assertEquals("h1", nucleo.equipoPruebasFijado)
+    }
+
 }

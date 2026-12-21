@@ -44,7 +44,7 @@ const LIMITE_SEG: u64 = 2;
 const MOTIVO_MIN: usize = 10;
 /// Lo máximo que se guarda del dato de una celda (viene del remoto: se sanea y
 /// se acota antes de enseñarlo o guardarlo).
-const LARGO_DETALLE: usize = 120;
+const LARGO_DETALLE: usize = 4096;
 /// Plazo del listado SFTP de BALTHASAR-2: el de la comprobación entera.
 const PLAZO_SFTP: Duration = Duration::from_secs(LIMITE_SEG);
 /// Deliberaciones resueltas que se conservan en memoria sin usar. Una
@@ -142,11 +142,79 @@ impl Proveedores for ProveedoresMovil {
     fn tests(
         &self,
         _host_id: i64,
-        _comando: String,
+        comando: String,
     ) -> Futuro<Result<(bool, String), NoDisponible>> {
-        // En el móvil no hay comando local que valga: la comprobación rechaza
-        // con su motivo y nunca se omite (T116, D270).
-        Box::pin(async { Err(NoDisponible::nuevo("solo en el escritorio")) })
+        // CASPER-3 en el móvil (Fase 25): ejecuta el `tests_comando` del host
+        // de destino por SSH en el equipo de pruebas elegido en Ajustes. Sin
+        // equipo de pruebas sigue diciendo «solo en el escritorio».
+        let estado = self.estado.clone();
+        Box::pin(async move {
+            let equipo = match crate::ajustes::actuales(&estado).equipo_de_pruebas {
+                Some(equipo) => equipo,
+                None => {
+                    return Err(NoDisponible::nuevo(
+                        "solo en el escritorio (elige un equipo de pruebas en Ajustes)",
+                    ))
+                }
+            };
+            let nombre = con_almacen_async(&estado, {
+                let equipo = equipo.clone();
+                move |almacen| {
+                    movil_bd::host_por_uuid(almacen.conexion(), &equipo)
+                        .ok()
+                        .flatten()
+                        .map(|host| (host.nombre, host.tipo.es_ssh()))
+                }
+            })
+            .await
+            .ok()
+            .flatten();
+            let Some((nombre_equipo, es_ssh)) = nombre else {
+                return Ok((false, "equipo de pruebas inalcanzable".to_string()));
+            };
+            if !es_ssh {
+                return Ok((false, "equipo de pruebas inalcanzable".to_string()));
+            }
+            let uso = match crate::conexiones::conexion_automatica(&estado, &equipo).await {
+                Ok(uso) => uso,
+                Err(_) => return Ok((false, "equipo de pruebas inalcanzable".to_string())),
+            };
+            let linea = magi_nucleo::deliberacion::tests::linea_endurecida(&comando);
+            let plazo = Duration::from_secs(LIMITE_SEG);
+            let salida = crate::conexiones::ejecutar_remoto(&uso, &linea, None, plazo, 4096).await;
+            drop(uso);
+            match salida {
+                Ok(salida) => {
+                    if salida.codigo == Some(0) {
+                        Ok((true, format!("en {nombre_equipo}: verde")))
+                    } else {
+                        let mut texto = String::new();
+                        texto.push_str(&String::from_utf8_lossy(&salida.stderr));
+                        if texto.trim().is_empty() {
+                            texto.push_str(&String::from_utf8_lossy(&salida.stdout));
+                        }
+                        let recortado = magi_nucleo::snippets::salida::sanear_linea(&texto, 4096);
+                        let detalle = if recortado.is_empty() {
+                            match salida.codigo {
+                                Some(codigo) => format!("código {codigo}"),
+                                None => "sin código de salida".to_string(),
+                            }
+                        } else {
+                            recortado
+                        };
+                        Ok((false, format!("en {nombre_equipo}: {detalle}")))
+                    }
+                }
+                Err(error) => {
+                    let mensaje = error.to_string();
+                    if mensaje.contains("plazo") || mensaje.contains("agotó") {
+                        Ok((false, "plazo vencido".to_string()))
+                    } else {
+                        Ok((false, "equipo de pruebas inalcanzable".to_string()))
+                    }
+                }
+            }
+        })
     }
 }
 

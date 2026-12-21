@@ -1,6 +1,7 @@
 package org.cuatrodetres.magi.ui.ajustes
 
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -10,10 +11,15 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.res.stringResource
 import org.cuatrodetres.magi.R
 import org.cuatrodetres.magi.ui.componentes.CabeceraVolver
+import org.cuatrodetres.magi.ui.componentes.BotonCabina
+import org.cuatrodetres.magi.ui.componentes.EncabezadoSeccion
 import org.cuatrodetres.magi.ui.modelos.AjustesMovilVista
+import org.cuatrodetres.magi.ui.modelos.HostVista
+import org.cuatrodetres.magi.ui.modelos.TipoHostVista
 import org.cuatrodetres.magi.ui.modelos.BACKUP_HORAS_MAX
 import org.cuatrodetres.magi.ui.modelos.BACKUP_HORAS_MIN
 import org.cuatrodetres.magi.ui.modelos.SALUD_MAX_MIN_MAX
@@ -30,10 +36,12 @@ import org.cuatrodetres.magi.ui.modelos.SALUD_MAX_MIN_MIN
 fun PantallaAjustesDeliberacion(
     ajustes: AjustesMovilVista,
     avisos: List<String>,
+    hosts: List<HostVista> = emptyList(),
     alGuardar: (AjustesMovilVista) -> Unit,
     alVolver: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    var equipoElegido by remember(ajustes) { mutableStateOf(ajustes.equipoDePruebas) }
     var backupTexto by remember(ajustes) {
         mutableStateOf(ajustes.deliberacionBackupHoras.toString())
     }
@@ -45,7 +53,8 @@ fun PantallaAjustesDeliberacion(
     val errorBackup = errorDeEntero(backup, BACKUP_HORAS_MIN, BACKUP_HORAS_MAX)
     val errorSalud = errorDeEntero(salud, SALUD_MAX_MIN_MIN, SALUD_MAX_MIN_MAX)
     val hayCambios = backup != ajustes.deliberacionBackupHoras ||
-        salud != ajustes.deliberacionSaludMaxMin
+        salud != ajustes.deliberacionSaludMaxMin ||
+        equipoElegido != ajustes.equipoDePruebas
     Column(modifier = modifier.fillMaxSize()) {
         CabeceraVolver(
             titulo = stringResource(R.string.ajustes_deliberacion),
@@ -76,6 +85,23 @@ fun PantallaAjustesDeliberacion(
                 },
             )
             TextoAyuda(stringResource(R.string.ajustes_deliberacion_nota))
+            EncabezadoSeccion(stringResource(R.string.ajustes_equipo_pruebas))
+            TextoAyuda(stringResource(R.string.ajustes_equipo_pruebas_ayuda))
+            BotonCabina(
+                texto = stringResource(R.string.ajustes_equipo_pruebas_ninguno),
+                alPulsar = { equipoElegido = null },
+                primario = equipoElegido == null,
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 2.dp),
+            )
+            hosts.filter { it.tipo == TipoHostVista.SSH }.forEach { host ->
+                BotonCabina(
+                    texto = host.nombre,
+                    alPulsar = { equipoElegido = host.uuid },
+                    primario = equipoElegido == host.uuid,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 2.dp),
+                )
+            }
+            TextoAyuda(stringResource(R.string.ajustes_deliberacion_equipo_nota))
             PieGuardarAjustes(
                 ayuda = stringResource(R.string.ajustes_deliberacion_nota_guardar),
                 hayCambios = hayCambios && errorBackup == null && errorSalud == null,
@@ -86,6 +112,7 @@ fun PantallaAjustesDeliberacion(
                         ajustes.copy(
                             deliberacionBackupHoras = backupValido,
                             deliberacionSaludMaxMin = saludValida,
+                            equipoDePruebas = equipoElegido,
                         ),
                     )
                 },

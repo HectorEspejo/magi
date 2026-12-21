@@ -160,7 +160,8 @@ private fun manejarTeclaFisica(
             else -> Unit
         }
     }
-    val especial = teclaEspecial(evento.key)
+    val especial = if (evento.key == Key.Enter && mayus) TeclaVista.IntroMayus
+        else teclaEspecial(evento.key)
     if (especial != null) {
         alTecla(especial, ModificadoresVista(ctrl = ctrl, alt = alt, mayus = mayus))
         return true

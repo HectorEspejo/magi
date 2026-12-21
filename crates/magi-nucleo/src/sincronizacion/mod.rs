@@ -27,7 +27,7 @@ use anyhow::Result;
 use rusqlite::Connection;
 use serde::Serialize;
 
-use crate::almacen::{conflictos, equipos as equipos_bd, versiones};
+use crate::almacen::{conflictos, equipos as equipos_bd, marcas_sudo, versiones};
 use crate::configuracion::SeccionSincronizacion;
 use crate::modelo::ResultadoRegistro;
 use crate::registro;
@@ -60,6 +60,8 @@ pub struct OpcionesPasada<'a> {
     pub al_aplicar: Option<&'a dyn Fn(&Connection)>,
     /// Copia previa de magi.db (solo el escritorio; el móvil no la hace).
     pub copia_previa: Option<GanchoCopia<'a>>,
+    /// Marcas de sudo del propio equipo que van en su fichero (Fase 25).
+    pub marcas_sudo: &'a [formato::MarcaSudoDocumento],
 }
 
 impl<'a> OpcionesPasada<'a> {
@@ -72,6 +74,7 @@ impl<'a> OpcionesPasada<'a> {
             trabajo_vivo: &ninguno,
             al_aplicar: None,
             copia_previa: None,
+            marcas_sudo: &[],
         }
     }
 }
@@ -215,11 +218,13 @@ pub(crate) fn aplicar_equipos_quitados(
         match equipos_bd::por_uuid(conexion, uuid)? {
             Some(equipo) if equipo.estado != equipos_bd::ESTADO_QUITADO => {
                 equipos_bd::marcar_quitado(conexion, equipo.id, fecha)?;
+                marcas_sudo::borrar_de_equipo(conexion, equipo.id)?;
             }
             Some(_) => {}
             None => {
                 let id = equipos_bd::crear(conexion, uuid, "desconocido", "linux")?;
                 equipos_bd::marcar_quitado(conexion, id, fecha)?;
+                marcas_sudo::borrar_de_equipo(conexion, id)?;
             }
         }
     }
@@ -384,6 +389,17 @@ pub(crate) fn interpretar_fichero(
 
 /// Construye el documento propio (instantánea completa de este equipo).
 pub fn documento_propio(conexion: &Connection, rutas: &Rutas, app: &str) -> Result<Documento> {
+    documento_propio_con_marcas(conexion, rutas, app, &[])
+}
+
+/// Como [`documento_propio`], con las marcas de sudo que publica este equipo
+/// (Fase 25). Si hay alguna, el fichero sale con `formato` 5.
+pub fn documento_propio_con_marcas(
+    conexion: &Connection,
+    rutas: &Rutas,
+    app: &str,
+    marcas_sudo: &[formato::MarcaSudoDocumento],
+) -> Result<Documento> {
     let este = equipos_bd::este(conexion)?;
     let candidatos = elementos::estado_local(conexion, &rutas.hogar)?;
     let mut elementos = Vec::new();
@@ -424,7 +440,7 @@ pub fn documento_propio(conexion: &Connection, rutas: &Rutas, app: &str) -> Resu
     // El formato se decide con el inventario de este equipo, no con una
     // constante (D220): solo sube a 2 cuando hay algún escritorio.
     Ok(Documento {
-        formato: elementos::formato_a_escribir(conexion)?,
+        formato: elementos::formato_a_escribir_con_marcas(conexion, !marcas_sudo.is_empty())?,
         app: app.to_string(),
         equipo: EquipoDocumento {
             uuid: este.uuid,
@@ -437,6 +453,7 @@ pub fn documento_propio(conexion: &Connection, rutas: &Rutas, app: &str) -> Resu
         lapidas: lapidas_doc,
         huellas,
         equipos_quitados,
+        marca_sudo: marcas_sudo.to_vec(),
     })
 }
 
@@ -451,6 +468,7 @@ pub fn hash_canonico(documento: &Documento) -> Result<String> {
         lapidas: &'a [LapidaDocumento],
         huellas: &'a [formato::HuellaDocumento],
         equipos_quitados: &'a [formato::EquipoQuitadoDocumento],
+        marca_sudo: &'a [formato::MarcaSudoDocumento],
     }
     let canonico = Canonico {
         formato: documento.formato,
@@ -459,6 +477,7 @@ pub fn hash_canonico(documento: &Documento) -> Result<String> {
         lapidas: &documento.lapidas,
         huellas: &documento.huellas,
         equipos_quitados: &documento.equipos_quitados,
+        marca_sudo: &documento.marca_sudo,
     };
     let json = serde_json::to_string(&canonico)?;
     Ok(cifrado::sha256_hex(json.as_bytes()))
@@ -647,6 +666,39 @@ pub fn pasada_con_ajuste(
         resultado,
         permisos_ignorados,
     })
+}
+
+/// Convierte las marcas del fichero de un equipo a las entrantes del almacén.
+pub(crate) fn marcas_de_documento(documento: &Documento) -> Vec<marcas_sudo::MarcaEntrante> {
+    documento
+        .marca_sudo
+        .iter()
+        .map(|marca| marcas_sudo::MarcaEntrante {
+            host_uuid: marca.host.clone(),
+            tipo: marca.tipo.clone(),
+            motivo: marca.motivo.clone(),
+            desde: marca.desde,
+            ptrace: marca.ptrace,
+        })
+        .collect()
+}
+
+/// Rehace las marcas de los equipos leídos, en su propia transacción. Se usa
+/// cuando la pasada no aplica inventario (no hubo cambios) pero sí cambian las
+/// marcas. Si el inventario sí cambia, van en la transacción de `aplicar`.
+pub(crate) fn aplicar_marcas_leidas(conexion: &Connection, leidos: &[FicheroLeido]) -> Result<()> {
+    let transaccion = crate::almacen::transaccion(conexion)?;
+    for leido in leidos {
+        if let Some(equipo) = equipos_bd::por_uuid(&transaccion, &leido.uuid)? {
+            marcas_sudo::reemplazar_de_equipo(
+                &transaccion,
+                equipo.id,
+                &marcas_de_documento(&leido.documento),
+            )?;
+        }
+    }
+    transaccion.commit()?;
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)] // el cuerpo de las pasadas; ver `pasada_con_ajuste`
@@ -934,8 +986,13 @@ fn pasada_interna(
                 fila.get(0)
             })
             .unwrap_or(0);
+        let marcas_sudo_leidas: Vec<(String, Vec<marcas_sudo::MarcaEntrante>)> = leidos
+            .iter()
+            .map(|leido| (leido.uuid.clone(), marcas_de_documento(&leido.documento)))
+            .collect();
         let opciones_aplicar = aplicacion::OpcionesAplicacion {
             borrados_aplazados: aplazados,
+            marcas_sudo: marcas_sudo_leidas,
             ..aplicacion::OpcionesAplicacion::default()
         };
         resumen = {
@@ -1003,6 +1060,12 @@ fn pasada_interna(
         if let Some(al_aplicar) = opciones.al_aplicar {
             al_aplicar(conexion);
         }
+    }
+
+    // Marcas de sudo (Fase 25): si no hubo cambios de inventario, se rehacen
+    // igualmente en su transacción. Si los hubo, ya fueron dentro de `aplicar`.
+    if !cambia && !leidos.is_empty() {
+        aplicar_marcas_leidas(conexion, &leidos)?;
     }
 
     // 7. Huellas: añadir solo si no hay ninguna; conflicto si hay otra.
@@ -1075,7 +1138,7 @@ fn pasada_interna(
     }
 
     // 9. Exportar el fichero propio si su contenido cambió (o no existe).
-    let documento = documento_propio(conexion, rutas, app)?;
+    let documento = documento_propio_con_marcas(conexion, rutas, app, opciones.marcas_sudo)?;
     let hash = hash_canonico(&documento)?;
     let ruta_propia = carpeta.join(carpeta::nombre_fichero(&este.uuid));
     let hash_anterior = equipos_bd::este(conexion)?.hash_ultimo_fichero;

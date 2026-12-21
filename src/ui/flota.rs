@@ -332,7 +332,12 @@ fn dibujar_lista(marco: &mut Frame, area: Rect, app: &App, disp: &mut Disposicio
             } else {
                 0
             };
-            host.nombre.chars().count() + if tuneles { 2 } else { 0 } + marca_fallos
+            let marca_sudo = if app.marcas_sudo.iter().any(|m| m.host_id == host.id) {
+                2
+            } else {
+                0
+            };
+            host.nombre.chars().count() + if tuneles { 2 } else { 0 } + marca_fallos + marca_sudo
         })
         .max()
         .unwrap_or(4)
@@ -371,7 +376,8 @@ fn dibujar_lista(marco: &mut Frame, area: Rect, app: &App, disp: &mut Disposicio
         } else {
             0
         };
-        let reserva = if tuneles { 2 } else { 0 } + marca_fallos;
+        let marca_sudo = app.marcas_sudo.iter().any(|m| m.host_id == host.id);
+        let reserva = if tuneles { 2 } else { 0 } + marca_fallos + if marca_sudo { 2 } else { 0 };
         let nombre = disposicion::recortar(
             &host.nombre,
             ancho_nombre.saturating_sub(reserva),
@@ -388,6 +394,12 @@ fn dibujar_lista(marco: &mut Frame, area: Rect, app: &App, disp: &mut Disposicio
         if fallos > 0 {
             spans.push(Span::styled(
                 format!(" {}{fallos}", crate::ui::tecla(tema, "⚠", "!")),
+                Style::default().fg(tema.paleta.acento),
+            ));
+        }
+        if marca_sudo {
+            spans.push(Span::styled(
+                format!(" {}", crate::ui::tecla(tema, "⚠", "!")),
                 Style::default().fg(tema.paleta.acento),
             ));
         }
@@ -467,6 +479,38 @@ fn dibujar_detalle(marco: &mut Frame, area: Rect, app: &App, bajo: bool) {
         format!("{}:{}", host.direccion, host.puerto),
         Style::default().fg(tema.paleta.inactivo),
     )));
+    for marca in app
+        .marcas_sudo
+        .iter()
+        .filter(|marca| marca.host_id == host.id)
+    {
+        let hora = chrono::DateTime::from_timestamp(marca.desde_epoca, 0)
+            .map(|fecha| {
+                fecha
+                    .with_timezone(&chrono::Local)
+                    .format("%H:%M")
+                    .to_string()
+            })
+            .unwrap_or_else(|| "--:--".to_string());
+        let que = if marca.tipo == "via_libre" {
+            "vía libre"
+        } else {
+            "sudo retenido"
+        };
+        let mut texto = format!("{que} · {} · desde {hora}", marca.equipo);
+        if marca.tipo == "via_libre" && !marca.motivo.is_empty() {
+            texto.push_str(&format!(" ({})", marca.motivo));
+        }
+        if marca.ptrace {
+            texto.push_str(" · ptrace abierto");
+        }
+        lineas.push(Line::from(Span::styled(
+            format!("{} {texto}", super::tecla(tema, "⚠", "!")),
+            Style::default()
+                .fg(tema.paleta.acento)
+                .add_modifier(Modifier::BOLD),
+        )));
+    }
     // Fase 12: un escritorio no se sondea; enseña su tipo, su camino y el
     // resultado de la última apertura.
     if host.tipo.es_escritorio() {

@@ -72,6 +72,14 @@ pub const SALUD_MAX_MIN_MAX: u64 = 1_440;
 /// Motores de contenedores que admite `servicios_contenedores`.
 pub const MOTORES_VALIDOS: [&str; 2] = ["docker", "podman"];
 
+/// Historial de terminal por defecto (10 000 líneas y 64 MiB, como el
+/// escritorio).
+pub const TERMINAL_HISTORIAL_LINEAS_POR_DEFECTO: u64 = 10_000;
+pub const TERMINAL_HISTORIAL_LINEAS_MAX: u64 = 100_000;
+pub const TERMINAL_HISTORIAL_MIB_POR_DEFECTO: u64 = 64;
+pub const TERMINAL_HISTORIAL_MIB_MIN: u64 = 8;
+pub const TERMINAL_HISTORIAL_MIB_MAX: u64 = 512;
+
 impl AjustesMovil {
     /// Los ajustes por defecto del móvil: los mismos del escritorio (informe
     /// §5.4). La app los pone en DataStore al instalarse.
@@ -90,6 +98,11 @@ impl AjustesMovil {
             sudo_memoria_min: SUDO_MEMORIA_MIN_POR_DEFECTO,
             deliberacion_backup_horas: BACKUP_HORAS_POR_DEFECTO,
             deliberacion_salud_max_min: SALUD_MAX_MIN_POR_DEFECTO,
+            equipo_de_pruebas: None,
+            terminal_historial_lineas: TERMINAL_HISTORIAL_LINEAS_POR_DEFECTO,
+            terminal_historial_mib: TERMINAL_HISTORIAL_MIB_POR_DEFECTO,
+            avisos_activados: true,
+            avisos_hosts_apagados: Vec::new(),
         }
     }
 
@@ -170,6 +183,28 @@ impl AjustesMovil {
                 "min",
                 &mut avisos,
             ),
+            equipo_de_pruebas: self
+                .equipo_de_pruebas
+                .map(|host| host.trim().to_string())
+                .filter(|host| !host.is_empty()),
+            terminal_historial_lineas: acotar(
+                self.terminal_historial_lineas,
+                0,
+                TERMINAL_HISTORIAL_LINEAS_MAX,
+                "terminal_historial_lineas",
+                "líneas",
+                &mut avisos,
+            ),
+            terminal_historial_mib: acotar(
+                self.terminal_historial_mib,
+                TERMINAL_HISTORIAL_MIB_MIN,
+                TERMINAL_HISTORIAL_MIB_MAX,
+                "terminal_historial_mib",
+                "MiB",
+                &mut avisos,
+            ),
+            avisos_activados: self.avisos_activados,
+            avisos_hosts_apagados: normalizar_hosts_apagados(self.avisos_hosts_apagados),
         };
         (normalizados, avisos)
     }
@@ -195,6 +230,16 @@ pub struct AjustesNucleo {
     pub deliberacion_backup_horas: u64,
     /// MELCHIOR-1: antigüedad máxima del último sondeo, en minutos.
     pub deliberacion_salud_max_min: u64,
+    /// Host SSH donde corre CASPER-3 (uuid); no viaja.
+    pub equipo_de_pruebas: Option<String>,
+    /// Líneas de historial por pestaña (0-100 000).
+    pub terminal_historial_lineas: u64,
+    /// MiB de historial por pestaña (8-512).
+    pub terminal_historial_mib: u64,
+    /// Avisos del remoto activados.
+    pub avisos_activados: bool,
+    /// Hosts (uuid) con los avisos apagados.
+    pub avisos_hosts_apagados: Vec<String>,
 }
 
 impl AjustesNucleo {
@@ -219,6 +264,11 @@ impl AjustesNucleo {
             sudo_memoria_min: ajustes.sudo_memoria_min,
             deliberacion_backup_horas: ajustes.deliberacion_backup_horas,
             deliberacion_salud_max_min: ajustes.deliberacion_salud_max_min,
+            equipo_de_pruebas: ajustes.equipo_de_pruebas.clone(),
+            terminal_historial_lineas: ajustes.terminal_historial_lineas,
+            terminal_historial_mib: ajustes.terminal_historial_mib,
+            avisos_activados: ajustes.avisos_activados,
+            avisos_hosts_apagados: ajustes.avisos_hosts_apagados.clone(),
         }
     }
 }
@@ -253,6 +303,33 @@ pub fn aplicar(estado: &EstadoNucleo, ajustes: AjustesMovil) -> Result<Vec<Strin
         *actuales = nuevos;
     }
     Ok(avisos)
+}
+
+/// Fija o quita el equipo de pruebas de CASPER-3 (Fase 25).
+pub fn fijar_equipo_de_pruebas(
+    estado: &EstadoNucleo,
+    host: Option<String>,
+) -> Result<(), ErrorNucleo> {
+    let limpio = host
+        .map(|host| host.trim().to_string())
+        .filter(|host| !host.is_empty());
+    let mut actuales = estado.ajustes.write().map_err(|_| ErrorNucleo::Ocupado {
+        detalle: "los ajustes del móvil no están disponibles".to_string(),
+    })?;
+    actuales.equipo_de_pruebas = limpio;
+    Ok(())
+}
+
+/// Deja los uuids de hosts con avisos apagados sin vacíos ni repetidos.
+fn normalizar_hosts_apagados(hosts: Vec<String>) -> Vec<String> {
+    let mut limpios = Vec::new();
+    for host in hosts {
+        let host = host.trim().to_string();
+        if !host.is_empty() && !limpios.contains(&host) {
+            limpios.push(host);
+        }
+    }
+    limpios
 }
 
 /// Un refresco admite `0` (apagado) o un rango con mínimo.
@@ -362,6 +439,11 @@ mod pruebas {
             sudo_memoria_min: 99,
             deliberacion_backup_horas: 0,
             deliberacion_salud_max_min: 0,
+            equipo_de_pruebas: None,
+            terminal_historial_lineas: 100_001,
+            terminal_historial_mib: 1,
+            avisos_activados: true,
+            avisos_hosts_apagados: vec![" ".to_string(), "h1".to_string(), "h1".to_string()],
         };
         let (normalizados, avisos) = ajustes.normalizado();
         assert_eq!(normalizados.flota_refresco_seg, 15);
@@ -373,7 +455,10 @@ mod pruebas {
         assert_eq!(normalizados.sudo_memoria_min, 15);
         assert_eq!(normalizados.deliberacion_backup_horas, 1);
         assert_eq!(normalizados.deliberacion_salud_max_min, 1);
-        assert_eq!(avisos.len(), 9, "un aviso por campo acotado: {avisos:?}");
+        assert_eq!(normalizados.terminal_historial_lineas, 100_000);
+        assert_eq!(normalizados.terminal_historial_mib, 8);
+        assert_eq!(normalizados.avisos_hosts_apagados, ["h1"]);
+        assert_eq!(avisos.len(), 11, "un aviso por campo acotado: {avisos:?}");
         assert!(avisos
             .iter()
             .any(|aviso| aviso.contains("flota_refresco_seg")));

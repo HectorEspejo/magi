@@ -52,6 +52,7 @@ fn migracion_desde_vacio_crea_todas_las_tablas() {
         "CLAVE_AGENTES",
         "MODOS_AGENTES",
         "MODO_DESTINOS",
+        "MARCAS_SUDO",
     ] {
         assert!(nombres.contains(&tabla.to_string()), "falta {tabla}");
     }
@@ -201,7 +202,7 @@ fn migracion_desde_la_uno_tres_recibe_los_ajustes_de_terminal() {
         .conexion()
         .query_row("PRAGMA user_version", [], |fila| fila.get(0))
         .unwrap();
-    assert_eq!(version, 13);
+    assert_eq!(version, 14);
     assert_eq!(version, magi::almacen::migraciones::VERSION_BD);
     comprobar_agentes_de_la_18b(&almacen);
     let leido = almacen.obtener_host(host).unwrap();
@@ -239,7 +240,7 @@ fn migracion_once_crea_la_tabla_de_fichas_y_la_columna_del_host() {
         .conexion()
         .query_row("PRAGMA user_version", [], |fila| fila.get(0))
         .unwrap();
-    assert_eq!(version, 13);
+    assert_eq!(version, 14);
     assert_eq!(version, magi::almacen::migraciones::VERSION_BD);
     comprobar_agentes_de_la_18b(&almacen);
     let columnas: Vec<String> = almacen
@@ -374,7 +375,7 @@ fn migraciones_doce_y_trece_dejan_las_tablas_de_agentes_de_la_fase_18b() {
         .conexion()
         .query_row("PRAGMA user_version", [], |fila| fila.get(0))
         .unwrap();
-    assert_eq!(version, 13);
+    assert_eq!(version, 14);
     assert_eq!(version, magi::almacen::migraciones::VERSION_BD);
 
     for tabla in ["AGENTES", "PERMISOS_AGENTE", "PERMISO_DESTINOS"] {
@@ -461,7 +462,7 @@ fn migraciones_doce_y_trece_dejan_las_tablas_de_agentes_de_la_fase_18b() {
         .conexion()
         .query_row("PRAGMA user_version", [], |fila| fila.get(0))
         .unwrap();
-    assert_eq!(version, 13);
+    assert_eq!(version, 14);
 }
 
 /// Una base en 12 sin las tablas de agentes de la Fase 18 (tocada a mano o a
@@ -539,7 +540,7 @@ fn una_base_en_la_doce_con_fichas_y_permisos_lo_anota_en_el_filtro_de_agentes() 
         .conexion()
         .query_row("PRAGMA user_version", [], |fila| fila.get(0))
         .unwrap();
-    assert_eq!(version, 13);
+    assert_eq!(version, 14);
     for tabla in ["AGENTES", "PERMISOS_AGENTE", "PERMISO_DESTINOS"] {
         assert!(columnas_de(&almacen, tabla).is_empty(), "{tabla}");
     }
@@ -2134,9 +2135,9 @@ fn una_base_de_datos_de_version_futura_no_se_abre_ni_se_toca() {
 }
 
 /// La base que escribiría la versión siguiente a la que conoce el binario (la
-/// 14, tras la 13 de la clave y los modos de agentes) no se abre ni se toca.
+/// 15, tras la 14 de las marcas de sudo) no se abre ni se toca.
 #[test]
-fn una_base_de_datos_en_la_version_catorce_no_se_abre_ni_se_toca() {
+fn una_base_de_datos_en_la_version_quince_no_se_abre_ni_se_toca() {
     let directorio = tempfile::tempdir().unwrap();
     let ruta = directorio.path().join("magi.db");
     {
@@ -2145,14 +2146,14 @@ fn una_base_de_datos_en_la_version_catorce_no_se_abre_ni_se_toca() {
             .execute_batch(
                 "CREATE TABLE MARCA (valor TEXT); \
                  INSERT INTO MARCA VALUES ('intacta'); \
-                 PRAGMA user_version = 14;",
+                 PRAGMA user_version = 15;",
             )
             .unwrap();
     }
-    assert_eq!(magi::almacen::migraciones::VERSION_BD + 1, 14);
+    assert_eq!(magi::almacen::migraciones::VERSION_BD + 1, 15);
     let antes = std::fs::read(&ruta).unwrap();
     let error = match magi::almacen::abrir(&ruta) {
-        Ok(_) => panic!("la versión 14 no se abre"),
+        Ok(_) => panic!("la versión 15 no se abre"),
         Err(error) => error,
     };
     let mensaje = format!("{error:#}");
@@ -2170,7 +2171,7 @@ fn una_base_de_datos_en_la_version_catorce_no_se_abre_ni_se_toca() {
     let version: i64 = conexion
         .query_row("PRAGMA user_version", [], |fila| fila.get(0))
         .unwrap();
-    assert_eq!(version, 14);
+    assert_eq!(version, 15);
 }
 
 /// Una magi.db de una versión futura con un WAL pendiente de recuperar tampoco
@@ -3198,4 +3199,81 @@ fn los_sondeos_guardan_los_fallos_del_sondeo_ampliado() {
     almacen.guardar_sondeo(&caido).unwrap();
     let leido = almacen.ultimo_sondeo(host).unwrap().expect("hay sondeo");
     assert!(leido.fallos.is_none());
+}
+
+/// La migración 14 estrena MARCAS_SUDO (Fase 25): única por equipo, host y
+/// tipo, con las columnas del informe y borrado en cascada al quitar el host.
+#[test]
+fn la_migracion_catorce_estrena_marcas_sudo() {
+    let almacen = magi::almacen::abrir_en_memoria().expect("almacén en memoria");
+    let columnas: Vec<String> = almacen
+        .conexion()
+        .prepare("PRAGMA table_info(MARCAS_SUDO)")
+        .unwrap()
+        .query_map([], |fila| fila.get(1))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<String>>>()
+        .unwrap();
+    for columna in [
+        "equipo_id",
+        "host_id",
+        "tipo",
+        "motivo",
+        "desde",
+        "ptrace",
+        "recibida_en",
+    ] {
+        assert!(columnas.contains(&columna.to_string()), "falta {columna}");
+    }
+    let host = almacen
+        .crear_host(&datos("web-01"), magi::modelo::Origen::Manual)
+        .unwrap();
+    let equipo = magi::almacen::equipos::crear(
+        almacen.conexion(),
+        "11111111-1111-4111-8111-111111111111",
+        "portatil",
+        "linux",
+    )
+    .unwrap();
+    let uuid = almacen
+        .conexion()
+        .query_row("SELECT uuid FROM HOSTS WHERE id = ?1", [host], |fila| {
+            fila.get::<_, String>(0)
+        })
+        .unwrap();
+    let marca = magi::almacen::marcas_sudo::MarcaEntrante {
+        host_uuid: uuid,
+        tipo: "retenida".to_string(),
+        motivo: "procesos_vivos".to_string(),
+        desde: 1_700_000_000,
+        ptrace: false,
+    };
+    let transaccion = almacen.conexion().unchecked_transaction().unwrap();
+    magi::almacen::marcas_sudo::reemplazar_de_equipo(
+        &transaccion,
+        equipo,
+        &[marca.clone(), marca.clone()],
+    )
+    .unwrap();
+    transaccion.commit().unwrap();
+    let marcas = magi::almacen::marcas_sudo::listar(almacen.conexion()).unwrap();
+    assert_eq!(marcas.len(), 1, "la clave única deja una sola marca");
+    assert_eq!(marcas[0].equipo, "portatil");
+    assert_eq!(marcas[0].tipo, "retenida");
+    assert_eq!(marcas[0].motivo, "procesos_vivos");
+    // Un tipo inválido se ignora.
+    let transaccion = almacen.conexion().unchecked_transaction().unwrap();
+    magi::almacen::marcas_sudo::reemplazar_de_equipo(
+        &transaccion,
+        equipo,
+        &[magi::almacen::marcas_sudo::MarcaEntrante {
+            tipo: "inventada".to_string(),
+            ..marca
+        }],
+    )
+    .unwrap();
+    transaccion.commit().unwrap();
+    assert!(magi::almacen::marcas_sudo::listar(almacen.conexion())
+        .unwrap()
+        .is_empty());
 }

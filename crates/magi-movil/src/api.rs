@@ -153,6 +153,23 @@ pub enum TipoHostMovil {
 }
 
 /// Fila de host de la pantalla Hosts.
+/// Marca de sudo de otro equipo en un host (Fase 25).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct MarcaSudoMovil {
+    /// Nombre del equipo que la puso.
+    pub equipo: String,
+    pub host_uuid: String,
+    pub host_nombre: String,
+    /// `via_libre` o `retenida`.
+    pub tipo: String,
+    pub motivo: String,
+    /// Época en segundos en que empezó, según el equipo que la puso.
+    pub desde: i64,
+    pub ptrace: bool,
+    /// Texto para la persona: «vía libre en …: termínala allí».
+    pub texto: String,
+}
+
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct HostInventario {
     pub uuid: String,
@@ -170,6 +187,8 @@ pub struct HostInventario {
     pub ultimo_error: Option<String>,
     /// Instante de la última conexión correcta (epoch en segundos).
     pub ultima_conexion_en: Option<i64>,
+    /// Marcas de sudo de otros equipos en este host (Fase 25).
+    pub marcas_sudo: Vec<MarcaSudoMovil>,
 }
 
 /// Huella conocida de un host en el known_hosts privado del móvil.
@@ -210,6 +229,8 @@ pub struct FichaHost {
     /// Snippet que se escribe al conectar (informe §6.2 y §7.9): de solo
     /// lectura, se elige en el escritorio.
     pub snippet_al_conectar: Option<SnippetAlConectarMovil>,
+    /// Marcas de sudo de otros equipos en este host (Fase 25).
+    pub marcas_sudo: Vec<MarcaSudoMovil>,
 }
 
 // ===========================================================================
@@ -292,6 +313,8 @@ pub struct ConflictoHuella {
 pub enum EstadoSesion {
     Abriendo,
     Abierta,
+    /// Reconectando sola tras una caída (Fase 25).
+    Reconectando,
     Caida,
 }
 
@@ -307,6 +330,14 @@ pub struct Sesion {
     pub detalle: Option<String>,
     /// Instante de apertura (epoch en segundos).
     pub abierta_en: Option<i64>,
+    /// Título que puso el remoto (OSC 0/2), si lo puso.
+    pub titulo_remoto: Option<String>,
+    /// Nombre puesto por la persona; gana al del remoto.
+    pub titulo_personalizado: Option<String>,
+    /// Posición en la lista de pestañas (0 = primera).
+    pub orden: u32,
+    /// Número de intento de reconexión automática en curso (1, 2…).
+    pub intento_reconexion: u32,
 }
 
 /// Color de un tramo de pantalla (informe §7.7).
@@ -363,7 +394,7 @@ pub struct Pantalla {
 }
 
 /// Modificadores de una pulsación de tecla (informe §7.6).
-#[derive(Debug, Clone, Copy, uniffi::Record)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
 pub struct Modificadores {
     pub ctrl: bool,
     pub alt: bool,
@@ -392,6 +423,155 @@ pub enum Tecla {
     F(u8),
     /// Un carácter (para Ctrl+letra, Alt+tecla, etc.).
     Caracter(String),
+}
+
+// ===========================================================================
+// Terminal del móvil (Fase 25)
+// ===========================================================================
+
+/// Una línea del historial tal como la pinta el modo historial.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct LineaHistorialMovil {
+    pub texto: String,
+    /// La línea siguió en la siguiente por el ancho.
+    pub envuelta: bool,
+}
+
+/// Captura abierta en el modo historial.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct HistorialVista {
+    pub sesion: u64,
+    pub lineas: Vec<LineaHistorialMovil>,
+    /// Filas de historial al principio de `lineas`.
+    pub historial: u32,
+    /// La pestaña está en la pantalla alternativa: el programa tiene su
+    /// propio historial.
+    pub alterna: bool,
+}
+
+/// Una coincidencia de la búsqueda del historial.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+pub struct CoincidenciaHistorial {
+    pub linea: u32,
+    pub inicio: u32,
+    pub fin: u32,
+}
+
+/// Resultado de buscar en el historial: coincidencias o el error de una
+/// expresión regular no válida.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct BusquedaHistorial {
+    pub coincidencias: Vec<CoincidenciaHistorial>,
+    pub error: Option<String>,
+}
+
+/// Posición de una selección en el historial (base 0).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+pub struct SeleccionHistorial {
+    pub linea: u32,
+    pub columna: u32,
+}
+
+/// Resultado de copiar el historial: el texto o el aviso de que pasa de 1 MiB.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct CopiaHistorial {
+    pub texto: Option<String>,
+    pub bytes: u64,
+    pub demasiado: bool,
+}
+
+/// Un enlace visible en la pantalla o el historial de una pestaña.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct EnlaceMovil {
+    /// Índice de la línea lógica en la captura del historial.
+    pub linea: u32,
+    /// Fila de la pantalla visible si el enlace empieza en ella.
+    pub linea_visible: Option<u32>,
+    pub columna: u32,
+    pub url: String,
+}
+
+/// Acción de un evento de ratón táctil.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum AccionRaton {
+    Pulsar,
+    Soltar,
+    Arrastrar,
+    RuedaArriba,
+    RuedaAbajo,
+}
+
+/// Botón de un evento de ratón.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum BotonRaton {
+    Izquierda,
+    Media,
+    Derecha,
+    Ninguno,
+}
+
+/// Evento de ratón ya relativo a la celda de la pantalla (base 0).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+pub struct EventoRaton {
+    pub accion: AccionRaton,
+    pub boton: BotonRaton,
+    pub columna: u32,
+    pub fila: u32,
+    pub modificadores: Modificadores,
+}
+
+/// Origen de un aviso del remoto.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum OrigenAviso {
+    Campana,
+    Osc9,
+    Osc777,
+}
+
+/// Aviso del remoto (campana, OSC 9 u OSC 777) para notificar o enseñar en la
+/// barra.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct AvisoMovil {
+    pub sesion: u64,
+    pub host_uuid: String,
+    pub host_nombre: String,
+    pub texto: String,
+    pub origen: OrigenAviso,
+    /// Época en segundos en la que llegó.
+    pub hora: i64,
+}
+
+/// Copia del remoto por OSC 52. `permitida` es false cuando falta el permiso
+/// del host: la app enseña «quiere copiar · Permitir» y llama a
+/// `permitir_portapapeles(host)`.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct CopiaRemotaMovil {
+    pub sesion: u64,
+    pub host_uuid: String,
+    pub host_nombre: String,
+    pub texto: String,
+    pub bytes: u64,
+    pub permitida: bool,
+    /// Pasaba de 1 MiB: se descartó y no se entrega.
+    pub demasiado: bool,
+}
+
+/// Estado de la reconexión automática de una pestaña.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum EstadoReconexion {
+    Reconectando,
+    Conectada,
+    Parada,
+    Cerrada,
+}
+
+/// Evento de estado de reconexión de una pestaña.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct EstadoReconexionMovil {
+    pub sesion: u64,
+    pub estado: EstadoReconexion,
+    pub intento: u32,
+    pub detalle: Option<String>,
 }
 
 // ===========================================================================
@@ -445,6 +625,9 @@ pub struct TunelVivo {
     pub bytes_bajada: u64,
     /// Puerto en el que quedó escuchando cuando se abrió en un puerto libre.
     pub puerto_efectivo: Option<u32>,
+    /// Túnel temporal de un enlace (Fase 25): no está en el inventario y se
+    /// cierra con su pestaña o a mano.
+    pub temporal: bool,
 }
 
 // ===========================================================================
@@ -567,6 +750,17 @@ pub struct AjustesMovil {
     /// MELCHIOR-1: antigüedad máxima del último sondeo en minutos; por defecto
     /// 5.
     pub deliberacion_salud_max_min: u64,
+    /// Host SSH del inventario donde el móvil ejecuta CASPER-3 (Fase 25); no
+    /// viaja. None = «solo en el escritorio».
+    pub equipo_de_pruebas: Option<String>,
+    /// Líneas de historial por pestaña (0-100 000; 0 = sin historial).
+    pub terminal_historial_lineas: u64,
+    /// Tope de memoria del historial de una pestaña, en MiB (8-512).
+    pub terminal_historial_mib: u64,
+    /// Avisos del remoto (campana, OSC 9 y OSC 777) como notificaciones.
+    pub avisos_activados: bool,
+    /// Hosts (uuid) con los avisos apagados.
+    pub avisos_hosts_apagados: Vec<String>,
 }
 
 // ===========================================================================
@@ -632,6 +826,8 @@ pub struct HostFlota {
     pub motivo: Option<String>,
     /// Duración del último sondeo en milisegundos.
     pub duracion_ms: Option<i64>,
+    /// Marcas de sudo de otros equipos en este host (Fase 25).
+    pub marcas_sudo: Vec<MarcaSudoMovil>,
 }
 
 /// Tipo de fallo del sondeo ampliado (informe §6.4).
@@ -999,6 +1195,8 @@ pub struct ListadoServicios {
     pub sudo_en_memoria: bool,
     /// Instante de la lectura (época en segundos); None si no se ha leído.
     pub hora: Option<i64>,
+    /// Marcas de sudo de otros equipos en este host (Fase 25).
+    pub marcas_sudo: Vec<MarcaSudoMovil>,
 }
 
 /// Consumo de un contenedor en marcha (`stats --no-stream`).
@@ -1777,6 +1975,92 @@ impl Nucleo {
         crate::gestor::pegado_entre_corchetes(&self.estado, sesion)
     }
 
+    /// ¿Hace falta avisar antes de pegar (varias líneas sin modo 2004)?
+    pub fn necesita_aviso_pegado(&self, sesion: u64, texto: String) -> Result<bool, ErrorNucleo> {
+        crate::gestor::necesita_aviso_pegado(&self.estado, sesion, &texto)
+    }
+
+    /// Envía un evento de foco (modo 1004) al remoto si lo pidió.
+    pub fn foco(&self, sesion: u64, si: bool) -> Result<(), ErrorNucleo> {
+        crate::gestor::foco(&self.estado, sesion, si)
+    }
+
+    /// ¿El remoto pidió el ratón? La app decide con esto si un toque es clic.
+    pub fn raton_activo(&self, sesion: u64) -> Result<bool, ErrorNucleo> {
+        crate::gestor::raton_activo(&self.estado, sesion)
+    }
+
+    /// Codifica un evento de ratón según el modo y la codificación del remoto.
+    pub fn raton(&self, sesion: u64, evento: EventoRaton) -> Result<(), ErrorNucleo> {
+        crate::gestor::raton(&self.estado, sesion, evento)
+    }
+
+    /// Renombra una pestaña; None quita el nombre propio y vuelve el del remoto.
+    pub fn renombrar_sesion(&self, sesion: u64, nombre: Option<String>) -> Result<(), ErrorNucleo> {
+        crate::gestor::renombrar_sesion(&self.estado, sesion, nombre)
+    }
+
+    /// Mueve una pestaña a una posición (0 = primera).
+    pub fn mover_sesion(&self, sesion: u64, posicion: u32) -> Result<(), ErrorNucleo> {
+        crate::gestor::mover_sesion(&self.estado, sesion, posicion)
+    }
+
+    /// Abre una captura de la pestaña en el modo historial.
+    pub fn historial_abrir(&self, sesion: u64) -> Result<HistorialVista, ErrorNucleo> {
+        crate::gestor::historial_abrir(&self.estado, sesion)
+    }
+
+    /// Busca en el historial abierto (texto o expresión regular).
+    pub fn historial_buscar(
+        &self,
+        texto: String,
+        regex: bool,
+        sentido: bool,
+    ) -> Result<BusquedaHistorial, ErrorNucleo> {
+        crate::gestor::historial_buscar(&self.estado, &texto, regex, sentido)
+    }
+
+    /// Guarda la selección del historial (base 0).
+    pub fn historial_seleccionar(
+        &self,
+        desde: SeleccionHistorial,
+        hasta: SeleccionHistorial,
+    ) -> Result<(), ErrorNucleo> {
+        crate::gestor::historial_seleccionar(&self.estado, desde, hasta)
+    }
+
+    /// Copia la selección del historial; más de 1 MiB no se copia.
+    pub fn historial_copiar(&self) -> Result<CopiaHistorial, ErrorNucleo> {
+        crate::gestor::historial_copiar(&self.estado)
+    }
+
+    /// Guarda la captura del historial en un descriptor de fichero de Android.
+    pub fn historial_guardar(&self, destino: u64) -> Result<u64, ErrorNucleo> {
+        crate::gestor::historial_guardar(&self.estado, destino)
+    }
+
+    /// Enlaces http/https visibles en la captura de una pestaña.
+    pub fn enlaces_visibles(&self, sesion: u64) -> Result<Vec<EnlaceMovil>, ErrorNucleo> {
+        crate::gestor::enlaces_visibles(&self.estado, sesion)
+    }
+
+    /// Permite al host copiar al portapapeles (OSC 52) y entrega la copia
+    /// pendiente si sigue dentro de los 60 s.
+    pub fn permitir_portapapeles(&self, host: String) -> Result<(), ErrorNucleo> {
+        crate::gestor::permitir_portapapeles(&self.estado, &host)
+    }
+
+    /// ¿Tiene el host permiso para copiar al portapapeles?
+    pub fn portapapeles_permitido(&self, host: String) -> Result<bool, ErrorNucleo> {
+        crate::gestor::portapapeles_permitido(&self.estado, &host)
+    }
+
+    /// Despierta las reconexiones automáticas (red disponible o app al frente).
+    pub fn reanudar_reconexiones(&self) -> Result<(), ErrorNucleo> {
+        crate::gestor::reanudar_reconexiones(&self.estado);
+        Ok(())
+    }
+
     /// Redimensiona el PTY (saneado a mínimo 2x1; agrupado 50 ms).
     pub fn redimensionar(&self, sesion: u64, columnas: u32, filas: u32) -> Result<(), ErrorNucleo> {
         crate::gestor::redimensionar(&self.estado, sesion, columnas, filas)
@@ -1864,6 +2148,21 @@ impl Nucleo {
     /// fuera de rango a los del escritorio y devuelve un aviso por cada uno.
     pub fn aplicar_ajustes(&self, ajustes: AjustesMovil) -> Result<Vec<String>, ErrorNucleo> {
         crate::ajustes::aplicar(&self.estado, ajustes)
+    }
+
+    /// Equipo de pruebas de CASPER-3 en el móvil (uuid del host, o None).
+    pub fn equipo_de_pruebas(&self) -> Result<Option<String>, ErrorNucleo> {
+        Ok(crate::ajustes::actuales(&self.estado).equipo_de_pruebas)
+    }
+
+    /// Fija (o quita) el equipo de pruebas de CASPER-3 en este móvil.
+    pub fn fijar_equipo_de_pruebas(&self, host: Option<String>) -> Result<(), ErrorNucleo> {
+        crate::ajustes::fijar_equipo_de_pruebas(&self.estado, host)
+    }
+
+    /// Marcas de sudo de los demás equipos (Fase 25).
+    pub fn marcas_sudo(&self) -> Result<Vec<MarcaSudoMovil>, ErrorNucleo> {
+        crate::marcas::marcas_sudo(&self.estado)
     }
 
     /// Hosts de Flota con su estado, culpables, resumen, fallos, sesiones y
@@ -2066,6 +2365,17 @@ impl Nucleo {
     /// Activa un túnel local o dinámico en un puerto libre del sistema.
     pub async fn activar_en_puerto_libre(&self, uuid: String) -> Result<(), ErrorNucleo> {
         crate::gestor::activar_tunel(&self.estado, &uuid, true).await
+    }
+
+    /// Abre un túnel temporal de un enlace a `127.0.0.1:<puerto>` del host de
+    /// la pestaña y devuelve el puerto local (Fase 25).
+    pub async fn abrir_tunel_temporal(&self, sesion: u64, puerto: u32) -> Result<u32, ErrorNucleo> {
+        let puerto = u16::try_from(puerto).map_err(|_| ErrorNucleo::EstadoInvalido {
+            detalle: "puerto no válido".to_string(),
+        })?;
+        crate::gestor::abrir_tunel_temporal(&self.estado, sesion, puerto)
+            .await
+            .map(u32::from)
     }
 
     /// Instala la clave del móvil en el host (flujo §4.4 y script de §7.9).

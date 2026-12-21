@@ -126,6 +126,7 @@ pub fn hosts(
             sesiones_abiertas: abiertas as u32,
             ultimo_error: errores.get(&uuid_host).cloned(),
             ultima_conexion_en: host.ultima_conexion_en.as_deref().and_then(fecha_a_epoca),
+            marcas_sudo: crate::marcas::marcas_de_host(estado, &uuid_host).unwrap_or_default(),
         });
     }
     Ok(filas)
@@ -193,6 +194,7 @@ pub fn ficha(estado: &EstadoNucleo, host_uuid: &str) -> Result<FichaHost, ErrorN
         flota: crate::flota::detalle(estado, host_uuid)?,
         verificaciones: crate::flota::verificaciones(estado, host_uuid)?,
         snippet_al_conectar: crate::flota::snippet_al_conectar(estado, host_uuid)?,
+        marcas_sudo: crate::marcas::marcas_de_host(estado, host_uuid)?,
     })
 }
 

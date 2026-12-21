@@ -129,13 +129,18 @@ async fn la_bienvenida_no_manda_escritorios_si_no_hay_ninguno() {
     )
     .await
     .expect("las retenciones detrás de la Bienvenida");
-    if matches!(conectados, MensajeServidor::RetencionesSudo { .. }) {
-        conectados = tokio::time::timeout(
-            Duration::from_secs(5),
-            siguiente_framed::<MensajeServidor, _>(&mut lector),
-        )
-        .await
-        .expect("los agentes conectados detrás de la Bienvenida");
+    for _ in 0..2 {
+        if matches!(
+            conectados,
+            MensajeServidor::RetencionesSudo { .. } | MensajeServidor::MarcasSudo { .. }
+        ) {
+            conectados = tokio::time::timeout(
+                Duration::from_secs(5),
+                siguiente_framed::<MensajeServidor, _>(&mut lector),
+            )
+            .await
+            .expect("los agentes conectados detrás de la Bienvenida");
+        }
     }
     assert!(
         matches!(&conectados, MensajeServidor::AgentesConectados { lista } if lista.is_empty()),

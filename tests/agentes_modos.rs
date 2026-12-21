@@ -1165,8 +1165,13 @@ async fn las_ventanas_ven_a_los_conectados_al_entrar_y_al_salir() {
     // Lo primero detrás de la Bienvenida (tras `RetencionesSudo`, si la hay),
     // aunque no haya nadie.
     let mut primero = escenario.siguiente().await;
-    if matches!(primero, MensajeServidor::RetencionesSudo { .. }) {
-        primero = escenario.siguiente().await;
+    for _ in 0..2 {
+        if matches!(
+            primero,
+            MensajeServidor::RetencionesSudo { .. } | MensajeServidor::MarcasSudo { .. }
+        ) {
+            primero = escenario.siguiente().await;
+        }
     }
     assert!(
         matches!(&primero, MensajeServidor::AgentesConectados { lista } if lista.is_empty()),
@@ -1204,10 +1209,16 @@ async fn las_ventanas_ven_a_los_conectados_al_entrar_y_al_salir() {
         tokio::time::timeout(Duration::from_secs(10), siguiente_framed(&mut otra.lector))
             .await
             .expect("la ventana nueva no recibió nada tras su Bienvenida");
-    if matches!(primero, MensajeServidor::RetencionesSudo { .. }) {
-        primero = tokio::time::timeout(Duration::from_secs(10), siguiente_framed(&mut otra.lector))
-            .await
-            .expect("la ventana nueva no recibió AgentesConectados tras su Bienvenida");
+    for _ in 0..2 {
+        if matches!(
+            primero,
+            MensajeServidor::RetencionesSudo { .. } | MensajeServidor::MarcasSudo { .. }
+        ) {
+            primero =
+                tokio::time::timeout(Duration::from_secs(10), siguiente_framed(&mut otra.lector))
+                    .await
+                    .expect("la ventana nueva no recibió AgentesConectados tras su Bienvenida");
+        }
     }
     let MensajeServidor::AgentesConectados { lista: vistos } = primero else {
         panic!("se esperaba AgentesConectados detrás de la Bienvenida: {primero:?}");
@@ -1297,8 +1308,13 @@ async fn abrir_y_cerrar_conexiones_en_bucle_no_inunda_a_las_ventanas() {
     let mut escenario = montar(1).await;
     let rutas = escenario.rutas().clone();
     let mut primero = escenario.siguiente().await;
-    if matches!(primero, MensajeServidor::RetencionesSudo { .. }) {
-        primero = escenario.siguiente().await;
+    for _ in 0..2 {
+        if matches!(
+            primero,
+            MensajeServidor::RetencionesSudo { .. } | MensajeServidor::MarcasSudo { .. }
+        ) {
+            primero = escenario.siguiente().await;
+        }
     }
     assert!(
         matches!(&primero, MensajeServidor::AgentesConectados { .. }),
@@ -1334,10 +1350,16 @@ async fn abrir_y_cerrar_conexiones_en_bucle_no_inunda_a_las_ventanas() {
         tokio::time::timeout(Duration::from_secs(10), siguiente_framed(&mut otra.lector))
             .await
             .expect("la ventana nueva no recibió nada tras su Bienvenida");
-    if matches!(primero, MensajeServidor::RetencionesSudo { .. }) {
-        primero = tokio::time::timeout(Duration::from_secs(10), siguiente_framed(&mut otra.lector))
-            .await
-            .expect("la ventana nueva no recibió AgentesConectados tras su Bienvenida");
+    for _ in 0..2 {
+        if matches!(
+            primero,
+            MensajeServidor::RetencionesSudo { .. } | MensajeServidor::MarcasSudo { .. }
+        ) {
+            primero =
+                tokio::time::timeout(Duration::from_secs(10), siguiente_framed(&mut otra.lector))
+                    .await
+                    .expect("la ventana nueva no recibió AgentesConectados tras su Bienvenida");
+        }
     }
     let MensajeServidor::AgentesConectados { lista } = primero else {
         panic!("se esperaba AgentesConectados detrás de la Bienvenida: {primero:?}");

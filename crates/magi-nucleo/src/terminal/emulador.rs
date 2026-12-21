@@ -92,12 +92,25 @@ impl Default for ColoresTema {
     }
 }
 
+/// Origen de un aviso del remoto.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OrigenAviso {
+    #[default]
+    Campana,
+    Osc9,
+    Osc777,
+}
+
 /// Un aviso del remoto: campana, OSC 9 u OSC 777.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Aviso {
     pub texto: String,
     /// Época en segundos en la que llegó.
     pub hora: i64,
+    /// De dónde vino (campana, OSC 9 u OSC 777).
+    #[serde(default)]
+    pub origen: OrigenAviso,
 }
 
 /// Pila de banderas del teclado de kitty de una pantalla.
@@ -155,6 +168,8 @@ pub struct Modos {
     pub aviso: Option<Aviso>,
     /// Última copia del remoto por OSC 52, sin entregar todavía.
     pub portapapeles: Option<String>,
+    /// Último OSC 52 llegó con más de 1 MiB y se descartó.
+    pub portapapeles_descartado: bool,
     /// El remoto pidió leer el portapapeles (OSC 52 de lectura): nunca se
     /// responde; se guarda solo para las pruebas.
     pub portapapeles_pedido: bool,
@@ -303,6 +318,11 @@ impl Emulador {
         self.modos.portapapeles.take()
     }
 
+    /// Se lleva el aviso de que la última copia del remoto pasaba de 1 MiB.
+    pub fn tomar_portapapeles_descartado(&mut self) -> bool {
+        std::mem::take(&mut self.modos.portapapeles_descartado)
+    }
+
     /// Se lleva el aviso de que el remoto quiso leer el portapapeles.
     pub fn tomar_portapapeles_pedido(&mut self) -> bool {
         std::mem::take(&mut self.modos.portapapeles_pedido)
@@ -322,10 +342,11 @@ impl Emulador {
         }
     }
 
-    fn avisar(&mut self, texto: String) {
+    fn avisar(&mut self, texto: String, origen: OrigenAviso) {
         self.modos.aviso = Some(Aviso {
             texto,
             hora: chrono::Utc::now().timestamp(),
+            origen,
         });
     }
 }
@@ -389,7 +410,7 @@ fn nivel_modify_other_keys(parametro: Option<u16>) -> u8 {
 
 impl vt100::Callbacks for Emulador {
     fn audible_bell(&mut self, _screen: &mut vt100::Screen) {
-        self.avisar("campana".to_string());
+        self.avisar("campana".to_string(), OrigenAviso::Campana);
     }
 
     fn set_window_icon_name(&mut self, _screen: &mut vt100::Screen, _icon_name: &[u8]) {
@@ -407,6 +428,7 @@ impl vt100::Callbacks for Emulador {
     fn copy_to_clipboard(&mut self, _screen: &mut vt100::Screen, _ty: &[u8], datos: &[u8]) {
         if std::mem::take(&mut self.descartar_portapapeles) {
             // OSC 52 cortado por el tope de memoria: no es una copia real.
+            self.modos.portapapeles_descartado = true;
             return;
         }
         // vt100 ya validó el alfabeto base64; aquí se decodifica, se acota a
@@ -415,6 +437,7 @@ impl vt100::Callbacks for Emulador {
             return;
         };
         if decodificado.len() > PORTAPAPELES_MAX {
+            self.modos.portapapeles_descartado = true;
             return;
         }
         let Ok(texto) = String::from_utf8(decodificado) else {
@@ -555,7 +578,7 @@ impl vt100::Callbacks for Emulador {
                 let texto = partes.collect::<Vec<_>>().join(" · ");
                 let texto = sanear(texto.as_bytes());
                 if !texto.is_empty() {
-                    self.avisar(texto);
+                    self.avisar(texto, OrigenAviso::Osc9);
                 }
             }
             "777" => {
@@ -564,7 +587,7 @@ impl vt100::Callbacks for Emulador {
                 let texto: Vec<String> = partes.filter(|parte| parte != "notify").collect();
                 let texto = sanear(texto.join(" · ").as_bytes());
                 if !texto.is_empty() {
-                    self.avisar(texto);
+                    self.avisar(texto, OrigenAviso::Osc777);
                 }
             }
             // OSC 10, 11 y 12 con «?»: color de primer plano, fondo y cursor.

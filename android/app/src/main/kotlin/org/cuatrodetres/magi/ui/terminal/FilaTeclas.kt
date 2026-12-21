@@ -84,6 +84,11 @@ fun FilaTeclas(
                 alPulsar = { alTecla(basica.tecla) },
             )
         }
+        BotonTecla(
+            texto = stringResource(R.string.tecla_intro_mayus),
+            descripcion = stringResource(R.string.tecla_intro_mayus_descripcion),
+            alPulsar = { alTecla(TeclaVista.IntroMayus) },
+        )
         (1..12).forEach { numero ->
             BotonTecla(
                 texto = "F" + numero,

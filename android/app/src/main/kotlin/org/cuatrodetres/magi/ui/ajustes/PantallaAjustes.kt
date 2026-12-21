@@ -92,6 +92,16 @@ fun PantallaAjustes(
                 alPulsar = { alAbrirSeccion(SeccionAjustes.DELIBERACION) },
             )
             FilaAjuste(
+                glifo = "🔔",
+                titulo = stringResource(R.string.avisos_ajustes),
+                detalle = if (estado.ajustesMovil.avisosActivados) {
+                    stringResource(R.string.avisos_ajustes_detalle)
+                } else {
+                    stringResource(R.string.ajustes_refresco_apagado)
+                },
+                alPulsar = { alAbrirSeccion(SeccionAjustes.AVISOS) },
+            )
+            FilaAjuste(
                 glifo = "⚡",
                 titulo = stringResource(R.string.ajustes_bateria),
                 detalle = stringResource(R.string.ajustes_bateria_detalle),

@@ -301,6 +301,7 @@ pub fn quitar(
         .with_context(|| format!("borrando el fichero del equipo {uuid_equipo}"))?;
     let clave = rotar_en_llavero(config, llavero)?;
     crate::almacen::equipos::marcar_quitado(conexion, equipo.id, &crate::modelo::fecha_ahora())?;
+    crate::almacen::marcas_sudo::borrar_de_equipo(conexion, equipo.id)?;
     config.guardar(&rutas.fichero_config())?;
     olvidar_fichero_propio(conexion)?;
     registro::anotar(

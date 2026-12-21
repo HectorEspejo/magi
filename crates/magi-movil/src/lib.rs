@@ -26,6 +26,7 @@ pub mod flota;
 pub mod gestor;
 pub mod inventario;
 pub mod logs;
+pub mod marcas;
 pub mod registro;
 pub mod retrollamadas;
 pub mod servicios;

@@ -5,6 +5,76 @@ Todos los cambios visibles de MAGI se anotan en este fichero. El formato sigue
 [Versionado Semántico](https://semver.org/lang/es/) orientado al usuario: la
 política completa está en [`docs/publicar.md`](docs/publicar.md).
 
+## [1.8.0] - 2026-12-21
+
+**Resumen.** Las marcas de sudo viajan entre equipos y nadie manda una contraseña a un host marcado por otro; CASPER-3 corre por SSH en un equipo de pruebas desde el móvil; la terminal del móvil gana historial con búsqueda y guardado, reconexión automática, dos paneles en el plegable, enlaces con túnel temporal, ratón, OSC 52 con permiso, notificaciones, pestañas que se renombran y se mueven y la tecla ⇧⏎ para Claude Code.
+
+**Summary.** Sudo marks travel between devices and no device sends a password to a host marked by another; CASPER-3 runs over SSH on a test device from the phone; the phone terminal gains searchable and savable history, automatic reconnection, two panes on foldables, links with temporary tunnels, mouse, OSC 52 with permission, notifications, renameable and movable tabs and the ⇧⏎ key for Claude Code.
+
+### Añadido
+
+- **Marcas de sudo entre equipos (Fase 25).** El escritorio publica en su
+  fichero de sincronización las marcas `via_libre` y `retenida` de sus hosts
+  (formato 5 solo mientras tiene alguna; si no, el formato mínimo de siempre),
+  con el motivo, la hora y si había ptrace. La migración 14 estrena
+  `MARCAS_SUDO`, que cada pasada rehace con las marcas de los demás equipos y
+  que se limpia al quitar un equipo. El servidor de sesiones hace la pasada
+  aunque no haya ventanas, agrupando los cambios 10 s, y avisa de `formato_nuevo`
+  la primera vez que publica una marca. El móvil y los demás escritorios leen
+  las marcas y respetan el host antes de mandar la contraseña de sudo
+  (Servicios, snippets con sudo, `ComprobarSudo` y aprobaciones de agentes):
+  «vía libre en <equipo> (<motivo>): termínala allí» o «sudo retenido en
+  <equipo>: libéralo allí», con «ptrace abierto» si toca, y anotan
+  `marca_sudo_respetada`. Las lecturas de Servicios siguen sin contraseña. El
+  protocolo sube a la v14 con `MarcasSudo` y Flota, la ficha y Servicios del
+  escritorio y del móvil enseñan las marcas.
+- **CASPER-3 por SSH en el móvil (Fase 25).** Ajuste «Equipo de pruebas» en
+  Ajustes de deliberación (un host SSH o ninguno; no viaja). Con equipo de
+  pruebas, CASPER-3 ejecuta el `tests_comando` del host de destino por SSH en
+  él, con la línea endurecida, la entrada estándar vacía y el plazo de la
+  comprobación; sin equipo dice «solo en el escritorio (elige un equipo de
+  pruebas en Ajustes)», y distingue «equipo de pruebas inalcanzable» y «plazo
+  vencido». DELIBERACIONES y el Registro anotan el equipo y la salida recortada.
+- **Terminal del móvil (Fase 25).** Historial de hasta 10 000 líneas por
+  pestaña con el tope de memoria del escritorio (ajustable en Ajustes de
+  terminal), modo historial con búsqueda por texto o expresión regular,
+  resaltado, contador, anterior/siguiente, selección manteniendo pulsado,
+  copia que une las líneas envueltas y guarda por el selector de Android sin
+  sobrescribir (`historial_guardado` en REGISTRO), aviso en pantalla alternativa
+  y conservación al reconectar con «── reconectada HH:MM ──». Reconexión
+  automática sin diálogos con esperas de 1, 2, 5, 10 y 30 s, despertada por red,
+  app al frente o «Reconectar ahora»; una huella cambiada pide confirmación y
+  las credenciales rechazadas o el host borrado cierran con motivo. Dos paneles
+  lado a lado en ventana ancha con foco y tamaño propios. Enlaces http/https con
+  diálogo ENLACE, host resaltado y «Abrir con túnel temporal» para localhost,
+  con túnel en `127.0.0.1` que se cierra con la pestaña o a mano. Pegado entre
+  corchetes y aviso con el número de líneas sin él; teclado de kitty y
+  `modifyOtherKeys`; tecla `⇧⏎`; salida sincronizada; foco; título del remoto
+  como nombre de pestaña; ED 3; ratón por gestos (1000, 1002 y 1006); OSC 52
+  con permiso por host y aviso, más de 1 MiB descartado y nunca lectura; avisos
+  del remoto (campana, OSC 9 y OSC 777) como notificación de Android en el canal
+  «Avisos de sesiones» con la app en segundo plano, privada en la pantalla de
+  bloqueo y recortada a 80 caracteres, con ajustes de avisos y permiso pedido
+  la primera vez con su porqué; pestañas que se renombran manteniéndolas
+  pulsadas y se mueven arrastrando. `magi-movil` responde a DA1, DA2 y
+  XTVERSION.
+- **API del móvil y formato 5.** `magi-movil` expone `historial_abrir`,
+  `historial_buscar`, `historial_seleccionar`, `historial_copiar`,
+  `historial_guardar`, `enlaces_visibles`, `abrir_tunel_temporal`, `marcas_sudo`,
+  `marcas_cambiadas`, los eventos de título, aviso, copia remota y reconexión,
+  `permitir_portapapeles`, `tecla`, `pegar`, `raton`, `foco`,
+  `equipo_de_pruebas` y `fijar_equipo_de_pruebas`. El formato 5 de
+  sincronización documenta `marca_sudo` y se siguen leyendo los formatos 1 a 4.
+
+### Cambiado
+
+- **Versiones.** Escritorio 1.8.0 (protocolo v14) y app Android 0.3.0. La base
+  de datos sube a la migración 14 y `VERSION_BD` a 14.
+- **Pruebas.** Nuevas pruebas de marcas de sudo (almacén, exportación e
+  importación, formato 5, rechazo de formatos futuros, difusión del servidor y
+  bloqueo de `ComprobarSudo`), CASPER-3 por SSH, línea endurecida, historial,
+  teclas, ratón y pegado, y de la app en JVM.
+
 ## [1.7.1] - 2026-12-20
 
 **Resumen.** Cierre de la vía libre: Servicios lee con el bloqueo y el cerrojo de sudo, la contraseña retenida se guarda en disco y se libera con SUDO RETENIDO, PREPARADO avisa de ptrace abierto y se reconocen csh y tcsh. Se corrigen además el pool al editar un host, la huella de los procesos, el hogar de la foto en macOS, los modos con inicio en el futuro y el vigilante de `agentes.sh`.

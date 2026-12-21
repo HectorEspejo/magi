@@ -1,11 +1,12 @@
 package org.cuatrodetres.magi
 
-import android.Manifest
-import android.os.Build
+import android.content.Intent
 import android.os.Bundle
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.remember
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.DefaultLifecycleObserver
@@ -18,7 +19,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.cuatrodetres.magi.nucleo.FuenteNucleoReal
 import org.cuatrodetres.magi.plataforma.AdaptadorControlBloqueo
-import org.cuatrodetres.magi.plataforma.ServicioSesiones
+import org.cuatrodetres.magi.plataforma.Notificaciones
 import org.cuatrodetres.magi.ui.AppMagi
 import org.cuatrodetres.magi.ui.tema.TemaMagi
 
@@ -46,13 +47,11 @@ class MainActivity : FragmentActivity() {
         private const val INTERVALO_PASADA_MS = 60_000L
     }
 
-    private val solicitudNotificaciones =
-        registerForActivityResult(ActivityResultContracts.RequestPermission()) {
-            // Si se deniega, el servicio sigue vivo pero sin notificación visible.
-        }
-
     private lateinit var fuente: FuenteNucleoReal
     private lateinit var aplicacion: MagiApp
+
+    /** Pestaña que hay que abrir al tocar una notificación (Fase 25). */
+    private var sesionNotificacion by mutableStateOf<Long?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -61,7 +60,7 @@ class MainActivity : FragmentActivity() {
         val plataforma = aplicacion.plataforma
         val actividad = this
         fuente = aplicacion.fuente
-        pedirPermisoDeNotificaciones()
+        leerSesionDeNotificacion(intent)
         programarSincronizacionVisible()
         setContent {
             TemaMagi {
@@ -73,6 +72,8 @@ class MainActivity : FragmentActivity() {
                     crearIntentCarpeta = plataforma.carpeta::crearIntentElegirCarpeta,
                     recordarCarpeta = plataforma.carpeta::recordarCarpeta,
                     alAbrirBateria = plataforma.bateria::abrirAjustes,
+                    sesionInicial = sesionNotificacion,
+                    alConsumirSesionInicial = { sesionNotificacion = null },
                 )
             }
         }
@@ -102,10 +103,15 @@ class MainActivity : FragmentActivity() {
         }
     }
 
-    /** Android 13+: sin permiso, la notificación del servicio no se ve. */
-    private fun pedirPermisoDeNotificaciones() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
-        if (ServicioSesiones.notificacionesPermitidas(this)) return
-        solicitudNotificaciones.launch(Manifest.permission.POST_NOTIFICATIONS)
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        leerSesionDeNotificacion(intent)
     }
+
+    private fun leerSesionDeNotificacion(intent: Intent?) {
+        val id = intent?.getLongExtra(Notificaciones.EXTRA_SESION_ID, -1L) ?: -1L
+        if (id > 0L) sesionNotificacion = id
+    }
+
 }

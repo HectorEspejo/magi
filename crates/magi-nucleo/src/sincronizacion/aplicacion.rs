@@ -19,6 +19,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::almacen::conflictos::{self, Conflicto, NuevoConflicto};
 use crate::almacen::lapidas::{self, Lapida};
+use crate::almacen::marcas_sudo::{self, MarcaEntrante};
 use crate::almacen::versiones::{self, Tabla};
 use crate::deliberacion::validar_verificaciones;
 use crate::escritorio::TipoHost;
@@ -47,6 +48,10 @@ pub struct OpcionesAplicacion {
     /// huérfano son de los equipos que escriben y en el móvil nunca se
     /// resolverían (§7.3 del informe de la Fase 11).
     pub tipos_conflicto: Option<BTreeSet<String>>,
+    /// Marcas de sudo que publican los ficheros leídos en esta pasada, por
+    /// uuid de equipo (Fase 25). Se rehacen en la misma transacción que el
+    /// inventario.
+    pub marcas_sudo: Vec<(String, Vec<MarcaEntrante>)>,
 }
 
 /// Resumen de lo aplicado, para REGISTRO y para la vista.
@@ -540,6 +545,14 @@ pub fn aplicar(
                 conflicto.id,
                 conflictos::RESOLUCION_RECUPERADO,
             )?;
+        }
+    }
+
+    // Marcas de sudo de los equipos leídos (Fase 25): se rehacen en la misma
+    // transacción que el inventario. Un host desconocido se ignora.
+    for (equipo_uuid, marcas) in &opciones.marcas_sudo {
+        if let Some(equipo) = crate::almacen::equipos::por_uuid(&transaccion, equipo_uuid)? {
+            marcas_sudo::reemplazar_de_equipo(&transaccion, equipo.id, marcas)?;
         }
     }
 
