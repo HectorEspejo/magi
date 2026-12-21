@@ -12,7 +12,7 @@ source: tests/redimensionado/vistas_r.rs
 ││⚠ cambió   ~/.bashrc                                                        ││
 ││⚠ nuevo    ~/.docker/cli-plugins/docker-compose                             ││
 ││PROCESOS VIVOS DESDE LA VÍA LIBRE                                           ││
-││    4123  10:51  sleep 999                                                  ││
+││    4123  12:00  sleep 999                                                  ││
 ││y 2 procesos más                                                            ││
 ││⚠ ptrace abierto en este host: un proceso tuyo que ya existía pudo quedar   ││
 ││tomado y leer lo que escribas. Ciérralo con kernel.yama.ptrace_scope=1.     ││

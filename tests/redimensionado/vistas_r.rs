@@ -351,6 +351,8 @@ pub(crate) fn instantanea(prueba: &AppPrueba, nombre: &str) {
     // Desde cuándo está conectado un agente (hoy: la hora y los minutos).
     ajustes.add_filter(r"desde (\d\d/\d\d )?\d\d:\d\d\b", "desde HH:MM");
     ajustes.add_filter(r"\b\d\d/\d\d \d\d:\d\d\b", "01/01 12:00");
+    // Un modo que caduca el mismo día se enseña solo con la hora.
+    ajustes.add_filter(r"\b\d\d:\d\d\b", "12:00");
     // Lo que le queda a la vía libre de ejemplo, que se dio por 4 h al
     // sembrar: «4 h» o, si el minuto cambia en medio, «3 h 59 min» (y en la
     // barra, «LIBRE 240m» o «LIBRE 239m»).

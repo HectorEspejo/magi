@@ -7,7 +7,7 @@ source: tests/redimensionado/vistas_r.rs
 │ MODOS · 0 ──────────────────────────────────│ CONECTADOS · 0 ────────────────│
 │▸⚠ sudo retenido hetzner-01       01/01 12:00│  Sin clave: pulsa c para       │
 │  ▸ sudo retenido · hetzner-01 · desde 01/01 │  configurar un agente          │
-│    13:20 · una vía libre hizo algo aquí y   │                                │
+│    12:00 · una vía libre hizo algo aquí y   │                                │
 │    dejó procesos vivos; no acabó limpia · l │                                │
 │    liberar                                  │                                │
 │ ACTIVIDAD · 0 ───────────────────────────────────────────────────────────────│

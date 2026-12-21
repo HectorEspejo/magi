@@ -6,7 +6,7 @@ source: tests/redimensionado/vistas_r.rs
 │  sin conexión con el servidor de sesiones: no se sabe de peticiones          │
 │ MODOS · 3 ──────────────────────────────────│ CONECTADOS · 0 ────────────────│
 │▸● libre          etiqueta stagi… 4 h        │  sin conexión con el servidor  │
-│ ● con aprobación web-01          01/01 12:00│  de sesiones                   │
+│ ● con aprobación web-01          12:00      │  de sesiones                   │
 │ ● mirar          grupo producci… 01/01 12:00│                                │
 │ ○ mirar          todos los hosts caducado   │                                │
 │ ACTIVIDAD · 0 ───────────────────────────────── sin conexión con el servidor │

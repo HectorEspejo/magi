@@ -6,7 +6,7 @@ source: tests/redimensionado/vistas_r.rs
 │  sin peticiones                                                              │
 │ MODOS · 3 ──────────────────────────────────│ CONECTADOS · 0 ── magi_ag_EJEM │
 │▸● libre          etiqueta stagi… 4 h        │  ✕ falta agentes.clave: R la   │
-│ ● con aprobación web-01          01/01 12:00│  rehace                        │
+│ ● con aprobación web-01          12:00      │  rehace                        │
 │ ● mirar          grupo producci… 01/01 12:00│  ningún agente conectado: c    │
 │ ○ mirar          todos los hosts caducado   │  configura uno                 │
 │ ACTIVIDAD · 0 ───────────────────────────────────────────────────────────────│
