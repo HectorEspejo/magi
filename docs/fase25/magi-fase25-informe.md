@@ -2,13 +2,17 @@
 
 ## Especificación Funcional
 
-**Versión:** 1.0
+**Versión:** 1.2
 **Fecha:** 21 de diciembre de 2026
 **Cliente:** ninguno (proyecto personal de Hector Espejo)
 
-> Base: la 18c implementada (informe del 20 dic procesado, 26/28), que debe estar fusionada en `main` antes de empezar, y la app Android 0.2.0 (F11 y F14). Es la primera de la serie F25-F30 que lleva la app al nivel del escritorio. Sale como **app 0.3.0** y **escritorio 1.8.0**, en una rama `fase25` desde `main`.
+**Changelog**
+- 21 dic 2026 — v1.2: la escucha solo en `127.0.0.1` de los túneles temporales cita la regla T35 (decía T47, que es otra) (§3.5 y §8).
+- 21 dic 2026 — v1.1: procesado el informe de implementación del mismo día (66/70; faltan las pruebas de la app con el job `humo`, el guion en el plegable y las dos publicaciones). La especificación sigue a lo implementado (D551-D559): `MarcasSudo` va en la bienvenida antes de `AgentesConectados` (§5.2); las marcas propias son una por host y tipo, ordenadas y con el motivo recortado, y solo la pasada del servidor las quita (§3.3, §4.1, §7.1); con las marcas ilegibles, sudo falla cerrado (§7.2); la pasada se vuelve a programar si falla o si las marcas cambian durante ella (§4.1, §7.1); CASPER-3 del móvil deja el equipo y la salida en su veredicto y en el detalle de REGISTRO (§3.4, §7.4); el historial del móvil no tiene función de cierre (§5.3, §7.5); `magi-movil` sigue la versión de la app (§5.3, §7.6); y quedan escritos los topes de OSC 52, la prueba del túnel temporal antes de escuchar, el canal de notificaciones y los paneles (§3.5, §4.5, §4.7, §6.7, §7.7, §9). Estructura de carpetas al día (§2.2) y pruebas como quedaron (§11).
+
+> Base: la 18c implementada (informe del 20 dic procesado, 26/28), fusionada en `main` el 21 dic (PR #28) con la etiqueta `v1.7.1` puesta ese día, y la app Android 0.2.0 (F11 y F14). Es la primera de la serie F25-F30 que lleva la app al nivel del escritorio. Sale como **app 0.3.0** y **escritorio 1.8.0**, en una rama `fase25` desde `main`.
 >
-> Estado (21 dic 2026): especificada, sin implementar.
+> Estado (21 dic 2026): implementación reportada, 66/70 (informe del 21 dic, procesado el mismo día); app 0.3.0 y escritorio 1.8.0 preparados, sin etiquetar, en la rama `fase25`, que aún no está en GitHub. Faltan las pruebas de la app con el job `humo` (no se ejecutó el emulador), el guion en el plegable y las dos publicaciones.
 
 ---
 
@@ -68,30 +72,41 @@ Respuestas de Hector (21 dic 2026), todas las recomendadas:
 | Sincronización | fichero `age` firmado por equipo (F10) | `formato` 5 solo si el fichero lleva alguna `marca_sudo` |
 | Versiones | app 0.2.0, escritorio 1.7.1 | app **0.3.0**, escritorio **1.8.0** |
 
-### 2.2 Estructura de carpetas (lo que se toca)
+### 2.2 Estructura de carpetas (lo que se tocó)
 
 ```
 crates/magi-nucleo/src/
-├── almacen/                  migración 14: MARCAS_SUDO
-├── sincronizacion/           marca_sudo, formato 5, importar y quitar marcas por equipo
-├── deliberacion/
-│   └── comprobaciones.rs     CASPER-3 por SSH en el equipo de pruebas
-└── terminal/                 historial, enlaces, pegado, ratón y teclas (de la F15)
-crates/magi-movil/src/
-├── api.rs                    lo nuevo expuesto a Kotlin
-├── conexiones.rs             reconexión automática y túneles temporales
-├── servicios.rs, snippets.rs sudo bloqueado con marca
-└── deliberacion.rs           equipo de pruebas
-android/app/src/main/kotlin/org/cuatrodetres/magi/
-├── ui/terminal/              modo historial, paneles, enlaces, ratón, fila con ⇧⏎
-├── ui/flota/, ui/servicios/  marcas de sudo
-├── ui/ajustes/               equipo de pruebas, historial, avisos
-└── plataforma/               red (NetworkCallback), notificaciones, portapapeles, ficheros
+├── almacen/                  marcas_sudo.rs (nuevo: MARCAS_SUDO), migraciones.rs (migración 14) y mod.rs
+├── sincronizacion/           formato.rs (formato 5), elementos.rs (marca_sudo), lector.rs (lectura acotada),
+│                             aplicacion.rs y mod.rs (rehacer MARCAS_SUDO, conservar las marcas propias)
+├── deliberacion/             comprobaciones.rs: CASPER-3 por SSH en el equipo de pruebas; mod.rs y tests.rs
+├── terminal/                 emulador.rs y tramos.rs (lo de la F15 que activa el móvil)
+└── registro.rs               marca_sudo_respetada
+crates/magi-nucleo/tests/     sincronización (sesiones, pasada y lectura) con marcas y formato 5
+crates/magi-movil/
+├── src/marcas.rs             marcas de sudo y sudo bloqueado (nuevo)
+├── src/api.rs, retrollamadas.rs   lo nuevo expuesto a Kotlin y sus eventos
+├── src/gestor.rs             pestañas, reconexión, historial y selección
+├── src/servicios.rs, ejecuciones.rs, deliberacion.rs, ajustes.rs, flota.rs, inventario.rs, sincro.rs…
+└── tests/                    marcas_sudo_movil_e2e, casper_movil_e2e e historial_movil_e2e (nuevas)
+android/app/src/
+├── main/kotlin/org/cuatrodetres/magi/
+│   ├── plataforma/Notificaciones.kt   canal «Avisos de sesiones» (nuevo)
+│   ├── ui/terminal/          PantallaHistorial.kt (nuevo), PantallaTerminal, LienzoTerminal,
+│   │                         FilaTeclas (⇧⏎) y EntradaTerminal
+│   ├── ui/ajustes/           PantallaAjustesAvisos.kt (nuevo) y equipo de pruebas
+│   ├── ui/modelos/ModelosF25.kt (nuevo); ui/flota/, ui/servicios/, ui/sesiones/, ui/tuneles/
+│   └── ui/vistaModelo/, nucleo/, preferencias/   terminal, puente con magi-movil y ajustes
+├── main/res/values/strings_f25.xml y AndroidManifest.xml (notificaciones)
+├── test/                     pruebas JVM de modelos, del terminal y de FuenteNucleoReal
+└── androidTest/              PruebaNotificacionesF25.kt (nueva)
 src/
-├── servidor/puerta_libre.rs  publicar marcas y pasada sin ventanas
-├── servidor/servicios.rs     sudo bloqueado por marcas de otros equipos
-├── sincronizacion/           exportar marcas y rehacer MARCAS_SUDO
-└── protocolo.rs              v14: MarcasSudo
+├── servidor/marcas_sudo.rs   marcas propias, pasada sin ventanas y aviso de formato_nuevo (nuevo)
+├── servidor/                 mod.rs, puerta_libre.rs, puerta_peticiones.rs y servicios.rs: sudo con marca
+├── sincronizacion/           mod.rs, cli.rs y equipos.rs: exportar marcas y rehacer MARCAS_SUDO
+├── protocolo.rs              v14: MarcasSudo
+└── ui/                       flota.rs, ficha.rs y servicios.rs: marcas de otros equipos
+tests/marcas_sudo.rs          (nuevo), con las de sincronización, almacén y servidor al día
 docs/
 ├── formato-sincronizacion.md marca_sudo y formato 5
 └── manual/                   app-android.md, pestanas-y-terminal.md, seguridad.md, sincronizacion.md,
@@ -133,8 +148,8 @@ docs/
 ┌─ EQUIPOS (F10) ────────┐  ┌─ MARCAS_SUDO (F25, mig. 14) ─┐  ┌─ HOSTS (F1) ─────────────────┐
 │ id                     │  │ id                           │  │ id, nombre, …                │
 │ nombre, plataforma     │─<│ equipo_id → EQUIPOS          │>─│ columnas propias del equipo  │
-│ (desktop, android)     │  │ host_id → HOSTS              │  │ (F15): permiso del           │
-└────────────────────────┘  │ tipo: via_libre | retenida   │  │ portapapeles, sin viajar     │
+│ (desktop, android)     │  │ host_id → HOSTS              │  │ (F15): portapapeles_remoto,  │
+└────────────────────────┘  │ tipo: via_libre | retenida   │  │ sin viajar                   │
                             │ motivo, desde                │  └──────────────────────────────┘
                             │ ptrace (bool)                │
                             │ recibida_en                  │
@@ -166,18 +181,20 @@ Las marcas de sudo **de los demás equipos**, tal como llegaron en su último fi
 |---|---|
 | `host` | El host, con la referencia de siempre en la sincronización |
 | `tipo` | `via_libre` o `retenida` |
-| `motivo` | Texto corto, sin secretos |
+| `motivo` | Texto corto, sin secretos; saneado y recortado a 200 caracteres |
 | `desde` | Época en segundos |
 | `ptrace` | Booleano |
 
 - Un fichero sale con `formato` 5 solo si lleva alguna marca (D220). Un equipo con una versión anterior lo rechaza como `formato_nuevo` (T74) y lo dice.
 - Las marcas no se fusionan con el inventario: son estado del equipo que las pone, como su lista de equipos.
+- Una marca por host y tipo, ordenadas por host y tipo para que el hash canónico del fichero sea estable (D552).
+- Solo la pasada del servidor pone y quita las marcas propias: la de una ventana conserva las del fichero propio tal como estaban, porque no conoce las vías ni las retenciones del servidor (D552).
 
 ### 3.4 Cambios en tablas existentes
 
-- **HOSTS:** sin cambios. El permiso del portapapeles por host es la columna propia del equipo de la F15 (migración 10); en el móvil se usa por primera vez.
+- **HOSTS:** sin cambios. El permiso del portapapeles por host es `portapapeles_remoto`, la columna propia del equipo de la F15 (migración 10); en el móvil se usa por primera vez.
 - **REGISTRO:** tipos nuevos `marca_sudo_respetada` (un sudo que no salió por una marca de otro equipo: host, equipo, tipo) e `historial_guardado` en el móvil (ya existe en el escritorio).
-- **DELIBERACIONES:** CASPER-3 anota en su detalle `donde` (el equipo de pruebas) cuando corre desde el móvil.
+- **DELIBERACIONES:** cuando CASPER-3 corre desde el móvil, su veredicto empieza por «en <equipo de pruebas>» y lleva la salida recortada; ese veredicto pasa también al detalle de REGISTRO (D555). En el escritorio, el detalle no cambia.
 
 ### 3.5 Diagramas de estados
 
@@ -211,10 +228,12 @@ Las marcas de sudo **de los demás equipos**, tal como llegaron en su último fi
 **Túnel temporal de un enlace:**
 
 ```
- pedido ──► abierto (127.0.0.1:<libre> → host:<puerto>) ──► cerrado (al cerrar la pestaña o a mano)
+ pedido ── el host acepta el puerto (prueba direct-tcpip) ──► abierto (127.0.0.1:<libre> → host:<puerto>)
    └── el host no acepta el puerto ──► fallido (mensaje, nada abierto)
+ abierto ── se cierra su pestaña, o a mano ──► cerrado (no se relanza)
 
- Inválidas: escuchar fuera de 127.0.0.1 (T47); abrir el navegador antes de que el túnel escuche.
+ Inválidas: escuchar fuera de 127.0.0.1 (T35); escuchar antes de que el host acepte el puerto; abrir el
+ navegador antes de que el túnel escuche; relanzar desde la interfaz un temporal cerrado.
 ```
 
 **Copia del remoto al portapapeles (OSC 52):**
@@ -224,6 +243,8 @@ Las marcas de sudo **de los demás equipos**, tal como llegaron en su último fi
    ├── sin permiso ──► pendiente ── «Permitir» antes de 60 s ──► entregada y permiso guardado
    │                       └── pasan 60 s o «Ahora no» ──► descartada
    └── más de 1 MiB ──► descartada (aviso)
+
+ Pendientes: como mucho 16 a la vez y 4 MiB entre todas (D558).
 
  Inválidas: que el remoto lea el portapapeles; entregar sin permiso.
 ```
@@ -242,10 +263,15 @@ cambia una vía libre o una retención (abre, se suspende, cierra, se retiene, s
  ├── espera 10 s por si llegan más cambios
  ├── ¿hay sincronización configurada? ── no ──► fin (no hay a quién avisar)
  └── pasada de sincronización desde el servidor, haya ventanas o no
-       ├── escribe su fichero con sus marcas (formato 5 si hay alguna; si no, el de siempre)
-       ├── la carpeta no está o falla la escritura ──► aviso en el log y reintento en la siguiente
+       ├── escribe su fichero con sus marcas (formato 5 si hay alguna; si no, el de siempre),
+       │   una por host y tipo, ordenadas
+       ├── la carpeta no está, falla la escritura o el llavero está bloqueado ──► aviso en el log
+       │   y otra pasada programada (el cambio no se pierde)
+       ├── las marcas cambiaron durante la pasada ──► otra pasada programada
        └── primera marca de este equipo ──► aviso: «los equipos con versiones anteriores dejarán
            de leer este equipo hasta actualizarse»
+
+las pasadas de las ventanas conservan las marcas del fichero propio: solo el servidor las pone y las quita
 ```
 
 ### 4.2 Sudo en un host marcado (móvil, otro escritorio o Termux)
@@ -304,11 +330,12 @@ toque sobre «http://localhost:5173/informe» en la pestaña de db-01
  ├── diálogo con la URL completa y el host resaltado
  ├── http o https a un nombre normal ──► Abrir (navegador del móvil) o Copiar
  └── localhost, 127.0.0.1 o [::1] ──► «Abrir con túnel temporal»
-       ├── busca un puerto libre en 127.0.0.1 del móvil
-       ├── abre el túnel a db-01:5173 por la conexión de la pestaña
+       ├── prueba por la conexión de la pestaña que db-01 acepta el puerto 5173 (direct-tcpip)
        │     └── el host no acepta ──► «db-01 no deja abrir el puerto 5173» (nada abierto)
+       ├── escucha en un puerto libre de 127.0.0.1 del móvil
        ├── reescribe la URL (127.0.0.1:41873) y la pasa al navegador
-       └── el túnel sale en Túneles como temporal y se cierra al cerrar la pestaña o a mano
+       └── el túnel sale en Túneles como temporal y se cierra al cerrar la pestaña o a mano;
+           cerrado, la interfaz no ofrece relanzarlo
 ```
 
 ### 4.6 Un aviso del remoto
@@ -334,7 +361,8 @@ el remoto pide copiar (Claude Code, Vim, tmux)
  ├── más de 1 MiB ──► descartada, aviso
  ├── host con permiso ──► al portapapeles y aviso «db-01 copió 1,2 KiB»
  └── sin permiso ──► aviso «db-01 quiere copiar al portapapeles · Permitir»
-       ├── Permitir antes de 60 s ──► se entrega y el permiso queda guardado en el móvil
+       │              (pendientes: como mucho 16 y 4 MiB entre todas)
+       ├── Permitir antes de 60 s ──► se entrega y el permiso queda en portapapeles_remoto
        └── 60 s o «Ahora no» ──► descartada
 ```
 
@@ -381,14 +409,14 @@ MAGI no tiene API HTTP: «endpoints» son los mensajes del protocolo cliente ⇄
 
 | Elemento | Notas |
 |---|---|
-| `marca_sudo{host, tipo, motivo, desde, ptrace}` | En el fichero del equipo que la pone. `formato` 5 solo si hay alguna; se siguen leyendo los formatos 1 a 4 |
+| `marca_sudo{host, tipo, motivo, desde, ptrace}` | En el fichero del equipo que la pone: una por host y tipo, ordenadas por host y tipo, con el motivo recortado a 200 caracteres. `formato` 5 solo si hay alguna; se leen los formatos 1 a 5 y el 6 se rechaza como `formato_nuevo` |
 
 ### 5.2 Protocolo cliente ⇄ servidor del escritorio (v14)
 
 | Mensaje | Dirección | Notas |
 |---|---|---|
 | `VERSION_PROTOCOLO` = 14 | ambos | Una ventana v13 con un servidor v14 recibe el aviso de versión de siempre |
-| `MarcasSudo{lista}` | servidor → ventanas | Lista completa de las marcas de otros equipos: equipo, host, tipo, motivo, desde y ptrace. Al conectarse y cada vez que cambia |
+| `MarcasSudo{lista}` | servidor → ventanas | Lista completa de las marcas de otros equipos: equipo, host, tipo, motivo, desde y ptrace. Al conectarse, en la bienvenida (detrás de `Bienvenida` y antes de `AgentesConectados`, que `magi agentes` usa como fin de lectura; D551), y cada vez que cambia |
 | `ComprobarSudo` y aprobaciones de sudo (F13, F18) | ventana ⇄ servidor | Con una marca de otro equipo, responden «marcado por <equipo>» y no mandan nada al host |
 
 ### 5.3 `magi-movil` (UniFFI)
@@ -396,12 +424,13 @@ MAGI no tiene API HTTP: «endpoints» son los mensajes del protocolo cliente ⇄
 | Función o evento | Notas |
 |---|---|
 | `marcas_sudo()` y evento `marcas_cambiadas` | Lo que Flota, la ficha y Servicios enseñan |
-| `historial_abrir(pestana)`, `historial_buscar(texto, regex, sentido)`, `historial_seleccionar(desde, hasta)`, `historial_copiar()`, `historial_guardar(destino)` | El modo historial; `historial_guardar` escribe en el descriptor que da Android |
+| `historial_abrir(pestana)`, `historial_buscar(texto, regex, sentido)`, `historial_seleccionar(desde, hasta)`, `historial_copiar()`, `historial_guardar(destino)` | El modo historial; `historial_guardar` escribe en el descriptor que da Android. Sin función de cierre: la captura (hasta 8 MiB) se sustituye al abrir otro historial o al cerrar la sesión (D556). La búsqueda da hasta 10 000 coincidencias |
 | `enlaces_visibles(pestana)` y `abrir_tunel_temporal(pestana, puerto)` → `puerto_local` | Enlaces y túnel temporal |
-| Eventos `titulo`, `aviso` (campana, OSC 9, OSC 777), `copia_remota`, `estado_reconexion` | Lo que la app convierte en nombre de pestaña, notificación, permiso o estado |
+| Eventos `titulo`, `aviso` (campana, OSC 9, OSC 777), `copia_remota`, `estado_reconexion` | Lo que la app convierte en nombre de pestaña, notificación, permiso o estado; en Kotlin llegan por `eventosTerminal`, un `SharedFlow` con dos consumidores (D559) |
 | `foco(pestana, sí/no)`, `tecla(pestana, tecla, modificadores)`, `pegar(pestana, texto)`, `raton(pestana, evento)` | El núcleo codifica según pida el remoto (kitty, `modifyOtherKeys`, pegado entre corchetes, SGR) |
-| `permitir_portapapeles(host)` | Guarda el permiso en la columna propia del equipo |
+| `permitir_portapapeles(host)` | Guarda el permiso en `HOSTS.portapapeles_remoto`, la columna propia del equipo (F15) |
 | `equipo_de_pruebas()` y `fijar_equipo_de_pruebas(host)` | El ajuste de CASPER-3 |
+| Versión del crate | `magi-movil` lleva la de la app (0.3.0): es la que responden DA2 y XTVERSION (D557) |
 
 ### 5.4 Errores y mensajes para la persona
 
@@ -542,7 +571,7 @@ MAGI (app)
 - **`⇧⏎`** va en la fila de teclas, entre las flechas y el teclado; manda Mayús+Intro con la codificación que pida el remoto (teclado de kitty o `modifyOtherKeys`), que es lo que Claude Code usa para el salto de línea.
 - **Paneles:** se ofrecen solo con la ventana ancha (plegable abierto o móvil en horizontal). El panel enfocado lleva el borde de acento; al plegar, queda ese panel y el otro sigue vivo.
 - **Marcas:** el aviso de una marca va en ámbar arriba de Servicios y en la ficha; en Flota, un `⚠` junto al host. Nunca solo con color: el texto lo dice.
-- **Notificaciones:** un canal propio («Avisos de sesiones»), visibilidad privada en la pantalla de bloqueo y agrupadas por pestaña.
+- **Notificaciones:** un canal propio (`magi_avisos_sesiones`, «Avisos de sesiones», de importancia alta), visibilidad privada en la pantalla de bloqueo y agrupadas por pestaña. El permiso se pide una vez, tras un diálogo con su porqué, y queda anotado en DataStore (D559).
 - **Accesibilidad:** objetivos táctiles de 48 dp en la fila de teclas y en los botones del historial; textos para TalkBack en `⇧⏎`, el buscador y el aviso de copia.
 
 ---
@@ -553,29 +582,37 @@ MAGI (app)
 
 ```python
 def marcas_propias(libres):
-    marcas = []
+    marcas = {}                                         # una por (host, tipo)
     for via in libres.vias_vivas():                     # abierta, suspendida o cerrándose
         for host in via.hosts_con_actividad_o_abiertos():
-            marcas.append(Marca(host, "via_libre", motivo=f"{via.agente} · {via.modo}",
-                                desde=via.desde(host), ptrace=via.ptrace_abierto(host)))
+            marcas.setdefault((host, "via_libre"), Marca(
+                host, "via_libre", motivo=sanear(f"{via.agente} · {via.modo}")[:200],
+                desde=via.desde(host), ptrace=via.ptrace_abierto(host)))
     for host_id, sueltas in libres.retenciones().items():
         if libres.via_del_host(host_id):                # la vía ya pone su marca
             continue
-        marcas.append(Marca(host_id, "retenida", motivo=sueltas[0].motivo,
-                            desde=min(s.desde for s in sueltas),
-                            ptrace=any(s.ptrace for s in sueltas)))
-    return marcas
+        marcas[(host_id, "retenida")] = Marca(
+            host_id, "retenida", motivo=sanear(sueltas[0].motivo)[:200],
+            desde=min(s.desde for s in sueltas), ptrace=any(s.ptrace for s in sueltas))
+    return [marcas[k] for k in sorted(marcas)]          # orden estable para el hash (D552)
 ```
 
 - Se recalculan al cambiar cualquier vía o retención; si cambian, el servidor programa una pasada a los 10 s (agrupando) y la hace aunque no haya ventanas.
 - `formato` del fichero: 5 si hay alguna marca; si no, el mínimo de siempre (D220).
-- El motivo nunca lleva rutas ni salidas: solo el código de la 18c o «agente · modo».
+- El motivo nunca lleva rutas ni salidas: solo el código de la 18c o «agente · modo», saneado y recortado a 200 caracteres.
+- Una marca por host y tipo, ordenadas por host y tipo: el hash canónico del fichero no cambia si no cambian las marcas (D552).
+- Si las marcas cambian durante una pasada, o la pasada falla (carpeta, escritura o un llavero bloqueado, como el de fichero en Termux), se programa otra: el fallo queda en el log y el cambio no se pierde (D554).
+- Solo la pasada del servidor, que pasa su lista, pone y quita las marcas propias. La de una ventana las conserva tal como están en el fichero propio (`conservar_marcas_propias`), porque no conoce las vías ni las retenciones del servidor (D552).
 
 ### 7.2 Respetar las marcas de los demás
 
 ```python
 def puede_mandar_sudo(host_id, bd, equipo_local):
-    marcas = bd.marcas_sudo(host_id)                    # solo de otros equipos
+    try:
+        marcas = bd.marcas_sudo(host_id)                # solo de otros equipos
+    except ErrorBD:                                     # falla cerrado (D553)
+        olvidar_contrasena_en_memoria(host_id)
+        return Denegado(motivo="marcas ilegibles")
     if not marcas:
         return Permitido()
     m = marcas[0]
@@ -590,11 +627,13 @@ def puede_mandar_sudo(host_id, bd, equipo_local):
 
 - Lo miran todos los caminos que mandan una contraseña: en el móvil, Servicios, snippets con sudo y `sudo_comprobar`; en el escritorio y en Termux, Servicios, `ComprobarSudo` y el sudo de los agentes fuera de una vía propia.
 - Las marcas propias no pasan por aquí: el propio equipo ya tiene su retención (18c).
+- Si no se pueden leer las marcas, falla cerrado: la contraseña no sale y se olvida la que hubiera en memoria (D553).
 - Una marca vieja no caduca sola: sigue hasta que el equipo que la puso la quite, o hasta quitar ese equipo de la sincronización (R246).
 
 ### 7.3 Importar marcas en cada pasada
 
 - Al leer el fichero de un equipo, en la misma transacción que el resto: borrar sus filas de MARCAS_SUDO e insertar las del fichero cuyo host exista en el inventario fusionado; las de hosts desconocidos se ignoran.
+- Los ficheros se leen con `carpeta::leer`: sin seguir enlaces (`O_NOFOLLOW`) y con tope de tamaño.
 - Un fichero que no se puede leer (firma, `formato_nuevo`) no toca sus marcas anteriores: se quedan las últimas buenas.
 - Al quitar un equipo, se borran sus marcas.
 - Al cambiar MARCAS_SUDO: el servidor del escritorio manda `MarcasSudo` a las ventanas; `magi-movil` lanza `marcas_cambiadas` y olvida las contraseñas en memoria de los hosts recién marcados.
@@ -619,9 +658,9 @@ def casper3_movil(destino, ajustes, conexiones):
     return Aprobado() if r.codigo == 0 else Rechazo(recortar(r.salida, 4096))
 ```
 
-- La línea endurecida es la de T168 (`PATH` del sistema delante, `command sh -c`, sin funciones importadas).
+- La línea endurecida es la de T168 (`PATH` del sistema delante, `command sh -c`, sin funciones importadas): `linea_endurecida` repite la limpieza de arranque de `agentes.sh` y la `RUTA_SISTEMA` común.
 - El equipo de pruebas es un ajuste del móvil (no viaja): un host SSH del inventario.
-- DELIBERACIONES guarda `donde` = el equipo de pruebas, y la salida recortada.
+- El veredicto empieza por «en <equipo de pruebas>» y lleva la salida recortada; DELIBERACIONES lo guarda y, solo en el móvil, pasa también al detalle de REGISTRO (D555).
 
 ### 7.5 Historial y búsqueda
 
@@ -630,6 +669,8 @@ def casper3_movil(destino, ajustes, conexiones):
 - Copiar une las líneas envueltas y quita los espacios finales; más de 1 MiB no se copia y se propone guardar.
 - Guardar usa el selector de Android (crear documento): nunca sobrescribe; el Registro anota `historial_guardado` sin el contenido.
 - Con la pantalla alternativa (Vim, htop, Claude Code a pantalla completa), el modo historial dice «este programa tiene su propio historial».
+- La búsqueda da hasta 10 000 coincidencias. La selección vive en el gestor de `magi-movil` y se limpia al cerrar; `historial_guardar` escribe por el descriptor que da Android sin cerrarlo (es de Android).
+- La captura del modo historial (hasta 8 MiB) se queda hasta abrir otro historial o cerrar la sesión: no hay función de cierre (D556, R251).
 
 ### 7.6 Teclado, pegado y ratón
 
@@ -639,6 +680,7 @@ def casper3_movil(destino, ajustes, conexiones):
 - Salida sincronizada (modo 2026): el lienzo espera al final del bloque para pintar (con el tope de tiempo de la F15).
 - Foco (modo 1004): foco al volver la app al frente o enfocar el panel; se pierde al irse.
 - Título (OSC 0 y 2): nombre de la pestaña mientras la persona no la haya renombrado.
+- DA2 y XTVERSION: en el móvil, la versión de la app (0.3.0, porque `magi-movil` la sigue, D557); en el escritorio, DA2 `10800` (1.8.0).
 
 ### 7.7 Paneles
 
@@ -649,6 +691,7 @@ def paneles_disponibles(ventana):
 
 - Cada panel enseña una pestaña con su propio tamaño en filas y columnas; el redimensionado sigue la F7 (agrupación de 50 ms y tamaños saneados).
 - Al pasar a una ventana estrecha, queda el panel enfocado; la otra pestaña sigue viva.
+- `dosPaneles` guarda las dos pestañas aunque la ventana se estreche; al cerrar la pestaña de un panel, la del derecho pasa al izquierdo, para no enseñar dos veces la misma (D559).
 
 ### 7.8 Casos especiales
 
@@ -656,6 +699,8 @@ def paneles_disponibles(ventana):
 - **El mismo host marcado por dos equipos:** se enseñan las dos; cualquiera bloquea.
 - **Notificaciones sin permiso:** la app sigue; se pide al volver a abrirla, con su porqué, una vez.
 - **Túnel temporal con el móvil sin red:** falla con el mensaje de la conexión; no queda nada abierto.
+- **Marcas que no se pueden leer:** falla cerrado; no sale ninguna contraseña de sudo (D553).
+- **Termux con el llavero de fichero bloqueado:** el equipo no puede firmar su fichero; la pasada de las marcas falla con aviso y vuelve a intentarlo, y mientras tanto sus marcas no salen (R252).
 
 ---
 
@@ -663,11 +708,12 @@ def paneles_disponibles(ventana):
 
 **Seguridad**
 
-- Ningún equipo manda la contraseña de sudo a un host marcado por otro (T175); las marcas no llevan secretos ni rutas.
+- Ningún equipo manda la contraseña de sudo a un host marcado por otro (T175); las marcas no llevan secretos ni rutas. Si no se pueden leer, la contraseña tampoco sale (falla cerrado, D553).
+- Los ficheros de sincronización se leen sin seguir enlaces y con tope de tamaño.
 - Un fichero con un formato que no se entiende se rechaza entero (T74): nunca se leen marcas a medias.
 - CASPER-3 por SSH solo corre en el host elegido, con la línea endurecida, la entrada vacía y su plazo.
 - OSC 52 solo escribe y solo con permiso por host; el remoto nunca lee el portapapeles.
-- Los túneles temporales escuchan solo en `127.0.0.1` (T47).
+- Los túneles temporales escuchan solo en `127.0.0.1` (T35).
 - Las notificaciones no enseñan contenido en la pantalla de bloqueo y recortan el texto del remoto a 80 caracteres.
 
 **Protección de datos (RGPD)**
@@ -681,7 +727,8 @@ def paneles_disponibles(ventana):
 **Rendimiento**
 
 - Una marca llega a los demás en lo que tarde la pasada (10 s de agrupación) más lo que tarde el transporte del usuario (R245).
-- Historial: 10 000 líneas por pestaña con tope de memoria; la búsqueda corre en el núcleo, fuera del hilo de la interfaz.
+- Historial: 10 000 líneas por pestaña con tope de memoria; la búsqueda corre en el núcleo, fuera del hilo de la interfaz, y da hasta 10 000 coincidencias; la captura del modo historial, hasta 8 MiB.
+- OSC 52: como mucho 16 copias pendientes y 4 MiB entre todas.
 - Reconexión: espera creciente hasta 30 s, sin gastar batería en bucle.
 
 **Accesibilidad**
@@ -696,11 +743,11 @@ def paneles_disponibles(ventana):
 |---|---|---|
 | Sincronización (F10) | Las marcas viajan en el fichero de cada equipo | `formato` 5 solo con marcas |
 | Android: red | Reconectar al volver la red | `ConnectivityManager.NetworkCallback` |
-| Android: notificaciones | Avisos del remoto | Canal propio, permiso `POST_NOTIFICATIONS` (Android 13+), visibilidad privada |
+| Android: notificaciones | Avisos del remoto | Canal `magi_avisos_sesiones`, de importancia alta; permiso `POST_NOTIFICATIONS` (Android 13+), pedido una vez tras su porqué; visibilidad privada |
 | Android: almacenamiento | Guardar el historial | Selector de documentos (crear), sin permisos de almacenamiento |
 | Android: navegador | Abrir enlaces | Intent de ver la URL |
 | Android: ventana | Dos paneles | Clase de ancho de ventana (Jetpack WindowManager) |
-| SSH | CASPER-3 en el equipo de pruebas y túneles temporales | Con la clave del móvil y los plazos de T32 |
+| SSH | CASPER-3 en el equipo de pruebas y túneles temporales | Con la clave del móvil y los plazos de T32; el túnel temporal prueba `direct-tcpip` antes de escuchar |
 
 ---
 
@@ -715,6 +762,15 @@ def paneles_disponibles(ventana):
 - **D548 — Pestañas: renombrar y mover, sin escribir en varias** (Hector, 21 dic). En el móvil es fácil equivocarse de pestaña.
 - **D549 — MARCAS_SUDO como tabla y protocolo v14** (analista). Una tabla en el núcleo (migración 14) para que el móvil y el escritorio las tengan sin conexión y tras un reinicio; `MarcasSudo` para las ventanas. Descartado: tenerlas solo en memoria (se perderían al reiniciar hasta la siguiente pasada).
 - **D550 — Versiones** (analista). App 0.3.0; escritorio 1.8.0 (MINOR: migración 14, `formato` 5 y protocolo v14, T68).
+- **D551 — `MarcasSudo` va en la bienvenida, antes de `AgentesConectados`** (implementación, 21 dic). Todo lo que necesita una ventana nueva llega detrás de `Bienvenida` y antes de `AgentesConectados`, que `magi agentes` usa como fin de lectura; las pruebas de fases anteriores que leían la bienvenida saltan también `MarcasSudo`. Descartado: mandarla detrás (`magi agentes` no la leería).
+- **D552 — Marcas propias: una por host y tipo, ordenadas, y solo el servidor las quita** (implementación, 21 dic). El motivo va saneado y recortado a 200 caracteres, y el orden por host y tipo deja estable el hash canónico, sin cambiar el formato. La pasada de una ventana conserva las del fichero propio (`conservar_marcas_propias`) porque no conoce las vías ni las retenciones del servidor; la del servidor pasa su lista y puede retirarlas. Descartado: que cualquier pasada las recalcule (una ventana las borraría).
+- **D553 — Sudo falla cerrado** (implementación, 21 dic). Si no se pueden leer las marcas, la contraseña no sale y se olvida la que hubiera en memoria. Descartado: seguir como si no hubiera marcas.
+- **D554 — La pasada de las marcas se vuelve a programar** (implementación, 21 dic). Agrupa 10 s; si las marcas cambian durante la pasada o la pasada falla, se programa otra. El fallo queda en el log y el cambio no se pierde.
+- **D555 — CASPER-3 del móvil dice dónde corrió en su veredicto** (implementación, 21 dic). El veredicto empieza por «en <equipo de pruebas>» y lleva la salida recortada; DELIBERACIONES lo guarda y, solo en el móvil, pasa también al detalle de REGISTRO. En el escritorio, el detalle no cambia.
+- **D556 — El historial del móvil no tiene función de cierre** (implementación, 21 dic). La captura del núcleo, de hasta 8 MiB, se sustituye al abrir otro historial o al cerrar la sesión; la selección vive en el gestor y se limpia al cerrar; la búsqueda da hasta 10 000 coincidencias. Descartado: `historial_cerrar` (API fuera del checklist). Queda R251.
+- **D557 — `magi-movil` lleva la versión de la app** (implementación, 21 dic). Sube a 0.3.0 para que DA2 y XTVERSION respondan la versión de la app y no la 0.1.0 interna. El escritorio responde DA2 `10800`.
+- **D558 — OSC 52 y túnel temporal, acotados** (implementación, 21 dic). El permiso va en `HOSTS.portapapeles_remoto`; las copias pendientes caducan a los 60 s, como mucho 16 y 4 MiB entre todas, y una lectura nunca se contesta. El túnel temporal prueba `direct-tcpip` antes de escuchar en `127.0.0.1`, y uno cerrado no se relanza desde la interfaz.
+- **D559 — Notificaciones y paneles en la app** (implementación, 21 dic). Canal `magi_avisos_sesiones`, de importancia alta y visibilidad privada; el permiso se pide una vez, tras un diálogo con su porqué, y queda en DataStore; `eventosTerminal` es un `SharedFlow` con buffer para dos consumidores (notificaciones, y barra o diálogo). `dosPaneles` guarda las dos pestañas aunque la ventana se estreche, y al cerrar la pestaña de un panel, la del derecho pasa al izquierdo.
 
 ---
 
@@ -729,11 +785,14 @@ def paneles_disponibles(ventana):
 
 **Estimación:** ~4 semanas (3 sprints y el cierre). Supuestos: la lógica de la terminal ya está en el núcleo (F15); la 18c está fusionada; el emulador de la CI y el job `humo` sirven para las pruebas instrumentadas; el plegable (Honor) para el guion. Las 67 de la tabla y los 3 pasos del desarrollador suman 70.
 
+**Cómo quedó (informe del 21 dic):** 66/70 en una sesión. Pruebas del núcleo (`sincronizacion_sesiones`, `sincronizacion_pasada_e2e` y `sincronizacion_lectura`, y unitarias de deliberación y terminal), de `magi-movil` (`marcas_sudo_movil_e2e`, `casper_movil_e2e`, `historial_movil_e2e` y `deliberacion_movil_e2e`; las de caja, con `sh` real), del escritorio (`marcas_sudo`, `sincronizacion_pasada_e2e` y `almacen`, con el servidor SSH de pruebas y sin red externa) y de la app (JVM, y una instrumentada nueva, `PruebaNotificacionesF25.kt`). 36 instantáneas pasan de protocolo 13 y 1.7.1 a 14 y 1.8.0. Las pruebas JVM pasaron y `androidTest` compila, pero no se ejecutó el emulador ni el job `humo`: esa funcionalidad queda abierta hasta que lo pase la CI.
+
 **Pasos del desarrollador**
 
-1. Fusionar la 18c en `main` y pasar el prompt de la F25 en una rama `fase25` desde `main`.
-2. El guion de validación en el plegable (abajo).
-3. Publicar la app 0.3.0 (`android-v0.3.0`, con Obtainium) y la 1.8.0 del escritorio.
+1. Fusionar la 18c en `main` y pasar el prompt de la F25 en una rama `fase25` desde `main`. Hecho el 21 dic (PR #28 y `v1.7.1`; la F25, implementada ese día).
+2. Subir la rama `fase25` y abrir el PR: la CI tiene que pasar entera, con el job `humo` (las pruebas instrumentadas de la app).
+3. El guion de validación en el plegable (abajo).
+4. Publicar la app 0.3.0 (`android-v0.3.0`, con Obtainium) y la 1.8.0 del escritorio.
 
 **Guion de validación de la F25** (en el plegable, con el portátil como escritorio)
 
@@ -749,6 +808,8 @@ def paneles_disponibles(ventana):
 10. Desde Vim o tmux por OSC 52, copia algo: primero pide permiso; con el permiso, copia sin preguntar.
 11. Renombra una pestaña y muévela; el título del remoto ya no le cambia el nombre.
 
+**En Termux y en macOS** (aparte de los 11 pasos; las marcas no se probaron a mano allí): abre una vía libre en ese equipo y comprueba que el móvil ve su marca. En Termux, con el llavero de fichero bloqueado, comprueba que la pasada avisa y que, al desbloquearlo, la marca llega al móvil (R252).
+
 ---
 
 ## 12. Conexiones con Otras Fases
@@ -759,5 +820,6 @@ def paneles_disponibles(ventana):
 - **F13 y F6:** sudo de Servicios y deliberación (CASPER-3).
 - **F15:** la lógica de la terminal en el núcleo, que aquí se activa en el móvil.
 - **F26 (móvil escritor):** con ella el móvil escribirá fichero; las marcas del móvil no hacen falta (el móvil no abre vías libres).
-- **F27 (sesiones persistentes):** usa el historial, la reconexión y las notificaciones de esta fase.
+- **F27 (sesiones persistentes):** usa el historial, la reconexión y las notificaciones de esta fase; si la captura del historial sin cierre molesta, ahí va `historial_cerrar` (R251).
 - **F30 (agentes desde el móvil):** podrá liberar desde el móvil lo que aquí solo se ve.
+- **Cada versión de la app (F26-F30):** sube también `magi-movil` (D557, T181); y en el escritorio, un mensaje nuevo para las ventanas nuevas va detrás de `Bienvenida` y antes de `AgentesConectados` (D551, T178).
