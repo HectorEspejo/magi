@@ -242,6 +242,9 @@ preparar_manual() {
 	obtener_mdbook
 	echo "==> mdBook $MDBOOK_VERSION: $mdbook"
 
+	# `target/web/libro` puede venir de la caché de CI a medias: es una carpeta
+	# generada por este script, así que se parte siempre de cero.
+	rm -rf -- "$libro"
 	argumentos=(preparar-manual --etiqueta "$etiqueta_escritorio" --tema web/manual --salida "$libro")
 	if [[ "$sin_red" -eq 1 || "$manual_de_la_rama" -eq 1 ]]; then
 		echo "==> Preparando el manual de docs/manual/ del árbol de trabajo (enlaces a $etiqueta_escritorio)"

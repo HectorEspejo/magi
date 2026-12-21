@@ -106,11 +106,11 @@ comprobar_binario() {
 
   cabecera="$(readelf -h "$binario" 2>&1)" \
     || error "readelf no puede leer «$binario»: no es un ELF"
-  printf '%s\n' "$cabecera" | grep -Eq '^ *Class: +ELF64$' \
+  printf '%s\n' "$cabecera" | grep -Eq 'Class:.*ELF64' \
     || error "«$binario» no es un ELF de 64 bits"
-  printf '%s\n' "$cabecera" | grep -Eq '^ *Machine: +AArch64$' \
+  printf '%s\n' "$cabecera" | grep -Eq 'Machine:.*AArch64' \
     || error "«$binario» no es aarch64 (el paquete es solo para aarch64-linux-android)"
-  printf '%s\n' "$cabecera" | grep -Eq '^ *Type: +DYN' \
+  printf '%s\n' "$cabecera" | grep -Eq 'Type:.*DYN' \
     || error "«$binario» no es un ejecutable PIE (Android lo exige)"
 
   dinamica="$(readelf -d "$binario" 2>&1)" \
