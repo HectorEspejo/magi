@@ -6,8 +6,8 @@ source: tests/redimensionado/vistas_r.rs
 │  sin peticiones                                                              │
 │ MODOS · 3 ──────────────────────────────────│ CONECTADOS · 0 ── magi_ag_EJEM │
 │▸● libre          etiqueta stagi… 4 h        │  ningún agente conectado: c    │
-│ ● con aprobación web-01          01/01 18:00│  configura uno                 │
-│ ● mirar          grupo producci… 02/01 10:00│                                │
+│ ● con aprobación web-01          12:00      │  configura uno                 │
+│ ● mirar          grupo producci… 01/01 12:00│                                │
 │ ○ mir┌ REHACER LA CLAVE ──────────────────────────────────────────────┐      │
 │ ACTIV│                                                                │──────│
 │  sin │  ¿Rehacer la clave de agentes (magi_ag_EJEM…)?                 │      │

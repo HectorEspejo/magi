@@ -22,11 +22,11 @@ source: tests/redimensionado/vistas_r.rs
                                                   │    Pedida hace 5 min · caduca en 4 min                                                           │
                                                   │  ──────────────────────────────────────────────────────────────────────────────────────────────  │
                                                   │  ÚLTIMO                                                                                          │
-                                                  │    14:05  ejecutar          systemctl status nginx                                  ✓ 0 · libre  │
-                                                  │    14:09  leer_fichero      /etc/nginx/nginx.conf                                     ✓ 3,1 KiB  │
-                                                  │    14:12  ejecutar          df -h                                                   ✓ 0 · libre  │
-                                                  │    14:14  leer_fichero      /srv/app/.env                                            ✕ sensible  │
-                                                  │    14:17  escribir_fichero  /etc/nginx/conf.d/app.conf                              ✕ rechazada  │
+                                                  │    12:00  ejecutar          systemctl status nginx                                  ✓ 0 · libre  │
+                                                  │    12:00  leer_fichero      /etc/nginx/nginx.conf                                     ✓ 3,1 KiB  │
+                                                  │    12:00  ejecutar          df -h                                                   ✓ 0 · libre  │
+                                                  │    12:00  leer_fichero      /srv/app/.env                                            ✕ sensible  │
+                                                  │    12:00  escribir_fichero  /etc/nginx/conf.d/app.conf                              ✕ rechazada  │
                                                   │                                                                                                  │
                                                   │                                                                                                  │
                                                   │                                                                                                  │

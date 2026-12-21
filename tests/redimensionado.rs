@@ -68,6 +68,9 @@ mod vistas_t;
 // Fase 18b: el panel de agentes de la pestaña y MODO con el destino fijo.
 #[path = "redimensionado/vistas_u.rs"]
 mod vistas_u;
+// Fase 18c: SUDO RETENIDO y la retención en MODOS.
+#[path = "redimensionado/vistas_v.rs"]
+mod vistas_v;
 
 #[path = "redimensionado/remoto.rs"]
 mod remoto;

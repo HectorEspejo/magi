@@ -1899,9 +1899,9 @@ fn una_base_nueva_se_abre_en_la_version_actual_y_las_fichas_sobreviven_a_reabrir
 fn el_registro_admite_los_cuatro_tipos_de_sesiones_persistentes() {
     assert_eq!(
         registro::TIPOS.len(),
-        73,
-        "46 de antes, los cuatro de la F16, los seis de la F17, los nueve de la F18 y los \
-         ocho de la F18b"
+        74,
+        "46 de antes, los cuatro de la F16, los seis de la F17, los nueve de la F18, los \
+         ocho de la F18b y uno de la F18c"
     );
     let nuevos = [
         (
@@ -1925,7 +1925,7 @@ fn el_registro_admite_los_cuatro_tipos_de_sesiones_persistentes() {
     let mut todos: Vec<&str> = registro::TIPOS.to_vec();
     todos.sort_unstable();
     todos.dedup();
-    assert_eq!(todos.len(), 73);
+    assert_eq!(todos.len(), 74);
 
     let almacen = almacen();
     let host = crear_host(&almacen, "dev-01");

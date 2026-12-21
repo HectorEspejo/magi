@@ -1,0 +1,26 @@
+---
+source: tests/redimensionado/vistas_r.rs
+---
+ MAGI · SESIÓN ──────────────────────────────────────────────────── hetzner-01 ─
+▸┌ AGENTES · hetzner-01 ──────────────────────────────────────────── sin modo ┐
+▸│  sudo retenido desde HH:MM (proceso vivo)                            │─
+█│  sin modo: los agentes no ven este host (m da uno)                         │
+ │  PENDIENTE · nada que aprobar                                              │
+ │  ÚLTIMO                                                                    │
+ │    sin actividad de agentes en hetzner-01                                  │
+ │                                                                            │
+ │                                                                            │
+ │                                                                            │
+ │                                                                            │
+ │                                                                            │
+ │                                                                            │
+ │                                                                            │
+ │                                                                            │
+ │                                                                            │
+ │                                                                            │
+ │                                                                            │
+ │                                                                            │
+ │                                                                            │
+ ├────────────────────────────────────────────────────────────────────────────┤
+ │  m modo · l liberar sudo · Esc volver                                      │
+ └────────────────────────────────────────────────────────────────────────────┘

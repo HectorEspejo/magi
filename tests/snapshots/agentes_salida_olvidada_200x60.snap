@@ -7,8 +7,8 @@ source: tests/redimensionado/vistas_r.rs
 │ ⚠ claude db-01  escribir_fichero /etc/postgresql/16/main/postgresql.conf                                                                                                                    hace NN m│
 │ MODOS · 3 ───────────────────────────────────────────────────────────────────────────────────────────────────────│ CONECTADOS · 2 ─────────────────────────────────────────────── clave magi_ag_EJEM │
 │▸● libre          etiqueta staging                                                                     4 h        │▸● claude mcp desde HH:MM hace NN s     1 viva                                      │
-│ ● con aprobación web-01                                                                               01/01 18:00│ ● cli    cli desde HH:MM sin llamadas                                             │
-│ ● mirar          grupo produccion                                                                     02/01 10:00│                                                                                   │
+│ ● con aprobación web-01                                                                               12:00      │ ● cli    cli desde HH:MM sin llamadas                                             │
+│ ● mirar          grupo produccion                                                                     01/01 12:00│                                                                                   │
 │ ○ mirar          todos los hosts                                                                      caducado   │                                                                                   │
 │ ACTIVIDAD · 5 ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────│
 │▸ HH:MM:SS claude web-01 leer_fichero /etc/nginx/nginx.conf                                                                                                                  ✓ 3,1 KiB         310 ms │

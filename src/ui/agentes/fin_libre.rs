@@ -257,6 +257,17 @@ pub(crate) fn linea_de_host(
             Style::default().fg(tema.paleta.critico),
         ));
     }
+    if host.retenida {
+        let texto = if host.ptrace.es_abierto() {
+            "sudo retenido (ptrace abierto; ciérralo con kernel.yama.ptrace_scope=1)".to_string()
+        } else {
+            "sudo retenido".to_string()
+        };
+        trozos.push((
+            format!(" {punto} ⚠ {texto}"),
+            Style::default().fg(tema.paleta.acento),
+        ));
+    }
     // Margen (2), la columna del nombre, dos espacios y lo demás.
     let resumen: usize = trozos.iter().map(|(texto, _)| columnas(texto)).sum();
     let en_columna = ancho_nombre.max(columnas(&nombre));
@@ -482,6 +493,8 @@ mod pruebas {
             sin_mirar: 0,
             grupos_sin_comprobar: Vec::new(),
             en_rojo: false,
+            retenida: false,
+            ptrace: crate::agentes::peticiones::Ptrace::Cerrado,
         }
     }
 

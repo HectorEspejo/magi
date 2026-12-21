@@ -430,7 +430,28 @@ fn dibujar_lista(marco: &mut Frame, area: Rect, app: &App, disp: &mut Disposicio
         .position(|fila| matches!(fila, Fila::Elemento(_, indice) if *indice == seleccion))
         .unwrap_or(0);
     let aviso = app.servicios_aviso(host_id);
-    let pie = 1 + usize::from(aviso.is_some());
+    let retenido = app.agentes.retencion(host_id).is_some();
+    let lineas_retencion = if retenido {
+        let texto = app
+            .texto_sudo_retenido(host_id)
+            .unwrap_or_else(|| "sudo retenido · L para ver y liberar".to_string());
+        let texto = if tema.ascii {
+            disposicion::texto_ascii(&texto)
+        } else {
+            texto
+        };
+        let marca = if tema.ascii { '!' } else { '⚠' };
+        let linea = Line::from(Span::styled(
+            format!(" {marca} {texto}"),
+            Style::default()
+                .fg(tema.paleta.acento)
+                .add_modifier(Modifier::BOLD),
+        ));
+        crate::ui::dialogos::envolver(&linea, usize::from(area.width), 2)
+    } else {
+        Vec::new()
+    };
+    let pie = 1 + usize::from(aviso.is_some()) + lineas_retencion.len();
     let alto_filas = usize::from(area.height)
         .saturating_sub(lineas.len() + pie)
         .max(1);
@@ -518,6 +539,7 @@ fn dibujar_lista(marco: &mut Frame, area: Rect, app: &App, disp: &mut Disposicio
         }
     }
     lineas.push(linea_recuento(app, listado, seccion));
+    lineas.extend(lineas_retencion);
     if let Some((texto, error)) = aviso {
         let color = if error {
             tema.paleta.critico

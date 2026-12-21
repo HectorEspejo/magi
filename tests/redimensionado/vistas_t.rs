@@ -45,6 +45,7 @@ fn libre(host_id: i64, host: &str, minutos: i64, estado: EstadoLibre) -> InfoLib
         avisos: Vec::new(),
         recuentos: RecuentosLibre::default(),
         agentes: vec!["claude".to_string()],
+        ptrace: false,
     }
 }
 
@@ -77,6 +78,8 @@ fn host(host_id: i64, nombre: &str, comprobacion: Comprobacion) -> ResumenHostLi
         sin_mirar: 0,
         grupos_sin_comprobar: Vec::new(),
         en_rojo: false,
+        retenida: false,
+        ptrace: magi::protocolo::Ptrace::Cerrado,
     }
 }
 

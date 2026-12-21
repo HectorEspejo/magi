@@ -285,6 +285,53 @@ pub enum ClasePreparado {
     Verificaciones,
 }
 
+/// El `error` de `LibrePreparado` cuando el shell de acceso no es POSIX
+/// (Fase 18c).
+pub const SHELL_NO_SOPORTADO: &str = "shell_no_soportado";
+
+/// Lo que recibe un agente cuando el shell de acceso es csh o tcsh (Fase 18c,
+/// informe §5.2).
+pub const MENSAJE_CSH_AGENTE: &str =
+    "El shell de acceso de este host es csh o tcsh: MAGI no puede ejecutar nada en él. Pide a la persona que lo cambie (chsh) o que use otro usuario.";
+
+/// Cómo está ptrace en el host (Fase 18c): `abierto` si `ptrace_scope` es 0,
+/// no hay Yama o no se pudo leer; `cerrado` con 1, 2 o 3; `no_aplica` fuera de
+/// Linux.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Ptrace {
+    Abierto,
+    #[default]
+    Cerrado,
+    NoAplica,
+}
+
+impl Ptrace {
+    #[must_use]
+    pub const fn como_texto(self) -> &'static str {
+        match self {
+            Self::Abierto => "abierto",
+            Self::Cerrado => "cerrado",
+            Self::NoAplica => "no_aplica",
+        }
+    }
+
+    #[must_use]
+    pub fn de_texto(texto: &str) -> Option<Self> {
+        match texto {
+            "abierto" => Some(Self::Abierto),
+            "cerrado" => Some(Self::Cerrado),
+            "no_aplica" => Some(Self::NoAplica),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn es_abierto(self) -> bool {
+        matches!(self, Self::Abierto)
+    }
+}
+
 /// Lo que se supo de un host al preparar la vía libre (`LibrePreparado`). No
 /// cambia nada en el host.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -309,6 +356,10 @@ pub struct HostPreparado {
     pub foto_posible: bool,
     #[serde(default)]
     pub error: Option<String>,
+    /// Si el host tiene ptrace abierto (Fase 18c): amarillo y retiene la
+    /// contraseña después de una vía con actividad.
+    #[serde(default)]
+    pub ptrace: Ptrace,
 }
 
 /// El permiso de sudo de un host con vía libre (informe §7.6).
@@ -368,6 +419,9 @@ pub struct InfoLibreHost {
     /// Los agentes que la usaron (por su nombre declarado).
     #[serde(default)]
     pub agentes: Vec<String>,
+    /// El host tenía ptrace abierto al preparar la vía (Fase 18c).
+    #[serde(default)]
+    pub ptrace: bool,
 }
 
 /// El arranque del host cambió desde la foto de antes (o no la hay, o no se
@@ -403,6 +457,10 @@ pub struct AvisoArranque {
     /// contraseña si no es el del aviso vigente.
     #[serde(default)]
     pub n: u32,
+    /// La vía libre de este host se preparó con ptrace abierto (Fase 18c): la
+    /// aprobación de sudo lleva la línea de ptrace.
+    #[serde(default)]
+    pub ptrace_abierto: bool,
 }
 
 /// Por qué acabó una vía libre.
@@ -473,6 +531,12 @@ pub struct ResumenHostLibre {
     /// Algo cambió o sigue vivo.
     #[serde(default)]
     pub en_rojo: bool,
+    /// La contraseña de sudo queda retenida tras este cierre (Fase 18c).
+    #[serde(default)]
+    pub retenida: bool,
+    /// ptrace del host al preparar la vía (Fase 18c).
+    #[serde(default)]
+    pub ptrace: Ptrace,
 }
 
 /// El resumen de una vía libre que acaba (`ResumenLibre`): se guarda hasta que
@@ -489,6 +553,67 @@ pub struct ResumenLibre {
     pub hosts: Vec<ResumenHostLibre>,
     /// Cuándo se armó (para que la ventana no repita uno ya visto).
     pub generado_epoca: i64,
+}
+
+/// Un host con la contraseña de sudo retenida (protocolo v13). La ventana lo
+/// enseña en MODOS, en el panel de la pestaña, en Servicios y en `magi agentes`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InfoRetencionSudo {
+    pub host_id: i64,
+    pub host: String,
+    /// Motivo canónico: `procesos_vivos`, `cambios`, `sin_comprobar`,
+    /// `sin_foto`, `otra_conexion`, `fuera_del_inventario`, `ptrace` o
+    /// `recuperada`.
+    pub motivo: String,
+    /// Cuándo empezó la retención (segundos desde la época).
+    pub desde_epoca: i64,
+    /// El host tenía ptrace abierto al preparar la vía.
+    #[serde(default)]
+    pub ptrace: bool,
+}
+
+impl InfoRetencionSudo {
+    /// Texto corto para la persona.
+    #[must_use]
+    pub fn motivo_corto(&self) -> &'static str {
+        motivo_retencion_corto(&self.motivo)
+    }
+}
+
+/// Texto corto de un motivo canónico de retención.
+#[must_use]
+pub fn motivo_retencion_corto(motivo: &str) -> &'static str {
+    match motivo {
+        "procesos_vivos" => "proceso vivo",
+        "cambios" => "cambios en el host",
+        "sin_comprobar" => "sin comprobar",
+        "sin_foto" => "sin foto de antes",
+        "otra_conexion" => "la conexión cambió",
+        "fuera_del_inventario" => "fuera del inventario",
+        "ptrace" => "ptrace abierto",
+        "recuperada" => "recuperada tras reiniciar",
+        _ => "retenida",
+    }
+}
+
+/// Frase del motivo de retención para el diálogo SUDO RETENIDO.
+#[must_use]
+pub fn motivo_retencion_largo(motivo: &str) -> &'static str {
+    match motivo {
+        "procesos_vivos" => "una vía libre hizo algo aquí y dejó procesos vivos; no acabó limpia",
+        "cambios" => "una vía libre hizo algo aquí y cambió el host; no acabó limpia",
+        "sin_comprobar" => "una vía libre hizo algo aquí y no se pudo comprobar; no acabó limpia",
+        "sin_foto" => "una vía libre hizo algo aquí y no hubo foto de antes; no acabó limpia",
+        "otra_conexion" => "una vía libre hizo algo aquí y la conexión cambió; no acabó limpia",
+        "fuera_del_inventario" => {
+            "una vía libre hizo algo aquí y el host salió del inventario; no acabó limpia"
+        }
+        "ptrace" => "una vía libre hizo algo aquí y el host tiene ptrace abierto",
+        "recuperada" => {
+            "una vía libre hizo algo aquí y quedó abierta al apagar el servidor; no acabó limpia"
+        }
+        _ => "una vía libre hizo algo aquí y no acabó limpia",
+    }
 }
 
 #[cfg(test)]
@@ -631,6 +756,7 @@ mod pruebas {
             verificaciones: false,
             foto_posible: true,
             error: None,
+            ptrace: Ptrace::Cerrado,
         });
         let cambio = CambioFoto {
             clase: ClaseCambio::Cambiado,
@@ -657,6 +783,7 @@ mod pruebas {
                 ..RecuentosLibre::default()
             },
             agentes: vec!["claude-code".into()],
+            ptrace: false,
         });
         ida_y_vuelta(&AvisoArranque {
             sin_foto_de_antes: false,
@@ -671,6 +798,7 @@ mod pruebas {
             procesos_mas: 1,
             procesos_sin_comprobar: false,
             n: 2,
+            ptrace_abierto: false,
         });
         ida_y_vuelta(&ResumenLibre {
             modo_id: 4,
@@ -702,6 +830,8 @@ mod pruebas {
                 sin_mirar: 0,
                 grupos_sin_comprobar: vec![Grupo::E],
                 en_rojo: true,
+                retenida: true,
+                ptrace: Ptrace::Abierto,
             }],
             generado_epoca: 1_700_003_601,
         });

@@ -87,7 +87,11 @@ pub async fn sondear_via_servidor(
     let respuesta = respuesta.unwrap_or(crate::cliente::ResultadoEjecutar::SinSesion);
     match respuesta {
         crate::cliente::ResultadoEjecutar::Salida { salida, codigo } => {
-            if !salida.trim().is_empty() {
+            let recortada = salida.trim();
+            if recortada.starts_with("el shell de acceso es") {
+                sondeo.resultado = ResultadoSondeo::Error;
+                sondeo.error = Some(recortada.to_string());
+            } else if !recortada.is_empty() {
                 rellenar(&mut sondeo, parser::parsear(&salida));
             } else {
                 sondeo.resultado = ResultadoSondeo::Error;
@@ -104,6 +108,58 @@ pub async fn sondear_via_servidor(
     sondeo
 }
 
+fn shell_de_passwd(passwd: &str, usuario: &str) -> Option<String> {
+    for linea in passwd.lines() {
+        let campos: Vec<&str> = linea.split(':').collect();
+        if campos.first() == Some(&usuario) {
+            return Some(campos.get(6).copied().unwrap_or("").to_string());
+        }
+    }
+    None
+}
+
+/// Confirma por SFTP, sobre la conexión ya tomada, si el shell de acceso es
+/// csh o tcsh (Fase 18c) y devuelve el mensaje claro; `None` si es otro.
+async fn mensaje_shell_no_soportado(
+    handle: &std::sync::Arc<russh::client::Handle<Cliente>>,
+    host: &Host,
+) -> Option<String> {
+    let usuario = host
+        .usuario
+        .clone()
+        .unwrap_or_else(crate::conexion::usuario_local);
+    let passwd = crate::servidor::sftp::leer_passwd_por_handle(
+        std::sync::Arc::clone(handle),
+        Duration::from_secs(10),
+    )
+    .await;
+    match passwd {
+        Ok(texto) => match shell_de_passwd(&texto, &usuario) {
+            Some(shell) => {
+                let nombre = shell.rsplit('/').next().unwrap_or("").trim();
+                match nombre {
+                    "csh" | "tcsh" => Some(format!(
+                        "el shell de acceso es {nombre}: MAGI necesita sh, bash, dash, zsh o fish"
+                    )),
+                    "" => Some(
+                        "el shell de acceso es probablemente csh o tcsh: MAGI necesita sh, bash, dash, zsh o fish"
+                            .to_string(),
+                    ),
+                    _ => None,
+                }
+            }
+            None => Some(
+                "el shell de acceso es probablemente csh o tcsh: MAGI necesita sh, bash, dash, zsh o fish"
+                    .to_string(),
+            ),
+        },
+        Err(_) => Some(
+            "el shell de acceso es probablemente csh o tcsh: MAGI necesita sh, bash, dash, zsh o fish"
+                .to_string(),
+        ),
+    }
+}
+
 fn rellenar(sondeo: &mut Sondeo, metricas: parser::Metricas) {
     magi_nucleo::flota::aplicar_metricas(sondeo, metricas);
 }
@@ -116,7 +172,15 @@ async fn intento(
     let viva = registro.lock().await.get(&peticion.host.id).cloned();
     if let Some(handle) = viva {
         match ejecutar_en_handle(&handle, &comando).await {
-            Ok(salida) => return Ok(parser::parsear(&salida)),
+            Ok(salida) => {
+                if crate::servidor::puerta_exec::pistas_csh(salida.as_bytes()) {
+                    if let Some(mensaje) = mensaje_shell_no_soportado(&handle, &peticion.host).await
+                    {
+                        return Err(mensaje);
+                    }
+                }
+                return Ok(parser::parsear(&salida));
+            }
             Err(error) => warn!(
                 host = %peticion.host.nombre,
                 "el canal sobre la sesión viva falló ({error}); se usa conexión efímera"
@@ -147,7 +211,15 @@ async fn intento(
             _ => motivo,
         }
     })?;
-    let resultado = ejecutar_en_handle(&transporte.handle, &comando).await;
+    let resultado = match ejecutar_en_handle(&transporte.handle, &comando).await {
+        Ok(salida) if crate::servidor::puerta_exec::pistas_csh(salida.as_bytes()) => {
+            match mensaje_shell_no_soportado(&transporte.handle, &peticion.host).await {
+                Some(mensaje) => Err(mensaje),
+                None => Ok(salida),
+            }
+        }
+        otro => otro,
+    };
     let _ = transporte
         .handle
         .disconnect(Disconnect::ByApplication, "", "")

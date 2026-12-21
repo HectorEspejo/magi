@@ -7,8 +7,8 @@ source: tests/redimensionado/vistas_r.rs
 │ ⚠ claude db-01  escribir_fichero /etc/postgresql/16/main/postgresq… hace NN m│
 │ MODOS · 3 ──────────────────────────────────│ CONECTADOS · 2 ── magi_ag_EJEM │
 │▸● libre          etiqueta stagi… 4 h        │▸● claude hace NN s              │
-│ ● con aprobación web-01          01/01 18:00│ ● cli    sin llamadas          │
-│ ● mirar          grupo producci… 02/01 10:00│                                │
+│ ● con aprobación web-01          12:00      │ ● cli    sin llamadas          │
+│ ● mirar          grupo producci… 01/01 12:00│                                │
 │ ○ mirar          todos los hosts caducado   │                                │
 │ ACTIVIDAD · 5   / db-01▏ ────────────────────────────────────────────────────│
 │  HH:MM:SS claude db-01  logs         postgresql                    ✓ 200 lín.│

@@ -13,15 +13,15 @@ source: tests/redimensionado/vistas_r.rs
  |                                                                            |
  |                                                                            |
  |    Contraseña de sudo  [ | ]  (no la verá el agente)                       |
- |  FIN DE LA VÍA LIBRE - web-01       caducó - de 01/01 13:20 a 01/01 14:20  |
+ |  FIN DE LA VÍA LIBRE - web-01       caducó - de 01/01 12:00 a 01/01 12:00  |
  |    web-01 - 14 órdenes - 2 escrituras - 1 acción - sudo hasta el fin - !~  |
  |            escribió  /etc/nginx/conf.d/app.conf                            |
  |                      /etc/fail2ban/jail.local                              |
  |            acción    nginx.service - reiniciar                             |
  |  ÚLTIMO                                                                    |
- |    14:05  ejecutar          systemctl status nginx           ok 0 - libre  |
- |    14:09  leer_fichero      /etc/nginx/nginx.conf              ok 3,1 KiB  |
- |    14:12  ejecutar          df -h                            ok 0 - libre  |
+ |    12:00  ejecutar          systemctl status nginx           ok 0 - libre  |
+ |    12:00  leer_fichero      /etc/nginx/nginx.conf              ok 3,1 KiB  |
+ |    12:00  ejecutar          df -h                            ok 0 - libre  |
  |  Ctrl+K aprobar - tab salir - ^v elegir - Esc volver                       |
  +----------------------------------------------------------------------------+
  ! 3 peticiones - claude pide sudo en web-01 - ^] k

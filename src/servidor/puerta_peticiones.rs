@@ -504,6 +504,9 @@ struct Viva {
     /// que tenía a la vista (`ResolverPeticionAgente.aviso_n`) y, si no es el
     /// vigente, no se manda nada (hallazgo 31).
     aviso_arranque: Option<AvisoArranque>,
+    /// El host tenía ptrace abierto (Fase 18c): la aprobación de sudo lleva su
+    /// línea aunque no haya cambiado nada del arranque.
+    ptrace_abierto: bool,
     /// Lo que enseña `aviso_arranque` (la foto rápida y los procesos): al
     /// aprobar con el aviso a la vista, se compara contra ello (y, por la vía
     /// abierta, si no cambió nada más, pasa a ser la base).
@@ -585,7 +588,21 @@ impl Viva {
             estado: self.estado,
             libre: self.libre.is_some(),
             sudo_libre: self.sudo_libre,
-            aviso_arranque: self.aviso_arranque.clone(),
+            aviso_arranque: {
+                let mut aviso = self.aviso_arranque.clone();
+                if self.ptrace_abierto {
+                    match aviso.as_mut() {
+                        Some(aviso) => aviso.ptrace_abierto = true,
+                        None => {
+                            aviso = Some(AvisoArranque {
+                                ptrace_abierto: true,
+                                ..AvisoArranque::default()
+                            })
+                        }
+                    }
+                }
+                aviso
+            },
         }
     }
 }
@@ -1717,6 +1734,7 @@ fn insertar_viva(
         libre: nueva.libre,
         sudo_libre: nueva.sudo_libre,
         // El primer aviso de la petición es el 1.
+        ptrace_abierto: estado.libres_agentes.ptrace_abierto(nueva.host.id),
         aviso_arranque: nueva.arranque.as_ref().map(|cambio| AvisoArranque {
             n: 1,
             ..cambio.aviso.clone()
@@ -3493,7 +3511,19 @@ pub(super) fn detalle(estado: &EstadoServidor, peticion: u64) -> Option<DetalleP
     detalle.modo = viva.modo.como_texto().to_string();
     detalle.libre = viva.libre.is_some();
     detalle.sudo_libre = viva.sudo_libre;
+    let ptrace = viva.ptrace_abierto || estado.libres_agentes.ptrace_abierto(viva.host_id);
     detalle.aviso_arranque = viva.aviso_arranque.clone();
+    if ptrace {
+        match detalle.aviso_arranque.as_mut() {
+            Some(aviso) => aviso.ptrace_abierto = true,
+            None => {
+                detalle.aviso_arranque = Some(AvisoArranque {
+                    ptrace_abierto: true,
+                    ..AvisoArranque::default()
+                })
+            }
+        }
+    }
     detalle.creada_epoca = viva.creada_epoca;
     detalle.caduca_epoca = viva.caduca_epoca;
     detalle.sudo = preparada.sudo;
@@ -4578,6 +4608,12 @@ async fn arranque_cambiado(
     libre: Option<RefLibre>,
 ) -> ResolucionAgente {
     let mut estado_bloqueado = estado.lock().await;
+    let ptrace = estado_bloqueado
+        .peticiones_agentes
+        .vivas
+        .get(&peticion)
+        .map(|viva| viva.host_id)
+        .is_some_and(|host_id| estado_bloqueado.libres_agentes.ptrace_abierto(host_id));
     match estado_bloqueado.peticiones_agentes.vivas.get_mut(&peticion) {
         Some(viva) if viva.estado == EstadoPeticion::Pendiente => {
             // Cada aviso nuevo de la petición lleva el número siguiente: la
@@ -4588,6 +4624,11 @@ async fn arranque_cambiado(
                 .map_or(0, |aviso| aviso.n)
                 .saturating_add(1);
             viva.aviso_arranque = Some(AvisoArranque { n, ..cambio.aviso });
+            viva.ptrace_abierto = ptrace
+                || viva
+                    .aviso_arranque
+                    .as_ref()
+                    .is_some_and(|aviso| aviso.ptrace_abierto);
             viva.arranque_visto = Some(cambio.visto);
             if let Some(libre) = libre {
                 viva.libre = Some(libre);

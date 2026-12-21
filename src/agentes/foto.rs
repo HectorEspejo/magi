@@ -32,7 +32,7 @@
 //! H\t<sha256, 64 hex en minúscula>\t<ruta>
 //! R\t<grupo>\t<n>
 //! P\t<pid>\t<inicio, época del host>\t<argumentos>
-//! PN\t<n>
+//! PN\t<n>\t<huella> (la huella de los que no se enseñan; Fase 18c)
 //! Q\tno_disponible
 //! FIN\t<n entradas>
 //! ```
@@ -288,6 +288,10 @@ pub struct Procesos {
     pub disponible: bool,
     pub lista: Vec<Proceso>,
     pub mas: u32,
+    /// Huella de los procesos que no caben en la lista (Fase 18c): SHA-256,
+    /// `cksum` o `sin_huella`. Si cambia con el mismo total, cuenta como
+    /// cambio.
+    pub huella: String,
 }
 
 /// Qué le pasó a una entrada entre la foto de antes y la de después.
@@ -843,6 +847,7 @@ struct LecturaSalida {
     lineas_e: usize,
     procesos: Vec<Proceso>,
     procesos_mas: u32,
+    procesos_huella: String,
     hubo_pn: bool,
     procesos_no_disponibles: bool,
     terminada: bool,
@@ -860,7 +865,8 @@ impl LecturaSalida {
             [b"H", sha, ruta] => self.leer_h(sha, ruta),
             [b"R", letra, cuantos] => self.leer_r(letra, cuantos),
             [b"P", pid, inicio, argumentos] => self.leer_p(pid, inicio, argumentos),
-            [b"PN", cuantos] => self.leer_pn(cuantos),
+            [b"PN", cuantos] => self.leer_pn(cuantos, b""),
+            [b"PN", cuantos, huella] => self.leer_pn(cuantos, huella),
             [b"Q", b"no_disponible"] => self.leer_q(),
             [b"FIN", cuantas] => {
                 let Some(cuantas) = natural(cuantas) else {
@@ -976,11 +982,23 @@ impl LecturaSalida {
         Some(())
     }
 
-    fn leer_pn(&mut self, cuantos: &[u8]) -> Option<()> {
+    fn leer_pn(&mut self, cuantos: &[u8], huella: &[u8]) -> Option<()> {
         if !self.pedidos.procesos() || self.hubo_pn || self.procesos_no_disponibles {
             return None;
         }
         self.procesos_mas = natural_u32(cuantos)?;
+        if !huella.is_empty() {
+            let texto = std::str::from_utf8(huella).ok()?;
+            if texto.is_empty()
+                || texto.len() > 128
+                || !texto
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            {
+                return None;
+            }
+            self.procesos_huella = texto.to_string();
+        }
         self.hubo_pn = true;
         Some(())
     }
@@ -1012,6 +1030,7 @@ impl LecturaSalida {
             disponible: !self.procesos_no_disponibles,
             lista: self.procesos,
             mas: self.procesos_mas,
+            huella: self.procesos_huella,
         });
         Ok((self.foto.en_foto(epoca_host, self.calculadora), procesos))
     }
@@ -1048,6 +1067,7 @@ pub fn parsear_salida(
         lineas_e: 0,
         procesos: Vec::new(),
         procesos_mas: 0,
+        procesos_huella: String::new(),
         hubo_pn: false,
         procesos_no_disponibles: false,
         terminada: false,
@@ -1207,6 +1227,8 @@ pub struct ProcesosVistos {
     pub conocidos: BTreeSet<(u32, i64)>,
     pub mas: u32,
     pub sin_comprobar: bool,
+    /// Huella del «y N más» que se vio (Fase 18c).
+    pub huella: String,
 }
 
 impl ProcesosVistos {
@@ -1225,6 +1247,7 @@ impl ProcesosVistos {
                     .collect(),
                 mas: procesos.mas,
                 sin_comprobar: false,
+                huella: procesos.huella.clone(),
             },
             _ => ProcesosVistos {
                 sin_comprobar: true,
@@ -1239,6 +1262,13 @@ impl ProcesosVistos {
         self.conocidos.extend(otros.conocidos.iter().copied());
         self.mas = self.mas.max(otros.mas);
         self.sin_comprobar |= otros.sin_comprobar;
+        if self.huella.is_empty() {
+            self.huella.clone_from(&otros.huella);
+        } else if !otros.huella.is_empty() && self.huella != otros.huella {
+            // Dos vistas con la misma cuenta y distinta huella no permiten
+            // aceptar una sola: se pierde la huella y se compara por cuenta.
+            self.huella.clear();
+        }
     }
 }
 
@@ -1277,6 +1307,11 @@ pub fn procesos_nuevos(vistos: &ProcesosVistos, actuales: Option<&Procesos>) -> 
             ..ProcesosNuevos::default()
         };
     };
+    let huella_cambia = actuales.mas > 0
+        && actuales.mas == vistos.mas
+        && !vistos.huella.is_empty()
+        && !actuales.huella.is_empty()
+        && actuales.huella != vistos.huella;
     ProcesosNuevos {
         lista: actuales
             .lista
@@ -1288,7 +1323,7 @@ pub fn procesos_nuevos(vistos: &ProcesosVistos, actuales: Option<&Procesos>) -> 
             })
             .cloned()
             .collect(),
-        mas: if actuales.mas > vistos.mas {
+        mas: if actuales.mas > vistos.mas || huella_cambia {
             actuales.mas
         } else {
             0
@@ -1808,6 +1843,38 @@ impl EstadoGuardado {
     }
 }
 
+/// Texto de una foto para guardarla dentro de una retención (mismo formato que
+/// el fichero de estado, con cabeceras ficticias mínimas).
+#[must_use]
+pub fn foto_a_texto(foto: &Foto) -> String {
+    EstadoGuardado {
+        modo_id: 1,
+        host_id: 1,
+        host: "-".to_string(),
+        desde_epoca: 0,
+        caduca_en: String::new(),
+        renovado_en: None,
+        foto_antes: FotoGuardada::Tomada(foto.clone()),
+        foto_e: None,
+        procesos_desde: None,
+        recuentos: RecuentosLibre::default(),
+        sudo_ventana: false,
+        rutas_escritas: Vec::new(),
+        acciones: Vec::new(),
+        snippets: Vec::new(),
+        agentes: Vec::new(),
+    }
+    .a_texto()
+}
+
+/// Lee una foto guardada por [`foto_a_texto`].
+pub fn foto_de_texto(bytes: &[u8]) -> Result<Foto, ErrorFoto> {
+    match EstadoGuardado::de_texto(bytes)?.foto_antes {
+        FotoGuardada::Tomada(foto) => Ok(foto),
+        _ => Err(ErrorFoto::Incompleta),
+    }
+}
+
 // ----------------------------------------------------------------- resumen
 
 /// Cómo acabó la comprobación de un host al cerrar su vía libre.
@@ -1985,6 +2052,8 @@ pub fn resumen_host(datos: &DatosResumen<'_>) -> ResumenHostLibre {
         sin_mirar: 0,
         grupos_sin_comprobar: Vec::new(),
         en_rojo: false,
+        retenida: false,
+        ptrace: crate::agentes::peticiones::Ptrace::Cerrado,
     };
     if let Some(comparacion) = comparacion {
         resumen.cambios = comparacion
@@ -2157,6 +2226,11 @@ pub fn detalle_registro_cerrado(resumen: &ResumenHostLibre) -> String {
         .saturating_add(resumen.procesos_mas);
     partes.push(format!("{cambios} cambios"));
     partes.push(format!("{procesos} procesos vivos"));
+    partes.push(format!(
+        "retenida {}",
+        if resumen.retenida { "si" } else { "no" }
+    ));
+    partes.push(format!("ptrace {}", resumen.ptrace.como_texto()));
     let miro_procesos = matches!(
         resumen.comprobacion,
         Comprobacion::SinCambios | Comprobacion::ConCambios | Comprobacion::SinFotoDeAntes
@@ -2375,6 +2449,7 @@ mod pruebas {
             disponible: true,
             lista,
             mas,
+            huella: String::new(),
         }
     }
 
@@ -2938,6 +3013,7 @@ mod pruebas {
                 disponible: false,
                 lista: Vec::new(),
                 mas: 0,
+                huella: String::new(),
             })
         );
     }
@@ -3704,6 +3780,7 @@ mod pruebas {
                 })
                 .collect(),
             mas: 0,
+            huella: String::new(),
         }
     }
 
@@ -4064,13 +4141,16 @@ mod pruebas {
             sin_mirar: 2,
             grupos_sin_comprobar: vec![Grupo::E],
             en_rojo: true,
+            retenida: false,
+            ptrace: crate::agentes::peticiones::Ptrace::Cerrado,
         };
         let detalle = detalle_registro_cerrado(&resumen);
         assert!(
             detalle.starts_with(
                 "comprobación con cambios · 1 lecturas · 14 órdenes · 9 órdenes libres · 2 \
                  escrituras · 1 acciones · 0 snippets · sudo 2 hasta el fin · 6 cambios · 1 \
-                 procesos vivos · 2 sin mirar · sin comprobar E · host «web-01»"
+                 procesos vivos · retenida no · ptrace cerrado · 2 sin mirar · sin comprobar E \
+                 · host «web-01»"
             ),
             "{detalle}"
         );

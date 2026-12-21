@@ -83,17 +83,20 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: tests-${{ matrix.os }}
-      # busybox, para las pruebas de caja de agentes.sh con su sh (agentes_libre,
-      # Fase 18b); dash ya viene en Ubuntu (es su /bin/sh). Con CI puesta, esas
-      # pruebas fallan si falta alguno de los dos.
-      - name: Instalar el sftp-server de OpenSSH, tmux y busybox
+      # busybox, fish y zsh, para las pruebas de caja de agentes.sh y de las
+      # líneas del exec (agentes_libre, Fases 18b y 18c); dash ya viene en
+      # Ubuntu (es su /bin/sh). Con CI puesta, esas pruebas fallan si falta
+      # alguno.
+      - name: Instalar el sftp-server de OpenSSH, tmux, busybox, fish y zsh
         run: |
           sudo apt-get update
-          sudo apt-get install -y openssh-server tmux busybox
+          sudo apt-get install -y openssh-server tmux busybox fish zsh
           test -x /usr/lib/openssh/sftp-server
           tmux -V
           busybox sh -c 'exit 0'
           dash -c 'exit 0'
+          fish --version
+          zsh --version
       - name: TZ=UTC cargo test --workspace --locked
         env:
           TZ: UTC

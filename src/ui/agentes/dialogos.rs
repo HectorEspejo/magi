@@ -1471,6 +1471,7 @@ mod pruebas {
                     verificaciones: false,
                     foto_posible: true,
                     error: None,
+                    ptrace: crate::agentes::peticiones::Ptrace::Cerrado,
                 },
                 marcado: true,
                 llega_por: None,

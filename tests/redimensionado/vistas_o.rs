@@ -136,7 +136,7 @@ fn reloj() -> magi_nucleo::servicios::RelojHost {
     }
 }
 
-fn listado() -> Listado {
+pub(crate) fn listado() -> Listado {
     let mut listado = Listado::vacio(Privilegio::Root);
     listado.systemd = Systemd::Disponible("252".to_string());
     listado.reloj = reloj();
@@ -230,7 +230,7 @@ fn abrir_servicios(prueba: &mut AppPrueba, sembrado: &Sembrado) -> i64 {
     host_id
 }
 
-fn responder_listado(prueba: &mut AppPrueba, host_id: i64, listado: Listado) {
+pub(crate) fn responder_listado(prueba: &mut AppPrueba, host_id: i64, listado: Listado) {
     let peticion = prueba
         .enviados()
         .into_iter()

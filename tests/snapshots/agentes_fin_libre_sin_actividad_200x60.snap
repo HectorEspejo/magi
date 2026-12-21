@@ -3,7 +3,7 @@ source: tests/redimensionado/vistas_r.rs
 ---
 ┌ MAGI · FLOTA ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── 4 hosts · 1 escritorios · 0 nominal ─┐
 │              ▸ ○ db-01           FRÍA                        │   db-01                                                                                                                               │
-│                ○ demo-escritorio SIN SONDEO                  │   192.0.2.10:22                                                                                                                       │
+│                ○ demo-escritorio SIN SONDEO                  │   192.0.2.12:00                                                                                                                       │
 │                ○ web-01          FRÍA                        │                                                                                                                                       │
 │                ○ web-02          FRÍA                        │   sin sondeo todavía                                                                                                                  │
 │                                                              │                                                                                                                                       │
@@ -28,7 +28,7 @@ source: tests/redimensionado/vistas_r.rs
 │                                                              │                                                                                                                                       │
 │                                                      ┌ FIN DE LA VÍA LIBRE · claude ──────────────────────────────────────────────────────────┐                                                      │
 │                                                      │                                                                                        │                                                      │
-│                                                      │  se quitó · de 01/01 13:20 a 01/01 14:20                                               │                                                      │
+│                                                      │  se quitó · de 01/01 12:00 a 01/01 12:00                                               │                                                      │
 │                                                      │  ▸ web-01  solo lectura                                                                │                                                      │
 │                                                      │    db-01   nada                                                                        │                                                      │
 │                                                      │                                                                                        │                                                      │

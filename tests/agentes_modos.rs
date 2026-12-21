@@ -1162,8 +1162,12 @@ async fn ocho_pendientes_por_clave_aunque_las_pidan_agentes_distintos() {
 async fn las_ventanas_ven_a_los_conectados_al_entrar_y_al_salir() {
     let mut escenario = montar(1).await;
     let rutas = escenario.rutas().clone();
-    // Lo primero detrás de la Bienvenida, aunque no haya nadie.
-    let primero = escenario.siguiente().await;
+    // Lo primero detrás de la Bienvenida (tras `RetencionesSudo`, si la hay),
+    // aunque no haya nadie.
+    let mut primero = escenario.siguiente().await;
+    if matches!(primero, MensajeServidor::RetencionesSudo { .. }) {
+        primero = escenario.siguiente().await;
+    }
     assert!(
         matches!(&primero, MensajeServidor::AgentesConectados { lista } if lista.is_empty()),
         "{primero:?}"
@@ -1193,12 +1197,18 @@ async fn las_ventanas_ven_a_los_conectados_al_entrar_y_al_salir() {
     assert_eq!(lista[1].cliente, ClientePuerta::Cli);
     assert!(lista[0].puerta_id < lista[1].puerta_id);
 
-    // Una ventana que llega los recibe detrás de su Bienvenida.
+    // Una ventana que llega los recibe detrás de su Bienvenida (y de
+    // `RetencionesSudo`, si viene).
     let mut otra = escenario.otra_ventana().await;
-    let primero: MensajeServidor =
+    let mut primero: MensajeServidor =
         tokio::time::timeout(Duration::from_secs(10), siguiente_framed(&mut otra.lector))
             .await
             .expect("la ventana nueva no recibió nada tras su Bienvenida");
+    if matches!(primero, MensajeServidor::RetencionesSudo { .. }) {
+        primero = tokio::time::timeout(Duration::from_secs(10), siguiente_framed(&mut otra.lector))
+            .await
+            .expect("la ventana nueva no recibió AgentesConectados tras su Bienvenida");
+    }
     let MensajeServidor::AgentesConectados { lista: vistos } = primero else {
         panic!("se esperaba AgentesConectados detrás de la Bienvenida: {primero:?}");
     };
@@ -1286,7 +1296,10 @@ async fn la_ultima_llamada_y_las_peticiones_vivas_se_difunden_agrupadas() {
 async fn abrir_y_cerrar_conexiones_en_bucle_no_inunda_a_las_ventanas() {
     let mut escenario = montar(1).await;
     let rutas = escenario.rutas().clone();
-    let primero = escenario.siguiente().await;
+    let mut primero = escenario.siguiente().await;
+    if matches!(primero, MensajeServidor::RetencionesSudo { .. }) {
+        primero = escenario.siguiente().await;
+    }
     assert!(
         matches!(&primero, MensajeServidor::AgentesConectados { .. }),
         "{primero:?}"
@@ -1317,10 +1330,15 @@ async fn abrir_y_cerrar_conexiones_en_bucle_no_inunda_a_las_ventanas() {
     // Y lo que queda al final es lo de verdad: ninguna conexión (una ventana que
     // llega lo ve detrás de su Bienvenida).
     let mut otra = escenario.otra_ventana().await;
-    let primero: MensajeServidor =
+    let mut primero: MensajeServidor =
         tokio::time::timeout(Duration::from_secs(10), siguiente_framed(&mut otra.lector))
             .await
             .expect("la ventana nueva no recibió nada tras su Bienvenida");
+    if matches!(primero, MensajeServidor::RetencionesSudo { .. }) {
+        primero = tokio::time::timeout(Duration::from_secs(10), siguiente_framed(&mut otra.lector))
+            .await
+            .expect("la ventana nueva no recibió AgentesConectados tras su Bienvenida");
+    }
     let MensajeServidor::AgentesConectados { lista } = primero else {
         panic!("se esperaba AgentesConectados detrás de la Bienvenida: {primero:?}");
     };

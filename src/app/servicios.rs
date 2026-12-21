@@ -25,6 +25,8 @@ use magi_nucleo::servicios::{
     ResultadoAccion, ResultadoServicio, TipoObjetivo,
 };
 
+use crate::agentes::peticiones::motivo_retencion_largo;
+use crate::app::agentes_retencion::OrigenRetencion;
 use crate::modelo::Host;
 use crate::protocolo::{DeliberacionLanzada, MensajeCliente, MensajeServidor, Secreto};
 use crate::ui::componentes::CampoTexto;
@@ -1124,6 +1126,29 @@ impl App {
         }
     }
 
+    /// ¿Tiene este host la contraseña de sudo retenida? (Fase 18c)
+    pub fn host_retenido(&self, host_id: i64) -> bool {
+        self.agentes.retencion(host_id).is_some()
+    }
+
+    /// El texto de la línea de sudo retenido de un host, si lo está.
+    pub fn texto_sudo_retenido(&self, host_id: i64) -> Option<String> {
+        let retencion = self.agentes.retencion(host_id)?;
+        let motivo = if retencion.ptrace && retencion.motivo != "ptrace" {
+            format!(
+                "{}; el host tiene ptrace abierto",
+                motivo_retencion_largo(&retencion.motivo)
+            )
+        } else {
+            motivo_retencion_largo(&retencion.motivo).to_string()
+        };
+        Some(format!(
+            "sudo retenido en {}: {} · L para ver y liberar",
+            self.servicios_host_nombre(host_id),
+            motivo
+        ))
+    }
+
     /// Antigüedad del listado en segundos, para la cabecera.
     pub fn servicios_hora(&self, host_id: i64) -> Option<f64> {
         self.servicios
@@ -1366,6 +1391,11 @@ impl App {
     /// Abre el diálogo de contraseña de sudo. Con pendiente, al aceptar se
     /// sigue con esa acción; sin él (!), solo se comprueba y se refresca.
     fn pedir_sudo(&mut self, host_id: i64, pendiente: Option<AccionPendiente>) {
+        if let Some(texto) = self.texto_sudo_retenido(host_id) {
+            self.mensaje(texto, true);
+            self.sucio = true;
+            return;
+        }
         let host = self.servicios_host(host_id);
         let host_nombre = self.servicios_host_nombre(host_id);
         self.servicios.dialogo = Some(DialogoServicio::Sudo(SudoPedido {
@@ -1431,6 +1461,23 @@ impl App {
         }
         if self.servicios.filtro_activo {
             self.tecla_filtro_servicios(tecla);
+            return;
+        }
+        if tecla.code == KeyCode::Char('L') && !tecla.modifiers.contains(KeyModifiers::CONTROL) {
+            if let Some(host_id) = self.servicios_host_seleccionado() {
+                if self.agentes.retencion(host_id).is_some() {
+                    self.abrir_retencion(host_id, OrigenRetencion::Servicios);
+                } else {
+                    self.mensaje(
+                        format!(
+                            "{} no tiene sudo retenido",
+                            self.servicios_host_nombre(host_id)
+                        ),
+                        false,
+                    );
+                    self.sucio = true;
+                }
+            }
             return;
         }
         if tecla.code == KeyCode::Esc {
@@ -2231,6 +2278,13 @@ impl App {
             return;
         }
         let host_nombre = self.servicios_host_nombre(host_id);
+        if usa_sudo_privilegiado {
+            if let Some(texto) = self.texto_sudo_retenido(host_id) {
+                self.mensaje(texto, true);
+                self.sucio = true;
+                return;
+            }
+        }
         let pendiente = AccionPendiente {
             host_id,
             host_nombre,

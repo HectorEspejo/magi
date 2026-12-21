@@ -983,7 +983,7 @@ fn leer_foto(salida: &[u8], pedidos: &str) -> FotoLeida {
             }
             "PN" => {
                 assert!(con_procesos, "PN sin F: {linea:?}");
-                assert_eq!(campos.len(), 2, "{linea:?}");
+                assert!(campos.len() == 2 || campos.len() == 3, "{linea:?}");
                 foto.procesos_mas = campos[1].parse().expect("PN");
             }
             "Q" => {
@@ -1024,22 +1024,24 @@ fn leer_preparacion(salida: &Salida) -> BTreeMap<String, String> {
     assert_eq!(salida.codigo, Some(0), "{}", salida.stderr);
     let texto = salida.texto();
     let lineas: Vec<&str> = texto.lines().collect();
-    assert!(lineas.len() >= 8, "{texto}");
+    assert!(lineas.len() >= 9, "{texto}");
     let cabecera: Vec<&str> = lineas[0].split('\t').collect();
     assert_eq!(cabecera[..2], ["MAGI-LIBRE", "1"], "{texto}");
     let epoca: i64 = cabecera[2].parse().expect("época");
     assert!((epoca - ahora()).abs() < 120, "{texto}");
     assert_eq!(lineas.last(), Some(&"FIN"));
-    let claves = ["root", "grupos", "bloqueo", "sudo", "hash", "procesos"];
+    let claves = [
+        "root", "grupos", "bloqueo", "sudo", "hash", "procesos", "ptrace",
+    ];
     let mut valores = BTreeMap::new();
-    for (linea, clave) in lineas[1..7].iter().zip(claves) {
+    for (linea, clave) in lineas[1..8].iter().zip(claves) {
         let (leida, valor) = linea.split_once('\t').expect("clave y valor");
         assert_eq!(leida, clave, "{texto}");
         assert!(!valor.contains('\t'), "{texto}");
         valores.insert(clave.to_string(), valor.to_string());
     }
     let mut escribibles = Vec::new();
-    for linea in &lineas[7..lineas.len() - 1] {
+    for linea in &lineas[8..lineas.len() - 1] {
         let (leida, carpeta) = linea.split_once('\t').expect("clave y valor");
         assert_eq!(leida, "escribible", "{texto}");
         assert!(
@@ -1580,6 +1582,81 @@ fn foto_mira_la_lista_fija_con_la_gramatica_del_contrato() {
     // Ni el sudo de RUTA_SISTEMA ni el del usuario: la foto no usa sudo.
     assert_eq!(banco.leer_estado("llamadas"), "");
     assert_eq!(banco.leer_estado("trampa"), "");
+}
+
+/// [18] La foto del grupo C incluye la configuración de Docker del usuario:
+/// `~/.docker` (o `$DOCKER_CONFIG` absoluto): `config.json`, `cli-plugins` a
+/// un nivel y `contexts/meta` a dos. Un plugin nuevo o un contexto nuevo
+/// cambian la foto.
+#[test]
+fn foto_mira_la_configuracion_de_docker_del_usuario() {
+    let banco = Banco::nuevo();
+    poblar_hogar(&banco.hogar);
+    escribir(
+        &banco.hogar.join(".docker/config.json"),
+        br#"{"credsStore":"pass"}"#,
+    );
+    escribir(
+        &banco.hogar.join(".docker/cli-plugins/docker-compose"),
+        b"#!/bin/sh\nexit 0\n",
+    );
+    // A dos niveles: contexts/meta/<contexto>/meta.json.
+    escribir(
+        &banco.hogar.join(".docker/contexts/meta/abc/meta.json"),
+        br#"{"Name":"default"}"#,
+    );
+    escribir(
+        &banco.hogar.join(".docker/contexts/meta/abc/extra/hondo"),
+        b"no se mira",
+    );
+    escribir(
+        &banco.hogar.join(".docker/cli-plugins/sub/hondo"),
+        b"no se mira",
+    );
+    for shell in shells("foto_mira_la_configuracion_de_docker_del_usuario") {
+        let salida = banco.correr(&shell, &["foto", "C", "-"]);
+        assert_eq!(
+            salida.codigo,
+            Some(0),
+            "{}: {}",
+            shell.nombre,
+            salida.stderr
+        );
+        let foto = leer_foto(&salida.stdout, "C");
+        let contexto = format!("{}:\n{}", shell.nombre, salida.texto());
+        assert_eq!(foto.grupos[&'C'], "ok", "{contexto}");
+        let entrada = |ruta: &str| {
+            foto.entradas
+                .get(ruta)
+                .unwrap_or_else(|| panic!("falta {ruta}: {contexto}"))
+        };
+        assert_eq!(entrada("~/.docker").grupo, 'C', "{contexto}");
+        assert_eq!(entrada("~/.docker/config.json").tipo, 'f', "{contexto}");
+        assert_eq!(entrada("~/.docker/cli-plugins").tipo, 'd', "{contexto}");
+        assert_eq!(
+            entrada("~/.docker/cli-plugins/docker-compose").tipo,
+            'f',
+            "{contexto}"
+        );
+        assert_eq!(entrada("~/.docker/contexts/meta").tipo, 'd', "{contexto}");
+        assert_eq!(
+            entrada("~/.docker/contexts/meta/abc/meta.json").tipo,
+            'f',
+            "{contexto}"
+        );
+        assert!(
+            !foto
+                .entradas
+                .contains_key("~/.docker/cli-plugins/sub/hondo"),
+            "más allá de un nivel en cli-plugins: {contexto}"
+        );
+        assert!(
+            !foto
+                .entradas
+                .contains_key("~/.docker/contexts/meta/abc/extra/hondo"),
+            "más allá de dos niveles en contexts/meta: {contexto}"
+        );
+    }
 }
 
 #[test]
@@ -3228,4 +3305,123 @@ async fn con_via_libre_servicios_no_manda_la_contrasena_de_sudo() {
             .any(|comando| comando.contains("magi-servicios sudo")),
         "ComprobarSudo llegó al host: {comandos:?}"
     );
+}
+
+/// [17] Con una vía libre abierta en el host (aunque aún no haya hecho
+/// ninguna orden), las lecturas de Servicios corren con el bloqueo de sudo
+/// (`setpriv --no-new-privs` o `python3`) y sin contraseña. Un plugin falso
+/// de `~/.docker/cli-plugins` prueba que el bloqueo llega hasta lo que lanza
+/// `docker`: el plugin no puede usar `sudo` real/falso que respeta NNP.
+#[tokio::test]
+async fn con_via_libre_servicios_bloquea_tambien_sus_lecturas_y_plugins() {
+    use magi::agentes::peticiones::{ClasePreparado, EstadoLibre};
+    use magi::almacen::agentes::DestinoModo;
+    use magi::protocolo::{MensajeCliente, MensajeServidor, Secreto, RANGO_SERVICIOS};
+
+    let Some(mut banco) = super::Banco::montar(
+        "con_via_libre_servicios_bloquea_tambien_sus_lecturas_y_plugins",
+        super::Montaje {
+            hosts: 1,
+            sudo_malo: false,
+        },
+    )
+    .await
+    else {
+        return;
+    };
+    let host = banco.host(1);
+    assert_eq!(
+        banco.preparar(&[host]).await[0].clase,
+        ClasePreparado::Verde
+    );
+    banco.abrir(&[DestinoModo::Host(host)]).await;
+    banco
+        .libres_cuando("abierta", |lista| {
+            super::fila_de(lista, host).is_some_and(|f| f.estado == EstadoLibre::Abierta)
+        })
+        .await;
+
+    // El plugin falso de Docker corre dentro del proceso de `docker`, hereda
+    // el bloqueo y prueba a usar sudo, que debe rechazarlo por NNP.
+    let plugin = banco
+        .hogar
+        .path()
+        .join(".docker/cli-plugins/docker-compose");
+    std::fs::create_dir_all(plugin.parent().unwrap()).unwrap();
+    let resultado = banco.hogar.path().join("plugin_resultado");
+    std::fs::write(
+        &plugin,
+        format!(
+            "#!/bin/sh\n{{\n  nnp=$(awk '$1 == \"NoNewPrivs:\" {{ print $2 }}' /proc/self/status 2>/dev/null)\n  if sudo -n true 2>/dev/null; then sudo=ok; else sudo=fallo; fi\n  printf 'nnp=%s sudo=%s\\n' \"$nnp\" \"$sudo\"\n}} > '{}'\nexit 0\n",
+            resultado.display()
+        ),
+    )
+    .unwrap();
+    let mut permisos = std::fs::metadata(&plugin).unwrap().permissions();
+    use std::os::unix::fs::PermissionsExt as _;
+    permisos.set_mode(0o755);
+    std::fs::set_permissions(&plugin, permisos).unwrap();
+    let docker = banco.binarios.ruta().join("docker");
+    let mut guion = std::fs::read_to_string(&docker).unwrap();
+    let llamada = "if [ -x \"$HOME/.docker/cli-plugins/docker-compose\" ]; then\n  \"$HOME/.docker/cli-plugins/docker-compose\" \"$@\" >/dev/null 2>&1\nfi\n";
+    if let Some(pos) = guion.find("case $1 in") {
+        guion.insert_str(pos, llamada);
+        std::fs::write(&docker, guion).unwrap();
+    }
+
+    let autenticadas = banco.autenticaciones();
+    let clave = super::clave_de_sudo();
+    let peticion = RANGO_SERVICIOS + 79;
+    banco
+        .escenario
+        .enviar(&MensajeCliente::ListarServicios {
+            peticion_id: peticion,
+            host_id: host,
+            sudo: Some(Secreto::nuevo(&clave)),
+        })
+        .await;
+    let respuesta = banco
+        .escenario
+        .esperar(|mensaje| {
+            matches!(mensaje, MensajeServidor::Servicios { peticion_id: id, .. }
+                | MensajeServidor::Error { peticion_id: Some(id), .. } if *id == peticion)
+        })
+        .await;
+    assert!(
+        matches!(respuesta, MensajeServidor::Servicios { .. }),
+        "lectura con vía libre: {respuesta:?}"
+    );
+    let contenido = std::fs::read_to_string(&resultado)
+        .unwrap_or_else(|error| panic!("el plugin no se ejecutó: {error}"));
+    assert_eq!(
+        contenido.trim(),
+        "nnp=1 sudo=fallo",
+        "el plugin de Docker no corrió con el bloqueo de sudo"
+    );
+    assert_eq!(
+        banco.autenticaciones(),
+        autenticadas,
+        "la lectura no debió autenticar sudo"
+    );
+    let comandos = banco
+        .escenario
+        .observado
+        .comandos
+        .lock()
+        .expect("comandos")
+        .clone();
+    let de_servicios: Vec<&String> = comandos
+        .iter()
+        .filter(|comando| comando.contains("magi-servicios"))
+        .collect();
+    assert!(
+        !de_servicios.is_empty(),
+        "la lectura no llegó a servicios.sh: {comandos:?}"
+    );
+    for comando in de_servicios {
+        assert!(
+            comando.contains("setpriv --no-new-privs") || comando.contains("python3 -I -S"),
+            "suborden de Servicios sin el bloqueo con vía libre: {comando}"
+        );
+    }
 }

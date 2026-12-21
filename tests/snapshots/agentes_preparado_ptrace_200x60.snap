@@ -1,0 +1,63 @@
+---
+source: tests/redimensionado/vistas_r.rs
+---
+┌ MAGI · FLOTA ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── 7 hosts · 3 nominal · sondeo hace NN s ─┐
+│              ▸ ◐ backup-nas   CARGA                          │   backup-nas                                                                                                                          │
+│                ○ dgx-spark    FRÍA                           │   192.0.2.140:22                                                                                                                      │
+│                ● hetzner-01   NOMINAL                        │                                                                                                                                       │
+│                ● hetzner-02   NOMINAL                        │   CARGA ░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░  0.1/8                                                                               │
+│                ◐ mac-mini-m1  CARGA                          │   MEM   ████████░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░  20 %                                                                                │
+│                ✕ rincon-dev   CAÍDA                          │   DSK   █████████████████████████████████████░░░  93 %                                                                                │
+│                ● vps-openclaw NOMINAL                        │   NET   ↓ —  ↑ —                                                                                                                      │
+│                                                              │   UP    12 d 01 h                                                                                                                     │
+│                                                              │                                                                                                                                       │
+│                                                              │   sondeado hace NN s en 420 ms · CARGA                                                                                                │
+│                                                              │                                                                                                                                       │
+│                                                              │                                                                                                                                       │
+│                                                              │                                                                                                                                       │
+│                                                              │                                                                                                                                       │
+│                                                              │                                                                                                                                       │
+│                                                              │                                                                                                                                       │
+│                                                              │                                                                                                                                       │
+│                                                              │                                                                                                                                       │
+│                                                              ┌ MODO PARA AGENTES ─────────────────────────────────────────────────────┐                                                              │
+│                                                              │                                                                        │                                                              │
+│                                                              │  Modo      ( ) mirar   ( ) con aprobación   (•) libre                  │                                                              │
+│                                                              │  Destinos  [ ┃buscar host, grupo o etiqueta ]                          │                                                              │
+│                                                              │          ▸ [ ] backup-nas        host                                  │                                                              │
+│                                                              │  Duración  ( ) 15 min  (•) 1 h  ( ) 4 h                                │                                                              │
+│                                                              │                                                                        │                                                              │
+│                                                              │  Nada pide permiso salvo sudo, una vez por host. El agente puede       │                                                              │
+│                                                              │  hacer todo lo que puede tu usuario en estos hosts, y lo que cambie    │                                                              │
+│                                                              │  puede durar. Al acabar verás qué hizo y si cambió algo.               │                                                              │
+│                                                              │                                                                        │                                                              │
+│                                                              │  PREPARADO · 1 host · 1 marcado                                        │                                                              │
+│                                                              │    [x] ⚠ backup-nas                                                    │                                                              │
+│                                                              │    sudo bloqueado (setpriv) · sudo pide contraseña · ptrace abierto:   │                                                              │
+│                                                              │    con vía libre, el agente puede colarse en otros procesos tuyos de   │                                                              │
+│                                                              │    este host. Ciérralo: kernel.yama.ptrace_scope=1                     │                                                              │
+│                                                              │                                                                        │                                                              │
+│                                                              │  Destino  [ ] backup-nas  host                                         │                                                              │
+│                                                              │  Ctrl+K abrir la vía libre   espacio marcar   ⇥ campo                  │                                                              │
+│                                                              │  ↵ preparar otra vez   esc cancelar                                    │                                                              │
+│                                                              │                                                                        │                                                              │
+│                                                              └────────────────────────────────────────────────────────────────────────┘                                                              │
+│                                                              │                                                                                                                                       │
+│                                                              │                                                                                                                                       │
+│                                                              │                                                                                                                                       │
+│                                                              │                                                                                                                                       │
+│                                                              │                                                                                                                                       │
+│                                                              │                                                                                                                                       │
+│                                                              │                                                                                                                                       │
+│                                                              │                                                                                                                                       │
+│                                                              │                                                                                                                                       │
+│                                                              │                                                                                                                                       │
+│                                                              │                                                                                                                                       │
+│                                                              │                                                                                                                                       │
+│                                                              │                                                                                                                                       │
+│                                                              │                                                                                                                                       │
+│                                                              │                                                                                                                                       │
+│                                                              │                                                                                                                                       │
+│                                                              │                                                                                                                                       │
+└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+ ↵ ssh  ↓↑ mover  r sondear  R todos  a auto  e editar  / filtrar  ! snippets  u servicios  ^p paleta  q salir  ? ayuda

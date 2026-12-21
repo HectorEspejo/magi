@@ -215,17 +215,40 @@ impl ModoDado {
         self.quitado_en.is_some()
     }
 
-    /// ¿Autoriza algo en `ahora`? Sin quitar y con `caduca_en` posterior a
-    /// `ahora`. Un `ahora` o un `caduca_en` que no se entienden no autorizan
-    /// nada.
+    /// ¿Empieza más de un minuto después de `ahora`? Una fila con `creado_en`
+    /// así no vale (Fase 18c): absorbe un reloj algo adelantado, no un modo
+    /// puesto al futuro.
+    #[must_use]
+    pub fn empieza_en_futuro(&self, ahora: &str) -> bool {
+        if self.quitado_en.is_some() {
+            return false;
+        }
+        match (parsear_fecha(&self.creado_en), parsear_fecha(ahora)) {
+            (Some(creado), Some(ahora)) => creado > ahora + TimeDelta::minutes(1),
+            _ => false,
+        }
+    }
+
+    /// ¿Autoriza algo en `ahora`? Sin quitar, con `caduca_en` posterior a
+    /// `ahora` y con `creado_en` no más de un minuto en el futuro. Un `ahora`,
+    /// un `caduca_en` o un `creado_en` que no se entiendan no autorizan nada.
     #[must_use]
     pub fn vigente(&self, ahora: &str) -> bool {
         if self.quitado_en.is_some() {
             return false;
         }
-        match (parsear_fecha(&self.caduca_en), parsear_fecha(ahora)) {
-            (Some(caduca), Some(ahora)) => caduca > ahora,
-            _ => false,
+        let Some(ahora_fecha) = parsear_fecha(ahora) else {
+            return false;
+        };
+        let Some(creado) = parsear_fecha(&self.creado_en) else {
+            return false;
+        };
+        if creado > ahora_fecha + TimeDelta::minutes(1) {
+            return false;
+        }
+        match parsear_fecha(&self.caduca_en) {
+            Some(caduca) => caduca > ahora_fecha,
+            None => false,
         }
     }
 }
@@ -1375,5 +1398,24 @@ mod pruebas {
         quitado.quitado_por = Some(QUITADO_POR_USUARIO.to_string());
         assert!(quitado.esta_quitado());
         assert!(!quitado.vigente("2026-12-05T10:00:00+01:00"));
+        // Fase 18c: un modo creado más de un minuto en el futuro no vale; un
+        // minuto exacto o menos (reloj algo adelantado) sí. Un `creado_en`
+        // ilegible tampoco vale.
+        let con_creado = |creado_en: &str| ModoDado {
+            id: 1,
+            modo: ModoAgente::Mirar,
+            creado_en: creado_en.to_string(),
+            caduca_en: "2026-12-05T12:00:00+01:00".to_string(),
+            renovado_en: None,
+            quitado_en: None,
+            quitado_por: None,
+            destinos: Vec::new(),
+        };
+        let ahora = "2026-12-05T10:00:00+01:00";
+        assert!(con_creado("2026-12-05T10:01:00+01:00").vigente(ahora));
+        assert!(!con_creado("2026-12-05T10:01:01+01:00").vigente(ahora));
+        assert!(!con_creado("mañana").vigente(ahora));
+        assert!(!con_creado("2026-12-05T10:01:01+01:00").empieza_en_futuro("ahora"));
+        assert!(con_creado("2026-12-05T10:01:01+01:00").empieza_en_futuro(ahora));
     }
 }

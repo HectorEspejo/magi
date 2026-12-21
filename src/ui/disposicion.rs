@@ -289,6 +289,7 @@ pub fn minimo_dialogo(dialogo: &crate::app::Dialogo) -> Option<Minimo> {
         Dialogo::Aprobacion(dialogo) => Some(crate::ui::agentes_aprobacion::minimo(dialogo)),
         Dialogo::Agentes(dialogo) => Some(crate::ui::agentes::minimo(dialogo)),
         Dialogo::PanelAgentes(panel) => Some(crate::ui::agentes_panel::minimo(panel)),
+        Dialogo::Retencion(dialogo) => Some(crate::ui::agentes_retencion::minimo(dialogo)),
         Dialogo::Persistentes(dialogo) => Some(crate::ui::persistentes::minimo(dialogo)),
         Dialogo::Llavero(dialogo) => Some(crate::ui::llavero::minimo(dialogo)),
         Dialogo::TeclasTermux(dialogo) => Some(crate::ui::termux_teclas::minimo(dialogo)),

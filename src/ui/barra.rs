@@ -1178,6 +1178,9 @@ pub fn atajos(app: &App, disp: &Disposicion) -> Vec<Atajo> {
             // seleccionado; su tecla, si se pulsa igualmente, explica el motivo.
             let mut atajos = vec![Atajo::new(intro, "detalle", 1), Atajo::new("l", "logs", 1)];
             if let Some(host_id) = app.servicios_host_seleccionado() {
+                if app.agentes.retencion(host_id).is_some() {
+                    atajos.push(Atajo::new("L", "liberar sudo", 2));
+                }
                 if let Some(objetivo) = app.servicios_objetivo_seleccionado(host_id) {
                     let permitidas = app.servicios_acciones_ofrecidas(host_id, &objetivo);
                     for accion in [
@@ -1369,6 +1372,7 @@ mod pruebas {
             avisos: Vec::new(),
             recuentos: RecuentosLibre::default(),
             agentes: vec!["claude".to_string()],
+            ptrace: false,
         }
     }
 
@@ -1391,6 +1395,8 @@ mod pruebas {
             sin_mirar: 0,
             grupos_sin_comprobar: Vec::new(),
             en_rojo: false,
+            retenida: false,
+            ptrace: crate::agentes::peticiones::Ptrace::Cerrado,
         }
     }
 

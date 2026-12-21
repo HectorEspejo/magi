@@ -42,12 +42,13 @@ use crate::agentes::claves;
 use crate::agentes::config_claude::{self, ClienteBloque};
 use crate::agentes::peticiones::{
     EstadoLibre, HostPreparado, InfoActividadAgente, InfoAgenteConectado, InfoLibreHost,
-    InfoPeticionAgente, SudoLibre,
+    InfoPeticionAgente, InfoRetencionSudo, SudoLibre,
 };
 use crate::agentes::protocolo::{ClientePuerta, CodigoError, EstadoPeticion};
 use crate::almacen::agentes::{
     CambioClave, ClaveAgentes, CorteModos, DestinoModo, ModoAgente, ModoDado,
 };
+use crate::app::agentes_retencion::OrigenRetencion;
 use crate::app::portapapeles::ParaQue;
 use crate::modelo::{Grupo, Host, ResultadoRegistro};
 use crate::protocolo::{MensajeCliente, MensajeServidor, RANGO_AGENTES, RANGO_LIBRE};
@@ -66,6 +67,12 @@ use super::{AccionDialogo, App, Dialogo};
 /// peticiones de agente (los que usa el agente con `esperar`) los asigna el
 /// servidor desde 2^50 y nunca llegan hasta aquí.
 pub const TRAMO_VISTA: u64 = RANGO_AGENTES + (1 << 44);
+
+/// Primer `peticion_id` de los avisos de sudo retenido abiertos desde el
+/// panel de la pestaña (Fase 18c), por encima de los de la vista y por debajo
+/// del tramo de aprobaciones: dentro del tramo de la vista Agentes, pero
+/// distinto para que el servidor sepa que el `por` es `panel`.
+pub const RANGO_PANEL_RETENCION: u64 = TRAMO_VISTA + (1 << 43);
 
 /// Lo máximo que se guarda de cada lista del servidor: por encima de lo que
 /// dice el contrato (8 pendientes por clave, 200 en la actividad, 32
@@ -399,7 +406,12 @@ pub struct EstadoAgentes {
     /// barra y el panel de la pestaña los leen de aquí. Vacía sin vías libres
     /// o sin servidor (no se afirma lo que no se sabe).
     pub libres: Vec<InfoLibreHost>,
+    /// Los hosts con la contraseña de sudo retenida (la última
+    /// `RetencionesSudo`, saneada; Fase 18c). Vacía sin retenciones o sin
+    /// servidor.
+    pub retenciones: Vec<InfoRetencionSudo>,
     siguiente_libre: u64,
+    siguiente_panel_retencion: u64,
     /// Lo pedido de la vía libre fuera de un diálogo, por `peticion_id`.
     pedidos_libres: HashMap<u64, PedidoLibre>,
     /// Los resúmenes de las vías libres que acaban (FIN DE LA VÍA LIBRE) que
@@ -444,7 +456,9 @@ impl Default for EstadoAgentes {
             intentos_sudo: HashMap::new(),
             huella_cobertura: None,
             libres: Vec::new(),
+            retenciones: Vec::new(),
             siguiente_libre: RANGO_LIBRE,
+            siguiente_panel_retencion: RANGO_PANEL_RETENCION,
             pedidos_libres: HashMap::new(),
             resumenes: fin_libre::ResumenesLibres::default(),
             panel_aparcado: None,
@@ -574,6 +588,14 @@ fn conectado_de_fuera(info: &InfoAgenteConectado) -> InfoAgenteConectado {
     }
 }
 
+fn retencion_de_fuera(info: &InfoRetencionSudo) -> InfoRetencionSudo {
+    InfoRetencionSudo {
+        host: texto_de_fuera(&info.host),
+        motivo: texto_de_fuera(&info.motivo),
+        ..info.clone()
+    }
+}
+
 fn libre_de_fuera(info: &InfoLibreHost) -> InfoLibreHost {
     let acotados = |textos: &[String]| -> Vec<String> {
         textos
@@ -689,6 +711,15 @@ impl EstadoAgentes {
         id
     }
 
+    /// Un `peticion_id` nuevo para un aviso de sudo retenido pedido desde el
+    /// panel de la pestaña (Fase 18c). Vive en el tramo de la vista Agentes,
+    /// pero en un subrango propio para que el servidor anote `panel`.
+    pub fn nueva_peticion_panel_retencion(&mut self) -> u64 {
+        let id = self.siguiente_panel_retencion;
+        self.siguiente_panel_retencion += 1;
+        id
+    }
+
     /// ¿Es de una respuesta que esta vista espera?
     #[must_use]
     pub fn es_de_la_vista(&self, peticion_id: u64) -> bool {
@@ -729,6 +760,14 @@ impl EstadoAgentes {
         self.pedidos_libres.retain(|_, pedido| {
             !matches!(pedido, PedidoLibre::Reintentar { host_id, .. } if hosts.contains(host_id))
         });
+    }
+
+    /// La retención de sudo de un host, si la tiene (Fase 18c).
+    #[must_use]
+    pub fn retencion(&self, host_id: i64) -> Option<&InfoRetencionSudo> {
+        self.retenciones
+            .iter()
+            .find(|retencion| retencion.host_id == host_id)
     }
 
     /// Los hosts de la vía libre del modo `modo_id`, en el orden del servidor.
@@ -862,13 +901,61 @@ impl EstadoAgentes {
         self.modos.iter().filter(|modo| modo.vigente(ahora)).count()
     }
 
-    /// El modo elegido.
+    /// Los hosts con sudo retenido que pasan el filtro de MODOS (Fase 18c).
+    #[must_use]
+    pub fn retenciones_visibles(&self) -> Vec<&InfoRetencionSudo> {
+        let filtro = self.filtro(BloqueAgentes::Modos);
+        self.retenciones
+            .iter()
+            .filter(|retencion| {
+                casa(
+                    filtro,
+                    &[&retencion.host, retencion.motivo_corto(), &retencion.motivo],
+                )
+            })
+            .collect()
+    }
+
+    /// Las identidades de las filas de MODOS: los modos (positivos) y los
+    /// hosts con sudo retenido (negativos, para no chocar con sus ids).
+    #[must_use]
+    pub fn ids_modos(&self, hosts: &[Host], grupos: &[Grupo], ahora: &str) -> Vec<i64> {
+        let mut ids: Vec<i64> = self
+            .modos_visibles(hosts, grupos, ahora)
+            .iter()
+            .map(|modo| modo.id)
+            .collect();
+        ids.extend(
+            self.retenciones_visibles()
+                .iter()
+                .map(|retencion| -retencion.host_id),
+        );
+        ids
+    }
+
+    /// La retención de sudo elegida en MODOS, si la elegida es una (Fase 18c).
+    #[must_use]
+    pub fn retencion_actual(
+        &self,
+        hosts: &[Host],
+        grupos: &[Grupo],
+        ahora: &str,
+    ) -> Option<&InfoRetencionSudo> {
+        let ids = self.ids_modos(hosts, grupos, ahora);
+        let elegido = ids.get(self.cursor_modos.posicion(&ids)).copied()?;
+        let host_id = elegido.checked_neg()?;
+        (elegido < 0).then(|| self.retencion(host_id)).flatten()
+    }
+
+    /// El modo elegido (si la fila elegida en MODOS es una retención de sudo,
+    /// no hay modo).
     #[must_use]
     pub fn modo_actual(&self, hosts: &[Host], grupos: &[Grupo], ahora: &str) -> Option<&ModoDado> {
-        let visibles = self.modos_visibles(hosts, grupos, ahora);
-        let ids: Vec<i64> = visibles.iter().map(|m| m.id).collect();
-        let posicion = self.cursor_modos.posicion(&ids);
-        visibles.get(posicion).copied()
+        let ids = self.ids_modos(hosts, grupos, ahora);
+        let id = *ids.get(self.cursor_modos.posicion(&ids))?;
+        (id > 0)
+            .then(|| self.modos.iter().find(|modo| modo.id == id))
+            .flatten()
     }
 
     /// Las conexiones de la puerta que pasan el filtro de CONECTADOS, de la
@@ -918,11 +1005,7 @@ impl EstadoAgentes {
     }
 
     fn reanclar_modos(&mut self, hosts: &[Host], grupos: &[Grupo], ahora: &str) {
-        let ids: Vec<i64> = self
-            .modos_visibles(hosts, grupos, ahora)
-            .iter()
-            .map(|m| m.id)
-            .collect();
+        let ids = self.ids_modos(hosts, grupos, ahora);
         self.cursor_modos.reanclar(&ids);
     }
 
@@ -944,6 +1027,7 @@ impl EstadoAgentes {
         self.salidas.clear();
         self.con_sudo_en_vuelo.clear();
         self.libres.clear();
+        self.retenciones.clear();
         self.pedidos_libres.clear();
         self.reanclar_peticiones();
         self.reanclar_actividad();
@@ -1425,6 +1509,9 @@ impl App {
     /// (`DetallePeticion`, `PeticionAgenteResuelta`...) los resuelve antes
     /// `evento_aprobacion_agente`.
     pub(crate) fn evento_agentes(&mut self, mensaje: &MensajeServidor) -> bool {
+        if self.evento_retencion(mensaje) {
+            return true;
+        }
         if self.evento_aprobacion_agente(mensaje) {
             return true;
         }
@@ -1492,6 +1579,15 @@ impl App {
                 self.libres_recibidas(lista);
                 true
             }
+            MensajeServidor::RetencionesSudo { lista } => {
+                self.agentes.retenciones = lista
+                    .iter()
+                    .take(TOPE_LIBRES.max(1))
+                    .map(retencion_de_fuera)
+                    .collect();
+                self.sucio = true;
+                true
+            }
             MensajeServidor::SudoLibreOlvidado {
                 peticion_id,
                 host_id,
@@ -1516,6 +1612,7 @@ impl App {
                 self.agentes.salidas.clear();
                 self.agentes.conectados.clear();
                 self.agentes.libres.clear();
+                self.agentes.retenciones.clear();
                 self.agentes.pedidos_libres.clear();
                 self.olvidar_preparaciones(
                     "conexión nueva con el servidor: lo preparado ya no vale; ↵ prepara otra vez",
@@ -1875,6 +1972,7 @@ impl App {
             KeyCode::Char('x') => self.quitar_modo_elegido(),
             KeyCode::Char('a') => self.abrir_aceptar_libre(),
             KeyCode::Char('s') => self.olvidar_sudo_libre_elegida(),
+            KeyCode::Char('l') => self.liberar_retencion_elegida(),
             KeyCode::Char('c') => self.abrir_configurar_agente(),
             KeyCode::Char('R') => self.preguntar_rehacer_clave(),
             KeyCode::Char('X') => self.cortar_todo_agentes(),
@@ -1923,12 +2021,7 @@ impl App {
             }
             BloqueAgentes::Modos => {
                 let ahora = crate::modelo::fecha_ahora();
-                let ids: Vec<i64> = self
-                    .agentes
-                    .modos_visibles(&self.hosts, &self.grupos, &ahora)
-                    .iter()
-                    .map(|m| m.id)
-                    .collect();
+                let ids = self.agentes.ids_modos(&self.hosts, &self.grupos, &ahora);
                 self.agentes.cursor_modos.mover(&ids, delta);
             }
             BloqueAgentes::Conectados => {
@@ -2161,12 +2254,7 @@ impl App {
     /// Deja elegido el modo `id` con el foco en MODOS.
     fn elegir_modo(&mut self, id: i64) {
         let ahora = crate::modelo::fecha_ahora();
-        let ids: Vec<i64> = self
-            .agentes
-            .modos_visibles(&self.hosts, &self.grupos, &ahora)
-            .iter()
-            .map(|m| m.id)
-            .collect();
+        let ids = self.agentes.ids_modos(&self.hosts, &self.grupos, &ahora);
         self.agentes.cursor_modos.elegir(id, &ids);
         self.agentes.bloque = BloqueAgentes::Modos;
     }
@@ -2614,6 +2702,27 @@ impl App {
             format!("aceptando la vía libre en {}…", suspendido.host),
             false,
         );
+    }
+
+    /// `l` en MODOS: abre SUDO RETENIDO del host retenido elegido (Fase 18c).
+    fn liberar_retencion_elegida(&mut self) {
+        if self.agentes.bloque != BloqueAgentes::Modos {
+            self.mensaje("para liberar un sudo retenido, elígelo en MODOS (⇥)", true);
+            return;
+        }
+        let ahora = crate::modelo::fecha_ahora();
+        let Some(retencion) = self
+            .agentes
+            .retencion_actual(&self.hosts, &self.grupos, &ahora)
+            .cloned()
+        else {
+            self.mensaje(
+                "elige en MODOS un host con sudo retenido (los de ámbar)",
+                true,
+            );
+            return;
+        };
+        self.abrir_retencion(retencion.host_id, OrigenRetencion::Vista);
     }
 
     /// `s` en MODOS: olvida el sudo «hasta que acabe la ventana» de la vía

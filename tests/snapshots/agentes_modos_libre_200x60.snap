@@ -7,8 +7,8 @@ source: tests/redimensionado/vistas_r.rs
 │ ⚠ claude db-01  escribir_fichero /etc/postgresql/16/main/postgresql.conf                                                                                                                    hace NN m│
 │ MODOS · 3 ───────────────────────────────────────────────────────────────────────────────────────────────────────│ CONECTADOS · 2 ─────────────────────────────────────────────── clave magi_ag_EJEM │
 │▸● libre          etiqueta staging                                     4 h         sudo: hasta el fin 1 suspendida│▸● claude mcp desde HH:MM hace NN s     1 viva                                      │
-│ ● con aprobación web-01                                               01/01 18:00                                │ ● cli    cli desde HH:MM sin llamadas                                             │
-│ ● mirar          grupo produccion                                     02/01 10:00                                │                                                                                   │
+│ ● con aprobación web-01                                               12:00                                      │ ● cli    cli desde HH:MM sin llamadas                                             │
+│ ● mirar          grupo produccion                                     01/01 12:00                                │                                                                                   │
 │  ▸ libre · etiqueta staging · quedan 4 h                                                                         │                                                                                   │
 │    web-01 · sudo: hasta el fin (s lo olvida)                                                                     │                                                                                   │
 │    app-01 · suspendida: grupo docker: con vía libre puede ser root (a la acepta)                                 │                                                                                   │

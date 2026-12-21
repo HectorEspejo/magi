@@ -785,6 +785,57 @@ async fn leer_con_tope(
     Ok(Some((datos, completo)))
 }
 
+/// Lee `/etc/passwd` del host por un canal SFTP efímero sobre una conexión ya
+/// abierta (Fase 18c): sirve para confirmar el shell de acceso (csh o tcsh) sin
+/// abrir otra conexión ni pasar por el shell. Con plazo total; el canal se
+/// cierra al soltarse la sesión.
+pub(crate) async fn leer_passwd_por_handle(
+    handle: Arc<russh::client::Handle<crate::conexion::cliente::Cliente>>,
+    plazo: Duration,
+) -> Result<String, String> {
+    use tokio::io::AsyncReadExt as _;
+    let limite = tokio::time::Instant::now() + plazo;
+    let canal = conexiones::abrir_con_plazo(HANDSHAKE_SFTP.min(plazo), {
+        let handle = handle.clone();
+        async move { handle.channel_open_session().await }
+    })
+    .await
+    .map_err(|error| format!("no se pudo abrir el canal SFTP: {error}"))?;
+    match tokio::time::timeout_at(limite, canal.request_subsystem(true, "sftp")).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => return Err(format!("el host no ofrece SFTP ({error})")),
+        Err(_) => return Err("el host no ofreció SFTP a tiempo".to_string()),
+    }
+    let excedido = Arc::new(AtomicBool::new(false));
+    let flujo = FlujoAcotado::nuevo(canal.into_stream(), excedido);
+    let sesion = match tokio::time::timeout_at(limite, SftpSession::new(flujo)).await {
+        Ok(Ok(sesion)) => sesion,
+        Ok(Err(error)) => return Err(format!("el host no habló SFTP ({error})")),
+        Err(_) => return Err("el saludo SFTP no llegó a tiempo".to_string()),
+    };
+    let lectura = tokio::time::timeout_at(limite, async {
+        let fichero = sesion
+            .open("/etc/passwd")
+            .await
+            .map_err(|error| error.to_string())?;
+        let mut datos = Vec::new();
+        fichero
+            .take(TOPE_NOMBRES as u64 + 1)
+            .read_to_end(&mut datos)
+            .await
+            .map_err(|error| error.to_string())?;
+        if datos.len() > TOPE_NOMBRES {
+            return Err("el /etc/passwd del host es demasiado grande".to_string());
+        }
+        Ok::<String, String>(String::from_utf8_lossy(&datos).into_owned())
+    })
+    .await;
+    match lectura {
+        Ok(resultado) => resultado,
+        Err(_) => Err("no se pudo leer /etc/passwd del host a tiempo".to_string()),
+    }
+}
+
 /// Mapa de nombres del canal del host; vacío si no hay canal.
 pub async fn nombres(
     estado: &Arc<tokio::sync::Mutex<EstadoServidor>>,

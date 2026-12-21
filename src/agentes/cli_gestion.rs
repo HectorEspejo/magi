@@ -50,7 +50,7 @@
 //!
 //! # Salida JSON de `magi agentes --json`
 //!
-//! Un objeto con cinco campos, en este orden. Los campos de cada objeto, y su
+//! Un objeto con seis campos, en este orden. Los campos de cada objeto, y su
 //! orden, son estables: solo se añaden campos al final. Todas las horas son
 //! segundos Unix (como `magi sesiones --json`) o `null` si no se entienden.
 //! Nunca sale la clave, su huella ni nada del inventario que no sea el nombre
@@ -88,6 +88,16 @@
 //! | `hasta` | entero | Cuándo acaba |
 //! | `estado` | texto | `abierta`, `suspendida` o `cerrando` |
 //! | `sudo` | texto | `pide_permiso` o `permitido` (hasta que acabe la ventana) |
+//!
+//! **`retenciones`**, los hosts con la contraseña de sudo retenida (Fase
+//! 18c), por nombre de host, o `null` si no se pudo preguntar al servidor:
+//!
+//! | Campo | Tipo | Significado |
+//! |---|---|---|
+//! | `host` | texto | Nombre del host en el inventario |
+//! | `motivo` | texto | `procesos_vivos`, `cambios`, `sin_comprobar`, `sin_foto`, `otra_conexion`, `fuera_del_inventario`, `ptrace` o `recuperada` |
+//! | `desde` | entero | Cuándo empezó la retención |
+//! | `ptrace` | booleano | El host tenía ptrace abierto al preparar la vía |
 //!
 //! **`conectados`**, las conexiones de la puerta, o `null` si no se pudo
 //! preguntar al servidor:
@@ -138,7 +148,8 @@ use crate::agentes::clave::{self, ClaveEscrita, EstadoFichero, Generador, Motivo
 use crate::agentes::claves;
 use crate::agentes::config_claude::{self, ClienteBloque, EntornoConfig, CONSEJO_GENERICO};
 use crate::agentes::peticiones::{
-    EstadoLibre, InfoAgenteConectado, InfoLibreHost, InfoPeticionAgente, NecesidadSudo, SudoLibre,
+    EstadoLibre, InfoAgenteConectado, InfoLibreHost, InfoPeticionAgente, InfoRetencionSudo,
+    NecesidadSudo, SudoLibre,
 };
 use crate::agentes::protocolo::{ClientePuerta, EstadoPeticion};
 use crate::almacen::agentes::{ClaveAgentes, CorteModos, DestinoModo, ModoAgente, ModoDado};
@@ -301,6 +312,10 @@ pub struct FilaModo {
     pub destinos: Vec<FilaDestino>,
     pub caduca_en: Option<i64>,
     pub falta_seg: i64,
+    /// `Some("no vale: empieza en el futuro")` si `creado_en` está más de un
+    /// minuto en el futuro (Fase 18c); no se serializa si es `None`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub no_vale: Option<&'static str>,
 }
 
 /// Una vía libre abierta en `magi agentes`.
@@ -347,6 +362,15 @@ pub struct FilaPeticion {
     pub sudo_libre: bool,
 }
 
+/// Un host con la contraseña de sudo retenida (Fase 18c).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FilaRetencion {
+    pub host: String,
+    pub motivo: String,
+    pub desde: i64,
+    pub ptrace: bool,
+}
+
 /// Todo lo que enseña `magi agentes`. Es también el objeto de `--json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Vista {
@@ -354,6 +378,9 @@ pub struct Vista {
     pub modos: Vec<FilaModo>,
     /// `None` si no se pudo preguntar al servidor (sale `null`).
     pub libres: Option<Vec<FilaLibre>>,
+    /// Hosts con la contraseña de sudo retenida (Fase 18c); `None` si no se
+    /// pudo preguntar al servidor.
+    pub retenciones: Option<Vec<FilaRetencion>>,
     /// `None` si no se pudo preguntar al servidor (sale `null`).
     pub conectados: Option<Vec<FilaConectado>>,
     /// `None` si no se pudo preguntar al servidor (sale `null`).
@@ -390,6 +417,9 @@ pub struct DelServidor {
     /// que llegó (vacía si `AgentesConectados` llegó sin una delante); `None`
     /// si no se pudo saber (no llegó ninguna de las dos en el plazo).
     pub libres: Option<Vec<InfoLibreHost>>,
+    /// Los hosts con la contraseña de sudo retenida (`RetencionesSudo`, Fase
+    /// 18c); `None` si no llegó en el plazo.
+    pub retenciones: Option<Vec<InfoRetencionSudo>>,
 }
 
 // -------------------------------------------------------------- lo puro
@@ -473,9 +503,10 @@ pub fn armar(
         Some(ahora_epoca) => lectura
             .modos
             .iter()
-            .filter(|modo| modo.vigente(ahora))
+            .filter(|modo| modo.vigente(ahora) || modo.empieza_en_futuro(ahora))
             .map(|modo| {
                 let caduca_en = epoca(&modo.caduca_en);
+                let futuro = modo.empieza_en_futuro(ahora);
                 FilaModo {
                     id: modo.id,
                     modo: modo.modo.como_texto(),
@@ -485,9 +516,14 @@ pub fn armar(
                         .map(|destino| fila_de_destino(destino, &hosts, &grupos))
                         .collect(),
                     caduca_en,
-                    falta_seg: caduca_en
-                        .map_or(0, |caduca| caduca.saturating_sub(ahora_epoca))
-                        .max(1),
+                    falta_seg: if futuro {
+                        0
+                    } else {
+                        caduca_en
+                            .map_or(0, |caduca| caduca.saturating_sub(ahora_epoca))
+                            .max(1)
+                    },
+                    no_vale: futuro.then_some("no vale: empieza en el futuro"),
                 }
             })
             .collect(),
@@ -502,6 +538,15 @@ pub fn armar(
                 .libres
                 .as_ref()
                 .map(|lista| lista.iter().take(TOPE_FILAS).map(fila_de_libre).collect())
+        }),
+        retenciones: servidor.and_then(|servidor| {
+            servidor.retenciones.as_ref().map(|lista| {
+                lista
+                    .iter()
+                    .take(TOPE_FILAS)
+                    .map(fila_de_retencion)
+                    .collect()
+            })
         }),
         conectados: servidor.and_then(|servidor| {
             servidor.conectados.as_ref().map(|lista| {
@@ -573,6 +618,15 @@ fn fila_de_libre(info: &InfoLibreHost) -> FilaLibre {
             SudoLibre::PidePermiso => "pide_permiso",
             SudoLibre::Permitido => "permitido",
         },
+    }
+}
+
+fn fila_de_retencion(info: &InfoRetencionSudo) -> FilaRetencion {
+    FilaRetencion {
+        host: limpio(&info.host),
+        motivo: limpio(&info.motivo),
+        desde: info.desde_epoca,
+        ptrace: info.ptrace,
     }
 }
 
@@ -791,7 +845,10 @@ pub fn texto(vista: &Vista, ahora: i64) -> String {
                 vec![
                     fila.id.to_string(),
                     modo_en_texto(fila.modo),
-                    format!("en {}", duracion(fila.falta_seg)),
+                    match fila.no_vale {
+                        Some(motivo) => motivo.to_string(),
+                        None => format!("en {}", duracion(fila.falta_seg)),
+                    },
                     if fila.destinos.is_empty() {
                         "sin destinos".to_string()
                     } else {
@@ -832,6 +889,38 @@ pub fn texto(vista: &Vista, ahora: i64) -> String {
                 })
                 .collect();
             salida.push_str(&tabla(&["HOST", "ACABA", "ESTADO", "SUDO"], &filas));
+        }
+    }
+
+    // Sudo retenido (Fase 18c).
+    salida.push('\n');
+    match &vista.retenciones {
+        None => salida.push_str("Sudo retenido: sin comprobar\n"),
+        Some(retenciones) if retenciones.is_empty() => {
+            salida.push_str("Sudo retenido: 0\n  ningún host con sudo retenido\n");
+        }
+        Some(retenciones) => {
+            salida.push_str(&format!("Sudo retenido: {}\n", retenciones.len()));
+            let filas: Vec<Vec<String>> = retenciones
+                .iter()
+                .map(|fila| {
+                    vec![
+                        fila.host.clone(),
+                        format!("desde {}", fecha_corta(Some(fila.desde))),
+                        format!(
+                            "{} ({})",
+                            crate::agentes::peticiones::motivo_retencion_corto(&fila.motivo),
+                            fila.motivo
+                        ),
+                        if fila.ptrace {
+                            "ptrace abierto".to_string()
+                        } else {
+                            "—".to_string()
+                        },
+                    ]
+                })
+                .collect();
+            salida.push_str(&tabla(&["HOST", "DESDE", "MOTIVO", "PTRACE"], &filas));
         }
     }
 
@@ -1124,16 +1213,22 @@ pub async fn consultar(rutas: &Rutas) -> Contestacion<DelServidor> {
         peticiones: std::mem::take(&mut conexion.peticiones),
         conectados: None,
         libres: None,
+        retenciones: None,
     };
     while let Ok(Some(Ok(linea))) = tokio::time::timeout_at(fin, conexion.lector.next()).await {
         match protocolo::decodificar::<MensajeServidor>(&linea) {
             Ok(MensajeServidor::AgentesConectados { lista }) => {
                 del_servidor.conectados = Some(lista);
-                // Sin `LibreAgentes` delante, no hay ninguna vía libre.
+                // Sin `LibreAgentes` ni `RetencionesSudo` delante, no hay
+                // ninguna vía libre ni retención.
                 del_servidor.libres.get_or_insert_with(Vec::new);
+                del_servidor.retenciones.get_or_insert_with(Vec::new);
                 break;
             }
             Ok(MensajeServidor::LibreAgentes { lista }) => del_servidor.libres = Some(lista),
+            Ok(MensajeServidor::RetencionesSudo { lista }) => {
+                del_servidor.retenciones = Some(lista)
+            }
             _ => {}
         }
     }
@@ -1989,6 +2084,7 @@ mod pruebas {
             peticiones,
             conectados: Some(vec![conectado(2, "claude-code", 1_796_557_000)]),
             libres: Some(Vec::new()),
+            retenciones: Some(Vec::new()),
         }
     }
 
@@ -2178,6 +2274,14 @@ mod pruebas {
             avisos: Vec::new(),
             recuentos: Default::default(),
             agentes: vec!["claude-code".into()],
+            ptrace: false,
+        }]);
+        del_servidor.retenciones = Some(vec![InfoRetencionSudo {
+            host_id: 7,
+            host: "web-01".into(),
+            motivo: "procesos_vivos".into(),
+            desde_epoca: 1_796_557_000,
+            ptrace: false,
         }]);
         let vista = armar(&lectura(), Some(&del_servidor), None, AHORA);
         let bruto = json(&vista);
@@ -2186,7 +2290,14 @@ mod pruebas {
         orden_de_claves(
             &bruto,
             "{",
-            &["clave", "modos", "libres", "conectados", "peticiones"],
+            &[
+                "clave",
+                "modos",
+                "libres",
+                "retenciones",
+                "conectados",
+                "peticiones",
+            ],
         );
         orden_de_claves(
             &bruto,
@@ -2220,6 +2331,11 @@ mod pruebas {
         );
         orden_de_claves(
             &bruto,
+            "\"retenciones\"",
+            &["host", "motivo", "desde", "ptrace"],
+        );
+        orden_de_claves(
+            &bruto,
             "\"conectados\"",
             &[
                 "nombre",
@@ -2250,7 +2366,7 @@ mod pruebas {
             ],
         );
         // Ni más ni menos campos de los documentados.
-        assert_eq!(valor.as_object().unwrap().len(), 5);
+        assert_eq!(valor.as_object().unwrap().len(), 6);
         assert_eq!(valor["clave"].as_object().unwrap().len(), 6);
         assert_eq!(valor["modos"][0].as_object().unwrap().len(), 5);
         assert_eq!(
@@ -2258,6 +2374,9 @@ mod pruebas {
             2
         );
         assert_eq!(valor["libres"][0].as_object().unwrap().len(), 5);
+        assert_eq!(valor["retenciones"][0].as_object().unwrap().len(), 4);
+        assert_eq!(valor["retenciones"][0]["host"], "web-01");
+        assert_eq!(valor["retenciones"][0]["motivo"], "procesos_vivos");
         assert_eq!(valor["conectados"][0].as_object().unwrap().len(), 6);
         assert_eq!(valor["peticiones"][0].as_object().unwrap().len(), 13);
         assert_eq!(valor["peticiones"][0]["estado"], "pendiente");
@@ -2275,7 +2394,7 @@ mod pruebas {
     fn sin_servidor_lo_suyo_sale_null_y_nunca_una_lista_vacia() {
         let vista = armar(&lectura(), None, Some(SIN_SERVIDOR), AHORA);
         let valor: serde_json::Value = serde_json::from_str(&json(&vista)).unwrap();
-        for campo in ["libres", "conectados", "peticiones"] {
+        for campo in ["libres", "retenciones", "conectados", "peticiones"] {
             assert!(valor[campo].is_null(), "{campo}");
         }
         assert!(

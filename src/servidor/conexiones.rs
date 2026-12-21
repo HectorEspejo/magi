@@ -56,6 +56,33 @@ pub const APAGANDO: &str = "el servidor se está apagando";
 /// Motivo de `SoloViva` cuando el host no tiene ninguna conexión abierta.
 pub const SIN_CONEXION_VIVA: &str = "no hay ninguna conexión viva con el host";
 
+/// Con qué datos de conexión se abrió una entrada del pool (Fase 18c): si el
+/// host cambia dirección, puerto, usuario, identidad, salto u opciones extra,
+/// sus conexiones viejas se apartan y ninguna operación nueva las toma.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HuellaConexion {
+    direccion: String,
+    puerto: u16,
+    usuario: Option<String>,
+    identidad: crate::modelo::IdentidadRef,
+    salto: Option<i64>,
+    opciones_extra: String,
+}
+
+impl HuellaConexion {
+    #[must_use]
+    pub fn de(host: &Host) -> Self {
+        Self {
+            direccion: host.direccion.clone(),
+            puerto: host.puerto,
+            usuario: host.usuario.clone(),
+            identidad: host.identidad_ref.clone(),
+            salto: host.salto_host_id,
+            opciones_extra: host.opciones_extra.clone(),
+        }
+    }
+}
+
 pub struct Entrada {
     pub handle: Arc<Handle<Cliente>>,
     /// Conexiones intermedias de la cadena de saltos, también compartidas.
@@ -64,11 +91,17 @@ pub struct Entrada {
     pub identidad: String,
     pub canales: u32,
     pub sin_canales_desde: Option<Instant>,
+    /// Los datos de conexión con los que se abrió.
+    pub huella: HuellaConexion,
 }
 
 #[derive(Default)]
 pub struct Pool {
+    /// La conexión actual de cada host.
     entradas: HashMap<i64, Entrada>,
+    /// Conexiones apartadas por un cambio de datos del host (Fase 18c): sus
+    /// usuarios vivos siguen con ellas, pero ninguna operación nueva las toma.
+    apartadas: HashMap<i64, Vec<Entrada>>,
 }
 
 /// Conexión vencida que devuelve `recoger_vencidas` para desconectarla.
@@ -80,7 +113,26 @@ pub type Cerrable = (Arc<Handle<Cliente>>, Vec<Arc<Handle<Cliente>>>);
 impl Pool {
     /// Devuelve la conexión viva del host para abrir otro canal, contándolo.
     /// Una conexión cerrada no se reutiliza: se queda para `retirar_muerta`.
-    pub fn reutilizar(&mut self, host_id: i64) -> Option<(Arc<Handle<Cliente>>, String)> {
+    /// Si la entrada se abrió con otros datos de conexión (Fase 18c), se aparta
+    /// (sigue viva para quien ya la usa) y se devuelve `None` para abrir otra.
+    pub fn reutilizar(
+        &mut self,
+        host_id: i64,
+        huella: &HuellaConexion,
+    ) -> Option<(Arc<Handle<Cliente>>, String)> {
+        let coincide = self
+            .entradas
+            .get(&host_id)
+            .is_some_and(|entrada| entrada.huella == *huella);
+        if !coincide {
+            if let Some(mut vieja) = self.entradas.remove(&host_id) {
+                if vieja.canales == 0 {
+                    vieja.sin_canales_desde = Some(Instant::now());
+                }
+                self.apartadas.entry(host_id).or_default().push(vieja);
+            }
+            return None;
+        }
         let entrada = self.entradas.get_mut(&host_id)?;
         if entrada.handle.is_closed() {
             return None;
@@ -109,7 +161,12 @@ impl Pool {
     /// contado. **Nunca desplaza**: si el host ya tiene entrada (viva, en
     /// gracia o muerta sin retirar), devuelve el transporte al llamador, que
     /// lo usará como conexión propia.
-    pub fn guardar(&mut self, host_id: i64, transporte: Transporte) -> Result<(), Transporte> {
+    pub fn guardar(
+        &mut self,
+        host_id: i64,
+        transporte: Transporte,
+        huella: HuellaConexion,
+    ) -> Result<(), Transporte> {
         if self.entradas.contains_key(&host_id) {
             return Err(transporte);
         }
@@ -121,6 +178,7 @@ impl Pool {
                 identidad: transporte.identidad.descripcion,
                 canales: 1,
                 sin_canales_desde: None,
+                huella,
             },
         );
         Ok(())
@@ -130,32 +188,43 @@ impl Pool {
     /// Con dos conexiones al mismo host que se turnan en el pool, descontar a
     /// ciegas podría dejar a cero el contador de otra viva (y cerrarla).
     pub fn liberar_si_es(&mut self, host_id: i64, handle: &Arc<Handle<Cliente>>) {
-        let Some(entrada) = self.entradas.get_mut(&host_id) else {
-            return;
-        };
-        if !Arc::ptr_eq(&entrada.handle, handle) {
-            return;
+        if let Some(entrada) = self.entradas.get_mut(&host_id) {
+            if Arc::ptr_eq(&entrada.handle, handle) {
+                entrada.canales = entrada.canales.saturating_sub(1);
+                if entrada.canales == 0 {
+                    entrada.sin_canales_desde = Some(Instant::now());
+                }
+                return;
+            }
         }
-        entrada.canales = entrada.canales.saturating_sub(1);
-        if entrada.canales == 0 {
-            entrada.sin_canales_desde = Some(Instant::now());
+        if let Some(apartadas) = self.apartadas.get_mut(&host_id) {
+            for entrada in apartadas.iter_mut() {
+                if Arc::ptr_eq(&entrada.handle, handle) {
+                    entrada.canales = entrada.canales.saturating_sub(1);
+                    if entrada.canales == 0 {
+                        entrada.sin_canales_desde = Some(Instant::now());
+                    }
+                    return;
+                }
+            }
         }
     }
 
     /// Quita las conexiones sin canales que agotaron la gracia (o que ya
     /// están cerradas) para que el llamador las desconecte fuera del bloqueo.
     pub fn recoger_vencidas(&mut self) -> Vec<Vencida> {
+        let vencida = |entrada: &Entrada| {
+            entrada.canales == 0
+                && (entrada.handle.is_closed()
+                    || entrada
+                        .sin_canales_desde
+                        .is_some_and(|desde| desde.elapsed() >= GRACIA_SIN_CANALES))
+        };
         let mut vencidas = Vec::new();
         let ids: Vec<i64> = self
             .entradas
             .iter()
-            .filter(|(_, entrada)| {
-                entrada.canales == 0
-                    && (entrada.handle.is_closed()
-                        || entrada
-                            .sin_canales_desde
-                            .is_some_and(|desde| desde.elapsed() >= GRACIA_SIN_CANALES))
-            })
+            .filter(|(_, entrada)| vencida(entrada))
             .map(|(id, _)| *id)
             .collect();
         for id in ids {
@@ -163,15 +232,38 @@ impl Pool {
                 vencidas.push((id, entrada.handle, entrada.saltos));
             }
         }
+        let mut host_ids: Vec<i64> = self.apartadas.keys().copied().collect();
+        for host_id in host_ids.drain(..) {
+            let mut quedan = Vec::new();
+            if let Some(lista) = self.apartadas.remove(&host_id) {
+                for entrada in lista {
+                    if vencida(&entrada) {
+                        vencidas.push((host_id, entrada.handle, entrada.saltos));
+                    } else {
+                        quedan.push(entrada);
+                    }
+                }
+            }
+            if !quedan.is_empty() {
+                self.apartadas.insert(host_id, quedan);
+            }
+        }
         vencidas
     }
 
     /// Quita y devuelve todas las conexiones (para el apagado).
     pub fn vaciar(&mut self) -> Vec<Cerrable> {
-        self.entradas
+        let mut todas: Vec<Cerrable> = self
+            .entradas
             .drain()
             .map(|(_, entrada)| (entrada.handle, entrada.saltos))
-            .collect()
+            .collect();
+        for (_, lista) in self.apartadas.drain() {
+            for entrada in lista {
+                todas.push((entrada.handle, entrada.saltos));
+            }
+        }
+        todas
     }
 
     /// Canales contados en la conexión del host (pruebas y diagnóstico).
@@ -364,8 +456,9 @@ pub async fn conexion_para_canal(
         return Err(APAGANDO.to_string());
     }
     let compartida = usa_pool(host, uso);
+    let huella = HuellaConexion::de(host);
     if compartida || matches!(politica, PoliticaConexion::SoloViva) {
-        if let Some(tomada) = tomar_del_pool(estado, host.id).await {
+        if let Some(tomada) = tomar_del_pool(estado, host.id, &huella).await {
             return Ok(tomada);
         }
     }
@@ -413,7 +506,7 @@ pub async fn conexion_para_canal(
     };
 
     // Quien tenía el cerrojo pudo dejar la conexión en el pool.
-    if let Some(tomada) = tomar_del_pool(estado, host.id).await {
+    if let Some(tomada) = tomar_del_pool(estado, host.id, &huella).await {
         return Ok(tomada);
     }
     // Una entrada muerta no se reutiliza ni se desplaza: se retira y se cierra
@@ -432,7 +525,7 @@ pub async fn conexion_para_canal(
             // El pool ya se vació: guardarla la dejaría sin cerrar.
             Guardado::Apagando(transporte)
         } else {
-            match estado_bloqueado.pool.guardar(host.id, transporte) {
+            match estado_bloqueado.pool.guardar(host.id, transporte, huella) {
                 Ok(()) => Guardado::EnElPool,
                 Err(transporte) => Guardado::Ocupado(transporte),
             }
@@ -483,8 +576,9 @@ enum Guardado {
 async fn tomar_del_pool(
     estado: &Arc<Mutex<EstadoServidor>>,
     host_id: i64,
+    huella: &HuellaConexion,
 ) -> Option<ConexionTomada> {
-    let reutilizada = estado.lock().await.pool.reutilizar(host_id);
+    let reutilizada = estado.lock().await.pool.reutilizar(host_id, huella);
     reutilizada.map(|(handle, identidad)| {
         ConexionTomada::nueva_toma(
             estado,

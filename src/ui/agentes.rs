@@ -30,8 +30,8 @@ use ratatui::Frame;
 
 use crate::agentes::clave::EstadoFichero;
 use crate::agentes::peticiones::{
-    EstadoLibre, InfoActividadAgente, InfoAgenteConectado, InfoLibreHost, InfoPeticionAgente,
-    SudoLibre,
+    motivo_retencion_largo, EstadoLibre, InfoActividadAgente, InfoAgenteConectado, InfoLibreHost,
+    InfoPeticionAgente, InfoRetencionSudo, SudoLibre,
 };
 use crate::agentes::protocolo::EstadoPeticion;
 use crate::almacen::agentes::{ModoAgente, ModoDado};
@@ -187,13 +187,13 @@ pub fn dibujar(marco: &mut Frame, area: Rect, app: &App, disp: &mut Disposicion)
 
 /// El reloj de un pintado: la fecha de las comparaciones y la época de las
 /// antigüedades.
-struct Ahora {
+pub(crate) struct Ahora {
     texto: String,
     epoca: i64,
 }
 
 impl Ahora {
-    fn de_ahora() -> Self {
+    pub(crate) fn de_ahora() -> Self {
         Self {
             texto: crate::modelo::fecha_ahora(),
             epoca: chrono::Utc::now().timestamp(),
@@ -264,20 +264,27 @@ fn filas_de_modos(app: &App, ancho: u16, ahora: &Ahora) -> usize {
     let visibles = app
         .agentes
         .modos_visibles(&app.hosts, &app.grupos, &ahora.texto);
-    if visibles.is_empty() {
+    let retenciones = app.agentes.retenciones_visibles();
+    let total = visibles.len() + retenciones.len();
+    if total == 0 {
         return partir_vacio(texto_vacio_modos(app), ancho).len();
     }
     let linea = if app.agentes.bloque == BloqueAgentes::Modos {
-        let ids: Vec<i64> = visibles.iter().map(|m| m.id).collect();
-        visibles
-            .get(app.agentes.cursor_modos.posicion(&ids))
-            .map_or(0, |modo| {
-                lineas_del_modo_elegido(app, modo, ancho, ahora).len()
-            })
+        let ids = app.agentes.ids_modos(&app.hosts, &app.grupos, &ahora.texto);
+        let elegida = app.agentes.cursor_modos.posicion(&ids);
+        if let Some(modo) = visibles.get(elegida) {
+            lineas_del_modo_elegido(app, modo, ancho, ahora).len()
+        } else {
+            retenciones
+                .get(elegida.saturating_sub(visibles.len()))
+                .map_or(0, |retencion| {
+                    lineas_de_retencion_elegida(app, retencion, ancho).len()
+                })
+        }
     } else {
         0
     };
-    visibles.len() + linea
+    total + linea
 }
 
 /// Las filas que pide CONECTADOS con `ancho` columnas: el aviso de la clave, si
@@ -613,6 +620,8 @@ fn bloque_modos(
     let visibles = app
         .agentes
         .modos_visibles(&app.hosts, &app.grupos, &ahora.texto);
+    let retenciones = app.agentes.retenciones_visibles();
+    let total = visibles.len() + retenciones.len();
     let vigentes = app.agentes.modos_vigentes(&ahora.texto);
     let titulo = titulo_con_filtro(
         format!("MODOS {punto} {vigentes}"),
@@ -630,7 +639,7 @@ fn bloque_modos(
         )),
         zona_cabecera,
     );
-    if visibles.is_empty() {
+    if total == 0 {
         lista_vacia(
             marco,
             zona_filas,
@@ -640,21 +649,27 @@ fn bloque_modos(
         );
         return;
     }
-    let ids: Vec<i64> = visibles.iter().map(|m| m.id).collect();
+    let ids = app.agentes.ids_modos(&app.hosts, &app.grupos, &ahora.texto);
     let elegida = app.agentes.cursor_modos.posicion(&ids);
     // Con el foco en MODOS, bajo la lista y siempre a la vista, el modo
     // elegido entero: en la fila los destinos se recortan, y `r` y `x` actúan
     // sobre él. La lista conserva al menos una fila.
     let mut zona_lista = zona_filas;
     if app.agentes.bloque == BloqueAgentes::Modos && zona_filas.height > 1 {
-        if let Some(modo) = visibles.get(elegida) {
-            let lineas = lineas_del_modo_elegido(app, modo, zona_filas.width, ahora);
+        let lineas = if let Some(modo) = visibles.get(elegida) {
+            Some(lineas_del_modo_elegido(app, modo, zona_filas.width, ahora))
+        } else {
+            retenciones
+                .get(elegida.saturating_sub(visibles.len()))
+                .map(|retencion| lineas_de_retencion_elegida(app, retencion, zona_filas.width))
+        };
+        if let Some(lineas) = lineas {
             let alto = u16::try_from(lineas.len())
                 .unwrap_or(u16::MAX)
                 .min(zona_filas.height - 1);
             // Justo debajo de la última fila (o del hueco que deja la lista
             // si no caben todas).
-            let filas_lista = u16::try_from(visibles.len())
+            let filas_lista = u16::try_from(total)
                 .unwrap_or(u16::MAX)
                 .clamp(1, zona_filas.height - alto);
             zona_lista.height = filas_lista;
@@ -672,6 +687,9 @@ fn bloque_modos(
         .iter()
         .enumerate()
         .map(|(indice, modo)| fila_de_modo(app, modo, indice == elegida, ahora))
+        .chain(retenciones.iter().enumerate().map(|(indice, retencion)| {
+            fila_de_retencion(app, retencion, visibles.len() + indice == elegida, ahora)
+        }))
         .collect();
     pintar_filas(
         marco,
@@ -689,7 +707,9 @@ fn bloque_modos(
 /// queda («quedan 42 min»), como en su fila.
 fn texto_del_modo_entero(app: &App, modo: &ModoDado, ahora: &Ahora) -> String {
     let punto = app.tema.glifos.punto_medio;
-    let cuando = if !modo.vigente(&ahora.texto) {
+    let cuando = if modo.empieza_en_futuro(&ahora.texto) {
+        "no vale: empieza en el futuro".to_string()
+    } else if !modo.vigente(&ahora.texto) {
         "caducado".to_string()
     } else if modo.modo == ModoAgente::Libre {
         format!("quedan {}", texto_de_caducidad(modo, ahora))
@@ -742,6 +762,99 @@ fn lineas_del_modo_elegido(
         }
     }
     lineas
+}
+
+/// Cuándo empezó una retención, en la forma corta de la vista.
+pub(crate) fn cuando_de_retencion(epoca: i64, ahora: &Ahora) -> String {
+    let Some(fecha) = chrono::DateTime::from_timestamp(epoca, 0) else {
+        return "?".to_string();
+    };
+    let local = fecha.with_timezone(&chrono::Local);
+    let ahora_local = chrono::DateTime::from_timestamp(ahora.epoca, 0)
+        .map(|fecha| fecha.with_timezone(&chrono::Local));
+    if let Some(ahora_local) = ahora_local {
+        if local.date_naive() == ahora_local.date_naive() {
+            return local.format("%H:%M").to_string();
+        }
+        if ahora_local
+            .date_naive()
+            .pred_opt()
+            .is_some_and(|ayer| local.date_naive() == ayer)
+        {
+            return format!("ayer {}", local.format("%H:%M"));
+        }
+    }
+    local.format("%d/%m %H:%M").to_string()
+}
+
+/// La hora de una retención respecto al reloj de este equipo (para el panel).
+pub(crate) fn cuando_de_retencion_actual(epoca: i64) -> String {
+    cuando_de_retencion(epoca, &Ahora::de_ahora())
+}
+
+/// La línea fija bajo MODOS cuando la elegida es un host con sudo retenido.
+fn lineas_de_retencion_elegida(
+    app: &App,
+    retencion: &InfoRetencionSudo,
+    ancho: u16,
+) -> Vec<Line<'static>> {
+    let tema = &app.tema;
+    let ahora = Ahora::de_ahora();
+    let cuando = cuando_de_retencion(retencion.desde_epoca, &ahora);
+    let texto = format!(
+        "sudo retenido · {} · desde {} · {} · l liberar",
+        retencion.host,
+        cuando,
+        motivo_retencion_largo(&retencion.motivo)
+    );
+    let linea = Line::from(vec![
+        Span::styled(format!("  {} ", tema.glifos.seleccion), tenue(tema)),
+        Span::styled(
+            adaptar(&texto, tema),
+            Style::default()
+                .fg(tema.paleta.acento)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ]);
+    crate::ui::dialogos::envolver(&linea, usize::from(ancho), 4)
+}
+
+fn fila_de_retencion(
+    app: &App,
+    retencion: &InfoRetencionSudo,
+    elegida: bool,
+    ahora: &Ahora,
+) -> FilaTabla {
+    let tema = &app.tema;
+    let base = Style::default().fg(tema.paleta.acento);
+    let base = if elegida {
+        base.add_modifier(Modifier::BOLD)
+    } else {
+        base
+    };
+    let prefijo = vec![
+        Span::styled(marca_de_seleccion(elegida, tema).to_string(), base),
+        Span::styled(adaptar("⚠", tema), Style::default().fg(tema.paleta.acento)),
+        Span::raw(" "),
+    ];
+    let cuando = cuando_de_retencion(retencion.desde_epoca, ahora);
+    (
+        prefijo,
+        vec![
+            ("sudo retenido".to_string(), base),
+            (retencion.host.clone(), base),
+            (cuando, tenue(tema)),
+            (retencion.motivo_corto().to_string(), base),
+            (
+                if retencion.ptrace && retencion.motivo != "ptrace" {
+                    "ptrace abierto".to_string()
+                } else {
+                    String::new()
+                },
+                base,
+            ),
+        ],
+    )
 }
 
 /// Lo que se dice de un host de una vía libre bajo MODOS: «web-01 · sudo:
@@ -816,6 +929,9 @@ fn texto_vacio_modos(app: &App) -> &'static str {
 /// min»: dura poco y se mira el reloj) y la hora en los demás («21:10», o «01/01
 /// 18:00» si es otro día); «caducado» si ya no vale.
 fn texto_de_caducidad(modo: &ModoDado, ahora: &Ahora) -> String {
+    if modo.empieza_en_futuro(&ahora.texto) {
+        return "no vale: empieza en el futuro".to_string();
+    }
     if !modo.vigente(&ahora.texto) {
         return "caducado".to_string();
     }
@@ -1277,6 +1393,9 @@ pub fn atajos(app: &App, disp: &Disposicion) -> Vec<Atajo> {
                 if hosts.iter().any(|libre| libre.sudo == SudoLibre::Permitido) {
                     atajos.push(Atajo::new("s", "olvidar sudo", 1));
                 }
+            }
+            if !app.agentes.retenciones_visibles().is_empty() {
+                atajos.push(Atajo::new("l", "liberar sudo", 3));
             }
             atajos.push(Atajo::new("c", "configurar", 3));
         }

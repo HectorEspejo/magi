@@ -4,7 +4,7 @@ source: tests/redimensionado/vistas_r.rs
 ┌ MAGI · FLOTA ────────────────────────── 4 hosts · 1 escritorios · 0 nominal ─┐
 │┌ FIN DE LA VÍA LIBRE · claude ──────────────────────────────────────────────┐│
 ││                                                                            ││
-││  caducó · de 01/01 13:20 a 01/01 14:20                                     ││
+││  caducó · de 01/01 12:00 a 01/01 12:00                                     ││
 ││  ▸ web-01 · 14 órdenes · 2 escrituras · 1 acción · sudo hasta el fin · ⚠   ││
 ││    2 cambios                                                               ││
 ││                escribió  /etc/nginx/conf.d/app.conf                        ││
@@ -12,7 +12,7 @@ source: tests/redimensionado/vistas_r.rs
 ││                acción    nginx.service · reiniciar                         ││
 ││                ⚠ cambiado ~/.bashrc (contenido, tamaño)                    ││
 ││                ⚠ nuevo    ~/.local/bin/copia.sh                            ││
-││                ⚠ sigue    4121 python3 -m http.server 8000 (01/01 14:05)   ││
+││                ⚠ sigue    4121 python3 -m http.server 8000 (01/01 12:00)   ││
 ││    db-01 · 3 órdenes · sin comprobar: el host no responde (r reintenta)    ││
 ││    app-01      solo lectura                                                ││
 ││    demo-cache  1 snippet · sin cambios                                     ││

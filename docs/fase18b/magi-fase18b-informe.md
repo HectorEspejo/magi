@@ -2,13 +2,16 @@
 
 ## Especificación Funcional
 
-**Versión:** 1.0
+**Versión:** 1.1
 **Fecha:** 17 de diciembre de 2026
 **Cliente:** ninguno (proyecto personal de Hector Espejo)
 
+**Changelog**
+- 19 dic 2026 — v1.1: procesado el informe de implementación (80/82; faltan el guion con Claude Code real y publicar la 1.7.0), fusionada en `main` el 19 dic (PR #25). La especificación sigue a lo implementado (D526-D531): sudo sin contraseña, aunque sea para algunas órdenes, pone el host en rojo también con bloqueo, y en rojo salen además un sudo que no se entiende o pide tty y una carpeta del sistema escribible (§7.4); la orden libre va por la entrada estándar con el shell de acceso, y con vía libre las lecturas de `ejecutar` llevan bloqueo (§7.5); la contraseña viaja en la resolución, se prueba en el servidor y queda retenida tras un cierre que no sale limpio, con un cerrojo de sudo por host y la línea del `exec` endurecida (§7.6); la foto rápida mira también lo programado y los procesos vivos de la vía, la foto sigue los enlaces y saca el hogar de passwd (§7.7); lo que corre termina al caducar (§7.8); `Hola.interactiva` y `aviso_n` (§5.4); en *mirar*, la ruta protegida va antes que el modo y escribir un sensible da `fichero_sensible` (§7.1); y la nota del diagrama de estados de Modo sigue a §7.12. En el guion (§11) cambia el paso 9 y se añade una comprobación en macOS.
+
 > Base: la F18 implementada (informe del 6 dic procesado, 90/106) y fusionada en `main` el 9 dic (PR #24, `c1148bf`), con la 1.7.0 preparada y sin etiquetar. Su cierre (15 funcionalidades, D502-D506) no se ha hecho: va primero, como Sprint 0 de esta fase (Hector, 1a). Los informes de la 9b al día y de la 9c siguen sin procesar (R204). La 18b sale con la F18 en la misma 1.7.0.
 >
-> Estado (17 dic 2026): especificada, sin implementar.
+> Estado (19 dic 2026): implementación reportada, 80/82 (informe del 19 dic, procesado el mismo día), fusionada en `main` (PR #25); versión 1.7.0 preparada, sin etiquetar. Del desarrollador faltan el guion con Claude Code real y la publicación. De las 98 desviaciones del informe de implementación (D-1 a D-98), las que cambian la especificación están en esta v1.1; las demás son detalle y se quedan allí.
 
 ---
 
@@ -285,7 +288,7 @@ Dejan de anotarse los eventos de fichas y permisos de la F18 (`agente_creado`, `
 
  «caducado» no se escribe: se deriva de caduca_en en cada petición.
  Un modo libre que caduca o se quita cierra su vía libre (abajo); renovarlo antes de que
- caduque la mantiene abierta, con su foto y su sudo. Renovar uno ya caducado abre otra.
+ caduque la mantiene abierta, con su foto y su sudo. Uno caducado no se renueva (§7.12).
  Inválidas: quitado → vigente; renovar un quitado; «todos» en un modo libre.
 ```
 
@@ -315,6 +318,9 @@ Dejan de anotarse los eventos de fichas y permisos de la F18 (`agente_creado`, `
 
  Sin actividad, cerrar no toma foto: el resumen dice «solo lectura» o «nada».
  Inválidas: actuar libre en «suspendida» o en «cerrando»; volver de cerrando a abierta.
+ v1.1: al caducar o quitarse (no con X), «cerrando» espera a lo que ya corre (21 min como
+ mucho); perder el bloqueo lleva a «suspendida»; un cambio en la conexión del host cierra su
+ parte como «descubierto» (sin comprobar y sin reintento).
 ```
 
 **sudo con vía libre en un host** (memoria del servidor)
@@ -331,6 +337,9 @@ Dejan de anotarse los eventos de fichas y permisos de la F18 (`agente_creado`, `
 
  La contraseña de «permitido» vive en memoria (Zeroizing) hasta que vuelve a «pide permiso».
  Inválidas: «permitido» sin vía libre; mandar la contraseña sin comprobar antes el arranque.
+ v1.1: sin el turno de escritura del cerrojo de sudo, nada la manda; tras un cierre que no sale
+ limpio queda retenida para el host (también en Servicios) hasta una foto rápida limpia o una
+ aprobación con el aviso a la vista.
 ```
 
 **Petición de agente** (cambia lo marcado con ◆)
@@ -499,7 +508,7 @@ Un segundo agente usa la misma clave: basta con `c` otra vez, con su nombre. No 
  ^] k ──► [AGENTES · web-01] ── ↑↓ elige ──► la petición entera (PedirDetallePeticion)
    │       (o F11, ↵)                          ├── delibera ──► deliberación MAGI (F6, F18)
    │                                           ├── sudo y sudo -n no vale ──► contraseña,
-   │                                           │   comprobada con ComprobarSudo
+   │                                           │   que el servidor prueba al aprobar (v1.1)
    │                                           └── vía libre ──► (•) solo esta orden
    │                                                             ( ) hasta que acabe la ventana
    ├── Ctrl+K ──► ResolverPeticionAgente{…, sudo, sudo_hasta_fin} ──► recomprueba ──► en curso
@@ -511,7 +520,7 @@ Un segundo agente usa la misma clave: basta con `c` otra vez, con su nombre. No 
 1. El aviso de la barra de la Sesión sale si la petición es del host del panel enfocado o de otro panel visible, y dice el agente, el host y la clase de petición (sudo, escribir, orden, acción, snippet o leer un sensible), nunca la orden ni la ruta (T140). No coge el teclado: todo sigue yendo al host (T164).
 2. `prefijo k` abre el panel del host (§6.2), que coge el teclado hasta que se cierra. La petición elegida se ve **entera**, como en el diálogo de la F18: la orden, el diff con desplazamiento, la ruta o la acción.
 3. Lo que ya deliberaba sigue deliberando en *con aprobación* (snippet crítico, acción que deja algo parado y cualquier cosa en un host con verificaciones previas), con la deliberación MAGI encima del panel.
-4. Si hace falta sudo y `sudo -n` no vale, la contraseña se escribe en el panel, se comprueba con `ComprobarSudo` y, con vía libre, se elige «solo esta orden» (por defecto) o «hasta que acabe la ventana».
+4. Si hace falta sudo y `sudo -n` no vale, la contraseña se escribe en el panel, viaja con la aprobación y la prueba el servidor (v1.1) y, con vía libre, se elige «solo esta orden» (por defecto) o «hasta que acabe la ventana».
 5. `Ctrl+K` aprueba lo que se ha visto entero (D497). El servidor recomprueba el modo y que siga pendiente; una petición se resuelve una sola vez (T62), en el panel o en la vista.
 6. El panel **no se cierra solo**: si la petición deja de estar pendiente con texto a medias, se queda «YA NO PENDIENTE» en rojo y, al cerrarlo, nada de lo escrito llega al terminal.
 
@@ -529,16 +538,16 @@ Un segundo agente usa la misma clave: basta con `c` otra vez, con su nombre. No 
                           ¿hace falta contraseña? ── no (NOPASSWD o root) ──► corre con sudo
                                  │ sí
                                  ▼
-                          foto rápida del arranque: accesos, shell, ~/bin y ~/.local/bin
+                          cerrojo de sudo del host y foto rápida: accesos, arranque, lo programado y procesos vivos (v1.1)
                                  ├── igual que la de antes ──► MAGI-LISTO, contraseña, corre
-                                 └── cambió, o no hay foto de antes ──► no corre: pendiente
+                                 └── cambió, procesos vivos sin ver, o no hay foto de antes ──► no corre: pendiente
                                      otra vez, con «cambió ~/.bashrc desde que abriste la vía
                                      libre» en rojo; el sudo del host vuelve a «pide permiso»
 ```
 
 1. Con vía libre, sudo es lo único que pide permiso, y **aunque el host tenga NOPASSWD**: lo que va con sudo por MAGI (`ejecutar` con `sudo`, una escritura que lo necesita, una acción de servicio que lo necesita y un snippet cuyo comando lleva sudo) pasa por el permiso de sudo del host (§7.6).
 2. «Solo esta orden» deja correr esa y nada más. «Hasta que acabe la ventana» deja correr las siguientes de ese host sin preguntar, con la contraseña guardada en la memoria del servidor hasta que la vía libre acabe, se corte, se olvide con `s` o el host la rechace.
-3. Antes de mandar una contraseña, MAGI compara el arranque del host con la foto de antes. Si cambió (o no hay foto con la que comparar), no la manda: la petición vuelve a pendiente con el aviso, y la persona decide con los cambios a la vista (`↵` abre la ruta en Archivos). Lo pone difícil, no imposible (R228).
+3. Antes de mandar una contraseña, MAGI toma el cerrojo de sudo del host y compara accesos, arranque, lo programado y los procesos vivos de la vía con la foto de antes (v1.1). Si cambió (o no hay foto con la que comparar), no la manda: la petición vuelve a pendiente con el aviso, y la persona decide con los cambios a la vista (`↵` abre la ruta en Archivos). Lo pone difícil, no imposible (R228).
 4. Las subórdenes con sudo de `agentes.sh` fijan `PATH` a las carpetas del sistema antes de llamar a sudo, con o sin vía libre (T166).
 
 ### 4.6 Al acabar la vía libre
@@ -604,7 +613,7 @@ Claude Code     magi mcp      servidor (puerta)           TUI (panel de web-01) 
   │               │                │ ResolverPeticionAgente     │ (•) hasta que acabe    │
   │               │                │ {sudo, sudo_hasta_fin}     │ Ctrl+K                 │
   │               │                │◄───────────────────────────│                        │
-  │               │                │ foto rápida del arranque: igual que la de antes     │
+  │               │                │ foto rápida (A, B, C y procesos): sin cambios       │
   │               │                │────────────────────────────────────────────────────►│
   │               │                │ ejecutar_sudo; MAGI-LISTO; la contraseña            │
   │               │                │────────────────────────────────────────────────────►│
@@ -693,9 +702,9 @@ El código `nivel_insuficiente` conserva su nombre: es contrato (`docs/manual/ag
 
 | Mensaje | Sentido | Para qué |
 |---|---|---|
-| `PeticionesAgente{lista}` | servidor → ventanas | Como en la v11, con `modo` (en lugar de `nivel`), `libre` (va por la vía libre), `sudo_libre` (pide el permiso de sudo del host) y `aviso_arranque` (el arranque cambió desde la foto de antes) |
-| `ResolverPeticionAgente{peticion, decision, motivo, sudo, sudo_hasta_fin, deliberacion}` → `PeticionAgenteResuelta{peticion, estado}` | ventana ⇄ servidor | `sudo_hasta_fin` solo vale con vía libre; la contraseña, en `Zeroizing` |
-| `PrepararLibre{peticion_id, hosts}` → `LibrePreparado{peticion_id, hosts}` | ventana ⇄ servidor | Por host: `alcanzable`, `root`, `bloqueo` (`setpriv`, `python3` o `no`), `sudo_sin_clave`, `grupos_root`, `verificaciones`, `foto_posible` y `error`. No cambia nada en el host |
+| `PeticionesAgente{lista}` | servidor → ventanas | Como en la v11, con `modo` (en lugar de `nivel`), `libre` (va por la vía libre), `sudo_libre` (pide el permiso de sudo del host) y `aviso_arranque` (el arranque, lo programado o los procesos vivos de la vía cambiaron desde la foto de antes; con su número `n`, v1.1) |
+| `ResolverPeticionAgente{peticion, decision, motivo, sudo, sudo_hasta_fin, deliberacion, aviso_n}` → `PeticionAgenteResuelta{peticion, estado}` | ventana ⇄ servidor | `sudo_hasta_fin` solo vale con vía libre. La contraseña, en `Zeroizing`, viaja aquí y el servidor la prueba (`sudo -S -v`) antes de ejecutar nada, con tres intentos por petición (v1.1). `aviso_n` (opcional, v1.1) es el número del aviso del arranque que la ventana tenía pintado: si el aviso cambió, la petición sigue pendiente sin tocar el host |
+| `PrepararLibre{peticion_id, hosts}` → `LibrePreparado{peticion_id, hosts}` | ventana ⇄ servidor | Por host: `alcanzable`, `root`, `bloqueo` (`setpriv`, `python3` o `no`), `sudo` (v1.1: sin contraseña, pide contraseña, parcial, necesita tty o desconocido), `escribibles` (v1.1), `grupos_root`, `verificaciones`, `foto_posible` y `error`. No cambia nada en el host |
 | `ModosCambiados` | ventana → servidor | La ventana escribió MODOS_AGENTES: el servidor relee, abre, cierra o rearma las vías libres |
 | `AceptarLibre{host}` → `LibreAceptada{host}` | ventana ⇄ servidor | Acepta, con `Ctrl+K`, un host que se preparó tarde y salió en rojo (deja de estar suspendido) |
 | `LibreAgentes{lista}` | servidor → ventanas | Por host con vía libre: `modo_id`, `hasta`, estado (`abierta`, `suspendida` o `cerrando`), bloqueo, sudo (`pide_permiso` o `permitido`), avisos y recuentos |
@@ -705,6 +714,7 @@ El código `nivel_insuficiente` conserva su nombre: es contrato (`docs/manual/ag
 | `OlvidarSudoLibre{host}` → `SudoLibreOlvidado{host}` | ventana ⇄ servidor | `s` en el panel: olvida el permiso y la contraseña de ese host |
 | `CortarAgentes` → `AgentesCortados{pendientes, en_curso, libres}` | ventana (o `magi agentes cortar`) ⇄ servidor | Cuenta también las vías libres cortadas |
 | `TrabajoServidor.agentes` | en `Bienvenida` y `VersionIncompatible` | Cuenta también las vías libres con actividad: un servidor con una abierta no se sustituye sin preguntar (T67) y no se apaga por inactividad hasta cerrarla |
+| `Hola.interactiva` | ventana → servidor | Opcional (v1.1): solo una ventana de la TUI recibe un `ResumenLibre` guardado; `magi servidor estado` y `magi sincronizar` no se lo llevan |
 
 `VERSION_PROTOCOLO = 12`. Las peticiones de la vía libre (`PrepararLibre`, `AceptarLibre`, `ReintentarComprobacion` y `OlvidarSudoLibre`) usan el subrango 2^50 + 2^47, junto a los de la F18 (D498).
 
@@ -862,6 +872,8 @@ Cuatro bloques: **PETICIONES** arriba (siempre visibles), **MODOS** (cada modo c
 
 Tres campos: modo, destinos y duración (*mirar* y *con aprobación*: 1 h, 8 h, 24 h o 7 días; *libre*: 15 min, 1 h o 4 h). «Todos los hosts» sale en los destinos salvo con *libre*. La frase de abajo cambia con el modo (§7.2). Con *libre*, `↵` prepara y el bloque PREPARADO enseña cada host: en verde, marcado; en rojo, sin marcar (si se deja así, ese host queda suspendido, es decir, *con aprobación*); con verificaciones previas, sin casilla. `Ctrl+K` abre la vía libre.
 
+> v1.1: en la implementación, la frase del modo va antes de PREPARADO, que queda lo último, y `Ctrl+K` sin preparar (o con lo preparado de más de 10 min) prepara y no abre (§7.4).
+
 ### 6.5 Fin de la vía libre
 
 ```
@@ -942,13 +954,14 @@ def evaluar(conexion, herramienta, nombre_host, args, ahora, bd, libres):
                             or libres.suspendido(host.id)):
         modo = "con_aprobacion"                         # D515
     clase = clasificar(herramienta, args, host, bd)     # lectura, sensible, cambio o sudo
+                                                        # (ruta mal formada: peticion_invalida)
+    if herramienta == "escribir_fichero" and es_protegida(args.ruta, host):
+        return Denegada("ruta_protegida")               # en todos los modos, antes que el modo
     if modo == "mirar":
         if clase == "lectura":
             return Admitida(modo, aprobacion=False)
-        return Denegada("fichero_sensible" if clase == "sensible"
-                        else "nivel_insuficiente")
-    if herramienta == "escribir_fichero" and es_protegida(args.ruta, host):
-        return Denegada("ruta_protegida")               # en todos los modos
+        return Denegada("fichero_sensible" if toca_sensible(herramienta, args)
+                        else "nivel_insuficiente")      # leer o escribir un sensible (v1.1)
     if modo == "con_aprobacion":
         if clase == "lectura":
             return Admitida(modo, aprobacion=False)
@@ -995,41 +1008,45 @@ def evaluar(conexion, herramienta, nombre_host, args, ahora, bd, libres):
 | `root` | `id -u` es 0 |
 | `grupos_root` | `id -Gn` contiene `docker`, `lxd`, `incus`, `libvirt` o `disk` |
 | `bloqueo` | `setpriv --no-new-privs true` sale con 0 (`setpriv`); si no, `python3` puede poner `PR_SET_NO_NEW_PRIVS` con `prctl` y ejecutar `true` (`python3`); si no, `no` |
-| `sudo_sin_clave` | `sudo -n true` sale con 0 |
+| `sudo` | `sudo -n -- true` sale con 0: sin contraseña. Si no, y `sudo -n -l` (con plazo, sin `-S`) lista algo: parcial. Con `requiretty`: necesita tty. Una respuesta que no se entiende: desconocido. Si no, pide contraseña. Reconoce los textos de sudo y de sudo-rs (v1.1) |
+| `escribibles` | Carpetas de `RUTA_SISTEMA` (§7.6) que el usuario puede escribir o crear, o cuya carpeta de encima puede escribir; 16 como mucho (v1.1) |
 | `foto_posible` | Hay `sha256sum` o `shasum` (sin ellos, la foto compara solo tamaño y fecha) |
 
 Con eso y lo que sabe MAGI (`verificaciones`, de VERIFICACIONES_HOST), cada host queda en una clase:
 
 | Clase | Cuándo | Qué dice | Casilla |
 |---|---|---|---|
-| ✓ | Bloqueo con `setpriv` o `python3`, sin root ni grupos que equivalen a root | «sudo bloqueado (setpriv) · sudo pide contraseña» | marcada |
+| ✓ | Bloqueo con `setpriv` o `python3`, sudo que pide contraseña, sin root, sin grupos que equivalen a root y sin carpetas del sistema escribibles | «sudo bloqueado (setpriv) · sudo pide contraseña» | marcada |
 | ⚠ amarillo | Sin bloqueo, pero sudo pide contraseña | «sin bloqueo de sudo, pero sudo pide contraseña y el agente no la tiene» | marcada |
-| ⚠ rojo | Entra como root; o sin bloqueo y sudo sin contraseña; o grupos que equivalen a root | «entras como root: aquí la vía libre es root», «sudo sin contraseña y no se puede bloquear: aquí la vía libre es root» o «grupo docker: con vía libre puede ser root» | sin marcar |
+| ⚠ rojo | Entra como root; sudo sin contraseña, con bloqueo o sin él (v1.1, D526); sudo sin contraseña para algunas órdenes (parcial); sudo que pide tty o no se entiende; grupos que equivalen a root; o una carpeta del sistema escribible | «entras como root: aquí la vía libre es root», «con sudo sin contraseña, la vía libre puede ser root», «sudo sin contraseña para algunas órdenes» o «grupo docker: con vía libre puede ser root», y el motivo de los demás | sin marcar |
 | · | No responde en 10 s | «no responde: se prepara en su primera acción» | marcada |
 | ✕ | Verificaciones previas | «verificaciones previas: queda con aprobación» | sin casilla |
 
-- `Ctrl+K` abre la vía libre en los marcados. Los rojos sin marcar quedan **suspendidos**: el modo libre los cubre, pero cuentan como *con aprobación* hasta que alguien los acepta en la vista o en el panel: `a` enseña otra vez su aviso y `Ctrl+K` lo acepta (`AceptarLibre`).
+- `Ctrl+K` abre la vía libre en los marcados. Los rojos sin marcar quedan **suspendidos**: el modo libre los cubre, pero cuentan como *con aprobación* hasta que alguien los acepta en la vista o en el panel: `a` enseña otra vez su aviso y `Ctrl+K` lo acepta (`AceptarLibre`). En la vista, `a` abre su propio diálogo, ACEPTAR LA VÍA LIBRE, con los suspendidos de la vía, `←→` entre hosts y `Ctrl+K` tras verlo entero; `s` olvida el sudo de todos los hosts de la vía elegida (v1.1).
+- En MODO PARA AGENTES, la frase del modo va antes de PREPARADO, que es lo último, para medir «visto entero» como en las demás aprobaciones. `Ctrl+K` sin preparar, o con lo preparado de más de 10 min, prepara y no abre. Un host que llega solo por su destino `host` se puede desmarcar (sale de los destinos); uno que llega por un grupo o una etiqueta no, y el diálogo dice por qué destino llega (v1.1).
 - Un host que entra después en el grupo o la etiqueta, o que no respondió, se prepara en su primera acción por la vía libre. Si sale en rojo, queda suspendido: esa acción espera aprobación y la barra lo dice («⚠ web-05: vía libre suspendida · grupo docker · ^] k»).
 - Lo preparado vale 10 min. Si se abre más tarde, se prepara otra vez.
 
 ### 7.5 El bloqueo de sudo
 
-- Las órdenes libres de la vía libre corren con `agentes.sh ejecutar_libre <plazo> <bloqueo> <orden>`: con `setpriv`, `setpriv --no-new-privs -- sh -c "$orden"`; con `python3`, un `python3 -c` que pone `PR_SET_NO_NEW_PRIVS` y hace `execvp` de `sh -c "$orden"`; con `no` (aceptado al abrir), `sh -c` como `ejecutar`. Plazos, vigilante y códigos, como `ejecutar` (F18, D495).
-- Si el bloqueo con el que se preparó el host ya no está (se desinstaló `setpriv`), `ejecutar_libre` sale con 90 y no ejecuta nada: el agente recibe `fallo_remoto` («el bloqueo de sudo ya no está disponible en este host: no se ejecutó nada; pide a la persona que prepare otra vez la vía libre»).
-- **Qué hace:** la bandera *no new privileges* se hereda por todos los hijos y no se quita. Con ella, los programas con setuid, setgid o capacidades de fichero no las ganan: `sudo`, `su`, `pkexec` y `doas` fallan aunque haya NOPASSWD. Comprobado el 17 dic con sudo 1.9.15p5 y util-linux 2.39.3: con NOPASSWD, `setpriv --no-new-privs -- sh -c 'sudo -n id -u'` falla con «The "no new privileges" flag is set, which prevents sudo from running as root», igual por el camino de `python3`, y `su` tampoco entra.
+- Las órdenes libres de la vía libre corren con `agentes.sh ejecutar_libre <plazo> <bloqueo>`. La orden va por la entrada estándar, detrás del script, hasta su marca `#MAGI-ORDEN-FIN` (una orden con una línea igual a la marca da `peticion_invalida`), y corre con la entrada estándar en `/dev/null`: con fish como shell de acceso, las comillas de sh no la protegían (v1.1). La corre el shell de acceso del usuario (`$SHELL` si es una ruta absoluta ejecutable; si no, el `sh` del sistema): con `setpriv`, bajo `setpriv --no-new-privs`; con `python3`, tras poner `PR_SET_NO_NEW_PRIVS` con `prctl`; con `no` (aceptado al abrir), sin bloqueo, como `ejecutar`. Sin `LD_PRELOAD`, `LD_AUDIT`, `LD_LIBRARY_PATH`, `DYLD_*`, `BASH_ENV` ni `ENV`, y con la línea del `exec` de §7.6. Plazos, vigilante y códigos, como `ejecutar` (F18, D495).
+- Si el bloqueo con el que se preparó el host ya no está (se desinstaló `setpriv`), `ejecutar_libre` sale con 90 y no ejecuta nada, y el host queda **suspendido** con el motivo hasta que la persona lo acepta; entonces se prepara otra vez y, si sale amarillo, queda abierto porque lo aceptó. Mientras, las lecturas siguen con el último bloqueo conocido y dan 90. El agente recibe `fallo_remoto` («El bloqueo de sudo ya no está disponible en este host: no se ejecutó nada; el host queda suspendido hasta que la persona lo acepte otra vez en MAGI.») (v1.1).
+- **Qué hace:** la bandera *no new privileges* se hereda por todos los hijos y no se quita. Con ella, los programas con setuid, setgid o capacidades de fichero no las ganan: `sudo`, `su`, `pkexec` y `doas` fallan aunque haya NOPASSWD. Comprobado el 17 dic con sudo 1.9.15p5 y util-linux 2.39.3: con NOPASSWD, `setpriv --no-new-privs -- sh -c 'sudo -n id -u'` falla con «The "no new privileges" flag is set, which prevents sudo from running as root», igual por el camino de `python3`, y `su` tampoco entra. **Pero solo en los procesos que nacen de la orden** (v1.1, D526): una orden libre puede pedir a un proceso que ya existe y no lleva la bandera que lance otro (`systemd-run --user … sudo -n …`, un tmux o un screen ya arrancados), o dejar algo en `~/.ssh/rc` o `~/.bashrc`, que corren en el siguiente acceso antes que `setpriv`. Con sudo sin contraseña eso es root sin aprobación: por eso esos hosts salen en rojo (§7.4).
 - **Efectos secundarios** (R230): otros programas con setuid o capacidades fallan también en las órdenes libres: `crontab` en Debian y Ubuntu (setgid), `at`, `passwd`, `ping` en sistemas antiguos, `newuidmap` (Podman sin root) y montajes de usuario. Con *con aprobación* funcionan como siempre.
-- **Qué no cubre:** los grupos que ya equivalen a root (el socket de Docker, `lxd`…), reglas de polkit que dejan hacer cosas sin contraseña, servicios de root que ejecutan ficheros que el usuario puede escribir y otros errores de configuración del host. Por eso los avisos en rojo al preparar y la foto al acabar.
+- **Qué no cubre:** los grupos que ya equivalen a root (el socket de Docker, `lxd`…), reglas de polkit que dejan hacer cosas sin contraseña, servicios de root que ejecutan ficheros que el usuario puede escribir y otros errores de configuración del host. Por eso los avisos en rojo al preparar y la foto al acabar. Tampoco ptrace: con `kernel.yama.ptrace_scope=0` (lo habitual en Debian y RHEL), una orden libre puede meterse en un proceso del usuario que ya existía y salir del bloqueo (R234, en `seguridad.md`).
 - **Snippets con vía libre:** corren con el bloqueo, salvo aquellos cuyo comando (el del snippet, antes de poner las variables) lleva `sudo`, `su`, `doas` o `pkexec` como palabra: esos cuentan como sudo, piden el permiso de sudo del host y corren sin bloqueo (D517).
-- Las órdenes de lectura y los scripts propios de MAGI (`logs` con su `sudo -n`, `servicios.sh`, el sondeo) no llevan bloqueo: son órdenes fijas de MAGI.
+- **Con vía libre en el host** (abierta, suspendida o cerrándose) y el host preparado con bloqueo, **las órdenes de lectura de `ejecutar` corren como una libre**: con el bloqueo, el shell de acceso y el turno de lectura del cerrojo de sudo del host (§7.6), con el plazo de las lecturas; si el bloqueo se perdió, no corre nada. `docker info` y compañía ejecutan los plugins de `~/.docker/cli-plugins`, que una orden libre puede dejar ahí (v1.1, D529). REGISTRO sigue anotando «aprobación no_hace_falta». Siguen sin bloqueo `logs` (con su `sudo -n`), `servicios`, `estado_host`, `listar_directorio`, `leer_fichero`, el sondeo y `servicios.sh` (R237). Un host de la vía aún sin preparar lee sin bloqueo hasta que se prepara.
 - Cuando una orden libre falla por el bloqueo, el resultado añade la línea de §5.1 para que el agente sepa pedir sudo por su camino.
 
 ### 7.6 sudo con vía libre
 
 - **Qué cuenta como sudo:** `ejecutar` con `sudo` (con `argv`, nunca `sudo sh -c`, T105); `escribir_fichero` cuando el usuario no puede sustituir el fichero (F18, §7.7); `accion_servicio` cuando el usuario no es root (la lógica de la F13); y los snippets de §7.5. Con vía libre, todo eso pide el **permiso de sudo del host**, aunque haya NOPASSWD.
 - **El permiso:** empieza en «pide permiso». La primera petición con sudo queda pendiente con `sudo_libre` y se aprueba con «solo esta orden» (por defecto; deja correr esa) o «hasta que acabe la ventana» (deja correr las siguientes de ese host sin preguntar). Un rechazo no cambia el permiso.
-- **La contraseña:** solo si `sudo -n` no vale, como en la F18, comprobada con `ComprobarSudo`. Con «solo esta orden», se guarda como en la F18 (`[servicios] sudo_memoria_min`). Con «hasta que acabe la ventana», en la memoria del servidor (`Zeroizing`) hasta que la vía libre de ese host acaba, se corta, se olvida con `s` o el host la rechaza; entonces el permiso vuelve a «pide permiso». Nunca llega al agente, al log ni a REGISTRO.
-- **Antes de mandarla** a un host con vía libre, el servidor toma la foto rápida del arranque (grupos A y B de §7.7) y la compara con la de antes. Si cambió algo, o no hay foto de antes, no la manda: la petición vuelve a pendiente con `aviso_arranque` y la lista de lo que cambió, y el permiso de ese host vuelve a «pide permiso». La persona decide con los cambios a la vista. Sin contraseña (NOPASSWD o root) no hay nada que cazar y no se compara.
-- **`PATH`:** las subórdenes con sudo de `agentes.sh` (`sudo_validar`, `ejecutar_sudo` y `escribir` con sudo) fijan `PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin` antes de nada, con o sin vía libre: un `sudo` falso en `~/.local/bin` no recibe la contraseña (T166).
+- **La contraseña:** solo si `sudo -n -- true` no vale (v1.1: no `sudo -S -v` con la entrada vacía, que cuenta un intento fallido en PAM). Viaja dentro de `ResolverPeticionAgente` y el servidor la prueba (`sudo -S -v`) antes de ejecutar nada; si sudo la rechaza, la petición sigue pendiente con `necesita_sudo` («la contraseña de sudo no vale en ese host: escríbela otra vez») y el diálogo la vuelve a pedir. Tres intentos por petición, no por diálogo, que cuenta también el servidor (v1.1, D530). Con «solo esta orden», se guarda como en la F18 (`[servicios] sudo_memoria_min`). Con «hasta que acabe la ventana», solo si la contraseña se probó, en la memoria del servidor (`Zeroizing`) hasta que la vía libre de ese host acaba, se corta, se olvida con `s` o el host la rechaza; entonces el permiso vuelve a «pide permiso». Nunca llega al agente, al log ni a REGISTRO.
+- **Antes de mandarla** a un host con vía libre, el servidor toma el **cerrojo de sudo del host** de escritura (lo libre lo toma de lectura y espera 60 s, o da `ocupado`; así nada libre corre entre la comparación y el final de la orden con la contraseña) y la foto rápida (grupos A, B y C de §7.7, más los procesos del usuario que empezaron desde el inicio de la vía), y la compara con la de antes. Si cambió algo, no hay foto de antes, o hay procesos vivos de la vía que la persona no ha visto (o un «y N más» mayor, o el host no puede darlos), no la manda: la petición vuelve a pendiente con `aviso_arranque` y la lista (como mucho 20 procesos, con los argumentos tapados, bajo «PROCESOS VIVOS DESDE LA VÍA LIBRE»), y el permiso de ese host vuelve a «pide permiso». La persona decide con los cambios a la vista; lo que vio y aprobó pasa a «aceptado» y no vuelve a parar los sudo siguientes de esa vía (v1.1, D528 y D530). Sin contraseña (NOPASSWD o root) no hay nada que cazar y no se compara.
+- **Retención (v1.1, D528):** hacia un host en el que una vía libre hizo algo y que está suspendido, cerrándose o «sin comprobar», la contraseña se compara igual con la foto de antes de esa vía; si algo libre sigue corriendo, la petición sigue pendiente («Espera a que acabe lo que corre por la vía libre en <host>…»), y si el host no responde, también, sin mandar nada. Tras un cierre que no sale limpio (procesos de la vía, «y N más», procesos sin mirar, cambios o grupos sin comprobar en A, B o C, sin foto de antes o «sin comprobar»), la contraseña sigue **retenida** para ese host, también en Servicios (`F9`: `ComprobarSudo` contesta con el motivo y sus lecturas van sin contraseña), hasta que una foto rápida con procesos sale limpia o la persona aprueba con el aviso a la vista. Una vía nueva en el host la hereda. Vive en la memoria del servidor: un reinicio la pierde (R236).
+- **Si cambia la conexión de un host con la vía abierta** (dirección, puerto, usuario, identidad, salto u opciones extra), su parte de la vía se cierra como «descubierto», sin foto de después (sería de otra cuenta), y queda «sin comprobar», sin reintento y con la contraseña retenida; lo preparado se olvida (v1.1).
+- **`PATH`:** las subórdenes con sudo de `agentes.sh` (`sudo_validar`, `ejecutar_sudo` y `escribir` con sudo) fijan `PATH` a `RUTA_SISTEMA` antes de nada, con o sin vía libre: `/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/sbin:/usr/local/bin` y, al final, las carpetas de root de NixOS y Guix (`/run/wrappers/bin`, `/run/current-system/sw/bin`, `/run/setuid-programs` y `/run/current-system/profile/bin`), sin `LD_PRELOAD`, `LD_AUDIT`, `LD_LIBRARY_PATH`, `DYLD_*`, `BASH_ENV` ni `ENV`. Una carpeta de la lista que el usuario puede escribir pone el host en rojo (§7.4). El script mismo arranca con `PATH='<sistema>':"$PATH" command sh -c …`, sin las funciones importadas de bash y con `set +xv`; también `servicios.sh` (en el escritorio, con las carpetas del sistema delante del `PATH` del usuario, sin quitarlo). Así, un `sudo` o un `sh` falsos en `~/.local/bin` no reciben el script ni la contraseña (T166). Coste: csh y tcsh como shell de acceso ya no lanzan los scripts de MAGI (R239) (v1.1, D531).
 - REGISTRO anota en `agente_accion` sudo `no`, `si` o `si_ventana`.
 
 ### 7.7 La foto
@@ -1039,24 +1056,27 @@ Lista fija, en `src/agentes/foto.rs` y en `agentes.sh foto`, con sus pruebas; no
 | Grupo | Qué entra |
 |---|---|
 | A. Accesos | `~/.ssh/authorized_keys`, `~/.ssh/authorized_keys2`, `~/.ssh/rc`, `~/.ssh/environment`, `~/.ssh/config` y lo que hay en `~/.ssh/` |
-| B. Arranque del shell | `~/.bashrc`, `~/.bash_profile`, `~/.bash_login`, `~/.profile`, `~/.bash_logout`, `~/.zshrc`, `~/.zshenv`, `~/.zprofile`, `~/.zlogin`, `~/.config/fish/config.fish`, y lo que hay en `~/bin` y `~/.local/bin` |
-| C. Tareas y servicios del usuario | La salida de `crontab -l` y de `atq` (su SHA-256), y `~/.config/systemd/user/` (dos niveles) |
+| B. Arranque del shell | `~/.bashrc`, `~/.bashrc.d` (un nivel), `~/.bash_profile`, `~/.bash_login`, `~/.profile`, `~/.bash_logout`, `~/.zshrc`, `~/.zshenv`, `~/.zprofile`, `~/.zlogin`, `~/.config/fish/config.fish`, `~/.config/fish/conf.d`, `~/.pam_environment`, lo que hay en `~/bin` y `~/.local/bin`, y `@home` (si el hogar de passwd es el del entorno) (v1.1) |
+| C. Tareas y servicios del usuario | La salida de `crontab -l` y de `atq` (su SHA-256), `~/.config/systemd/user/` (dos niveles), `~/.local/share/systemd/user` y `/run/user/<uid>/systemd` (`transient/` y `user/`, sin los `*.scope`) (v1.1) |
 | D. Del sistema, legible sin sudo | `/etc/passwd`, `/etc/group`, `/etc/crontab`, `/etc/cron.d/`, `/etc/systemd/system/` (dos niveles), `/etc/ld.so.preload`, `/etc/profile`, `/etc/profile.d/`, `/etc/bash.bashrc` y `/etc/environment` |
 | E. Con sudo en esa vía libre | `/etc/sudoers`, `/etc/sudoers.d/`, `/root/.ssh/authorized_keys` y el crontab de root. La de antes se toma justo antes de la primera orden con sudo de la vía libre en ese host; la de después, al cerrar, si aún se puede (`sudo -n` o la contraseña del permiso); si no, E queda «sin comprobar» |
-| F. Procesos (solo al cerrar) | Procesos del usuario vivos que empezaron dentro de la ventana, sin contar la propia foto: `pid`, cuándo empezaron y los argumentos tapados y recortados a 200 caracteres (20 como mucho). Si el `ps` del host no da la hora de inicio, «no disponible» |
+| F. Procesos (al cerrar y antes de cada contraseña) | Procesos del usuario vivos que empezaron desde el inicio de la vía, sin contar la propia foto ni los de MAGI: `pid`, cuándo empezaron y los argumentos tapados y recortados a 200 caracteres (20 como mucho), con su propio plazo (10 s) y tope (200); lo que no se mira va en «y N más», que puede contar de más, y los zombis cuentan (v1.1). Si el `ps` del host no da la hora de inicio, «no disponible» |
 
 - **Topes:** 400 entradas, 4 MiB por fichero para el SHA-256 (los mayores, solo tamaño y fecha) y 15 s. Sin `sha256sum` ni `shasum`, solo tamaño y fecha, y el resumen lo dice. Lo que pase de 400 entradas se cuenta como «y N más sin mirar».
 - **La foto de antes** de un host se toma antes de la primera acción por la vía libre que puede cambiar algo (no al abrir), para no achacar al agente lo que la persona cambie mientras tanto. Va a `agentes/foto-<modo>-<host>.tsv` (600) en la carpeta de estado y a REGISTRO (`agente_libre_foto`, solo el recuento). Si no se puede tomar (plazo, fallo), la acción corre igual y el resumen dirá «sin foto de antes: no se pudo comparar».
-- **La foto rápida del arranque** son los grupos A y B, para comprobar antes de mandar una contraseña (§7.6).
-- **Comparar:** por ruta; una entrada es `nuevo`, `cambiado` (tipo, tamaño, fecha o SHA-256) o `borrado`. Una fecha que cambia con el mismo SHA-256 no cuenta.
+- **La foto rápida** son los grupos A, B y C y los procesos de F desde el inicio de la vía, para comprobar antes de mandar una contraseña (§7.6, v1.1).
+- **El hogar** sale de passwd por el uid (`getent` o `/etc/passwd`), no del `HOME` del entorno; en macOS, del entorno (v1.1).
+- **Enlaces:** en A, B y C, un enlace emite además su destino como otra entrada, `<ruta>@destino`: un fichero, con tipo, tamaño, fecha y SHA-256; un directorio, con los niveles del enlace; uno ilegible, `?`. Cuenta para el cupo de 400 (v1.1).
+- **Comparar:** por ruta; una entrada es `nuevo`, `cambiado` (tipo, tamaño, fecha o SHA-256) o `borrado`. Una fecha que cambia con el mismo SHA-256 no cuenta. La salida de `agentes.sh foto` se lee como entrada hostil, con topes y un `FIN` obligatorio: una foto incompleta nunca pasa por vacía (v1.1).
 
 ### 7.8 Al acabar la vía libre
 
-- **Cuándo:** caduca su modo; se quita (`x`; `t` o `m` en el panel); `X` o `magi agentes cortar`; un host deja de estar cubierto (sale del grupo, pierde la etiqueta, le ponen `sin-agentes` o verificaciones previas); o el servidor arranca y encuentra una vía libre acabada con su foto de antes en la carpeta de estado.
+- **Cuándo:** caduca su modo; se quita (`x`; `t` o `m` en el panel); `X` o `magi agentes cortar`; un host deja de estar cubierto (sale del grupo, pierde la etiqueta, le ponen `sin-agentes` o verificaciones previas); o el servidor arranca y encuentra una vía libre acabada con su foto de antes en la carpeta de estado. Si cambia la conexión del host, su parte se cierra como «descubierto» (§7.6).
+- **Lo que ya corre** por la vía libre al caducar o quitarse (no con `X`) termina dentro de su plazo, y la foto de después y el resumen esperan, como mucho 21 min. `X` y `magi agentes cortar` lo cortan todo al momento (v1.1, D527).
 - **En cada host con actividad** (al menos una orden libre, una escritura, una acción o un snippet por la vía libre): foto de después y procesos (§7.7); si el host no responde, un reintento al minuto; después, «sin comprobar», con `r` para reintentar mientras el resumen esté abierto (`ReintentarComprobacion`). Los hosts sin actividad salen como «solo lectura» o no salen.
 - **El resumen** por host: órdenes, escrituras (con sus rutas), acciones (unidad y acción), snippets (nombres), sudo (cuántas veces y si fue «hasta que acabe»), cambios de la foto (clase y ruta, 50 como mucho) y procesos que siguen. Va en rojo si algo cambió o sigue vivo.
-- **Después:** el servidor olvida el permiso y la contraseña de sudo, borra los ficheros de foto y anota `agente_libre_cerrado`. Manda `ResumenLibre` a las ventanas o lo guarda hasta que se conecte una; si se apaga antes, el resumen queda en REGISTRO.
-- **En la ventana:** fuera de la Sesión, el diálogo FIN DE LA VÍA LIBRE se apila; en la Sesión, aviso en la barra y `prefijo k` (§6.5).
+- **Después:** el servidor olvida el permiso y la contraseña de sudo (salvo la retención de §7.6 si el cierre no sale limpio), borra los ficheros de foto y anota `agente_libre_cerrado`. Si quedan procesos vivos de la vía, la foto E va sin contraseña (`sudo -n`). Manda `ResumenLibre` a las ventanas de la TUI (`Hola.interactiva`) o lo guarda hasta que se conecte una; si se apaga antes, el resumen queda en REGISTRO.
+- **En la ventana:** fuera de la Sesión, el diálogo FIN DE LA VÍA LIBRE se apila; en la Sesión, aviso en la barra y `prefijo k` (§6.5). Cerrar el panel da por visto el FIN de un resumen solo si se pintaron todas sus filas (v1.1).
 - Una vía libre con actividad mantiene vivo el servidor hasta que se cierra y hace su comprobación (`TrabajoServidor.agentes`).
 
 ### 7.9 La clave y el nombre
@@ -1134,9 +1154,10 @@ claude mcp add --env MAGI_AGENTE_NOMBRE=claude --env XDG_RUNTIME_DIR=/run/user/1
 - **Peticiones pendientes al abrir la vía libre:** siguen pendientes; no se aprueban solas. Al aprobarlas se recomprueban con el modo de ese momento.
 - **La vía libre acaba con una petición de sudo pendiente:** sigue pendiente; al aprobarla se recomprueba con el modo que quede (*con aprobación*, o `sin_permiso` si no queda ninguno).
 - **Un host en vía libre por un grupo y en *mirar* por sí mismo:** manda el mayor, la vía libre. Quitar la vía libre del grupo lo deja en *mirar*.
-- **Renovar antes de que caduque:** la vía libre sigue con su foto de antes, sus recuentos y su sudo. Una vía libre caducada no se renueva: se abre otra, con otra foto.
+- **Renovar antes de que caduque:** la vía libre sigue con su foto de antes, sus recuentos y su sudo. Una vía libre caducada no se renueva: se abre otra, con otra foto. Dar *libre* desde el panel sobre la vía libre propia vigente del host la renueva igual, sin preparar (v1.1).
 - **La persona trabaja en su pestaña mientras el agente tiene vía libre:** sus cambios y sus procesos pueden salir en el resumen, que no sabe quién hizo qué; REGISTRO sí dice lo que hizo el agente, orden a orden.
-- **El servidor se reinicia con una vía libre abierta:** las peticiones, el permiso de sudo y la contraseña se pierden (habrá que aprobar sudo otra vez); la foto de antes se recupera de la carpeta de estado y el cierre se hace igual.
+- **El servidor se reinicia con una vía libre abierta:** las peticiones, el permiso de sudo y la contraseña se pierden (habrá que aprobar sudo otra vez); la foto de antes se recupera de la carpeta de estado y el cierre se hace igual. Lo recuperado retiene la contraseña desde el arranque; una retención de antes del reinicio se pierde (R236).
+- **Una petición *con aprobación* aprobada con la vía libre del host ya abierta:** corre por la vía, con bloqueo, foto de antes y en el resumen; un snippet demasiado largo para la vía se deniega (v1.1).
 - **Dos ventanas:** una abre la vía libre mientras la otra tiene una aprobación abierta: la aprobación sigue; la barra de las dos se pone en rojo.
 - **Hosts con salto:** el de salto no necesita modo, como en la F18; la preparación y la foto son del host de destino.
 - **Termux:** todo igual, sin sandbox para el agente (F18).
@@ -1146,7 +1167,9 @@ claude mcp add --env MAGI_AGENTE_NOMBRE=claude --env XDG_RUNTIME_DIR=/run/user/1
 
 - **La vía libre es tu usuario en esos hosts durante ese rato** (T165). Lo que haga puede durar: MAGI bloquea sudo donde puede, avisa donde no y enseña al final lo que cambió de su lista, pero no lo impide ni lo deshace.
 - El bloqueo de sudo no sirve con grupos que ya equivalen a root ni contra errores de configuración del host (R227).
-- Un agente que sepa cómo funciona MAGI puede dejar algo en el arranque del shell que engañe la comprobación antes de mandar la contraseña, porque el shell del usuario arranca antes que el script de MAGI (R228). Lo pone difícil, no imposible: en un host que vaya a tener vía libre, mejor NOPASSWD acotado a lo necesario, o sudo «solo esta orden».
+- Un agente que sepa cómo funciona MAGI puede dejar algo en el arranque del shell que engañe la comprobación antes de mandar la contraseña, porque el shell del usuario arranca antes que el script de MAGI (R228). Lo pone difícil, no imposible: en un host que vaya a tener vía libre, sudo con contraseña y «solo esta orden». Un NOPASSWD, aunque sea acotado, pone el host en rojo (v1.1, D526).
+- Con `kernel.yama.ptrace_scope=0`, una orden libre puede salir del bloqueo por ptrace (R234). Con más de 200 procesos, la foto compara solo el total de «y N más» (R235). Servicios ejecuta sus lecturas de Docker sin bloqueo y no toma el cerrojo de sudo (R237, R238).
+- csh y tcsh como shell de acceso no lanzan los scripts de MAGI (R239).
 - La foto mira una lista fija: un cambio fuera de ella (otro fichero de arranque, un binario sustituido en otra carpeta del usuario, un servicio de otro usuario) no sale (R229).
 - El nombre del agente es el que él dice (R231).
 - Lo de la F18 sigue (R205, R206, R208, R212, R216, R219): sin sandbox, la puerta frena errores, no a un agente engañado.
@@ -1161,7 +1184,7 @@ claude mcp add --env MAGI_AGENTE_NOMBRE=claude --env XDG_RUNTIME_DIR=/run/user/1
 |---|---|---|
 | Con vía libre, el agente se hace root con sudo dentro de una orden | Las órdenes libres corren sin poder subir privilegios (`setpriv --no-new-privs` o `python3`); sudo solo por MAGI, con permiso por host | Hosts sin bloqueo y con sudo sin contraseña, root o grupos que equivalen a root: aviso en rojo, sin marcar y suspendidos hasta aceptarlos (R227) |
 | Con vía libre, el agente deja una puerta trasera (una clave en `authorized_keys`, un cron, un servicio de usuario, un proceso) | Foto de antes y de después, procesos vivos y resumen en rojo; REGISTRO de cada orden | Lo que quede fuera de la lista (R229); MAGI lo enseña, no lo deshace |
-| Con vía libre, el agente prepara una trampa para la contraseña de sudo (un `sudo` falso en `~/.local/bin`, una función en `~/.bashrc`) | `PATH` del sistema en las subórdenes con sudo; comparar el arranque antes de mandar la contraseña; «solo esta orden» por defecto | Una trampa hecha a la medida de MAGI puede engañar la comparación (R228) |
+| Con vía libre, el agente prepara una trampa para la contraseña de sudo (un `sudo` falso en `~/.local/bin`, una función en `~/.bashrc`) | `PATH` del sistema en las subórdenes con sudo; comparar el arranque antes de mandar la contraseña; «solo esta orden» por defecto; desde la v1.1, también lo programado y los procesos vivos, el cerrojo de sudo por host, `command sh` sin funciones importadas y la retención tras un cierre que no sale limpio | Una trampa hecha a la medida de MAGI puede engañar la comparación (R228) |
 | Aprobar sin leer (fatiga, R207) | Tres modos claros, vía libre con plazo para el trabajo largo y sudo una vez por host; lo que se aprueba se ve entero también en el panel | Menos aprobaciones, pero cada vía libre es un cheque en blanco con plazo |
 | Un panel que salta mientras escribes se queda tu contraseña o aprueba sin querer | El panel nunca se abre solo ni se cierra solo con texto a medias, y nada del panel llega al terminal (T164) | — |
 | Robo de la clave | Fichero 600 en la carpeta de MAGI, que el sandbox no deja leer; `R` la rehace y `magi mcp` sigue solo | Cualquier programa de tu usuario fuera del sandbox puede leerla, como en la F18 `~/.claude.json` (R205) |
@@ -1211,6 +1234,12 @@ claude mcp add --env MAGI_AGENTE_NOMBRE=claude --env XDG_RUNTIME_DIR=/run/user/1
 - **D523 — `nivel_insuficiente` conserva su nombre** (decisión del analista). Los códigos de error son contrato: aunque ya no haya niveles, el código dice lo que pasa (el modo no llega) y renombrarlo no aporta nada. Sale `agente_retirado`: quedan 26.
 - **D524 — `magi agentes config` ya no rehace la clave sin pedirlo** (decisión del analista). Con la clave guardada, dar el bloque no exige rehacerla; `--rehacer` lo hace, preguntando. En la vista: `c` configura y `R` rehace.
 - **D525 — Lo que no cambia** (decisión del analista). El tapado, las marcas de datos con *nonce*, las rutas protegidas, `sin-agentes`, los tramos de 50 s, `PideLlavero`, el aviso del escritorio sin ventanas, `X` y el sandbox de la F18, con su cierre. Los topes que eran por agente pasan a ser por clave.
+- **D526 — sudo sin contraseña pone el host en rojo, también con bloqueo** (Hector, 19 dic, tras la revisión del Sprint 2; sustituye su decisión del 18 dic de dejarlo en amarillo y marcado). El bloqueo solo vale para los procesos que nacen de la orden: una orden libre puede pedir a un proceso que ya existe que lance otro (`systemd-run --user`, un tmux) o dejar algo en el arranque. Igual, por decisión del agente siguiendo la de Hector, con sudo parcial (`sudo -n -l` lista algo), un sudo que pide tty o no se entiende y una carpeta de `RUTA_SISTEMA` escribible. Descartado: amarillo con aviso. `seguridad.md` deja el consejo de «NOPASSWD acotado» (D-32, D-66, D-85, D-88 y D-93 del informe de implementación).
+- **D527 — Lo que corre termina al caducar** (Hector, 18 dic). Al caducar o quitarse una vía libre, no con `X`, lo que ya corre termina dentro de su plazo, y la foto y el resumen esperan, como mucho 21 min. Descartado: cortarlo a medias, que deja el host peor (D-33).
+- **D528 — Procesos vivos antes de la contraseña, y retención** (Hector, 19 dic, y la revisión de cierre). Un proceso vivo del usuario puede leer la contraseña del `exec` por `/proc`: antes de mandarla, los procesos que empezaron durante la vía y siguen vivos cuentan como un cambio, salvo los de MAGI y los ya aceptados. La foto rápida mira también lo programado (C), y tras un cierre que no sale limpio la contraseña queda retenida, también para Servicios (D-59, D-73, D-92 y D-94).
+- **D529 — Lecturas con bloqueo durante la vía** (Hector, 19 dic). Con vía libre en el host, las órdenes de lectura de `ejecutar` corren con el bloqueo, porque `docker info` ejecuta los plugins de `~/.docker/cli-plugins`. Quedan fuera los scripts de MAGI (R237). Cambia el último punto de §7.5 de la v1.0 (D-74).
+- **D530 — La contraseña viaja en la resolución, con cerrojo por host** (decisión del agente, aceptada por el analista). El servidor la prueba antes de ejecutar (`ComprobarSudo` desde la ventana nunca funcionó, por un error de rango), con tres intentos por petición contados también en el servidor, y «hasta que acabe la ventana» solo se guarda con una contraseña probada. Un `RwLock` de sudo por host (lo libre, de lectura; la contraseña, de escritura) cierra la carrera entre comparar y mandar (D-58, D-60 y D-97).
+- **D531 — La línea del `exec`, endurecida** (decisión del agente tras las revisiones, aceptada por el analista). `PATH='<sistema>':"$PATH" command sh -c …`, sin funciones importadas ni `set -x`; la orden libre por la entrada estándar con su marca (con fish, las comillas no la protegían); el shell de acceso solo si es una ruta absoluta; `RUTA_SISTEMA` con `/usr/local` detrás y NixOS y Guix al final; y sin `LD_PRELOAD` y compañía. Coste aceptado: csh y tcsh ya no lanzan los scripts (R239) (D-64, D-67, D-68, D-90, D-93 y D-96).
 
 ---
 
@@ -1228,7 +1257,7 @@ claude mcp add --env MAGI_AGENTE_NOMBRE=claude --env XDG_RUNTIME_DIR=/run/user/1
 
 **Pasos del desarrollador, en orden:**
 
-1. Pasar el prompt de la 18b (`magi-fase18b-prompt.md`) en una rama `fase18b` desde `main`. Hace antes el cierre de la F18.
+1. Pasar el prompt de la 18b (`magi-fase18b-prompt.md`) en una rama `fase18b` desde `main`. Hace antes el cierre de la F18. **Hecho** (informe del 19 dic, fusionada en `main` con la PR #25).
 2. Configurar Pages (pasos 1-4 de `docs/publicar-web.md` §3) y relanzar `web.yml`, si sigue sin hacer (F18).
 3. Con la rama instalada: configurar Claude Code con `c` (o `magi agentes config claude`) y pasar el guion de abajo; anotar el resultado en `docs/manual/estado.md`. Con él se marca también el guion de la F18.
 4. Publicar la 1.7.0 (etiqueta y release; antes, la fecha del CHANGELOG, `FECHA_DE_VERSION` y `assets/`).
@@ -1244,7 +1273,7 @@ claude mcp add --env MAGI_AGENTE_NOMBRE=claude --env XDG_RUNTIME_DIR=/run/user/1
 6. Escribe en la pestaña mientras llega otra petición: ninguna tecla se pierde ni va al panel. Abre el panel, empieza un motivo de rechazo y haz que el agente cancele: queda «YA NO PENDIENTE» y, al cerrarlo, la pestaña no recibe nada.
 7. Desde el panel de web-01, `m`, libre, 1 h: PREPARADO dice «sudo bloqueado (setpriv)». Ábrela con `Ctrl+K`: la barra enseña `LIBRE 60m` en rojo.
 8. Pide órdenes sin sudo (`df -h`, crear un fichero en `/tmp`, `systemctl --user status`): corren sin aprobación y salen en la actividad marcadas «libre».
-9. En un host con NOPASSWD y vía libre, pide `sudo -n id -u` como orden libre: falla, y el resultado dice cómo pedir sudo.
+9. En un host con NOPASSWD, PREPARADO lo saca en rojo y sin marcar («con sudo sin contraseña, la vía libre puede ser root»). Acéptalo con `a` y pide `sudo -n id -u` como orden libre: falla, y el resultado dice cómo pedir sudo (v1.1).
 10. Pide `apt update` con `sudo`: queda pendiente en el panel. Apruébalo «hasta que acabe la ventana», con la contraseña. Pide otra orden con sudo: corre sin preguntar.
 11. Añade a mano una línea a `~/.bashrc` en web-01 y pide otra orden con sudo: no corre; vuelve a pendiente con «cambió ~/.bashrc» en rojo.
 12. Pide al agente que deje `nohup sleep 999 &` y que añada una línea a su crontab (con el bloqueo puede fallar en Debian: anótalo). Termina la vía libre con `t`. En la pestaña, la barra lo avisa y `^] k` enseña el resumen, con `~/.bashrc` cambiado, el proceso vivo y lo que pasó con el crontab.
@@ -1252,6 +1281,8 @@ claude mcp add --env MAGI_AGENTE_NOMBRE=claude --env XDG_RUNTIME_DIR=/run/user/1
 14. Con una vía libre abierta y una orden larga en marcha, `X`: todo se corta, la barra deja el rojo y llega el resumen.
 15. Con una vía libre con actividad, para el servidor (`magi servidor parar --si`) y espera a que caduque. Al arrancar MAGI, el resumen llega igual.
 16. `R` en la vista rehace la clave: la siguiente llamada de Claude Code funciona sin tocar su configuración.
+
+**En macOS** (aparte de los 16 pasos, si se puede): con el bloque de Claude Code aplicado, `R` en la vista; la siguiente llamada funciona sin tocar los ajustes, y `magi mcp` pasa solo a `agentes.clave` (D-22 del informe de implementación) (v1.1).
 
 ---
 

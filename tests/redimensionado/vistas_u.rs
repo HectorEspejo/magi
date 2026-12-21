@@ -405,6 +405,7 @@ fn via_libre(ids: Ids) -> MensajeServidor {
             avisos: Vec::new(),
             recuentos: RecuentosLibre::default(),
             agentes: vec!["claude".to_string()],
+            ptrace: false,
         }],
     }
 }
@@ -665,6 +666,7 @@ fn preparacion_verde() -> puerta_libre::Preparacion {
         calculadora: Calculadora::Sha256sum,
         procesos: FuenteProcesos::Proc,
         escribibles: Vec::new(),
+        ptrace: magi::protocolo::Ptrace::Cerrado,
     }
 }
 

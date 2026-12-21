@@ -97,6 +97,13 @@ use crate::archivos::{Entrada, Propietario, TipoEntrada};
 /// y `TrabajoServidor`, `agentes`. La puerta de los agentes habla otro
 /// protocolo, el suyo (`agentes::protocolo`, `VERSION_PUERTA`).
 ///
+/// v13 (Fase 18c): cierre de la vía libre. `RetencionesSudo{lista}` (lista
+/// completa de hosts con la contraseña de sudo retenida, con su motivo, desde
+/// y ptrace), `PedirAvisoRetencion` → `AvisoRetencion`, `LiberarRetencion` →
+/// `RetencionLiberada`; `HostPreparado` gana `ptrace`. Sin cambios de
+/// semántica en los mensajes existentes salvo `ResumenLibre` (gana
+/// `retenida` y `ptrace` por host) y `Error` de la preparación.
+///
 /// v12 (Fase 18b): modos, una clave y la vía libre. `InfoPeticionAgente` y
 /// `DetallePeticionAgente` llevan `modo` en lugar de `nivel` (cambia la
 /// semántica) y ganan `libre`, `sudo_libre` y `aviso_arranque`;
@@ -111,7 +118,7 @@ use crate::archivos::{Entrada, Propietario, TipoEntrada};
 /// `Bienvenida` ni `TrabajoServidor` cambian: las vías libres con actividad
 /// cuentan dentro de `agentes`. Mientras la v12 no se publique, solo se le
 /// añaden campos con `#[serde(default)]`.
-pub const VERSION_PROTOCOLO: u32 = 12;
+pub const VERSION_PROTOCOLO: u32 = 13;
 
 /// Los `peticion_id` de las peticiones de agente (Fase 18) viven desde 2^50,
 /// por encima de todo lo demás. Los asigna el servidor.
@@ -209,8 +216,9 @@ pub use crate::agentes::foto::{CambioFoto, ClaseCambio, ProcesoVivo};
 pub use crate::agentes::peticiones::{
     AvisoArranque, Bloqueo, ClasePreparado, Comprobacion, DecisionAgente, DetallePeticionAgente,
     EstadoLibre, HostPreparado, InfoActividadAgente, InfoAgenteConectado, InfoLibreHost,
-    InfoPeticionAgente, MotivoFin, NecesidadSudo, PlanDeliberacionAgente, RecuentosLibre,
-    ResolucionAgente, ResumenHostLibre, ResumenLibre, SudoLibre, SudoRegistro,
+    InfoPeticionAgente, InfoRetencionSudo, MotivoFin, NecesidadSudo, PlanDeliberacionAgente,
+    Ptrace, RecuentosLibre, ResolucionAgente, ResumenHostLibre, ResumenLibre, SudoLibre,
+    SudoRegistro,
 };
 
 // ---------------------------------------------------------------- escritorios
@@ -1290,6 +1298,21 @@ pub enum MensajeCliente {
         peticion_id: u64,
         host_id: i64,
     },
+    /// Pide el aviso de una retención de la contraseña de sudo (v13): mira el
+    /// host con una foto rápida bajo el cerrojo de sudo y contesta
+    /// `AvisoRetencion` (o `RetencionLiberada` si la foto limpia la libera).
+    PedirAvisoRetencion {
+        peticion_id: u64,
+        host_id: i64,
+    },
+    /// Libera la retención de la contraseña de sudo de un host (v13) si el
+    /// `aviso_n` es el vigente. Si cambió algo, contesta un `AvisoRetencion`
+    /// nuevo; si no, `RetencionLiberada`.
+    LiberarRetencion {
+        peticion_id: u64,
+        host_id: i64,
+        aviso_n: u64,
+    },
     /// Ejecuta una acción sobre un servicio, un timer, un contenedor o un
     /// proyecto. Contesta `AccionServicioHecha` con el mismo `peticion_id`.
     AccionServicio {
@@ -1991,6 +2014,29 @@ pub enum MensajeServidor {
         peticion_id: u64,
         host_id: i64,
     },
+    /// Difusión de los hosts con la contraseña de sudo retenida (v13), como
+    /// lista completa en cada cambio y al conectarse una ventana (T27).
+    RetencionesSudo {
+        lista: Vec<InfoRetencionSudo>,
+    },
+    /// Aviso para liberar la retención de la contraseña de sudo de un host
+    /// (v13). `lineas` son los cambios, los procesos vivos, «y N más» y la
+    /// línea de ptrace; `sin_respuesta` si ahora no se pudo mirar el host.
+    AvisoRetencion {
+        peticion_id: u64,
+        host_id: i64,
+        host: String,
+        aviso_n: u64,
+        motivo: String,
+        lineas: Vec<String>,
+        sin_respuesta: bool,
+    },
+    /// Resultado de `LiberarRetencion` (v13): ya no hay retención en el host.
+    RetencionLiberada {
+        peticion_id: u64,
+        host_id: i64,
+        host: String,
+    },
     Error {
         mensaje: String,
         /// Petición que provocó el error, si venía de una.
@@ -2413,7 +2459,7 @@ mod pruebas {
 
     #[test]
     fn la_version_del_protocolo_es_la_doce() {
-        assert_eq!(VERSION_PROTOCOLO, 12);
+        assert_eq!(VERSION_PROTOCOLO, 13);
     }
 
     /// Un servidor anterior a la v4 no manda su pid: se lee como ninguno.
@@ -3531,7 +3577,7 @@ mod pruebas {
     fn los_agentes_estrenan_su_rango_y_la_version_12() {
         assert_eq!(RANGO_AGENTES, 1 << 50);
         assert_eq!(RANGO_LIBRE, (1 << 50) + (1 << 47));
-        assert_eq!(VERSION_PROTOCOLO, 12);
+        assert_eq!(VERSION_PROTOCOLO, 13);
         const {
             assert!(RANGO_AGENTES > RANGO_TERMINAL);
             assert!(RANGO_LIBRE > RANGO_AGENTES);
@@ -3746,6 +3792,7 @@ mod pruebas {
                 verificaciones: false,
                 foto_posible: true,
                 error: None,
+                ptrace: Ptrace::Cerrado,
             }],
         });
         ida_y_vuelta_servidor(MensajeServidor::LibreAceptada {
@@ -3766,6 +3813,7 @@ mod pruebas {
                 avisos: vec![],
                 recuentos: RecuentosLibre::default(),
                 agentes: vec!["claude-code".into()],
+                ptrace: false,
             }],
         });
         ida_y_vuelta_servidor(MensajeServidor::ResumenLibre(ResumenLibre {

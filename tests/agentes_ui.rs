@@ -536,6 +536,7 @@ fn preparacion(bloqueo: Bloqueo, sudo: SudoPreparado) -> puerta_libre::Preparaci
         calculadora: Calculadora::Sha256sum,
         procesos: FuenteProcesos::Proc,
         escribibles: Vec::new(),
+        ptrace: magi::protocolo::Ptrace::Cerrado,
     }
 }
 
@@ -612,6 +613,7 @@ fn libre(
         },
         recuentos: RecuentosLibre::default(),
         agentes: vec!["claude".to_string()],
+        ptrace: false,
     }
 }
 
@@ -1899,7 +1901,7 @@ fn con_el_foco_en_modos_se_lee_entero_el_modo_elegido() {
             // Con el foco en otro bloque no hay línea: solo filas recortadas
             // («grupo produccion-europa-occid…»).
             let texto = prueba.texto();
-            assert!(texto.contains("produccion-europa-"), "{contexto}:\n{texto}");
+            assert!(texto.contains("produccion-europa"), "{contexto}:\n{texto}");
             assert!(
                 !texto.contains("produccion-europa-occidental")
                     && !texto.contains("produccion-europa-oriental"),
@@ -3850,6 +3852,8 @@ fn host_del_resumen(host_id: i64, host: &str, comprobacion: Comprobacion) -> Res
         sin_mirar: 0,
         grupos_sin_comprobar: Vec::new(),
         en_rojo: false,
+        retenida: false,
+        ptrace: magi::protocolo::Ptrace::Cerrado,
     }
 }
 

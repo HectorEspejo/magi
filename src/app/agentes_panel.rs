@@ -56,7 +56,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use crate::agentes::modos;
 use crate::agentes::peticiones::{
     Comprobacion, EstadoLibre, InfoActividadAgente, InfoLibreHost, InfoPeticionAgente,
-    NecesidadSudo, ResumenHostLibre, SudoLibre,
+    InfoRetencionSudo, NecesidadSudo, ResumenHostLibre, SudoLibre,
 };
 use crate::agentes::protocolo::EstadoPeticion;
 use crate::almacen::agentes::{DestinoModo, ModoAgente, ModoDado};
@@ -168,6 +168,8 @@ pub struct CabeceraPanel {
     pub quedan_min: Option<i64>,
     /// La vía libre del host, si la tiene (abierta, suspendida o cerrándose).
     pub libre: Option<InfoLibreHost>,
+    /// La contraseña de sudo retenida en el host (Fase 18c), si la hay.
+    pub retenida: Option<InfoRetencionSudo>,
     /// Los modos que son solo de este host (`m` los cambia; los demás, en la
     /// vista).
     pub propios: Vec<i64>,
@@ -567,6 +569,7 @@ impl App {
         }
         CabeceraPanel {
             existe: true,
+            retenida: self.agentes.retencion(host_id).cloned(),
             modo: cobertura.map(|cobertura| cobertura.efectivo),
             por,
             quedan_min,
@@ -1016,6 +1019,19 @@ impl App {
                 }
                 None => {}
             },
+            KeyCode::Char('l') if !control => {
+                if self.agentes.retencion(panel.host_id).is_some() {
+                    let host_id = panel.host_id;
+                    self.pila_dialogos.push(Dialogo::PanelAgentes(panel));
+                    self.abrir_retencion(
+                        host_id,
+                        crate::app::agentes_retencion::OrigenRetencion::Panel,
+                    );
+                    return None;
+                }
+                self.mensaje("este host no tiene sudo retenido", false);
+                return Some(panel);
+            }
             KeyCode::Char('r') if !control => match actual {
                 Some(FilaPanel::Fin { modo_id, host, .. }) => {
                     self.reintentar_fin_desde_panel(modo_id, &host);
@@ -1851,6 +1867,8 @@ mod pruebas {
             sin_mirar: 0,
             grupos_sin_comprobar: Vec::new(),
             en_rojo: false,
+            retenida: false,
+            ptrace: crate::agentes::peticiones::Ptrace::Cerrado,
         }
     }
 
@@ -2762,6 +2780,7 @@ mod pruebas {
             avisos: vec!["grupo docker: con vía libre puede ser root".to_string()],
             recuentos: RecuentosLibre::default(),
             agentes: Vec::new(),
+            ptrace: false,
         };
         ventana.servidor(MensajeServidor::LibreAgentes {
             lista: vec![fila(EstadoLibre::Abierta, SudoLibre::Permitido)],

@@ -372,6 +372,11 @@ RUTA_SISTEMA=/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/sbin:/usr/local/bin:/run/w
 # (puerta_exec::con_raiz_ejecucion).
 RAIZ_EJECUCION=/run/user
 
+# Valor forzado para la línea `ptrace` de `preparar_libre`, solo en las
+# compilaciones de depuración de MAGI (puerta_exec::fijar_ptrace_de_pruebas):
+# vacío en producción y en los hosts de verdad.
+PTRACE_FORZADO=
+
 # El PATH del usuario. MAGI lanza este script con «PATH=<RUTA_SISTEMA>:"$PATH"
 # sh -c <arranque> …» (Fase 18b, T166): el shell de acceso busca el intérprete
 # en las carpetas del sistema, no en ~/.local/bin (un «sh» falso ahí recibiría
@@ -611,11 +616,15 @@ esperar_con_plazo() {
     ep_pid=$1
     ep_plazo=$2
     (
-        dormido=
-        trap '[ -n "$dormido" ] && kill "$dormido" 2>/dev/null; exit 0' TERM
-        sleep "$ep_plazo" &
-        dormido=$!
-        wait "$dormido"
+        trap 'exit 0' TERM
+        # A tramos de 1 s en primer plano: un TERM no deja un «sleep» vivo todo
+        # el plazo (Fase 18c).
+        restante=$ep_plazo
+        while [ "$restante" -gt 0 ]; do
+            kill -0 "$ep_pid" 2>/dev/null || exit 0
+            sleep 1
+            restante=$((restante - 1))
+        done
         trap - TERM
         victimas=$(arbol_de "$ep_pid")
         for victima in $victimas; do
@@ -974,11 +983,13 @@ ejecutar_con_vigilante() {
     # La contraseña ya está en la copia del subshell: este shell no la guarda.
     unset CLAVE
     (
-        dormido=
-        trap '[ -n "$dormido" ] && kill "$dormido" 2>/dev/null; exit 0' TERM
-        sleep "$plazo" &
-        dormido=$!
-        wait "$dormido"
+        trap 'exit 0' TERM
+        restante=$plazo
+        while [ "$restante" -gt 0 ]; do
+            kill -0 "$ORDEN_PID" 2>/dev/null || exit 0
+            sleep 1
+            restante=$((restante - 1))
+        done
         trap - TERM
         if [ -n "$MARCA_PLAZO" ]; then
             printf vencido >"$MARCA_PLAZO"
@@ -1699,8 +1710,30 @@ hacer_preparar_libre() {
     if [ "$pl_uid" != 0 ]; then
         carpetas_escribibles
     fi
-    printf 'MAGI-LIBRE\t1\t%s\nroot\t%s\ngrupos\t%s\nbloqueo\t%s\nsudo\t%s\nhash\t%s\nprocesos\t%s\n%sFIN\n' \
-        "$EPOCA" "$pl_root" "$pl_lista" "$pl_bloqueo" "$pl_sudo" "$CALC" "$pl_procesos" "$pl_escribibles" || exit 143
+    # ptrace: 0 (o sin Yama, o ilegible) es abierto; 1, 2 y 3 cerrado; fuera de
+    # Linux no aplica (Fase 18c).
+    pl_ptrace=ilegible
+    pl_sistema=$(con_plazo "$PLAZO_COMPROBACION" uname -s 2>/dev/null </dev/null) || pl_sistema=
+    if [ "$pl_sistema" != Linux ]; then
+        pl_ptrace=no_aplica
+    elif [ -r /proc/sys/kernel/yama/ptrace_scope ]; then
+        pl_scope=$(cat /proc/sys/kernel/yama/ptrace_scope 2>/dev/null) || pl_scope=
+        case "$pl_scope" in
+            0|1|2|3) pl_ptrace=$pl_scope ;;
+            *) pl_ptrace=ilegible ;;
+        esac
+    elif [ -e /proc/sys/kernel/yama ]; then
+        pl_ptrace=ilegible
+    else
+        pl_ptrace=sin_yama
+    fi
+    if [ -n "$PTRACE_FORZADO" ]; then
+        case "$PTRACE_FORZADO" in
+            0|1|2|3|sin_yama|ilegible|no_aplica) pl_ptrace=$PTRACE_FORZADO ;;
+        esac
+    fi
+    printf 'MAGI-LIBRE\t1\t%s\nroot\t%s\ngrupos\t%s\nbloqueo\t%s\nsudo\t%s\nhash\t%s\nprocesos\t%s\nptrace\t%s\n%sFIN\n' \
+        "$EPOCA" "$pl_root" "$pl_lista" "$pl_bloqueo" "$pl_sudo" "$CALC" "$pl_procesos" "$pl_ptrace" "$pl_escribibles" || exit 143
     exit 0
 }
 
@@ -1951,11 +1984,57 @@ preparar_foto() {
 # tabuladores, saltos ni retornos y un directorio; si ninguna vale, HOME_FOTO
 # queda vacío y los grupos A, B y C salen «no_disponible».
 MARCA_HOGAR=sin_passwd
+ORIGEN_HOGAR=entorno
+DSCL_FALLO=no
+# hogar_de_dscl: en macOS, el hogar que da dscl para el usuario de la conexión
+# (Fase 18c), nunca el del entorno si dscl responde.
+hogar_de_dscl() {
+    hd_sistema=$(con_plazo "$PLAZO_COMPROBACION" uname -s 2>/dev/null </dev/null) || return 1
+    [ "$hd_sistema" = Darwin ] || return 1
+    command -v dscl >/dev/null 2>&1 || return 1
+    hd_usuario=$(con_plazo "$PLAZO_COMPROBACION" id -un 2>/dev/null </dev/null) || return 1
+    case "$hd_usuario" in
+        ''|*[!$NORMALES]*) return 1 ;;
+    esac
+    hd_linea=$(con_plazo "$PLAZO_FOTO_ORDEN" dscl . -read "/Users/$hd_usuario" NFSHomeDirectory 2>/dev/null </dev/null) || return 1
+    hd_valor=${hd_linea#*:}
+    [ "$hd_valor" != "$hd_linea" ] || hd_valor=${hd_linea#*NFSHomeDirectory:}
+    hd_valor=$(printf '%s' "$hd_valor" | awk 'NR == 1 { sub(/^[ \t]+/, ""); sub(/[ \t\r]+$/, ""); print }' 2>/dev/null) || return 1
+    hogar_valido "$hd_valor" >/dev/null || return 1
+    printf '%s\n' "$hd_valor"
+}
 hogar_de_la_foto() {
     hf_entorno=$(hogar_valido "${HOME:-}") || hf_entorno=
+    hf_sistema=$(con_plazo "$PLAZO_COMPROBACION" uname -s 2>/dev/null </dev/null) || hf_sistema=
+    hf_dscl=
+    if [ "$hf_sistema" = Darwin ]; then
+        hf_dscl=$(hogar_de_dscl) || hf_dscl=
+        if [ -z "$hf_dscl" ] && command -v dscl >/dev/null 2>&1; then
+            DSCL_FALLO=si
+        fi
+    fi
+    if [ -n "$hf_dscl" ]; then
+        HOME_FOTO=$hf_dscl
+        ORIGEN_HOGAR=dscl
+        if [ "$hf_entorno" = "$hf_dscl" ]; then
+            MARCA_HOGAR=igual
+        else
+            MARCA_HOGAR=distinto
+        fi
+        return 0
+    fi
+    # En macOS, si dscl no responde se usa el del entorno (y la foto lo dice);
+    # solo si el entorno no vale se cae a passwd, como en el resto.
+    if [ "$DSCL_FALLO" = si ] && [ -n "$hf_entorno" ]; then
+        HOME_FOTO=$hf_entorno
+        ORIGEN_HOGAR=entorno
+        MARCA_HOGAR=igual
+        return 0
+    fi
     hf_passwd=$(hogar_valido "$(hogar_de_passwd)") || hf_passwd=
     if [ -n "$hf_passwd" ]; then
         HOME_FOTO=$hf_passwd
+        ORIGEN_HOGAR=passwd
         if [ "$hf_entorno" = "$hf_passwd" ]; then
             MARCA_HOGAR=igual
         else
@@ -1963,6 +2042,7 @@ hogar_de_la_foto() {
         fi
     else
         HOME_FOTO=$hf_entorno
+        ORIGEN_HOGAR=entorno
         MARCA_HOGAR=sin_passwd
     fi
 }
@@ -2543,8 +2623,12 @@ entrada_de_texto() {
 # cada exec) a un nivel; config.fish y conf.d de fish (a un nivel); y @home.
 # ~/.bashrc.d, conf.d y ~/.pam_environment, desde la revisión de cierre (R2).
 grupo_b() {
-    # Si el HOME del entorno sigue siendo el de passwd (hogar_de_la_foto).
+    # Si el HOME del entorno sigue siendo el de passwd (hogar_de_la_foto) y de
+    # dónde salió el hogar (dscl en macOS, passwd o entorno; Fase 18c).
     entrada_de_texto @home "$MARCA_HOGAR"
+    if [ "$ORIGEN_HOGAR" = dscl ] || [ "$DSCL_FALLO" = si ]; then
+        entrada_de_texto @home_origen "$ORIGEN_HOGAR"
+    fi
     lote_empezar "$HOME_FOTO"
     for gb_nombre in .bashrc .bash_profile .bash_login .profile .bash_logout .zshrc .zshenv .zprofile .zlogin .pam_environment; do
         entrada "$HOME_FOTO/$gb_nombre" 0
@@ -2572,6 +2656,31 @@ grupo_b() {
 grupo_c() {
     salida_de_orden @crontab crontab -l
     salida_de_orden @atq atq
+    # Docker CLI del usuario (Fase 18c): $DOCKER_CONFIG si está en el entorno
+    # del acceso y es absoluto; si no, <hogar>/.docker. Un plugin nuevo, un
+    # cliPluginsExtraDirs o un contexto que apunta a otro sitio salen aquí.
+    gc_docker=${DOCKER_CONFIG:-}
+    case "$gc_docker" in
+        /*) ;;
+        *) gc_docker="$HOME_FOTO/.docker" ;;
+    esac
+    case "$gc_docker" in
+        *"$TAB"*|*"$NL"*|*"$CR"*) ;;
+        *)
+            gc_padre=${gc_docker%/*}
+            [ -n "$gc_padre" ] || gc_padre=/
+            lote_empezar "$gc_padre"
+            entrada "$gc_docker" 0
+            lote_terminar
+            lote_empezar "$gc_docker"
+            entrada "$gc_docker/config.json" 0
+            entrada "$gc_docker/cli-plugins" 1
+            lote_terminar
+            lote_empezar "$gc_docker/contexts"
+            entrada "$gc_docker/contexts/meta" 2
+            lote_terminar
+            ;;
+    esac
     lote_empezar "$HOME_FOTO/.config/systemd"
     entrada "$HOME_FOTO/.config/systemd/user" 2
     lote_terminar
@@ -2689,6 +2798,49 @@ a_tiempo() {
     [ "$at_ahora" -lt "$1" ]
 }
 
+# huella_de_lista <lineas>: una huella estable de la lista de procesos que no
+# se enseñan (SHA-256, o cksum si no hay; Fase 18c). Las líneas son
+# «pid:inicio» (una por proceso); se ordenan antes de calcularla.
+huella_de_lista() {
+    hl_datos=$1
+    if [ -z "$hl_datos" ]; then
+        printf '%s' '-'
+        return 0
+    fi
+    hl_ordenado=$(printf '%s\n' "$hl_datos" | sort 2>/dev/null) || hl_ordenado=$hl_datos
+    hl_salida=
+    case "$CALC" in
+        sha256sum) hl_salida=$(printf '%s\n' "$hl_ordenado" | sha256sum 2>/dev/null) || hl_salida= ;;
+        shasum) hl_salida=$(printf '%s\n' "$hl_ordenado" | shasum -a 256 2>/dev/null) || hl_salida= ;;
+    esac
+    if [ -n "$hl_salida" ]; then
+        hl_hex=${hl_salida%%" "*}
+        case "$hl_hex" in
+            *[!0123456789abcdef]*) ;;
+            *)
+                if [ "${#hl_hex}" -eq 64 ]; then
+                    printf '%s' "$hl_hex"
+                    return 0
+                fi
+                ;;
+        esac
+    fi
+    if command -v cksum >/dev/null 2>&1; then
+        hl_salida=$(printf '%s\n' "$hl_ordenado" | cksum 2>/dev/null) || hl_salida=
+        hl_num=${hl_salida%%" "*}
+        hl_resto=${hl_salida#*" "}
+        hl_crc=${hl_resto%%" "*}
+        case "$hl_num$hl_crc" in
+            ''|*[!0123456789]*) ;;
+            *)
+                printf '%s-%s' "$hl_num" "$hl_crc"
+                return 0
+                ;;
+        esac
+    fi
+    printf 'sin_huella'
+}
+
 # leer_stat_proc <pid>: de /proc/<pid>/stat, el padre (SP_PADRE), el inicio en
 # ticks desde el arranque (SP_INICIO) y el nombre corto (SP_NOMBRE). El nombre va
 # entre paréntesis y puede llevar «) »: lo de después del último «) » son los
@@ -2788,6 +2940,7 @@ procesos_proc() {
     done
     pp_escritos=0
     pp_mas=0
+    pp_huella=
     pp_limite=$((EPOCA + PLAZO_PROCESOS_FOTO))
     pp_vistos=0
     pp_cortado=no
@@ -2802,12 +2955,14 @@ procesos_proc() {
         if [ "$pp_cortado" = si ]; then
             # Pasado el plazo: sin mirar.
             pp_mas=$((pp_mas + 1))
+            pp_huella="$pp_huella$pp_pid:-$NL"
             continue
         fi
         pp_vistos=$((pp_vistos + 1))
         if [ $((pp_vistos % CADA_CUANTOS_HORA)) -eq 0 ] && ! a_tiempo "$pp_limite"; then
             pp_cortado=si
             pp_mas=$((pp_mas + 1))
+            pp_huella="$pp_huella$pp_pid:-$NL"
             continue
         fi
         leer_stat_proc "$pp_pid" || continue
@@ -2815,6 +2970,7 @@ procesos_proc() {
         if [ "$pp_escritos" -ge "$TOPE_PROCESOS" ]; then
             # Pasado el tope: «y N más», sin leer su uid ni subir por sus padres.
             pp_mas=$((pp_mas + 1))
+            pp_huella="$pp_huella$pp_pid:$SP_INICIO$NL"
             continue
         fi
         pp_inicio=$((BTIME + SP_INICIO / pp_hz))
@@ -2836,7 +2992,7 @@ procesos_proc() {
         pp_escritos=$((pp_escritos + 1))
     done
     if [ "$pp_mas" -gt 0 ]; then
-        printf 'PN\t%s\n' "$pp_mas" || exit 143
+        printf 'PN\t%s\t%s\n' "$pp_mas" "$(huella_de_lista "$pp_huella")" || exit 143
     fi
 }
 
@@ -2847,7 +3003,7 @@ procesos_proc() {
 procesos_ps() {
     pps_lista=$(con_plazo "$PLAZO_COMPROBACION" ps -A -o uid= -o pid= -o ppid= -o etime= -o args= 2>/dev/null </dev/null) || return 1
     [ -n "$pps_lista" ] || return 1
-    printf '%s\n' "$pps_lista" | awk -v yo="$$" -v uid="$2" -v ahora="$EPOCA" -v inicio="$1" -v tope="$TOPE_PROCESOS" '
+    pps_salida=$(printf '%s\n' "$pps_lista" | awk -v yo="$$" -v uid="$2" -v ahora="$EPOCA" -v inicio="$1" -v tope="$TOPE_PROCESOS" '
         function segundos(t,   dias, partes, n) {
             if (t !~ /^[0123456789:-]+$/) return -1
             dias = 0
@@ -2893,14 +3049,27 @@ procesos_ps() {
                     if (p <= 1) break
                 }
                 if (nuestro) continue
-                if (escritos >= tope) { mas++; continue }
+                if (escritos >= tope) { mas++; printf "PH\t%s\t%s\n", q, empieza[k]; continue }
                 a = args[k]
                 if (a == "") a = "?"
                 printf "P\t%s\t%s\t%s\n", q, empieza[k], a
                 escritos++
             }
             if (mas > 0) printf "PN\t%s\n", mas
-        }'
+        }') || return 1
+    # La salida de awk trae PH (lo oculto) y PN; se quitan las PH, se calcula
+    # la huella de lo oculto y se devuelve PN con ella (Fase 18c).
+    pps_oculta=$(printf '%s\n' "$pps_salida" | awk -F '\t' '$1 == "PH" { print $2 ":" $3 }')
+    pps_mas=$(printf '%s\n' "$pps_salida" | awk -F '\t' '$1 == "PN" { print $2; exit }')
+    printf '%s\n' "$pps_salida" | awk -F '\t' '$1 == "P" { print }'
+    case "$pps_mas" in
+        ''|*[!0123456789]*) ;;
+        *)
+            if [ "$pps_mas" -gt 0 ]; then
+                printf 'PN\t%s\t%s\n' "$pps_mas" "$(huella_de_lista "$pps_oculta")"
+            fi
+            ;;
+    esac
 }
 
 # foto <grupos> <inicio|->: la foto de la vía libre (ver la cabecera y
