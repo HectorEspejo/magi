@@ -63,13 +63,34 @@ pub struct Equipo {
     pub estado: String,
     pub quitado_en: Option<String>,
     pub reloj_ms: Option<i64>,
+    /// `ajustes_deliberacion` del último fichero bueno de este equipo (Fase
+    /// 26). NULL si no publica (o si su último fichero bueno no trae ajustes).
+    pub ajustes_json: Option<String>,
 }
 
-const SELECCION: &str = "
-    SELECT id, uuid, nombre, plataforma, es_este, app_version,
+const COLUMNAS: &str = "id, uuid, nombre, plataforma, es_este, app_version,
            ultimo_fichero_en, ultima_importacion_en, hash_ultimo_fichero,
-           estado, quitado_en, reloj_ms
-      FROM EQUIPOS";
+           estado, quitado_en, reloj_ms";
+
+/// Selección que tolera bases anteriores a la migración 15 (sin
+/// `ajustes_json`): la migración 11 usa `versiones::subir`, que lee la fila de
+/// este equipo, y no puede fallar por una columna que aún no existe.
+fn seleccion(conexion: &Connection) -> String {
+    let tiene: bool = conexion
+        .query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('EQUIPOS') WHERE name = 'ajustes_json'",
+            [],
+            |fila| fila.get::<_, i64>(0),
+        )
+        .map(|total| total > 0)
+        .unwrap_or(false);
+    let columna = if tiene {
+        "ajustes_json"
+    } else {
+        "NULL AS ajustes_json"
+    };
+    format!("SELECT {COLUMNAS}, {columna} FROM EQUIPOS")
+}
 
 fn mapear(fila: &Row<'_>) -> rusqlite::Result<Equipo> {
     Ok(Equipo {
@@ -85,6 +106,7 @@ fn mapear(fila: &Row<'_>) -> rusqlite::Result<Equipo> {
         estado: fila.get(9)?,
         quitado_en: fila.get(10)?,
         reloj_ms: fila.get(11)?,
+        ajustes_json: fila.get(12)?,
     })
 }
 
@@ -102,32 +124,41 @@ pub fn estado_valido(texto: &str) -> bool {
 }
 
 pub fn listar(conexion: &Connection) -> Result<Vec<Equipo>> {
-    let mut sentencia = conexion.prepare(&format!("{SELECCION} ORDER BY es_este DESC, nombre"))?;
+    let consulta = seleccion(conexion);
+    let mut sentencia = conexion.prepare(&format!("{consulta} ORDER BY es_este DESC, nombre"))?;
     let filas = sentencia.query_map([], mapear)?;
     Ok(filas.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
 pub fn obtener(conexion: &Connection, id: i64) -> Result<Equipo> {
+    let consulta = seleccion(conexion);
     conexion
-        .query_row(&format!("{SELECCION} WHERE id = ?1"), params![id], mapear)
+        .query_row(&format!("{consulta} WHERE id = ?1"), params![id], mapear)
         .with_context(|| format!("leyendo el equipo {id}"))
 }
 
 /// La fila de este equipo (la única con `es_este = 1`).
 pub fn este(conexion: &Connection) -> Result<Equipo> {
+    let consulta = seleccion(conexion);
     conexion
-        .query_row(&format!("{SELECCION} WHERE es_este = 1"), [], mapear)
+        .query_row(&format!("{consulta} WHERE es_este = 1"), [], mapear)
         .context("no hay fila de este equipo en EQUIPOS")
 }
 
 pub fn por_uuid(conexion: &Connection, uuid: &str) -> Result<Option<Equipo>> {
+    let consulta = seleccion(conexion);
     Ok(conexion
         .query_row(
-            &format!("{SELECCION} WHERE uuid = ?1"),
+            &format!("{consulta} WHERE uuid = ?1"),
             params![uuid],
             mapear,
         )
         .optional()?)
+}
+
+/// Genera un uuid nuevo para un equipo (al reincorporarse tras ser quitado).
+pub fn uuid_nuevo() -> String {
+    uuid::Uuid::new_v4().to_string()
 }
 
 /// Alta de un equipo que aparece en la carpeta (nunca de este equipo: ese lo
@@ -202,6 +233,19 @@ pub fn fijar_app_version(conexion: &Connection, id: i64, app_version: &str) -> R
     conexion.execute(
         "UPDATE EQUIPOS SET app_version = ?1 WHERE id = ?2",
         params![app_version, id],
+    )?;
+    Ok(())
+}
+
+/// Guarda (o borra) los ajustes de deliberación publicados por este equipo.
+pub fn fijar_ajustes_json(
+    conexion: &Connection,
+    id: i64,
+    ajustes_json: Option<&str>,
+) -> Result<()> {
+    conexion.execute(
+        "UPDATE EQUIPOS SET ajustes_json = ?1 WHERE id = ?2",
+        params![ajustes_json, id],
     )?;
     Ok(())
 }

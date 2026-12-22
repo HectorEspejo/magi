@@ -43,6 +43,7 @@ fun PantallaAsistente(
     alElegirCarpeta: () -> Unit,
     alUnirConClave: (String) -> Unit,
     modifier: Modifier = Modifier,
+    avisoInventarioPropio: Boolean = false,
 ) {
     var escaneando by remember { mutableStateOf(false) }
     var clave by remember { mutableStateOf("") }
@@ -95,6 +96,12 @@ fun PantallaAsistente(
                         style = MaterialTheme.typography.bodyMedium,
                         color = Paleta.GRIS,
                     )
+                    if (avisoInventarioPropio) {
+                        BarraAviso(
+                            texto = stringResource(R.string.asistente_union_inventario),
+                            tipo = TipoBarra.AVISO,
+                        )
+                    }
                     if (asistente.carpeta != null) {
                         Text(
                             text = stringResource(R.string.asistente_carpeta_elegida, asistente.carpeta),

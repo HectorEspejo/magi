@@ -30,6 +30,8 @@
     <string name="plataforma_carpeta_fichero_no_encontrado">no se encontró el fichero «%1$s» en la carpeta</string>
     <string name="plataforma_carpeta_fichero_grande">«%1$s» ocupa más de %2$d bytes: se ignora</string>
     <string name="plataforma_carpeta_fichero_ilegible">no se pudo leer el fichero «%1$s» de la carpeta</string>
+    <string name="plataforma_carpeta_sin_permiso_escritura">la carpeta de sincronización no tiene permiso de escritura; vuelve a elegirla y da permiso de escritura</string>
+    <string name="plataforma_carpeta_escritura_fallida">no se pudo escribir el fichero de este equipo en la carpeta</string>
 
     <!-- ===================================================================== -->
     <!-- Llavero cifrado con el Keystore (informe §5.2 y §8)                   -->

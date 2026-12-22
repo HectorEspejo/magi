@@ -379,6 +379,12 @@ pub fn pasada_lector(
         )?;
     }
 
+    // Ajustes de deliberación publicados (Fase 26): se rehacen con cada
+    // fichero leído; uno ilegible deja los últimos buenos.
+    if !leidos.is_empty() {
+        super::aplicar_ajustes_leidos(conexion, &leidos)?;
+    }
+
     // Marcas de sudo (Fase 25): si no hubo cambios de inventario, se rehacen
     // igualmente; si los hubo, ya fueron dentro de `aplicar`.
     if !cambia && !leidos.is_empty() {

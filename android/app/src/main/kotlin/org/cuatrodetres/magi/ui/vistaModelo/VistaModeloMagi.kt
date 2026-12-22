@@ -28,6 +28,7 @@ import org.cuatrodetres.magi.ui.modelos.InventarioVista
 import org.cuatrodetres.magi.ui.modelos.OrdenPestanaVista
 import org.cuatrodetres.magi.ui.modelos.PasoAsistente
 import org.cuatrodetres.magi.ui.modelos.ResultadoAccion
+import org.cuatrodetres.magi.ui.modelos.ResultadoNucleoVista
 import org.cuatrodetres.magi.ui.modelos.ResultadoAperturaVista
 import org.cuatrodetres.magi.ui.modelos.ResultadoInstalacionVista
 import org.cuatrodetres.magi.ui.modelos.RespuestaDialogoVista
@@ -41,6 +42,22 @@ import org.cuatrodetres.magi.ui.modelos.ZOOM_POR_DEFECTO
 import org.cuatrodetres.magi.ui.modelos.acotarAjustes
 import org.cuatrodetres.magi.ui.modelos.acotarZoom
 import org.cuatrodetres.magi.ui.modelos.numerarSesiones
+import org.cuatrodetres.magi.ui.modelos.AccionConflictoVista
+import org.cuatrodetres.magi.ui.modelos.AjustesEquipoVista
+import org.cuatrodetres.magi.ui.modelos.AlcanceBorradoVista
+import org.cuatrodetres.magi.ui.modelos.BorradoPendienteVista
+import org.cuatrodetres.magi.ui.modelos.BorradorHostVista
+import org.cuatrodetres.magi.ui.modelos.ClaveMovilVistaF26
+import org.cuatrodetres.magi.ui.modelos.ConflictoVista
+import org.cuatrodetres.magi.ui.modelos.ConfirmacionBorradoVista
+import org.cuatrodetres.magi.ui.modelos.DecisionBorradosVista
+import org.cuatrodetres.magi.ui.modelos.ElementoBorradoVista
+import org.cuatrodetres.magi.ui.modelos.EtiquetaVista
+import org.cuatrodetres.magi.ui.modelos.CARGA_POR_NUCLEO_POR_DEFECTO
+import org.cuatrodetres.magi.ui.modelos.MEMORIA_PCT_POR_DEFECTO
+import org.cuatrodetres.magi.ui.modelos.DISCO_PCT_POR_DEFECTO
+import org.cuatrodetres.magi.ui.modelos.BACKUP_HORAS_POR_DEFECTO
+import org.cuatrodetres.magi.ui.modelos.SALUD_MAX_MIN_POR_DEFECTO
 
 /**
  * ViewModel de la app: inventario, sincronización, sesiones, túneles, ajustes,
@@ -112,6 +129,17 @@ class VistaModeloMagi(
         alcance.launch {
             fuente.tamanoLetra.collect { tamano ->
                 _estado.update { it.copy(tamanoLetra = acotarZoom(tamano)) }
+            }
+        }
+        alcance.launch {
+            fuente.ajustesPublicados.collect { lista ->
+                _estado.update { it.copy(equiposAjustes = lista) }
+                recalcularAjustesSeguidos()
+            }
+        }
+        alcance.launch {
+            fuente.avisosSincronizacion.collect { texto ->
+                if (texto.isNotBlank()) avisoNucleo(texto, false)
             }
         }
     }
@@ -279,6 +307,35 @@ class VistaModeloMagi(
      */
     fun guardarAjustesMovil(nuevos: AjustesMovilVista) {
         alcance.launch {
+            val actual = _estado.value
+            val seguido = actual.seguirEquipoUuid
+            if (seguido != null) {
+                val equipo = actual.equiposAjustes.firstOrNull { it.equipoUuid == seguido }
+                if (equipo != null) {
+                    val propios = actual.ajustesPropios.toMutableSet()
+                    if (nuevos.umbralCargaPorNucleo != actual.ajustesMovil.umbralCargaPorNucleo &&
+                        equipo.cargaPorNucleo != null
+                    ) propios += "carga_por_nucleo"
+                    if (nuevos.umbralMemoriaPct != actual.ajustesMovil.umbralMemoriaPct &&
+                        equipo.memoriaPct != null
+                    ) propios += "memoria_pct"
+                    if (nuevos.umbralDiscoPct != actual.ajustesMovil.umbralDiscoPct &&
+                        equipo.discoPct != null
+                    ) propios += "disco_pct"
+                    if (nuevos.deliberacionBackupHoras != actual.ajustesMovil.deliberacionBackupHoras &&
+                        equipo.backupHoras != null
+                    ) propios += "backup_horas"
+                    if (nuevos.deliberacionSaludMaxMin != actual.ajustesMovil.deliberacionSaludMaxMin &&
+                        equipo.saludMaxMin != null
+                    ) propios += "salud_max_min"
+                    if (propios != actual.ajustesPropios) {
+                        _estado.update { it.copy(ajustesPropios = propios) }
+                        try { avisosPlataforma?.guardarAjustesPropios(propios) } catch (e: Exception) {
+                            if (e is kotlinx.coroutines.CancellationException) throw e
+                        }
+                    }
+                }
+            }
             val normalizados = acotarAjustes(nuevos).ajustes
             val avisos = try {
                 avisosPlataforma?.guardarAjustesMovil(nuevos)
@@ -385,6 +442,7 @@ class VistaModeloMagi(
                     refrescarSincronizacion()
                     refrescarConflictos()
                     refrescarClaveMovil()
+                    cargarF26()
                     cargarVersion()
                 }
                 is ResultadoAccion.Error -> avisoNucleo(resultado.mensaje, true)
@@ -453,8 +511,30 @@ class VistaModeloMagi(
         }
     }
 
-    /** La app pasa a segundo plano: el bloqueo anota la hora de salida. */
+    /**
+     * La app pasa a segundo plano: se aplican los borrados pendientes (para que
+     * su lápida salga en la última pasada) y se hace una pasada de
+     * sincronización; si Android cierra la app antes, se recupera al volver.
+     */
     fun alSalirDeLaApp() {
+        if (_estado.value.iniciado) {
+            alcance.launch {
+                try {
+                    fuente.aplicarBorradosSegundoPlano()
+                } catch (e: Exception) {
+                    if (e is kotlinx.coroutines.CancellationException) throw e
+                }
+                _estado.update { it.copy(borradoPendiente = null) }
+                try {
+                    fuente.sincronizarAhora()
+                } catch (e: Exception) {
+                    if (e is kotlinx.coroutines.CancellationException) throw e
+                }
+                refrescarInventario()
+                refrescarSincronizacion()
+                refrescarF26()
+            }
+        }
         try {
             bloqueo.alSalirDeLaApp()
         } catch (e: Exception) {
@@ -560,7 +640,20 @@ class VistaModeloMagi(
                 refrescarClaveMovil()
                 cargarVersion()
             }
-            SeccionMas.SNIPPETS, SeccionMas.RESULTADOS, SeccionMas.REGISTRO -> Unit
+            SeccionMas.SNIPPETS, SeccionMas.RESULTADOS, SeccionMas.REGISTRO,
+            SeccionMas.ETIQUETAS, SeccionMas.SINCRONIZACION, SeccionMas.CLAVES -> Unit
+        }
+        if (seccion == SeccionMas.SINCRONIZACION) {
+            _estado.update { it.copy(detalle = org.cuatrodetres.magi.navegacion.DetalleVista.Ajustes(SeccionAjustes.SINCRONIZACION)) }
+            refrescarSincronizacion()
+        }
+        if (seccion == SeccionMas.CLAVES) {
+            _estado.update { it.copy(detalle = org.cuatrodetres.magi.navegacion.DetalleVista.Claves) }
+            refrescarF26()
+        }
+        if (seccion == SeccionMas.ETIQUETAS) {
+            _estado.update { it.copy(detalle = org.cuatrodetres.magi.navegacion.DetalleVista.Etiquetas) }
+            refrescarF26()
         }
     }
 
@@ -1195,6 +1288,442 @@ class VistaModeloMagi(
                 null
             } ?: return@launch
             _estado.update { it.copy(ficha = ficha) }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Fase 26: inventario editable, sincronización, claves y ajustes
+    // -----------------------------------------------------------------------
+
+    /** Carga conflictos, claves, etiquetas, equipos y preferencias F26. */
+    fun cargarF26() {
+        alcance.launch {
+            val conflictos = try { fuente.conflictos() } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e; emptyList()
+            }
+            val claves = try { fuente.clavesMovil() } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e; emptyList()
+            }
+            val etiquetas = try { fuente.etiquetas() } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e; emptyList()
+            }
+            val equipos = try { fuente.equiposParaSeguir() } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e; emptyList()
+            }
+            val seguir = try { avisosPlataforma?.seguirEquipoUuid() } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e; null
+            }
+            val propios = try { avisosPlataforma?.ajustesPropios() } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e; emptySet()
+            } ?: emptySet()
+            val pedida = try { avisosPlataforma?.carpetaEscrituraPedida() } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e; true
+            } ?: true
+            val syncthing = try { avisosPlataforma?.avisoSyncthingVisto() } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e; true
+            } ?: true
+            _estado.update {
+                it.copy(
+                    conflictosF26 = conflictos,
+                    clavesF26 = claves,
+                    etiquetasF26 = etiquetas,
+                    equiposAjustes = equipos,
+                    seguirEquipoUuid = seguir,
+                    ajustesPropios = propios,
+                    carpetaEscrituraPedida = pedida,
+                    avisoSyncthingVisto = syncthing,
+                )
+            }
+            recalcularAjustesSeguidos()
+        }
+    }
+
+    fun refrescarF26() {
+        cargarF26()
+    }
+
+    /** Recalcula los valores efectivos de deliberación siguiendo al equipo elegido. */
+    private fun recalcularAjustesSeguidos() {
+        val actual = _estado.value
+        val seguido = actual.seguirEquipoUuid
+        if (seguido == null) return
+        val equipo = actual.equiposAjustes.firstOrNull { it.equipoUuid == seguido }
+            ?: return
+        val propios = actual.ajustesPropios
+        val nuevos = actual.ajustesMovil.copy(
+            umbralCargaPorNucleo = if ("carga_por_nucleo" in propios) {
+                actual.ajustesMovil.umbralCargaPorNucleo
+            } else {
+                equipo.cargaPorNucleo ?: CARGA_POR_NUCLEO_POR_DEFECTO
+            },
+            umbralMemoriaPct = if ("memoria_pct" in propios) {
+                actual.ajustesMovil.umbralMemoriaPct
+            } else {
+                equipo.memoriaPct ?: MEMORIA_PCT_POR_DEFECTO
+            },
+            umbralDiscoPct = if ("disco_pct" in propios) {
+                actual.ajustesMovil.umbralDiscoPct
+            } else {
+                equipo.discoPct ?: DISCO_PCT_POR_DEFECTO
+            },
+            deliberacionBackupHoras = if ("backup_horas" in propios) {
+                actual.ajustesMovil.deliberacionBackupHoras
+            } else {
+                (equipo.backupHoras ?: BACKUP_HORAS_POR_DEFECTO.toLong()).toInt()
+            },
+            deliberacionSaludMaxMin = if ("salud_max_min" in propios) {
+                actual.ajustesMovil.deliberacionSaludMaxMin
+            } else {
+                (equipo.saludMaxMin ?: SALUD_MAX_MIN_POR_DEFECTO.toLong()).toInt()
+            },
+        )
+        if (nuevos == actual.ajustesMovil) return
+        alcance.launch {
+            val acotado = acotarAjustes(nuevos)
+            if (acotado.avisos.isNotEmpty()) {
+                _estado.update { it.copy(avisosAjustes = (it.avisosAjustes + acotado.avisos).distinct()) }
+                avisoNucleo(acotado.avisos.first(), false)
+            }
+            _estado.update { it.copy(ajustesMovil = acotado.ajustes) }
+            try { avisosPlataforma?.guardarAjustesMovil(acotado.ajustes) } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+            }
+            try { fuente.aplicarAjustes(acotado.ajustes) } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+            }
+        }
+    }
+
+    fun elegirEquipoSeguido(uuid: String?) {
+        _estado.update { it.copy(seguirEquipoUuid = uuid) }
+        alcance.launch {
+            try { avisosPlataforma?.guardarSeguirEquipo(uuid) } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+            }
+            if (uuid != null) {
+                val equipo = try { fuente.ajustesDelEquipo(uuid) } catch (e: Exception) {
+                    if (e is kotlinx.coroutines.CancellationException) throw e; null
+                }
+                if (equipo != null) {
+                    _estado.update { actual ->
+                        val lista = actual.equiposAjustes.filter { it.equipoUuid != equipo.equipoUuid } + equipo
+                        actual.copy(equiposAjustes = lista)
+                    }
+                }
+            }
+            recalcularAjustesSeguidos()
+        }
+    }
+
+    fun marcarAjustePropio(clave: String) {
+        val propios = _estado.value.ajustesPropios + clave
+        _estado.update { it.copy(ajustesPropios = propios) }
+        alcance.launch {
+            try { avisosPlataforma?.guardarAjustesPropios(propios) } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+            }
+        }
+    }
+
+    fun volverAlEquipo(clave: String) {
+        val propios = _estado.value.ajustesPropios - clave
+        _estado.update { it.copy(ajustesPropios = propios) }
+        alcance.launch {
+            try { avisosPlataforma?.guardarAjustesPropios(propios) } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+            }
+            recalcularAjustesSeguidos()
+        }
+    }
+
+    fun marcarCarpetaEscrituraPedida() {
+        _estado.update { it.copy(carpetaEscrituraPedida = true) }
+        alcance.launch {
+            try { avisosPlataforma?.marcarCarpetaEscrituraPedida() } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+            }
+        }
+    }
+
+    fun marcarAvisoSyncthingVisto() {
+        _estado.update { it.copy(avisoSyncthingVisto = true) }
+        alcance.launch {
+            try { avisosPlataforma?.marcarAvisoSyncthingVisto() } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+            }
+        }
+    }
+
+    fun abrirEdicionHost(uuid: String?) {
+        if (_estado.value.edicionSucio) {
+            _estado.update { it.copy(cambioEdicionPendiente = uuid ?: "") }
+            return
+        }
+        _estado.update {
+            it.copy(
+                destino = if (it.destino == Destino.FLOTA) Destino.FLOTA else Destino.FLOTA,
+                detalle = org.cuatrodetres.magi.navegacion.DetalleVista.FichaEdicion(uuid),
+                edicionSucio = false,
+            )
+        }
+    }
+
+    fun cambiarSucioEdicion(sucio: Boolean) {
+        if (_estado.value.edicionSucio != sucio) {
+            _estado.update { it.copy(edicionSucio = sucio) }
+        }
+    }
+
+    fun confirmarCambioEdicion() {
+        val pendiente = _estado.value.cambioEdicionPendiente ?: return
+        _estado.update {
+            it.copy(
+                detalle = if (pendiente.isEmpty()) {
+                    null
+                } else {
+                    DetalleVista.FichaEdicion(pendiente)
+                },
+                edicionSucio = false,
+                cambioEdicionPendiente = null,
+            )
+        }
+        refrescarInventario()
+        refrescarF26()
+    }
+
+    fun pedirDescartarEdicion() {
+        if (_estado.value.edicionSucio) {
+            _estado.update { it.copy(cambioEdicionPendiente = "") }
+        } else {
+            volver()
+        }
+    }
+
+    fun cancelarCambioEdicion() {
+        _estado.update { it.copy(cambioEdicionPendiente = null) }
+    }
+
+    fun edicionGuardada() {
+        _estado.update { it.copy(edicionSucio = false, detalle = null) }
+        refrescarInventario()
+        refrescarF26()
+    }
+
+    /** Pide confirmación de borrado con su alcance calculado por el núcleo. */
+    fun pedirBorrar(elementos: List<ElementoBorradoVista>) {
+        if (elementos.isEmpty()) return
+        alcance.launch {
+            val resultado = try {
+                fuente.alcanceBorrado(elementos)
+            } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                ResultadoNucleoVista.Error(e.message.orEmpty())
+            }
+            when (resultado) {
+                is ResultadoNucleoVista.Listo -> _estado.update {
+                    it.copy(
+                        confirmacionBorrado = ConfirmacionBorradoVista(
+                            elementos = elementos,
+                            alcance = resultado.valor,
+                        ),
+                    )
+                }
+                is ResultadoNucleoVista.Error -> avisoNucleo(resultado.mensaje, true)
+            }
+        }
+    }
+
+    fun cancelarBorrado() {
+        _estado.update { it.copy(confirmacionBorrado = null) }
+    }
+
+    fun confirmarBorrado() {
+        val confirmacion = _estado.value.confirmacionBorrado ?: return
+        _estado.update { it.copy(confirmacionBorrado = null) }
+        alcance.launch {
+            val resultado = try {
+                fuente.borrarElementos(confirmacion.elementos)
+            } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                ResultadoNucleoVista.Error(e.message.orEmpty())
+            }
+            when (resultado) {
+                is ResultadoNucleoVista.Listo -> {
+                    val pendiente = resultado.valor
+                    _estado.update { it.copy(borradoPendiente = pendiente) }
+                    refrescarInventario()
+                    // A los 10 s se aplica aunque la app siga abierta.
+                    alcance.launch {
+                        kotlinx.coroutines.delay(pendiente.segundos * 1000L)
+                        if (_estado.value.borradoPendiente?.id == pendiente.id) {
+                            try {
+                                fuente.aplicarBorradosPendientes()
+                            } catch (e: Exception) {
+                                if (e is kotlinx.coroutines.CancellationException) throw e
+                            }
+                            _estado.update { actual ->
+                                if (actual.borradoPendiente?.id == pendiente.id) {
+                                    actual.copy(borradoPendiente = null)
+                                } else actual
+                            }
+                            refrescarInventario()
+                            refrescarF26()
+                        }
+                    }
+                }
+                is ResultadoNucleoVista.Error -> avisoNucleo(resultado.mensaje, true)
+            }
+        }
+    }
+
+    fun deshacerBorrado() {
+        val pendiente = _estado.value.borradoPendiente ?: return
+        _estado.update { it.copy(borradoPendiente = null) }
+        alcance.launch {
+            val resultado = try {
+                fuente.deshacerBorrado(pendiente.id)
+            } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                ResultadoAccion.Error(e.message.orEmpty())
+            }
+            if (resultado is ResultadoAccion.Error) avisoNucleo(resultado.mensaje, true)
+            refrescarInventario()
+            refrescarF26()
+        }
+    }
+
+    fun decidirBorrados(decision: DecisionBorradosVista) {
+        alcance.launch {
+            val resultado = try {
+                fuente.decidirBorrados(decision)
+            } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                ResultadoAccion.Error(e.message.orEmpty())
+            }
+            if (resultado is ResultadoAccion.Error) avisoNucleo(resultado.mensaje, true)
+            refrescarSincronizacion()
+            refrescarInventario()
+            refrescarF26()
+        }
+    }
+
+    fun resolverConflictoF26(id: Long, accion: AccionConflictoVista) {
+        alcance.launch {
+            val resultado = try {
+                fuente.resolverConflicto(id, accion)
+            } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                ResultadoAccion.Error(e.message.orEmpty())
+            }
+            if (resultado is ResultadoAccion.Error) avisoNucleo(resultado.mensaje, true)
+            refrescarConflictos()
+            refrescarF26()
+            refrescarInventario()
+        }
+    }
+
+    /** Vuelta del selector con permiso de escritura (F26). */
+    fun carpetaConEscrituraElegida(uri: String) {
+        alcance.launch {
+            val resultado = try {
+                fuente.carpetaConEscritura(uri)
+            } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                ResultadoAccion.Error(e.message.orEmpty())
+            }
+            when (resultado) {
+                ResultadoAccion.Ok -> {
+                    _estado.update { it.copy(avisoSyncthingVisto = false) }
+                    refrescarSincronizacion()
+                    refrescarInventario()
+                }
+                is ResultadoAccion.Error -> avisoNucleo(resultado.mensaje, true)
+            }
+        }
+    }
+
+    fun renombrarEsteEquipo(nombre: String) {
+        alcance.launch {
+            val resultado = try {
+                fuente.renombrarEsteEquipo(nombre)
+            } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                ResultadoAccion.Error(e.message.orEmpty())
+            }
+            if (resultado is ResultadoAccion.Error) avisoNucleo(resultado.mensaje, true)
+            refrescarSincronizacion()
+            refrescarF26()
+        }
+    }
+
+    fun claveCompartidaEnsenar() {
+        alcance.launch {
+            try {
+                when (val r = fuente.claveParaEnsenar()) {
+                    is ResultadoNucleoVista.Listo -> avisoNucleo(r.valor, false)
+                    is ResultadoNucleoVista.Error -> avisoNucleo(r.mensaje, true)
+                }
+            } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                avisoNucleo(e.message.orEmpty(), true)
+            }
+        }
+    }
+
+    fun abrirConflictos() {
+        _estado.update {
+            it.copy(
+                destino = Destino.MAS,
+                seccionMas = SeccionMas.SINCRONIZACION,
+                detalle = DetalleVista.Conflictos,
+            )
+        }
+        refrescarF26()
+    }
+
+    fun abrirEdicionSnippet(uuid: String?) {
+        if (_estado.value.edicionSucio) {
+            _estado.update { it.copy(cambioEdicionPendiente = uuid ?: "") }
+            return
+        }
+        _estado.update {
+            it.copy(
+                destino = Destino.MAS,
+                seccionMas = SeccionMas.SNIPPETS,
+                detalle = DetalleVista.EdicionSnippet(uuid),
+                edicionSucio = false,
+            )
+        }
+    }
+
+    fun abrirEdicionTunel(hostUuid: String, uuid: String?) {
+        if (_estado.value.edicionSucio) {
+            _estado.update { it.copy(cambioEdicionPendiente = uuid ?: "") }
+            return
+        }
+        _estado.update {
+            it.copy(
+                destino = Destino.TUNELES,
+                detalle = DetalleVista.EdicionTunel(hostUuid, uuid),
+                edicionSucio = false,
+            )
+        }
+    }
+
+    fun probarEInstalar(hostUuid: String, claveId: String? = null) {
+        alcance.launch {
+            val resultado = try {
+                fuente.probarEInstalar(hostUuid, claveId)
+            } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                ResultadoNucleoVista.Error(e.message.orEmpty())
+            }
+            when (resultado) {
+                is ResultadoNucleoVista.Listo -> avisoNucleo(resultado.valor.mensaje, !resultado.valor.instalada)
+                is ResultadoNucleoVista.Error -> avisoNucleo(resultado.mensaje, true)
+            }
+            refrescarInventario()
+            refrescarFicha(hostUuid)
         }
     }
 

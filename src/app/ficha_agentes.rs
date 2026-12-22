@@ -211,6 +211,7 @@ impl Ficha {
             tmux_persistente: false,
             portapapeles_remoto: false,
             sesiones_persistentes: false,
+            clave_movil_id: None,
         }
     }
 

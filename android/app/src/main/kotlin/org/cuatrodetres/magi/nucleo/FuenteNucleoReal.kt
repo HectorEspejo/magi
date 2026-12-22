@@ -75,6 +75,25 @@ import org.cuatrodetres.magi.ui.modelos.HistorialAbiertoVista
 import org.cuatrodetres.magi.ui.modelos.MarcaSudoVista
 import org.cuatrodetres.magi.ui.modelos.SeleccionHistorialVista
 import org.cuatrodetres.magi.ui.modelos.acotarZoom
+import org.cuatrodetres.magi.ui.modelos.AccionConflictoVista
+import org.cuatrodetres.magi.ui.modelos.AjustesEquipoVista
+import org.cuatrodetres.magi.ui.modelos.AlcanceBorradoVista
+import org.cuatrodetres.magi.ui.modelos.BorradoPendienteVista
+import org.cuatrodetres.magi.ui.modelos.BorradorHostVista
+import org.cuatrodetres.magi.ui.modelos.BorradorSnippetVista
+import org.cuatrodetres.magi.ui.modelos.BorradorTunelVista
+import org.cuatrodetres.magi.ui.modelos.ClaveMovilVistaF26
+import org.cuatrodetres.magi.ui.modelos.ComprobacionServicioVista
+import org.cuatrodetres.magi.ui.modelos.ConflictoVista
+import org.cuatrodetres.magi.ui.modelos.DecisionBorradosVista
+import org.cuatrodetres.magi.ui.modelos.DetalleConflictoVista
+import org.cuatrodetres.magi.ui.modelos.ElementoBorradoVista
+import org.cuatrodetres.magi.ui.modelos.ErrorCampoF26
+import org.cuatrodetres.magi.ui.modelos.EtiquetaVista
+import org.cuatrodetres.magi.ui.modelos.ResultadoEtiquetaVista
+import org.cuatrodetres.magi.ui.modelos.ResultadoProbarInstalarVista
+import org.cuatrodetres.magi.ui.modelos.TipoHostVista
+import org.cuatrodetres.magi.ui.modelos.ValidacionF26
 
 /**
  * Datos de la clave del móvil que solo conoce la capa de plataforma (el
@@ -163,6 +182,13 @@ class FuenteNucleoReal(
     private val _marcasSudo = MutableStateFlow<List<MarcaSudoVista>>(emptyList())
     override val marcasSudo: StateFlow<List<MarcaSudoVista>> = _marcasSudo.asStateFlow()
 
+    private val _ajustesPublicados = MutableStateFlow<List<AjustesEquipoVista>>(emptyList())
+    override val ajustesPublicados: StateFlow<List<AjustesEquipoVista>> =
+        _ajustesPublicados.asStateFlow()
+
+    private val _avisosSincronizacion = MutableSharedFlow<String>(extraBufferCapacity = 16)
+    override val avisosSincronizacion: Flow<String> = _avisosSincronizacion.asSharedFlow()
+
     // Varios consumidores (notificaciones en MagiApp y barra/diálogos en la
     // interfaz): es un flujo compartido, no un canal de un solo lector.
     private val _eventosTerminal = MutableSharedFlow<EventoTerminalVista>(
@@ -198,6 +224,8 @@ class FuenteNucleoReal(
                     alRecibirEjecuciones = { _ejecuciones.value = it },
                     alRecibirMarcas = { _marcasSudo.value = it },
                     alRecibirEventoTerminal = { _eventosTerminal.tryEmit(it) },
+                    alRecibirAjustes = { _ajustesPublicados.value = it.map { equipo -> equipo.aVista() } },
+                    alRecibirAvisoSincronizacion = { _avisosSincronizacion.tryEmit(it) },
                 )
                 val instancia = iniciarNucleo(oyente)
                 nucleo = instancia
@@ -837,6 +865,264 @@ class FuenteNucleoReal(
     override suspend fun registroDetalle(id: Long): DetalleRegistroVista? =
         leerONulo { actual -> actual.registroDetalle(id.toULong()).aVista() }
 
+
+    // =======================================================================
+    // Fase 26 · móvil escritor, edición, conflictos, claves y ajustes
+    // =======================================================================
+
+    override suspend fun carpetaConEscritura(uri: String): ResultadoAccion =
+        accion { it.carpetaConEscritura(uri) }
+
+    override suspend fun validarHost(
+        uuid: String?,
+        borrador: BorradorHostVista,
+    ): List<ErrorCampoF26> {
+        val actual = nucleo ?: return emptyList()
+        return try {
+            withContext(Dispatchers.IO) {
+                if (uuid == null) {
+                    actual.validarHost(borrador.aNucleo()).map { it.aVista() }
+                } else {
+                    actual.validarHostEdicion(uuid, borrador.aNucleo()).map { it.aVista() }
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            listOf(ErrorCampoF26("general", mensajeDeError(e)))
+        }
+    }
+
+    override suspend fun crearHost(borrador: BorradorHostVista): ResultadoNucleoVista<String> =
+        consulta { it.crearHost(borrador.aNucleo()) }
+
+    override suspend fun editarHost(uuid: String, borrador: BorradorHostVista): ResultadoAccion =
+        accion { it.editarHost(uuid, borrador.aNucleo()) }
+
+    override suspend fun borradorHost(uuid: String): ResultadoNucleoVista<BorradorHostVista> =
+        consulta { it.borradorHost(uuid).aVista() }
+
+    override fun borradorHostNuevo(tipo: TipoHostVista): BorradorHostVista =
+        try {
+            nucleo?.borradorHostNuevo(tipo.aNucleo())?.aVista()
+        } catch (_: Throwable) {
+            null
+        } ?: BorradorHostVista(tipo = tipo, puerto = when (tipo) {
+            TipoHostVista.SSH -> 22
+            TipoHostVista.RDP -> 3389
+            TipoHostVista.VNC -> 5900
+            TipoHostVista.VOXL -> 6901
+        })
+
+    override suspend fun alcanceBorrado(
+        elementos: List<ElementoBorradoVista>,
+    ): ResultadoNucleoVista<AlcanceBorradoVista> =
+        consulta { it.alcanceBorrado(elementos.map { e -> e.aNucleo() }).aVista() }
+
+    override suspend fun borrarElementos(
+        elementos: List<ElementoBorradoVista>,
+    ): ResultadoNucleoVista<BorradoPendienteVista> =
+        consulta { it.borrar(elementos.map { e -> e.aNucleo() }).aVista() }
+
+    override suspend fun deshacerBorrado(id: Long): ResultadoAccion =
+        accion { it.deshacerBorrado(id.toULong()) }
+
+    override suspend fun aplicarBorradosPendientes(): ResultadoAccion {
+        val actual = nucleo ?: return ResultadoAccion.Error(SIN_NUCLEO)
+        return try {
+            withContext(Dispatchers.IO) { actual.aplicarBorradosPendientes() }
+            ResultadoAccion.Ok
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            ResultadoAccion.Error(mensajeDeError(e))
+        }
+    }
+
+    override suspend fun aplicarBorradosSegundoPlano(): ResultadoAccion {
+        val actual = nucleo ?: return ResultadoAccion.Error(SIN_NUCLEO)
+        return try {
+            withContext(Dispatchers.IO) { actual.aplicarBorradosPendientesSegundoPlano() }
+            ResultadoAccion.Ok
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            ResultadoAccion.Error(mensajeDeError(e))
+        }
+    }
+
+    override suspend fun moverAGrupo(hosts: List<String>, grupoUuid: String?): ResultadoAccion =
+        accion { it.moverAGrupo(hosts, grupoUuid) }
+
+    override suspend fun etiquetarHosts(
+        hosts: List<String>,
+        poner: List<String>,
+        quitar: List<String>,
+    ): ResultadoAccion = accion { it.etiquetar(hosts, poner, quitar) }
+
+    override suspend fun crearGrupo(nombre: String): ResultadoNucleoVista<String> =
+        consulta { it.crearGrupo(nombre) }
+
+    override suspend fun renombrarGrupo(uuid: String, nombre: String): ResultadoAccion =
+        accion { it.renombrarGrupo(uuid, nombre) }
+
+    override suspend fun ordenarGrupos(orden: List<String>): ResultadoAccion =
+        accion { it.ordenarGrupos(orden) }
+
+    override suspend fun etiquetas(): List<EtiquetaVista> =
+        leer(emptyList()) { actual -> actual.etiquetas().map { it.aVista() } }
+
+    override suspend fun renombrarEtiqueta(
+        vieja: String,
+        nueva: String,
+    ): ResultadoNucleoVista<ResultadoEtiquetaVista> =
+        consulta { it.renombrarEtiqueta(vieja, nueva).aVista() }
+
+    override suspend fun quitarEtiqueta(nombre: String): ResultadoNucleoVista<ResultadoEtiquetaVista> =
+        consulta { it.quitarEtiqueta(nombre).aVista() }
+
+    override suspend fun validarSnippet(
+        uuid: String?,
+        borrador: BorradorSnippetVista,
+    ): List<ErrorCampoF26> {
+        val actual = nucleo ?: return emptyList()
+        return try {
+            withContext(Dispatchers.IO) {
+                if (uuid == null) {
+                    actual.validarSnippet(borrador.aNucleo()).map { it.aVista() }
+                } else {
+                    actual.validarSnippetEdicion(uuid, borrador.aNucleo()).map { it.aVista() }
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            listOf(ErrorCampoF26("general", mensajeDeError(e)))
+        }
+    }
+
+    override suspend fun crearSnippet(borrador: BorradorSnippetVista): ResultadoNucleoVista<String> =
+        consulta { it.crearSnippet(borrador.aNucleo()) }
+
+    override suspend fun editarSnippet(
+        uuid: String,
+        borrador: BorradorSnippetVista,
+    ): ResultadoAccion = accion { it.editarSnippet(uuid, borrador.aNucleo()) }
+
+    override suspend fun borradorSnippet(uuid: String): ResultadoNucleoVista<BorradorSnippetVista> =
+        consulta { it.borradorSnippet(uuid).aVista() }
+
+    override suspend fun validarTunel(
+        uuid: String?,
+        borrador: BorradorTunelVista,
+    ): ValidacionF26 {
+        val actual = nucleo ?: return ValidacionF26(
+            errores = listOf(ErrorCampoF26("general", SIN_NUCLEO)),
+        )
+        return try {
+            withContext(Dispatchers.IO) {
+                if (uuid == null) {
+                    actual.validarTunel(borrador.aNucleo()).aVista()
+                } else {
+                    actual.validarTunelEdicion(uuid, borrador.aNucleo()).aVista()
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            ValidacionF26(errores = listOf(ErrorCampoF26("general", mensajeDeError(e))))
+        }
+    }
+
+    override suspend fun crearTunel(borrador: BorradorTunelVista): ResultadoNucleoVista<String> =
+        consulta { it.crearTunel(borrador.aNucleo()) }
+
+    override suspend fun editarTunel(
+        uuid: String,
+        borrador: BorradorTunelVista,
+    ): ResultadoNucleoVista<List<String>> =
+        consulta { it.editarTunel(uuid, borrador.aNucleo()) }
+
+    override suspend fun guardarComprobacion(
+        hostUuid: String,
+        objetivoTipo: String,
+        objetivo: String,
+        comando: String,
+    ): ResultadoAccion = accion { it.guardarComprobacion(hostUuid, objetivoTipo, objetivo, comando) }
+
+    override suspend fun borrarComprobacion(
+        hostUuid: String,
+        objetivoTipo: String,
+        objetivo: String,
+    ): ResultadoAccion = accion { it.borrarComprobacion(hostUuid, objetivoTipo, objetivo) }
+
+    override suspend fun comprobacionesDeHost(hostUuid: String): List<ComprobacionServicioVista> =
+        leer(emptyList()) { actual -> actual.comprobacionesDeHost(hostUuid).map { it.aVista() } }
+
+    override suspend fun identidades(): List<org.cuatrodetres.magi.ui.modelos.IdentidadOpcionVista> =
+        leer(emptyList()) { actual -> actual.identidadesDisponibles().map { it.aVista() } }
+
+    override suspend fun conflictos(): List<ConflictoVista> =
+        leer(emptyList()) { actual -> actual.conflictos().map { it.aVista() } }
+
+    override suspend fun detalleConflicto(id: Long): ResultadoNucleoVista<DetalleConflictoVista> =
+        consulta { it.detalleConflicto(id.toULong()).aVista() }
+
+    override suspend fun resolverConflicto(
+        id: Long,
+        accion: AccionConflictoVista,
+    ): ResultadoAccion = accion { it.resolverConflicto(id.toULong(), accion.aNucleo()) }
+
+    override suspend fun decidirBorrados(decision: DecisionBorradosVista): ResultadoAccion =
+        accion { it.decidirBorrados(decision.aNucleo()) }
+
+    override suspend fun claveParaEnsenar(): ResultadoNucleoVista<String> =
+        consulta { it.claveParaEnsenar() }
+
+    override suspend fun renombrarEsteEquipo(nombre: String): ResultadoAccion =
+        accion { it.renombrarEsteEquipo(nombre) }
+
+    override suspend fun clavesMovil(): List<ClaveMovilVistaF26> =
+        leer(emptyList()) { actual -> actual.clavesMovil().map { it.aVista() } }
+
+    override suspend fun crearClave(nombre: String): ResultadoNucleoVista<ClaveMovilVistaF26> =
+        consulta { it.crearClave(nombre).aVista() }
+
+    override suspend fun importarClave(
+        contenido: ByteArray,
+        frase: String?,
+    ): ResultadoNucleoVista<ClaveMovilVistaF26> =
+        consulta { it.importarClave(contenido, frase).aVista() }
+
+    override suspend fun renombrarClave(
+        id: Long,
+        nombre: String,
+    ): ResultadoNucleoVista<ClaveMovilVistaF26> =
+        consulta { it.renombrarClave(id.toULong(), nombre).aVista() }
+
+    override suspend fun clavePorDefecto(id: Long): ResultadoAccion =
+        accion { it.clavePorDefecto(id.toULong()) }
+
+    override suspend fun borrarClave(id: Long): ResultadoAccion =
+        accion { it.borrarClave(id.toULong()) }
+
+    override suspend fun publicaDeClave(id: Long): ResultadoNucleoVista<String> =
+        consulta { it.publicaDeClave(id.toULong()).lineaOpenssh }
+
+    override suspend fun claveDeHost(hostUuid: String, claveId: String?): ResultadoAccion =
+        accion { it.claveDeHost(hostUuid, claveId) }
+
+    override suspend fun probarEInstalar(
+        hostUuid: String,
+        claveId: String?,
+    ): ResultadoNucleoVista<ResultadoProbarInstalarVista> =
+        consulta { it.probarEInstalar(hostUuid, claveId).aVista() }
+
+    override suspend fun equiposParaSeguir(): List<AjustesEquipoVista> =
+        leer(emptyList()) { actual -> actual.equiposParaSeguir().map { it.aVista() } }
+
+    override suspend fun ajustesDelEquipo(equipoUuid: String): AjustesEquipoVista? =
+        leerONulo { actual -> actual.ajustesPublicados(equipoUuid)?.aVista() }
 
     /**
      * Cierra el núcleo y suelta la referencia (B7 de la revisión): la fachada

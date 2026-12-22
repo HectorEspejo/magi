@@ -147,6 +147,14 @@ class PruebaFuenteNucleoReal {
             equipos = emptyList(),
             conflictosHuella = 0U,
             error = null,
+            permisoEscritura = false,
+            enPausa = false,
+            esteEquipo = null,
+            esteEquipoUuid = null,
+            conflictosPendientes = 0U,
+            hostsBorradosPendientes = emptyList(),
+            copiaBorrados = null,
+            quitadoPor = null,
         )
 
         override suspend fun sincronizarAhora() = Unit
@@ -313,6 +321,59 @@ class PruebaFuenteNucleoReal {
         override fun reanudarReconexiones() = Unit
 
         override suspend fun abrirTunelTemporal(sesion: ULong, puerto: UInt): UInt = noUsado()
+
+        // Fase 26: inventario editable, conflictos, claves y ajustes.
+        override fun ajustesPublicados(equipo: String): AjustesEquipoMovil? = null
+        override fun alcanceBorrado(elementos: List<ElementoBorradoMovil>): AlcanceBorradoMovil = noUsado()
+        override fun aplicarBorradosPendientes(): UInt = 0U
+        override fun aplicarBorradosPendientesSegundoPlano(): UInt = 0U
+        override fun borradorHost(uuid: String): BorradorHostMovil = noUsado()
+        override fun borradorHostNuevo(tipo: TipoHostMovil): BorradorHostMovil = noUsado()
+        override fun borradorSnippet(uuid: String): BorradorSnippetMovil = noUsado()
+        override fun borrar(elementos: List<ElementoBorradoMovil>): BorradoPendienteMovil = noUsado()
+        override fun borrarClave(id: ULong) = Unit
+        override fun borrarComprobacion(host: String, objetivoTipo: String, objetivo: String) = Unit
+        override suspend fun carpetaConEscritura(uri: String) = Unit
+        override fun claveDeHost(host: String, clave: String?) = Unit
+        override fun claveParaEnsenar(): String = ""
+        override fun clavePorDefecto(id: ULong) = Unit
+        override fun clavesMovil(): List<ClaveMovilMovil> = emptyList()
+        override fun comprobacionesDeHost(host: String): List<ComprobacionServicioMovil> = emptyList()
+        override fun identidadesDisponibles(): List<IdentidadOpcionMovil> = emptyList()
+        override fun conflictos(): List<ConflictoMovil> = emptyList()
+        override fun crearClave(nombre: String): ClaveMovilMovil = noUsado()
+        override fun crearGrupo(nombre: String): String = ""
+        override fun crearHost(borrador: BorradorHostMovil): String = ""
+        override fun crearSnippet(borrador: BorradorSnippetMovil): String = ""
+        override fun crearTunel(borrador: BorradorTunelMovil): String = ""
+        override suspend fun decidirBorrados(decision: DecisionBorradosMovil) = Unit
+        override fun deshacerBorrado(id: ULong) = Unit
+        override fun detalleConflicto(id: ULong): DetalleConflictoMovil = noUsado()
+        override fun editarHost(uuid: String, borrador: BorradorHostMovil) = Unit
+        override fun editarSnippet(uuid: String, borrador: BorradorSnippetMovil) = Unit
+        override fun editarTunel(uuid: String, borrador: BorradorTunelMovil): List<String> = emptyList()
+        override fun equiposParaSeguir(): List<AjustesEquipoMovil> = emptyList()
+        override fun etiquetar(hosts: List<String>, poner: List<String>, quitar: List<String>) = Unit
+        override fun etiquetas(): List<EtiquetaMovil> = emptyList()
+        override fun guardarComprobacion(host: String, objetivoTipo: String, objetivo: String, comando: String) = Unit
+        override fun importarClave(contenido: ByteArray, frase: String?): ClaveMovilMovil = noUsado()
+        override fun moverAGrupo(hosts: List<String>, grupo: String?) = Unit
+        override fun ordenarGrupos(orden: List<String>) = Unit
+        override suspend fun probarEInstalar(host: String, clave: String?): ResultadoProbarInstalar = noUsado()
+        override fun publicaDeClave(id: ULong): ClavePublicaMovil = noUsado()
+        override fun quitarEtiqueta(nombre: String): ResultadoEtiquetaMovil = noUsado()
+        override fun renombrarClave(id: ULong, nombre: String): ClaveMovilMovil = noUsado()
+        override fun renombrarEsteEquipo(nombre: String) = Unit
+        override fun renombrarEtiqueta(vieja: String, nueva: String): ResultadoEtiquetaMovil = noUsado()
+        override fun renombrarGrupo(uuid: String, nombre: String) = Unit
+        override suspend fun resolverConflicto(id: ULong, accion: AccionConflictoMovil) = Unit
+        override fun validarHost(borrador: BorradorHostMovil): List<ErrorCampoMovilF26> = emptyList()
+        override fun validarHostEdicion(uuid: String, borrador: BorradorHostMovil): List<ErrorCampoMovilF26> = emptyList()
+        override fun validarSnippet(borrador: BorradorSnippetMovil): List<ErrorCampoMovilF26> = emptyList()
+        override fun validarSnippetEdicion(uuid: String, borrador: BorradorSnippetMovil): List<ErrorCampoMovilF26> = emptyList()
+        override fun validarTunel(borrador: BorradorTunelMovil): ValidacionMovil = ValidacionMovil(emptyList(), emptyList())
+        override fun validarTunelEdicion(uuid: String, borrador: BorradorTunelMovil): ValidacionMovil = ValidacionMovil(emptyList(), emptyList())
+
 
         private fun <T> noUsado(): T = throw ErrorNucleo.General("no usado en las pruebas")
     }
@@ -481,6 +542,14 @@ class PruebaFuenteNucleoReal {
                 equipos = emptyList(),
                 conflictosHuella = 0U,
                 error = null,
+                permisoEscritura = false,
+                enPausa = false,
+                esteEquipo = null,
+                esteEquipoUuid = null,
+                conflictosPendientes = 0U,
+                hostsBorradosPendientes = emptyList(),
+                copiaBorrados = null,
+                quitadoPor = null,
             ),
         )
         assertEquals(

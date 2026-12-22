@@ -166,6 +166,9 @@ pub struct Host {
     /// Toda pestaña nueva del host es una sesión persistente con nombre
     /// automático y ficha (Fase 16). Viaja y sube la versión del host.
     pub sesiones_persistentes: bool,
+    /// Clave del móvil con la que entra en este host (Fase 26). Propia del
+    /// móvil: no viaja ni sube la versión; NULL = la de por defecto.
+    pub clave_movil_id: Option<i64>,
 }
 
 /// Datos editables de un host (ficha), sin id ni marcas de tiempo.
@@ -1068,6 +1071,7 @@ pub fn host_de_prueba() -> Host {
         tmux_persistente: false,
         portapapeles_remoto: false,
         sesiones_persistentes: false,
+        clave_movil_id: None,
     }
 }
 

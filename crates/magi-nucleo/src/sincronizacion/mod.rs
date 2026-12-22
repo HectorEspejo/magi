@@ -17,6 +17,7 @@ pub mod formato;
 pub mod fusion;
 pub mod huellas;
 pub mod lector;
+pub mod movil;
 pub mod reloj;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -62,6 +63,9 @@ pub struct OpcionesPasada<'a> {
     pub copia_previa: Option<GanchoCopia<'a>>,
     /// Marcas de sudo del propio equipo que van en su fichero (Fase 25).
     pub marcas_sudo: &'a [formato::MarcaSudoDocumento],
+    /// Ajustes de deliberación que publica este equipo (Fase 26). Solo el
+    /// escritorio los rellena; el móvil los deja a `None`.
+    pub ajustes_deliberacion: Option<&'a formato::AjustesDeliberacionDocumento>,
 }
 
 impl<'a> OpcionesPasada<'a> {
@@ -75,6 +79,7 @@ impl<'a> OpcionesPasada<'a> {
             al_aplicar: None,
             copia_previa: None,
             marcas_sudo: &[],
+            ajustes_deliberacion: None,
         }
     }
 }
@@ -372,6 +377,11 @@ pub(crate) fn interpretar_fichero(
             Ok(documento) => documento,
             Err(error) => return Err(FalloLectura::danado(error)),
         };
+        if let Some(ajustes) = &documento.ajustes_deliberacion {
+            if let Err(motivo) = ajustes.validar() {
+                return Err(FalloLectura::danado(motivo));
+            }
+        }
         if documento.equipo.uuid != uuid_esperado {
             return Err(FalloLectura::EquipoInvalido(format!(
                 "el fichero dice ser del equipo {} y se llama {}",
@@ -399,6 +409,19 @@ pub fn documento_propio_con_marcas(
     rutas: &Rutas,
     app: &str,
     marcas_sudo: &[formato::MarcaSudoDocumento],
+) -> Result<Documento> {
+    documento_propio_con_publicaciones(conexion, rutas, app, marcas_sudo, None)
+}
+
+/// Como [`documento_propio_con_marcas`], añadiendo los ajustes de deliberación
+/// que publica un escritorio (Fase 26). Si hay ajustes, el fichero sale con
+/// `formato` 6.
+pub fn documento_propio_con_publicaciones(
+    conexion: &Connection,
+    rutas: &Rutas,
+    app: &str,
+    marcas_sudo: &[formato::MarcaSudoDocumento],
+    ajustes_deliberacion: Option<&formato::AjustesDeliberacionDocumento>,
 ) -> Result<Documento> {
     let este = equipos_bd::este(conexion)?;
     let candidatos = elementos::estado_local(conexion, &rutas.hogar)?;
@@ -439,8 +462,13 @@ pub fn documento_propio_con_marcas(
     equipos_quitados.sort_by(|a, b| a.uuid.cmp(&b.uuid));
     // El formato se decide con el inventario de este equipo, no con una
     // constante (D220): solo sube a 2 cuando hay algún escritorio.
+    let ajustes_deliberacion = ajustes_deliberacion.cloned();
     Ok(Documento {
-        formato: elementos::formato_a_escribir_con_marcas(conexion, !marcas_sudo.is_empty())?,
+        formato: elementos::formato_a_escribir_con_marcas_y_ajustes(
+            conexion,
+            !marcas_sudo.is_empty(),
+            ajustes_deliberacion.is_some(),
+        )?,
         app: app.to_string(),
         equipo: EquipoDocumento {
             uuid: este.uuid,
@@ -454,6 +482,7 @@ pub fn documento_propio_con_marcas(
         huellas,
         equipos_quitados,
         marca_sudo: marcas_sudo.to_vec(),
+        ajustes_deliberacion,
     })
 }
 
@@ -469,6 +498,7 @@ pub fn hash_canonico(documento: &Documento) -> Result<String> {
         huellas: &'a [formato::HuellaDocumento],
         equipos_quitados: &'a [formato::EquipoQuitadoDocumento],
         marca_sudo: &'a [formato::MarcaSudoDocumento],
+        ajustes_deliberacion: &'a Option<formato::AjustesDeliberacionDocumento>,
     }
     let canonico = Canonico {
         formato: documento.formato,
@@ -478,6 +508,7 @@ pub fn hash_canonico(documento: &Documento) -> Result<String> {
         huellas: &documento.huellas,
         equipos_quitados: &documento.equipos_quitados,
         marca_sudo: &documento.marca_sudo,
+        ajustes_deliberacion: &documento.ajustes_deliberacion,
     };
     let json = serde_json::to_string(&canonico)?;
     Ok(cifrado::sha256_hex(json.as_bytes()))
@@ -542,7 +573,10 @@ pub(crate) fn plan_cambia(plan: &fusion::PlanFusion, local: &[fusion::Candidato]
 }
 
 /// Nombres de los hosts locales que desaparecen con este plan.
-fn hosts_a_borrar(plan: &fusion::PlanFusion, local: &[fusion::Candidato]) -> (Vec<String>, usize) {
+pub(crate) fn hosts_a_borrar(
+    plan: &fusion::PlanFusion,
+    local: &[fusion::Candidato],
+) -> (Vec<String>, usize) {
     let vivos_plan: BTreeSet<&str> = plan
         .vivos
         .iter()
@@ -699,6 +733,34 @@ pub(crate) fn aplicar_marcas_leidas(conexion: &Connection, leidos: &[FicheroLeid
     }
     transaccion.commit()?;
     Ok(())
+}
+
+/// Rehace `EQUIPOS.ajustes_json` con los ajustes publicados en los ficheros
+/// leídos en esta pasada. Un fichero que no se pudo leer (dañado, sin clave,
+/// formato nuevo) no está en `leidos` y deja los últimos ajustes buenos de ese
+/// equipo. Devuelve si cambió alguno (para avisar a la app).
+pub(crate) fn aplicar_ajustes_leidos(
+    conexion: &Connection,
+    leidos: &[FicheroLeido],
+) -> Result<bool> {
+    let mut cambio = false;
+    for leido in leidos {
+        let Some(equipo) = equipos_bd::por_uuid(conexion, &leido.uuid)? else {
+            continue;
+        };
+        let nuevo =
+            match &leido.documento.ajustes_deliberacion {
+                Some(ajustes) => Some(serde_json::to_string(ajustes).map_err(|error| {
+                    anyhow::anyhow!("serializando ajustes_deliberacion: {error}")
+                })?),
+                None => None,
+            };
+        if equipo.ajustes_json.as_deref() != nuevo.as_deref() {
+            equipos_bd::fijar_ajustes_json(conexion, equipo.id, nuevo.as_deref())?;
+            cambio = true;
+        }
+    }
+    Ok(cambio)
 }
 
 #[allow(clippy::too_many_arguments)] // el cuerpo de las pasadas; ver `pasada_con_ajuste`
@@ -1062,6 +1124,12 @@ fn pasada_interna(
         }
     }
 
+    // Ajustes de deliberación publicados (Fase 26): se rehacen con cada
+    // fichero leído; uno ilegible no está en `leidos` y deja los últimos buenos.
+    if !leidos.is_empty() {
+        aplicar_ajustes_leidos(conexion, &leidos)?;
+    }
+
     // Marcas de sudo (Fase 25): si no hubo cambios de inventario, se rehacen
     // igualmente en su transacción. Si los hubo, ya fueron dentro de `aplicar`.
     if !cambia && !leidos.is_empty() {
@@ -1138,7 +1206,13 @@ fn pasada_interna(
     }
 
     // 9. Exportar el fichero propio si su contenido cambió (o no existe).
-    let documento = documento_propio_con_marcas(conexion, rutas, app, opciones.marcas_sudo)?;
+    let documento = documento_propio_con_publicaciones(
+        conexion,
+        rutas,
+        app,
+        opciones.marcas_sudo,
+        opciones.ajustes_deliberacion,
+    )?;
     let hash = hash_canonico(&documento)?;
     let ruta_propia = carpeta.join(carpeta::nombre_fichero(&este.uuid));
     let hash_anterior = equipos_bd::este(conexion)?.hash_ultimo_fichero;

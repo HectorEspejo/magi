@@ -93,6 +93,10 @@ fun textoFaseSincronizacion(fase: FaseSincronizacionVista): String = when (fase)
     FaseSincronizacionVista.SINCRONIZANDO -> stringResource(R.string.sync_fase_sincronizando)
     FaseSincronizacionVista.ESPERANDO_CLAVE -> stringResource(R.string.sync_fase_esperando_clave)
     FaseSincronizacionVista.ERROR_CARPETA -> stringResource(R.string.sync_fase_error_carpeta)
+    FaseSincronizacionVista.ACTIVA_SIN_ESCRITURA ->
+        stringResource(R.string.sync_fase_activa_sin_escritura)
+    FaseSincronizacionVista.EN_PAUSA -> stringResource(R.string.sync_fase_en_pausa)
+    FaseSincronizacionVista.QUITADO -> stringResource(R.string.sync_fase_quitado)
 }
 
 /** Indicador ⇅ de la cabecera de Hosts: glifo, texto y color (siempre texto). */
@@ -113,6 +117,12 @@ fun indicadorSincronizacion(estado: EstadoSincronizacionVista): IndicadorSincron
             Triple("⇅", stringResource(R.string.sync_indicador_clave_nueva), Paleta.AMBAR)
         FaseSincronizacionVista.ERROR_CARPETA ->
             Triple("⇅", stringResource(R.string.sync_indicador_error), Paleta.ROJO)
+        FaseSincronizacionVista.ACTIVA_SIN_ESCRITURA ->
+            Triple("⇅", stringResource(R.string.sync_indicador_sin_escritura), Paleta.AMBAR)
+        FaseSincronizacionVista.EN_PAUSA ->
+            Triple("⇅", stringResource(R.string.sync_indicador_en_pausa), Paleta.AMBAR)
+        FaseSincronizacionVista.QUITADO ->
+            Triple("⇅", stringResource(R.string.sync_indicador_quitado), Paleta.ROJO)
         FaseSincronizacionVista.SIN_CONFIGURAR,
         FaseSincronizacionVista.SIN_CLAVE,
         -> Triple("⇅", stringResource(R.string.sync_indicador_sin_configurar), Paleta.GRIS)

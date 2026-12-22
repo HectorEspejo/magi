@@ -48,6 +48,7 @@ import org.cuatrodetres.magi.ui.modelos.ResultadoInstalacionVista
 import org.cuatrodetres.magi.ui.modelos.RespuestaDialogoVista
 import org.cuatrodetres.magi.ui.modelos.SesionVista
 import org.cuatrodetres.magi.ui.modelos.TeclaVista
+import org.cuatrodetres.magi.ui.modelos.TipoHostVista
 import org.cuatrodetres.magi.ui.modelos.TunelVista
 import org.cuatrodetres.magi.ui.modelos.VersionVista
 import org.cuatrodetres.magi.ui.modelos.BusquedaHistorialVista
@@ -58,6 +59,24 @@ import org.cuatrodetres.magi.ui.modelos.EventoTerminalVista
 import org.cuatrodetres.magi.ui.modelos.HistorialAbiertoVista
 import org.cuatrodetres.magi.ui.modelos.MarcaSudoVista
 import org.cuatrodetres.magi.ui.modelos.SeleccionHistorialVista
+import org.cuatrodetres.magi.ui.modelos.ErrorCampoF26
+import org.cuatrodetres.magi.ui.modelos.BorradorHostVista
+import org.cuatrodetres.magi.ui.modelos.BorradorSnippetVista
+import org.cuatrodetres.magi.ui.modelos.BorradorTunelVista
+import org.cuatrodetres.magi.ui.modelos.ComprobacionServicioVista
+import org.cuatrodetres.magi.ui.modelos.EtiquetaVista
+import org.cuatrodetres.magi.ui.modelos.ResultadoEtiquetaVista
+import org.cuatrodetres.magi.ui.modelos.AlcanceBorradoVista
+import org.cuatrodetres.magi.ui.modelos.BorradoPendienteVista
+import org.cuatrodetres.magi.ui.modelos.ElementoBorradoVista
+import org.cuatrodetres.magi.ui.modelos.ValidacionF26
+import org.cuatrodetres.magi.ui.modelos.ConflictoVista
+import org.cuatrodetres.magi.ui.modelos.DetalleConflictoVista
+import org.cuatrodetres.magi.ui.modelos.DecisionBorradosVista
+import org.cuatrodetres.magi.ui.modelos.AccionConflictoVista
+import org.cuatrodetres.magi.ui.modelos.ClaveMovilVistaF26
+import org.cuatrodetres.magi.ui.modelos.AjustesEquipoVista
+import org.cuatrodetres.magi.ui.modelos.ResultadoProbarInstalarVista
 
 /**
  * Puerta de la interfaz al núcleo (informe §5.1).
@@ -506,6 +525,163 @@ interface FuenteNucleo {
 
     /** Detalle de una entrada del registro, con la deliberación si la hay. */
     suspend fun registroDetalle(id: Long): DetalleRegistroVista?
+
+    // =======================================================================
+    // Fase 26 · móvil escritor, edición, conflictos, claves y ajustes
+    // =======================================================================
+
+    /** Ajustes publicados por los equipos, cuando cambian. */
+    val ajustesPublicados: StateFlow<List<AjustesEquipoVista>>
+        get() = kotlinx.coroutines.flow.MutableStateFlow(emptyList())
+
+    /** Avisos de sincronización que la app debe enseñar. */
+    val avisosSincronizacion: Flow<String>
+        get() = kotlinx.coroutines.flow.emptyFlow()
+
+    /** Elige la carpeta con permiso de escritura y comprueba que es la misma sincronización. */
+    suspend fun carpetaConEscritura(uri: String): ResultadoAccion =
+        ResultadoAccion.Error("El núcleo de MAGI aún no está iniciado.")
+
+    suspend fun validarHost(uuid: String?, borrador: BorradorHostVista): List<ErrorCampoF26> =
+        emptyList()
+
+    suspend fun crearHost(borrador: BorradorHostVista): ResultadoNucleoVista<String> =
+        ResultadoNucleoVista.Error("El núcleo de MAGI aún no está iniciado.")
+
+    suspend fun editarHost(uuid: String, borrador: BorradorHostVista): ResultadoAccion =
+        ResultadoAccion.Error("El núcleo de MAGI aún no está iniciado.")
+
+    suspend fun borradorHost(uuid: String): ResultadoNucleoVista<BorradorHostVista> =
+        ResultadoNucleoVista.Error("El núcleo de MAGI aún no está iniciado.")
+
+    fun borradorHostNuevo(tipo: TipoHostVista): BorradorHostVista =
+        BorradorHostVista(tipo = tipo)
+
+    suspend fun alcanceBorrado(elementos: List<ElementoBorradoVista>): ResultadoNucleoVista<AlcanceBorradoVista> =
+        ResultadoNucleoVista.Error("El núcleo de MAGI aún no está iniciado.")
+
+    suspend fun borrarElementos(elementos: List<ElementoBorradoVista>): ResultadoNucleoVista<BorradoPendienteVista> =
+        ResultadoNucleoVista.Error("El núcleo de MAGI aún no está iniciado.")
+
+    suspend fun deshacerBorrado(id: Long): ResultadoAccion =
+        ResultadoAccion.Error("El núcleo de MAGI aún no está iniciado.")
+
+    suspend fun aplicarBorradosPendientes(): ResultadoAccion =
+        ResultadoAccion.Error("El núcleo de MAGI aún no está iniciado.")
+
+    suspend fun aplicarBorradosSegundoPlano(): ResultadoAccion =
+        ResultadoAccion.Error("El núcleo de MAGI aún no está iniciado.")
+
+    suspend fun moverAGrupo(hosts: List<String>, grupoUuid: String?): ResultadoAccion =
+        ResultadoAccion.Error("El núcleo de MAGI aún no está iniciado.")
+
+    suspend fun etiquetarHosts(
+        hosts: List<String>,
+        poner: List<String>,
+        quitar: List<String>,
+    ): ResultadoAccion = ResultadoAccion.Error("El núcleo de MAGI aún no está iniciado.")
+
+    suspend fun crearGrupo(nombre: String): ResultadoNucleoVista<String> =
+        ResultadoNucleoVista.Error("El núcleo de MAGI aún no está iniciado.")
+
+    suspend fun renombrarGrupo(uuid: String, nombre: String): ResultadoAccion =
+        ResultadoAccion.Error("El núcleo de MAGI aún no está iniciado.")
+
+    suspend fun ordenarGrupos(orden: List<String>): ResultadoAccion =
+        ResultadoAccion.Error("El núcleo de MAGI aún no está iniciado.")
+
+    suspend fun etiquetas(): List<EtiquetaVista> = emptyList()
+
+    suspend fun renombrarEtiqueta(vieja: String, nueva: String): ResultadoNucleoVista<ResultadoEtiquetaVista> =
+        ResultadoNucleoVista.Error("El núcleo de MAGI aún no está iniciado.")
+
+    suspend fun quitarEtiqueta(nombre: String): ResultadoNucleoVista<ResultadoEtiquetaVista> =
+        ResultadoNucleoVista.Error("El núcleo de MAGI aún no está iniciado.")
+
+    suspend fun validarSnippet(uuid: String?, borrador: BorradorSnippetVista): List<ErrorCampoF26> =
+        emptyList()
+
+    suspend fun crearSnippet(borrador: BorradorSnippetVista): ResultadoNucleoVista<String> =
+        ResultadoNucleoVista.Error("El núcleo de MAGI aún no está iniciado.")
+
+    suspend fun editarSnippet(uuid: String, borrador: BorradorSnippetVista): ResultadoAccion =
+        ResultadoAccion.Error("El núcleo de MAGI aún no está iniciado.")
+
+    suspend fun borradorSnippet(uuid: String): ResultadoNucleoVista<BorradorSnippetVista> =
+        ResultadoNucleoVista.Error("El núcleo de MAGI aún no está iniciado.")
+
+    suspend fun validarTunel(uuid: String?, borrador: BorradorTunelVista): ValidacionF26 =
+        ValidacionF26(errores = listOf(ErrorCampoF26("general", "El núcleo de MAGI aún no está iniciado.")))
+
+    suspend fun crearTunel(borrador: BorradorTunelVista): ResultadoNucleoVista<String> =
+        ResultadoNucleoVista.Error("El núcleo de MAGI aún no está iniciado.")
+
+    suspend fun editarTunel(uuid: String, borrador: BorradorTunelVista): ResultadoNucleoVista<List<String>> =
+        ResultadoNucleoVista.Error("El núcleo de MAGI aún no está iniciado.")
+
+    suspend fun guardarComprobacion(
+        hostUuid: String,
+        objetivoTipo: String,
+        objetivo: String,
+        comando: String,
+    ): ResultadoAccion = ResultadoAccion.Error("El núcleo de MAGI aún no está iniciado.")
+
+    suspend fun borrarComprobacion(
+        hostUuid: String,
+        objetivoTipo: String,
+        objetivo: String,
+    ): ResultadoAccion = ResultadoAccion.Error("El núcleo de MAGI aún no está iniciado.")
+
+    suspend fun comprobacionesDeHost(hostUuid: String): List<ComprobacionServicioVista> = emptyList()
+
+    suspend fun identidades(): List<org.cuatrodetres.magi.ui.modelos.IdentidadOpcionVista> = emptyList()
+
+    suspend fun conflictos(): List<ConflictoVista> = emptyList()
+
+    suspend fun detalleConflicto(id: Long): ResultadoNucleoVista<DetalleConflictoVista> =
+        ResultadoNucleoVista.Error("El núcleo de MAGI aún no está iniciado.")
+
+    suspend fun resolverConflicto(id: Long, accion: AccionConflictoVista): ResultadoAccion =
+        ResultadoAccion.Error("El núcleo de MAGI aún no está iniciado.")
+
+    suspend fun decidirBorrados(decision: DecisionBorradosVista): ResultadoAccion =
+        ResultadoAccion.Error("El núcleo de MAGI aún no está iniciado.")
+
+    suspend fun claveParaEnsenar(): ResultadoNucleoVista<String> =
+        ResultadoNucleoVista.Error("El núcleo de MAGI aún no está iniciado.")
+
+    suspend fun renombrarEsteEquipo(nombre: String): ResultadoAccion =
+        ResultadoAccion.Error("El núcleo de MAGI aún no está iniciado.")
+
+    suspend fun clavesMovil(): List<ClaveMovilVistaF26> = emptyList()
+
+    suspend fun crearClave(nombre: String): ResultadoNucleoVista<ClaveMovilVistaF26> =
+        ResultadoNucleoVista.Error("El núcleo de MAGI aún no está iniciado.")
+
+    suspend fun importarClave(contenido: ByteArray, frase: String?): ResultadoNucleoVista<ClaveMovilVistaF26> =
+        ResultadoNucleoVista.Error("El núcleo de MAGI aún no está iniciado.")
+
+    suspend fun renombrarClave(id: Long, nombre: String): ResultadoNucleoVista<ClaveMovilVistaF26> =
+        ResultadoNucleoVista.Error("El núcleo de MAGI aún no está iniciado.")
+
+    suspend fun clavePorDefecto(id: Long): ResultadoAccion =
+        ResultadoAccion.Error("El núcleo de MAGI aún no está iniciado.")
+
+    suspend fun borrarClave(id: Long): ResultadoAccion =
+        ResultadoAccion.Error("El núcleo de MAGI aún no está iniciado.")
+
+    suspend fun publicaDeClave(id: Long): ResultadoNucleoVista<String> =
+        ResultadoNucleoVista.Error("El núcleo de MAGI aún no está iniciado.")
+
+    suspend fun claveDeHost(hostUuid: String, claveId: String?): ResultadoAccion =
+        ResultadoAccion.Error("El núcleo de MAGI aún no está iniciado.")
+
+    suspend fun probarEInstalar(hostUuid: String, claveId: String?): ResultadoNucleoVista<ResultadoProbarInstalarVista> =
+        ResultadoNucleoVista.Error("El núcleo de MAGI aún no está iniciado.")
+
+    suspend fun equiposParaSeguir(): List<AjustesEquipoVista> = emptyList()
+
+    suspend fun ajustesDelEquipo(equipoUuid: String): AjustesEquipoVista? = null
 }
 
 /** Entrada de texto ya interpretada (`EntradaVista`) para el terminal. */

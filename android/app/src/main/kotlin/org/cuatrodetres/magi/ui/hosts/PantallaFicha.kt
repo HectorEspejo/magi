@@ -59,6 +59,8 @@ fun PantallaFicha(
     alAbrirNavegador: (TunelVista) -> Unit,
     alDescartarTunel: (TunelVista) -> Unit,
     modifier: Modifier = Modifier,
+    alEditar: (() -> Unit)? = null,
+    alBorrar: (() -> Unit)? = null,
 ) {
     val estadoTexto = textoEstadoHost(estadoHost, sesionesAbiertas)
     val escritorio = ficha.tipo.esEscritorio
@@ -69,6 +71,10 @@ fun PantallaFicha(
             glifoEstado = glifoEstadoHost(estadoHost, sesionesAbiertas),
             textoEstado = estadoTexto,
             colorEstado = colorEstadoHost(estadoHost),
+            acciones = {
+                alEditar?.let { BotonCabina(stringResource(R.string.tunel_editar), alPulsar = it) }
+                alBorrar?.let { BotonCabina(stringResource(R.string.claves_borrar), alPulsar = it, destructivo = true) }
+            },
         )
 
         if (conflicto != null) {
@@ -80,6 +86,7 @@ fun PantallaFicha(
             )
         }
 
+        EncabezadoSeccion("CONEXIÓN")
         FilaDato(stringResource(R.string.ficha_tipo), ficha.tipo.etiqueta)
         if (escritorio) {
             BarraAviso(
@@ -126,6 +133,8 @@ fun PantallaFicha(
                 stringResource(R.string.ficha_keepalive_valor, keepaliveEfectivo(ficha.keepaliveSegundos))
             },
         )
+        EncabezadoSeccion("ORGANIZACIÓN")
+        EncabezadoSeccion("AUTENTICACIÓN")
         FilaDato(
             stringResource(R.string.ficha_escritorio),
             ficha.identidadEscritorio ?: stringResource(R.string.ficha_ninguna),
@@ -137,6 +146,10 @@ fun PantallaFicha(
             } else {
                 stringResource(R.string.ficha_autenticacion_sin_guardar)
             },
+        )
+        FilaDato(
+            "clave del móvil",
+            ficha.claveMovilNombre ?: "la de por defecto",
         )
         if (ficha.huellas.isEmpty()) {
             FilaDato(

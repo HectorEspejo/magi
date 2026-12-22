@@ -55,6 +55,19 @@ data class EstadoMagi(
     /** La clave del móvil se recreó: hay que reinstalarla en los hosts. */
     val avisoClaveRecreada: Boolean = false,
     val aviso: AvisoVista? = null,
+    // -------------------- Fase 26 --------------------
+    val conflictosF26: List<ConflictoVista> = emptyList(),
+    val clavesF26: List<ClaveMovilVistaF26> = emptyList(),
+    val etiquetasF26: List<EtiquetaVista> = emptyList(),
+    val equiposAjustes: List<AjustesEquipoVista> = emptyList(),
+    val seguirEquipoUuid: String? = null,
+    val ajustesPropios: Set<String> = emptySet(),
+    val edicionSucio: Boolean = false,
+    val cambioEdicionPendiente: String? = null,
+    val confirmacionBorrado: ConfirmacionBorradoVista? = null,
+    val borradoPendiente: BorradoPendienteVista? = null,
+    val carpetaEscrituraPedida: Boolean = true,
+    val avisoSyncthingVisto: Boolean = true,
 ) {
     /** Diálogo visible: el último que llegó. */
     val dialogoActual: DialogoVista? get() = dialogos.lastOrNull()

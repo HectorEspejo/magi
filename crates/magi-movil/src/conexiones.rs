@@ -599,12 +599,12 @@ impl GestorConexiones {
         lanzar_bucle_eventos(estado.clone(), rx);
         let reenvios = Arc::new(Reenvios::default());
         let contexto = contexto(estado, &host, politica, tx.clone(), Some(reenvios.clone()));
-        let clave = clave_movil(estado)?;
+        let clave = clave_movil(estado, host_uuid)?;
         // Lo automático (sondeo, comprobaciones, listados, acciones y
         // ejecuciones) no dialoga: si el host se queda a medias del saludo o de
         // la autenticación, se corta con plazo y se dice. Lo interactivo puede
         // estar esperando a un diálogo del usuario: sin plazo.
-        let apertura = conectar_cadena_movil(&cadena, &contexto, &clave);
+        let apertura = conectar_cadena_movil(&cadena, &contexto, clave.as_ref());
         let transporte = match politica {
             Politica::Automatica => {
                 match tokio::time::timeout(PLAZO_APERTURA_AUTOMATICA, apertura).await {
@@ -1129,13 +1129,16 @@ pub(crate) fn contexto(
     }
 }
 
-/// La clave del móvil lista para autenticar.
-pub(crate) fn clave_movil(estado: &EstadoNucleo) -> Result<ClaveMovil, ErrorNucleo> {
-    let publica = estado.clave_publica()?;
-    Ok(ClaveMovil {
-        linea_publica: publica.linea_openssh,
-        firmante: estado.firmante.clone(),
-    })
+/// La clave del móvil elegida para un host (o la de por defecto) lista para
+/// autenticar. None si no hay clave o está invalidada.
+pub(crate) fn clave_movil(
+    estado: &EstadoNucleo,
+    host_uuid: &str,
+) -> Result<Option<ClaveMovil>, ErrorNucleo> {
+    let Some((clave, _)) = crate::claves::clave_de_host_efectiva(estado, host_uuid)? else {
+        return Ok(None);
+    };
+    Ok(Some(crate::claves::clave_para_autenticar(estado, &clave)))
 }
 
 /// Abre una conexión efímera de la cadena con la política pedida, fuera del
@@ -1146,14 +1149,13 @@ pub(crate) async fn conectar_efimera(
     cadena: &[Host],
     host: &Host,
     politica: Politica,
-    con_clave_movil: bool,
+    clave_movil: Option<&ClaveMovil>,
 ) -> Result<Transporte, ErrorNucleo> {
     let (tx, rx) = mpsc::unbounded_channel::<EventoConexion>();
     lanzar_bucle_eventos(estado.clone(), rx);
     let contexto = contexto(estado, host, politica, tx, None);
-    let resultado = if con_clave_movil {
-        let clave = clave_movil(estado)?;
-        conectar_cadena_movil(cadena, &contexto, &clave).await
+    let resultado = if let Some(clave) = clave_movil {
+        conectar_cadena_movil(cadena, &contexto, Some(clave)).await
     } else {
         conectar_cadena(cadena, &contexto).await
     };

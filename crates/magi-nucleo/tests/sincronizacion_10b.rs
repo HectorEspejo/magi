@@ -204,6 +204,7 @@ impl Maqueta {
             al_aplicar: None,
             copia_previa: None,
             marcas_sudo: &[],
+            ajustes_deliberacion: None,
         };
         sincronizacion::pasada(
             self.conexion(),

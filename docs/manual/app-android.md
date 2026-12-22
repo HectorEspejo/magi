@@ -5,9 +5,11 @@
 ## App Android
 
 La app compañera para Android 11 o superior vive en [`android/`](../../android/) y se
-publica aparte del escritorio, con etiquetas `android-vX.Y.Z`: es **lectora**
-de la sincronización (el inventario llega del escritorio; el móvil nunca escribe
-en la carpeta) y permite conectar a los hosts, abrir el terminal y usar túneles.
+publica aparte del escritorio, con etiquetas `android-vX.Y.Z`. Desde la app
+0.4.0 es un **equipo escritor** de la sincronización: edita el inventario, tiene
+su propio inventario aunque no sincronice y exporta su fichero `magi-<uuid>.age`
+en la carpeta compartida; también permite conectar a los hosts, abrir el
+terminal y usar túneles.
 
 Desde la Fase 14 es también el **móvil de guardia**: Flota es su pantalla de
 inicio, con el sondeo del escritorio (estados, métricas, vigilados y fallos) y
@@ -46,8 +48,11 @@ qué hace el CI) está en
 [`docs/publicar-android.md`](../publicar-android.md).
 
 En el móvil, la carpeta de sincronización debe compartirse con Syncthing-Fork en
-modo **«solo recibir»**: así el teléfono nunca escribe en la carpeta y no puede
-pisar los datos de los escritorios.
+modo **«enviar y recibir»** (desde la 0.4.0): el teléfono escribe su propio
+fichero y lee los de los demás, pero nunca toca el fichero de otro equipo. Al
+pasar a escritor la app avisa una vez de este ajuste y pide elegir otra vez la
+carpeta con permiso de escritura; si el permiso se retira, sigue editando y
+haciendo las demás tareas de la pasada, pero no exporta y avisa en Flota.
 
 Si pierdes el móvil, o lo reinstalas: cambia la clave de sincronización en el
 escritorio (`r` en la vista SINCRONIZACIÓN), quita el teléfono de Syncthing y
@@ -58,6 +63,74 @@ teléfono; si hay sospecha, cambia también las contraseñas de los hosts. Al
 instalar de nuevo la app hay que crear otra clave del móvil, volver a unirse a
 la sincronización y reaceptar las huellas.
 
+
+## Móvil escritor (0.4.0)
+
+Desde la app 0.4.0 (Fase 26), el móvil es un equipo más de la sincronización y
+un inventario completo sin escritorio:
+
+- **Inventario editable.** Flota vacía ofrece «Crear un host» además de
+  «Configurar sincronización». La ficha de edición está por secciones
+  (Conexión, Autenticación, Organización, Servicios y comprobaciones, Sesiones y
+  Avanzado), valida al escribir con las reglas del escritorio desde el núcleo
+  (cada campo dice su error y «Guardar» no se activa hasta que todo vale),
+  avisa de nombres repetidos y pregunta antes de descartar cambios. Se pueden
+  crear y editar hosts, grupos (crear, renombrar, reordenar y borrar —la
+  confirmación dice cuántos hosts quedan sin grupo—), etiquetas (pantalla con
+  cuántos hosts y snippets usa cada una, renombrar y quitar de todos; con
+  `sin-agentes` avisa de que esos hosts vuelven al alcance de los agentes),
+  snippets, túneles y comprobaciones propias de servicio. Al guardar un host
+  nuevo se ofrece «Probar e instalar mi clave»: conecta, enseña la huella,
+  instala la clave del móvil elegida y comprueba que la segunda conexión entra
+  sin contraseña; si falla un paso, el host sigue guardado y se dice el motivo.
+- **Selección múltiple y borrados con «Deshacer».** En Flota, el menú ⋯
+  «Seleccionar» o mantener pulsado un host entra en selección múltiple, con
+  contador y «Seleccionar todo lo filtrado»; los seleccionados se mueven a un
+  grupo, se les ponen o quitan etiquetas o se borran. Todo borrado pide
+  confirmación con su alcance (túneles del host, hosts que quedan sin grupo o
+  snippet al conectar) y ofrece «Deshacer» durante 10 s; el borrado se aplica
+  con su lápida al acabar o al pasar la app a segundo plano. Un host con
+  sesiones o túneles abiertos en el móvil no se borra, y un túnel activo no se
+  borra hasta pararlo.
+- **Sincronización, borrados masivos y conflictos.** La app hace la pasada del
+  escritorio sobre la carpeta SAF: importa, fusiona, copia antes de cambiar
+  (`VACUUM INTO` en la carpeta privada, con rotación), pregunta ante borrados
+  masivos de hosts (más de 5 o al menos el 20 %) con «Aplicar», «Mantener los
+  míos» o «Decidir luego» (que deja la sincronización en pausa sin exportar) y
+  guarda los conflictos. La pantalla Sincronización enseña carpeta, huella
+  corta de la clave, este equipo, los equipos (nombre, plataforma, versión,
+  último fichero y estado), conflictos pendientes y «Sincronizar ahora»;
+  permite renombrar este equipo, enseñar la clave (QR y texto con `FLAG_SECURE`;
+  copiar la marca como sensible y la vacía a los 60 s) y ver Conflictos. Un
+  conflicto muestra tipo, elemento, quién ganó y cuándo, la diferencia campo a
+  campo y las acciones recuperar mi versión como edición nueva, aceptar o
+  descartar; un borrado aplazado por trabajo vivo se aplica con «Aplicar el
+  borrado». «Dejar de sincronizar» borra el fichero propio y la clave y conserva
+  el inventario; un móvil quitado desde un escritorio deja de exportar y ofrece
+  unirse de nuevo con la clave nueva. Crear la sincronización, quitar equipos y
+  cambiar la clave se hace en un escritorio.
+- **Claves del móvil.** La pantalla Claves (Más → Claves) enseña nombre, tipo,
+  huella, StrongBox o TEE, si es la de por defecto, hosts que la usan y último
+  uso; permite crear una clave (Ed25519 en el Keystore si se admite; si no,
+  P-256, diciendo cuál), importar una clave OpenSSH o PEM con o sin frase al
+  Keystore (RSA y ECDSA siempre; Ed25519 si se admite; lo que no cabe se
+  rechaza con su motivo y el fichero no se guarda), renombrar, marcar por
+  defecto, copiar y compartir la parte pública, y borrar (la de por defecto no
+  se borra; la confirmación dice qué hosts pasan a la de por defecto). En cada
+  host se elige la clave del móvil (`HOSTS.clave_movil_id`, propia del móvil) o
+  la de por defecto. Una clave que Android invalida queda marcada «invalidada»
+  y se ofrece crear otra. La importación no deja nada en disco y anota
+  `clave_importada` en REGISTRO.
+- **Ajustes de deliberación.** El escritorio publica en su fichero los cinco
+  ajustes (carga por núcleo, memoria y disco, horas del backup y minutos de
+  salud) solo si difieren de los valores por defecto, en `formato` 6. En
+  Ajustes → Deliberación se elige «Seguir los ajustes de» un escritorio (los
+  linux y macOS, y los que publican ajustes) o ninguno; cada valor dice si es
+  «de <equipo>» o «propio» y, si es propio, enseña el del escritorio y
+  «Volver al de <equipo>». Los cambios del escritorio seguido se aplican en la
+  siguiente pasada (salvo los propios), acotados a los rangos del móvil con
+  aviso. `EQUIPOS.ajustes_json` se rehace al importar cada fichero y un fichero
+  ilegible deja los últimos ajustes buenos.
 
 ## Marcas de sudo, CASPER-3 y terminal (0.3.0)
 

@@ -62,6 +62,38 @@
 - Sin telemetría: las únicas conexiones salientes son a los hosts del
   usuario.
 
+## Móvil escritor y claves del Keystore (0.4.0)
+
+- **La parte privada de las claves del móvil nunca sale del Android Keystore.**
+  Pueden ser Ed25519, ECDSA P-256/P-384/P-521 o RSA, creadas en el Keystore o
+  importadas desde un fichero OpenSSH o PEM (con o sin frase). La importación lee
+  el fichero una vez y mantiene la frase y la clave en memoria (`Zeroizing` en el
+  núcleo), sin copia en disco; lo que el Keystore no admite se rechaza con su
+  motivo. En `magi.db` solo van alias, nombre, tipo, pública, huella, seguridad,
+  fechas y el host que la usa; la contraseña se guarda como siempre en el
+  llavero, nunca en la base de datos.
+- **Permisos de la carpeta.** El móvil solo escribe su propio fichero
+  `magi-<uuid>.age` por SAF con un temporal de nombre no canónico y sustitución;
+  nunca escribe ni borra el de otro equipo. Si el proveedor SAF no concede
+  escritura, el móvil hace todo menos exportar y lo avisa en Flota. En
+  Syncthing, la carpeta del móvil debe estar en «Enviar y recibir».
+- **Borrados.** La app pide confirmación con el alcance y ofrece «Deshacer»
+  durante 10 s; el borrado se aplica al vencer o al pasar a segundo plano, con
+  su lápida, y nunca mientras el host tenga sesiones o túneles vivos ni si el
+  túnel está activo. Los borrados masivos que llegan de otro equipo se copian
+  antes (`VACUUM INTO`) y se preguntan; «Decidir luego» deja la sincronización
+  en pausa y no exporta.
+- **Enseñar la clave de sincronización.** El texto y el QR se muestran detrás
+  de `FLAG_SECURE` (sin capturas ni vista previa en recientes) y la copia se
+  marca como sensible y se vacía del portapapeles a los 60 s. Las claves del
+  móvil usan `setUserAuthenticationRequired(false)` y no dependen de
+  `setUnlockedDeviceRequired` (corrección de la F25 para el desbloqueo facial);
+  el bloqueo propio de MAGI es el que impide usarlas.
+- **Ajustes publicados.** Los ajustes de deliberación que publica un escritorio
+  no son secretos y se guardan por equipo en `EQUIPOS.ajustes_json`; un
+  fichero que no se puede leer no borra los últimos buenos. El móvil nunca los
+  publica en su propio fichero.
+
 ## Agentes de IA
 
 Desde la 1.7.0, un agente de IA (Claude Code u otro cliente MCP) puede usar tus

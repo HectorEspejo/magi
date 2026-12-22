@@ -261,6 +261,15 @@ class CarpetaDePrueba(
         )
     }
 
+    override fun puedeEscribir(): Boolean = false
+
+
+    override fun escribirPropio(nombre: String, bytes: ByteArray) {}
+
+
+    override fun borrarPropio(nombre: String) {}
+
+
     override fun leer(nombre: String, maximo: ULong): ByteArray {
         ajenos[nombre]?.let { return it.copyOf() }
         check(nombre == recurso?.substringAfterLast('/')) { "nombre inesperado: " + nombre }
@@ -314,6 +323,20 @@ class FirmanteClaveBlanda : FirmanteMovil {
     }
 
     override fun olvidarClave() = Unit
+
+    override fun aliasLegado(): String = "magi-clave-movil"
+
+    override fun admiteEd25519(): Boolean = false
+
+    override fun crear(alias: String, tipo: String): ByteArray = par.public.encoded
+
+    override fun importar(alias: String, tipo: String, pkcs8: ByteArray, publicaSpki: ByteArray) = Unit
+
+    override fun firmarAlias(alias: String, algoritmo: String, datos: ByteArray): ByteArray = firmar(datos)
+
+    override fun borrarClave(alias: String) = Unit
+
+    override fun seguridad(alias: String): String = "tee"
 }
 
 /** Oyente del núcleo que guarda las listas y avisos que miran las pruebas. */
@@ -388,6 +411,10 @@ class OyenteDePrueba : OyenteNucleo {
     }
 
     override fun marcasCambiadas(lista: List<MarcaSudoMovil>) = Unit
+
+    override fun ajustesCambiados(lista: List<org.cuatrodetres.magi.nucleo.AjustesEquipoMovil>) = Unit
+
+    override fun avisoSincronizacion(texto: String) = Unit
     override fun titulo(sesion: ULong, titulo: String) = Unit
     override fun aviso(aviso: AvisoMovil) = Unit
     override fun copiaRemota(copia: CopiaRemotaMovil) = Unit

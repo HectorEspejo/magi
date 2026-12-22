@@ -16,6 +16,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -39,6 +41,7 @@ import kotlinx.coroutines.delay
 import org.cuatrodetres.magi.R
 import org.cuatrodetres.magi.ui.componentes.BarraAviso
 import org.cuatrodetres.magi.ui.componentes.BotonCabina
+import org.cuatrodetres.magi.ui.componentes.BotonGlifo
 import org.cuatrodetres.magi.ui.componentes.CabeceraMagi
 import org.cuatrodetres.magi.ui.componentes.CabeceraVolver
 import org.cuatrodetres.magi.ui.componentes.CampoBusqueda
@@ -53,6 +56,7 @@ import org.cuatrodetres.magi.ui.componentes.TextoHace
 import org.cuatrodetres.magi.ui.dialogos.AsistenteDeliberacion
 import org.cuatrodetres.magi.ui.fuente.FuenteNucleo
 import org.cuatrodetres.magi.ui.fuente.FuenteNucleoVacia
+import org.cuatrodetres.magi.ui.modelos.ElementoBorradoVista
 import org.cuatrodetres.magi.ui.modelos.HostDestinoVista
 import org.cuatrodetres.magi.ui.modelos.SnippetVista
 import org.cuatrodetres.magi.ui.tema.Paleta
@@ -74,6 +78,8 @@ fun PantallaSnippets(
     modifier: Modifier = Modifier,
     alVerResultados: (Long) -> Unit = {},
     alVolver: () -> Unit = {},
+    alEditarSnippet: (String?) -> Unit = {},
+    alPedirBorrar: (List<ElementoBorradoVista>) -> Unit = {},
     vistaModelo: VistaModeloSnippets = viewModel(
         key = "magi-snippets",
         factory = viewModelFactory { initializer { VistaModeloSnippets(fuente) } },
@@ -105,6 +111,8 @@ fun PantallaSnippets(
                     vistaModelo = vistaModelo,
                     hostInicial = hostInicial,
                     alVolver = alVolver,
+                    alEditarSnippet = alEditarSnippet,
+                    alPedirBorrar = alPedirBorrar,
                     modifier = Modifier.weight(0.42f),
                 )
                 Box(
@@ -118,6 +126,8 @@ fun PantallaSnippets(
                         estado = estado,
                         vistaModelo = vistaModelo,
                         hostInicial = hostInicial,
+                        alEditarSnippet = alEditarSnippet,
+                        alPedirBorrar = alPedirBorrar,
                         modifier = Modifier.weight(0.58f),
                     )
                 } else {
@@ -132,6 +142,8 @@ fun PantallaSnippets(
                 estado = estado,
                 vistaModelo = vistaModelo,
                 hostInicial = hostInicial,
+                alEditarSnippet = alEditarSnippet,
+                alPedirBorrar = alPedirBorrar,
                 modifier = Modifier.fillMaxSize(),
             )
             else -> ListaSnippets(
@@ -139,6 +151,8 @@ fun PantallaSnippets(
                 vistaModelo = vistaModelo,
                 hostInicial = hostInicial,
                 alVolver = alVolver,
+                alEditarSnippet = alEditarSnippet,
+                alPedirBorrar = alPedirBorrar,
                 modifier = Modifier.fillMaxSize(),
             )
         }
@@ -178,6 +192,8 @@ private fun ListaSnippets(
     vistaModelo: VistaModeloSnippets,
     hostInicial: String?,
     alVolver: () -> Unit,
+    alEditarSnippet: (String?) -> Unit,
+    alPedirBorrar: (List<ElementoBorradoVista>) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     Column(modifier = modifier.fillMaxSize()) {
@@ -187,6 +203,9 @@ private fun ListaSnippets(
             CabeceraMagi(titulo = stringResource(R.string.snip_titulo))
         }
         CampoBusqueda(texto = estado.filtro, alCambiar = vistaModelo::cambiarFiltro)
+        Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            BotonCabina(stringResource(R.string.snippet_nuevo), alPulsar = { alEditarSnippet(null) }, primario = true)
+        }
         when {
             estado.cargando -> IndicadorCarga(
                 texto = stringResource(R.string.snip_cargando),
@@ -206,7 +225,12 @@ private fun ListaSnippets(
             )
             else -> LazyColumn(modifier = Modifier.weight(1f)) {
                 items(items = estado.visibles, key = { it.uuid }) { snippet ->
-                    FilaSnippet(snippet = snippet, alAbrir = { vistaModelo.abrir(snippet.uuid) })
+                    FilaSnippet(
+                        snippet = snippet,
+                        alAbrir = { vistaModelo.abrir(snippet.uuid) },
+                        alEditar = { alEditarSnippet(snippet.uuid) },
+                        alBorrar = { alPedirBorrar(listOf(ElementoBorradoVista("snippet", snippet.uuid))) },
+                    )
                 }
             }
         }
@@ -215,7 +239,13 @@ private fun ListaSnippets(
 
 /** Fila de la lista: nombre, destinos, comando, timeout y último uso. */
 @Composable
-private fun FilaSnippet(snippet: SnippetVista, alAbrir: () -> Unit) {
+private fun FilaSnippet(
+    snippet: SnippetVista,
+    alAbrir: () -> Unit,
+    alEditar: () -> Unit,
+    alBorrar: () -> Unit,
+) {
+    var menu by remember { mutableStateOf(false) }
     val hosts = snippet.hosts.size
     val destinos = if (hosts > 0) {
         stringResource(
@@ -252,6 +282,13 @@ private fun FilaSnippet(snippet: SnippetVista, alAbrir: () -> Unit) {
                     style = MaterialTheme.typography.labelSmall,
                     color = Paleta.ROJO,
                 )
+            }
+            Box {
+                BotonGlifo("⋮", "Acciones del snippet", alPulsar = { menu = true })
+                DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                    DropdownMenuItem(text = { Text(stringResource(R.string.snippet_editar)) }, onClick = { menu = false; alEditar() })
+                    DropdownMenuItem(text = { Text(stringResource(R.string.snippet_borrar)) }, onClick = { menu = false; alBorrar() })
+                }
             }
         }
         Text(
@@ -304,6 +341,8 @@ private fun DetalleEjecucion(
     estado: EstadoSnippetsUi,
     vistaModelo: VistaModeloSnippets,
     hostInicial: String?,
+    alEditarSnippet: (String?) -> Unit,
+    alPedirBorrar: (List<ElementoBorradoVista>) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val snippet = estado.seleccionado ?: return
@@ -317,6 +356,10 @@ private fun DetalleEjecucion(
         CabeceraVolver(
             titulo = stringResource(R.string.snip_titulo_ejecutar, snippet.nombre),
             alVolver = vistaModelo::cerrarDetalle,
+            acciones = {
+                BotonCabina(stringResource(R.string.snippet_editar), alPulsar = { alEditarSnippet(snippet.uuid) })
+                BotonCabina(stringResource(R.string.snippet_borrar), alPulsar = { alPedirBorrar(listOf(ElementoBorradoVista("snippet", snippet.uuid))) }, destructivo = true)
+            },
         )
         Column(modifier = Modifier.weight(1f).verticalScroll(rememberScrollState())) {
             EncabezadoSeccion(stringResource(R.string.snip_comando))

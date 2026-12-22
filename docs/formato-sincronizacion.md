@@ -1,8 +1,8 @@
 # Formato del fichero de sincronización de MAGI
 
-**Formato:** 5 (del 1 al 4 se siguen leyendo y se siguen escribiendo cuando no hacen falta las novedades)
-**Fase:** 10 (sincronización cifrada del inventario); formato 2 en la Fase 12 (escritorios remotos); formato 3 en la Fase 13 (comprobaciones propias de servicio o proyecto); formato 4 en la Fase 16 (fichas de sesiones persistentes y marca «todas las sesiones persistentes» del host); formato 5 en la Fase 25 (marcas de sudo del equipo)
-**Lectores previstos:** MAGI de escritorio 1.1 (solo formato 1), 1.2 (formatos 1 y 2), 1.3 y 1.4 (formatos 1, 2 y 3), 1.5 y 1.7 (formatos 1 a 4) y 1.8 (formatos 1 a 5), y app Android 0.2 en adelante (formatos 1 y 2), la actualizada para el formato 3, la actualizada para el formato 4 y la 0.3 en adelante (formatos 1 a 5)
+**Formato:** 6 (del 1 al 5 se siguen leyendo y se siguen escribiendo cuando no hacen falta las novedades)
+**Fase:** 10 (sincronización cifrada del inventario); formato 2 en la Fase 12 (escritorios remotos); formato 3 en la Fase 13 (comprobaciones propias de servicio o proyecto); formato 4 en la Fase 16 (fichas de sesiones persistentes y marca «todas las sesiones persistentes» del host); formato 5 en la Fase 25 (marcas de sudo del equipo); formato 6 en la Fase 26 (ajustes de deliberación publicados por el equipo)
+**Lectores previstos:** MAGI de escritorio 1.1 (solo formato 1), 1.2 (formatos 1 y 2), 1.3 y 1.4 (formatos 1, 2 y 3), 1.5 y 1.7 (formatos 1 a 4) 1.8 (formatos 1 a 5) y 1.9 (formatos 1 a 6), y app Android 0.2 en adelante (formatos 1 y 2), la actualizada para el formato 3, la actualizada para el formato 4, la 0.3 (formatos 1 a 5) y la 0.4 en adelante (formatos 1 a 6)
 **Estado:** estable dentro de cada formato. Cualquier cambio de significado sube el número de formato.
 
 Este documento describe el fichero que cada equipo de MAGI escribe en la carpeta
@@ -27,8 +27,9 @@ en esa carpeta.
   llavero del sistema de cada equipo.
 - El formato está pensado para ser leído y escrito por la app Android (F11) con
   una biblioteca de age y SHA-256/HMAC/HKDF estándar.
-- **Número de formato.** La exportación escribe **formato 5** solo si lleva
-  alguna marca de sudo (`marca_sudo`, Fase 25); si no, **formato 4** solo si hay
+- **Número de formato.** La exportación escribe **formato 6** solo si lleva
+  `ajustes_deliberacion` (Fase 26); si no, **formato 5** solo si lleva alguna
+  marca de sudo (`marca_sudo`, Fase 25); si no, **formato 4** solo si hay
   alguna ficha de sesión persistente (elemento `sesion_persistente`, Fase 16) o
   algún host marcado «todas las sesiones persistentes» (campo
   `sesiones_persistentes` del host); si no, **formato 3** si hay alguna
@@ -36,10 +37,10 @@ en esa carpeta.
   Fase 13); si no, **formato 2** si el inventario tiene algún host que no sea
   SSH (un escritorio RDP, VNC o voxl) y **formato 1** si todos los hosts son
   SSH, para que MAGI 1.1 siga leyendo el fichero (D220). Al leer se aceptan los
-  cinco formatos, y un formato mayor que el máximo conocido se rechaza entero
-  como `formato_nuevo`: nunca se interpreta un formato 5 como si fuera 4, ni
-  uno 4 como si fuera 3, ni uno 3 como si fuera 2, ni uno 2 como si fueran
-  hosts SSH.
+  seis formatos, y un formato mayor que el máximo conocido se rechaza entero
+  como `formato_nuevo`: nunca se interpreta un formato 6 como si fuera 5, ni
+  uno 5 como si fuera 4, ni uno 4 como si fuera 3, ni uno 3 como si fuera 2, ni
+  uno 2 como si fueran hosts SSH.
 
 El fichero **no contiene** el historial (REGISTRO), los sondeos, las
 deliberaciones, `config.toml`, contraseñas del llavero, claves privadas ni la
@@ -140,13 +141,14 @@ coincide con el nombre del fichero y que el equipo no está en `equipos_quitados
   "lapidas": [ ... ],
   "huellas": [ ... ],
   "equipos_quitados": [ ... ],
-  "marca_sudo": [ ... ]
+  "marca_sudo": [ ... ],
+  "ajustes_deliberacion": { ... }
 }
 ```
 
 | Campo | Tipo | Obligatorio | Descripción |
 |---|---|---|---|
-| `formato` | entero | sí | Número de formato: 1 (todos los hosts son SSH), 2 (puede haber escritorios), 3 (viajan comprobaciones propias de servicio o proyecto), 4 (viajan las fichas de sesiones persistentes y la marca del host) o 5 (viajan las marcas de sudo del equipo). MAGI 1.1.0 conoce solo el 1; MAGI 1.2 y la app Android anterior leen el 1 y el 2; MAGI 1.3 y 1.4 leen hasta el 3; MAGI 1.5 y 1.7 leen hasta el 4; MAGI 1.8 y la app 0.3 leen del 1 al 5. Un número mayor que el máximo conocido se rechaza como `formato_nuevo`. |
+| `formato` | entero | sí | Número de formato: 1 (todos los hosts son SSH), 2 (puede haber escritorios), 3 (viajan comprobaciones propias de servicio o proyecto), 4 (viajan las fichas de sesiones persistentes y la marca del host), 5 (viajan las marcas de sudo del equipo) o 6 (viajan los ajustes de deliberación publicados). MAGI 1.1.0 conoce solo el 1; MAGI 1.2 y la app Android anterior leen el 1 y el 2; MAGI 1.3 y 1.4 leen hasta el 3; MAGI 1.5 y 1.7 leen hasta el 4; MAGI 1.8 y la app 0.3 leen del 1 al 5; MAGI 1.9 y la app 0.4 leen del 1 al 6. Un número mayor que el máximo conocido se rechaza como `formato_nuevo`. |
 | `app` | texto | sí | Versión de MAGI que escribió el fichero. Informativo. |
 | `equipo` | objeto | sí | Dueño del fichero: `uuid` (el del nombre del fichero), `nombre` y `plataforma` (`linux`, `macos`, `android`). |
 | `generado_en` | texto | sí | Fecha ISO 8601 con milisegundos y zona del momento de la exportación. |
@@ -156,6 +158,7 @@ coincide con el nombre del fichero y que el equipo no está en `equipos_quitados
 | `huellas` | array | sí | Huellas de `known_hosts` de los hosts del inventario. Puede ser vacío. |
 | `equipos_quitados` | array | sí | Equipos que este equipo ha quitado. Puede ser vacío. |
 | `marca_sudo` | array | no | **Desde el formato 5.** Marcas de sudo de este equipo (§7.9). Solo se serializa cuando hay alguna: un fichero sin marcas no lleva el campo ni cambia su JSON canónico. |
+| `ajustes_deliberacion` | objeto | no | **Desde el formato 6.** Ajustes de deliberación publicados por este equipo (§7.10). Solo se serializa cuando alguno difiere de los valores por defecto: un fichero sin ajustes propios no lleva el campo ni cambia su JSON canónico. |
 
 Los arrays pueden ir en cualquier orden; los lectores **no** deben depender de él.
 MAGI los escribe ordenados por tipo y uuid.
@@ -530,6 +533,49 @@ Reglas:
 
 ---
 
+### 7.10 Ajustes de deliberación (formato 6)
+
+Los ajustes de deliberación publicados son estado del equipo que los publica, no
+elementos del inventario: no tienen `version` ni `vector` y no se fusionan. Un
+escritorio los publica en su propio fichero, en el objeto
+`ajustes_deliberacion` de primer nivel:
+
+```json
+"ajustes_deliberacion": {
+  "carga_por_nucleo": 0.8,
+  "memoria_pct": 85.0,
+  "disco_pct": 90.0,
+  "backup_horas": 12,
+  "salud_max_min": 5
+}
+```
+
+| Campo | Tipo | Descripción |
+|---|---|---|
+| `carga_por_nucleo` | número | Umbral de carga por núcleo del estado de Flota (mayor que 0 y finito). |
+| `memoria_pct` | número | Umbral de memoria en porcentaje (0 a 100, finito). |
+| `disco_pct` | número | Umbral de disco en porcentaje (0 a 100, finito). |
+| `backup_horas` | entero | Antigüedad máxima del backup de BALTHASAR-2, en horas (mayor que 0). |
+| `salud_max_min` | entero | Antigüedad máxima del sondeo de salud de MELCHIOR-1, en minutos (mayor que 0). |
+
+Reglas:
+
+- Un fichero sale con **formato 6** solo si lleva `ajustes_deliberacion`. Si los
+  cinco valores son los de por defecto, el campo no aparece y se escribe el
+  formato mínimo de siempre (§1).
+- El equipo que escribe los publica para que el móvil pueda «seguir los ajustes
+  de» él; el móvil nunca los publica en su fichero (no lleva
+  `ajustes_deliberacion` ni `marca_sudo`).
+- Cada equipo guarda los ajustes leídos en `EQUIPOS.ajustes_json` y los rehace
+  con cada fichero bueno; un fichero que no se puede leer (firma,
+  `formato_nuevo`, dañado) deja los últimos ajustes buenos de ese equipo.
+- Los valores inválidos se rechazan al validar el documento; los campos que no
+  llegan se tratan como sin ajustes (el equipo no publica).
+- Un fichero del formato 6 que no trae `ajustes_deliberacion` es válido (el
+  equipo no publica ajustes). Los formatos 1 a 5 no llevan ajustes.
+
+---
+
 ## 8. Lápidas
 
 Una lápida es un elemento borrado. Se conservan **siempre** (son pocas) para que
@@ -742,7 +788,7 @@ Orden obligatorio al leer un fichero ajeno:
 3. Comprobar que `equipo.uuid` coincide con el uuid del nombre del fichero y que
    el equipo no está en `equipos_quitados`.
 4. Comprobar `formato` (en la cabecera y en el JSON). Si es mayor que el
-   máximo conocido (5): `formato_nuevo`, se ignora con el aviso «actualiza
+   máximo conocido (6): `formato_nuevo`, se ignora con el aviso «actualiza
    MAGI» y no se aplica nada del fichero.
 5. Parsear el JSON y validar los campos que se usan (tipos, uuids, versiones). Un
    fichero inválido se descarta entero: nunca se aplica a medias.
@@ -775,6 +821,14 @@ Estados de un equipo conocido: `al_dia`, `ilegible`, `danado`,
   mientras este equipo tenga marcas, los demás equipos con versiones anteriores
   dejarán de leerlo hasta actualizarse. MAGI 1.8 y la app 0.3 leen los cinco
   formatos.
+- **Formato 5 → formato 6 (Fase 26).** Aparece el objeto
+  `ajustes_deliberacion` con los cinco ajustes que publica un escritorio
+  (§7.10). Un MAGI 1.8 o anterior lee un fichero del formato 6 como
+  `formato_nuevo` y no importa nada de ese fichero: mientras este equipo
+  publique ajustes distintos de los de por defecto, los demás equipos con
+  versiones anteriores dejarán de leerlo hasta actualizarse. MAGI 1.9 y la app
+  0.4 leen los seis formatos; el móvil 0.4 escribe formato 6 nunca porque no
+  publica ajustes.
 - **Qué escribe cada versión:** MAGI 1.1 escribe siempre formato 1; MAGI 1.2
   escribe formato 1 si todos los hosts son SSH y formato 2 si hay algún
   escritorio; MAGI 1.3 escribe formato 3 si hay alguna comprobación propia y,
@@ -782,7 +836,9 @@ Estados de un equipo conocido: `al_dia`, `ilegible`, `danado`,
   sesión persistente o algún host marcado y, si no, 3, 2 o 1 como la 1.3 (así
   los inventarios que no necesitan lo nuevo siguen siendo legibles por las
   versiones anteriores); MAGI 1.8 escribe formato 5 solo si tiene alguna marca
-  de sudo y, si no, 4, 3, 2 o 1 como la 1.5.
+  de sudo y, si no, 4, 3, 2 o 1 como la 1.5; MAGI 1.9 escribe formato 6 solo si
+  publica ajustes de deliberación distintos de los de por defecto y, si no, 5,
+  4, 3, 2 o 1 como la 1.8.
 - Añadir campos opcionales nuevos o nuevos tipos de elemento no obliga a subir el
   formato, pero un lector antiguo los ignorará y un escritor nuevo no debe
   asumir que el otro los entiende.
@@ -801,8 +857,11 @@ Estados de un equipo conocido: `al_dia`, `ilegible`, `danado`,
   `MARCAS_SUDO` (migración 14), las rehace en cada pasada y las respeta antes
   de mandar una contraseña de sudo; no las escribe ni exporta. Aplica la misma
   unión de fichas que el escritorio (§11, regla 7), porque es el mismo código
-  del núcleo. El QR de la clave contiene el texto `AGE-SECRET-KEY-1…`, que se
-  guarda en el Android Keystore.
+  del núcleo. Desde la Fase 26, la app Android 0.4 lee y escribe este formato
+  como un escritor más: exporta su propio fichero `magi-<uuid>.age`, pero no
+  publica `marca_sudo` ni `ajustes_deliberacion`; guarda los ajustes
+  publicados de los escritorios en `EQUIPOS.ajustes_json`. El QR de la clave
+  contiene el texto `AGE-SECRET-KEY-1…`, que se guarda en el Android Keystore.
 
 ---
 

@@ -11,9 +11,10 @@ import java.io.ByteArrayOutputStream
 import java.io.IOException
 
 /**
- * Carpeta sincronizada por Storage Access Framework, SOLO lectura (informe
- * §4.8 y §5.2). El móvil nunca escribe en la carpeta: el permiso persistente se
- * toma únicamente de lectura y el trait no expone escritura.
+ * Carpeta sincronizada por Storage Access Framework, con lectura y escritura
+ * desde la Fase 26: el móvil escribe solo su fichero propio, con un temporal
+ * cuyo nombre no casa con `magi-<uuid>.age` y sustitución; nunca escribe ni
+ * borra el fichero de otro equipo.
  *
  * Se listan y leen solo los ficheros `magi-<uuid>.age` canónicos y de tamaño
  * válido (T81): copias en conflicto, temporales, subcarpetas y nombres no
@@ -50,15 +51,17 @@ class CarpetaSaf(
     fun crearIntentElegirCarpeta(): Intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
         addFlags(
             Intent.FLAG_GRANT_READ_URI_PERMISSION or
-                Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
+                Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
+                Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION or
+                Intent.FLAG_GRANT_PREFIX_URI_PERMISSION
         )
         carpetaGuardada?.let { putExtra(DocumentsContract.EXTRA_INITIAL_URI, it) }
     }
 
     /**
-     * Toma el permiso persistente SOLO de lectura y recuerda la carpeta. Falla
-     * si el proveedor no concede permiso persistente (p. ej. una carpeta
-     * temporal).
+     * Toma el permiso persistente de lectura y escritura y recuerda la carpeta.
+     * Falla si el proveedor no concede escritura (la app 0.4.0 necesita escribir
+     * su propio fichero).
      */
     suspend fun recordarCarpeta(uri: Uri) {
         if (uri.scheme != ContentResolver.SCHEME_CONTENT) {
@@ -66,11 +69,10 @@ class CarpetaSaf(
                 contexto.getString(R.string.plataforma_carpeta_no_valida)
             )
         }
+        val permisos = Intent.FLAG_GRANT_READ_URI_PERMISSION or
+            Intent.FLAG_GRANT_WRITE_URI_PERMISSION
         try {
-            contexto.contentResolver.takePersistableUriPermission(
-                uri,
-                Intent.FLAG_GRANT_READ_URI_PERMISSION,
-            )
+            contexto.contentResolver.takePersistableUriPermission(uri, permisos)
         } catch (e: SecurityException) {
             throw ErrorPlataforma.Carpeta(
                 contexto.getString(R.string.plataforma_carpeta_sin_permiso_persistente),
@@ -78,11 +80,11 @@ class CarpetaSaf(
             )
         }
         val vigente = contexto.contentResolver.persistedUriPermissions.any {
-            it.uri == uri && it.isReadPermission
+            it.uri == uri && it.isReadPermission && it.isWritePermission
         }
         if (!vigente) {
             throw ErrorPlataforma.Carpeta(
-                contexto.getString(R.string.plataforma_carpeta_sin_permiso_persistente)
+                contexto.getString(R.string.plataforma_carpeta_sin_permiso_escritura)
             )
         }
         preferencias.guardarCarpetaUri(uri.toString())
@@ -96,7 +98,8 @@ class CarpetaSaf(
             try {
                 contexto.contentResolver.releasePersistableUriPermission(
                     actual,
-                    Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                        Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
                 )
             } catch (_: SecurityException) {
                 // El permiso ya no estaba: nada que soltar.
@@ -104,6 +107,159 @@ class CarpetaSaf(
         }
         preferencias.guardarCarpetaUri(null)
         carpetaGuardada = null
+    }
+
+    /** ¿La carpeta recordada tiene permiso persistente de lectura y escritura? */
+    override fun puedeEscribir(): Boolean {
+        val uri = carpetaGuardada ?: return false
+        return try {
+            contexto.contentResolver.persistedUriPermissions.any {
+                it.uri == uri && it.isReadPermission && it.isWritePermission
+            }
+        } catch (_: SecurityException) {
+            false
+        }
+    }
+
+    /**
+     * Escribe el fichero propio de forma atómica: primero un temporal con un
+     * nombre que no casa con `magi-<uuid>.age` y luego sustituye al propio.
+     * Nunca toca el fichero de otro equipo.
+     */
+    override fun escribirPropio(nombre: String, bytes: ByteArray) {
+        if (!ReglasCarpeta.nombreValido(nombre)) {
+            throw ErrorPlataforma.Carpeta(
+                contexto.getString(R.string.plataforma_carpeta_nombre_invalido, nombre)
+            )
+        }
+        val raiz = requireCarpetaEscritura()
+        val idArbol = idDelArbol(raiz)
+        val carpetaUri = DocumentsContract.buildDocumentUriUsingTree(raiz, idArbol)
+        val temporalNombre = ".magi-temporal-${java.util.UUID.randomUUID()}.part"
+        val temporalUri = try {
+            DocumentsContract.createDocument(
+                contexto.contentResolver,
+                carpetaUri,
+                "application/octet-stream",
+                temporalNombre,
+            )
+        } catch (e: SecurityException) {
+            throw ErrorPlataforma.Carpeta(
+                contexto.getString(R.string.plataforma_carpeta_permiso_retirado),
+                e,
+            )
+        } catch (e: IOException) {
+            throw ErrorPlataforma.Carpeta(
+                contexto.getString(R.string.plataforma_carpeta_ilegible),
+                e,
+            )
+        } ?: throw ErrorPlataforma.Carpeta(
+            contexto.getString(R.string.plataforma_carpeta_escritura_fallida)
+        )
+        try {
+            try {
+                contexto.contentResolver.openOutputStream(temporalUri, "wt")?.use { salida ->
+                    salida.write(bytes)
+                    salida.flush()
+                } ?: throw IOException("sin flujo de escritura")
+            } catch (e: IOException) {
+                throw ErrorPlataforma.Carpeta(
+                    contexto.getString(R.string.plataforma_carpeta_escritura_fallida),
+                    e,
+                )
+            } catch (e: SecurityException) {
+                throw ErrorPlataforma.Carpeta(
+                    contexto.getString(R.string.plataforma_carpeta_permiso_retirado),
+                    e,
+                )
+            }
+            val existente = buscarHijo(raiz, nombre)
+            var respaldo: Pair<String, Uri>? = null
+            if (existente != null) {
+                val respaldoNombre = ".magi-respaldo-${java.util.UUID.randomUUID()}.part"
+                val uriExistente = DocumentsContract.buildDocumentUriUsingTree(raiz, existente.id)
+                val renombrado = try {
+                    DocumentsContract.renameDocument(
+                        contexto.contentResolver,
+                        uriExistente,
+                        respaldoNombre,
+                    )
+                } catch (_: Exception) {
+                    null
+                }
+                if (renombrado != null) {
+                    respaldo = respaldoNombre to renombrado
+                } else {
+                    try {
+                        if (!DocumentsContract.deleteDocument(contexto.contentResolver, uriExistente)) {
+                            throw IOException("no se pudo sustituir el fichero propio")
+                        }
+                    } catch (e: Exception) {
+                        throw ErrorPlataforma.Carpeta(
+                            contexto.getString(R.string.plataforma_carpeta_escritura_fallida),
+                            e,
+                        )
+                    }
+                }
+            }
+            val destino = try {
+                DocumentsContract.renameDocument(contexto.contentResolver, temporalUri, nombre)
+            } catch (e: Exception) {
+                null
+            }
+            if (destino == null) {
+                // Intentar restaurar el respaldo antes de dar el error.
+                respaldo?.let { (_, uriRespaldo) ->
+                    runCatching {
+                        DocumentsContract.renameDocument(contexto.contentResolver, uriRespaldo, nombre)
+                    }
+                }
+                throw ErrorPlataforma.Carpeta(
+                    contexto.getString(R.string.plataforma_carpeta_escritura_fallida)
+                )
+            }
+            respaldo?.let { (_, uriRespaldo) ->
+                runCatching { DocumentsContract.deleteDocument(contexto.contentResolver, uriRespaldo) }
+            }
+        } catch (e: ErrorPlataforma) {
+            runCatching { DocumentsContract.deleteDocument(contexto.contentResolver, temporalUri) }
+            throw e
+        } catch (e: Exception) {
+            runCatching { DocumentsContract.deleteDocument(contexto.contentResolver, temporalUri) }
+            throw ErrorPlataforma.Carpeta(
+                contexto.getString(R.string.plataforma_carpeta_escritura_fallida),
+                e,
+            )
+        }
+    }
+
+    /** Borra solo el fichero propio; nunca el de otro equipo. */
+    override fun borrarPropio(nombre: String) {
+        if (!ReglasCarpeta.nombreValido(nombre)) {
+            throw ErrorPlataforma.Carpeta(
+                contexto.getString(R.string.plataforma_carpeta_nombre_invalido, nombre)
+            )
+        }
+        val raiz = requireCarpetaEscritura()
+        val existente = buscarHijo(raiz, nombre) ?: return
+        val uri = DocumentsContract.buildDocumentUriUsingTree(raiz, existente.id)
+        try {
+            if (!DocumentsContract.deleteDocument(contexto.contentResolver, uri)) {
+                // Si ya no está, no es un error.
+                if (buscarHijo(raiz, nombre) != null) {
+                    throw ErrorPlataforma.Carpeta(
+                        contexto.getString(R.string.plataforma_carpeta_escritura_fallida)
+                    )
+                }
+            }
+        } catch (e: SecurityException) {
+            throw ErrorPlataforma.Carpeta(
+                contexto.getString(R.string.plataforma_carpeta_permiso_retirado),
+                e,
+            )
+        } catch (e: java.io.FileNotFoundException) {
+            // Desapareció a la vez: nada que borrar.
+        }
     }
 
     /** Si la carpeta recordada tiene al menos un fichero de equipo de MAGI. */
@@ -180,6 +336,23 @@ class CarpetaSaf(
         if (!vigente) {
             throw ErrorPlataforma.Carpeta(
                 contexto.getString(R.string.plataforma_carpeta_permiso_retirado)
+            )
+        }
+        return uri
+    }
+
+    private fun requireCarpetaEscritura(): Uri {
+        val uri = requireCarpeta()
+        val escribe = try {
+            contexto.contentResolver.persistedUriPermissions.any {
+                it.uri == uri && it.isWritePermission
+            }
+        } catch (_: SecurityException) {
+            false
+        }
+        if (!escribe) {
+            throw ErrorPlataforma.Carpeta(
+                contexto.getString(R.string.plataforma_carpeta_sin_permiso_escritura)
             )
         }
         return uri

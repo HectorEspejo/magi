@@ -47,6 +47,14 @@ data class AjustesMagi(
     val ajustesMovil: AjustesMovilVista = AjustesMovilVista.POR_DEFECTO,
     /** Ya se pidió el permiso de notificaciones con su porqué. */
     val permisoAvisosPedido: Boolean = false,
+    /** Ya se pidió una vez elegir de nuevo la carpeta con permiso de escritura (F26). */
+    val carpetaEscrituraPedida: Boolean = false,
+    /** Ya se enseñó el aviso único de Syncthing al pasar a escritor (F26). */
+    val avisoSyncthingVisto: Boolean = false,
+    /** Equipo cuyos ajustes de deliberación se siguen (uuid) o null. */
+    val seguirEquipoUuid: String? = null,
+    /** Claves de ajustes de deliberación que son propias del móvil. */
+    val ajustesPropios: Set<String> = emptySet(),
 )
 
 /** Reglas puras de los ajustes: saneado y conversión desde DataStore. */
@@ -89,6 +97,15 @@ object ReglasPreferencias {
             guiaBateriaVista = preferencias[CLAVE_GUIA_BATERIA_VISTA] ?: false,
             ajustesMovil = aAjustesMovil(preferencias),
             permisoAvisosPedido = preferencias[CLAVE_AVISOS_PERMISO_PEDIDO] ?: false,
+            carpetaEscrituraPedida = preferencias[CLAVE_ESCRITURA_PEDIDA] ?: false,
+            avisoSyncthingVisto = preferencias[CLAVE_SYNCTHING_VISTO] ?: false,
+            seguirEquipoUuid = preferencias[CLAVE_SEGUIR_EQUIPO]?.takeIf { it.isNotBlank() },
+            ajustesPropios = preferencias[CLAVE_AJUSTES_PROPIOS]
+                ?.split(',')
+                ?.map { it.trim() }
+                ?.filter { it.isNotEmpty() }
+                ?.toSet()
+                ?: emptySet(),
         )
     }
 
@@ -168,6 +185,12 @@ object ReglasPreferencias {
     val CLAVE_AVISOS_ACTIVADOS = booleanPreferencesKey("avisos_activados")
     val CLAVE_AVISOS_HOSTS_APAGADOS = stringPreferencesKey("avisos_hosts_apagados")
     val CLAVE_AVISOS_PERMISO_PEDIDO = booleanPreferencesKey("avisos_permiso_pedido")
+
+    // Fase 26: permiso de escritura, aviso de Syncthing y ajustes seguidos.
+    val CLAVE_ESCRITURA_PEDIDA = booleanPreferencesKey("carpeta_escritura_pedida")
+    val CLAVE_SYNCTHING_VISTO = booleanPreferencesKey("aviso_syncthing_visto")
+    val CLAVE_SEGUIR_EQUIPO = stringPreferencesKey("seguir_equipo")
+    val CLAVE_AJUSTES_PROPIOS = stringPreferencesKey("ajustes_propios")
 }
 
 /** Un solo almacén por proceso: DataStore exige una instancia única por fichero. */
@@ -326,6 +349,41 @@ class PreferenciasMagi(private val almacen: DataStore<Preferences>) {
     /** Marca que hay que avisar de que la clave del móvil se recreó. */
     suspend fun marcarAvisoClaveRecreada() {
         almacen.edit { it[ReglasPreferencias.CLAVE_AVISO_CLAVE_RECREADA] = true }
+    }
+
+    suspend fun carpetaEscrituraPedida(): Boolean =
+        primeraLectura().carpetaEscrituraPedida
+
+    suspend fun marcarCarpetaEscrituraPedida() {
+        almacen.edit { it[ReglasPreferencias.CLAVE_ESCRITURA_PEDIDA] = true }
+    }
+
+    suspend fun avisoSyncthingVisto(): Boolean =
+        primeraLectura().avisoSyncthingVisto
+
+    suspend fun marcarAvisoSyncthingVisto() {
+        almacen.edit { it[ReglasPreferencias.CLAVE_SYNCTHING_VISTO] = true }
+    }
+
+    suspend fun guardarSeguirEquipo(uuid: String?) {
+        almacen.edit { preferencias ->
+            if (uuid.isNullOrBlank()) {
+                preferencias.remove(ReglasPreferencias.CLAVE_SEGUIR_EQUIPO)
+            } else {
+                preferencias[ReglasPreferencias.CLAVE_SEGUIR_EQUIPO] = uuid
+            }
+        }
+    }
+
+    suspend fun guardarAjustesPropios(claves: Set<String>) {
+        almacen.edit { preferencias ->
+            if (claves.isEmpty()) {
+                preferencias.remove(ReglasPreferencias.CLAVE_AJUSTES_PROPIOS)
+            } else {
+                preferencias[ReglasPreferencias.CLAVE_AJUSTES_PROPIOS] =
+                    claves.sorted().joinToString(",")
+            }
+        }
     }
 
     /** Lee y borra el aviso de clave recreada (se muestra una sola vez). */

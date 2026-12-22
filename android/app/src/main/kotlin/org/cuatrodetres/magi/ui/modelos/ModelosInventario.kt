@@ -126,6 +126,11 @@ data class FichaHostVista(
     val snippetAlConectar: SnippetAlConectarVista? = null,
     /** Marcas de sudo de otros equipos en este host (Fase 25). */
     val marcasSudo: List<MarcaSudoVista> = emptyList(),
+    /** Clave del móvil elegida para este host (Fase 26); null = por defecto. */
+    val claveMovilId: String? = null,
+    val claveMovilNombre: String? = null,
+    /** Permiso OSC 52 del remoto (propio del móvil). */
+    val portapapelesRemoto: Boolean = false,
 )
 
 /** Si el host es un escritorio: el móvil lo enseña pero no lo abre. */
@@ -188,7 +193,6 @@ fun inventarioConSesiones(inventario: InventarioVista, sesiones: List<SesionVist
 fun agruparInventario(inventario: InventarioVista): List<BloqueInventarioVista> {
     val hostsPorGrupo = inventario.hosts.groupBy { it.grupoUuid }
     val bloques = inventario.grupos
-        .sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it.nombre })
         .mapNotNull { grupo ->
             val hosts = hostsPorGrupo[grupo.uuid].orEmpty()
                 .sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it.nombre })

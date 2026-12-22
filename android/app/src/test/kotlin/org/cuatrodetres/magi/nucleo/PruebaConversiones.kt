@@ -91,6 +91,9 @@ class PruebaConversiones {
             verificaciones = null,
             snippetAlConectar = null,
             marcasSudo = emptyList(),
+            claveMovilId = null,
+            claveMovilNombre = null,
+            portapapelesRemoto = false,
         ).aVista()
         assertEquals(2222, ficha.puerto)
         assertEquals(30, ficha.keepaliveSegundos)
@@ -119,6 +122,14 @@ class PruebaConversiones {
             ),
             conflictosHuella = 1U,
             error = null,
+            permisoEscritura = false,
+            enPausa = false,
+            esteEquipo = null,
+            esteEquipoUuid = null,
+            conflictosPendientes = 0U,
+            hostsBorradosPendientes = emptyList(),
+            copiaBorrados = null,
+            quitadoPor = null,
         ).aVista()
         assertEquals(FaseSincronizacionVista.SINCRONIZANDO, estado.fase)
         assertEquals(1, estado.conflictosHuella)

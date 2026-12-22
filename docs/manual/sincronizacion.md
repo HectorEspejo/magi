@@ -110,6 +110,30 @@ Mientras un equipo tenga marcas, los equipos con versiones anteriores a la
 actualizarse; el escritorio lo avisa en el log la primera vez. El formato
 completo está en [`docs/formato-sincronizacion.md`](../formato-sincronizacion.md#79-marca-de-sudo-formato-5).
 
+### El móvil escritor y los ajustes de deliberación (`formato` 6)
+
+Desde la 1.9.0 del escritorio y la app Android 0.4.0, el móvil es un equipo
+escritor más: hace la pasada completa sobre la carpeta SAF, exporta su propio
+`magi-<uuid>.age` con temporal y sustitución, hace copia previa de su base de
+datos, pregunta los borrados masivos y guarda los conflictos. Su fichero nunca
+lleva `marca_sudo` ni `ajustes_deliberacion`. El móvil aparece en la lista de
+equipos de los escritorios como un equipo `android` con su nombre, y se puede
+quitar como a cualquier otro (al quitarlo se cambia la clave; el móvil deja de
+exportar y se reincorpora con uuid nuevo al unirse con la clave nueva). La app
+pide una vez elegir la carpeta con permiso de escritura al actualizar; sin ese
+permiso hace todo menos exportar.
+
+Los escritorios publican sus ajustes de deliberación (carga por núcleo, memoria
+y disco, horas del backup y minutos de salud) solo si alguno difiere de los
+valores por defecto, en el objeto `ajustes_deliberacion` del `formato` 6. Sin
+ajustes propios el fichero sigue saliendo con el formato mínimo de siempre. Los
+equipos leen del 1 al 6; un formato mayor se rechaza como `formato_nuevo` y no
+se aplica a medias. El móvil guarda los ajustes del último fichero bueno de
+cada equipo en `EQUIPOS.ajustes_json` y permite seguirlos desde Ajustes →
+Deliberación; un fichero dañado o ilegible deja los últimos ajustes buenos.
+Formato completo en
+[`docs/formato-sincronizacion.md`](../formato-sincronizacion.md).
+
 ### Abrir un fichero fuera de MAGI
 
 El fichero `magi-<uuid>.age` es un age estándar. Guarda la clave en un fichero

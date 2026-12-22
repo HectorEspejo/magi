@@ -60,6 +60,23 @@ interface AvisosPlataforma {
      * corrigió (informe §5.4). Sin implementación, no persiste nada.
      */
     suspend fun guardarAjustesMovil(ajustes: AjustesMovilVista): List<String> = emptyList()
+
+    // Fase 26: permiso de escritura, aviso de Syncthing y ajustes seguidos.
+    suspend fun carpetaEscrituraPedida(): Boolean = false
+
+    suspend fun marcarCarpetaEscrituraPedida() = Unit
+
+    suspend fun avisoSyncthingVisto(): Boolean = false
+
+    suspend fun marcarAvisoSyncthingVisto() = Unit
+
+    suspend fun seguirEquipoUuid(): String? = null
+
+    suspend fun guardarSeguirEquipo(uuid: String?) = Unit
+
+    suspend fun ajustesPropios(): Set<String> = emptySet()
+
+    suspend fun guardarAjustesPropios(claves: Set<String>) = Unit
 }
 
 /**

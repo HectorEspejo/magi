@@ -48,6 +48,24 @@ fun PantallaMas(
                     alPulsar = { alElegir(SeccionMas.SNIPPETS) },
                 )
                 FilaMas(
+                    glifo = "#",
+                    titulo = stringResource(R.string.etiquetas_titulo),
+                    detalle = stringResource(R.string.mas_snippets_detalle),
+                    alPulsar = { alElegir(SeccionMas.ETIQUETAS) },
+                )
+                FilaMas(
+                    glifo = "⇅",
+                    titulo = stringResource(R.string.ajustes_sincronizacion),
+                    detalle = stringResource(R.string.sync_equipos),
+                    alPulsar = { alElegir(SeccionMas.SINCRONIZACION) },
+                )
+                FilaMas(
+                    glifo = "⚿",
+                    titulo = stringResource(R.string.claves_titulo),
+                    detalle = stringResource(R.string.ajustes_clave_movil),
+                    alPulsar = { alElegir(SeccionMas.CLAVES) },
+                )
+                FilaMas(
                     glifo = "▤",
                     titulo = stringResource(R.string.mas_resultados),
                     detalle = stringResource(R.string.mas_resultados_detalle),
@@ -80,6 +98,9 @@ fun PantallaMas(
 private val SeccionMas.etiqueta: Int
     get() = when (this) {
         SeccionMas.SNIPPETS -> R.string.mas_snippets
+        SeccionMas.ETIQUETAS -> R.string.etiquetas_titulo
+        SeccionMas.SINCRONIZACION -> R.string.ajustes_sincronizacion
+        SeccionMas.CLAVES -> R.string.claves_titulo
         SeccionMas.RESULTADOS -> R.string.mas_resultados
         SeccionMas.REGISTRO -> R.string.mas_registro
         SeccionMas.AJUSTES -> R.string.destino_ajustes

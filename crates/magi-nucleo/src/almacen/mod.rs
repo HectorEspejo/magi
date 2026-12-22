@@ -5,7 +5,11 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use rusqlite::Connection;
 
+/// Alias público de la conexión SQLite para las capas que usan ganchos del núcleo.
+pub type ConexionSqlite = Connection;
+
 pub mod agentes;
+pub mod claves_movil;
 pub mod comprobaciones_servicio;
 pub mod conflictos;
 pub mod deliberaciones;
@@ -246,6 +250,12 @@ impl Almacen {
     /// Propia del equipo; leer el portapapeles, nunca.
     pub fn fijar_portapapeles_remoto(&self, id: i64, permitido: bool) -> Result<()> {
         hosts::fijar_portapapeles_remoto(&self.conexion, id, permitido)
+    }
+
+    /// Fija la clave del móvil con la que entra en este host (propia del
+    /// móvil; no viaja ni sube la versión).
+    pub fn fijar_clave_movil(&self, id: i64, clave_movil_id: Option<i64>) -> Result<()> {
+        hosts::fijar_clave_movil(&self.conexion, id, clave_movil_id)
     }
 
     // Snippets --------------------------------------------------------------
@@ -818,6 +828,50 @@ pub(crate) fn dejar_lapida(
             borrado_en: crate::modelo::fecha_ahora(),
         },
     )
+}
+
+/// Copia `magi.db` con `VACUUM INTO` en `rutas.datos/copias`, con permisos
+/// 600 y rotación a las últimas `conservar`. La usan el móvil y las pruebas;
+/// el escritorio tiene su copia con la ruta de `config.toml`.
+pub fn copiar_base_privada(
+    conexion: &Connection,
+    rutas: &crate::rutas::Rutas,
+    conservar: u64,
+) -> Result<PathBuf> {
+    let directorio = rutas.datos.join("copias");
+    crear_directorio_privado(&directorio)?;
+    let marca = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
+    let mut ruta = directorio.join(format!("magi-{marca}.db"));
+    let mut sufijo = 2u32;
+    while ruta.exists() {
+        ruta = directorio.join(format!("magi-{marca}-{sufijo}.db"));
+        sufijo += 1;
+    }
+    conexion
+        .execute("VACUUM INTO ?1", rusqlite::params![ruta.to_string_lossy()])
+        .with_context(|| format!("copiando la base de datos en {}", ruta.display()))?;
+    crate::ficheros::asegurar_permisos(&ruta, 0o600)?;
+    let conservar = conservar.max(1) as usize;
+    let mut copias: Vec<PathBuf> = fs::read_dir(&directorio)
+        .map(|entradas| {
+            entradas
+                .filter_map(|entrada| entrada.ok().map(|entrada| entrada.path()))
+                .filter(|ruta| {
+                    ruta.file_name()
+                        .and_then(|nombre| nombre.to_str())
+                        .map(|nombre| nombre.starts_with("magi-") && nombre.ends_with(".db"))
+                        .unwrap_or(false)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    copias.sort();
+    if copias.len() > conservar {
+        for antigua in &copias[..copias.len() - conservar] {
+            let _ = fs::remove_file(antigua);
+        }
+    }
+    Ok(ruta)
 }
 
 /// Crea un directorio con permisos 0700 si no existe (para copias y

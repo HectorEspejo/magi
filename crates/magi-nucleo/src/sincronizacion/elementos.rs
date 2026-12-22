@@ -29,7 +29,9 @@ use serde_json::Value;
 use crate::almacen::versiones::{vector_desde_json, Tabla};
 use crate::escritorio::{OpcionesEscritorio, TipoHost};
 use crate::sesiones_persistentes::OrigenFicha;
-use crate::sincronizacion::formato::{FORMATO_1, FORMATO_2, FORMATO_3, FORMATO_4, FORMATO_5};
+use crate::sincronizacion::formato::{
+    FORMATO_1, FORMATO_2, FORMATO_3, FORMATO_4, FORMATO_5, FORMATO_6,
+};
 use crate::sincronizacion::fusion::{nombre_de_contenido, Candidato};
 
 /// Datos de un grupo que viajan (sin `plegado`).
@@ -130,6 +132,20 @@ pub fn formato_a_escribir(conexion: &Connection) -> Result<u32> {
 /// Como [`formato_a_escribir`], diciendo si el fichero llevará alguna marca de
 /// sudo (Fase 25).
 pub fn formato_a_escribir_con_marcas(conexion: &Connection, hay_marcas: bool) -> Result<u32> {
+    formato_a_escribir_con_marcas_y_ajustes(conexion, hay_marcas, false)
+}
+
+/// Como [`formato_a_escribir`], diciendo si el fichero llevará marcas de sudo
+/// (Fase 25) o ajustes de deliberación (Fase 26). El formato 6 solo se usa si
+/// hay ajustes; si no, se queda en el mínimo de siempre.
+pub fn formato_a_escribir_con_marcas_y_ajustes(
+    conexion: &Connection,
+    hay_marcas: bool,
+    hay_ajustes: bool,
+) -> Result<u32> {
+    if hay_ajustes {
+        return Ok(FORMATO_6);
+    }
     if hay_marcas {
         return Ok(FORMATO_5);
     }

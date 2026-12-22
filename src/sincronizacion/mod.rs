@@ -218,10 +218,19 @@ pub fn pasada_con_aviso_y_ajuste(
         } else {
             opciones.marcas_sudo.to_vec()
         };
+    let ajustes_publicados = magi_nucleo::sincronizacion::formato::AjustesDeliberacionDocumento {
+        carga_por_nucleo: config.flota.umbrales.carga_por_nucleo,
+        memoria_pct: config.flota.umbrales.memoria_pct,
+        disco_pct: config.flota.umbrales.disco_pct,
+        backup_horas: config.deliberacion.backup_horas,
+        salud_max_min: config.deliberacion.salud_max_min,
+    };
+    let ajustes_publicados = (!ajustes_publicados.es_por_defecto()).then_some(ajustes_publicados);
     let nucleo = magi_nucleo::sincronizacion::OpcionesPasada {
         politica_borrados: opciones.politica_borrados,
         trabajo_vivo: opciones.trabajo_vivo,
         marcas_sudo: &propias,
+        ajustes_deliberacion: ajustes_publicados.as_ref(),
         al_aplicar: if config.exportar_al_guardar {
             Some(&exportar as &dyn Fn(&Connection))
         } else {

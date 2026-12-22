@@ -7055,35 +7055,12 @@ impl App {
     /// Valida y normaliza la ficha. El tipo manda: un escritorio valida sus
     /// opciones y no arrastra los campos SSH (y al revés).
     fn validar_ficha(&self, datos: &mut DatosHost, host_id: Option<i64>) -> Result<(), String> {
-        modelo::validar_nombre(&datos.nombre)?;
-        if self
-            .almacen
-            .existe_nombre_host(&datos.nombre, host_id)
-            .map_err(|error| error.to_string())?
-        {
-            return Err(format!(
-                "ya existe un host con el nombre «{}»",
-                datos.nombre
-            ));
-        }
-        let tipo_guardado = host_id.and_then(|id| {
-            self.hosts
-                .iter()
-                .find(|host| host.id == id)
-                .map(|host| host.tipo)
-        });
-        let mapa: HashMap<i64, Host> = self
-            .hosts
-            .iter()
-            .cloned()
-            .map(|host| (host.id, host))
-            .collect();
-        modelo::validar_y_normalizar_host(datos, host_id, tipo_guardado, &mapa)?;
-        if datos.tipo.es_ssh() {
-            modelo::validar_keepalive(datos.keepalive_seg)?;
-            modelo::validar_opciones_extra(&datos.opciones_extra)?;
-            validar_reenvios_gestionados(&datos.opciones_extra)?;
-            modelo::normalizar_servicios(&datos.servicios)?;
+        // La validación vive en el núcleo (Fase 26): el móvil usa la misma.
+        // El escritorio conserva el primer error y su orden de siempre.
+        let errores =
+            magi_nucleo::inventario::validar::validar_host(self.almacen.conexion(), host_id, datos);
+        if let Some(error) = errores.first() {
+            return Err(error.mensaje.clone());
         }
         Ok(())
     }
@@ -7384,6 +7361,7 @@ impl App {
             tmux_persistente: false,
             portapapeles_remoto: false,
             sesiones_persistentes: false,
+            clave_movil_id: None,
         };
         self.mensaje("probando la conexión…", false);
         self.iniciar_conexion(host, true);
@@ -13027,24 +13005,6 @@ fn reenvio_de_linea(linea: &str, numero: usize) -> Option<DatosTunel> {
         valor,
         linea: numero,
     })
-}
-
-/// Valida que ninguna línea de `opciones_extra` sea un reenvío que MAGI ya sabe
-/// representar como túnel: esos van a `TUNELES`. Las formas que `ssh` admite y
-/// MAGI no representa (varios destinos en una directiva, reenvíos a un socket
-/// local) siguen siendo opciones extra legítimas, y rechazarlas dejaría hosts
-/// importados imposibles de guardar.
-fn validar_reenvios_gestionados(texto: &str) -> Result<(), String> {
-    for (indice, linea) in texto.lines().enumerate() {
-        if crate::sshconfig::tuneles::reenvio_gestionado(linea) {
-            let directiva = linea.split_whitespace().next().unwrap_or_default();
-            return Err(format!(
-                "línea {}: «{directiva}» ya la gestiona MAGI; usa los túneles de la ficha",
-                indice + 1
-            ));
-        }
-    }
-    Ok(())
 }
 
 /// Instala el hook que restaura el terminal ante un panic.

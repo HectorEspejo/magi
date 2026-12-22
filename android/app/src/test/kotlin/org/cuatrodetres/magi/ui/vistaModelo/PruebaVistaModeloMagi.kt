@@ -87,6 +87,24 @@ class PruebaVistaModeloMagi {
     }
 
     @Test
+    fun lasRutasDeEdicionYConflictosDeLaFase26SeAbren() {
+        val fuente = FuenteNucleoFalsa().apply { inventarioRespuesta = inventarioDePrueba() }
+        val vm = VistaModeloMagi(fuente, ControlBloqueoPrueba(), ambito())
+        vm.iniciar()
+        vm.abrirEdicionHost(null)
+        assertEquals(DetalleVista.FichaEdicion(null), vm.estado.value.detalle)
+        vm.cambiarSucioEdicion(true)
+        vm.pedirDescartarEdicion()
+        assertNotNull(vm.estado.value.cambioEdicionPendiente)
+        vm.cancelarCambioEdicion()
+        assertNull(vm.estado.value.cambioEdicionPendiente)
+        vm.cambiarSucioEdicion(false)
+        vm.volver()
+        vm.abrirConflictos()
+        assertEquals(DetalleVista.Conflictos, vm.estado.value.detalle)
+    }
+
+    @Test
     fun elFiltroSePideAlNucleo() {
         val fuente = FuenteNucleoFalsa().apply { inventarioRespuesta = inventarioDePrueba() }
         val vm = VistaModeloMagi(fuente, ControlBloqueoPrueba(), ambito())

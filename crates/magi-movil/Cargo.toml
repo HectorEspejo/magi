@@ -1,6 +1,6 @@
 [package]
 name = "magi-movil"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 rust-version = "1.86"
 description = "Puerta UniFFI de MAGI para Android: contrato del núcleo compartido"
@@ -29,6 +29,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"
 russh = "0.63"
 vt100 = "0.16"
 zeroize = "1"
+serde_json = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 uniffi = { version = "=0.32.2", features = ["tokio"] }
 

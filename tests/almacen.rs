@@ -153,7 +153,10 @@ fn dejar_como_la_version_once(conexion: &rusqlite::Connection) {
              DROP TABLE IF EXISTS CLAVE_AGENTES;
              DROP TABLE IF EXISTS PERMISO_DESTINOS;
              DROP TABLE IF EXISTS PERMISOS_AGENTE;
-             DROP TABLE IF EXISTS AGENTES;",
+             DROP TABLE IF EXISTS AGENTES;
+             DROP TABLE IF EXISTS CLAVES_MOVIL;
+             ALTER TABLE HOSTS DROP COLUMN clave_movil_id;
+             ALTER TABLE EQUIPOS DROP COLUMN ajustes_json;",
         )
         .unwrap();
     conexion.pragma_update(None, "user_version", 11).unwrap();
@@ -202,7 +205,7 @@ fn migracion_desde_la_uno_tres_recibe_los_ajustes_de_terminal() {
         .conexion()
         .query_row("PRAGMA user_version", [], |fila| fila.get(0))
         .unwrap();
-    assert_eq!(version, 14);
+    assert_eq!(version, magi::almacen::migraciones::VERSION_BD);
     assert_eq!(version, magi::almacen::migraciones::VERSION_BD);
     comprobar_agentes_de_la_18b(&almacen);
     let leido = almacen.obtener_host(host).unwrap();
@@ -240,7 +243,7 @@ fn migracion_once_crea_la_tabla_de_fichas_y_la_columna_del_host() {
         .conexion()
         .query_row("PRAGMA user_version", [], |fila| fila.get(0))
         .unwrap();
-    assert_eq!(version, 14);
+    assert_eq!(version, magi::almacen::migraciones::VERSION_BD);
     assert_eq!(version, magi::almacen::migraciones::VERSION_BD);
     comprobar_agentes_de_la_18b(&almacen);
     let columnas: Vec<String> = almacen
@@ -375,7 +378,7 @@ fn migraciones_doce_y_trece_dejan_las_tablas_de_agentes_de_la_fase_18b() {
         .conexion()
         .query_row("PRAGMA user_version", [], |fila| fila.get(0))
         .unwrap();
-    assert_eq!(version, 14);
+    assert_eq!(version, magi::almacen::migraciones::VERSION_BD);
     assert_eq!(version, magi::almacen::migraciones::VERSION_BD);
 
     for tabla in ["AGENTES", "PERMISOS_AGENTE", "PERMISO_DESTINOS"] {
@@ -462,7 +465,7 @@ fn migraciones_doce_y_trece_dejan_las_tablas_de_agentes_de_la_fase_18b() {
         .conexion()
         .query_row("PRAGMA user_version", [], |fila| fila.get(0))
         .unwrap();
-    assert_eq!(version, 14);
+    assert_eq!(version, magi::almacen::migraciones::VERSION_BD);
 }
 
 /// Una base en 12 sin las tablas de agentes de la Fase 18 (tocada a mano o a
@@ -540,7 +543,7 @@ fn una_base_en_la_doce_con_fichas_y_permisos_lo_anota_en_el_filtro_de_agentes() 
         .conexion()
         .query_row("PRAGMA user_version", [], |fila| fila.get(0))
         .unwrap();
-    assert_eq!(version, 14);
+    assert_eq!(version, magi::almacen::migraciones::VERSION_BD);
     for tabla in ["AGENTES", "PERMISOS_AGENTE", "PERMISO_DESTINOS"] {
         assert!(columnas_de(&almacen, tabla).is_empty(), "{tabla}");
     }
@@ -2135,9 +2138,9 @@ fn una_base_de_datos_de_version_futura_no_se_abre_ni_se_toca() {
 }
 
 /// La base que escribiría la versión siguiente a la que conoce el binario (la
-/// 15, tras la 14 de las marcas de sudo) no se abre ni se toca.
+/// 16, tras la 15 de las claves del móvil) no se abre ni se toca.
 #[test]
-fn una_base_de_datos_en_la_version_quince_no_se_abre_ni_se_toca() {
+fn una_base_de_datos_en_la_version_dieciseis_no_se_abre_ni_se_toca() {
     let directorio = tempfile::tempdir().unwrap();
     let ruta = directorio.path().join("magi.db");
     {
@@ -2146,14 +2149,14 @@ fn una_base_de_datos_en_la_version_quince_no_se_abre_ni_se_toca() {
             .execute_batch(
                 "CREATE TABLE MARCA (valor TEXT); \
                  INSERT INTO MARCA VALUES ('intacta'); \
-                 PRAGMA user_version = 15;",
+                 PRAGMA user_version = 16;",
             )
             .unwrap();
     }
-    assert_eq!(magi::almacen::migraciones::VERSION_BD + 1, 15);
+    assert_eq!(magi::almacen::migraciones::VERSION_BD + 1, 16);
     let antes = std::fs::read(&ruta).unwrap();
     let error = match magi::almacen::abrir(&ruta) {
-        Ok(_) => panic!("la versión 15 no se abre"),
+        Ok(_) => panic!("la versión 16 no se abre"),
         Err(error) => error,
     };
     let mensaje = format!("{error:#}");
@@ -2171,7 +2174,7 @@ fn una_base_de_datos_en_la_version_quince_no_se_abre_ni_se_toca() {
     let version: i64 = conexion
         .query_row("PRAGMA user_version", [], |fila| fila.get(0))
         .unwrap();
-    assert_eq!(version, 15);
+    assert_eq!(version, 16);
 }
 
 /// Una magi.db de una versión futura con un WAL pendiente de recuperar tampoco

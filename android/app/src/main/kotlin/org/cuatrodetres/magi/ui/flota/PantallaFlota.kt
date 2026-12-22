@@ -1,6 +1,8 @@
 package org.cuatrodetres.magi.ui.flota
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
@@ -14,10 +16,15 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -25,6 +32,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -46,12 +54,15 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import org.cuatrodetres.magi.R
 import org.cuatrodetres.magi.ui.componentes.BarraAviso
 import org.cuatrodetres.magi.ui.componentes.BarraAvisoMagi
+import org.cuatrodetres.magi.ui.componentes.BotonCabina
 import org.cuatrodetres.magi.ui.componentes.BotonGlifo
 import org.cuatrodetres.magi.ui.componentes.CabeceraMagi
 import org.cuatrodetres.magi.ui.componentes.CampoBusqueda
+import org.cuatrodetres.magi.ui.componentes.CampoTextoMagi
 import org.cuatrodetres.magi.ui.componentes.MensajeVacio
 import org.cuatrodetres.magi.ui.componentes.Separador
 import org.cuatrodetres.magi.ui.componentes.TipoBarra
@@ -59,6 +70,11 @@ import org.cuatrodetres.magi.ui.componentes.indicadorSincronizacion
 import org.cuatrodetres.magi.ui.fuente.FuenteNucleo
 import org.cuatrodetres.magi.ui.fuente.FuenteNucleoVacia
 import org.cuatrodetres.magi.ui.modelos.AjustesMovilVista
+import org.cuatrodetres.magi.ui.modelos.ElementoBorradoVista
+import org.cuatrodetres.magi.ui.modelos.FaseSincronizacionVista
+import org.cuatrodetres.magi.ui.modelos.GrupoVista
+import org.cuatrodetres.magi.ui.modelos.ResultadoAccion
+import org.cuatrodetres.magi.ui.modelos.ResultadoNucleoVista
 import org.cuatrodetres.magi.ui.modelos.BloqueFlotaVista
 import org.cuatrodetres.magi.ui.modelos.EstadoFlotaVista
 import org.cuatrodetres.magi.ui.modelos.FichaHostVista
@@ -88,6 +104,11 @@ fun PantallaFlota(
     alAbrirAsistente: (PasoAsistente) -> Unit,
     alAbrirAjustes: () -> Unit,
     modifier: Modifier = Modifier,
+    alEditarHost: (String?) -> Unit = {},
+    alPedirBorrar: (List<ElementoBorradoVista>) -> Unit = {},
+    alAbrirConflictos: () -> Unit = {},
+    alProbarInstalar: (String) -> Unit = {},
+    alAbrirFicha: (String) -> Unit = {},
     vistaModelo: VistaModeloFlota = viewModel(
         key = "magi-flota",
         factory = viewModelFactory { initializer { VistaModeloFlota(fuente) } },
@@ -95,6 +116,14 @@ fun PantallaFlota(
 ) {
     val estado by vistaModelo.estado.collectAsStateWithLifecycle()
     val propietarioCiclo = LocalLifecycleOwner.current
+    val alcance = rememberCoroutineScope()
+    var dialogoGrupo by remember { mutableStateOf<Pair<String?, String>?>(null) }
+    var dialogoMover by remember { mutableStateOf<List<String>?>(null) }
+    var dialogoEtiquetas by remember { mutableStateOf<List<String>?>(null) }
+    var etiquetasPoner by remember { mutableStateOf("") }
+    var etiquetasQuitar by remember { mutableStateOf("") }
+
+    suspend fun refrescar() { vistaModelo.alVolverALaVista() }
 
     // Arranque: grupos, flota y primer sondeo manual.
     LaunchedEffect(Unit) { vistaModelo.iniciar() }
@@ -131,9 +160,28 @@ fun PantallaFlota(
                 ListaFlota(
                     estado = estado,
                     vistaModelo = vistaModelo,
+                    fuente = fuente,
                     alConectar = alConectar,
                     alAbrirAsistente = alAbrirAsistente,
                     alAbrirAjustes = alAbrirAjustes,
+                    alAbrirFicha = alAbrirFicha,
+                    alEditarHost = alEditarHost,
+                    alPedirNuevoGrupo = { dialogoGrupo = null to "" },
+                    alRenombrarGrupo = { uuid -> estado.grupos.firstOrNull { it.uuid == uuid }?.let { dialogoGrupo = uuid to it.nombre } },
+                    alMoverGrupo = { uuid, dir ->
+                        val orden = estado.grupos.map { it.uuid }.toMutableList()
+                        val i = orden.indexOf(uuid)
+                        val j = i + dir
+                        if (i >= 0 && j in orden.indices) {
+                            val tmp = orden[i]; orden[i] = orden[j]; orden[j] = tmp
+                            alcance.launch { fuente.ordenarGrupos(orden); refrescar() }
+                        }
+                    },
+                    alBorrarGrupo = { uuid -> alPedirBorrar(listOf(ElementoBorradoVista("grupo", uuid))) },
+                    alAbrirConflictos = alAbrirConflictos,
+                    alMoverSeleccion = { dialogoMover = it },
+                    alEtiquetarSeleccion = { etiquetasPoner = ""; etiquetasQuitar = ""; dialogoEtiquetas = it },
+                    alBorrarSeleccion = { hosts -> alPedirBorrar(hosts.map { ElementoBorradoVista("host", it) }) },
                     modifier = Modifier.weight(0.42f),
                 )
                 Box(
@@ -149,6 +197,9 @@ fun PantallaFlota(
                         alConectar = alConectar,
                         alAbrirServicios = alAbrirServicios,
                         alAbrirSnippets = alAbrirSnippets,
+                        alEditarHost = alEditarHost,
+                        alPedirBorrar = alPedirBorrar,
+                        alProbarInstalar = alProbarInstalar,
                         modifier = Modifier.weight(0.58f),
                     )
                 } else {
@@ -165,14 +216,36 @@ fun PantallaFlota(
                 alConectar = alConectar,
                 alAbrirServicios = alAbrirServicios,
                 alAbrirSnippets = alAbrirSnippets,
+                alEditarHost = alEditarHost,
+                alPedirBorrar = alPedirBorrar,
+                alProbarInstalar = alProbarInstalar,
                 modifier = Modifier.fillMaxSize(),
             )
             else -> ListaFlota(
                 estado = estado,
                 vistaModelo = vistaModelo,
+                fuente = fuente,
                 alConectar = alConectar,
                 alAbrirAsistente = alAbrirAsistente,
                 alAbrirAjustes = alAbrirAjustes,
+                alAbrirFicha = alAbrirFicha,
+                alEditarHost = alEditarHost,
+                alPedirNuevoGrupo = { dialogoGrupo = null to "" },
+                alRenombrarGrupo = { uuid -> estado.grupos.firstOrNull { it.uuid == uuid }?.let { dialogoGrupo = uuid to it.nombre } },
+                alMoverGrupo = { uuid, dir ->
+                    val orden = estado.grupos.map { it.uuid }.toMutableList()
+                    val i = orden.indexOf(uuid)
+                    val j = i + dir
+                    if (i >= 0 && j in orden.indices) {
+                        val tmp = orden[i]; orden[i] = orden[j]; orden[j] = tmp
+                        alcance.launch { fuente.ordenarGrupos(orden); refrescar() }
+                    }
+                },
+                alBorrarGrupo = { uuid -> alPedirBorrar(listOf(ElementoBorradoVista("grupo", uuid))) },
+                alAbrirConflictos = alAbrirConflictos,
+                alMoverSeleccion = { dialogoMover = it },
+                alEtiquetarSeleccion = { etiquetasPoner = ""; etiquetasQuitar = ""; dialogoEtiquetas = it },
+                alBorrarSeleccion = { hosts -> alPedirBorrar(hosts.map { ElementoBorradoVista("host", it) }) },
                 modifier = Modifier.fillMaxSize(),
             )
         }
@@ -184,6 +257,78 @@ fun PantallaFlota(
             }
         }
     }
+
+    dialogoGrupo?.let { (uuid, nombre) ->
+        var texto by remember(uuid, nombre) { mutableStateOf(nombre) }
+        AlertDialog(
+            onDismissRequest = { dialogoGrupo = null },
+            title = { Text(if (uuid == null) "Nuevo grupo" else "Renombrar grupo") },
+            text = { CampoTextoMagi(texto, { texto = it }, "Nombre") },
+            confirmButton = {
+                TextButton(onClick = {
+                    dialogoGrupo = null
+                    alcance.launch {
+                        if (uuid == null) {
+                            val r = fuente.crearGrupo(texto)
+                            if (r is ResultadoNucleoVista.Error) vistaModelo.mostrarAviso(r.mensaje)
+                        } else {
+                            val r = fuente.renombrarGrupo(uuid, texto)
+                            if (r is ResultadoAccion.Error) vistaModelo.mostrarAviso(r.mensaje)
+                        }
+                        refrescar()
+                    }
+                }) { Text("Guardar") }
+            },
+            dismissButton = { TextButton(onClick = { dialogoGrupo = null }) { Text("Cancelar") } },
+        )
+    }
+    dialogoMover?.let { hosts ->
+        AlertDialog(
+            onDismissRequest = { dialogoMover = null },
+            title = { Text(stringResource(R.string.flota_mover_grupo)) },
+            text = {
+                Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                    TextButton(onClick = {
+                        dialogoMover = null
+                        alcance.launch { fuente.moverAGrupo(hosts, null); vistaModelo.salirSeleccion(); refrescar() }
+                    }) { Text("sin grupo") }
+                    for (grupo in estado.grupos) {
+                        TextButton(onClick = {
+                            dialogoMover = null
+                            alcance.launch { fuente.moverAGrupo(hosts, grupo.uuid); vistaModelo.salirSeleccion(); refrescar() }
+                        }) { Text(grupo.nombre) }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { dialogoMover = null }) { Text("Cancelar") } },
+        )
+    }
+    dialogoEtiquetas?.let { hosts ->
+        AlertDialog(
+            onDismissRequest = { dialogoEtiquetas = null },
+            title = { Text(stringResource(R.string.flota_etiquetas)) },
+            text = {
+                Column {
+                    CampoTextoMagi(etiquetasPoner, { etiquetasPoner = it }, "Poner etiquetas (separadas por espacios)")
+                    CampoTextoMagi(etiquetasQuitar, { etiquetasQuitar = it }, "Quitar etiquetas")
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val poner = etiquetasPoner.split(" ", ",", "\n").map { it.trim() }.filter { it.isNotEmpty() }
+                    val quitar = etiquetasQuitar.split(" ", ",", "\n").map { it.trim() }.filter { it.isNotEmpty() }
+                    dialogoEtiquetas = null
+                    alcance.launch {
+                        val r = fuente.etiquetarHosts(hosts, poner, quitar)
+                        if (r is ResultadoAccion.Error) vistaModelo.mostrarAviso(r.mensaje)
+                        vistaModelo.salirSeleccion()
+                        refrescar()
+                    }
+                }) { Text("Aplicar") }
+            },
+            dismissButton = { TextButton(onClick = { dialogoEtiquetas = null }) { Text("Cancelar") } },
+        )
+    }
 }
 
 /** Lista de Flota con su cabecera, búsqueda, grupos plegables y deslizar. */
@@ -191,9 +336,20 @@ fun PantallaFlota(
 private fun ListaFlota(
     estado: EstadoFlotaUi,
     vistaModelo: VistaModeloFlota,
+    fuente: FuenteNucleo,
     alConectar: (String) -> Unit,
     alAbrirAsistente: (PasoAsistente) -> Unit,
     alAbrirAjustes: () -> Unit,
+    alAbrirFicha: (String) -> Unit,
+    alEditarHost: (String?) -> Unit,
+    alPedirNuevoGrupo: () -> Unit,
+    alRenombrarGrupo: (String) -> Unit,
+    alMoverGrupo: (String, Int) -> Unit,
+    alBorrarGrupo: (String) -> Unit,
+    alAbrirConflictos: () -> Unit,
+    alMoverSeleccion: (List<String>) -> Unit,
+    alEtiquetarSeleccion: (List<String>) -> Unit,
+    alBorrarSeleccion: (List<String>) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     var menuAbierto by remember { mutableStateOf(false) }
@@ -221,16 +377,32 @@ private fun ListaFlota(
             },
     ) {
         Box {
-            CabeceraMagi(
-                titulo = stringResource(R.string.flota_titulo),
-                indicador = if (estado.sondeando) {
-                    stringResource(R.string.flota_sondeando, estado.leidos, total)
-                } else {
-                    indicador.glifo + " " + indicador.texto
-                },
-                colorIndicador = if (estado.sondeando) Paleta.AMBAR else indicador.color,
-                alAbrirMenu = { menuAbierto = true },
-            )
+            if (estado.seleccion) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(horizontal = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    BotonGlifo("✕", stringResource(R.string.accion_cancelar), alPulsar = { vistaModelo.salirSeleccion() })
+                    Text(
+                        text = stringResource(R.string.flota_seleccionados, estado.seleccionados.size),
+                        style = MaterialTheme.typography.titleSmall,
+                        color = Paleta.TEXTO,
+                        modifier = Modifier.weight(1f).padding(start = 4.dp),
+                    )
+                    BotonCabina(stringResource(R.string.flota_todo_filtrado), alPulsar = { vistaModelo.seleccionarTodoFiltrado() })
+                }
+            } else {
+                CabeceraMagi(
+                    titulo = stringResource(R.string.flota_titulo),
+                    indicador = if (estado.sondeando) {
+                        stringResource(R.string.flota_sondeando, estado.leidos, total)
+                    } else {
+                        indicador.glifo + " " + indicador.texto
+                    },
+                    colorIndicador = if (estado.sondeando) Paleta.AMBAR else indicador.color,
+                    alAbrirMenu = { menuAbierto = true },
+                )
+            }
             DropdownMenu(expanded = menuAbierto, onDismissRequest = { menuAbierto = false }) {
                 DropdownMenuItem(
                     text = { Text(stringResource(R.string.flota_menu_sincronizar)) },
@@ -253,24 +425,66 @@ private fun ListaFlota(
                         alAbrirAjustes()
                     },
                 )
+                DropdownMenuItem(
+                    text = { Text(stringResource(R.string.flota_seleccionar)) },
+                    onClick = {
+                        menuAbierto = false
+                        vistaModelo.iniciarSeleccion()
+                    },
+                )
+                DropdownMenuItem(
+                    text = { Text(stringResource(R.string.flota_nuevo_grupo)) },
+                    onClick = {
+                        menuAbierto = false
+                        alPedirNuevoGrupo()
+                    },
+                )
+                DropdownMenuItem(
+                    text = { Text(stringResource(R.string.flota_crear_host)) },
+                    onClick = {
+                        menuAbierto = false
+                        alEditarHost(null)
+                    },
+                )
             }
         }
 
-        CampoBusqueda(texto = estado.filtro, alCambiar = vistaModelo::cambiarFiltro)
+        if (!estado.seleccion) {
+            CampoBusqueda(texto = estado.filtro, alCambiar = vistaModelo::cambiarFiltro)
+        }
 
         if (estado.sincronizando) {
             BarraAviso(texto = indicador.texto, tipo = TipoBarra.AVISO)
         }
+        if (estado.sincronizacion.sinEscritura) {
+            BarraAviso(texto = stringResource(R.string.sync_aviso_sin_escritura), tipo = TipoBarra.AVISO)
+        } else if (estado.sincronizacion.enPausa || estado.sincronizacion.fase == FaseSincronizacionVista.EN_PAUSA) {
+            BarraAviso(texto = stringResource(R.string.sync_aviso_en_pausa), tipo = TipoBarra.AVISO)
+        } else if (estado.sincronizacion.fase == FaseSincronizacionVista.QUITADO) {
+            BarraAviso(texto = stringResource(R.string.sync_fase_quitado), tipo = TipoBarra.ERROR)
+        }
+        if (estado.sincronizacion.conflictosPendientes > 0 && !estado.seleccion) {
+            BarraAviso(
+                texto = estado.sincronizacion.conflictosPendientes.toString() + " conflictos pendientes",
+                tipo = TipoBarra.AVISO,
+                textoAccion = stringResource(R.string.sync_conflictos_titulo),
+                alAccion = alAbrirConflictos,
+            )
+        }
 
         when {
-            estado.hosts.isEmpty() && !estado.cargando -> MensajeVacio(
-                titulo = stringResource(R.string.hosts_vacio_titulo),
-                detalle = stringResource(R.string.hosts_vacio_detalle),
-                glifo = "▣",
-                textoBoton = stringResource(R.string.hosts_vacio_boton),
-                alPulsar = { alAbrirAsistente(PasoAsistente.UNIR_CLAVE) },
-                modifier = Modifier.weight(1f),
-            )
+            estado.hosts.isEmpty() && !estado.cargando -> Column(modifier = Modifier.weight(1f)) {
+                MensajeVacio(
+                    titulo = stringResource(R.string.hosts_vacio_titulo),
+                    detalle = stringResource(R.string.hosts_vacio_detalle),
+                    glifo = "▣",
+                    modifier = Modifier.weight(1f),
+                )
+                Row(modifier = Modifier.fillMaxWidth().padding(12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    BotonCabina(stringResource(R.string.flota_crear_host), alPulsar = { alEditarHost(null) }, primario = true, modifier = Modifier.weight(1f))
+                    BotonCabina(stringResource(R.string.flota_configurar_sincronizacion), alPulsar = { alAbrirAsistente(PasoAsistente.UNIR_CLAVE) }, modifier = Modifier.weight(1f))
+                }
+            }
             estado.visibles.isEmpty() -> MensajeVacio(
                 titulo = stringResource(R.string.hosts_vacio_busqueda_titulo),
                 detalle = stringResource(R.string.hosts_vacio_busqueda_detalle),
@@ -281,23 +495,46 @@ private fun ListaFlota(
                 items(items = estado.bloques, key = { bloque -> bloque.clave }) { bloque ->
                     BloqueFlota(
                         bloque = bloque,
+                        estado = estado,
                         alPlegar = vistaModelo::plegarGrupo,
-                        alAbrirFicha = vistaModelo::abrirFicha,
+                        alAbrirFicha = alAbrirFicha,
                         alConectar = alConectar,
+                        alAlternarSeleccion = vistaModelo::alternarSeleccion,
+                        alIniciarSeleccion = { uuid -> vistaModelo.iniciarSeleccion(uuid) },
+                        alRenombrarGrupo = alRenombrarGrupo,
+                        alMoverGrupo = alMoverGrupo,
+                        alBorrarGrupo = alBorrarGrupo,
                     )
                 }
+            }
+        }
+        if (estado.seleccion && estado.seleccionados.isNotEmpty()) {
+            Row(
+                modifier = Modifier.fillMaxWidth().background(Paleta.SUPERFICIE).padding(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                BotonCabina(stringResource(R.string.flota_mover_grupo), alPulsar = { alMoverSeleccion(estado.seleccionados.toList()) }, modifier = Modifier.weight(1f))
+                BotonCabina(stringResource(R.string.flota_etiquetas), alPulsar = { alEtiquetarSeleccion(estado.seleccionados.toList()) }, modifier = Modifier.weight(1f))
+                BotonCabina(stringResource(R.string.flota_borrar), alPulsar = { alBorrarSeleccion(estado.seleccionados.toList()) }, destructivo = true, modifier = Modifier.weight(1f))
             }
         }
     }
 }
 
 /** Cabecera de grupo y sus filas (o solo la cabecera si está plegado). */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun BloqueFlota(
     bloque: BloqueFlotaVista,
+    estado: EstadoFlotaUi,
     alPlegar: (String) -> Unit,
     alAbrirFicha: (String) -> Unit,
     alConectar: (String) -> Unit,
+    alAlternarSeleccion: (String) -> Unit,
+    alIniciarSeleccion: (String) -> Unit,
+    alRenombrarGrupo: (String) -> Unit,
+    alMoverGrupo: (String, Int) -> Unit,
+    alBorrarGrupo: (String) -> Unit,
 ) {
     val titulo = bloque.grupoNombre ?: stringResource(R.string.flota_sin_grupo)
     if (bloque.grupoUuid != null) {
@@ -331,13 +568,30 @@ private fun BloqueFlota(
                 text = " (" + bloque.numHosts + ")",
                 style = MaterialTheme.typography.labelMedium,
                 color = Paleta.GRIS,
+                modifier = Modifier.weight(1f),
             )
+            if (bloque.grupoUuid != null) {
+                var menu by remember { mutableStateOf(false) }
+                Box {
+                    BotonGlifo("⋮", "Acciones del grupo", alPulsar = { menu = true })
+                    DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                        DropdownMenuItem(text = { Text("Renombrar") }, onClick = { menu = false; alRenombrarGrupo(bloque.grupoUuid) })
+                        DropdownMenuItem(text = { Text("Subir") }, onClick = { menu = false; alMoverGrupo(bloque.grupoUuid, -1) })
+                        DropdownMenuItem(text = { Text("Bajar") }, onClick = { menu = false; alMoverGrupo(bloque.grupoUuid, 1) })
+                        DropdownMenuItem(text = { Text("Borrar") }, onClick = { menu = false; alBorrarGrupo(bloque.grupoUuid) })
+                    }
+                }
+            }
         }
     }
     if (!bloque.plegado) {
         bloque.hosts.forEach { host ->
             FilaFlota(
                 host = host,
+                seleccion = estado.seleccion,
+                seleccionado = host.uuid in estado.seleccionados,
+                alAlternarSeleccion = { alAlternarSeleccion(host.uuid) },
+                alIniciarSeleccion = { alIniciarSeleccion(host.uuid) },
                 alAbrirFicha = alAbrirFicha,
                 alConectar = alConectar,
             )
@@ -346,9 +600,14 @@ private fun BloqueFlota(
 }
 
 /** Fila de dos líneas de un host en Flota (mockup §6.1). */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun FilaFlota(
     host: HostFlotaVista,
+    seleccion: Boolean,
+    seleccionado: Boolean,
+    alAlternarSeleccion: () -> Unit,
+    alIniciarSeleccion: () -> Unit,
     alAbrirFicha: (String) -> Unit,
     alConectar: (String) -> Unit,
 ) {
@@ -373,13 +632,19 @@ private fun FilaFlota(
         modifier = Modifier
             .fillMaxWidth()
             .heightIn(min = 64.dp)
-            .clickable(onClickLabel = stringResource(R.string.flota_abrir_ficha, host.nombre)) {
-                alAbrirFicha(host.uuid)
-            }
+            .combinedClickable(
+                onClick = {
+                    if (seleccion) alAlternarSeleccion() else alAbrirFicha(host.uuid)
+                },
+                onLongClick = { if (!seleccion) alIniciarSeleccion() else alAlternarSeleccion() },
+            )
             .semantics(mergeDescendants = true) { contentDescription = descripcion }
-            .padding(start = 12.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+            .padding(start = if (seleccion) 4.dp else 12.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
+        if (seleccion) {
+            Checkbox(checked = seleccionado, onCheckedChange = { alAlternarSeleccion() })
+        }
         Column(modifier = Modifier.weight(1f)) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -450,6 +715,9 @@ private fun DetalleFlota(
     alConectar: (String) -> Unit,
     alAbrirServicios: (String) -> Unit,
     alAbrirSnippets: (String) -> Unit,
+    alEditarHost: (String?) -> Unit,
+    alPedirBorrar: (List<ElementoBorradoVista>) -> Unit,
+    alProbarInstalar: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val ficha = estado.ficha
@@ -471,13 +739,11 @@ private fun DetalleFlota(
         alConectar = { alConectar(ficha.uuid) },
         alAbrirServicios = { alAbrirServicios(ficha.uuid) },
         alAbrirSnippets = { alAbrirSnippets(ficha.uuid) },
-        alAlternarTunel = { tunel: TunelVista ->
-            // La ficha de la F11 gestiona los túneles a través del ViewModel
-            // principal; la Fase 14 deja el botón en la ficha del host y el
-            // cableado lo pone AppMagi (android-estructura).
-            Unit
-        },
+        alAlternarTunel = { tunel: TunelVista -> Unit },
         modifier = modifier,
+        alEditar = { alEditarHost(ficha.uuid) },
+        alBorrar = { alPedirBorrar(listOf(ElementoBorradoVista("host", ficha.uuid))) },
+        alProbarInstalar = { alProbarInstalar(ficha.uuid) },
     )
 }
 

@@ -38,6 +38,9 @@ data class EstadoFlotaUi(
     /** Estado completo de la sincronización (indicador ⇅ de la cabecera). */
     val sincronizacion: EstadoSincronizacionVista = EstadoSincronizacionVista(),
     val aviso: AvisoVista? = null,
+    /** Modo selección múltiple (Fase 26). */
+    val seleccion: Boolean = false,
+    val seleccionados: Set<String> = emptySet(),
 ) {
     /** Hay una pasada de sincronización en curso. */
     val sincronizando: Boolean
@@ -220,6 +223,32 @@ class VistaModeloFlota(
         _estado.update { it.copy(filtro = texto) }
     }
 
+    fun iniciarSeleccion(uuid: String? = null) {
+        _estado.update { actual ->
+            actual.copy(
+                seleccion = true,
+                seleccionados = if (uuid != null) actual.seleccionados + uuid else actual.seleccionados,
+            )
+        }
+    }
+
+    fun salirSeleccion() {
+        _estado.update { it.copy(seleccion = false, seleccionados = emptySet()) }
+    }
+
+    fun alternarSeleccion(uuid: String) {
+        _estado.update { actual ->
+            val seleccionados = if (uuid in actual.seleccionados) actual.seleccionados - uuid else actual.seleccionados + uuid
+            actual.copy(seleccionados = seleccionados)
+        }
+    }
+
+    fun seleccionarTodoFiltrado() {
+        _estado.update { actual ->
+            actual.copy(seleccionados = actual.visibles.map { it.uuid }.toSet())
+        }
+    }
+
     fun plegarGrupo(uuid: String) {
         val grupo = _estado.value.grupos.firstOrNull { it.uuid == uuid } ?: return
         val plegado = !grupo.plegado
@@ -300,6 +329,10 @@ class VistaModeloFlota(
             if (_estado.value.hostSeleccionado != hostUuid) return@launch
             _estado.update { it.copy(tunelesFicha = tuneles) }
         }
+    }
+
+    fun mostrarAviso(mensaje: String, esError: Boolean = true) {
+        avisoNucleo(mensaje)
     }
 
     fun limpiarAviso(identificador: Long) {

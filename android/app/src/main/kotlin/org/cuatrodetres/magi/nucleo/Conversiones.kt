@@ -190,6 +190,9 @@ fun FichaHost.aVista(): FichaHostVista = FichaHostVista(
     verificaciones = verificaciones?.aVista(),
     snippetAlConectar = snippetAlConectar?.aVista(),
     marcasSudo = marcasSudo.map { it.aVista() },
+    claveMovilId = claveMovilId,
+    claveMovilNombre = claveMovilNombre,
+    portapapelesRemoto = portapapelesRemoto,
 )
 
 // ===========================================================================
@@ -203,6 +206,9 @@ fun FaseSincronizacion.aVista(): FaseSincronizacionVista = when (this) {
     FaseSincronizacion.SINCRONIZANDO -> FaseSincronizacionVista.SINCRONIZANDO
     FaseSincronizacion.ESPERANDO_CLAVE -> FaseSincronizacionVista.ESPERANDO_CLAVE
     FaseSincronizacion.ERROR_CARPETA -> FaseSincronizacionVista.ERROR_CARPETA
+    FaseSincronizacion.ACTIVA_SIN_ESCRITURA -> FaseSincronizacionVista.ACTIVA_SIN_ESCRITURA
+    FaseSincronizacion.EN_PAUSA -> FaseSincronizacionVista.EN_PAUSA
+    FaseSincronizacion.QUITADO -> FaseSincronizacionVista.QUITADO
 }
 
 fun EstadoEquipo.aVista(): EstadoEquipoVista = when (this) {
@@ -232,6 +238,14 @@ fun EstadoSincronizacion.aVista(): EstadoSincronizacionVista = EstadoSincronizac
     equipos = equipos.map { it.aVista() },
     conflictosHuella = conflictosHuella.toInt(),
     error = error,
+    permisoEscritura = permisoEscritura,
+    enPausa = enPausa,
+    esteEquipo = esteEquipo,
+    esteEquipoUuid = esteEquipoUuid,
+    conflictosPendientes = conflictosPendientes.toInt(),
+    hostsBorradosPendientes = hostsBorradosPendientes,
+    copiaBorrados = copiaBorrados,
+    quitadoPor = quitadoPor,
 )
 
 fun ConflictoHuella.aVista(): ConflictoHuellaVista = ConflictoHuellaVista(
@@ -469,6 +483,8 @@ fun ErrorNucleo.mensajeLegible(): String = when (this) {
     is ErrorNucleo.SudoRechazada ->
         "La contraseña de sudo es incorrecta: se ha olvidado; vuelve a pedirla."
     is ErrorNucleo.SinPermiso -> "Sin permiso: pide la contraseña de sudo."
+    is ErrorNucleo.NecesitaFrase -> "La clave necesita frase."
+    is ErrorNucleo.FraseIncorrecta -> "La frase no abre la clave."
     is ErrorNucleo.General -> detalle
 }
 

@@ -15,6 +15,7 @@ pub mod escritorio;
 pub mod ficheros;
 pub mod flota;
 pub mod instalar_clave;
+pub mod inventario;
 pub mod llavero;
 pub mod llavero_fichero;
 pub mod modelo;
