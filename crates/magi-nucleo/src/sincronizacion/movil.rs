@@ -477,6 +477,9 @@ pub fn pasada_movil(
     } else {
         super::aplicar_ajustes_leidos(conexion, &leidos)?
     };
+    if !leidos.is_empty() {
+        super::aplicar_aviso_push_leidos(conexion, &leidos)?;
+    }
 
     // 8. Huellas: las aceptadas aquí viajan en el fichero propio (se exportan
     //    desde known_hosts); las ajenas se importan con la misma política.

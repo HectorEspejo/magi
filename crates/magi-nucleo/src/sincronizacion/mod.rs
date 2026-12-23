@@ -423,6 +423,34 @@ pub fn documento_propio_con_publicaciones(
     marcas_sudo: &[formato::MarcaSudoDocumento],
     ajustes_deliberacion: Option<&formato::AjustesDeliberacionDocumento>,
 ) -> Result<Documento> {
+    let aviso_push = equipos_bd::este(conexion)?
+        .aviso_push_json
+        .as_deref()
+        .and_then(crate::sesiones_persistentes::avisos::AvisoPush::desde_json)
+        .map(|aviso| formato::AvisoPushDocumento {
+            direccion: aviso.direccion,
+            desde: aviso.desde,
+        });
+    documento_propio_con_publicaciones_y_aviso(
+        conexion,
+        rutas,
+        app,
+        marcas_sudo,
+        ajustes_deliberacion,
+        aviso_push.as_ref(),
+    )
+}
+
+/// Como [`documento_propio_con_publicaciones`], con la dirección de avisos
+/// explícita (pruebas y llamadas que la fijan).
+pub fn documento_propio_con_publicaciones_y_aviso(
+    conexion: &Connection,
+    rutas: &Rutas,
+    app: &str,
+    marcas_sudo: &[formato::MarcaSudoDocumento],
+    ajustes_deliberacion: Option<&formato::AjustesDeliberacionDocumento>,
+    aviso_push: Option<&formato::AvisoPushDocumento>,
+) -> Result<Documento> {
     let este = equipos_bd::este(conexion)?;
     let candidatos = elementos::estado_local(conexion, &rutas.hogar)?;
     let mut elementos = Vec::new();
@@ -463,11 +491,13 @@ pub fn documento_propio_con_publicaciones(
     // El formato se decide con el inventario de este equipo, no con una
     // constante (D220): solo sube a 2 cuando hay algún escritorio.
     let ajustes_deliberacion = ajustes_deliberacion.cloned();
+    let aviso_push = aviso_push.cloned();
     Ok(Documento {
-        formato: elementos::formato_a_escribir_con_marcas_y_ajustes(
+        formato: elementos::formato_a_escribir_con_todo(
             conexion,
             !marcas_sudo.is_empty(),
             ajustes_deliberacion.is_some(),
+            aviso_push.is_some(),
         )?,
         app: app.to_string(),
         equipo: EquipoDocumento {
@@ -483,6 +513,7 @@ pub fn documento_propio_con_publicaciones(
         equipos_quitados,
         marca_sudo: marcas_sudo.to_vec(),
         ajustes_deliberacion,
+        aviso_push,
     })
 }
 
@@ -499,6 +530,7 @@ pub fn hash_canonico(documento: &Documento) -> Result<String> {
         equipos_quitados: &'a [formato::EquipoQuitadoDocumento],
         marca_sudo: &'a [formato::MarcaSudoDocumento],
         ajustes_deliberacion: &'a Option<formato::AjustesDeliberacionDocumento>,
+        aviso_push: &'a Option<formato::AvisoPushDocumento>,
     }
     let canonico = Canonico {
         formato: documento.formato,
@@ -509,6 +541,7 @@ pub fn hash_canonico(documento: &Documento) -> Result<String> {
         equipos_quitados: &documento.equipos_quitados,
         marca_sudo: &documento.marca_sudo,
         ajustes_deliberacion: &documento.ajustes_deliberacion,
+        aviso_push: &documento.aviso_push,
     };
     let json = serde_json::to_string(&canonico)?;
     Ok(cifrado::sha256_hex(json.as_bytes()))
@@ -761,6 +794,31 @@ pub(crate) fn aplicar_ajustes_leidos(
         }
     }
     Ok(cambio)
+}
+
+/// Rehace `EQUIPOS.aviso_push_json` con el `aviso_push` de cada fichero leído
+/// (Fase 27). Un fichero que no se pudo leer (dañado, sin clave, formato nuevo)
+/// no está en `leidos` y deja la última dirección buena de ese equipo.
+pub(crate) fn aplicar_aviso_push_leidos(
+    conexion: &Connection,
+    leidos: &[FicheroLeido],
+) -> Result<()> {
+    for leido in leidos {
+        let Some(equipo) = equipos_bd::por_uuid(conexion, &leido.uuid)? else {
+            continue;
+        };
+        let nuevo = match &leido.documento.aviso_push {
+            Some(aviso) => Some(
+                serde_json::to_string(aviso)
+                    .map_err(|error| anyhow::anyhow!("serializando aviso_push: {error}"))?,
+            ),
+            None => None,
+        };
+        if equipo.aviso_push_json.as_deref() != nuevo.as_deref() {
+            equipos_bd::fijar_aviso_push_json(conexion, equipo.id, nuevo.as_deref())?;
+        }
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)] // el cuerpo de las pasadas; ver `pasada_con_ajuste`
@@ -1128,6 +1186,10 @@ fn pasada_interna(
     // fichero leído; uno ilegible no está en `leidos` y deja los últimos buenos.
     if !leidos.is_empty() {
         aplicar_ajustes_leidos(conexion, &leidos)?;
+    }
+    // La dirección de avisos del móvil (Fase 27): igual.
+    if !leidos.is_empty() {
+        aplicar_aviso_push_leidos(conexion, &leidos)?;
     }
 
     // Marcas de sudo (Fase 25): si no hubo cambios de inventario, se rehacen

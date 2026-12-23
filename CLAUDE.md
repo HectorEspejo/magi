@@ -6,12 +6,12 @@ MAGI es un gestor SSH de terminal (TUI) con estética de cabina técnica, operad
 Desde la Fase 9 es software libre (MIT OR Apache-2.0) y se distribuye como paquete `magi-ssh` (el comando es `magi`): AUR `magi-ssh-bin`, tap `HectorEspejo/homebrew-tap` y tarballs de GitHub Releases. El repositorio, `HectorEspejo/magi`, es público; la primera versión publicada es la 1.6.1, con macOS y Termux en pruebas y la app 0.2.0 en beta (Fase 9b).
 Stack: Rust stable, ratatui 0.30 + crossterm 0.29, tokio, russh 0.63 (`russh::keys`; no uses el crate `russh-keys`), tui-term 0.3 + vt100 0.16, rusqlite 0.40 (bundled, WAL), clap, toml + serde, directories, nucleo-matcher, zeroize, tracing + tracing-appender, chrono, unicode-normalization, anyhow + thiserror, serde_json, csv, ssh-key (fijado a la misma versión que trae russh), base64, nix (setsid/flock), security-framework (macOS), russh-sftp (`=3.0.0`, atado a russh 0.63), globset, filetime, shell-escape, ignore (gitignore), sha2, clap_complete, clap_mangen, age, hmac, hkdf, uuid, notify, qrcode, ironrdp (fijado con `=`), axum 0.8, des, flate2, regex, rmcp (fijado con `=`) y similar (desde la Fase 18); en desarrollo, insta (instantáneas de pintado con `TestBackend`). Releases con `dist`; licencias y avisos con `cargo-deny`.
 Desde la Fase 3 hay dos procesos: la TUI `magi` (cliente) y `magi --servidor` (custodia sesiones), comunicados por socket Unix con JSON por líneas.
-Desde la Fase 11 el repositorio es un workspace de Cargo: `magi-ssh` (raíz: TUI, servidor, CLI), `crates/magi-nucleo` (lo compartido: almacén, sincronización, conexión, túneles, terminal y registro) y `crates/magi-movil` (cdylib con UniFFI `=0.32.2`, la puerta hacia Kotlin). La app Android vive en `android/`: Kotlin, Jetpack Compose y Material 3, `minSdk` 30, `targetSdk` 37, NDK r30 con `cargo-ndk`, JNA, `androidx.biometric`, CameraX + ZXing, DataStore y JetBrains Mono. Se publica aparte, con etiquetas `android-vX.Y.Z`.
+Desde la Fase 11 el repositorio es un workspace de Cargo: `magi-ssh` (raíz: TUI, servidor, CLI), `crates/magi-nucleo` (lo compartido: almacén, sincronización, conexión, túneles, terminal y registro) y `crates/magi-movil` (cdylib con UniFFI `=0.32.2`, la puerta hacia Kotlin). La app Android vive en `android/`: Kotlin, Jetpack Compose y Material 3, `minSdk` 30, `targetSdk` 37, NDK r30 con `cargo-ndk`, JNA, `androidx.biometric`, CameraX + ZXing, DataStore, JetBrains Mono y, desde la Fase 27, el conector de UnifiedPush (`org.unifiedpush.android:connector` 3.x). Se publica aparte, con etiquetas `android-vX.Y.Z`.
 Desde la Fase 12 abre escritorios remotos: RDP con IronRDP, VNC con un cliente RFB propio y voxl arrancado por SSH. Se ven en un visor web servido por `magi --servidor` solo en `127.0.0.1`: el cliente web de voxl adaptado, en `visor/` (TypeScript, generado a `visor/dist/` con esbuild).
 Desde la Fase 13 maneja los servicios y timers de systemd, sus logs y los contenedores de Docker o Podman (con Compose) en la vista Servicios (`F9`): todo lo remoto va por el servidor con el script embebido `servicios.sh`.
 Desde la Fase 14 la app Android es también el móvil de guardia: Flota con sondeo (su pantalla de inicio), Servicios, snippets con deliberación y Registro, con la lógica del núcleo (hasta la Fase 26, lectora de la sincronización).
 Desde la Fase 15 la vista Sesión tiene paneles, historial con búsqueda y copia, enlaces, escritura en varios, reconexión automática y sesión persistente con tmux, y MAGI se comporta como un terminal de verdad para lo que corre dentro (Claude Code incluido).
-Desde la Fase 16 hay sesiones persistentes: viven en un tmux propio de MAGI en el host (`tmux -L magi`), se marcan al abrirlas o para todo un host, sus fichas viajan con la sincronización y se retoman desde cualquier equipo de escritorio.
+Desde la Fase 16 hay sesiones persistentes: viven en un tmux propio de MAGI en el host (`tmux -L magi`), se marcan al abrirlas o para todo un host, sus fichas viajan con la sincronización y se retoman desde cualquier equipo de escritorio (y, desde la Fase 27, desde el móvil).
 Desde la Fase 17 MAGI corre también en Android, dentro de Termux: el mismo binario compilado para `aarch64-linux-android`, con lo propio de Termux en `src/termux/`, publicado como `.deb` en cada release y con receta para TUR; allí el llavero es un fichero `age` con frase maestra.
 Desde la Fase 9c tiene web propia, `https://magi.erratia.com`: GitHub Pages desde `web/`, con el generador `crates/magi-web` y el manual en mdBook.
 Desde la Fase 18 los agentes de IA usan los hosts por una puerta del servidor de sesiones: `magi mcp` (MCP por stdio, con `rmcp`) y `magi agente`, con permisos que caducan, aprobaciones en la vista Agentes (`F11`) y sin ver nunca una credencial.
@@ -19,6 +19,7 @@ Desde la Fase 18b los permisos son tres modos (*mirar*, *con aprobación* y *lib
 Desde la Fase 18c, Servicios corre con el bloqueo de la vía libre y toma el cerrojo de sudo, la retención de la contraseña de sudo se guarda en disco y solo se libera a la vista (diálogo SUDO RETENIDO), y PREPARADO avisa de ptrace abierto y de csh o tcsh.
 Desde la Fase 25, primera de la serie F25-F30 que lleva la app Android al nivel del escritorio, las marcas de sudo viajan por la sincronización y las respetan todos los equipos, CASPER-3 corre en el móvil por SSH y la terminal del móvil usa la lógica de la F15 del núcleo.
 Desde la Fase 26 la app Android es un equipo más de la sincronización: edita el inventario con la validación del núcleo, escribe su propio fichero, tiene varias claves en el Keystore (creadas o importadas) y sigue los ajustes de deliberación que publica un escritorio.
+Desde la Fase 27 las sesiones persistentes llegan al móvil (lista, engancharse, crear y gestionar), con la lógica común en el núcleo, y el host avisa al móvil con la app cerrada por UnifiedPush (ntfy) desde el tmux de MAGI, sin nada en disco.
 
 ## Documentación del proyecto
 
@@ -457,17 +458,24 @@ coméntalo con el desarrollador.
   `marca_sudo` ni `ajustes_deliberacion`. Sin permiso de escritura en la
   carpeta, hace todo menos exportar (T182). Edita el inventario con la
   validación y las operaciones de edición del núcleo, las mismas del escritorio:
-  Kotlin nunca decide si un dato vale (T183). Lo propio del móvil por host (su
+  Kotlin nunca decide si un dato vale (T183). Hasta unificarlo (R261), el
+  escritorio valida con el núcleo pero guarda con sus funciones de siempre del
+  almacén: no abras un tercer camino; lo nuevo va por `inventario` del núcleo.
+  La pasada del móvil es `sincronizacion::movil::pasada_movil` sobre
+  `CarpetaEscritora` (temporal `.magi-temporal-*.part`, respaldo y renombrado).
+  Lo propio del móvil por host (su
   clave en `HOSTS.clave_movil_id`, su contraseña y el portapapeles) no viaja. Un
   borrado del móvil espera 10 s con «Deshacer» en la memoria de `magi-movil` y
-  se aplica al acabar o al pasar a segundo plano (T184). Las fichas de sesiones
-  persistentes y las sincronizaciones de carpetas aún no se editan en el móvil
-  (F27 y F28).
+  se aplica al acabar o al pasar a segundo plano (T184). Desde la Fase 27 el
+  móvil crea, edita y borra fichas de sesiones persistentes; las
+  sincronizaciones de carpetas aún no se editan en el móvil (F28).
 - Secretos en Android solo por `LlaveroMovil` (AES-GCM con una clave del
   Keystore). Las claves del móvil (CLAVES_MOVIL, desde la Fase 26) nunca salen
   del Keystore: se crean o se importan allí y el núcleo firma a través de
   `Firmante`; una importación descifra en memoria (`Zeroizing`), no escribe
-  nada en disco y rechaza lo que el Keystore no admite (T185). Nada secreto en logcat, DataStore, `magi.db` ni
+  nada en disco y rechaza lo que el Keystore no admite (T185). La clave de la F11 se registra con
+  `asegurar_clave_legado`; para importar, el Keystore recibe un certificado
+  X.509 autofirmado mínimo (solo envoltorio, sin BouncyCastle). Nada secreto en logcat, DataStore, `magi.db` ni
   ficheros en claro.
 - Las claves del Keystore se crean sin `setUnlockedDeviceRequired`: con
   desbloqueo facial, Android las rechaza aunque el teléfono esté desbloqueado.
@@ -497,7 +505,9 @@ coméntalo con el desarrollador.
 - Sin Google Play Services, Firebase, ML Kit ni analítica en la app; el QR se
   lee con ZXing. Dependencias de Gradle fijadas en `gradle/libs.versions.toml` y
   verificadas por SHA-256: al añadir o subir una, ejecuta `./gradlew
-  --write-verification-metadata sha256 help` y revisa el diff.
+  --write-verification-metadata sha256 help` y revisa el diff. El conector de
+  UnifiedPush (desde la Fase 27) entra sin `connector-ui` ni el distribuidor
+  de FCM; trae Tink, que se acepta y se verifica como el resto.
 - Kotlin: nombres en castellano (clases en `CamelCase`; funciones y variables
   en `camelCase`, como manda Kotlin); textos de interfaz en
   `res/values/strings.xml`, en castellano.
@@ -863,6 +873,35 @@ coméntalo con el desarrollador.
   `crates/magi-nucleo/src/sesiones_persistentes/`; el vigilante, la vista previa
   y renombrar, en `src/servidor/sesiones_persistentes.rs`; la lista, en el
   bloque «Persistentes» de la vista Sesiones.
+- Sesiones persistentes en el móvil (desde la Fase 27): las consultas con
+  semáforo y plazo, la vista previa, renombrar, terminar y la guarda del
+  enganche y de la reconexión pasan al núcleo, y el servidor de escritorio y
+  `magi-movil` usan las mismas funciones (T188): no escribas lógica de
+  sesiones persistentes en Kotlin ni abras un segundo camino «de móvil». Una
+  pestaña persistente del móvil se suelta al vencer su plazo de segundo plano
+  cerrando su canal, nunca con `detach-client` (soltaría a todos), y al volver
+  se engancha con la guarda (101 si otro equipo la tiene). Los datos del
+  script que no son argumentos validados (carpeta, comando, direcciones)
+  van al principio del texto que viaja por la entrada estándar, como
+  asignaciones entre comillas simples escapadas; `crear` ya no los lleva en
+  la línea de órdenes.
+- Avisos con la app cerrada (desde la Fase 27): el emisor vive en el buffer
+  `magi_avisar` del tmux de MAGI, cargado con `load-buffer -`; nunca en una
+  opción de tmux (escapa los `$`, y `show -v` cambia los saltos de línea por
+  `_`). El hook `alert-bell` le pasa `#{window_id}` (nunca `#{session_id}`:
+  `run-shell` expandiría el `$`), y dentro del hook, del panel o de
+  `run-shell`, `tmux` sin `-L` ya apunta al servidor de MAGI. Las direcciones
+  van en `@magi_push_<equipo>` como `<desde> <dirección>`: gana la más
+  reciente y las de equipos que no conoces no se tocan; `@magi_ficha` solo
+  se quita al borrar la ficha o con su lápida. En el host, nada en disco
+  (T190). El aviso lleva solo códigos (`magi1 a|f|p …`, T189); la dirección
+  de avisos nunca va en una línea de órdenes (curl la lee con `-K -`), en el
+  log ni en REGISTRO. En el móvil, `resolver_aviso` abre la base en solo
+  lectura y no conecta ni arranca el servicio; tocar un aviso comprueba antes
+  de engancharse (T191). `ServicioPush` (el `PushService` del conector) no se
+  exporta. Lo que dependa de tmux se prueba con el binario real, de 3.0 a 3.5
+  (`MAGI_TMUX_DIR`), y los envíos contra un servidor HTTP local en
+  `127.0.0.1`, nunca contra ntfy.sh.
 - El host es la fuente de verdad: las fichas (SESIONES_PERSISTENTES) viajan,
   sin sus fechas (`creada_en` y `actualizado_en` son locales); el estado de una
   sesión (viva, clientes, equipo, actividad, atención, título) y su contenido
@@ -1212,6 +1251,12 @@ coméntalo con el desarrollador.
   con el motivo recortado a 200 caracteres); la de una ventana las conserva tal
   cual (`conservar_marcas_propias`, T179). Si la pasada falla o las marcas
   cambian durante ella, se vuelve a programar.
+- El `formato` de un fichero de sincronización lo decide su contenido, siempre
+  el mínimo que lo lee (T187): 7 con `aviso_push` (desde la Fase 27), 6 con
+  `ajustes_deliberacion`, 5 con
+  `marca_sudo`, 4 con sesiones persistentes, 3 con comprobaciones propias, 2 con
+  escritorios remotos y 1 el resto. Un elemento nuevo que los equipos
+  anteriores no entiendan sube un número y solo lo usa el fichero que lo lleva.
 - Ajustes de deliberación (desde la Fase 26): el escritorio publica
   `ajustes_deliberacion` (los cinco valores de `[flota.umbrales]` y
   `[deliberacion]`) solo si alguno difiere de los valores por defecto, y solo
@@ -1236,6 +1281,14 @@ coméntalo con el desarrollador.
   `PruebaNotificacionesF25.kt`). `linea_endurecida` (CASPER-3 en el móvil)
   repite la limpieza de arranque de `agentes.sh` y la `RUTA_SISTEMA` común:
   cámbialas juntas.
+- Pruebas de la Fase 26: `TZ=UTC cargo test -p magi-nucleo --test
+  inventario_f26` y `TZ=UTC cargo test -p magi-movil --test
+  f26_movil_escritor_e2e --test f26_claves_e2e --test
+  sincronizacion_flota_e2e`. Las instrumentadas de la app usan el servidor de
+  `cargo run -p magi-movil --example servidor_pruebas` (la del Keystore es
+  `PruebaF26.kt`). La instantánea `redimensionado` de Agentes falla según la
+  hora del día (R262): no la regeneres para que pase; fija el reloj de la
+  prueba.
 - Línea del `exec` de los scripts de MAGI en un host (`agentes.sh` y
   `servicios.sh`, desde la Fase 18b): `PATH='<sistema>':"$PATH" command sh -c
   …`, como asignación delante de la orden (con `export`, fish no la leería); los

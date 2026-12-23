@@ -399,6 +399,63 @@ impl Almacen {
         hosts::fijar_sesiones_persistentes(&self.conexion, id, marcado)
     }
 
+    /// Marca que este equipo se enganchó a la ficha (propia del equipo, no
+    /// viaja ni sube la versión).
+    pub fn marcar_ficha_usada(&self, id: i64, cuando: i64) -> Result<()> {
+        sesiones_persistentes::marcar_usada(&self.conexion, id, cuando)
+    }
+
+    /// Fichas usadas recientemente por este equipo, para los atajos.
+    pub fn fichas_recientes(
+        &self,
+        cuantas: usize,
+    ) -> Result<Vec<crate::sesiones_persistentes::Ficha>> {
+        sesiones_persistentes::recientes(&self.conexion, cuantas)
+    }
+
+    /// Guarda (o apaga) la dirección de avisos de este equipo y la publica en
+    /// su fichero en la siguiente pasada. Al apagarla se guarda la hora de la
+    /// información para que los hosts puedan retirar la entrada.
+    pub fn fijar_aviso_push_propio(&self, direccion: Option<&str>, desde: i64) -> Result<()> {
+        use crate::sesiones_persistentes::avisos::{direccion_valida, AvisoPush};
+        let este = equipos::este(&self.conexion)?;
+        match direccion {
+            Some(direccion) => {
+                if !direccion_valida(direccion) || desde < 0 {
+                    anyhow::bail!("dirección de avisos no válida");
+                }
+                let json = AvisoPush {
+                    direccion: direccion.to_string(),
+                    desde,
+                }
+                .a_json();
+                equipos::fijar_aviso_push_json(&self.conexion, este.id, Some(&json))?;
+                // El fichero propio lleva un elemento nuevo: se reexporta.
+                equipos::olvidar_hash_propio(&self.conexion, este.id)?;
+            }
+            None => {
+                equipos::fijar_aviso_push_json(&self.conexion, este.id, None)?;
+                self.conexion.execute(
+                    "UPDATE EQUIPOS SET ultimo_fichero_en = ?1 WHERE id = ?2",
+                    rusqlite::params![crate::modelo::fecha_ahora(), este.id],
+                )?;
+                equipos::olvidar_hash_propio(&self.conexion, este.id)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// La dirección de avisos propia (la de la fila de este equipo), si está.
+    pub fn aviso_push_propio(
+        &self,
+    ) -> Result<Option<crate::sesiones_persistentes::avisos::AvisoPush>> {
+        let este = equipos::este(&self.conexion)?;
+        Ok(este
+            .aviso_push_json
+            .as_deref()
+            .and_then(crate::sesiones_persistentes::avisos::AvisoPush::desde_json))
+    }
+
     // Agentes de IA (Fase 18b) ------------------------------------------------
 
     /// La clave de agentes del equipo (solo su huella y su prefijo), o `None`

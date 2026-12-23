@@ -472,6 +472,8 @@ fn sesion(
         campana,
         ventanas: 1,
         titulo: titulo.map(str::to_string),
+
+        ficha: None,
     }
 }
 

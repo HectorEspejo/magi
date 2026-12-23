@@ -379,45 +379,7 @@ pub struct TmuxPestana {
     pub creada: Option<bool>,
 }
 
-/// Una ficha vista desde el host (`SesionesPersistentes{lista}`). El estado
-/// no viaja a disco ni a REGISTRO: vive en la memoria del servidor.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FichaVista {
-    pub uuid: String,
-    pub host_id: i64,
-    pub nombre: String,
-    pub estado: EstadoFicha,
-    /// La sesión tal como la lista `estado`, si está viva.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sesion: Option<SesionVista>,
-    /// Época en segundos de la última comprobación del host (0 si ninguna).
-    pub comprobada_en: i64,
-}
-
-/// Un host comprobado: su versión de tmux, la hora del host y lo que no tiene
-/// ficha (las del tmux propio sin ficha y las del tmux habitual).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HostVisto {
-    pub host_id: i64,
-    pub comprobada_en: i64,
-    /// Hora del host (segundos Unix) al comprobar.
-    pub ahora: i64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tmux: Option<VersionTmux>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error: Option<ErrorComprobacion>,
-    #[serde(default)]
-    pub sin_ficha: Vec<SesionVista>,
-    #[serde(default)]
-    pub habitual: Vec<SesionVista>,
-}
-
-/// Lo que se difunde a todas las ventanas en cada cambio (lista completa, T27).
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct ListaPersistentes {
-    pub fichas: Vec<FichaVista>,
-    pub hosts: Vec<HostVisto>,
-}
+pub use magi_nucleo::sesiones_persistentes::consulta::{FichaVista, HostVisto, ListaPersistentes};
 
 /// Valor por defecto de `servidor` en `TerminarTmux` y `TmuxTerminada`: el
 /// tmux habitual, que es sobre el que actuaba la Fase 15.
@@ -3222,6 +3184,8 @@ mod pruebas {
                 campana: true,
                 ventanas: 3,
                 titulo: Some("Claude Code".to_string()),
+
+                ficha: None,
             },
             SesionVista {
                 servidor: ServidorTmux::Habitual,
@@ -3234,6 +3198,8 @@ mod pruebas {
                 campana: false,
                 ventanas: 1,
                 titulo: None,
+
+                ficha: None,
             },
         ];
         ida_y_vuelta_servidor(MensajeServidor::SesionesTmux {
@@ -3318,6 +3284,8 @@ mod pruebas {
             campana: true,
             ventanas: 1,
             titulo: Some("Claude Code".to_string()),
+
+            ficha: None,
         };
         ida_y_vuelta_servidor(MensajeServidor::SesionesPersistentes {
             lista: ListaPersistentes {

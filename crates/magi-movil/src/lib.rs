@@ -15,6 +15,7 @@ uniffi::setup_scaffolding!();
 
 pub mod ajustes;
 pub mod api;
+pub mod avisos;
 pub mod clave;
 pub mod claves;
 pub mod conexiones;
@@ -29,6 +30,7 @@ pub mod gestor;
 pub mod inventario;
 pub mod logs;
 pub mod marcas;
+pub mod persistentes;
 pub mod registro;
 pub mod retrollamadas;
 pub mod servicios;

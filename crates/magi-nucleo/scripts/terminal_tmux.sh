@@ -17,19 +17,24 @@
 #
 #   comprobar <servidor> <nombre>
 #       MAGI_TMUX=<versión>|no, MAGI_SESION=existe|nueva y MAGI_TERM=…
-#   crear <nombre> <carpeta> <comando> <líneas> <columnas> <filas>
+#   crear <nombre> <líneas> <columnas> <filas>   (o la forma antigua con
+#       <carpeta> y <comando> en la línea de órdenes)
+#       La carpeta y el comando viajan por la entrada estándar en
+#       MAGI_CARPETA y MAGI_COMANDO (y el uuid de la ficha en MAGI_FICHA).
 #       MAGI_TMUX=… y MAGI_RESULTADO=creada|existe|sin_carpeta|antiguo|sin_tmux|error
 #       (códigos de salida 0, 73, 72, 74, 76 y 1)
 #   preparar <servidor> <nombre>
 #       la primera mitad de engancharse: comprueba que la sesión existe, aplica la
-#       configuración de MAGI (solo en el servidor propio) y escribe
+#       configuración de MAGI (solo en el servidor propio; con avisos si viene
+#       MAGI_AVISOS por la entrada estándar) y escribe
 #       MAGI_ID=<identificador interno de tmux> y MAGI_CREADA=<segundos Unix de
 #       su creación>. Sale con 0, 75 si la sesión no existía, 76 sin tmux y 74
 #       con un tmux demasiado antiguo. La segunda mitad (la marca @magi_equipo y
 #       el attach, con PTY) es terminal_enganche.sh
 #   estado
-#       MAGI_TMUX=…, MAGI_AHORA=<segundos> y una línea MAGI_SES por sesión de
-#       los dos servidores, con los campos separados por 0x1F
+#       MAGI_TMUX=…, MAGI_AHORA=<segundos>, MAGI_CURL=si|no, MAGI_AVISO=… y
+#       una línea MAGI_SES por sesión de los dos servidores, con los campos
+#       separados por 0x1F (el último, la ficha `@magi_ficha`)
 #   vista <servidor> <nombre> <líneas>
 #       las últimas líneas visibles, en texto plano
 #   historial <servidor> <nombre> <líneas>
@@ -38,6 +43,12 @@
 #       MAGI_RESULTADO=ok|no_existe|ocupado|error
 #   terminar <servidor> <nombre>
 #       MAGI_RESULTADO=ok|no_existe
+#   ficha <nombre> <uuid|->
+#       pone o quita @magi_ficha en la sesión del tmux propio; sale con 75 si
+#       la sesión no existe
+#   avisos_prueba <equipo> <nonce>
+#       manda un aviso de prueba al equipo (uuid sin guiones) y devuelve
+#       MAGI_CURL y MAGI_AVISO; la configuración va en MAGI_AVISOS
 #
 # Toda orden con -t apunta a «=<nombre>» (coincidencia exacta; sin el «=» tmux
 # casa por prefijo y magi-a-1 mataría magi-a-10) y la existencia de una sesión
@@ -83,7 +94,11 @@ SALIDA_FALLO_TMUX=77
 # interactivo para que tenga su PATH; al acabar escribe el código y deja un
 # shell en la carpeta. El comando va como $1 (dato), nunca dentro de este texto.
 # shellcheck disable=SC2016  # el texto es para el shell de la sesión: nada se expande aquí
-ENVOLTORIO='"${SHELL:-/bin/sh}" -l -i -c "$1"; c=$?; printf "\n[MAGI] %s terminó con código %s\n" "$1" "$c"; exec "${SHELL:-/bin/sh}" -l'
+ENVOLTORIO='"${SHELL:-/bin/sh}" -l -i -c "$1"; c=$?; printf "\n[MAGI] %s terminó con código %s\n" "$1" "$c"; (tmux save-buffer -b magi_avisar - 2>/dev/null | sh -s -- fin "$TMUX_PANE" "$c" >/dev/null 2>&1 &); exec "${SHELL:-/bin/sh}" -l'
+
+# Versión del emisor que va en el buffer magi_avisar (el texto de abajo). Si
+# cambia el emisor, cambia esta constante para que los hosts lo recarguen.
+EMISOR_VERSION=1
 
 # Límites de los argumentos (los mismos que en Rust, terminal/tmux.rs).
 MAXIMO_CARPETA=1024
@@ -99,7 +114,7 @@ rechazar() {
 }
 
 uso() {
-    rechazar 'comprobar|crear|preparar|estado|vista|historial|renombrar|terminar [argumentos]'
+    rechazar 'comprobar|crear|preparar|estado|vista|historial|renombrar|terminar|ficha|avisos_prueba [argumentos]'
 }
 
 nombre_valido() {
@@ -107,6 +122,30 @@ nombre_valido() {
         ''|*[!abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-]*) return 1 ;;
     esac
     [ "${#1}" -le 64 ]
+}
+
+# uuid canónico (36 caracteres, 8-4-4-4-12 en hexadecimal).
+uuid_valido() {
+    printf '%s\n' "$1" | LC_ALL=C awk -F- '
+        NF == 5 && length($1) == 8 && length($2) == 4 && length($3) == 4 &&
+        length($4) == 4 && length($5) == 12 && $0 ~ /^[0123456789abcdefABCDEF-]+$/ { ok = 1 }
+        END { exit(ok ? 0 : 1) }'
+}
+
+# Equipo de aviso: 32 caracteres hexadecimales en minúscula; nonce de prueba:
+# 8 hexadecimales en minúscula.
+equipo32_valido() {
+    case "$1" in
+        ''|*[!0123456789abcdef]*) return 1 ;;
+    esac
+    [ "${#1}" -eq 32 ]
+}
+
+nonce_valido() {
+    case "$1" in
+        ''|*[!0123456789abcdef]*) return 1 ;;
+    esac
+    [ "${#1}" -eq 8 ]
 }
 
 servidor_valido() {
@@ -217,10 +256,15 @@ version_al_menos() {
 # sesión; y, enganchado, que pinte «_» en vez de las tildes.
 tmux_srv() {
     if [ "$SERVIDOR" = magi ]; then
-        tmux -u -L magi -f /dev/null "$@"
+        tmux_magi "$@"
     else
         tmux -u "$@"
     fi
+}
+
+# El tmux propio de MAGI, siempre explícito.
+tmux_magi() {
+    tmux -u -L magi -f /dev/null "$@"
 }
 
 # ¿Existe la sesión con ese nombre exacto? (la lista exacta, nunca has-session)
@@ -364,6 +408,174 @@ lanzar_propio() {
     tmux -u -L magi -f /dev/null "$@"
 }
 
+# ------------------------------------------------------------- avisos (F27)
+
+# Texto del emisor de avisos. Vive en el buffer magi_avisar del tmux de MAGI
+# (nada en disco del host). Lo llaman el hook alert-bell, el envoltorio al
+# acabar un comando y avisos_prueba.
+emisor_avisar() {
+    cat <<'MAGI_AVISOR_EOF'
+# Emisor de avisos de MAGI (Fase 27). Vive en el buffer magi_avisar del tmux
+# de MAGI. Lo llaman: alert-bell (campana <ventana>), el envoltorio (fin
+# <panel> <código>) y avisos_prueba (prueba <equipo> <nonce>).
+command -v curl >/dev/null 2>&1 || exit 0
+set -f
+tipo=$1; objetivo=$2; dato=${3:-}; ahora=$(date +%s)
+mandar() {
+  r=$(printf 'url = "%s"\ndata-binary = "%s"\nmax-time = 10\nsilent\noutput = "/dev/null"\nwrite-out = "%%{http_code}"\n' \
+        "$1" "$2" | curl -K - 2>/dev/null) || r=000
+  tmux set-option -g @magi_aviso_resultado "$ahora $r" 2>/dev/null
+}
+direccion() {
+  _d=$(tmux show-options -gv "@magi_push_$1" 2>/dev/null)
+  case "$_d" in
+    *' '*) printf '%s' "${_d#* }" ;;
+    *) printf '' ;;
+  esac
+}
+if [ "$tipo" = prueba ]; then
+  d=$(direccion "$objetivo"); [ -n "$d" ] && mandar "$d" "magi1 p $dato $ahora"; exit 0
+fi
+ficha=$(tmux display-message -p -t "$objetivo" '#{@magi_ficha}' 2>/dev/null) || exit 0
+case $ficha in
+  ????????-????-????-????-????????????) ;;
+  *) exit 0 ;;
+esac
+set -- $(tmux display-message -p -t "$objetivo" \
+  '#{session_id} #{session_attached} #{session_activity} #{@magi_aviso_ultimo}' 2>/dev/null) || exit 0
+sesion=$1; enganchada=$2; actividad=$3; ultimo=${4:-0}
+[ "$enganchada" -gt 0 ] && [ $((ahora - actividad)) -lt 60 ] && exit 0
+if [ "$tipo" = campana ]; then
+  [ $((ahora - ultimo)) -lt 30 ] && exit 0
+  tmux set-option -t "$sesion" @magi_aviso_ultimo "$ahora" 2>/dev/null
+  contenido="magi1 a $ficha $ahora"
+else
+  contenido="magi1 f $ficha $ahora $dato"
+fi
+for e in $(tmux show-options -g 2>/dev/null | awk '$1 ~ /^@magi_push_[0123456789abcdef]+$/ { print substr($1, 12) }'); do
+  d=$(direccion "$e"); [ -n "$d" ] && mandar "$d" "$contenido"
+done
+exit 0
+MAGI_AVISOR_EOF
+}
+
+# ¿Está en marcha el servidor propio? Sin sesiones no hay servidor (tmux lo
+# apaga), así que list-sessions sin sesiones es un «no».
+servidor_magi_vivo() {
+    tmux_magi list-sessions -F '#{session_name}' >/dev/null 2>&1
+}
+
+# Carga el emisor y el hook si hace falta y aplica las entradas conocidas de
+# este MAGI (MAGI_AVISOS, por la entrada estándar): P equipo desde dirección,
+# Q equipo desde, F nombre uuid y L uuid. Los equipos que este MAGI no conoce
+# no aparecen y no se tocan. Devuelve 0 siempre que no se pida nada más.
+configurar_avisos() {
+    [ "${MAGI_AVISOS+x}" = x ] || return 0
+    servidor_magi_vivo || return 0
+    version_actual=$(tmux_magi show-options -gv @magi_avisar_v 2>/dev/null)
+    tiene_buffer=no
+    if tmux_magi list-buffers -F '#{buffer_name}' 2>/dev/null | grep -Fxq magi_avisar; then
+        tiene_buffer=si
+    fi
+    if [ "$version_actual" != "$EMISOR_VERSION" ] || [ "$tiene_buffer" = no ]; then
+        emisor_avisar | tmux_magi load-buffer -b magi_avisar - >/dev/null 2>&1
+        tmux_magi set-option -gq @magi_avisar_v "$EMISOR_VERSION" >/dev/null 2>&1
+    fi
+    tmux_magi set-hook -g alert-bell \
+        'run-shell -b "tmux save-buffer -b magi_avisar - | sh -s -- campana #{window_id}"' >/dev/null 2>&1
+    aplicar_avisos_payload
+}
+
+aplicar_avisos_payload() {
+    while IFS=' ' read -r tipo a b c; do
+        case "$tipo" in
+            P)
+                case "$a" in
+                    ''|*[!0123456789abcdef]*) continue ;;
+                esac
+                [ "${#a}" -eq 32 ] || continue
+                case "$b" in
+                    ''|*[!0123456789]*) continue ;;
+                esac
+                [ -n "$c" ] || continue
+                actual=$(tmux_magi show-options -gv "@magi_push_$a" 2>/dev/null)
+                actual_desde=${actual%% *}
+                case "$actual_desde" in
+                    ''|*[!0123456789]*) actual_desde=-1 ;;
+                esac
+                if [ -z "$actual" ] || [ "$actual_desde" -lt "$b" ]; then
+                    tmux_magi set-option -gq "@magi_push_$a" "$b $c" >/dev/null 2>&1
+                fi
+                ;;
+            Q)
+                case "$a" in
+                    ''|*[!0123456789abcdef]*) continue ;;
+                esac
+                [ "${#a}" -eq 32 ] || continue
+                case "$b" in
+                    ''|*[!0123456789]*) continue ;;
+                esac
+                actual=$(tmux_magi show-options -gv "@magi_push_$a" 2>/dev/null)
+                actual_desde=${actual%% *}
+                case "$actual_desde" in
+                    ''|*[!0123456789]*) actual_desde=-1 ;;
+                esac
+                if [ -n "$actual" ] && [ "$actual_desde" -lt "$b" ]; then
+                    tmux_magi set-option -gu "@magi_push_$a" >/dev/null 2>&1
+                fi
+                ;;
+            F)
+                nombre_valido "$a" || continue
+                uuid_valido "$b" || continue
+                if sesion_existe_magi "$a"; then
+                    actual=$(tmux_magi display-message -p -t "=$a:" '#{@magi_ficha}' 2>/dev/null)
+                    if [ "$actual" != "$b" ]; then
+                        tmux_magi set-option -q -t "=$a:" @magi_ficha "$b" >/dev/null 2>&1
+                    fi
+                fi
+                ;;
+            L)
+                uuid_valido "$a" || continue
+                tmux_magi list-sessions -F "#{session_name}${TAB}#{@magi_ficha}" 2>/dev/null |
+                    while IFS="$TAB" read -r nombre ficha_actual; do
+                        if [ "$ficha_actual" = "$a" ] && nombre_valido "$nombre"; then
+                            tmux_magi set-option -q -u -t "=$nombre:" @magi_ficha >/dev/null 2>&1
+                        fi
+                    done
+                ;;
+        esac
+    done <<MAGI_AVISOS_FIN
+$MAGI_AVISOS
+MAGI_AVISOS_FIN
+}
+
+# ¿Existe la sesión en el tmux propio? (lista exacta, nunca has-session)
+sesion_existe_magi() {
+    tmux_magi list-sessions -F '#{session_name}' 2>/dev/null | grep -Fxq -e "$1"
+}
+
+# Texto del resultado del último aviso, saneado o «-».
+resultado_aviso() {
+    aviso=''
+    if servidor_magi_vivo; then
+        aviso=$(tmux_magi show-options -gv @magi_aviso_resultado 2>/dev/null)
+    fi
+    case "$aviso" in
+        [0123456789]*' '[0123456789]*) ;;
+        *) aviso='-' ;;
+    esac
+    [ "${#aviso}" -le 40 ] || aviso='-'
+    printf '%s' "$aviso"
+}
+
+curl_disponible() {
+    if command -v curl >/dev/null 2>&1; then
+        printf '%s' si
+    else
+        printf '%s' no
+    fi
+}
+
 # ------------------------------------------------------------ subórdenes
 
 # Hay que tener tmux y, en el servidor propio, 3.0 o posterior. Sale con el
@@ -409,6 +621,7 @@ hacer_crear() {
     LINEAS=$4
     COLUMNAS=$5
     FILAS=$6
+    FICHA=$7
     if ! detectar_tmux; then
         printf '%s\n' 'MAGI_TMUX=no'
         resultado_crear sin_tmux "$SALIDA_SIN_TMUX"
@@ -463,6 +676,12 @@ hacer_crear() {
         set -- "$@" -- sh -c "$ENVOLTORIO" magi-sesion "$COMANDO"
     fi
     if lanzar_propio "$@"; then
+        # La configuración de avisos y la ficha de la sesión nueva se ponen
+        # después de crearla (el servidor ya corre): hook, emisor y direcciones.
+        configurar_avisos
+        if [ -n "$FICHA" ]; then
+            tmux_magi set-option -q -t "=$NOMBRE:" @magi_ficha "$FICHA" >/dev/null 2>&1
+        fi
         resultado_crear creada 0
     fi
     # Otro equipo pudo crearla entre la comprobación y ahora.
@@ -499,6 +718,10 @@ hacer_preparar() {
         # sus opciones).
         preparar_configuracion '' enganchar
         lanzar_propio >/dev/null 2>&1
+        configurar_avisos
+        if [ "${MAGI_FICHA:-}" != "" ] && uuid_valido "$MAGI_FICHA"; then
+            tmux_magi set-option -q -t "=$NOMBRE:" @magi_ficha "$MAGI_FICHA" >/dev/null 2>&1
+        fi
     fi
     exit 0
 }
@@ -549,7 +772,7 @@ leer_lista() {
 # como «\037» (3.2 y 3.7 los dejan tal cual), y el tabulador sobrevive en todas.
 listar_servidor() {
     SERVIDOR=$1
-    if ! leer_lista list-sessions -F "S${TAB}#{session_name}${TAB}#{session_attached}${TAB}#{@magi_equipo}${TAB}#{session_created}${TAB}#{session_windows}${TAB}#{session_activity}${TAB}#{session_id}${TAB}#{pane_title}"; then
+    if ! leer_lista list-sessions -F "S${TAB}#{session_name}${TAB}#{session_attached}${TAB}#{@magi_equipo}${TAB}#{session_created}${TAB}#{session_windows}${TAB}#{session_activity}${TAB}#{session_id}${TAB}#{@magi_ficha}${TAB}#{pane_title}"; then
         return 1
     fi
     LISTA_SESIONES=$SALIDA_LISTA
@@ -579,12 +802,15 @@ listar_servidor() {
             if (nombre !~ /^[abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-]+$/ || length(nombre) > 64) next
             clientes = numero($3); creada = numero($5); ventanas = numero($6); actividad_sesion = numero($7)
             if (clientes < 0 || creada < 0 || ventanas < 0 || actividad_sesion < 0) next
-            titulo = $9
-            for (i = 10; i <= NF; i++) titulo = titulo $i
+            ficha = $9
+            if (ficha !~ /^[0123456789abcdefABCDEF]+-+[0123456789abcdefABCDEF]+-+[0123456789abcdefABCDEF]+-+[0123456789abcdefABCDEF]+-+[0123456789abcdefABCDEF]+$/ || length(ficha) != 36) ficha = ""
+            titulo = $10
+            for (i = 11; i <= NF; i++) titulo = titulo $i
             n++
             orden[n] = nombre
             cl[nombre] = clientes; eq[nombre] = substr(limpio($4), 1, 64); cr[nombre] = creada
             vt[nombre] = ventanas; ac[nombre] = actividad_sesion; ti[nombre] = substr(limpio(titulo), 1, 400)
+            fi[nombre] = ficha
             # El identificador interno de tmux: «$» y dígitos; si no lo es, vacío.
             ident[nombre] = ($8 ~ /^[$][0123456789]+$/ && length($8) <= 12) ? $8 : ""
             next
@@ -600,7 +826,7 @@ listar_servidor() {
                 nombre = orden[i]
                 actividad = ventana_ac[nombre] + 0
                 if (!tiene_ventana[nombre] || actividad <= 0) actividad = ac[nombre]
-                print "MAGI_SES", servidor, nombre, ident[nombre], entero(cl[nombre]), eq[nombre], entero(actividad), entero(cr[nombre]), (campana[nombre] ? 1 : 0), entero(vt[nombre]), ti[nombre]
+                print "MAGI_SES", servidor, nombre, ident[nombre], entero(cl[nombre]), eq[nombre], entero(actividad), entero(cr[nombre]), (campana[nombre] ? 1 : 0), entero(vt[nombre]), ti[nombre], fi[nombre]
             }
         }'
 }
@@ -614,6 +840,11 @@ hacer_estado() {
     if ahora=$(ahora_del_host); then
         printf 'MAGI_AHORA=%s\n' "$ahora"
     fi
+    # Con el tmux propio en marcha, aplica de paso la configuración de avisos
+    # y las @magi_ficha que falten (sin arrancarlo si no está).
+    configurar_avisos
+    printf 'MAGI_CURL=%s\n' "$(curl_disponible)"
+    printf 'MAGI_AVISO=%s\n' "$(resultado_aviso)"
     if ! listar_servidor magi || ! listar_servidor habitual; then
         printf '%s\n' '[MAGI] tmux no pudo listar las sesiones del host' >&2
         exit "$SALIDA_FALLO_TMUX"
@@ -707,6 +938,66 @@ hacer_terminar() {
     fi
 }
 
+hacer_ficha() {
+    SERVIDOR=magi
+    NOMBRE=$1
+    UUID=$2
+    if ! detectar_tmux; then
+        printf '%s\n' '[MAGI] instala tmux en el host' >&2
+        exit "$SALIDA_SIN_TMUX"
+    fi
+    if ! version_al_menos 3 0; then
+        printf '%s\n' '[MAGI] tmux demasiado antiguo (3.0 o posterior)' >&2
+        exit "$SALIDA_ANTIGUO"
+    fi
+    if ! sesion_existe_magi "$NOMBRE"; then
+        printf '[MAGI] la sesión «%s» ya no existe\n' "$NOMBRE" >&2
+        exit "$SALIDA_NO_EXISTE"
+    fi
+    if [ "$UUID" = '-' ]; then
+        if ! tmux_magi set-option -q -u -t "=$NOMBRE:" @magi_ficha >/dev/null 2>&1; then
+            printf '[MAGI] no se pudo quitar la ficha de «%s»\n' "$NOMBRE" >&2
+            exit 1
+        fi
+    else
+        if ! tmux_magi set-option -q -t "=$NOMBRE:" @magi_ficha "$UUID" >/dev/null 2>&1; then
+            printf '[MAGI] no se pudo poner la ficha de «%s»\n' "$NOMBRE" >&2
+            exit 1
+        fi
+    fi
+    exit 0
+}
+
+hacer_avisos_prueba() {
+    SERVIDOR=magi
+    EQUIPO=$1
+    NONCE=$2
+    if ! detectar_tmux; then
+        printf '%s\n' '[MAGI] instala tmux en el host' >&2
+        exit "$SALIDA_SIN_TMUX"
+    fi
+    if ! version_al_menos 3 0; then
+        printf '%s\n' '[MAGI] tmux demasiado antiguo (3.0 o posterior)' >&2
+        exit "$SALIDA_ANTIGUO"
+    fi
+    creado=no
+    if ! servidor_magi_vivo; then
+        tmux_magi start-server ';' set-option -g exit-empty off >/dev/null 2>&1
+        creado=si
+    fi
+    configurar_avisos
+    # En el mismo servidor y sin -b: run-shell espera al emisor y deja el
+    # resultado en @magi_aviso_resultado. Dentro de run-shell, tmux sin -L ya
+    # apunta al servidor de MAGI.
+    tmux_magi run-shell "tmux save-buffer -b magi_avisar - | sh -s -- prueba $EQUIPO $NONCE" >/dev/null 2>&1
+    printf 'MAGI_CURL=%s\n' "$(curl_disponible)"
+    printf 'MAGI_AVISO=%s\n' "$(resultado_aviso)"
+    if [ "$creado" = si ]; then
+        tmux_magi kill-server >/dev/null 2>&1
+    fi
+    exit 0
+}
+
 # --------------------------------------------------------------- despacho
 
 SUBORDEN=${1:-}
@@ -722,13 +1013,54 @@ case "$SUBORDEN:$ARGUMENTOS" in
         hacer_comprobar "$2" "$3"
         ;;
     crear:6)
+        # Forma antigua: carpeta y comando en la línea de órdenes.
         nombre_valido "${2:-}" || uso
         carpeta_valida "${3:-}" || rechazar 'carpeta absoluta o «~/…», de hasta 1024 bytes y sin saltos de línea'
         [ "$(bytes_de "${4:-}")" -le "$MAXIMO_COMANDO" ] || rechazar 'comando de hasta 4096 bytes'
         numero_valido "${5:-}" 0 "$MAXIMO_LINEAS_HISTORIAL" || rechazar 'líneas de historial no válidas'
         numero_valido "${6:-}" 2 1000 || rechazar 'columnas no válidas (2 a 1000)'
         numero_valido "${7:-}" 1 2000 || rechazar 'filas no válidas (1 a 2000)'
-        hacer_crear "$2" "$3" "$4" "$5" "$6" "$7"
+        FICHA=${MAGI_FICHA:-}
+        if [ -n "$FICHA" ] && ! uuid_valido "$FICHA"; then
+            rechazar 'ficha no válida'
+        fi
+        hacer_crear "$2" "$3" "$4" "$5" "$6" "$7" "$FICHA"
+        ;;
+    crear:4)
+        # Forma nueva: carpeta, comando, ficha y configuración de avisos por
+        # la entrada estándar (variables MAGI_*).
+        nombre_valido "${2:-}" || uso
+        CARPETA=${MAGI_CARPETA:-}
+        COMANDO=${MAGI_COMANDO:-}
+        FICHA=${MAGI_FICHA:-}
+        carpeta_valida "$CARPETA" || rechazar 'carpeta absoluta o «~/…», de hasta 1024 bytes y sin saltos de línea'
+        [ "$(bytes_de "$COMANDO")" -le "$MAXIMO_COMANDO" ] || rechazar 'comando de hasta 4096 bytes'
+        numero_valido "${3:-}" 0 "$MAXIMO_LINEAS_HISTORIAL" || rechazar 'líneas de historial no válidas'
+        numero_valido "${4:-}" 2 1000 || rechazar 'columnas no válidas (2 a 1000)'
+        numero_valido "${5:-}" 1 2000 || rechazar 'filas no válidas (1 a 2000)'
+        if [ -n "$FICHA" ] && ! uuid_valido "$FICHA"; then
+            rechazar 'ficha no válida'
+        fi
+        hacer_crear "$2" "$CARPETA" "$COMANDO" "$3" "$4" "$5" "$FICHA"
+        ;;
+    crear:1)
+        # Forma nueva con los números también en la entrada estándar.
+        nombre_valido "${2:-}" || uso
+        CARPETA=${MAGI_CARPETA:-}
+        COMANDO=${MAGI_COMANDO:-}
+        FICHA=${MAGI_FICHA:-}
+        LINEAS=${MAGI_LINEAS:-}
+        COLUMNAS=${MAGI_COLUMNAS:-}
+        FILAS=${MAGI_FILAS:-}
+        carpeta_valida "$CARPETA" || rechazar 'carpeta absoluta o «~/…», de hasta 1024 bytes y sin saltos de línea'
+        [ "$(bytes_de "$COMANDO")" -le "$MAXIMO_COMANDO" ] || rechazar 'comando de hasta 4096 bytes'
+        numero_valido "$LINEAS" 0 "$MAXIMO_LINEAS_HISTORIAL" || rechazar 'líneas de historial no válidas'
+        numero_valido "$COLUMNAS" 2 1000 || rechazar 'columnas no válidas (2 a 1000)'
+        numero_valido "$FILAS" 1 2000 || rechazar 'filas no válidas (1 a 2000)'
+        if [ -n "$FICHA" ] && ! uuid_valido "$FICHA"; then
+            rechazar 'ficha no válida'
+        fi
+        hacer_crear "$2" "$CARPETA" "$COMANDO" "$LINEAS" "$COLUMNAS" "$FILAS" "$FICHA"
         ;;
     preparar:2)
         servidor_valido "${2:-}" || uso
@@ -757,6 +1089,20 @@ case "$SUBORDEN:$ARGUMENTOS" in
         servidor_valido "${2:-}" || uso
         nombre_valido "${3:-}" || uso
         hacer_terminar "$2" "$3"
+        ;;
+    ficha:2)
+        nombre_valido "${2:-}" || uso
+        if [ "${3:-}" = '-' ]; then
+            :
+        elif ! uuid_valido "${3:-}"; then
+            rechazar 'ficha no válida'
+        fi
+        hacer_ficha "$2" "$3"
+        ;;
+    avisos_prueba:2)
+        equipo32_valido "${2:-}" || uso
+        nonce_valido "${3:-}" || uso
+        hacer_avisos_prueba "$2" "$3"
         ;;
     *)
         uso

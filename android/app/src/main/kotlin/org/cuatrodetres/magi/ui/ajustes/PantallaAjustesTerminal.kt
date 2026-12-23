@@ -41,6 +41,8 @@ fun PantallaAjustesTerminal(
     alCambiarZoom: (Int) -> Unit,
     ajustes: AjustesMovilVista = AjustesMovilVista.POR_DEFECTO,
     alGuardarAjustes: (AjustesMovilVista) -> Unit = {},
+    soltarSegundoPlanoMin: Int = 5,
+    alCambiarSoltarSegundoPlano: (Int) -> Unit = {},
     alVolver: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -126,6 +128,25 @@ fun PantallaAjustesTerminal(
                 alCambiar = { mibTexto = it },
                 error = if (errorMib) stringResource(R.string.ajustes_campo_no_valido) else null,
             )
+            Text(
+                text = stringResource(R.string.segundo_plano_titulo),
+                style = MaterialTheme.typography.titleSmall,
+                color = Paleta.AMBAR,
+            )
+            Text(
+                text = stringResource(R.string.segundo_plano_ayuda),
+                style = MaterialTheme.typography.bodySmall,
+                color = Paleta.GRIS,
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                for (minutos in listOf(1, 5, 15, 30)) {
+                    org.cuatrodetres.magi.ui.componentes.BotonCabina(
+                        texto = stringResource(R.string.segundo_plano_minutos, minutos),
+                        alPulsar = { alCambiarSoltarSegundoPlano(minutos) },
+                        primario = minutos == soltarSegundoPlanoMin,
+                    )
+                }
+            }
             Text(
                 text = stringResource(R.string.ajustes_terminal_nota),
                 style = MaterialTheme.typography.bodyMedium,

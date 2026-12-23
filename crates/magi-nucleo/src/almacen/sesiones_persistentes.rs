@@ -36,7 +36,7 @@ use crate::sesiones_persistentes::{DatosFicha, Ficha, OrigenFicha};
 
 const SELECCION: &str = "SELECT s.id, s.uuid, s.host_id, s.nombre, s.carpeta, s.comando, \
                          s.comando_reanudar, s.nota, s.origen, s.creada_por, s.creada_en, \
-                         s.actualizado_en, h.tipo \
+                         s.actualizado_en, h.tipo, s.usada_en \
                            FROM SESIONES_PERSISTENTES s \
                            JOIN HOSTS h ON h.id = s.host_id";
 
@@ -114,6 +114,7 @@ fn leer_columnas(fila: &Row<'_>, id: i64) -> rusqlite::Result<FilaLeida> {
         creada_por: datos.creada_por,
         creada_en,
         actualizado_en,
+        usada_en: fila.get::<_, Option<i64>>(13).unwrap_or(None),
     }))
 }
 
@@ -444,6 +445,43 @@ pub fn borrar(conexion: &Connection, id: i64) -> Result<()> {
     )?;
     transaccion.commit()?;
     Ok(())
+}
+
+/// Marca que este equipo se enganchó a la ficha (hora local en segundos). No
+/// sube la versión: `usada_en` es propia del equipo y no viaja.
+pub fn marcar_usada(conexion: &Connection, id: i64, cuando: i64) -> Result<()> {
+    conexion.execute(
+        "UPDATE SESIONES_PERSISTENTES SET usada_en = ?1 WHERE id = ?2",
+        params![cuando, id],
+    )?;
+    Ok(())
+}
+
+/// Fichas usadas recientemente por este equipo, de la más reciente a la más
+/// antigua (como mucho `cuantas`), para los atajos.
+pub fn recientes(conexion: &Connection, cuantas: usize) -> Result<Vec<Ficha>> {
+    if cuantas == 0 {
+        return Ok(Vec::new());
+    }
+    let mut sentencia = conexion.prepare(&format!(
+        "{SELECCION} WHERE s.usada_en IS NOT NULL ORDER BY s.usada_en DESC, s.id DESC LIMIT ?1"
+    ))?;
+    let filas = sentencia.query_map(params![cuantas as i64], mapear)?;
+    let mut fichas = Vec::new();
+    let mut ilegibles = Vec::new();
+    for fila in filas {
+        match fila? {
+            Ok(ficha) => fichas.push(ficha),
+            Err(ilegible) => ilegibles.push(ilegible),
+        }
+    }
+    for ilegible in nuevas_ilegibles(conexion, &fichas, ilegibles) {
+        tracing::warn!(
+            "ficha de sesión persistente ilegible, se salta: {}",
+            ilegible.motivo
+        );
+    }
+    Ok(fichas)
 }
 
 /// Convierte el choque de `UNIQUE(host_id, nombre)` en un error que el

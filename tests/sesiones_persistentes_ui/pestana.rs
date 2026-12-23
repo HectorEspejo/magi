@@ -392,6 +392,8 @@ fn sesion_vista(nombre: &str, campana: bool) -> SesionVista {
         campana,
         ventanas: 1,
         titulo: None,
+
+        ficha: None,
     }
 }
 

@@ -136,6 +136,10 @@ pub const SALIDA_SOLTADA: i32 = 100;
 /// Reconexión automática: la sesión la tiene otro equipo y no se tocó (R157).
 pub const SALIDA_OTRO_EQUIPO: i32 = 101;
 
+/// Tope del texto que viaja por la entrada estándar (script + datos de la
+/// Fase 27): más allá se rechaza antes de mandarlo al host.
+pub const MAXIMO_ENTRADA: usize = 512 * 1024;
+
 /// Plazo de las órdenes que hablan con el host (T32).
 pub const PLAZO_ORDEN: Duration = Duration::from_secs(10);
 /// Plazo de `vista` y de `historial` (T32).
@@ -254,7 +258,9 @@ pub enum OrdenTmux<'a> {
         servidor: ServidorTmux,
         nombre: &'a str,
     },
-    /// `crear`: la sesión en el tmux propio, sin engancharse.
+    /// `crear`: la sesión en el tmux propio, sin engancharse (forma antigua
+    /// con los datos en la línea de órdenes; se conserva para pruebas y
+    /// compatibilidad).
     Crear {
         nombre: &'a str,
         carpeta: Option<&'a str>,
@@ -264,6 +270,19 @@ pub enum OrdenTmux<'a> {
         columnas: u16,
         filas: u16,
     },
+    /// `crear` de la Fase 27: la carpeta, el comando, la ficha y la
+    /// configuración de avisos van por la entrada estándar; en la línea solo
+    /// el nombre y los números validados.
+    CrearSesion {
+        nombre: &'a str,
+        carpeta: Option<&'a str>,
+        comando: Option<&'a str>,
+        lineas_historial: u32,
+        columnas: u16,
+        filas: u16,
+        ficha: Option<&'a str>,
+        config: Option<&'a str>,
+    },
     /// `preparar <servidor> <nombre>`: la primera mitad de engancharse, por la
     /// entrada estándar. Comprueba que la sesión existe, aplica la
     /// configuración de MAGI (solo en el servidor propio) y devuelve su
@@ -271,6 +290,14 @@ pub enum OrdenTmux<'a> {
     Preparar {
         servidor: ServidorTmux,
         nombre: &'a str,
+    },
+    /// `preparar` con la configuración de avisos, las fichas y opcionalmente
+    /// la de esta sesión por la entrada estándar (Fase 27).
+    PrepararConConfig {
+        servidor: ServidorTmux,
+        nombre: &'a str,
+        ficha: Option<&'a str>,
+        config: Option<&'a str>,
     },
     /// El enganche mínimo con PTY (`terminal_enganche.sh`): la segunda mitad de
     /// engancharse. Es la única orden que no va por la entrada estándar.
@@ -287,6 +314,8 @@ pub enum OrdenTmux<'a> {
     },
     /// `estado`: las sesiones de los dos servidores y la hora del host.
     Estado,
+    /// `estado` con configuración de avisos por la entrada estándar (Fase 27).
+    EstadoConConfig { config: Option<&'a str> },
     /// `vista`: las últimas líneas visibles, en texto plano.
     Vista {
         servidor: ServidorTmux,
@@ -305,6 +334,17 @@ pub enum OrdenTmux<'a> {
     Terminar {
         servidor: ServidorTmux,
         nombre: &'a str,
+    },
+    /// `ficha <nombre> <uuid|->` (Fase 27): pone o quita `@magi_ficha`.
+    Ficha {
+        nombre: &'a str,
+        uuid: Option<&'a str>,
+    },
+    /// `avisos_prueba <equipo> <nonce>` (Fase 27): aviso de prueba.
+    AvisosPrueba {
+        equipo: &'a str,
+        nonce: &'a str,
+        config: Option<&'a str>,
     },
 }
 
@@ -329,20 +369,43 @@ pub fn entrada_del_exec(argumentos: &[String]) -> Option<&'static str> {
     (argumentos.get(2).map(String::as_str) == Some(ARRANQUE)).then_some(SCRIPT)
 }
 
+/// Compone la entrada estándar de una orden con datos que no van en la línea
+/// de órdenes (T133, Fase 27): asignaciones `NOMBRE='valor'` al principio y el
+/// script detrás. `None` si algún dato no vale o el texto pasa del tope.
+#[must_use]
+pub fn entrada_con_datos(asignaciones: &[(&str, &str)]) -> Option<String> {
+    let mut entrada = String::new();
+    for (nombre, valor) in asignaciones {
+        entrada.push_str(&crate::sesiones_persistentes::avisos::asignacion_shell(
+            nombre, valor,
+        )?);
+    }
+    entrada.push_str(SCRIPT);
+    (entrada.len() <= MAXIMO_ENTRADA).then_some(entrada)
+}
+
+/// uuid canónico en hexadecimal (36 caracteres, 8-4-4-4-12).
+#[must_use]
+pub fn uuid_ficha_valido(texto: &str) -> bool {
+    texto.len() == 36 && uuid::Uuid::parse_str(texto).is_ok()
+}
+
 impl OrdenTmux<'_> {
     /// Nombre de la suborden en el script.
     #[must_use]
     pub fn suborden(&self) -> &'static str {
         match self {
             OrdenTmux::Comprobar { .. } => "comprobar",
-            OrdenTmux::Crear { .. } => "crear",
-            OrdenTmux::Preparar { .. } => "preparar",
+            OrdenTmux::Crear { .. } | OrdenTmux::CrearSesion { .. } => "crear",
+            OrdenTmux::Preparar { .. } | OrdenTmux::PrepararConConfig { .. } => "preparar",
             OrdenTmux::Enganchar { .. } => "enganchar",
-            OrdenTmux::Estado => "estado",
+            OrdenTmux::Estado | OrdenTmux::EstadoConConfig { .. } => "estado",
             OrdenTmux::Vista { .. } => "vista",
             OrdenTmux::Historial { .. } => "historial",
             OrdenTmux::Renombrar { .. } => "renombrar",
             OrdenTmux::Terminar { .. } => "terminar",
+            OrdenTmux::Ficha { .. } => "ficha",
+            OrdenTmux::AvisosPrueba { .. } => "avisos_prueba",
         }
     }
 
@@ -352,6 +415,7 @@ impl OrdenTmux<'_> {
         match self {
             OrdenTmux::Enganchar { .. } => None,
             OrdenTmux::Vista { .. } | OrdenTmux::Historial { .. } => Some(PLAZO_CAPTURA),
+            OrdenTmux::AvisosPrueba { .. } => Some(Duration::from_secs(15)),
             _ => Some(PLAZO_ORDEN),
         }
     }
@@ -364,6 +428,57 @@ impl OrdenTmux<'_> {
         match self {
             OrdenTmux::Enganchar { .. } => None,
             _ => Some(SCRIPT),
+        }
+    }
+
+    /// La entrada estándar completa de esta orden, incluidas las asignaciones
+    /// de datos de la Fase 27 cuando las lleva. `None` en el enganche con PTY
+    /// o si algún dato no es válido.
+    #[must_use]
+    pub fn entrada_texto(&self) -> Option<String> {
+        match self {
+            OrdenTmux::Enganchar { .. } => None,
+            OrdenTmux::CrearSesion {
+                carpeta,
+                comando,
+                ficha,
+                config,
+                ..
+            } => {
+                let mut asignaciones = vec![
+                    ("MAGI_CARPETA", carpeta.unwrap_or("")),
+                    ("MAGI_COMANDO", comando.unwrap_or("")),
+                    ("MAGI_FICHA", ficha.unwrap_or("")),
+                ];
+                if let Some(config) = config {
+                    asignaciones.push(("MAGI_AVISOS", config));
+                }
+                entrada_con_datos(&asignaciones)
+            }
+            OrdenTmux::PrepararConConfig { ficha, config, .. } => {
+                let mut asignaciones = Vec::new();
+                if let Some(ficha) = ficha {
+                    asignaciones.push(("MAGI_FICHA", *ficha));
+                }
+                if let Some(config) = config {
+                    asignaciones.push(("MAGI_AVISOS", config));
+                }
+                if asignaciones.is_empty() {
+                    Some(SCRIPT.to_string())
+                } else {
+                    entrada_con_datos(&asignaciones)
+                }
+            }
+            OrdenTmux::EstadoConConfig {
+                config: Some(config),
+            }
+            | OrdenTmux::AvisosPrueba {
+                config: Some(config),
+                ..
+            } => entrada_con_datos(&[("MAGI_AVISOS", config)]),
+            OrdenTmux::EstadoConConfig { config: None }
+            | OrdenTmux::AvisosPrueba { config: None, .. } => Some(SCRIPT.to_string()),
+            _ => Some(SCRIPT.to_string()),
         }
     }
 
@@ -381,6 +496,46 @@ impl OrdenTmux<'_> {
                 }
                 datos.push(servidor.texto().to_string());
                 datos.push((*nombre).to_string());
+            }
+            OrdenTmux::PrepararConConfig {
+                servidor, nombre, ..
+            } => {
+                if !nombre_valido(nombre) {
+                    return None;
+                }
+                datos.push(servidor.texto().to_string());
+                datos.push((*nombre).to_string());
+            }
+            OrdenTmux::CrearSesion {
+                nombre,
+                carpeta,
+                comando,
+                lineas_historial,
+                columnas,
+                filas,
+                ficha,
+                ..
+            } => {
+                let carpeta = carpeta.unwrap_or("");
+                let comando = comando.unwrap_or("");
+                if !nombre_valido(nombre)
+                    || (!carpeta.is_empty() && !carpeta_valida(carpeta))
+                    || !comando_valido(comando)
+                    || *lineas_historial > MAXIMO_LINEAS_HISTORIAL_TMUX
+                    || !COLUMNAS_TMUX.contains(columnas)
+                    || !FILAS_TMUX.contains(filas)
+                {
+                    return None;
+                }
+                if let Some(ficha) = ficha {
+                    if !uuid_ficha_valido(ficha) {
+                        return None;
+                    }
+                }
+                datos.push((*nombre).to_string());
+                datos.push(lineas_historial.to_string());
+                datos.push(columnas.to_string());
+                datos.push(filas.to_string());
             }
             OrdenTmux::Crear {
                 nombre,
@@ -424,7 +579,7 @@ impl OrdenTmux<'_> {
                 datos.push((*equipo).to_string());
                 datos.push(if *guardar { "1" } else { "0" }.to_string());
             }
-            OrdenTmux::Estado => {}
+            OrdenTmux::Estado | OrdenTmux::EstadoConConfig { .. } => {}
             OrdenTmux::Vista {
                 servidor,
                 nombre,
@@ -448,6 +603,33 @@ impl OrdenTmux<'_> {
                 }
                 datos.push((*nombre).to_string());
                 datos.push((*nuevo).to_string());
+            }
+            OrdenTmux::Ficha { nombre, uuid } => {
+                if !nombre_valido(nombre) {
+                    return None;
+                }
+                if let Some(uuid) = uuid {
+                    if !uuid_ficha_valido(uuid) {
+                        return None;
+                    }
+                }
+                datos.push((*nombre).to_string());
+                datos.push(uuid.unwrap_or("-").to_string());
+            }
+            OrdenTmux::AvisosPrueba { equipo, nonce, .. } => {
+                if equipo.len() != 32
+                    || !equipo
+                        .bytes()
+                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+                    || nonce.len() != 8
+                    || !nonce
+                        .bytes()
+                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+                {
+                    return None;
+                }
+                datos.push((*equipo).to_string());
+                datos.push((*nonce).to_string());
             }
         }
         Some(datos)

@@ -383,6 +383,7 @@ pub fn pasada_lector(
     // fichero leído; uno ilegible deja los últimos buenos.
     if !leidos.is_empty() {
         super::aplicar_ajustes_leidos(conexion, &leidos)?;
+        super::aplicar_aviso_push_leidos(conexion, &leidos)?;
     }
 
     // Marcas de sudo (Fase 25): si no hubo cambios de inventario, se rehacen

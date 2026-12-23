@@ -222,7 +222,9 @@ fn dejar_en_la_doce_sin_tablas(almacen: &Almacen) {
         "DROP TABLE MODO_DESTINOS; DROP TABLE MODOS_AGENTES; DROP TABLE CLAVE_AGENTES;
          DROP TABLE IF EXISTS CLAVES_MOVIL;
          ALTER TABLE HOSTS DROP COLUMN clave_movil_id;
-         ALTER TABLE EQUIPOS DROP COLUMN ajustes_json;",
+         ALTER TABLE EQUIPOS DROP COLUMN ajustes_json;
+         ALTER TABLE EQUIPOS DROP COLUMN aviso_push_json;
+         ALTER TABLE SESIONES_PERSISTENTES DROP COLUMN usada_en;",
     );
     almacen
         .conexion()
@@ -517,8 +519,8 @@ fn almacen_en_memoria_comprobado() -> Almacen {
 /// toca.
 #[test]
 fn la_version_de_esquema_es_la_trece_y_una_base_en_la_catorce_no_se_abre() {
-    assert_eq!(VERSION_BD, 15);
-    assert_eq!(VERSION_BD, MIGRACIONES.len() as i64 + 9);
+    assert_eq!(VERSION_BD, 16);
+    assert_eq!(VERSION_BD, MIGRACIONES.len() as i64 + 10);
 
     let (directorio, ruta, almacen) = base_en_fichero();
     assert_eq!(user_version(&almacen), VERSION_BD);
@@ -531,7 +533,7 @@ fn la_version_de_esquema_es_la_trece_y_una_base_en_la_catorce_no_se_abre() {
         conexion
             .execute_batch(
                 "CREATE TABLE MARCA (valor TEXT); INSERT INTO MARCA VALUES ('intacta'); \
-                 PRAGMA user_version = 16;",
+                 PRAGMA user_version = 17;",
             )
             .unwrap();
     }
@@ -808,7 +810,9 @@ fn volver_a_aplicar_la_trece_no_falla_ni_vacia_lo_que_ya_hay() {
         &almacen,
         "DROP TABLE IF EXISTS CLAVES_MOVIL;
          ALTER TABLE HOSTS DROP COLUMN clave_movil_id;
-         ALTER TABLE EQUIPOS DROP COLUMN ajustes_json;",
+         ALTER TABLE EQUIPOS DROP COLUMN ajustes_json;
+         ALTER TABLE EQUIPOS DROP COLUMN aviso_push_json;
+         ALTER TABLE SESIONES_PERSISTENTES DROP COLUMN usada_en;",
     );
     almacen
         .conexion()
@@ -908,7 +912,7 @@ fn una_base_que_pasa_a_la_catorce_mientras_se_espera_para_migrar_no_se_abre() {
 
         let nueva = rusqlite::Connection::open(&ruta).unwrap();
         nueva
-            .execute_batch("BEGIN IMMEDIATE; PRAGMA user_version = 16;")
+            .execute_batch("BEGIN IMMEDIATE; PRAGMA user_version = 17;")
             .unwrap();
         MIGRACION_ESPERA.store(false, Ordering::SeqCst);
         let mut la_que_migra = rusqlite::Connection::open(&ruta).unwrap();
@@ -944,7 +948,7 @@ fn una_base_que_pasa_a_la_catorce_mientras_se_espera_para_migrar_no_se_abre() {
                 .query_row(consulta, [], |fila| fila.get(0))
                 .unwrap_or_else(|error| panic!("{consulta}: {error}"))
         };
-        assert_eq!(valor("PRAGMA user_version"), 16, "desde la {desde}");
+        assert_eq!(valor("PRAGMA user_version"), 17, "desde la {desde}");
         let tablas = |nombres: [&str; 3]| -> i64 {
             valor(&format!(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('{}')",
@@ -3159,7 +3163,7 @@ fn los_envoltorios_del_almacen_hacen_el_flujo_completo_con_el_reloj_real() {
 fn el_registro_admite_los_ocho_tipos_de_la_fase_18b() {
     assert_eq!(
         registro::TIPOS.len(),
-        76,
+        78,
         "los tipos de las fases anteriores, los ocho de la 18b, uno de la 18c y los dos de la 26"
     );
     let nuevos = [

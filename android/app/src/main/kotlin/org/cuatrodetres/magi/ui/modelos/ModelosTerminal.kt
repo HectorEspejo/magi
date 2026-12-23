@@ -15,6 +15,10 @@ enum class EstadoSesionVista {
     /** Reconectando sola tras una caída (Fase 25). */
     RECONECTANDO,
     CAIDA,
+    /** Pestaña persistente soltada porque la tiene otro equipo (Fase 27). */
+    SOLTADA,
+    /** Pestaña persistente en pausa tras el plazo de segundo plano (Fase 27). */
+    EN_PAUSA,
 }
 
 /** Entrada de la lista completa de sesiones que llega del núcleo. */
@@ -36,6 +40,8 @@ data class SesionVista(
     val orden: Int = 0,
     /** Intento de reconexión automática en curso. */
     val intentoReconexion: Int = 0,
+    /** Datos de la pestaña persistente, si lo es (Fase 27). */
+    val persistente: PestanaPersistenteVista? = null,
 ) {
     /** Nombre visible: el renombrado, el del remoto o `host (n)` (F3/F25). */
     val titulo: String
@@ -66,6 +72,8 @@ fun glifoSesion(estado: EstadoSesionVista): String = when (estado) {
     EstadoSesionVista.ABIERTA -> "●"
     EstadoSesionVista.RECONECTANDO -> "↻"
     EstadoSesionVista.CAIDA -> "✕"
+    EstadoSesionVista.SOLTADA -> "◇"
+    EstadoSesionVista.EN_PAUSA -> "‖"
 }
 
 /**

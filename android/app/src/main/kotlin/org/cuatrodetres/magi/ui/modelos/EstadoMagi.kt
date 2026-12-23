@@ -68,6 +68,17 @@ data class EstadoMagi(
     val borradoPendiente: BorradoPendienteVista? = null,
     val carpetaEscrituraPedida: Boolean = true,
     val avisoSyncthingVisto: Boolean = true,
+    // -------------------- Fase 27 --------------------
+    val persistentes: ListaPersistentesVista = ListaPersistentesVista(),
+    val vistaPreviaPersistente: VistaPreviaPersistenteVista? = null,
+    val avisoPendiente: AvisoPendienteVista? = null,
+    val avisoTerminado: AvisoTerminadoVista? = null,
+    val dialogoPersistente: DialogoSesionPersistenteVista? = null,
+    val soltarSegundoPlanoMin: Int = 5,
+    val atajosActivados: Boolean = true,
+    val pausadasTrasCierre: List<PestanaGuardadaVista> = emptyList(),
+    val pruebaAvisoMs: Long? = null,
+    val avisoCompartir: String? = null,
 ) {
     /** Diálogo visible: el último que llegó. */
     val dialogoActual: DialogoVista? get() = dialogos.lastOrNull()

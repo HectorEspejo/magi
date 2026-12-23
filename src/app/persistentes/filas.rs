@@ -378,6 +378,7 @@ mod pruebas {
             campana: false,
             ventanas: 1,
             titulo: None,
+            ficha: None,
         }
     }
 

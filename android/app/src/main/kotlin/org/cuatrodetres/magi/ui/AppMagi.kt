@@ -52,6 +52,7 @@ import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -111,6 +112,10 @@ import org.cuatrodetres.magi.ui.modelos.PasoAsistente
 import org.cuatrodetres.magi.ui.modelos.PlanDeliberacionVista
 import org.cuatrodetres.magi.ui.modelos.TipoAviso
 import org.cuatrodetres.magi.ui.modelos.TunelVista
+import org.cuatrodetres.magi.ui.modelos.AvisoPendienteVista
+import org.cuatrodetres.magi.ui.modelos.AvisoTerminadoVista
+import org.cuatrodetres.magi.ui.modelos.PestanaGuardadaVista
+import org.cuatrodetres.magi.ui.modelos.SesionVista
 import org.cuatrodetres.magi.ui.modelos.urlNavegador
 import org.cuatrodetres.magi.ui.servicios.PantallaServicios
 import org.cuatrodetres.magi.ui.sesiones.PantallaSesiones
@@ -121,6 +126,9 @@ import org.cuatrodetres.magi.ui.f26.PantallaEdicionHost
 import org.cuatrodetres.magi.ui.f26.PantallaEdicionSnippet
 import org.cuatrodetres.magi.ui.f26.PantallaEdicionTunel
 import org.cuatrodetres.magi.ui.f26.PantallaEtiquetas
+import org.cuatrodetres.magi.ui.f27.BloquePersistentes
+import org.cuatrodetres.magi.ui.f27.PantallaAvisosCerrada
+import org.cuatrodetres.magi.ui.f27.PantallaVistaPreviaPersistente
 import org.cuatrodetres.magi.ui.terminal.PantallaTerminal
 import org.cuatrodetres.magi.ui.tema.Paleta
 import org.cuatrodetres.magi.ui.tuneles.PantallaTuneles
@@ -150,6 +158,9 @@ fun AppMagi(
     /** Pestaña que abre una notificación (Fase 25); se consume al abrirla. */
     sesionInicial: Long? = null,
     alConsumirSesionInicial: () -> Unit = {},
+    /** Ficha que abre un aviso o atajo de sesión persistente (Fase 27). */
+    fichaAvisoInicial: String? = null,
+    alConsumirFichaAviso: () -> Unit = {},
 ) {
     val contexto = LocalContext.current
     // Si MainActivity no pasa los avisos del segundo plano, se toman del
@@ -175,6 +186,7 @@ fun AppMagi(
     val aplicacionMagi = contexto.applicationContext as? org.cuatrodetres.magi.MagiApp
     var copiaPendiente by remember { mutableStateOf<CopiaRemotaVista?>(null) }
     var avisoTerminalBarra by remember { mutableStateOf<String?>(null) }
+    var avisoPushBarra by remember { mutableStateOf<org.cuatrodetres.magi.ui.modelos.AvisoBarraVista?>(null) }
     var mostrarDialogoPermisoAvisos by remember { mutableStateOf(false) }
     val launcherPermisoAvisos = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission(),
@@ -253,6 +265,40 @@ fun AppMagi(
         }
     }
 
+    // Aviso o atajo de sesión persistente (Fase 27): espera al desbloqueo y
+    // al inventario para resolver la ficha con el núcleo.
+    LaunchedEffect(fichaAvisoInicial, estado.bloqueo, estado.iniciado) {
+        val ficha = fichaAvisoInicial ?: return@LaunchedEffect
+        if (estado.bloqueo != EstadoBloqueoVista.DESBLOQUEADA || !estado.iniciado) return@LaunchedEffect
+        vm.abrirAvisoPersistente(ficha)
+        alConsumirFichaAviso()
+    }
+
+    // Avisos que llegan con la app delante (guardados por MagiApp).
+    LaunchedEffect(aplicacionMagi) {
+        aplicacionMagi?.avisosBarra?.collect { avisoPushBarra = it }
+    }
+    LaunchedEffect(avisoPushBarra) {
+        val actual = avisoPushBarra ?: return@LaunchedEffect
+        delay(4500)
+        avisoPushBarra = null
+    }
+
+    // Pestañas persistentes que quedaron abiertas si Android cerró MAGI.
+    LaunchedEffect(estado.iniciado) {
+        val app = aplicacionMagi ?: return@LaunchedEffect
+        if (!estado.iniciado) return@LaunchedEffect
+        if (fuente.sesiones.value.isNotEmpty()) return@LaunchedEffect
+        val guardadas = runCatching {
+            PestanaGuardadaVista.parsear(
+                app.plataforma.preferencias.pestanasPersistentes(),
+            )
+        }.getOrDefault(emptyList())
+        if (guardadas.isNotEmpty()) {
+            vm.fijarPausadasTrasCierre(guardadas)
+        }
+    }
+
     // Diálogo MAGI (informe §6.6): PantallaServicios pide deliberar con su plan
     // y AppMagi pinta el diálogo; al resolverse se le devuelve el id de
     // DELIBERACIONES para que siga con la acción. Snippets y Resultados traen
@@ -279,6 +325,22 @@ fun AppMagi(
     }
     LaunchedEffect(estado.bloqueo) {
         if (estado.bloqueo == EstadoBloqueoVista.DESBLOQUEADA) vm.iniciar()
+    }
+
+    // Ficha persistente a la vista: un aviso de esa sesión no molesta (F27).
+    val fichaPersistenteVisible = (estado.detalle as? DetalleVista.Terminal)?.let { terminal ->
+        estado.sesiones.firstOrNull { it.id == terminal.sesionId }?.persistente?.uuid
+    }
+    LaunchedEffect(fichaPersistenteVisible, aplicacionMagi, propietarioCiclo) {
+        val app = aplicacionMagi ?: return@LaunchedEffect
+        propietarioCiclo.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            app.fichaPersistenteVisible = fichaPersistenteVisible
+            try {
+                awaitCancellation()
+            } finally {
+                app.fichaPersistenteVisible = null
+            }
+        }
     }
 
     // Mientras se ven los túneles (o la ficha con su bloque), se refrescan los
@@ -769,6 +831,117 @@ fun AppMagi(
             }
         }
 
+        estado.avisoCompartir?.let { mensaje ->
+            Box(modifier = Modifier.align(Alignment.TopCenter).fillMaxWidth()) {
+                BarraAviso(
+                    texto = mensaje,
+                    tipo = TipoBarra.AVISO,
+                    alCerrar = vm::limpiarAvisoCompartir,
+                )
+            }
+        }
+
+        // Aviso push de sesión persistente con la app delante.
+        avisoPushBarra?.let { a ->
+            Box(modifier = Modifier.align(Alignment.TopCenter).fillMaxWidth()) {
+                BarraAviso(
+                    texto = a.titulo + " · " + a.texto,
+                    tipo = TipoBarra.AVISO,
+                    textoAccion = stringResource(R.string.persistente_abrir),
+                    alAccion = {
+                        avisoPushBarra = null
+                        vm.abrirAvisoPersistente(a.ficha)
+                    },
+                    alCerrar = { avisoPushBarra = null },
+                )
+            }
+        }
+
+        // Fase 27: diálogos de avisos persistentes (sin conexión automática).
+        estado.avisoPendiente?.let { p ->
+            AlertDialog(
+                onDismissRequest = { vm.responderAvisoPendiente("cancelar") },
+                title = { Text(stringResource(R.string.persistente_aviso_pendiente_titulo)) },
+                text = {
+                    Text(
+                        stringResource(
+                            R.string.persistente_aviso_pendiente_texto,
+                            p.nombre, p.equipo ?: "otro equipo",
+                        ),
+                    )
+                },
+                confirmButton = {
+                    Column {
+                        TextButton(onClick = { vm.responderAvisoPendiente("engancharse") }) {
+                            Text(stringResource(R.string.persistente_quitar_otro))
+                        }
+                        TextButton(onClick = { vm.responderAvisoPendiente("compartir") }) {
+                            Text(stringResource(R.string.persistente_compartir))
+                        }
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { vm.responderAvisoPendiente("cancelar") }) {
+                        Text(stringResource(R.string.accion_cancelar))
+                    }
+                },
+            )
+        }
+        estado.avisoTerminado?.let { t ->
+            AlertDialog(
+                onDismissRequest = { vm.responderAvisoTerminado(false) },
+                title = { Text(stringResource(R.string.persistente_aviso_terminada_titulo)) },
+                text = {
+                    Text(stringResource(R.string.persistente_aviso_terminada_texto, t.nombre, t.hostNombre))
+                },
+                confirmButton = {
+                    TextButton(onClick = { vm.responderAvisoTerminado(true) }) {
+                        Text(stringResource(R.string.persistente_reabrir))
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { vm.responderAvisoTerminado(false) }) {
+                        Text(stringResource(R.string.persistente_ver_lista))
+                    }
+                },
+            )
+        }
+        if (estado.pausadasTrasCierre.isNotEmpty()) {
+            val guardadas = estado.pausadasTrasCierre
+            AlertDialog(
+                onDismissRequest = {},
+                title = { Text(stringResource(R.string.persistente_pausadas_titulo)) },
+                text = {
+                    Column(verticalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(4.dp)) {
+                        Text(stringResource(R.string.persistente_pausadas_texto))
+                        for (g in guardadas) {
+                            Text("◆ ${g.nombre} · ${g.hostUuid}", style = androidx.compose.material3.MaterialTheme.typography.bodySmall)
+                        }
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = {
+                        vm.volverAEngancharPausadas()
+                        alcance.launch {
+                            runCatching {
+                                aplicacionMagi?.plataforma?.preferencias?.guardarPestanasPersistentes("")
+                            }
+                        }
+                    }) { Text(stringResource(R.string.persistente_pausadas_volver)) }
+                },
+                dismissButton = {
+                    TextButton(onClick = {
+                        vm.descartarPausadasTrasCierre()
+                        alcance.launch {
+                            runCatching {
+                                aplicacionMagi?.plataforma?.preferencias?.guardarPestanasPersistentes("")
+                            }
+                        }
+                    }) { Text(stringResource(R.string.persistente_pausadas_cerrar)) }
+                },
+            )
+        }
+
         // Aviso efímero (errores del núcleo o avisos de la interfaz).
         val aviso: AvisoVista? = estado.aviso ?: estadoTerminal.aviso
         if (aviso != null) {
@@ -954,6 +1127,14 @@ private fun ContenidoDestino(
             alIrAHosts = { vm.elegirDestino(Destino.FLOTA) },
             alRenombrar = { id, nombre -> vmTerminal.renombrarSesion(id, nombre) },
             alMover = { id, posicion -> vmTerminal.moverSesion(id, posicion) },
+            encabezadoPersistentes = {
+                BloquePersistentes(
+                    fuente = fuente,
+                    lista = estado.persistentes,
+                    hostsInventario = estado.inventario.hosts,
+                    vm = vm,
+                )
+            },
             modifier = modifier,
         )
         Destino.TUNELES -> PantallaTuneles(
@@ -1084,6 +1265,8 @@ private fun ContenidoDetalle(
                     alDescartarTunel = vm::descartarTunel,
                     alEditar = { vm.abrirEdicionHost(ficha.uuid) },
                     alBorrar = { vm.pedirBorrar(listOf(ElementoBorradoVista("host", ficha.uuid))) },
+                    alNuevaPersistente = { vm.abrirNuevaPersistente(ficha.uuid) },
+                    alVerSesionesTmux = { vm.verSesionesTmux(ficha.uuid) },
                     modifier = modifier,
                 )
             }
@@ -1095,6 +1278,17 @@ private fun ContenidoDetalle(
             alSeleccionarSesion = vm::abrirTerminal,
             alCerrarSesion = vm::cerrarSesion,
             alReconectar = vm::reconectarSesion,
+            alVolverPersistente = { s, compartir -> vm.engancharPestanaPersistente(s, compartir) },
+            alCerrarPersistente = { s, terminar -> vm.cerrarPestanaPersistente(s, terminar) },
+            alNuevaPestana = { hostUuid -> vm.abrirSesion(hostUuid) },
+            alNuevaPersistente = { hostUuid -> vm.abrirNuevaPersistente(hostUuid) },
+            minutosPausa = estado.soltarSegundoPlanoMin,
+            modifier = modifier,
+        )
+        is DetalleVista.VistaPreviaPersistente -> PantallaVistaPreviaPersistente(
+            fuente = fuente,
+            previa = estado.vistaPreviaPersistente,
+            vm = vm,
             modifier = modifier,
         )
         // Pantallas de la Fase 14: Flota, Servicios, Snippets, Resultados y
@@ -1211,6 +1405,8 @@ private fun ContenidoDetalle(
                 alCambiarZoom = vm::cambiarTamanoLetra,
                 ajustes = estado.ajustesMovil,
                 alGuardarAjustes = vm::guardarAjustesMovil,
+                soltarSegundoPlanoMin = estado.soltarSegundoPlanoMin,
+                alCambiarSoltarSegundoPlano = vm::guardarSoltarSegundoPlanoMin,
                 alVolver = vm::volver,
                 modifier = modifier,
             )
@@ -1276,7 +1472,17 @@ private fun ContenidoDetalle(
                         )
                     }
                 },
+                alAbrirCerrada = { vm.abrirSeccionAjustes(SeccionAjustes.AVISOS_CERRADA) },
+                atajosActivados = estado.atajosActivados,
+                alCambiarAtajos = vm::cambiarAtajosActivados,
                 alVolver = vm::volver,
+                modifier = modifier,
+            )
+            SeccionAjustes.AVISOS_CERRADA -> PantallaAvisosCerrada(
+                fuente = fuente,
+                hosts = estado.inventario.hosts,
+                alVolver = vm::volver,
+                alAbrirBateria = alAbrirBateria,
                 modifier = modifier,
             )
         }

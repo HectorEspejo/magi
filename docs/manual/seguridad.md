@@ -94,6 +94,37 @@
   fichero que no se puede leer no borra los últimos buenos. El móvil nunca los
   publica en su propio fichero.
 
+
+## Sesiones persistentes y avisos con la app cerrada (0.5.0)
+
+- **El aviso lleva solo códigos.** Un aviso de sesión persistente es
+  `magi1 a|f <uuid de ficha> <hora>` (o `magi1 f … <código de salida>`, o
+  `magi1 p <nonce> <hora>` para una prueba): nunca un nombre de host, un título,
+  un comando ni salida del remoto. El servidor de avisos (ntfy.sh o uno propio)
+  ve el uuid de la ficha, el tipo, la hora del host y el código de salida, además
+  de las IP y la hora de envío; con un ntfy propio no pasa por terceros. El
+  aviso va sin cifrar y no permite por sí solo conectar, teclear ni terminar
+  nada (T189, T191).
+- **La dirección es un secreto de acceso.** Quien la tenga puede mandar avisos a
+  ese móvil. Viaja cifrada en la sincronización y vive en la memoria del tmux de
+  MAGI (`@magi_push_<equipo>`), no en disco del host ni en líneas de órdenes:
+  `curl` la lee de la entrada estándar (`-K -`). En `REGISTRO` solo se anota el
+  servidor (`avisos_push_activados` / `avisos_push_apagados`), nunca la dirección
+  completa. «Cambiar el enlace» estrena dirección y la anterior deja de servir;
+  apagar la retira de los hosts y el registro local la descarta.
+- **Nada en disco del host.** El emisor y el hook viven en el buffer
+  `magi_avisar` y en opciones del tmux propio de MAGI; el tmux habitual del
+  usuario no se toca. Los datos del emisor viajan por la entrada estándar del
+  script, no por la línea de órdenes.
+- **Pantalla de bloqueo y atajos.** Las notificaciones de sesiones persistentes
+  son privadas en la pantalla de bloqueo y su versión pública solo dice «MAGI ·
+  una sesión persistente te avisa». Los atajos del icono muestran nombre y host,
+  solo con el móvil desbloqueado, y se pueden apagar en Ajustes → Avisos. Al
+  borrar una ficha su atajo desaparece y uno anclado queda desactivado.
+- **Respeto de los ajustes.** Un aviso de un host con los avisos apagados (F25)
+  no se enseña; uno de una ficha con lápida se descarta; una ficha aún no
+  sincronizada solo dice que una sesión persistente avisa y abre la lista.
+
 ## Agentes de IA
 
 Desde la 1.7.0, un agente de IA (Claude Code u otro cliente MCP) puede usar tus

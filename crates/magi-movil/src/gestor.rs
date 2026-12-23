@@ -114,7 +114,7 @@ pub async fn conexion_para_host(
 
 /// Abre una sesión nueva contra el host y devuelve su id.
 pub async fn abrir_sesion(estado: &Arc<EstadoNucleo>, host_uuid: &str) -> Result<u64, ErrorNucleo> {
-    abrir_sesion_interna(estado, host_uuid, None, None).await
+    abrir_sesion_interna(estado, host_uuid, None, None, true).await
 }
 
 /// Abre una sesión con nombre propio y comando inicial (D286): la usan las
@@ -131,6 +131,7 @@ pub async fn abrir_sesion_con_orden(
         host_uuid,
         Some(nombre_sesion),
         Some(comando_inicial),
+        false,
     )
     .await
 }
@@ -140,6 +141,7 @@ async fn abrir_sesion_interna(
     host_uuid: &str,
     nombre: Option<String>,
     comando_inicial: Option<String>,
+    respetar_marcado: bool,
 ) -> Result<u64, ErrorNucleo> {
     let host = con_almacen(estado, {
         let host_uuid = host_uuid.to_string();
@@ -167,7 +169,8 @@ async fn abrir_sesion_interna(
     }
     // Snippet al conectar (F14, §7.9): solo en las sesiones normales; las
     // ordenadas de Servicios llevan su propio comando (D286).
-    let (comando_inicial, aviso_al_conectar) = if nombre.is_none() && comando_inicial.is_none() {
+    let (comando_inicial, mut aviso_al_conectar) = if nombre.is_none() && comando_inicial.is_none()
+    {
         match resolver_snippet_al_conectar(estado, host_uuid) {
             AlConectar::Comando(comando) => (Some(comando), None),
             AlConectar::Invalido(nombre_snippet) => {
@@ -178,6 +181,36 @@ async fn abrir_sesion_interna(
     } else {
         (comando_inicial, None)
     };
+    // En un host marcado, toda pestaña normal nueva es persistente (Fase 27):
+    // nombre automático <etiqueta>-<n>, ficha con origen = host. Sin tmux o con
+    // uno antiguo, cae a la pestaña normal con aviso.
+    if respetar_marcado && nombre.is_none() && host.sesiones_persistentes && host.tipo.es_ssh() {
+        let resultado = crate::persistentes::abrir_automatica(estado, host_uuid.to_string()).await;
+        if let Ok(resultado) = resultado {
+            if let Some(id) = resultado.pestana {
+                return Ok(id);
+            }
+            if let Some(fallida) = resultado.fallida {
+                if matches!(fallida.causa.as_str(), "sin_tmux" | "tmux_antiguo") {
+                    let motivo = if fallida.causa == "sin_tmux" {
+                        format!(
+                            "{} no tiene tmux: esta pestaña no es persistente",
+                            host.nombre
+                        )
+                    } else {
+                        format!(
+                            "tmux demasiado antiguo en {}: esta pestaña no es persistente",
+                            host.nombre
+                        )
+                    };
+                    aviso_al_conectar = Some(match aviso_al_conectar {
+                        Some(otro) => format!("{otro} · {motivo}"),
+                        None => motivo,
+                    });
+                }
+            }
+        }
+    }
     let id = estado.siguiente_id();
     let pantalla = nueva_pantalla(24, 80, estado);
     let sesion = nueva_sesion(
@@ -209,7 +242,7 @@ async fn abrir_sesion_interna(
 /// Parser de la sesión con el historial configurado en Ajustes de terminal
 /// (Fase 25: 10 000 líneas y tope de memoria del escritorio). El emulador
 /// responde a las consultas del remoto (DA1, DA2, XTVERSION…).
-fn nueva_pantalla(
+pub(crate) fn nueva_pantalla(
     filas: u16,
     columnas: u16,
     estado: &EstadoNucleo,
@@ -237,7 +270,7 @@ fn tope_historial_de(estado: &EstadoNucleo, columnas: u16) -> usize {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn nueva_sesion(
+pub(crate) fn nueva_sesion(
     id: u64,
     host_uuid: &str,
     host_nombre: &str,
@@ -267,10 +300,11 @@ fn nueva_sesion(
         reconexion_activa: std::sync::atomic::AtomicBool::new(false),
         comando_inicial,
         aviso_al_conectar,
+        persistente: std::sync::Mutex::new(None),
     })
 }
 
-fn siguiente_orden(estado: &EstadoNucleo) -> u64 {
+pub(crate) fn siguiente_orden(estado: &EstadoNucleo) -> u64 {
     estado
         .sesiones
         .lock()
@@ -423,9 +457,9 @@ async fn fallar_sesion(estado: &Arc<EstadoNucleo>, sesion: &SesionViva, motivo: 
 }
 
 /// Fin de un bucle de canal abierto.
-enum FinCanal {
+pub(crate) enum FinCanal {
     Cerrar,
-    Eof,
+    Eof(Option<i32>),
     Perdida(String),
 }
 
@@ -446,7 +480,7 @@ async fn bucle_con_reconexion(
                 cerrar_sesion_definitiva(&estado, &sesion).await;
                 return;
             }
-            FinCanal::Eof => {
+            FinCanal::Eof(_) => {
                 cerrar_sesion_definitiva(&estado, &sesion).await;
                 return;
             }
@@ -697,7 +731,7 @@ async fn reconectar_con_esperas(
     }
 }
 
-async fn servir_canal(
+pub(crate) async fn servir_canal(
     estado: &Arc<EstadoNucleo>,
     sesion: &Arc<SesionViva>,
     canal: &mut russh::Channel<russh::client::Msg>,
@@ -708,6 +742,7 @@ async fn servir_canal(
     let mut sucio = true;
     let mut completa = true;
     let mut vio_eof = false;
+    let mut codigo_salida: Option<i32> = None;
     // El redimensionado se agrupa 50 ms (F7): la UI puede pedir varios al
     // abrirse o cerrarse el teclado y el remoto recibe el último.
     let mut redimension_pendiente: Option<(u16, u16)> = None;
@@ -786,12 +821,18 @@ async fn servir_canal(
                     );
                     sucio = true;
                 }
+                Some(ChannelMsg::ExitStatus { exit_status }) => {
+                    codigo_salida = i32::try_from(exit_status).ok();
+                }
+                Some(ChannelMsg::Failure) => {
+                    return FinCanal::Perdida("el host rechazó la orden".to_string());
+                }
                 Some(ChannelMsg::Eof) => {
                     vio_eof = true;
                 }
                 Some(ChannelMsg::Close) | None => {
-                    if vio_eof {
-                        return FinCanal::Eof;
+                    if vio_eof || codigo_salida.is_some() {
+                        return FinCanal::Eof(codigo_salida);
                     }
                     return FinCanal::Perdida("la conexión se ha perdido".to_string());
                 }
@@ -1264,7 +1305,10 @@ pub fn cerrar_sesion(estado: &EstadoNucleo, id: u64) -> Result<(), ErrorNucleo> 
     let sesion = sesion_de(estado, id)?;
     if matches!(
         sesion.estado(),
-        EstadoSesion::Caida | EstadoSesion::Reconectando
+        EstadoSesion::Caida
+            | EstadoSesion::Reconectando
+            | EstadoSesion::Soltada
+            | EstadoSesion::EnPausa
     ) {
         // Una sesión caída o reconectando no tiene tarea que atienda el cierre
         // en el canal; se quita ya del mapa.

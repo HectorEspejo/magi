@@ -5,6 +5,26 @@ Todos los cambios visibles de MAGI se anotan en este fichero. El formato sigue
 [Versionado Semántico](https://semver.org/lang/es/) orientado al usuario: la
 política completa está en [`docs/publicar.md`](docs/publicar.md).
 
+## [1.10.0] - 2026-12-22
+
+**Resumen.** Las sesiones persistentes llegan a la app Android con la misma lista, enganche con guarda, segundo plano y gestión de fichas que el escritorio; los hosts avisan al móvil aunque la app esté cerrada con códigos por UnifiedPush/ntfy, y la sincronización estrena el `formato` 7 para publicar la dirección del móvil.
+
+**Summary.** Persistent sessions arrive on Android with the same guarded attach, background pause and card management as the desktop; hosts notify the phone while the app is closed using opaque codes over UnifiedPush/ntfy, and sync gains format 7 to publish the phone's notification address.
+
+### Añadido
+
+- **Sesiones persistentes en Android (Fase 27).** Bloque «Persistentes» en SESIONES con fichas, sesiones sin ficha y tmux habitual, refresco cada 30 s solo a la vista, comprobaciones de 4 en 4 con 10 s de plazo y sin diálogos, vista previa de 20 líneas en memoria, enganche que suelta o comparte, pestaña con `◆` y barra de versión de tmux, pestaña soltada con «Volver · Compartir · Cerrar», reconexión con la guarda de la F16, pausa configurable de 1, 5, 15 o 30 min en segundo plano cerrando solo el canal, vuelta automática con guarda, historial de tmux con búsqueda, copia y guardado, y aviso de pestañas vivas tras cerrar Android.
+- **Crear y gestionar fichas en el móvil.** Nueva sesión persistente desde Persistentes, Flota y el `+` de pestañas; validación del núcleo campo a campo; host marcado con nombres `<etiqueta>-<n>` y `origen = host`; añadir ficha a una sesión sin ficha, renombrar en host y ficha, editar, terminar con confirmación y `tmux_terminada`, borrar ficha y borrar todas las terminadas con comprobación reciente.
+- **Avisos con la app cerrada.** Emisor en el buffer `magi_avisar` del tmux propio, hook `alert-bell`, envoltorio de fin de comando, entradas `@magi_push_<equipo>` por equipo con la más reciente y `@magi_ficha` por sesión; `crear`, `preparar` y `estado` reciben configuración y ficha por la entrada estándar; subórdenes `ficha` y `avisos_prueba`. En Android, ajustes «Con la app cerrada» con distribuidor UnifiedPush, dirección validada, prueba con código HTTP y guía de MagicOS, canal propio «Sesiones persistentes» privado en bloqueo, resolución local sin conectar y notificación de ficha desconocida. Atajos dinámicos con hasta 4 sesiones recientes y ajuste para apagarlos.
+- **Núcleo y sincronización.** Migración 16 (`EQUIPOS.aviso_push_json` y `SESIONES_PERSISTENTES.usada_en`); `formato` 7 solo cuando el móvil publica `aviso_push`, incremento aditivo y lectura del 1 al 7; lógica común de sesiones persistentes movida al núcleo para escritorio y móvil; configuración de avisos aplicada por el escritorio y Termux al crear, enganchar y comprobar. Nuevos registros `avisos_push_activados` y `avisos_push_apagados`.
+- **API `magi-movil`.** Lista, consulta, vista previa, pestañas persistentes, segundo plano, historial de tmux, fichas, recientes y avisos con sus eventos y errores tipados.
+
+### Cambiado
+
+- **Versiones.** Escritorio 1.10.0 (protocolo v14 sin cambios), app Android 0.5.0 (código 5009) y `magi-movil` 0.5.0. La base de datos sube a la migración 16.
+- **Formato de sincronización.** `FORMATO_MAXIMO` sube a 7; sin `aviso_push` se escribe el mínimo de siempre y los equipos anteriores rechazan como `formato_nuevo` un fichero con aviso.
+- **Manual y pruebas.** Manual de app Android, sesiones persistentes y seguridad; pruebas del núcleo, del script con tmux real, de `magi-movil` y de la app.
+
 ## [1.9.0] - 2026-12-21
 
 **Resumen.** El móvil pasa a ser un equipo escritor de la sincronización: edita todo el inventario con la validación del escritorio, exporta su propio fichero, pregunta los borrados masivos, guarda conflictos recuperables, tiene varias claves en el Keystore (creadas o importadas) y sigue los ajustes de deliberación que publica un escritorio; los escritorios publican esos ajustes en el `formato` 6.

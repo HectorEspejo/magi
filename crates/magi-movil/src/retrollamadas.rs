@@ -172,4 +172,10 @@ pub trait OyenteNucleo: Send + Sync {
     /// Avisos de la sincronización que la app debe enseñar (por ejemplo, el
     /// aviso único al pasar a escritor o la falta de permiso de escritura).
     fn aviso_sincronizacion(&self, texto: String);
+
+    // -------------------- Fase 27 --------------------
+
+    /// Lista completa de sesiones persistentes, cuando cambia o al acabar una
+    /// consulta.
+    fn sesiones_persistentes_cambiadas(&self, lista: crate::api::ListaPersistentesMovil);
 }

@@ -53,6 +53,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -90,6 +91,11 @@ fun PantallaTerminal(
     alSeleccionarSesion: (Long) -> Unit,
     alCerrarSesion: (Long) -> Unit,
     alReconectar: (Long) -> Unit,
+    alVolverPersistente: (SesionVista, Boolean) -> Unit = { _, _ -> },
+    alCerrarPersistente: (SesionVista, Boolean) -> Unit = { _, _ -> },
+    alNuevaPestana: (String) -> Unit = {},
+    alNuevaPersistente: (String) -> Unit = {},
+    minutosPausa: Int = 5,
     modifier: Modifier = Modifier,
 ) {
     val estado by vistaModelo.estado.collectAsStateWithLifecycle()
@@ -99,6 +105,7 @@ fun PantallaTerminal(
     var menuAbierto by remember { mutableStateOf(false) }
     var renombrar by remember { mutableStateOf<SesionVista?>(null) }
     var nombreRenombrar by remember { mutableStateOf("") }
+    var cerrarPersistente by remember { mutableStateOf<SesionVista?>(null) }
     val sesion = sesiones.firstOrNull { it.id == estado.sesionVisible }
 
     val launcherGuardar = rememberLauncherForActivityResult(
@@ -185,7 +192,8 @@ fun PantallaTerminal(
     } else {
         Column(modifier = modifier.fillMaxSize().background(Paleta.FONDO)) {
             CabeceraVolver(
-                titulo = sesion?.titulo ?: stringResource(R.string.terminal_titulo),
+                titulo = (if (sesion?.persistente != null) "◆ " else "") +
+                    (sesion?.titulo ?: stringResource(R.string.terminal_titulo)),
                 alVolver = alVolver,
                 glifoEstado = sesion?.let { glifoSesion(it.estado) },
                 textoEstado = sesion?.let { textoEstadoSesion(it.estado) },
@@ -213,7 +221,8 @@ fun PantallaTerminal(
                                 text = { Text(stringResource(R.string.terminal_menu_historial)) },
                                 onClick = {
                                     menuAbierto = false
-                                    vistaModelo.abrirHistorial()
+                                    if (sesion?.persistente != null) vistaModelo.abrirHistorialTmux()
+                                    else vistaModelo.abrirHistorial()
                                 },
                             )
                             if (sesion != null) {
@@ -278,7 +287,8 @@ fun PantallaTerminal(
                                     text = { Text(stringResource(R.string.accion_cerrar_sesion)) },
                                     onClick = {
                                         menuAbierto = false
-                                        sesion?.let { alCerrarSesion(it.id) }
+                                        if (sesion.persistente != null) cerrarPersistente = sesion
+                                        else sesion?.let { alCerrarSesion(it.id) }
                                     },
                                 )
                             }
@@ -290,6 +300,7 @@ fun PantallaTerminal(
             FilaSesionesTerminal(
                 sesiones = sesiones,
                 sesionVisible = estado.sesionVisible,
+                hostUuid = sesion?.hostUuid ?: sesiones.firstOrNull()?.hostUuid,
                 alElegir = { id ->
                     if (estado.dosPaneles) {
                         // En dos paneles, elegir en la tira cambia el panel enfocado.
@@ -303,7 +314,79 @@ fun PantallaTerminal(
                     nombreRenombrar = s.tituloPersonalizado.orEmpty()
                 },
                 alMover = { id, posicion -> vistaModelo.moverSesion(id, posicion) },
+                alNuevaPestana = alNuevaPestana,
+                alNuevaPersistente = alNuevaPersistente,
             )
+
+            sesion?.persistente?.let { p ->
+                if (p.estado == "soltada") {
+                    Column(
+                        modifier = Modifier.fillMaxWidth().background(Paleta.SUPERFICIE).padding(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Text(
+                            text = if (p.soltadaPor != null)
+                                stringResource(R.string.persistente_soltada_ahora, p.soltadaPor)
+                            else stringResource(R.string.persistente_soltada_ahora_sin_equipo),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Paleta.AMBAR,
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            BotonCabina(
+                                texto = stringResource(R.string.persistente_volver),
+                                alPulsar = { alVolverPersistente(sesion, false) },
+                            )
+                            BotonCabina(
+                                texto = stringResource(R.string.persistentes_compartir),
+                                alPulsar = { alVolverPersistente(sesion, true) },
+                            )
+                            BotonCabina(
+                                texto = stringResource(R.string.persistente_cerrar),
+                                alPulsar = { alCerrarSesion(sesion.id) },
+                            )
+                        }
+                    }
+                } else if (p.estado == "en_pausa") {
+                    Column(
+                        modifier = Modifier.fillMaxWidth().background(Paleta.SUPERFICIE).padding(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        val esPausaPorPlazo = p.motivo == null ||
+                            p.motivo.contains("se soltó tras el plazo") ||
+                            !p.motivo.startsWith("En pausa")
+                        val textoPausa = if (esPausaPorPlazo) {
+                            stringResource(R.string.persistente_en_pausa, minutosPausa)
+                        } else {
+                            p.motivo ?: stringResource(R.string.persistente_en_pausa, minutosPausa)
+                        }
+                        Text(
+                            text = textoPausa,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Paleta.GRIS,
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            BotonCabina(
+                                texto = stringResource(
+                                    if (esPausaPorPlazo) R.string.persistentes_engancharse
+                                    else R.string.persistente_reintentar,
+                                ),
+                                alPulsar = { alVolverPersistente(sesion, false) },
+                            )
+                            BotonCabina(
+                                texto = stringResource(R.string.persistente_cerrar),
+                                alPulsar = { alCerrarSesion(sesion.id) },
+                            )
+                        }
+                    }
+                } else if (p.estado == "terminada") {
+                    BarraAviso(
+                        texto = "La sesión terminó",
+                        tipo = TipoBarra.AVISO,
+                        textoAccion = stringResource(R.string.persistente_cerrar),
+                        alAccion = { alCerrarSesion(sesion.id) },
+                    )
+                }
+            }
 
             if (sesion?.estado == EstadoSesionVista.ABRIENDO) {
                 IndicadorCarga(texto = sesion.detalle ?: stringResource(R.string.terminal_abriendo))
@@ -354,6 +437,7 @@ fun PantallaTerminal(
                             enfocado = estado.sesionVisible == izquierdo,
                             alEnfocar = { vistaModelo.enfocarPanel(izquierdo) },
                             alTocar = { runCatching { foco.requestFocus() } },
+                            ultimaPantalla = sesion.persistente?.ultimaPantalla,
                             modifier = Modifier.weight(1f).fillMaxHeight(),
                         )
                         if (derecho != null) {
@@ -370,6 +454,7 @@ fun PantallaTerminal(
                                 enfocado = estado.sesionVisible == derecho,
                                 alEnfocar = { vistaModelo.enfocarPanel(derecho) },
                                 alTocar = { runCatching { foco.requestFocus() } },
+                                ultimaPantalla = sesion.persistente?.ultimaPantalla,
                                 modifier = Modifier.weight(1f).fillMaxHeight(),
                             )
                         }
@@ -382,6 +467,7 @@ fun PantallaTerminal(
                         enfocado = true,
                         alEnfocar = { runCatching { foco.requestFocus() } },
                         alTocar = { runCatching { foco.requestFocus() } },
+                        ultimaPantalla = sesion.persistente?.ultimaPantalla,
                         modifier = Modifier.fillMaxSize(),
                     )
                 }
@@ -398,7 +484,10 @@ fun PantallaTerminal(
                                     onDragStart = { arrastreBorde = 0f },
                                     onHorizontalDrag = { _, delta -> arrastreBorde += delta },
                                     onDragEnd = {
-                                        if (arrastreBorde < -60f) vistaModelo.abrirHistorial()
+                                        if (arrastreBorde < -60f) {
+                                            if (sesion.persistente != null) vistaModelo.abrirHistorialTmux()
+                                            else vistaModelo.abrirHistorial()
+                                        }
                                         arrastreBorde = 0f
                                     },
                                     onDragCancel = { arrastreBorde = 0f },
@@ -435,6 +524,16 @@ fun PantallaTerminal(
                             color = Paleta.GRIS,
                         )
                     }
+                }
+                sesion.persistente?.let { p ->
+                    Text(
+                        text = if (!p.versionTmux.isNullOrBlank())
+                            stringResource(R.string.persistente_barra, p.nombre, p.versionTmux)
+                        else stringResource(R.string.persistente_barra_sin_version, p.nombre),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Paleta.GRIS,
+                        modifier = Modifier.padding(horizontal = 10.dp),
+                    )
                 }
                 EntradaTerminal(
                     alEscribir = vistaModelo::alEscribir,
@@ -521,6 +620,32 @@ fun PantallaTerminal(
             },
         )
     }
+
+    cerrarPersistente?.let { s ->
+        val p = s.persistente
+        AlertDialog(
+            onDismissRequest = { cerrarPersistente = null },
+            title = { Text(stringResource(R.string.persistente_cerrar_titulo)) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(stringResource(R.string.persistente_cerrar_texto, s.titulo, s.hostNombre))
+                    TextButton(onClick = {
+                        cerrarPersistente = null
+                        alCerrarSesion(s.id)
+                    }) { Text(stringResource(R.string.persistente_cerrar_dejar)) }
+                    TextButton(onClick = {
+                        cerrarPersistente = null
+                        alCerrarPersistente(s, true)
+                    }) { Text(stringResource(R.string.persistente_cerrar_terminar)) }
+                    TextButton(onClick = { cerrarPersistente = null }) {
+                        Text(stringResource(R.string.accion_cancelar))
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = {},
+        )
+    }
 }
 
 @Composable
@@ -531,6 +656,7 @@ private fun PanelTerminal(
     enfocado: Boolean,
     alEnfocar: () -> Unit,
     alTocar: () -> Unit,
+    ultimaPantalla: String? = null,
     modifier: Modifier = Modifier,
 ) {
     val pantalla = estado.pantallas[sesionId]
@@ -541,7 +667,15 @@ private fun PanelTerminal(
                 BorderStroke(if (enfocado) 2.dp else 1.dp, if (enfocado) Paleta.AMBAR else Paleta.GRIS.copy(alpha = 0.4f)),
             ),
     ) {
-        if (pantalla == null) {
+        if (pantalla == null && !ultimaPantalla.isNullOrBlank()) {
+            Text(
+                text = ultimaPantalla,
+                style = MaterialTheme.typography.bodySmall,
+                color = Paleta.TEXTO,
+                fontFamily = FontFamily.Monospace,
+                modifier = Modifier.fillMaxSize().padding(8.dp),
+            )
+        } else if (pantalla == null) {
             Text(
                 text = stringResource(R.string.terminal_esperando),
                 style = MaterialTheme.typography.bodyMedium,
@@ -667,10 +801,14 @@ private fun destinoLocal(url: String): Pair<String, Int>? {
 private fun FilaSesionesTerminal(
     sesiones: List<SesionVista>,
     sesionVisible: Long?,
+    hostUuid: String?,
     alElegir: (Long) -> Unit,
     alRenombrar: (SesionVista) -> Unit,
     alMover: (Long, Int) -> Unit,
+    alNuevaPestana: (String) -> Unit,
+    alNuevaPersistente: (String) -> Unit,
 ) {
+    var menuNueva by remember { mutableStateOf(false) }
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -723,12 +861,31 @@ private fun FilaSesionesTerminal(
                     color = colorEstadoSesion(sesion.estado),
                 )
                 Text(
-                    text = sesion.titulo,
+                    text = (if (sesion.persistente != null) "◆ " else "") + sesion.titulo,
                     style = MaterialTheme.typography.labelMedium,
                     color = if (activa) Paleta.TEXTO else Paleta.GRIS,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
+            }
+        }
+        if (hostUuid != null) {
+            Box {
+                BotonGlifo(
+                    glifo = "+",
+                    descripcion = stringResource(R.string.sesiones_nueva),
+                    alPulsar = { menuNueva = true },
+                )
+                DropdownMenu(expanded = menuNueva, onDismissRequest = { menuNueva = false }) {
+                    DropdownMenuItem(
+                        text = { Text("Nueva pestaña") },
+                        onClick = { menuNueva = false; alNuevaPestana(hostUuid) },
+                    )
+                    DropdownMenuItem(
+                        text = { Text(stringResource(R.string.persistentes_nueva)) },
+                        onClick = { menuNueva = false; alNuevaPersistente(hostUuid) },
+                    )
+                }
             }
         }
     }

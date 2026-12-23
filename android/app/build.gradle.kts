@@ -479,6 +479,9 @@ dependencies {
     implementation(libs.androidx.camera.view)
     implementation(libs.zxing.core)
 
+    // Fase 27: UnifiedPush (sin connector-ui ni distribuidor de FCM).
+    implementation(libs.unifiedpush.connector)
+
     // JNA en formato aar: el código Kotlin generado por UniFFI carga la cdylib.
     val jna = libs.jna.get()
     implementation("${jna.module}:${jna.versionConstraint.requiredVersion}@aar")

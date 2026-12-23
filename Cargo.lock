@@ -3205,13 +3205,14 @@ dependencies = [
 
 [[package]]
 name = "magi-movil"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "chrono",
  "magi-nucleo",
  "nix 0.29.0",
  "p256",
+ "rusqlite",
  "russh",
  "serde_json",
  "ssh-key",
@@ -3273,7 +3274,7 @@ dependencies = [
 
 [[package]]
 name = "magi-ssh"
-version = "1.9.0"
+version = "1.10.0"
 dependencies = [
  "age",
  "anyhow",

@@ -109,6 +109,11 @@ pub const SESION_PERSISTENTE_REABIERTA: &str = "sesion_persistente_reabierta";
 pub const SESION_PERSISTENTE_ENGANCHADA: &str = "sesion_persistente_enganchada";
 /// Se borró una ficha (host, nombre y «la sesión sigue en el host» si vivía).
 pub const SESION_PERSISTENTE_BORRADA: &str = "sesion_persistente_borrada";
+/// Fase 27: se encendieron los avisos con la app cerrada (solo el servidor,
+/// nunca la dirección completa).
+pub const AVISOS_PUSH_ACTIVADOS: &str = "avisos_push_activados";
+/// Fase 27: se apagaron los avisos con la app cerrada.
+pub const AVISOS_PUSH_APAGADOS: &str = "avisos_push_apagados";
 
 /// Se escribió por primera vez `llavero.age` (Fase 17, Termux). Ningún
 /// registro del llavero guarda frases, secretos ni su contenido.
@@ -186,7 +191,7 @@ pub const SUDO_RETENCION_LIBERADA: &str = "sudo_retencion_liberada";
 /// equipo (host, equipo, tipo y si tenía ptrace).
 pub const MARCA_SUDO_RESPETADA: &str = "marca_sudo_respetada";
 
-pub const TIPOS: [&str; 76] = [
+pub const TIPOS: [&str; 78] = [
     CONEXION_ABIERTA,
     CONEXION_FALLIDA,
     HUELLA_ACEPTADA,
@@ -238,6 +243,8 @@ pub const TIPOS: [&str; 76] = [
     SESION_PERSISTENTE_REABIERTA,
     SESION_PERSISTENTE_ENGANCHADA,
     SESION_PERSISTENTE_BORRADA,
+    AVISOS_PUSH_ACTIVADOS,
+    AVISOS_PUSH_APAGADOS,
     LLAVERO_CREADO,
     LLAVERO_FRASE_CAMBIADA,
     LLAVERO_BORRADO,
@@ -530,7 +537,7 @@ mod pruebas {
         ];
         assert_eq!(
             TIPOS.len(),
-            76,
+            78,
             "65 de antes, los ocho de la 18b, uno de la 18c, uno de la 25 y clave_borrada de la 26"
         );
         let filtro_agentes = FILTROS

@@ -1050,18 +1050,48 @@ fn comando_de_enganche(
     .comando_exec()
 }
 
+/// La ficha de ese host y nombre (uuid), si existe, para poner `@magi_ficha`
+/// al crear o preparar (Fase 27). Lee SQLite fuera del runtime; `None` si no
+/// se puede leer (se pondrá en la siguiente comprobación).
+async fn ficha_uuid_de(
+    estado: &Arc<tokio::sync::Mutex<EstadoServidor>>,
+    host_id: i64,
+    nombre: &str,
+) -> Option<String> {
+    let lectura = {
+        let estado_bloqueado = estado.lock().await;
+        if estado_bloqueado.apagando {
+            return None;
+        }
+        estado_bloqueado.lectura.clone()
+    };
+    let nombre = nombre.to_string();
+    tokio::task::spawn_blocking(move || {
+        let almacen = lectura.lock().ok()?;
+        crate::almacen::sesiones_persistentes::por_nombre(almacen.conexion(), host_id, &nombre)
+            .ok()
+            .flatten()
+            .map(|ficha| ficha.uuid)
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
 /// La primera mitad de engancharse (`preparar`, por la entrada estándar): la
-/// sesión existe y tiene puesta la configuración de MAGI. Devuelve con qué se
-/// reconoce la sesión aunque la renombren, o el fallo con su causa y su
-/// instrucción. Nunca dialoga: la conexión ya está abierta.
+/// sesión existe y tiene puesta la configuración de MAGI y de avisos (Fase
+/// 27). Devuelve con qué se reconoce la sesión aunque la renombren, o el fallo
+/// con su causa y su instrucción. Nunca dialoga: la conexión ya está abierta.
 async fn preparar_enganche(
     datos: &DatosApertura,
     handle: &Arc<Handle<Cliente>>,
     servidor: ServidorTmux,
     nombre: &str,
+    ficha: Option<&str>,
+    config: Option<&str>,
 ) -> Result<Option<IdentidadTmux>, (CausaAperturaTmux, String)> {
     let host = datos.host.nombre.as_str();
-    let lectura = match super::tmux::preparar(handle, servidor, nombre).await {
+    let lectura = match super::tmux::preparar_con(handle, servidor, nombre, ficha, config).await {
         Ok(lectura) => lectura,
         Err(motivo) => {
             warn!(
@@ -1136,14 +1166,18 @@ async fn avisar_creada_sin_abrir(
 }
 
 /// Un `crear` sin carpeta ni comando con el tamaño y el historial de la
-/// pestaña (el host marcado) o con lo que pidió el cliente.
+/// pestaña (el host marcado) o con lo que pidió el cliente. La carpeta, el
+/// comando, la ficha y la configuración de avisos van por la entrada estándar
+/// (Fase 27): en la línea de órdenes solo el nombre y los números validados.
 fn orden_crear<'a>(
     datos: &DatosApertura,
     nombre: &'a str,
     carpeta: Option<&'a str>,
     comando: Option<&'a str>,
+    ficha: Option<&'a str>,
+    config: Option<&'a str>,
 ) -> OrdenTmux<'a> {
-    OrdenTmux::Crear {
+    OrdenTmux::CrearSesion {
         nombre,
         carpeta: carpeta.filter(|carpeta| !carpeta.is_empty()),
         comando: comando.filter(|comando| !comando.is_empty()),
@@ -1152,6 +1186,8 @@ fn orden_crear<'a>(
             .min(MAXIMO_LINEAS_HISTORIAL_TMUX),
         columnas: datos.cols,
         filas: datos.filas,
+        ficha,
+        config,
     }
 }
 
@@ -1248,11 +1284,15 @@ async fn preparar_pedida(
                 format!("ya hay una sesión «{nombre}» en «{host}»"),
             );
         }
+        let config = super::tmux::config_avisos_para_host(estado, datos.host.id).await;
+        let ficha_existente = ficha_uuid_de(estado, datos.host.id, nombre).await;
         let orden = orden_crear(
             datos,
             nombre,
             crear.carpeta.as_deref(),
             crear.comando.as_deref(),
+            ficha_existente.as_deref(),
+            config.as_deref(),
         );
         if orden.argumentos().is_none() {
             return Preparado::Fallida(
@@ -1293,7 +1333,22 @@ async fn preparar_pedida(
     }
     // La primera mitad de engancharse. Si la sesión se acaba de crear y esto
     // falla, queda en el host sin pestaña y el aviso lo dice.
-    let identidad = match preparar_enganche(datos, handle, peticion.servidor, nombre).await {
+    let config = super::tmux::config_avisos_para_host(estado, datos.host.id).await;
+    let ficha_existente = if nueva {
+        None
+    } else {
+        ficha_uuid_de(estado, datos.host.id, nombre).await
+    };
+    let identidad = match preparar_enganche(
+        datos,
+        handle,
+        peticion.servidor,
+        nombre,
+        ficha_existente.as_deref(),
+        config.as_deref(),
+    )
+    .await
+    {
         Ok(identidad) => identidad,
         Err((causa, mensaje)) => {
             // Si la sesión ya no está (o el host ya no puede con ella), no hay
@@ -1348,7 +1403,8 @@ async fn preparar_host_marcado(
 ) -> Preparado {
     let sesion_id = datos.sesion_id;
     let host = datos.host.nombre.as_str();
-    let lectura = match super::tmux::estado(handle).await {
+    let config_estado = super::tmux::config_avisos_para_host(estado, datos.host.id).await;
+    let lectura = match super::tmux::estado_con_config(handle, config_estado.as_deref()).await {
         Ok(lectura) => lectura,
         Err(motivo) => {
             warn!(sesion = sesion_id, "no se pudo mirar tmux: {motivo}");
@@ -1379,6 +1435,7 @@ async fn preparar_host_marcado(
         return Preparado::Normal;
     }
     let equipo = super::tmux::etiqueta_del_equipo(estado).await;
+    let config = super::tmux::config_avisos_para_host(estado, datos.host.id).await;
     let mut en_host: Vec<String> = lectura
         .sesiones
         .iter()
@@ -1397,7 +1454,7 @@ async fn preparar_host_marcado(
     };
     for _ in 0..INTENTOS_NOMBRE_AUTOMATICO {
         let nombre = nombre_automatico(&equipo, &en_host, &en_fichas);
-        let orden = orden_crear(datos, &nombre, None, None);
+        let orden = orden_crear(datos, &nombre, None, None, None, config.as_deref());
         match super::tmux::crear(handle, &orden).await {
             Ok(creada) => match creada.lectura.resultado {
                 ResultadoCrear::Creada => {
@@ -1409,6 +1466,8 @@ async fn preparar_host_marcado(
                         handle,
                         ServidorTmux::Magi,
                         &nombre,
+                        None,
+                        config.as_deref(),
                     )
                     .await
                     {
@@ -1544,7 +1603,8 @@ async fn preparar_reconexion(
         identidad: identidad_previa,
         ..
     } = vivo;
-    let lectura = match super::tmux::estado(handle).await {
+    let config_estado = super::tmux::config_avisos_para_host(estado, datos.host.id).await;
+    let lectura = match super::tmux::estado_con_config(handle, config_estado.as_deref()).await {
         Ok(lectura) => lectura,
         Err(motivo) => {
             warn!(sesion = sesion_id, "no se pudo comprobar tmux: {motivo}");
@@ -1608,7 +1668,18 @@ async fn preparar_reconexion(
     }
     // La primera mitad de engancharse. Si falla aquí no hay nada de lo que
     // arrepentirse: la sesión no se ha tocado.
-    let identidad = match preparar_enganche(datos, handle, servidor, &nombre_actual).await {
+    let config = super::tmux::config_avisos_para_host(estado, datos.host.id).await;
+    let ficha_existente = ficha_uuid_de(estado, datos.host.id, &nombre_actual).await;
+    let identidad = match preparar_enganche(
+        datos,
+        handle,
+        servidor,
+        &nombre_actual,
+        ficha_existente.as_deref(),
+        config.as_deref(),
+    )
+    .await
+    {
         Ok(identidad) => identidad,
         Err((CausaAperturaTmux::NoExiste, mensaje)) => {
             return perdida(CausaAperturaTmux::NoExiste, mensaje);

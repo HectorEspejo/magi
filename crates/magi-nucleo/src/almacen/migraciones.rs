@@ -27,8 +27,9 @@ pub const MIGRACIONES: &[&str] = &[
 /// terminal de la Fase 15, la 11 de las sesiones persistentes de la Fase 16,
 /// la 12 de los agentes de IA de la Fase 18, la 13 de la clave y los modos de
 /// la Fase 18b, la 14 de las marcas de sudo de la Fase 25 y la 15 de las
-/// claves del móvil y los ajustes publicados de la Fase 26).
-pub const VERSION_BD: i64 = MIGRACIONES.len() as i64 + 9;
+/// claves del móvil y los ajustes publicados de la Fase 26 y la 16 de los
+/// avisos con la app cerrada y `usada_en` de la Fase 27).
+pub const VERSION_BD: i64 = MIGRACIONES.len() as i64 + 10;
 
 /// Rechaza una base de datos creada por una versión más nueva de MAGI: las
 /// migraciones solo van hacia delante y el fichero no se toca. Se llama antes
@@ -687,6 +688,14 @@ ALTER TABLE HOSTS ADD COLUMN clave_movil_id INTEGER REFERENCES CLAVES_MOVIL(id) 
 ALTER TABLE EQUIPOS ADD COLUMN ajustes_json TEXT;
 "#;
 
+/// Fase 27: dirección de avisos publicada por cada equipo (JSON `{direccion,
+/// desde}`; la del propio móvil en su fila `es_este`) y la última vez que este
+/// equipo se enganchó a una ficha (propia del equipo, no viaja).
+const MIGRACION_16_AVISOS: &str = r#"
+ALTER TABLE EQUIPOS ADD COLUMN aviso_push_json TEXT;
+ALTER TABLE SESIONES_PERSISTENTES ADD COLUMN usada_en INTEGER;
+"#;
+
 /// Rellena la migración 7: crea la fila de este equipo y da uuid, versión y
 /// vector a todo lo que ya existía. En las identidades el uuid es UUIDv5 de la
 /// huella; en el resto, un v4 nuevo. Se ejecuta dentro de la transacción de
@@ -950,6 +959,17 @@ pub fn aplicar(
         if actual < 15 {
             transaccion.execute_batch(MIGRACION_15_CLAVES_MOVIL)?;
             transaccion.pragma_update(None, "user_version", 15)?;
+        }
+        transaccion.commit()?;
+    }
+    if version < 16 {
+        let transaccion =
+            conexion.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let actual: i64 = transaccion.query_row("PRAGMA user_version", [], |fila| fila.get(0))?;
+        rechazar_si_es_mas_nueva(actual)?;
+        if actual < 16 {
+            transaccion.execute_batch(MIGRACION_16_AVISOS)?;
+            transaccion.pragma_update(None, "user_version", 16)?;
         }
         transaccion.commit()?;
     }

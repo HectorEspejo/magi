@@ -1,7 +1,6 @@
 package org.cuatrodetres.magi.ui.fuente
 
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.StateFlow
 import org.cuatrodetres.magi.ui.modelos.AccionEnCursoVista
 import org.cuatrodetres.magi.ui.modelos.AccionServicioVista
 import org.cuatrodetres.magi.ui.modelos.AjustesMovilVista
@@ -77,6 +76,16 @@ import org.cuatrodetres.magi.ui.modelos.AccionConflictoVista
 import org.cuatrodetres.magi.ui.modelos.ClaveMovilVistaF26
 import org.cuatrodetres.magi.ui.modelos.AjustesEquipoVista
 import org.cuatrodetres.magi.ui.modelos.ResultadoProbarInstalarVista
+import org.cuatrodetres.magi.ui.modelos.ListaPersistentesVista
+import org.cuatrodetres.magi.ui.modelos.DestinoPersistenteVista
+import org.cuatrodetres.magi.ui.modelos.ModoAbrirPersistenteVista
+import org.cuatrodetres.magi.ui.modelos.ResultadoAperturaPersistenteVista
+import org.cuatrodetres.magi.ui.modelos.BorradorSesionPersistenteVista
+import org.cuatrodetres.magi.ui.modelos.SesionRecienteVista
+import org.cuatrodetres.magi.ui.modelos.ResultadoProbarAvisoVista
+import org.cuatrodetres.magi.ui.modelos.EstadoPushVista
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 
 /**
  * Puerta de la interfaz al núcleo (informe §5.1).
@@ -128,6 +137,10 @@ interface FuenteNucleo {
 
     /** Título, aviso, copia remota y estado de reconexión del terminal. */
     val eventosTerminal: Flow<EventoTerminalVista>
+
+    /** Lista completa de sesiones persistentes (Fase 27). */
+    val persistentes: StateFlow<ListaPersistentesVista>
+        get() = flujoPersistentesVacioF27
 
     // -----------------------------------------------------------------------
     // Arranque e inventario
@@ -682,6 +695,101 @@ interface FuenteNucleo {
     suspend fun equiposParaSeguir(): List<AjustesEquipoVista> = emptyList()
 
     suspend fun ajustesDelEquipo(equipoUuid: String): AjustesEquipoVista? = null
+
+    // ------------------------------- Fase 27 -------------------------------
+
+    suspend fun consultarSesiones(hostUuid: String? = null): ResultadoAccion =
+        ResultadoAccion.Error("El núcleo de MAGI aún no está iniciado.")
+
+    suspend fun consultarHostInteractivo(hostUuid: String): ResultadoAccion =
+        ResultadoAccion.Error("El núcleo de MAGI aún no está iniciado.")
+
+    suspend fun vistaPrevia(hostUuid: String, servidor: String, nombre: String): ResultadoNucleoVista<List<String>> =
+        ResultadoNucleoVista.Error("El núcleo de MAGI aún no está iniciado.")
+
+    suspend fun abrirPersistente(
+        destino: DestinoPersistenteVista,
+        modo: ModoAbrirPersistenteVista,
+    ): ResultadoNucleoVista<ResultadoAperturaPersistenteVista> =
+        ResultadoNucleoVista.Error("El núcleo de MAGI aún no está iniciado.")
+
+    suspend fun soltarEnSegundoPlano(): ResultadoAccion =
+        ResultadoAccion.Error("El núcleo de MAGI aún no está iniciado.")
+
+    suspend fun volverDeSegundoPlano(): ResultadoAccion =
+        ResultadoAccion.Error("El núcleo de MAGI aún no está iniciado.")
+
+    suspend fun historialTmux(pestana: Long, lineas: Int = 100000): ResultadoNucleoVista<HistorialAbiertoVista> =
+        ResultadoNucleoVista.Error("El núcleo de MAGI aún no está iniciado.")
+
+    suspend fun historialCerrar(pestana: Long): ResultadoAccion = ResultadoAccion.Ok
+
+    suspend fun validarSesionPersistente(borrador: BorradorSesionPersistenteVista): List<ErrorCampoF26> =
+        emptyList()
+
+    suspend fun nombrePropuesto(hostUuid: String, carpeta: String?): ResultadoNucleoVista<String> =
+        ResultadoNucleoVista.Error("El núcleo de MAGI aún no está iniciado.")
+
+    suspend fun anadirFicha(hostUuid: String, nombre: String): ResultadoNucleoVista<String> =
+        ResultadoNucleoVista.Error("El núcleo de MAGI aún no está iniciado.")
+
+    suspend fun renombrarSesionPersistente(hostUuid: String, nombre: String, nuevo: String): ResultadoAccion =
+        ResultadoAccion.Error("El núcleo de MAGI aún no está iniciado.")
+
+    suspend fun editarFicha(uuid: String, borrador: BorradorSesionPersistenteVista): ResultadoAccion =
+        ResultadoAccion.Error("El núcleo de MAGI aún no está iniciado.")
+
+    suspend fun terminarSesion(hostUuid: String, nombre: String, servidor: String = "magi"): ResultadoNucleoVista<Boolean> =
+        ResultadoNucleoVista.Error("El núcleo de MAGI aún no está iniciado.")
+
+    suspend fun borrarFicha(uuid: String): ResultadoAccion =
+        ResultadoAccion.Error("El núcleo de MAGI aún no está iniciado.")
+
+    suspend fun borrarTerminadas(hostUuid: String): ResultadoNucleoVista<Int> =
+        ResultadoNucleoVista.Error("El núcleo de MAGI aún no está iniciado.")
+
+    suspend fun sesionesRecientes(n: Int = 4): List<SesionRecienteVista> = emptyList()
+
+    suspend fun avisoPush(): ResultadoNucleoVista<String?> = ResultadoNucleoVista.Listo(null)
+
+    suspend fun fijarAvisoPush(direccion: String?): ResultadoAccion = ResultadoAccion.Ok
+
+    /** Distribuidores de UnifiedPush instalados; si hay uno se registra solo. */
+    suspend fun distribuidoresPush(): List<String> = emptyList()
+
+    suspend fun distribuidorPush(): String? = null
+
+    suspend fun elegirDistribuidorPush(paquete: String) {}
+
+    /** Enciende los avisos: devuelve el error legible o null si empezó el registro. */
+    suspend fun activarAvisosPush(): String? = "El núcleo de MAGI aún no está iniciado."
+
+    suspend fun cambiaEnlaceAvisosPush() {}
+
+    suspend fun apagarAvisosPush() {}
+
+    suspend fun errorAvisosPush(): String? = null
+
+    suspend fun registrandoAvisosPush(): Boolean = false
+
+    suspend fun probarAviso(hostUuid: String, nonce: String): ResultadoProbarAvisoVista =
+        ResultadoProbarAvisoVista(false, null, null, "El núcleo de MAGI aún no está iniciado.")
+
+    suspend fun pruebaRecibida(): String? = null
+
+    suspend fun registrarPruebaLeida() {}
+
+    suspend fun avisoPushEstado(): EstadoPushVista = EstadoPushVista()
+
+    fun refrescarAvisosPush() {}
+
+    suspend fun soltarSegundoPlanoMin(): Int = 5
+
+    suspend fun guardarSoltarSegundoPlanoMin(minutos: Int): ResultadoAccion = ResultadoAccion.Ok
+
+    suspend fun atajosActivados(): Boolean = true
+
+    suspend fun guardarAtajosActivados(activado: Boolean): ResultadoAccion = ResultadoAccion.Ok
 }
 
 /** Entrada de texto ya interpretada (`EntradaVista`) para el terminal. */
@@ -689,3 +797,5 @@ fun EntradaVista.aBytes(): ByteArray? = when (this) {
     is EntradaVista.Texto -> texto.toByteArray(Charsets.UTF_8)
     is EntradaVista.Pulsacion -> null
 }
+
+private val flujoPersistentesVacioF27 = MutableStateFlow(ListaPersistentesVista())

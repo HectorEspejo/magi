@@ -146,6 +146,8 @@ fn documento_con(
         equipos_quitados: Vec::new(),
         marca_sudo: Vec::new(),
         ajustes_deliberacion: None,
+
+        aviso_push: None,
     }
 }
 
@@ -647,10 +649,10 @@ fn una_comprobacion_de_un_host_que_no_es_ssh_es_huerfana() {
 }
 
 #[test]
-fn el_lector_acepta_los_formatos_1_a_6_y_rechaza_el_7_como_formato_nuevo() {
-    // Desde la Fase 26 el máximo conocido es el 6: sus ficheros se leen.
-    assert_eq!(formato::FORMATO_MAXIMO, 6);
-    for numero in [1u32, 2, 3, 4, 5, 6] {
+fn el_lector_acepta_los_formatos_1_a_7_y_rechaza_el_8_como_formato_nuevo() {
+    // Desde la Fase 27 el máximo conocido es el 7: sus ficheros se leen.
+    assert_eq!(formato::FORMATO_MAXIMO, 7);
+    for numero in [1u32, 2, 3, 4, 5, 6, 7] {
         let documento = documento_con(numero, Vec::new(), Vec::new());
         let json = formato::serializar(&documento).expect("serializando");
         let leido = formato::parsear(&json).expect("se acepta el formato");
@@ -662,7 +664,7 @@ fn el_lector_acepta_los_formatos_1_a_6_y_rechaza_el_7_como_formato_nuevo() {
     let error = formato::parsear(&json)
         .expect_err("un formato más nuevo no se lee")
         .to_string();
-    assert!(error.contains("formato 7"), "{error}");
+    assert!(error.contains("formato 8"), "{error}");
     assert!(error.contains("actualiza MAGI"), "{error}");
 }
 

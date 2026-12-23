@@ -341,6 +341,10 @@ pub enum EstadoSesion {
     /// Reconectando sola tras una caída (Fase 25).
     Reconectando,
     Caida,
+    /// Pestaña persistente soltada porque la tiene otro equipo (Fase 27).
+    Soltada,
+    /// Pestaña persistente en pausa tras el plazo de segundo plano (Fase 27).
+    EnPausa,
 }
 
 /// Entrada de la lista completa de sesiones que recibe OyenteNucleo::sesiones.
@@ -363,6 +367,27 @@ pub struct Sesion {
     pub orden: u32,
     /// Número de intento de reconexión automática en curso (1, 2…).
     pub intento_reconexion: u32,
+    /// Datos de la pestaña persistente, si lo es (Fase 27).
+    pub persistente: Option<PestanaPersistenteMovil>,
+}
+
+/// Lo que la app necesita de una pestaña persistente (Fase 27).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct PestanaPersistenteMovil {
+    /// uuid de la ficha si existe (puede no llegar aún por la sincronización).
+    pub uuid: Option<String>,
+    /// magi o habitual.
+    pub servidor: String,
+    pub nombre: String,
+    /// enganchada, soltada, en_pausa o terminada.
+    pub estado: String,
+    /// Equipo que la tiene si está soltada (puede no constar).
+    pub soltada_por: Option<String>,
+    pub version_tmux: Option<String>,
+    /// Motivo legible si está en pausa o caída.
+    pub motivo: Option<String>,
+    /// Última pantalla en texto plano (solo en memoria).
+    pub ultima_pantalla: Option<String>,
 }
 
 /// Color de un tramo de pantalla (informe §7.7).
@@ -2138,6 +2163,134 @@ pub struct ResultadoProbarInstalar {
 }
 
 // ===========================================================================
+// Fase 27: sesiones persistentes y avisos con la app cerrada
+// ===========================================================================
+
+/// Una sesión de la lista de persistentes: ficha, sin ficha o del tmux habitual.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct SesionPersistenteMovil {
+    pub tipo: String,
+    pub uuid: Option<String>,
+    pub host_uuid: String,
+    pub host_nombre: String,
+    pub nombre: String,
+    /// libre, enganchada, terminada, sin_comprobar, inalcanzable o sin_tmux.
+    pub estado: String,
+    pub atencion: bool,
+    pub titulo: Option<String>,
+    pub antigua: bool,
+    pub clientes: u32,
+    /// Etiqueta del equipo que la tiene (None si no consta).
+    pub equipo: Option<String>,
+    pub actividad: Option<i64>,
+    pub ahora_host: i64,
+    pub comprobada_en: i64,
+    pub motivo: Option<String>,
+    pub tmux: Option<String>,
+    /// Datos editables de la ficha (solo en las fichas).
+    pub carpeta: Option<String>,
+    pub comando: Option<String>,
+    pub comando_reanudar: Option<String>,
+    pub nota: Option<String>,
+}
+
+/// Un host comprobado para la lista de persistentes.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct HostPersistenteMovil {
+    pub host_uuid: String,
+    pub host_nombre: String,
+    pub comprobada_en: i64,
+    pub ahora: i64,
+    pub tmux: Option<String>,
+    pub error: Option<String>,
+    pub tiene_curl: bool,
+    /// Último resultado de aviso (`<segundos> <código>`), si lo dio.
+    pub aviso: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct ListaPersistentesMovil {
+    pub fichas: Vec<SesionPersistenteMovil>,
+    pub sin_ficha: Vec<SesionPersistenteMovil>,
+    pub habitual: Vec<SesionPersistenteMovil>,
+    pub hosts: Vec<HostPersistenteMovil>,
+    /// Etiqueta de este equipo (`@magi_equipo`) para comparar «aquí».
+    pub equipo_este: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct BorradorSesionPersistenteMovil {
+    pub host: String,
+    pub nombre: String,
+    pub carpeta: Option<String>,
+    pub comando: Option<String>,
+    pub comando_reanudar: Option<String>,
+    pub nota: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct SesionRecienteMovil {
+    pub uuid: String,
+    pub host_uuid: String,
+    pub host_nombre: String,
+    pub nombre: String,
+    pub usada_en: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct DestinoPersistenteMovil {
+    pub host: String,
+    /// magi o habitual.
+    pub servidor: String,
+    pub nombre: String,
+    pub uuid: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct ModoAbrirPersistenteMovil {
+    /// engancharse, compartir, reabrir, crear o volver.
+    pub modo: String,
+    pub carpeta: Option<String>,
+    pub comando: Option<String>,
+    pub comando_reanudar: Option<String>,
+    pub nota: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct AperturaFallidaMovil {
+    pub causa: String,
+    pub mensaje: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct ResultadoAperturaPersistente {
+    pub pestana: Option<u64>,
+    pub fallida: Option<AperturaFallidaMovil>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct AvisoResueltoMovil {
+    /// atencion, fin, prueba o desconocida.
+    pub tipo: String,
+    pub ficha: Option<String>,
+    pub host_uuid: Option<String>,
+    pub host_nombre: Option<String>,
+    pub nombre: Option<String>,
+    /// Texto para la notificación (sin datos del remoto).
+    pub texto: Option<String>,
+    pub hora: i64,
+    pub nonce: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct ResultadoProbarAvisoMovil {
+    pub curl: bool,
+    pub aviso: Option<String>,
+    pub codigo_http: Option<u32>,
+    pub error: Option<String>,
+}
+
+// ===========================================================================
 // El objeto que consume la app
 // ===========================================================================
 
@@ -2590,7 +2743,11 @@ impl Nucleo {
     }
 
     /// Renombra una pestaña; None quita el nombre propio y vuelve el del remoto.
-    pub fn renombrar_sesion(&self, sesion: u64, nombre: Option<String>) -> Result<(), ErrorNucleo> {
+    pub fn renombrar_pestana(
+        &self,
+        sesion: u64,
+        nombre: Option<String>,
+    ) -> Result<(), ErrorNucleo> {
         crate::gestor::renombrar_sesion(&self.estado, sesion, nombre)
     }
 
@@ -2899,6 +3056,59 @@ impl Nucleo {
     ) -> Result<u64, ErrorNucleo> {
         crate::deliberacion::resolver(&self.estado, id, decision)
     }
+
+    // -------------------- Fase 27: persistentes y avisos --------------------
+
+    pub fn sesiones_persistentes(&self) -> Result<ListaPersistentesMovil, ErrorNucleo> {
+        crate::persistentes::lista_movil(&self.estado)
+    }
+
+    pub fn soltar_en_segundo_plano(&self) -> Result<u32, ErrorNucleo> {
+        crate::persistentes::soltar_en_segundo_plano(&self.estado)
+    }
+
+    pub fn historial_cerrar(&self, pestana: u64) -> Result<(), ErrorNucleo> {
+        crate::persistentes::historial_cerrar(&self.estado, pestana)
+    }
+
+    pub fn validar_sesion_persistente(
+        &self,
+        borrador: BorradorSesionPersistenteMovil,
+    ) -> Vec<ErrorCampoMovilF26> {
+        crate::persistentes::validar_sesion_persistente(&self.estado, borrador)
+    }
+
+    pub fn nombre_propuesto(
+        &self,
+        host: String,
+        carpeta: Option<String>,
+    ) -> Result<String, ErrorNucleo> {
+        crate::persistentes::nombre_propuesto(&self.estado, host, carpeta)
+    }
+
+    pub fn editar_ficha(
+        &self,
+        uuid: String,
+        borrador: BorradorSesionPersistenteMovil,
+    ) -> Result<(), ErrorNucleo> {
+        crate::persistentes::editar_ficha(&self.estado, uuid, borrador)
+    }
+
+    pub fn sesiones_recientes(&self, n: u32) -> Result<Vec<SesionRecienteMovil>, ErrorNucleo> {
+        crate::persistentes::sesiones_recientes(&self.estado, n)
+    }
+
+    pub fn fijar_aviso_push(&self, direccion: Option<String>) -> Result<(), ErrorNucleo> {
+        crate::avisos::fijar_aviso_push(&self.estado, direccion)
+    }
+
+    pub fn aviso_push(&self) -> Result<Option<String>, ErrorNucleo> {
+        crate::avisos::aviso_push(&self.estado)
+    }
+
+    pub fn resolver_aviso(&self, contenido: String) -> Option<AvisoResueltoMovil> {
+        crate::avisos::resolver_aviso(&self.estado, contenido)
+    }
 }
 
 /// Funciones de red y de disco lento del contrato: en Kotlin son suspend.
@@ -3115,6 +3325,84 @@ impl Nucleo {
         plan: PlanDeliberadoMovil,
     ) -> Result<TablaDeliberacion, ErrorNucleo> {
         crate::deliberacion::deliberar(&self.estado, plan).await
+    }
+
+    // -------------------- Fase 27: persistentes y avisos --------------------
+
+    pub async fn consultar_sesiones(&self, host: Option<String>) -> Result<(), ErrorNucleo> {
+        crate::persistentes::consultar_sesiones(&self.estado, host).await
+    }
+
+    /// Comprueba un host a mano, con diálogos si los pide (Fase 27).
+    pub async fn comprobar_host_interactivo(&self, host: String) -> Result<(), ErrorNucleo> {
+        crate::persistentes::comprobar_host_interactivo(&self.estado, host).await
+    }
+
+    pub async fn vista_previa(
+        &self,
+        host: String,
+        servidor: String,
+        nombre: String,
+    ) -> Result<Vec<String>, ErrorNucleo> {
+        crate::persistentes::vista_previa(&self.estado, host, servidor, nombre).await
+    }
+
+    pub async fn abrir_persistente(
+        &self,
+        destino: DestinoPersistenteMovil,
+        modo: ModoAbrirPersistenteMovil,
+    ) -> Result<ResultadoAperturaPersistente, ErrorNucleo> {
+        crate::persistentes::abrir_persistente(&self.estado, destino, modo).await
+    }
+
+    pub async fn volver_de_segundo_plano(&self) -> Result<(), ErrorNucleo> {
+        crate::persistentes::volver_de_segundo_plano(&self.estado).await
+    }
+
+    pub async fn historial_tmux(
+        &self,
+        pestana: u64,
+        lineas: u32,
+    ) -> Result<HistorialVista, ErrorNucleo> {
+        crate::persistentes::historial_tmux(&self.estado, pestana, lineas).await
+    }
+
+    pub async fn anadir_ficha(&self, host: String, nombre: String) -> Result<String, ErrorNucleo> {
+        crate::persistentes::anadir_ficha(&self.estado, host, nombre).await
+    }
+
+    pub async fn renombrar_sesion(
+        &self,
+        host: String,
+        nombre: String,
+        nuevo: String,
+    ) -> Result<(), ErrorNucleo> {
+        crate::persistentes::renombrar_sesion(&self.estado, host, nombre, nuevo).await
+    }
+
+    pub async fn terminar_sesion(
+        &self,
+        host: String,
+        nombre: String,
+        servidor: String,
+    ) -> Result<bool, ErrorNucleo> {
+        crate::persistentes::terminar_sesion(&self.estado, host, nombre, servidor).await
+    }
+
+    pub async fn borrar_ficha(&self, uuid: String) -> Result<(), ErrorNucleo> {
+        crate::persistentes::borrar_ficha(&self.estado, uuid).await
+    }
+
+    pub async fn borrar_terminadas(&self, host: String) -> Result<u32, ErrorNucleo> {
+        crate::persistentes::borrar_terminadas(&self.estado, host).await
+    }
+
+    pub async fn probar_aviso(
+        &self,
+        host: String,
+        nonce: String,
+    ) -> Result<ResultadoProbarAvisoMovil, ErrorNucleo> {
+        crate::avisos::probar_aviso(&self.estado, host, nonce).await
     }
 }
 

@@ -11,6 +11,9 @@
 //! con la sincronización; el estado de una sesión y su contenido no, y solo
 //! viven en memoria.
 
+pub mod aviso;
+pub mod avisos;
+pub mod consulta;
 pub mod estado;
 pub mod lectura;
 pub mod nombres;
@@ -98,6 +101,10 @@ pub struct Ficha {
     pub creada_por: String,
     pub creada_en: String,
     pub actualizado_en: String,
+    /// Última vez que este equipo se enganchó a la sesión (segundos Unix;
+    /// propia del equipo, no viaja). Ordena los atajos del móvil.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usada_en: Option<i64>,
 }
 
 /// Lo editable de una ficha, sin id, uuid ni fechas.
@@ -154,6 +161,9 @@ pub struct SesionVista {
     pub ventanas: u32,
     /// Título del programa, saneado y de hasta 120 caracteres.
     pub titulo: Option<String>,
+    /// `@magi_ficha` de la sesión (uuid de su ficha), si la tiene (Fase 27).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ficha: Option<String>,
 }
 
 /// Por qué no se pudo mirar un host (nunca equivale a «terminada»).

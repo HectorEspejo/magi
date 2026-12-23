@@ -40,6 +40,8 @@ fun textoEstadoSesion(estado: EstadoSesionVista): String = when (estado) {
     EstadoSesionVista.ABIERTA -> stringResource(R.string.estado_sesion_abierta)
     EstadoSesionVista.RECONECTANDO -> stringResource(R.string.estado_sesion_reconectando)
     EstadoSesionVista.CAIDA -> stringResource(R.string.estado_sesion_caida)
+    EstadoSesionVista.SOLTADA -> stringResource(R.string.estado_sesion_soltada)
+    EstadoSesionVista.EN_PAUSA -> stringResource(R.string.estado_sesion_en_pausa)
 }
 
 fun colorEstadoSesion(estado: EstadoSesionVista): Color = when (estado) {
@@ -47,6 +49,8 @@ fun colorEstadoSesion(estado: EstadoSesionVista): Color = when (estado) {
     EstadoSesionVista.ABIERTA -> Paleta.VERDE
     EstadoSesionVista.RECONECTANDO -> Paleta.AMBAR
     EstadoSesionVista.CAIDA -> Paleta.ROJO
+    EstadoSesionVista.SOLTADA -> Paleta.AMBAR
+    EstadoSesionVista.EN_PAUSA -> Paleta.GRIS
 }
 
 /** Texto del estado de un túnel. */

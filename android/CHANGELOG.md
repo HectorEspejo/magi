@@ -7,6 +7,23 @@ usuario: la política completa está en
 [`docs/publicar-android.md`](../docs/publicar-android.md) y la del escritorio
 en [`docs/publicar.md`](../docs/publicar.md).
 
+## [0.5.0] - 2026-12-22
+
+**Resumen.** La app Android estrena sesiones persistentes completas —lista, vista previa, enganche, compartir, segundo plano, historial de tmux y gestión de fichas— y avisos con la app cerrada por UnifiedPush/ntfy con códigos opacos, además de atajos de sesiones recientes.
+
+**Summary.** The Android app gains full persistent sessions —list, preview, attach, share, background pause, tmux history and card management— and closed-app notifications over UnifiedPush/ntfy with opaque codes, plus recent-session shortcuts.
+
+### Añadido
+
+- **Sesiones persistentes.** Bloque «Persistentes» en SESIONES, vista previa sin colores, enganche soltando o compartiendo, pestaña con `◆`, soltada con última pantalla, pausa en segundo plano configurable y vuelta con guarda, historial de tmux y aviso de pestañas vivas tras cerrar Android.
+- **Gestión de fichas.** Crear, renombrar, editar, añadir a mis sesiones, terminar y borrar fichas con validación del núcleo y confirmaciones; host marcado con nombres automáticos.
+- **Avisos con la app cerrada.** Registro con UnifiedPush, dirección validada y probada con código HTTP y guía de MagicOS, avisos locales por ficha o desconocidos sin conectar, notificaciones privadas en el canal «Sesiones persistentes» y barra cuando la app está delante.
+- **Atajos.** Hasta 4 atajos dinámicos de sesiones persistentes recientes, desactivados al borrar la ficha y ajuste para apagarlos.
+
+### Cambiado
+
+- **Versión.** 0.5.0 (código 5009) y `magi-movil` 0.5.0; lee y publica el `formato` 7 con `aviso_push`. Migración 16.
+
 ## [0.4.0] - 2026-12-21
 
 **Resumen.** El móvil deja de ser lector y pasa a ser un equipo escritor: edita todo el inventario con la validación del escritorio, exporta su propio fichero, pregunta los borrados masivos, guarda conflictos recuperables, tiene varias claves en el Keystore (creadas o importadas) y sigue los ajustes de deliberación publicados por un escritorio.

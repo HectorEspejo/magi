@@ -1716,9 +1716,12 @@ fn estado_lista_las_sesiones_de_los_dos_servidores() {
         (reloj - ahora).abs() < 120,
         "MAGI_AHORA es la hora del host"
     );
-    // Primero el propio, luego el habitual; con 0x1F entre los campos.
+    assert_eq!(lineas[2], "MAGI_CURL=si");
+    assert_eq!(lineas[3], "MAGI_AVISO=-");
+    // Primero el propio, luego el habitual; con 0x1F entre los campos y la
+    // ficha (@magi_ficha) al final.
     assert_eq!(
-        lineas[2],
+        lineas[4],
         linea_de_estado(&[
             "magi",
             "agente-api",
@@ -1729,11 +1732,12 @@ fn estado_lista_las_sesiones_de_los_dos_servidores() {
             "1794845000",
             "1",
             "3",
-            "claude · api"
+            "claude · api",
+            ""
         ])
     );
     assert_eq!(
-        lineas[3],
+        lineas[5],
         linea_de_estado(&[
             "magi",
             "reposo",
@@ -1744,11 +1748,12 @@ fn estado_lista_las_sesiones_de_los_dos_servidores() {
             "1794799000",
             "0",
             "1",
+            "",
             ""
         ])
     );
     assert_eq!(
-        lineas[4],
+        lineas[6],
         linea_de_estado(&[
             "habitual",
             "web",
@@ -1759,10 +1764,11 @@ fn estado_lista_las_sesiones_de_los_dos_servidores() {
             "1794845100",
             "0",
             "1",
-            "bash"
+            "bash",
+            ""
         ])
     );
-    assert_eq!(lineas.len(), 5);
+    assert_eq!(lineas.len(), 7);
 
     // El lector del núcleo entiende lo que imprime el script.
     let lectura = leer_estado(&salida.stdout).expect("legible");
@@ -1807,7 +1813,7 @@ fn estado_sin_tmux_o_sin_sesiones() {
     let entorno = Entorno::nuevo(Some(FAKE_TMUX));
     let salida = entorno.ejecutar(&["estado"]);
     assert_eq!(salida.codigo, 0);
-    assert_eq!(salida.stdout.lines().count(), 2);
+    assert_eq!(salida.stdout.lines().count(), 4);
     let lectura = leer_estado(&salida.stdout).unwrap();
     assert!(lectura.sesiones.is_empty());
     assert!(lectura.ahora > 0);
@@ -2401,6 +2407,11 @@ fn el_script_embebido_no_interpola_texto_en_las_ordenes_de_tmux() {
         let linea = linea.trim_start();
         !linea.starts_with('#') && linea.contains(" -t ")
     }) {
+        // En el emisor los objetivos son ventanas/paneles/sesiones por su id
+        // de tmux (@N, %N, $N), no nombres de sesión que casen por prefijo.
+        if linea.contains(r#"-t "$objetivo""#) || linea.contains(r#"-t "$sesion""#) {
+            continue;
+        }
         assert!(
             linea.contains(r#"-t "=$"#),
             "orden con -t sin «=<nombre>»: {linea}"

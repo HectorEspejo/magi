@@ -168,6 +168,44 @@ impl Real {
         }
     }
 
+    /// Como [`Self::script_con`], con una entrada estándar propia que lleva las
+    /// asignaciones de datos delante del script (Fase 27).
+    fn script_con_entrada(
+        &self,
+        argumentos: &[&str],
+        entorno: &[(&str, &str)],
+        datos: &str,
+    ) -> Salida {
+        let mut comando = Command::new("/bin/sh");
+        comando.arg("-c").arg(ARRANQUE).arg("magi-tmux");
+        for argumento in argumentos {
+            comando.arg(argumento);
+        }
+        self.entorno(&mut comando);
+        for (clave, valor) in entorno {
+            comando.env(clave, valor);
+        }
+        let mut hijo = comando
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("ejecutar terminal_tmux.sh");
+        let mut entrada = hijo.stdin.take().expect("entrada del script");
+        let mut texto = datos.to_string();
+        texto.push_str(SCRIPT);
+        let escritor = std::thread::spawn(move || {
+            let _ = std::io::Write::write_all(&mut entrada, texto.as_bytes());
+        });
+        let salida = hijo.wait_with_output().expect("esperar a terminal_tmux.sh");
+        let _ = escritor.join();
+        Salida {
+            stdout: String::from_utf8_lossy(&salida.stdout).to_string(),
+            stderr: String::from_utf8_lossy(&salida.stderr).to_string(),
+            codigo: salida.status.code().unwrap_or(-1),
+        }
+    }
+
     /// Ejecuta el tmux real contra un servidor (`Some("magi")` con `-L`).
     fn tmux(&self, socket: Option<&str>, argumentos: &[&str]) -> Salida {
         let mut comando = Command::new("tmux");
@@ -1191,4 +1229,220 @@ fn sesiones_con_nombres_que_parecen_el_mismo_numero_no_se_confunden_de_verdad() 
         sobremesa.hijo.try_wait().unwrap().is_none(),
         "la sobremesa sigue enganchada"
     );
+}
+
+/// Fase 27: el emisor del buffer `magi_avisar` manda solo códigos por HTTP a
+/// la dirección de la entrada estándar, con la configuración aplicada al crear
+/// y al preparar; `avisos_prueba` manda el nonce y devuelve el código HTTP.
+#[test]
+fn el_emisor_de_avisos_manda_codigos_por_la_entrada_estandar() {
+    use std::io::{Read as _, Write as _};
+    use std::sync::mpsc;
+
+    let Some(real) = Real::nuevo("el_emisor_de_avisos_manda_codigos_por_la_entrada_estandar")
+    else {
+        return;
+    };
+    let oyente = std::net::TcpListener::bind("127.0.0.1:0").expect("HTTP local");
+    let puerto = oyente.local_addr().unwrap().port();
+    let (tx, rx) = mpsc::channel::<String>();
+    oyente.set_nonblocking(true).unwrap();
+    let fin = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let fin_hilo = std::sync::Arc::clone(&fin);
+    let hilo = std::thread::spawn(move || {
+        while !fin_hilo.load(std::sync::atomic::Ordering::SeqCst) {
+            match oyente.accept() {
+                Ok((mut conexion, _)) => {
+                    let _ = conexion.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut datos = Vec::new();
+                    let mut buf = [0u8; 1024];
+                    let mut largo = None;
+                    loop {
+                        match conexion.read(&mut buf) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                datos.extend_from_slice(&buf[..n]);
+                                if largo.is_none() {
+                                    let texto = String::from_utf8_lossy(&datos);
+                                    if let Some(pos) = texto.find("\r\n\r\n") {
+                                        let cabecera = &texto[..pos];
+                                        largo = cabecera.lines().find_map(|linea| {
+                                            linea
+                                                .strip_prefix("Content-Length:")
+                                                .and_then(|v| v.trim().parse::<usize>().ok())
+                                        });
+                                        if let Some(l) = largo {
+                                            if datos.len() >= pos + 4 + l {
+                                                let cuerpo = String::from_utf8_lossy(
+                                                    &datos[pos + 4..pos + 4 + l],
+                                                )
+                                                .trim()
+                                                .to_string();
+                                                let _ = tx.send(cuerpo);
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let _ = conexion.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    );
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let equipo = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let ficha = "11111111-1111-4111-8111-111111111111";
+    let url = format!("http://127.0.0.1:{puerto}/tema");
+    let datos = format!(
+        "MAGI_CARPETA=''\nMAGI_COMANDO=''\nMAGI_FICHA='{ficha}'\nMAGI_LINEAS='10000'\nMAGI_COLUMNAS='80'\nMAGI_FILAS='24'\nMAGI_AVISOS='P {equipo} 100 {url}'\n"
+    );
+    let creada = real.script_con_entrada(&["crear", "api"], &[], &datos);
+    assert_eq!(creada.codigo, 0, "{}", creada.stderr);
+    assert!(
+        creada.stdout.contains("MAGI_RESULTADO=creada"),
+        "{}",
+        creada.stdout
+    );
+
+    let estado = real.script(&["estado"]);
+    assert_eq!(estado.codigo, 0, "{}", estado.stderr);
+    let lectura = leer_estado(&estado.stdout).expect("estado");
+    assert!(lectura.curl, "{}", estado.stdout);
+    let api = lectura
+        .sesiones
+        .iter()
+        .find(|s| s.servidor == ServidorTmux::Magi && s.nombre == "api")
+        .expect("sesión api");
+    assert_eq!(api.ficha.as_deref(), Some(ficha));
+
+    // La campana manda un código opaco; dos campanas seguidas solo mandan una.
+    let destino = "=api:";
+    assert_eq!(
+        real.tmux(
+            Some("magi"),
+            &["send-keys", "-t", destino, "printf '\\a'", "Enter"]
+        )
+        .codigo,
+        0
+    );
+    let primero = rx.recv_timeout(PLAZO).expect("primer aviso");
+    assert!(primero.starts_with("magi1 a "), "{primero:?}");
+    assert!(primero.contains(ficha), "{primero:?}");
+    assert!(
+        !primero.contains("api") && !primero.contains("web"),
+        "{primero:?}"
+    );
+    real.tmux(
+        Some("magi"),
+        &["send-keys", "-t", destino, "printf '\\a'", "Enter"],
+    );
+    assert!(
+        rx.recv_timeout(Duration::from_millis(500)).is_err(),
+        "30 s por sesión"
+    );
+
+    // Entradas por equipo: gana la información más reciente y el equipo
+    // desconocido no toca la dirección ni la de otro con un «desde» menor.
+    let otro = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let viejo = "http://127.0.0.1:1/vieja";
+    let url_otro = "http://127.0.0.1:1/otro";
+    let actualizado = real.script_con_entrada(
+        &["estado"],
+        &[],
+        &format!("MAGI_AVISOS='P {equipo} 50 {viejo}\nP {otro} 100 {url_otro}'\n"),
+    );
+    assert_eq!(actualizado.codigo, 0, "{}", actualizado.stderr);
+    let opciones = real.tmux(Some("magi"), &["show-options", "-g"]);
+    assert!(
+        opciones.stdout.contains(&format!("@magi_push_{equipo}")) && opciones.stdout.contains(&url),
+        "{}",
+        opciones.stdout
+    );
+    assert!(opciones.stdout.contains(&format!("@magi_push_{otro}")));
+    assert!(!opciones.stdout.contains(viejo));
+
+    // El envoltorio avisa del fin del comando con su código de salida.
+    let ficha_fin = "22222222-2222-4222-8222-222222222222";
+    let creado_fin = real.script_con_entrada(
+        &["crear", "api-fin"],
+        &[],
+        &format!(
+            "MAGI_CARPETA=''\nMAGI_COMANDO='printf fin'\nMAGI_FICHA='{ficha_fin}'\nMAGI_LINEAS='10000'\nMAGI_COLUMNAS='80'\nMAGI_FILAS='24'\nMAGI_AVISOS='P {equipo} 300 {url}'\n"
+        ),
+    );
+    assert_eq!(creado_fin.codigo, 0, "{}", creado_fin.stderr);
+    let mut ultimo = String::new();
+    let limite = Instant::now() + PLAZO;
+    while Instant::now() < limite {
+        match rx.recv_timeout(Duration::from_millis(200)) {
+            Ok(cuerpo) if cuerpo.starts_with("magi1 f ") => {
+                ultimo = cuerpo;
+                break;
+            }
+            Ok(_) => {}
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(_) => break,
+        }
+    }
+    assert!(
+        ultimo.starts_with(&format!("magi1 f {ficha_fin} ")),
+        "{ultimo:?}"
+    );
+    assert!(ultimo.ends_with(" 0"), "{ultimo:?}");
+
+    // Con alguien enganchado y una tecla reciente no sale ningún aviso.
+    while rx.recv_timeout(Duration::from_millis(50)).is_ok() {}
+    let mut cliente = real.cliente(&["magi", "api", "0", "portatil"]);
+    real.esperar_clientes("api", 1);
+    {
+        use std::io::Write as _;
+        let _ = cliente._entrada.write_all(b"x");
+    }
+    let enganche = real.tmux(
+        Some("magi"),
+        &["send-keys", "-t", "=api:", "printf '\\a'", "Enter"],
+    );
+    assert_eq!(enganche.codigo, 0);
+    assert!(
+        rx.recv_timeout(Duration::from_millis(600)).is_err(),
+        "no avisa con alguien delante y teclas recientes"
+    );
+    drop(cliente);
+    real.esperar_clientes("api", 0);
+
+    // Probar avisos manda el nonce por la dirección del equipo.
+    let prueba = real.script_con_entrada(
+        &["avisos_prueba", equipo, "deadbeef"],
+        &[],
+        &format!("MAGI_AVISOS='P {equipo} 100 {url}'\n"),
+    );
+    assert_eq!(prueba.codigo, 0, "{}", prueba.stderr);
+    assert!(prueba.stdout.contains("MAGI_CURL=si"), "{}", prueba.stdout);
+    let mut cuerpo = String::new();
+    let limite = Instant::now() + PLAZO;
+    while Instant::now() < limite {
+        match rx.recv_timeout(Duration::from_millis(200)) {
+            Ok(aviso) if aviso.starts_with("magi1 p ") => {
+                cuerpo = aviso;
+                break;
+            }
+            Ok(_) => {}
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(_) => break,
+        }
+    }
+    assert!(cuerpo.starts_with("magi1 p deadbeef "), "{cuerpo:?}");
+    assert!(prueba.stdout.contains("MAGI_AVISO="), "{}", prueba.stdout);
+
+    fin.store(true, std::sync::atomic::Ordering::SeqCst);
+    let _ = hilo.join();
 }
