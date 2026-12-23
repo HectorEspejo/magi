@@ -35,9 +35,9 @@ pub const MAXIMO_HISTORIAL: usize = 8 * 1024 * 1024;
 /// Separador de los campos de `MAGI_SES` (0x1F).
 const SEPARADOR: char = '\u{1f}';
 /// Campos de una línea `MAGI_SES` sin contar la etiqueta: servidor, nombre,
-/// identificador, clientes, equipo, actividad, creada, campana, ventanas y
-/// título.
-const CAMPOS_SESION: usize = 10;
+/// identificador, clientes, equipo, actividad, creada, campana, ventanas,
+/// título y ficha (Fase 27; una salida antigua sin ficha también se acepta).
+const CAMPOS_SESION: usize = 11;
 
 // ----------------------------------------------------------------- estado
 
@@ -50,6 +50,11 @@ pub struct LecturaEstado {
     /// pasa a «antigua» por error: la diferencia con la actividad sale negativa.
     pub ahora: i64,
     pub sesiones: Vec<SesionVista>,
+    /// `MAGI_CURL=si` (Fase 27): el host tiene `curl` para avisar. Ausente en
+    /// una versión anterior: no.
+    pub curl: bool,
+    /// `MAGI_AVISO=<segundos> <código HTTP>` del último aviso, si lo dio.
+    pub aviso: Option<(i64, String)>,
 }
 
 /// Lee la salida de `estado` (stdout y stderr juntos, ya como texto).
@@ -66,6 +71,10 @@ pub fn leer_estado(salida: &str) -> Option<LecturaEstado> {
     let mut visto_tmux = false;
     let mut tmux = None;
     let mut ahora = None;
+    let mut curl = false;
+    let mut aviso = None;
+    let mut visto_curl = false;
+    let mut visto_aviso = false;
     let mut sesiones: Vec<SesionVista> = Vec::new();
     let mut vistas: HashSet<(ServidorTmux, String)> = HashSet::new();
     for linea in salida.split('\n') {
@@ -83,6 +92,20 @@ pub fn leer_estado(salida: &str) -> Option<LecturaEstado> {
         if let Some(valor) = linea.strip_prefix("MAGI_AHORA=") {
             if ahora.is_none() {
                 ahora = Some(numero_i64(valor));
+            }
+            continue;
+        }
+        if let Some(valor) = linea.strip_prefix("MAGI_CURL=") {
+            if !visto_curl {
+                visto_curl = true;
+                curl = valor == "si";
+            }
+            continue;
+        }
+        if let Some(valor) = linea.strip_prefix("MAGI_AVISO=") {
+            if !visto_aviso {
+                visto_aviso = true;
+                aviso = leer_resultado_aviso(valor);
             }
             continue;
         }
@@ -112,7 +135,29 @@ pub fn leer_estado(salida: &str) -> Option<LecturaEstado> {
         tmux,
         ahora: ahora.unwrap_or(0),
         sesiones,
+        curl,
+        aviso,
     })
+}
+
+/// Lee `MAGI_AVISO`: `<segundos> <código HTTP>` o `-`. Cualquier otra cosa no
+/// vale (entrada no fiable).
+fn leer_resultado_aviso(valor: &str) -> Option<(i64, String)> {
+    let valor = valor.trim();
+    if valor == "-" || valor.is_empty() {
+        return None;
+    }
+    let (segundos, codigo) = valor.split_once(' ')?;
+    if segundos.is_empty()
+        || segundos.len() > 12
+        || !segundos.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    if codigo.is_empty() || codigo.len() > 3 || !codigo.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    Some((segundos.parse().ok()?, codigo.to_string()))
 }
 
 /// Como [`leer_estado`], sobre los bytes tal como llegan: el UTF-8 inválido
@@ -129,7 +174,11 @@ pub fn leer_estado_bytes(salida: &[u8]) -> Option<LecturaEstado> {
 fn leer_sesion(campos: &str) -> Option<SesionVista> {
     // Un campo de más no se busca más allá del siguiente: no hace falta
     // recorrer una línea entera de separadores.
-    let campos: Vec<&str> = campos.split(SEPARADOR).take(CAMPOS_SESION + 1).collect();
+    let mut campos: Vec<&str> = campos.split(SEPARADOR).take(CAMPOS_SESION + 1).collect();
+    // Una línea antigua (10 campos, sin ficha) sigue valiendo.
+    if campos.len() == CAMPOS_SESION - 1 {
+        campos.push("");
+    }
     if campos.len() != CAMPOS_SESION {
         return None;
     }
@@ -138,6 +187,13 @@ fn leer_sesion(campos: &str) -> Option<SesionVista> {
     if !nombre_valido(nombre) {
         return None;
     }
+    let ficha = if campos[10].is_empty() {
+        None
+    } else if uuid::Uuid::parse_str(campos[10]).is_ok() {
+        Some(campos[10].to_string())
+    } else {
+        return None;
+    };
     Some(SesionVista {
         servidor,
         nombre: nombre.to_string(),
@@ -149,6 +205,7 @@ fn leer_sesion(campos: &str) -> Option<SesionVista> {
         campana: campos[7] == "1",
         ventanas: numero_u32(campos[8]),
         titulo: limpiar_titulo(campos[9]),
+        ficha,
     })
 }
 
@@ -591,6 +648,7 @@ mod pruebas {
                 campana: true,
                 ventanas: 3,
                 titulo: Some("claude · api".to_string()),
+                ficha: None,
             }]
         );
     }
@@ -1091,6 +1149,7 @@ mod pruebas {
             campana: false,
             ventanas: 1,
             titulo: None,
+            ficha: None,
         }
     }
 

@@ -544,7 +544,37 @@ class VistaModeloTerminal(
         }
     }
 
+    fun abrirHistorialTmux() {
+        val sesion = _estado.value.sesionVisible ?: return
+        alcance.launch {
+            when (val resultado = fuente.historialTmux(sesion, 100_000)) {
+                is ResultadoNucleoVista.Listo -> {
+                    _estado.update {
+                        it.copy(
+                            historial = resultado.valor,
+                            busquedaHistorial = "",
+                            coincidencias = emptyList(),
+                            indiceCoincidencia = 0,
+                            errorBusqueda = null,
+                            seleccionHistorial = null,
+                            salidaNuevaHistorial = false,
+                            avisoHistorial = null,
+                        )
+                    }
+                    cargarEnlaces(sesion)
+                }
+                is ResultadoNucleoVista.Error -> avisoNucleo(resultado.mensaje)
+            }
+        }
+    }
+
     fun cerrarHistorial() {
+        val sesion = _estado.value.historial?.sesion
+        if (sesion != null) {
+            alcance.launch {
+                try { fuente.historialCerrar(sesion) } catch (_: Throwable) {}
+            }
+        }
         _estado.update {
             it.copy(
                 historial = null,

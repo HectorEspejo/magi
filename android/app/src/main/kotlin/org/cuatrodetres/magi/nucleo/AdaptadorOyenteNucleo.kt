@@ -3,6 +3,7 @@ package org.cuatrodetres.magi.nucleo
 import org.cuatrodetres.magi.ui.modelos.AccionEnCursoVista
 import org.cuatrodetres.magi.ui.modelos.EjecucionVista
 import org.cuatrodetres.magi.ui.modelos.EstadoLogsVista
+import org.cuatrodetres.magi.ui.modelos.ListaPersistentesVista
 import org.cuatrodetres.magi.ui.modelos.EstadoSincronizacionVista
 import org.cuatrodetres.magi.ui.modelos.AvisoTerminalVista
 import org.cuatrodetres.magi.ui.modelos.CopiaRemotaVista
@@ -48,6 +49,7 @@ class AdaptadorOyenteNucleo(
     private val alRecibirEventoTerminal: (EventoTerminalVista) -> Unit = {},
     private val alRecibirAjustes: (List<AjustesEquipoMovil>) -> Unit = {},
     private val alRecibirAvisoSincronizacion: (String) -> Unit = {},
+    private val alRecibirPersistentes: (ListaPersistentesVista) -> Unit = {},
 ) : OyenteNucleo {
 
     @Volatile
@@ -138,5 +140,9 @@ class AdaptadorOyenteNucleo(
 
     override fun avisoSincronizacion(texto: String) {
         alRecibirAvisoSincronizacion(texto)
+    }
+
+    override fun sesionesPersistentesCambiadas(lista: ListaPersistentesMovil) {
+        alRecibirPersistentes(lista.aVista())
     }
 }

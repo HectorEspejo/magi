@@ -267,6 +267,8 @@ fun EstadoSesion.aVista(): EstadoSesionVista = when (this) {
     EstadoSesion.ABIERTA -> EstadoSesionVista.ABIERTA
     EstadoSesion.RECONECTANDO -> EstadoSesionVista.RECONECTANDO
     EstadoSesion.CAIDA -> EstadoSesionVista.CAIDA
+    EstadoSesion.SOLTADA -> EstadoSesionVista.SOLTADA
+    EstadoSesion.EN_PAUSA -> EstadoSesionVista.EN_PAUSA
 }
 
 fun Sesion.aVista(): SesionVista = SesionVista(
@@ -280,6 +282,7 @@ fun Sesion.aVista(): SesionVista = SesionVista(
     tituloPersonalizado = tituloPersonalizado,
     orden = orden.toInt(),
     intentoReconexion = intentoReconexion.toInt(),
+    persistente = persistente?.aVista(),
 )
 
 fun Color.aVista(): ColorVista = when (this) {

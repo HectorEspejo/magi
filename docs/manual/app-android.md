@@ -197,3 +197,36 @@ Desde la app 0.3.0 (Fase 25):
   pestaña la renombra (el nombre dura lo que la pestaña y gana al título del
   remoto) y arrastrarla la mueve; también se mueve arrastrando en la tira de
   pestañas del terminal.
+
+## Sesiones persistentes y avisos con la app cerrada (0.5.0)
+
+Desde la app 0.5.0 (Fase 27), el móvil usa las mismas sesiones persistentes que
+el escritorio. El bloque **Persistentes** está arriba de SESIONES, con las fichas
+de todos los hosts, las sesiones sin ficha y las del tmux habitual; refresca
+cada 30 s solo con la lista a la vista, comprueba 4 hosts a la vez con 10 s de
+plazo y sin diálogos y abre una vista previa de 20 líneas solo en memoria. Se
+puede crear una sesión persistente desde Persistentes, el menú de un host SSH de
+Flota y el `+` de las pestañas, engancharse soltando o compartiendo, reabrir una
+terminada, añadir una ficha a una sesión sin ficha, renombrar, editar, terminar,
+borrar fichas y borrar las terminadas de un host. En un host marcado, toda
+pestaña nueva nace persistente con nombre `<etiqueta>-<n>`.
+
+En segundo plano, las pestañas persistentes aguantan el plazo de Ajustes →
+Terminal («Soltar en segundo plano», 1, 5, 15 o 30 min; 5 por defecto) y luego
+se sueltan cerrando su canal, nunca con `detach-client`; al volver se enganchan
+solas si nadie las tiene. Si Android cerró MAGI, al abrirla se ofrecen las que
+siguen vivas con «Volver a engancharse». El modo historial de una pestaña
+persistente lee el historial de tmux con búsqueda, copia y guardado.
+
+Los avisos con la app cerrada se configuran en Ajustes → Avisos → **Con la app
+cerrada**: hace falta ntfy de F-Droid (con ntfy.sh o un servidor propio) y `curl`
+en los hosts. La app se registra con el distribuidor UnifiedPush, valida y
+publica su dirección en su fichero con `formato` 7, y permite probar los avisos
+con un host. Los hosts avisan con un código opaco por la campana o al terminar
+un comando; el móvil pone el nombre y el host con su ficha local sin conectar.
+Las notificaciones usan el canal propio «Sesiones persistentes», son privadas en
+la pantalla de bloqueo y una por sesión; nunca muestran texto del remoto. Tocar
+un aviso comprueba la sesión antes de engancharse y pregunta antes de quitársela
+a otro equipo. En MagicOS, quita la optimización de batería a ntfy y pon en
+«Inicio de apps» → manual ntfy y MAGI. Los atajos del icono muestran hasta 4
+sesiones persistentes recientes y se apagan en Ajustes → Avisos.

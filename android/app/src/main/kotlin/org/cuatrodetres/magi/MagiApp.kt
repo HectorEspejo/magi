@@ -8,16 +8,26 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import org.cuatrodetres.magi.nucleo.FuenteNucleoReal
 import org.cuatrodetres.magi.nucleo.InfoClavePlataforma
 import org.cuatrodetres.magi.nucleo.NucleoRepositorio
 import org.cuatrodetres.magi.plataforma.ClaveMovil
+import org.cuatrodetres.magi.plataforma.AvisosPush
+import org.cuatrodetres.magi.plataforma.Atajos
+import org.cuatrodetres.magi.plataforma.SegundoPlano
 import org.cuatrodetres.magi.plataforma.ContenedorPlataforma
 import org.cuatrodetres.magi.plataforma.Notificaciones
 import org.cuatrodetres.magi.plataforma.ServicioSesiones
 import org.cuatrodetres.magi.ui.modelos.AjustesMovilVista
 import org.cuatrodetres.magi.ui.modelos.EstadoReconexionVista
 import org.cuatrodetres.magi.ui.modelos.EventoTerminalVista
+import org.cuatrodetres.magi.ui.modelos.AvisoBarraVista
+import org.cuatrodetres.magi.ui.modelos.EstadoPushVista
+import org.cuatrodetres.magi.ui.modelos.ListaPersistentesVista
+import org.cuatrodetres.magi.ui.modelos.PestanaGuardadaVista
 import org.cuatrodetres.magi.ui.modelos.UbicacionClaveVista
 
 /**
@@ -66,8 +76,21 @@ class MagiApp : Application() {
     var ajustesActuales: AjustesMovilVista = AjustesMovilVista.POR_DEFECTO
         private set
 
+    /** Ficha de la pestaña persistente a la vista (Fase 27): con ella delante
+     * un aviso de esa sesión no notifica. */
+    @Volatile
+    var fichaPersistenteVisible: String? = null
+
+    private val _avisosBarra = MutableSharedFlow<AvisoBarraVista>(extraBufferCapacity = 16)
+    /** Avisos que llegan con la app delante en otra pantalla (van a la barra). */
+    val avisosBarra = _avisosBarra.asSharedFlow()
+
+    fun publicarAvisoBarra(titulo: String, texto: String, ficha: String?, hora: Long) {
+        _avisosBarra.tryEmit(AvisoBarraVista(titulo, texto, ficha, hora))
+    }
+
     /** Refresca la notificación del servicio con los recuentos vivos. */
-    private fun actualizarServicioSesiones() {
+    fun actualizarServicioSesiones() {
         ServicioSesiones.actualizar(
             contexto = this,
             sesiones = sesionesVivas,
@@ -75,6 +98,20 @@ class MagiApp : Application() {
             acciones = accionesVivas,
             ejecuciones = ejecucionesVivas,
         )
+    }
+
+    /** Rehace los atajos dinámicos con las sesiones usadas hace poco (F27). */
+    fun actualizarAtajos() {
+        alcance.launch {
+            val activos = runCatching { plataforma.preferencias.atajosActivados() }
+                .getOrDefault(true)
+            val recientes = if (activos) {
+                runCatching { fuente.sesionesRecientes(4) }.getOrDefault(emptyList())
+            } else emptyList()
+            withContext(Dispatchers.Main.immediate) {
+                Atajos.actualizar(this@MagiApp, recientes)
+            }
+        }
     }
 
     /**
@@ -119,6 +156,27 @@ class MagiApp : Application() {
                 tunelesVivos = tuneles
                 actualizarServicioSesiones()
             },
+            distribuidoresPushFn = { AvisosPush.distribuidores(this) },
+            distribuidorPushFn = { AvisosPush.estado.value.distribuidor },
+            elegirDistribuidorPushFn = { pkg -> AvisosPush.elegirDistribuidor(this, pkg) },
+            activarAvisosPushFn = { AvisosPush.activar(this) },
+            cambiarEnlaceAvisosPushFn = { AvisosPush.cambiarEnlace(this) },
+            apagarAvisosPushFn = { AvisosPush.apagar(this) },
+            estadoPushFn = {
+                val e = AvisosPush.estado.value
+                EstadoPushVista(
+                    activo = e.activo,
+                    registrando = e.registrando,
+                    direccion = e.direccion,
+                    distribuidor = e.distribuidor,
+                    error = e.error,
+                    distribuidores = e.distribuidores,
+                    pruebaNonce = e.pruebaNonce,
+                    pruebaMs = e.pruebaMs,
+                )
+            },
+            refrescarPushFn = { AvisosPush.refrescar(this) },
+            apagarPruebaFn = { AvisosPush.pruebaEjecutada(this) },
             alUsarClave = { texto ->
                 // La clave de sincronización es un secreto: si sigue en el
                 // portapapeles después de unirla, se vacía (informe §4.1).
@@ -134,11 +192,14 @@ class MagiApp : Application() {
             olvidarCarpeta = { plataforma.carpeta.olvidarCarpeta() },
         )
         alcance.launch { plataforma.iniciar() }
+        AvisosPush.refrescar(this)
+        SegundoPlano(this).registrar()
         // Ajustes vigentes para los avisos en segundo plano y el canal de
         // notificaciones (Fase 25).
         alcance.launch {
             plataforma.preferencias.ajustes.collect { ajustes ->
                 ajustesActuales = ajustes.ajustesMovil
+                actualizarAtajos()
             }
         }
         // Eventos del terminal que deben funcionar con la app en segundo plano:
@@ -160,6 +221,39 @@ class MagiApp : Application() {
                     tituloPestana = sesion.titulo,
                     texto = aviso.texto,
                 )
+            }
+        }
+        // Fase 27: guarda las pestañas persistentes abiertas (para ofrecer
+        // «Volver a engancharse» si Android cerró MAGI) y actualiza los atajos.
+        alcance.launch {
+            fuente.sesiones.collect { sesiones ->
+                val abiertas = sesiones.mapNotNull { sesion ->
+                    val p = sesion.persistente ?: return@mapNotNull null
+                    if (p.estado == "terminada") null
+                    else PestanaGuardadaVista(
+                        hostUuid = sesion.hostUuid,
+                        servidor = p.servidor,
+                        nombre = p.nombre,
+                        uuid = p.uuid,
+                    )
+                }
+                runCatching {
+                    plataforma.preferencias.guardarPestanasPersistentes(
+                        PestanaGuardadaVista.serializarLista(abiertas),
+                    )
+                }
+                val activas = sesiones.count { sesion ->
+                    sesion.persistente?.estado != "en_pausa" &&
+                        sesion.persistente?.estado != "soltada"
+                }
+                sesionesVivas = activas
+                actualizarServicioSesiones()
+                actualizarAtajos()
+            }
+        }
+        alcance.launch {
+            fuente.persistentes.collect {
+                actualizarAtajos()
             }
         }
         // Red: al volver la red o cambiar de wifi a datos se despiertan las

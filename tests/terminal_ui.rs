@@ -291,6 +291,7 @@ fn sesion_tmux(nombre: &str, clientes: u32, ventanas: u32, creada: i64) -> Sesio
         campana: false,
         ventanas,
         titulo: None,
+        ficha: None,
     }
 }
 

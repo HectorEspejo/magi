@@ -446,6 +446,8 @@ impl OyenteNucleo for OyenteGuardado {
     fn ajustes_cambiados(&self, _lista: Vec<magi_movil::api::AjustesEquipoMovil>) {}
 
     fn aviso_sincronizacion(&self, _texto: String) {}
+
+    fn sesiones_persistentes_cambiadas(&self, _lista: magi_movil::api::ListaPersistentesMovil) {}
 }
 
 // ---------------------------------------------------------------------------

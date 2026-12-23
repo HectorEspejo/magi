@@ -291,7 +291,7 @@ class PruebaFuenteNucleoReal {
 
         override fun raton(sesion: ULong, evento: EventoRaton) = Unit
 
-        override fun renombrarSesion(sesion: ULong, nombre: String?) = Unit
+        override fun renombrarPestana(sesion: ULong, nombre: String?) = Unit
 
         override fun moverSesion(sesion: ULong, posicion: UInt) = Unit
 
@@ -375,6 +375,62 @@ class PruebaFuenteNucleoReal {
         override fun validarTunelEdicion(uuid: String, borrador: BorradorTunelMovil): ValidacionMovil = ValidacionMovil(emptyList(), emptyList())
 
 
+        override suspend fun consultarSesiones(host: String?) = Unit
+
+        override suspend fun comprobarHostInteractivo(host: String) = Unit
+
+        override suspend fun vistaPrevia(host: String, servidor: String, nombre: String): List<String> =
+            emptyList()
+
+        override suspend fun abrirPersistente(
+            destino: DestinoPersistenteMovil,
+            modo: ModoAbrirPersistenteMovil,
+        ): ResultadoAperturaPersistente = noUsado()
+
+        override fun soltarEnSegundoPlano(): UInt = 0U
+
+        override suspend fun volverDeSegundoPlano() = Unit
+
+        override suspend fun historialTmux(pestana: ULong, lineas: UInt): HistorialVista = noUsado()
+
+        override fun historialCerrar(pestana: ULong) = Unit
+
+        override fun validarSesionPersistente(borrador: BorradorSesionPersistenteMovil): List<ErrorCampoMovilF26> =
+            emptyList()
+
+        override fun nombrePropuesto(host: String, carpeta: String?): String = ""
+
+        override suspend fun anadirFicha(host: String, nombre: String): String = ""
+
+        override suspend fun renombrarSesion(host: String, nombre: String, nuevo: String) = Unit
+
+        override fun editarFicha(uuid: String, borrador: BorradorSesionPersistenteMovil) = Unit
+
+        override suspend fun terminarSesion(host: String, nombre: String, servidor: String): Boolean = false
+
+        override suspend fun borrarFicha(uuid: String) = Unit
+
+        override suspend fun borrarTerminadas(host: String): UInt = 0U
+
+        override fun sesionesRecientes(n: UInt): List<SesionRecienteMovil> = emptyList()
+
+        override fun sesionesPersistentes(): ListaPersistentesMovil = ListaPersistentesMovil(
+            fichas = emptyList(),
+            sinFicha = emptyList(),
+            habitual = emptyList(),
+            hosts = emptyList(),
+            equipoEste = "",
+        )
+
+        override fun fijarAvisoPush(direccion: String?) = Unit
+
+        override fun avisoPush(): String? = null
+
+        override fun resolverAviso(contenido: String): AvisoResueltoMovil? = null
+
+        override suspend fun probarAviso(host: String, nonce: String): ResultadoProbarAvisoMovil =
+            ResultadoProbarAvisoMovil(false, null, null, "no usado")
+
         private fun <T> noUsado(): T = throw ErrorNucleo.General("no usado en las pruebas")
     }
 
@@ -431,6 +487,7 @@ class PruebaFuenteNucleoReal {
             tituloPersonalizado = null,
             orden = 0U,
             intentoReconexion = 0U,
+            persistente = null,
         )
 
     private fun peticionContrasena(id: Long): PeticionDialogo = PeticionDialogo.Contrasena(

@@ -388,6 +388,7 @@ fn documento_con(
         equipos_quitados: Vec::new(),
         marca_sudo: Vec::new(),
         ajustes_deliberacion: None,
+        aviso_push: None,
     }
 }
 
@@ -2016,9 +2017,12 @@ fn recuperar_una_ficha_cuyo_nombre_ya_esta_ocupado_da_un_error_claro() {
 #[test]
 fn la_documentacion_describe_el_formato_4_y_los_campos_que_viajan() {
     let doc = include_str!("../../../docs/formato-sincronizacion.md");
-    assert!(doc.contains("**Formato:** 6"), "la cabecera dice formato 6");
+    assert!(doc.contains("**Formato:** 7"), "la cabecera dice formato 7");
     assert!(doc.contains("### 7.10 Ajustes de deliberación (formato 6)"));
     assert!(doc.contains("Formato 5 → formato 6"));
+    assert!(doc.contains("Formato 6 → formato 7"));
+    assert!(doc.contains("### 7.11 Dirección de avisos del móvil (formato 7)"));
+    assert!(doc.contains("| `aviso_push` |"));
     assert!(doc.contains("| `carga_por_nucleo` |"));
     assert!(doc.contains("### 7.9 Marca de sudo (formato 5)"));
     assert!(doc.contains("| `host` | uuid |"));
@@ -2029,7 +2033,7 @@ fn la_documentacion_describe_el_formato_4_y_los_campos_que_viajan() {
     assert!(doc.contains("Formato 4 → formato 5"));
     assert!(doc.contains("`sesion_persistente`"));
     assert!(doc.contains("### 7.8 Sesión persistente (formato 4)"));
-    assert!(doc.contains("máximo conocido (6)"), "§13 con el máximo 6");
+    assert!(doc.contains("máximo conocido (7)"), "§14 con el máximo 7");
     assert!(
         doc.contains("Formato 3 → formato 4"),
         "§14 con la viñeta 3→4"
@@ -2112,8 +2116,8 @@ fn un_lector_con_el_maximo_anterior_ve_el_4_como_formato_nuevo_y_solo_cuando_toc
 }
 
 #[test]
-fn el_formato_maximo_conocido_es_el_6_y_un_formato_7_se_rechaza() {
-    assert_eq!(formato::FORMATO_MAXIMO, 6);
+fn el_formato_maximo_conocido_es_el_7_y_un_formato_8_se_rechaza() {
+    assert_eq!(formato::FORMATO_MAXIMO, 7);
     let documento = documento_con(EQUIPO_AJENO, 5, Vec::new(), Vec::new());
     let json = formato::serializar(&documento).expect("serializando");
     assert_eq!(formato::parsear(&json).expect("el 5 se lee").formato, 5);
@@ -2122,10 +2126,13 @@ fn el_formato_maximo_conocido_es_el_6_y_un_formato_7_se_rechaza() {
     assert_eq!(formato::parsear(&json).expect("el 6 se lee").formato, 6);
     let documento = documento_con(EQUIPO_AJENO, 7, Vec::new(), Vec::new());
     let json = formato::serializar(&documento).expect("serializando");
+    assert_eq!(formato::parsear(&json).expect("el 7 se lee").formato, 7);
+    let documento = documento_con(EQUIPO_AJENO, 8, Vec::new(), Vec::new());
+    let json = formato::serializar(&documento).expect("serializando");
     let error = formato::parsear(&json)
         .expect_err("un formato más nuevo no se lee")
         .to_string();
-    assert!(error.contains("formato 7"), "{error}");
+    assert!(error.contains("formato 8"), "{error}");
 }
 
 // -------------------------------------------------- tipos que usa la fusión pura

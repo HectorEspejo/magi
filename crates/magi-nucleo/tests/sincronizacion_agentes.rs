@@ -154,6 +154,8 @@ fn documento_con(elementos: Vec<ElementoDocumento>, lapidas: Vec<LapidaDocumento
         equipos_quitados: Vec::new(),
         marca_sudo: Vec::new(),
         ajustes_deliberacion: None,
+
+        aviso_push: None,
     }
 }
 

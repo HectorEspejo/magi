@@ -28,6 +28,8 @@ use crate::ejecuciones::MotorEjecuciones;
 use crate::escritor::Escritor;
 use crate::logs::SuscripcionLog;
 use crate::servicios::{AccionEnCurso, SolicitudListado, SudoEnMemoria};
+use magi_nucleo::sesiones_persistentes::consulta::{Comprobacion, ListaPersistentes};
+use magi_nucleo::sesiones_persistentes::{Ficha, ServidorTmux};
 
 /// Una conexión viva de un host, compartida por todo lo que la usa (F14, D277).
 /// La estructura y su contabilidad viven en el módulo de conexiones; se
@@ -42,6 +44,41 @@ pub enum ComandoSesion {
     /// El panel ganó o perdió el foco (modo 1004 del remoto).
     Foco(bool),
     Cerrar,
+}
+
+/// Estado de una pestaña persistente (Fase 27).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EstadoPestanaPersistente {
+    /// Enganchada a su tmux con un canal vivo.
+    Enganchada,
+    /// Otro equipo se la llevó: la pestaña enseña su última pantalla.
+    Soltada { por: Option<String> },
+    /// Cerrada por el plazo de segundo plano; se reengancha al volver.
+    EnPausa { motivo: String },
+    /// Sesión terminada en el host (la pestaña se cierra).
+    Terminada,
+}
+
+/// Lo propio de una pestaña persistente (Fase 27): la sesión del tmux de MAGI
+/// a la que está enganchada. La ficha (si la hay) se resuelve por host y nombre.
+#[derive(Debug, Clone)]
+pub struct PersistenteViva {
+    pub uuid: Option<String>,
+    pub servidor: ServidorTmux,
+    pub nombre: String,
+    pub estado: EstadoPestanaPersistente,
+    pub version_tmux: Option<String>,
+    /// `@magi_equipo` / `@magi_ficha` que se pusieron al engancharse.
+    pub con_ficha_guardada: bool,
+    /// Si se creó con comando propio, no se escribe nada al abrir.
+    pub con_comando_propio: bool,
+    /// Identidad de la sesión para seguirla si la renombran.
+    pub id: Option<String>,
+    pub creada: Option<i64>,
+    /// Última pantalla en texto plano para cuando queda soltada o en pausa.
+    pub ultima_pantalla: Option<String>,
+    /// El aviso de «soltada» ya se enseñó una vez.
+    pub soltada_avisada: bool,
 }
 
 /// Sesión viva del móvil. El parser y los tramos viven en la tarea de la
@@ -82,6 +119,8 @@ pub struct SesionViva {
     /// al conectar del host no se puede escribir (es crítico o tiene
     /// variables). Nunca va al host.
     pub aviso_al_conectar: Option<String>,
+    /// Datos de la sesión persistente, si esta pestaña lo es (Fase 27).
+    pub persistente: std::sync::Mutex<Option<PersistenteViva>>,
 }
 
 impl SesionViva {
@@ -290,6 +329,27 @@ pub struct HistorialActivo {
     pub seleccion: Option<((usize, usize), (usize, usize))>,
 }
 
+/// Estado de las sesiones persistentes en el móvil (Fase 27): la última
+/// comprobación de cada host, las fichas leídas, la lista armada y los hosts
+/// pedidos a mano que se recuerdan 10 min. Todo en memoria.
+#[derive(Default)]
+pub struct EstadoPersistentesMovil {
+    pub fichas: Vec<Ficha>,
+    pub comprobaciones: HashMap<i64, Comprobacion>,
+    pub lista: ListaPersistentes,
+    /// host_id → (uuid, nombre) de la última lectura, para armar la lista.
+    pub hosts_info: HashMap<i64, (String, String)>,
+    /// host_uuid → instante (segundos) hasta el que se comprueba aunque no
+    /// tenga fichas ni marca.
+    pub puntuales: HashMap<String, i64>,
+    /// host_id → tiene `curl` según la última comprobación.
+    pub curl_por_host: HashMap<i64, bool>,
+    /// host_id → resultado del último aviso (`<segundos> <código>`).
+    pub aviso_por_host: HashMap<i64, Option<(i64, String)>>,
+    /// Última lista emitida a Kotlin (para emitir solo si cambia).
+    pub emitida: ListaPersistentes,
+}
+
 /// Copia del remoto pendiente de permiso (OSC 52 sin permiso del host).
 pub struct CopiaPendiente {
     pub texto: String,
@@ -348,6 +408,14 @@ pub struct EstadoNucleo {
     pub marcas_publicadas: Mutex<Vec<crate::api::MarcaSudoMovil>>,
     /// Captura abierta en el modo historial (Fase 25).
     pub historial_activo: Mutex<Option<HistorialActivo>>,
+    /// Sesiones persistentes: última comprobación por host y lista (Fase 27).
+    pub persistentes: Mutex<EstadoPersistentesMovil>,
+    /// Avisos ya vistos en este proceso (tipo, ficha/nonce, hora) para no
+    /// notificar dos veces el mismo (Fase 27).
+    pub avisos_vistos: Mutex<Vec<(String, String, i64)>>,
+    /// ¿El móvil está en segundo plano y hay plazo de pausa? Lo lleva la app;
+    /// aquí solo se guarda si ya se soltaron las pestañas.
+    pub pestanas_en_pausa: AtomicBool,
     /// Borrados pendientes con «Deshacer» (Fase 26).
     pub borrados_pendientes: Mutex<Vec<crate::inventario::PendienteBorrado>>,
     /// Ajustes de deliberación publicados por los equipos, para emitir solo si
@@ -421,6 +489,9 @@ impl EstadoNucleo {
             ultimo_error: Mutex::new(HashMap::new()),
             marcas_publicadas: Mutex::new(Vec::new()),
             historial_activo: Mutex::new(None),
+            persistentes: Mutex::new(EstadoPersistentesMovil::default()),
+            avisos_vistos: Mutex::new(Vec::new()),
+            pestanas_en_pausa: AtomicBool::new(false),
             borrados_pendientes: Mutex::new(Vec::new()),
             ajustes_publicados: Mutex::new(Vec::new()),
             pasada_programada_ms: AtomicI64::new(0),
@@ -487,7 +558,9 @@ impl EstadoNucleo {
                 match sesion.estado() {
                     EstadoSesion::Abierta => abiertas += 1,
                     EstadoSesion::Abriendo | EstadoSesion::Reconectando => abriendo += 1,
-                    EstadoSesion::Caida => caidas += 1,
+                    EstadoSesion::Caida | EstadoSesion::Soltada | EstadoSesion::EnPausa => {
+                        caidas += 1
+                    }
                 }
             }
         }
@@ -531,6 +604,41 @@ impl EstadoNucleo {
                                 .and_then(|titulo| titulo.clone()),
                             orden: orden.min(u64::from(u32::MAX)) as u32,
                             intento_reconexion: sesion.intento_reconexion(),
+                            persistente: sesion.persistente.lock().ok().and_then(|p| {
+                                p.as_ref().map(|p| crate::api::PestanaPersistenteMovil {
+                                    uuid: p.uuid.clone(),
+                                    servidor: p.servidor.texto().to_string(),
+                                    nombre: p.nombre.clone(),
+                                    estado: match &p.estado {
+                                        crate::estado::EstadoPestanaPersistente::Enganchada => {
+                                            "enganchada".to_string()
+                                        }
+                                        crate::estado::EstadoPestanaPersistente::Soltada {
+                                            ..
+                                        } => "soltada".to_string(),
+                                        crate::estado::EstadoPestanaPersistente::EnPausa {
+                                            ..
+                                        } => "en_pausa".to_string(),
+                                        crate::estado::EstadoPestanaPersistente::Terminada => {
+                                            "terminada".to_string()
+                                        }
+                                    },
+                                    soltada_por: match &p.estado {
+                                        crate::estado::EstadoPestanaPersistente::Soltada {
+                                            por,
+                                        } => por.clone(),
+                                        _ => None,
+                                    },
+                                    version_tmux: p.version_tmux.clone(),
+                                    motivo: match &p.estado {
+                                        crate::estado::EstadoPestanaPersistente::EnPausa {
+                                            motivo,
+                                        } => Some(motivo.clone()),
+                                        _ => None,
+                                    },
+                                    ultima_pantalla: p.ultima_pantalla.clone(),
+                                })
+                            }),
                         },
                     )
                 })
@@ -547,6 +655,26 @@ impl EstadoNucleo {
         if let Ok(estado) = crate::sincro::estado_publico(self) {
             self.retrollamadas.oyente.sincronizacion(estado);
         }
+    }
+
+    /// Emite la lista completa de sesiones persistentes si cambió o si se
+    /// fuerza (Fase 27).
+    pub fn emitir_persistentes(&self, forzar: bool) {
+        let lista = match self.persistentes.lock() {
+            Ok(mut persistentes) => {
+                let clave =
+                    magi_nucleo::sesiones_persistentes::consulta::sin_marcas(&persistentes.lista);
+                let emitida =
+                    magi_nucleo::sesiones_persistentes::consulta::sin_marcas(&persistentes.emitida);
+                if !forzar && clave == emitida {
+                    return;
+                }
+                persistentes.emitida = persistentes.lista.clone();
+                persistentes.lista.clone()
+            }
+            Err(_) => return,
+        };
+        crate::persistentes::emitir_lista(self, &lista);
     }
 
     /// Guarda el último error legible de un host, para la lista.

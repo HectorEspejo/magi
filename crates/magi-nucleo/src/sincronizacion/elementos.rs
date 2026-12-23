@@ -30,7 +30,7 @@ use crate::almacen::versiones::{vector_desde_json, Tabla};
 use crate::escritorio::{OpcionesEscritorio, TipoHost};
 use crate::sesiones_persistentes::OrigenFicha;
 use crate::sincronizacion::formato::{
-    FORMATO_1, FORMATO_2, FORMATO_3, FORMATO_4, FORMATO_5, FORMATO_6,
+    FORMATO_1, FORMATO_2, FORMATO_3, FORMATO_4, FORMATO_5, FORMATO_6, FORMATO_7,
 };
 use crate::sincronizacion::fusion::{nombre_de_contenido, Candidato};
 
@@ -143,6 +143,20 @@ pub fn formato_a_escribir_con_marcas_y_ajustes(
     hay_marcas: bool,
     hay_ajustes: bool,
 ) -> Result<u32> {
+    formato_a_escribir_con_todo(conexion, hay_marcas, hay_ajustes, false)
+}
+
+/// Como [`formato_a_escribir_con_marcas_y_ajustes`], diciendo si el fichero
+/// llevará `aviso_push` (Fase 27): entonces el mínimo es 7.
+pub fn formato_a_escribir_con_todo(
+    conexion: &Connection,
+    hay_marcas: bool,
+    hay_ajustes: bool,
+    hay_aviso: bool,
+) -> Result<u32> {
+    if hay_aviso {
+        return Ok(FORMATO_7);
+    }
     if hay_ajustes {
         return Ok(FORMATO_6);
     }

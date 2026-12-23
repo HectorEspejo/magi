@@ -206,5 +206,77 @@ nuevas.
 - Una pestaña que ya está abierta no se puede hacer persistente: un proceso en
   marcha no se puede meter dentro de tmux.
 - Con tmux anterior a 3.5, Mayús+Intro puede no llegar a Claude Code.
-- La app Android lee el formato de sincronización que lleva las fichas, pero no
-  las enseña ni las usa todavía.
+- En Android, el servicio en primer plano y la pausa en segundo plano dependen
+  del sistema: si Android mata la app antes del plazo, al abrirla se ofrecen las
+  pestañas vivas para volver a engancharse.
+
+### Sesiones persistentes en Android (0.5.0)
+
+La app 0.5.0 trae el bloque **Persistentes** arriba de SESIONES: las fichas de
+todos los hosts con su estado, quién la tiene («aquí» o el equipo), la actividad,
+`!` si pide atención, el título y «antigua»; debajo, las sesiones sin ficha del
+tmux de MAGI y las del tmux habitual de cada host comprobado. Se refresca al
+abrir, al deslizar hacia abajo y cada 30 s solo con la lista a la vista. Se
+comprueban los hosts con fichas o marcados, de 4 en 4, con 10 s de plazo y sin
+diálogos; un host que pide huella, frase o contraseña dice «sin comprobar · toca
+para conectar» y al tocarlo se conecta con sus diálogos. «Ver sesiones de tmux»
+en el menú de un host SSH de Flota lo comprueba y lo deja en la lista 10 min.
+
+Tocar una fila abre la vista previa (20 líneas sin colores, solo en memoria) con
+**Engancharse**, **Compartir**, **Reabrir** si terminó y **Actualizar**.
+Engancharse suelta al equipo anterior y Compartir lo deja enganchado; la primera
+vez avisa de que el tamaño lo marca el último que escribe. Si ya hay una pestaña
+del móvil enganchada a esa sesión, se va a ella. La pestaña lleva `◆` y la barra
+«persistente · <nombre> · tmux <versión>»; si otro equipo la toma, queda
+soltada con «Ahora la usa <equipo> · Volver · Compartir · Cerrar» y su última
+pantalla. Cerrar una pestaña persistente pregunta si dejarla viva o terminarla
+también.
+
+- **Segundo plano.** En Ajustes → Terminal se elige «Soltar en segundo plano»:
+  1, 5 (por defecto), 15 o 30 min. Al vencer, el móvil cierra el canal de cada
+  pestaña persistente (nunca `detach-client`) y la deja en pausa con su última
+  pantalla; la sesión sigue en el host. Al volver se comprueba y se engancha
+  sola si nadie la tiene, queda soltada si la tiene otro equipo, dice si terminó
+  o sigue en pausa con el motivo y **Reintentar**. Si Android cerró MAGI, al
+  abrirla avisa de las pestañas que siguen vivas y ofrece **Volver a
+  engancharse** con la misma guarda.
+- **Crear y gestionar.** **Nueva sesión persistente** desde Persistentes, el menú
+  de un host SSH de Flota y el `+` de las pestañas; el host, nombre, carpeta,
+  comando, comando de reanudación y nota se validan con el núcleo al escribir.
+  En un host marcado, toda pestaña nueva nace persistente con nombre
+  `<etiqueta>-<n>` (por ejemplo `plegable-1`); sin tmux o con uno anterior a 3.0
+  se abre una pestaña normal con el aviso. En el menú `⋯` de cada ficha están
+  Renombrar, Editar la ficha, Terminar, Borrar la ficha y, en una sesión del
+  tmux de MAGI sin ficha, **Añadir a mis sesiones**; en la cabecera de cada host,
+  **Borrar las terminadas**. Toda acción que escribe en el host o en una ficha
+  exige una comprobación de menos de 120 s.
+- **Historial de tmux.** El modo historial de una pestaña persistente o del tmux
+  habitual lee el historial de tmux con búsqueda, copia y guardado; al salir se
+  libera la captura con `historial_cerrar`.
+- **Avisos con la app cerrada.** Ajustes → Avisos → **Con la app cerrada**
+  explica que hacen falta ntfy de F-Droid (con ntfy.sh o un servidor propio) y
+  `curl` en los hosts; elige el distribuidor UnifiedPush, valida y guarda la
+  dirección (acepta `http://` con aviso), permite **Cambiar el enlace**, apagar
+  y **Probar avisos** con un host (dice si llegó y en cuánto, o el código HTTP y
+  que no llegó en 30 s, con la guía de batería). La dirección viaja en el fichero
+  del móvil con `formato` 7 y los demás equipos la ponen en el tmux de los hosts;
+  al apagarla deja de publicarse y los equipos actualizados la quitan.
+- **Notificaciones.** Un aviso recibido se resuelve con la ficha local sin
+  conectar ni arrancar el servicio: «<nombre> · <host>» con «pide atención» o
+  «terminó con código N» y la hora del host; nunca lleva texto del remoto. Canal
+  propio «Sesiones persistentes», privado en la pantalla de bloqueo y una
+  notificación por sesión que se actualiza; los repetidos se descartan. No sale
+  nada con la app delante y esa pestaña a la vista; en otra pantalla sale en la
+  barra; si los avisos del host están apagados, nada. Una ficha aún no
+  sincronizada sale como «Una sesión persistente te avisa» y abre la lista; una
+  con lápida se descarta. Al tocar el aviso se comprueba la sesión: libre se
+  engancha, de otro equipo pregunta «Quitársela · Compartir · Cancelar»,
+  terminada ofrece «Reabrir» y sin respuesta deja la lista con el motivo.
+- **MagicOS.** En Ajustes → Avisos y en la guía de la app se indica: quita la
+  optimización de batería a ntfy y pon en «Inicio de apps» → manual tanto ntfy
+  como MAGI.
+- **Atajos.** Mantén pulsado el icono de MAGI para ver hasta 4 sesiones
+  persistentes recientes («<nombre> · <host>»); tocar uno hace lo mismo que
+  tocar un aviso. Al borrar una ficha su atajo desaparece y uno anclado queda
+  desactivado con «Esta sesión ya no existe»; «Atajos en el icono» se apaga en
+  Ajustes → Avisos.

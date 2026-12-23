@@ -600,6 +600,7 @@ mod pruebas {
             creada_por: "portatil".to_string(),
             creada_en: String::new(),
             actualizado_en: String::new(),
+            usada_en: None,
         }
     }
 
@@ -615,6 +616,7 @@ mod pruebas {
             campana,
             ventanas: 1,
             titulo: Some("claude".to_string()),
+            ficha: None,
         }
     }
 

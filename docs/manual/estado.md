@@ -6,10 +6,11 @@ Este documento dice con honestidad qué se ha probado a mano, por quién y
 cuándo, y qué solo cubren las pruebas automáticas. MAGI se desarrolla con un
 agente de código y lo prueba una sola persona con sus equipos y hosts: lo que
 no figura aquí como probado a mano **no se ha probado a mano**, aunque tenga
-pruebas automáticas. Última actualización: 21 de diciembre de 2026 (las filas de las fases 25 y 26; las de
-las fases 18, 18b y 18c, del 19 y 20 de diciembre; la de macOS, del 19 de
-diciembre; la de la fase 9c, tal como estaba el 22 de noviembre, y el resto,
-tal como estaba el 20 de noviembre, antes de la primera publicación).
+pruebas automáticas. Última actualización: 22 de diciembre de 2026 (la fila de la fase 27; las de
+las fases 25 y 26, del 21 de diciembre; las de las fases 18, 18b y 18c, del 19 y
+20 de diciembre; la de macOS, del 19 de diciembre; la de la fase 9c, tal como
+estaba el 22 de noviembre, y el resto, tal como estaba el 20 de noviembre, antes
+de la primera publicación).
 
 ## Cómo se lee
 
@@ -62,6 +63,7 @@ con la fecha y el resultado.
 | 18c | Cierre de la vía libre: Servicios con bloqueo y cerrojo de sudo, retención de la contraseña en disco y SUDO RETENIDO, ptrace abierto, csh y tcsh, pool, huella de procesos, `dscl`, modos con inicio en el futuro y vigilante a tramos | Nada a mano (20 dic 2026) | El guion de 7 pasos del informe de la fase 18c, con Claude Code real en Linux (lo pasa el desarrollador): ptrace abierto en PREPARADO y retención tras una vía limpia, SUDO RETENIDO con `L` y `Ctrl+K`, una retención tras reiniciar el servidor, el plugin falso de `~/.docker/cli-plugins` en Servicios, un usuario con `tcsh`, editar la identidad de un host con la vía abierta y un host con `ptrace_scope=1`. Automático: `agentes_retencion`, `agentes_libre` y `servicios_e2e` contra el servidor SSH de prueba, con dobles de `sudo`, `id`, `docker` y `getent`; pruebas de interfaz y instantáneas del diálogo SUDO RETENIDO, PREPARADO con ptrace, Servicios, vista y panel, y de caja de las líneas del `exec` con `sh`, `bash`, `dash`, BusyBox, `fish` y `zsh` en la CI |
 | 25 | Android, seguridad y terminal: marcas de sudo entre equipos, CASPER-3 por SSH en un equipo de pruebas, historial con búsqueda y guardado, reconexión automática, dos paneles, enlaces con túnel temporal, ratón, OSC 52 con permiso, notificaciones, pestañas que se renombran y se mueven y `⇧⏎` | Nada a mano (21 dic 2026) | El guion de 11 pasos del informe de la fase 25 en el plegable con Claude Code real por SSH (incluye las marcas de sudo entre dos escritorios y el móvil, CASPER-3 por SSH, historial, paneles, enlaces, ratón, portapapeles, notificaciones y pestañas). Automático: pruebas del núcleo de marcas, formato 5, CASPER-3, historial, teclas, ratón y pegado; del servidor (difusión de `MarcasSudo` y `ComprobarSudo` bloqueado); y de la app en JVM. El job `humo` y la validación en el plegable quedan para el desarrollador |
 | 26 | Android, Móvil Escritor: el móvil edita el inventario y exporta su fichero, inventario propio, conflictos, borrados con «Deshacer», varias claves en el Keystore y ajustes de deliberación publicados (`formato` 6) | Nada a mano (21 dic 2026) | El guion de 11 pasos del informe de la fase 26 en el plegable con Syncthing-Fork y el portátil (permiso de escritura, primera pasada, edición, conflictos, borrados masivos y «Deshacer», claves y ajustes seguidos). Automático: pruebas del núcleo de validación, ediciones, etiquetas y `formato` 6; de `magi-movil` de extremo a extremo con exportación, borrados con «Deshacer», masivos con copia y claves con Keystore falso; y de la app en JVM. Las instrumentadas del emulador y el job `humo` quedan para el desarrollador |
+| 27 | Android, Sesiones Persistentes: bloque Persistentes, pestañas persistentes, segundo plano, gestión de fichas, avisos con la app cerrada por UnifiedPush/ntfy, atajos y `formato` 7 | Nada a mano (22 dic 2026) | El guion de 12 pasos del informe de la fase 27 en el plegable con ntfy, el portátil y Claude Code (engancharse, soltar, compartir, segundo plano, avisos con la app cerrada, probar avisos y MagicOS, atajos y crear/gestionar). Automático: pruebas del núcleo de migración 16, `formato` 7, avisos, script con tmux real y servidor HTTP local; de `magi-movil` de extremo a extremo con tmux real; y de la app en JVM e instrumentadas con `PushService` de prueba y el job `humo`. La prueba de concepto con ntfy local en el emulador y la validación en el plegable quedan para el desarrollador |
 
 La fase 9b (primera publicación) no añade funciones: recoge el cierre de la
 fase 16 y la corrección de la sincronización (10b), prepara el repositorio y se

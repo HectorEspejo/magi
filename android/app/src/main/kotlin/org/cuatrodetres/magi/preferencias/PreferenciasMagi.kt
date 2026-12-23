@@ -55,6 +55,26 @@ data class AjustesMagi(
     val seguirEquipoUuid: String? = null,
     /** Claves de ajustes de deliberación que son propias del móvil. */
     val ajustesPropios: Set<String> = emptySet(),
+    /** Minutos en segundo plano antes de soltar las pestañas persistentes (F27). */
+    val soltarSegundoPlanoMin: Int = 5,
+    /** Avisos con la app cerrada encendidos (F27). */
+    val avisosCerradaActivos: Boolean = false,
+    /** Atajos dinámicos en el icono de MAGI (F27). */
+    val atajosActivados: Boolean = true,
+    /** Distribuidor de UnifiedPush elegido (paquete), si lo hay. */
+    val distribuidorAvisos: String? = null,
+    /** Último error de registro del distribuidor o del aviso. */
+    val errorAvisosPush: String? = null,
+    /** Hay un registro en curso esperando onNewEndpoint. */
+    val registrandoAvisosPush: Boolean = false,
+    /** Pestañas persistentes abiertas la última vez (para el aviso tras un cierre). */
+    val pestanasPersistentes: String = "",
+    /** Pestañas persistentes en pausa al pasar a segundo plano. */
+    val pestanasEnPausa: String = "",
+    /** Último aviso de prueba recibido (nonce y milisegundos). */
+    val avisosPrueba: String = "",
+    /** Avisos ya vistos (tipo:ficha:hora separados por coma; últimos 200). */
+    val avisosVistos: String = "",
 )
 
 /** Reglas puras de los ajustes: saneado y conversión desde DataStore. */
@@ -106,6 +126,17 @@ object ReglasPreferencias {
                 ?.filter { it.isNotEmpty() }
                 ?.toSet()
                 ?: emptySet(),
+            soltarSegundoPlanoMin = (preferencias[CLAVE_SOLTAR_SEGUNDO_PLANO_MIN] ?: 5)
+                .let { if (it in setOf(1, 5, 15, 30)) it else 5 },
+            avisosCerradaActivos = preferencias[CLAVE_AVISOS_CERRADA_ACTIVOS] ?: false,
+            atajosActivados = preferencias[CLAVE_ATAJOS_ACTIVADOS] ?: true,
+            distribuidorAvisos = preferencias[CLAVE_AVISOS_DISTRIBUIDOR]?.takeIf { it.isNotBlank() },
+            errorAvisosPush = preferencias[CLAVE_AVISOS_PUSH_ERROR]?.takeIf { it.isNotBlank() },
+            registrandoAvisosPush = preferencias[CLAVE_AVISOS_PUSH_REGISTRANDO] ?: false,
+            pestanasPersistentes = preferencias[CLAVE_PESTANAS_PERSISTENTES] ?: "",
+            pestanasEnPausa = preferencias[CLAVE_PESTANAS_EN_PAUSA] ?: "",
+            avisosPrueba = preferencias[CLAVE_AVISOS_PRUEBA] ?: "",
+            avisosVistos = preferencias[CLAVE_AVISOS_VISTOS] ?: "",
         )
     }
 
@@ -191,6 +222,18 @@ object ReglasPreferencias {
     val CLAVE_SYNCTHING_VISTO = booleanPreferencesKey("aviso_syncthing_visto")
     val CLAVE_SEGUIR_EQUIPO = stringPreferencesKey("seguir_equipo")
     val CLAVE_AJUSTES_PROPIOS = stringPreferencesKey("ajustes_propios")
+
+    // Fase 27: segundo plano, avisos con la app cerrada y pestañas guardadas.
+    val CLAVE_SOLTAR_SEGUNDO_PLANO_MIN = intPreferencesKey("soltar_segundo_plano_min")
+    val CLAVE_AVISOS_CERRADA_ACTIVOS = booleanPreferencesKey("avisos_cerrada_activos")
+    val CLAVE_ATAJOS_ACTIVADOS = booleanPreferencesKey("atajos_activados")
+    val CLAVE_AVISOS_DISTRIBUIDOR = stringPreferencesKey("avisos_distribuidor")
+    val CLAVE_AVISOS_PUSH_ERROR = stringPreferencesKey("avisos_push_error")
+    val CLAVE_AVISOS_PUSH_REGISTRANDO = booleanPreferencesKey("avisos_push_registrando")
+    val CLAVE_PESTANAS_PERSISTENTES = stringPreferencesKey("pestanas_persistentes")
+    val CLAVE_PESTANAS_EN_PAUSA = stringPreferencesKey("pestanas_en_pausa")
+    val CLAVE_AVISOS_PRUEBA = stringPreferencesKey("avisos_prueba")
+    val CLAVE_AVISOS_VISTOS = stringPreferencesKey("avisos_vistos")
 }
 
 /** Un solo almacén por proceso: DataStore exige una instancia única por fichero. */
@@ -395,4 +438,88 @@ class PreferenciasMagi(private val almacen: DataStore<Preferences>) {
         }
         return aviso
     }
+
+    // ------------------------------- Fase 27 -------------------------------
+
+    suspend fun soltarSegundoPlanoMin(): Int {
+        val minutos = primeraLectura().soltarSegundoPlanoMin
+        return if (minutos in setOf(1, 5, 15, 30)) minutos else 5
+    }
+
+    suspend fun guardarSoltarSegundoPlanoMin(minutos: Int) {
+        val valido = if (minutos in setOf(1, 5, 15, 30)) minutos else 5
+        almacen.edit { it[ReglasPreferencias.CLAVE_SOLTAR_SEGUNDO_PLANO_MIN] = valido }
+    }
+
+    suspend fun avisosCerradaActivos(): Boolean = primeraLectura().avisosCerradaActivos
+
+    suspend fun guardarAvisosCerradaActivos(activo: Boolean) {
+        almacen.edit { it[ReglasPreferencias.CLAVE_AVISOS_CERRADA_ACTIVOS] = activo }
+    }
+
+    suspend fun atajosActivados(): Boolean = primeraLectura().atajosActivados
+
+    suspend fun guardarAtajosActivados(activado: Boolean) {
+        almacen.edit { it[ReglasPreferencias.CLAVE_ATAJOS_ACTIVADOS] = activado }
+    }
+
+    suspend fun distribuidorAvisos(): String? = primeraLectura().distribuidorAvisos
+
+    suspend fun guardarDistribuidorAvisos(pkg: String?) {
+        almacen.edit { preferencias ->
+            if (pkg.isNullOrBlank()) preferencias.remove(ReglasPreferencias.CLAVE_AVISOS_DISTRIBUIDOR)
+            else preferencias[ReglasPreferencias.CLAVE_AVISOS_DISTRIBUIDOR] = pkg
+        }
+    }
+
+    suspend fun errorAvisosPush(): String? = primeraLectura().errorAvisosPush
+
+    suspend fun guardarErrorAvisosPush(error: String?) {
+        almacen.edit { preferencias ->
+            if (error.isNullOrBlank()) preferencias.remove(ReglasPreferencias.CLAVE_AVISOS_PUSH_ERROR)
+            else preferencias[ReglasPreferencias.CLAVE_AVISOS_PUSH_ERROR] = error
+        }
+    }
+
+    suspend fun registrandoAvisosPush(): Boolean = primeraLectura().registrandoAvisosPush
+
+    suspend fun guardarRegistrandoAvisosPush(registrando: Boolean) {
+        almacen.edit { it[ReglasPreferencias.CLAVE_AVISOS_PUSH_REGISTRANDO] = registrando }
+    }
+
+    suspend fun guardarPestanasPersistentes(texto: String) {
+        almacen.edit { preferencias ->
+            if (texto.isBlank()) preferencias.remove(ReglasPreferencias.CLAVE_PESTANAS_PERSISTENTES)
+            else preferencias[ReglasPreferencias.CLAVE_PESTANAS_PERSISTENTES] = texto
+        }
+    }
+
+    suspend fun pestanasPersistentes(): String = primeraLectura().pestanasPersistentes
+
+    suspend fun guardarPestanasEnPausa(texto: String) {
+        almacen.edit { preferencias ->
+            if (texto.isBlank()) preferencias.remove(ReglasPreferencias.CLAVE_PESTANAS_EN_PAUSA)
+            else preferencias[ReglasPreferencias.CLAVE_PESTANAS_EN_PAUSA] = texto
+        }
+    }
+
+    suspend fun pestanasEnPausa(): String = primeraLectura().pestanasEnPausa
+
+    suspend fun guardarAvisosPrueba(texto: String) {
+        almacen.edit { preferencias ->
+            if (texto.isBlank()) preferencias.remove(ReglasPreferencias.CLAVE_AVISOS_PRUEBA)
+            else preferencias[ReglasPreferencias.CLAVE_AVISOS_PRUEBA] = texto
+        }
+    }
+
+    suspend fun avisosPrueba(): String = primeraLectura().avisosPrueba
+
+    suspend fun guardarAvisosVistos(texto: String) {
+        almacen.edit { preferencias ->
+            if (texto.isBlank()) preferencias.remove(ReglasPreferencias.CLAVE_AVISOS_VISTOS)
+            else preferencias[ReglasPreferencias.CLAVE_AVISOS_VISTOS] = texto
+        }
+    }
+
+    suspend fun avisosVistos(): String = primeraLectura().avisosVistos
 }

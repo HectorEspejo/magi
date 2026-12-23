@@ -26,7 +26,7 @@ source: tests/redimensionado/vistas_l.rs
 │                                                              │                                                                                                                                       │
 │                                                              │    ┌ SERVIDOR DE SESIONES ANTERIOR ───────────────────────────────┐                                                                   │
 │                                                              │    │                                                              │                                                                   │
-│                                                              │    │    Este magi:       1.9.0 · protocolo 14                     │                                                                   │
+│                                                              │    │    Este magi:       1.10.0 · protocolo 14                    │                                                                   │
 │                                                              │    │    Servidor activo: desconocida · protocolo 5 · pid 48211    │                                                                   │
 │                                                              │    │                                                              │                                                                   │
 │                                                              │    │    Custodia:                                                 │                                                                   │

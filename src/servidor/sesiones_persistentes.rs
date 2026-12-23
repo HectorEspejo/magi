@@ -53,10 +53,12 @@ use tracing::{debug, warn};
 use magi_nucleo::almacen::sesiones_persistentes::{leer_para_vigilante, LecturaVigilante};
 use magi_nucleo::almacen::Almacen;
 use magi_nucleo::escritorio::TipoHost;
-use magi_nucleo::sesiones_persistentes::estado::{estado_visto, sesion_de};
-use magi_nucleo::sesiones_persistentes::lectura::{
-    self, ResultadoRenombrar as LecturaRenombrar, MAXIMO_SALIDA_ESTADO,
+use magi_nucleo::sesiones_persistentes::consulta::{
+    self, clasificar_error, construir_lista, debe_comprobarse, es_anterior_a_la_marca, sin_marcas,
+    Comprobacion as Comprobado, MAXIMO_PUNTUALES, PLAZO_HOST, REPETICION_MINIMA, TOPE_SALIDA,
+    VIGENCIA_PUNTUAL,
 };
+use magi_nucleo::sesiones_persistentes::lectura::{self, ResultadoRenombrar as LecturaRenombrar};
 use magi_nucleo::sesiones_persistentes::Ficha;
 use magi_nucleo::terminal::tmux::{
     self, OrdenTmux, SALIDA_ANTIGUO, SALIDA_NO_EXISTE, SALIDA_SIN_TMUX,
@@ -66,8 +68,8 @@ use crate::conexion::cliente::Cliente;
 use crate::config::Rutas;
 use crate::modelo::Host;
 use crate::protocolo::{
-    ComprobacionHost, ErrorComprobacion, EstadoFicha, FichaVista, HostVisto, ListaPersistentes,
-    MensajeServidor, ResultadoRenombrar, ServidorTmux,
+    ComprobacionHost, ErrorComprobacion, ListaPersistentes, MensajeServidor, ResultadoRenombrar,
+    ServidorTmux,
 };
 
 use super::conexiones::{self, PoliticaConexion, UsoCanal};
@@ -76,40 +78,20 @@ use super::{difusion, EstadoServidor};
 /// Estado compartido del servidor, para no repetir el tipo en cada firma.
 type EstadoCompartido = Arc<Mutex<EstadoServidor>>;
 
-// ---------------------------------------------------------------- constantes
-
-/// Plazo total de la comprobación de un host (§4.5, T32): conectar, abrir el
-/// canal y ejecutar `estado`. Se impone desde fuera: el de
-/// `conexion_para_canal` (30 s) es mayor.
-pub const PLAZO_HOST: Duration = Duration::from_secs(10);
-
-/// Parte del plazo de un host que puede gastar la conexión; el resto queda para
-/// abrir el canal y ejecutar la orden. Con la conexión del pool ya viva, la
-/// orden dispone de todo el plazo.
+/// Parte del plazo de un host que puede gastar la conexión; el resto queda
+/// para abrir el canal y ejecutar la orden.
 pub const PLAZO_CONEXION: Duration = Duration::from_secs(7);
 
 /// Plazo para conectar en una vista previa o un renombrado, que lo pide una
-/// ventana: la orden lleva además el suyo (`OrdenTmux::plazo`).
+/// ventana.
 pub const PLAZO_CONEXION_PETICION: Duration = Duration::from_secs(7);
 
 /// Hosts que se comprueban a la vez (§8, rendimiento).
 pub const SIMULTANEOS: usize = 8;
 
-/// Un host comprobado hace menos que esto no se repite, salvo que un
-/// renombrado lo obligue.
-pub const REPETICION_MINIMA: Duration = Duration::from_secs(5);
-
 /// Cuánto se espera, tras una consulta, a que lleguen las que van detrás para
 /// atenderlas todas con una sola comprobación.
 const AGRUPAR: Duration = Duration::from_millis(100);
-
-/// Cuánto sigue un host pedido a mano (`host_id` de la consulta) en la lista
-/// sin tener fichas ni marca.
-const VIGENCIA_PUNTUAL: Duration = Duration::from_secs(10 * 60);
-
-/// Hosts pedidos a mano que se recuerdan a la vez (la entrada es de un
-/// cliente: no crece sin tope).
-const MAXIMO_PUNTUALES: usize = 64;
 
 /// Vistas previas y renombrados en vuelo a la vez entre todas las ventanas.
 const MAXIMO_EN_VUELO: usize = 32;
@@ -117,17 +99,6 @@ const MAXIMO_EN_VUELO: usize = 32;
 /// Plazo de cerrar un canal exec: solo corta el flujo, pero el host puede no
 /// contestar nunca.
 const PLAZO_CIERRE_CANAL: Duration = Duration::from_secs(2);
-
-/// Tope de lo que se guarda de la salida de una orden (entrada no fiable).
-const TOPE_SALIDA: usize = MAXIMO_SALIDA_ESTADO + 4096;
-
-/// Lo más que ocupa codificada la lista de `SesionesPersistentes`: el códec
-/// admite 4 MiB por mensaje.
-const TOPE_LISTA: usize = 3 * 1024 * 1024;
-
-/// Sesiones sin ficha y del tmux habitual que se conservan por host si la lista
-/// no cabe en el tope.
-const SESIONES_POR_HOST_ACOTADAS: usize = 50;
 
 // ------------------------------------------------------------------- estado
 
@@ -180,15 +151,6 @@ impl Persistentes {
             .cloned()
             .collect()
     }
-}
-
-/// La comprobación de un host y cuándo se hizo.
-struct Comprobado {
-    datos: ComprobacionHost,
-    /// Para la regla de los 5 s.
-    cuando: Instant,
-    /// Para las marcas de la lista (segundos Unix).
-    epoca: i64,
 }
 
 /// La lista actual para una ventana que acaba de conectarse. `None` si todavía
@@ -244,178 +206,6 @@ pub fn debe_vigilar(estado: &EstadoServidor) -> bool {
         })
 }
 
-// --------------------------------------------------------------- lógica pura
-
-/// ¿Toca comprobar este host? Nunca comprobado, o comprobado hace
-/// `REPETICION_MINIMA` o más, o una orden de volver a mirarlo.
-fn debe_comprobarse(
-    ultima: Option<Instant>,
-    ahora: Instant,
-    repeticion_minima: Duration,
-    forzado: bool,
-) -> bool {
-    forzado
-        || ultima.is_none_or(|ultima| ahora.saturating_duration_since(ultima) >= repeticion_minima)
-}
-
-/// ¿Es la comprobación que empezó en `inicio` anterior a la orden de volver a
-/// mirar el host (`marca`, la hora en que se renombró una sesión)? Su resultado
-/// puede traer el nombre viejo: no se aplica ni da por hecha la nueva mirada.
-fn es_anterior_a_la_marca(marca: Option<Instant>, inicio: Instant) -> bool {
-    marca.is_some_and(|marca| inicio < marca)
-}
-
-/// Arma la lista a partir de las fichas y de la última comprobación de cada
-/// host. El estado de cada ficha es el derivado de §7.3 (`estado_visto`); un
-/// host sin comprobar deja sus fichas `sin_comprobar`.
-fn construir_lista(
-    fichas: &[Ficha],
-    comprobaciones: &HashMap<i64, Comprobado>,
-) -> ListaPersistentes {
-    let fichas_vistas = fichas
-        .iter()
-        .map(|ficha| {
-            let comprobado = comprobaciones.get(&ficha.host_id);
-            let datos = comprobado.map(|comprobado| &comprobado.datos);
-            let estado = estado_visto(ficha, datos);
-            let sesion = match (estado, datos) {
-                (EstadoFicha::VivaLibre | EstadoFicha::VivaEnganchada, Some(host)) => {
-                    sesion_de(&ficha.nombre, host).cloned()
-                }
-                _ => None,
-            };
-            FichaVista {
-                uuid: ficha.uuid.clone(),
-                host_id: ficha.host_id,
-                nombre: ficha.nombre.clone(),
-                estado,
-                sesion,
-                comprobada_en: comprobado.map_or(0, |comprobado| comprobado.epoca),
-            }
-        })
-        .collect();
-
-    let mut ids: Vec<i64> = comprobaciones.keys().copied().collect();
-    ids.sort_unstable();
-    let hosts = ids
-        .into_iter()
-        .filter_map(|id| {
-            let comprobado = comprobaciones.get(&id)?;
-            // Una sesión del servidor propio es «sin ficha» si ninguna ficha
-            // del host se llama así (nombre exacto: tmux casa prefijos, aquí
-            // nunca).
-            let con_ficha: HashSet<&str> = fichas
-                .iter()
-                .filter(|ficha| ficha.host_id == id)
-                .map(|ficha| ficha.nombre.as_str())
-                .collect();
-            let sesiones = &comprobado.datos.sesiones;
-            Some(HostVisto {
-                host_id: id,
-                comprobada_en: comprobado.epoca,
-                ahora: comprobado.datos.ahora,
-                tmux: comprobado.datos.tmux,
-                error: comprobado.datos.error,
-                sin_ficha: sesiones
-                    .iter()
-                    .filter(|sesion| {
-                        sesion.servidor == ServidorTmux::Magi
-                            && !con_ficha.contains(sesion.nombre.as_str())
-                    })
-                    .cloned()
-                    .collect(),
-                habitual: sesiones
-                    .iter()
-                    .filter(|sesion| sesion.servidor == ServidorTmux::Habitual)
-                    .cloned()
-                    .collect(),
-            })
-        })
-        .collect();
-
-    acotar_lista(ListaPersistentes {
-        fichas: fichas_vistas,
-        hosts,
-    })
-}
-
-/// Recorta la lista si codificada pasaría de `TOPE_LISTA`: ningún mensaje del
-/// protocolo puede pasar del tamaño del códec. Primero se acortan las listas
-/// de sesiones de cada host y, si aun así no cabe, se quitan.
-fn acotar_lista(mut lista: ListaPersistentes) -> ListaPersistentes {
-    let tamano =
-        |lista: &ListaPersistentes| serde_json::to_vec(lista).map_or(0, |bytes| bytes.len());
-    if tamano(&lista) <= TOPE_LISTA {
-        return lista;
-    }
-    for host in &mut lista.hosts {
-        host.sin_ficha.truncate(SESIONES_POR_HOST_ACOTADAS);
-        host.habitual.truncate(SESIONES_POR_HOST_ACOTADAS);
-    }
-    if tamano(&lista) <= TOPE_LISTA {
-        return lista;
-    }
-    for host in &mut lista.hosts {
-        host.sin_ficha.clear();
-        host.habitual.clear();
-    }
-    while tamano(&lista) > TOPE_LISTA && !lista.fichas.is_empty() {
-        let mitad = lista.fichas.len() / 2;
-        lista.fichas.truncate(mitad);
-    }
-    lista
-}
-
-/// La lista sin las marcas de tiempo (`comprobada_en` y `ahora`): lo único que
-/// cambia en cada comprobación aunque nada haya cambiado en el host.
-fn sin_marcas(lista: &ListaPersistentes) -> ListaPersistentes {
-    let mut copia = lista.clone();
-    for ficha in &mut copia.fichas {
-        ficha.comprobada_en = 0;
-    }
-    for host in &mut copia.hosts {
-        host.comprobada_en = 0;
-        host.ahora = 0;
-    }
-    copia
-}
-
-/// Por qué no se pudo mirar un host, según el texto del error de conexión: lo
-/// que pediría un diálogo (huella, frase, contraseña, una decisión pendiente
-/// del usuario), un plazo vencido, o simplemente que no responde. Los nombres
-/// entre «» (los del inventario) no cuentan.
-fn clasificar_error(motivo: &str) -> ErrorComprobacion {
-    let mut fuera = String::with_capacity(motivo.len());
-    let mut dentro = false;
-    for caracter in motivo.chars() {
-        match caracter {
-            '«' => dentro = true,
-            '»' => dentro = false,
-            _ if !dentro => fuera.push(caracter),
-            _ => {}
-        }
-    }
-    let texto = fuera.to_lowercase();
-    const DIALOGO: [&str; 9] = [
-        "conéctate una vez",
-        "no dialoga",
-        "no hay diálogo",
-        "huella",
-        "frase",
-        "contraseña",
-        "llavero",
-        "decisión del usuario",
-        "agente ssh",
-    ];
-    if DIALOGO.iter().any(|clave| texto.contains(clave)) {
-        return ErrorComprobacion::NecesitaDialogo;
-    }
-    if texto.contains("plazo") || texto.contains("timeout") || texto.contains("a tiempo") {
-        return ErrorComprobacion::Plazo;
-    }
-    ErrorComprobacion::SinRespuesta
-}
-
 // ------------------------------------------------------- ejecución en el host
 
 /// Por qué falló una orden remota.
@@ -458,6 +248,7 @@ impl ErrorOrden {
 async fn ejecutar_con_limite(
     handle: &Arc<Handle<Cliente>>,
     argumentos: &[String],
+    entrada: Option<&str>,
     limite: Instant,
 ) -> Result<(Vec<u8>, Option<i32>), ErrorOrden> {
     let apertura = handle.clone();
@@ -478,9 +269,9 @@ async fn ejecutar_con_limite(
     let mut salida: Vec<u8> = Vec::new();
     let mut codigo = None;
     let trabajo = async {
-        // El script va por la entrada estándar, entero, antes del fin de la
-        // entrada (D357).
-        super::tmux::lanzar_exec(&mut canal, argumentos).await?;
+        // El script (y los datos de la Fase 27) van por la entrada estándar,
+        // entero, antes del fin de la entrada (D357).
+        super::tmux::lanzar_exec_con_entrada(&mut canal, argumentos, entrada).await?;
         loop {
             match canal.wait().await {
                 Some(russh::ChannelMsg::Data { data })
@@ -522,6 +313,7 @@ async fn ejecutar_orden_en_host(
     rutas: &Rutas,
     politica: PoliticaConexion,
     argumentos: &[String],
+    entrada: Option<&str>,
     limite_conexion: Instant,
     limite_duro: Option<Instant>,
     plazo_orden: Duration,
@@ -543,7 +335,7 @@ async fn ejecutar_orden_en_host(
     if let Some(duro) = limite_duro {
         limite = limite.min(duro);
     }
-    let resultado = ejecutar_con_limite(&tomada.handle, argumentos, limite).await;
+    let resultado = ejecutar_con_limite(&tomada.handle, argumentos, entrada, limite).await;
     // Toma, usa y suelta: nunca se retiene una conexión del pool más de lo
     // necesario.
     tomada.soltar().await;
@@ -575,9 +367,14 @@ async fn comprobar_host(
         sesiones: Vec::new(),
         error: Some(error),
     };
-    let Some(argumentos) = OrdenTmux::Estado.argumentos() else {
+    let config = super::tmux::config_avisos_para_host(estado, host.id).await;
+    let orden = OrdenTmux::EstadoConConfig {
+        config: config.as_deref(),
+    };
+    let Some(argumentos) = orden.argumentos() else {
         return fallo(ErrorComprobacion::SinRespuesta);
     };
+    let entrada = orden.entrada_texto();
     let inicio = Instant::now();
     let id_solicitud = nueva_solicitud(estado).await;
     let politica = PoliticaConexion::NoInteractiva {
@@ -591,6 +388,7 @@ async fn comprobar_host(
         rutas,
         politica,
         &argumentos,
+        entrada.as_deref(),
         inicio + PLAZO_CONEXION,
         Some(inicio + PLAZO_HOST),
         PLAZO_HOST,
@@ -1041,6 +839,7 @@ async fn leer_vista(
     let argumentos = orden
         .argumentos()
         .ok_or_else(|| "nombre de tmux no admitido".to_string())?;
+    let entrada = orden.entrada_texto();
     let plazo = orden.plazo().unwrap_or(tmux::PLAZO_CAPTURA);
     if !sigue_conectada(estado, cliente_id).await {
         return Err("la ventana ya no está".to_string());
@@ -1059,6 +858,7 @@ async fn leer_vista(
         &rutas,
         politica,
         &argumentos,
+        entrada.as_deref(),
         Instant::now() + PLAZO_CONEXION_PETICION,
         None,
         plazo,
@@ -1067,15 +867,8 @@ async fn leer_vista(
     .map_err(|error| error.motivo(&host.nombre))?;
     match codigo {
         Some(0) => {
-            let texto = lectura::acotar_vista(&String::from_utf8_lossy(&salida));
-            let mut lineas: Vec<String> = texto.split('\n').map(str::to_string).collect();
-            while lineas.last().is_some_and(String::is_empty) {
-                lineas.pop();
-            }
-            if lineas.len() > lineas_pedidas {
-                lineas.drain(..lineas.len() - lineas_pedidas);
-            }
-            Ok(lineas)
+            let texto = String::from_utf8_lossy(&salida);
+            Ok(consulta::lineas_de_vista(&texto, lineas_pedidas))
         }
         Some(SALIDA_NO_EXISTE) => Err(format!("la sesión «{nombre}» ya no existe")),
         Some(SALIDA_SIN_TMUX) => Err("el host ya no tiene tmux".to_string()),
@@ -1130,6 +923,7 @@ async fn renombrar_en_host(
     let Some(argumentos) = orden.argumentos() else {
         return ResultadoRenombrar::Error("nombre de tmux no admitido".to_string());
     };
+    let entrada = orden.entrada_texto();
     let plazo = orden.plazo().unwrap_or(tmux::PLAZO_ORDEN);
     if !sigue_conectada(estado, cliente_id).await {
         return ResultadoRenombrar::Error("la ventana ya no está".to_string());
@@ -1149,6 +943,7 @@ async fn renombrar_en_host(
         &rutas,
         politica,
         &argumentos,
+        entrada.as_deref(),
         Instant::now() + PLAZO_CONEXION_PETICION,
         None,
         plazo,
@@ -1235,6 +1030,8 @@ fn renombrar_en_pestanas(
 #[cfg(test)]
 mod pruebas {
     use super::*;
+    use crate::protocolo::EstadoFicha;
+    use magi_nucleo::sesiones_persistentes::consulta::TOPE_LISTA;
     use magi_nucleo::sesiones_persistentes::{OrigenFicha, SesionVista, VersionTmux};
 
     fn ficha(uuid: &str, host_id: i64, nombre: &str) -> Ficha {
@@ -1251,6 +1048,7 @@ mod pruebas {
             creada_por: "portatil".to_string(),
             creada_en: "2026-11-16 10:00:00".to_string(),
             actualizado_en: "2026-11-16 10:00:00".to_string(),
+            usada_en: None,
         }
     }
 
@@ -1266,6 +1064,7 @@ mod pruebas {
             campana: false,
             ventanas: 1,
             titulo: None,
+            ficha: None,
         }
     }
 

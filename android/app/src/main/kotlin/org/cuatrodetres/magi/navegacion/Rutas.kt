@@ -21,6 +21,7 @@ enum class SeccionAjustes {
     SERVICIOS,
     DELIBERACION,
     AVISOS,
+    AVISOS_CERRADA,
     BATERIA,
     BORRAR_DATOS,
     ACERCA_DE,
@@ -80,6 +81,14 @@ sealed interface DetalleVista {
     /** Edición de un túnel de un host (nuevo si uuid es null). */
     data class EdicionTunel(val hostUuid: String, val uuid: String?) : DetalleVista
 
+    /** Vista previa de una sesión persistente (Fase 27). */
+    data class VistaPreviaPersistente(
+        val hostUuid: String,
+        val servidor: String,
+        val nombre: String,
+        val uuid: String?,
+    ) : DetalleVista
+
     /** Clave estable para conservar el panel entre recomposiciones. */
     val clave: String
         get() = when (this) {
@@ -98,5 +107,6 @@ sealed interface DetalleVista {
             Etiquetas -> "etiquetas"
             is EdicionSnippet -> "edicion-snippet:" + (uuid ?: "nuevo")
             is EdicionTunel -> "edicion-tunel:" + hostUuid + ":" + (uuid ?: "nuevo")
+            is VistaPreviaPersistente -> "vista-previa:" + hostUuid + ":" + servidor + ":" + nombre
         }
 }

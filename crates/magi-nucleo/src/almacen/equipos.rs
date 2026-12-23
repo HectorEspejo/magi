@@ -66,30 +66,41 @@ pub struct Equipo {
     /// `ajustes_deliberacion` del último fichero bueno de este equipo (Fase
     /// 26). NULL si no publica (o si su último fichero bueno no trae ajustes).
     pub ajustes_json: Option<String>,
+    /// `aviso_push` del último fichero bueno de este equipo (Fase 27). En la
+    /// fila de este equipo, la dirección propia del móvil; NULL sin avisos.
+    pub aviso_push_json: Option<String>,
 }
 
 const COLUMNAS: &str = "id, uuid, nombre, plataforma, es_este, app_version,
            ultimo_fichero_en, ultima_importacion_en, hash_ultimo_fichero,
            estado, quitado_en, reloj_ms";
 
-/// Selección que tolera bases anteriores a la migración 15 (sin
-/// `ajustes_json`): la migración 11 usa `versiones::subir`, que lee la fila de
-/// este equipo, y no puede fallar por una columna que aún no existe.
+/// Selección que tolera bases anteriores a las migraciones 15 y 16 (sin
+/// `ajustes_json` ni `aviso_push_json`): la migración 11 usa
+/// `versiones::subir`, que lee la fila de este equipo, y no puede fallar por
+/// una columna que aún no existe.
 fn seleccion(conexion: &Connection) -> String {
-    let tiene: bool = conexion
-        .query_row(
-            "SELECT COUNT(*) FROM pragma_table_info('EQUIPOS') WHERE name = 'ajustes_json'",
-            [],
-            |fila| fila.get::<_, i64>(0),
-        )
-        .map(|total| total > 0)
-        .unwrap_or(false);
-    let columna = if tiene {
+    let tiene = |nombre: &str| -> bool {
+        conexion
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('EQUIPOS') WHERE name = ?1",
+                params![nombre],
+                |fila| fila.get::<_, i64>(0),
+            )
+            .map(|total| total > 0)
+            .unwrap_or(false)
+    };
+    let ajustes = if tiene("ajustes_json") {
         "ajustes_json"
     } else {
         "NULL AS ajustes_json"
     };
-    format!("SELECT {COLUMNAS}, {columna} FROM EQUIPOS")
+    let aviso = if tiene("aviso_push_json") {
+        "aviso_push_json"
+    } else {
+        "NULL AS aviso_push_json"
+    };
+    format!("SELECT {COLUMNAS}, {ajustes}, {aviso} FROM EQUIPOS")
 }
 
 fn mapear(fila: &Row<'_>) -> rusqlite::Result<Equipo> {
@@ -107,6 +118,7 @@ fn mapear(fila: &Row<'_>) -> rusqlite::Result<Equipo> {
         quitado_en: fila.get(10)?,
         reloj_ms: fila.get(11)?,
         ajustes_json: fila.get(12)?,
+        aviso_push_json: fila.get(13)?,
     })
 }
 
@@ -246,6 +258,19 @@ pub fn fijar_ajustes_json(
     conexion.execute(
         "UPDATE EQUIPOS SET ajustes_json = ?1 WHERE id = ?2",
         params![ajustes_json, id],
+    )?;
+    Ok(())
+}
+
+/// Guarda (o borra) el `aviso_push` del último fichero bueno de un equipo.
+pub fn fijar_aviso_push_json(
+    conexion: &Connection,
+    id: i64,
+    aviso_push_json: Option<&str>,
+) -> Result<()> {
+    conexion.execute(
+        "UPDATE EQUIPOS SET aviso_push_json = ?1 WHERE id = ?2",
+        params![aviso_push_json, id],
     )?;
     Ok(())
 }

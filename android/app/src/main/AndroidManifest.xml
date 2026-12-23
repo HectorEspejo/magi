@@ -48,6 +48,19 @@
         </activity>
 
         <!--
+          Servicio del conector de UnifiedPush (Fase 27): no exportado, acción
+          org.unifiedpush.android.connector.PUSH_EVENT. Lo despierta el
+          distribuidor (ntfy) aunque MAGI esté cerrada.
+        -->
+        <service
+            android:name=".plataforma.ServicioPush"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="org.unifiedpush.android.connector.PUSH_EVENT" />
+            </intent-filter>
+        </service>
+
+        <!--
           Servicio en primer plano specialUse (informe §3.3 y §4.6, D279): vive
           mientras haya alguna sesión, túnel, acción de servicio o ejecución de
           snippets, con la notificación «MAGI · 2 sesiones · 1 acción» y sin

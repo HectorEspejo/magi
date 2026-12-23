@@ -274,7 +274,7 @@ fn el_formato_6_solo_sale_con_ajustes_y_conserva_el_minimo() {
     )
     .unwrap();
     let c = almacen.conexion();
-    assert_eq!(formato::FORMATO_MAXIMO, 6);
+    assert_eq!(formato::FORMATO_MAXIMO, 7);
 
     let sin = documento_propio_con_publicaciones(c, &rutas, "1.9.0", &[], None).unwrap();
     assert_eq!(sin.formato, 1);
@@ -336,9 +336,9 @@ fn el_formato_6_solo_sale_con_ajustes_y_conserva_el_minimo() {
     assert_eq!(leido.ajustes_deliberacion, Some(ajustes));
     assert_ne!(hash_canonico(&sin).unwrap(), hash_canonico(&con).unwrap());
 
-    // Un formato 7 no se lee; el 5 y el 6 sí.
+    // Un formato más nuevo no se lee; el 5 y el 6 sí.
     let mut futuro = sin.clone();
-    futuro.formato = 7;
+    futuro.formato = formato::FORMATO_MAXIMO + 1;
     assert!(formato::parsear(&formato::serializar(&futuro).unwrap()).is_err());
     // Los ajustes inválidos se rechazan en el documento.
     let mut invalido = con.clone();

@@ -94,6 +94,14 @@ import org.cuatrodetres.magi.ui.modelos.ResultadoEtiquetaVista
 import org.cuatrodetres.magi.ui.modelos.ResultadoProbarInstalarVista
 import org.cuatrodetres.magi.ui.modelos.TipoHostVista
 import org.cuatrodetres.magi.ui.modelos.ValidacionF26
+import org.cuatrodetres.magi.ui.modelos.BorradorSesionPersistenteVista
+import org.cuatrodetres.magi.ui.modelos.DestinoPersistenteVista
+import org.cuatrodetres.magi.ui.modelos.EstadoPushVista
+import org.cuatrodetres.magi.ui.modelos.ListaPersistentesVista
+import org.cuatrodetres.magi.ui.modelos.ModoAbrirPersistenteVista
+import org.cuatrodetres.magi.ui.modelos.ResultadoAperturaPersistenteVista
+import org.cuatrodetres.magi.ui.modelos.ResultadoProbarAvisoVista
+import org.cuatrodetres.magi.ui.modelos.SesionRecienteVista
 
 /**
  * Datos de la clave del móvil que solo conoce la capa de plataforma (el
@@ -141,6 +149,17 @@ class FuenteNucleoReal(
      * sincronizar o al borrar los datos (M5 de la revisión).
      */
     private val olvidarCarpeta: suspend () -> Unit = {},
+    // Fase 27: avisos con la app cerrada (UnifiedPush). Se inyectan desde MagiApp
+    // para que las pruebas de la JVM no toquen el conector.
+    private val distribuidoresPushFn: () -> List<String> = { emptyList() },
+    private val distribuidorPushFn: () -> String? = { null },
+    private val elegirDistribuidorPushFn: (String) -> Unit = {},
+    private val activarAvisosPushFn: () -> String? = { "Los avisos con la app cerrada no están disponibles." },
+    private val cambiarEnlaceAvisosPushFn: () -> Unit = {},
+    private val apagarAvisosPushFn: () -> Unit = {},
+    private val estadoPushFn: () -> EstadoPushVista = { EstadoPushVista() },
+    private val refrescarPushFn: () -> Unit = {},
+    private val apagarPruebaFn: () -> Unit = {},
 ) : FuenteNucleo {
 
     companion object {
@@ -181,6 +200,9 @@ class FuenteNucleoReal(
 
     private val _marcasSudo = MutableStateFlow<List<MarcaSudoVista>>(emptyList())
     override val marcasSudo: StateFlow<List<MarcaSudoVista>> = _marcasSudo.asStateFlow()
+
+    private val _persistentes = MutableStateFlow(ListaPersistentesVista())
+    override val persistentes: StateFlow<ListaPersistentesVista> = _persistentes.asStateFlow()
 
     private val _ajustesPublicados = MutableStateFlow<List<AjustesEquipoVista>>(emptyList())
     override val ajustesPublicados: StateFlow<List<AjustesEquipoVista>> =
@@ -226,6 +248,7 @@ class FuenteNucleoReal(
                     alRecibirEventoTerminal = { _eventosTerminal.tryEmit(it) },
                     alRecibirAjustes = { _ajustesPublicados.value = it.map { equipo -> equipo.aVista() } },
                     alRecibirAvisoSincronizacion = { _avisosSincronizacion.tryEmit(it) },
+                    alRecibirPersistentes = { _persistentes.value = it },
                 )
                 val instancia = iniciarNucleo(oyente)
                 nucleo = instancia
@@ -260,6 +283,13 @@ class FuenteNucleoReal(
                         // Sin estado todavía: se queda el último conocido.
                     }
                     _tamanoLetra.value = preferencias.primeraLectura().tamanoLetra
+                    try {
+                        _persistentes.value = instancia.sesionesPersistentes().aVista()
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Throwable) {
+                        // La lista llegará en la primera consulta.
+                    }
                     try {
                         _marcasSudo.value = instancia.marcasSudo().map { it.aVista() }
                     } catch (e: CancellationException) {
@@ -397,7 +427,7 @@ class FuenteNucleoReal(
         accion { it.raton(sesion.toULong(), evento.aNucleo()) }
 
     override suspend fun renombrarSesion(sesion: Long, nombre: String?): ResultadoAccion =
-        accion { it.renombrarSesion(sesion.toULong(), nombre) }
+        accion { it.renombrarPestana(sesion.toULong(), nombre) }
 
     override suspend fun moverSesion(sesion: Long, posicion: Int): ResultadoAccion =
         accion { it.moverSesion(sesion.toULong(), posicion.coerceAtLeast(0).toUInt()) }
@@ -1123,6 +1153,169 @@ class FuenteNucleoReal(
 
     override suspend fun ajustesDelEquipo(equipoUuid: String): AjustesEquipoVista? =
         leerONulo { actual -> actual.ajustesPublicados(equipoUuid)?.aVista() }
+
+    // -----------------------------------------------------------------------
+    // Fase 27: persistentes y avisos
+    // -----------------------------------------------------------------------
+
+    override suspend fun consultarSesiones(hostUuid: String?): ResultadoAccion =
+        accion { it.consultarSesiones(hostUuid) }
+
+    override suspend fun consultarHostInteractivo(hostUuid: String): ResultadoAccion =
+        accion { it.comprobarHostInteractivo(hostUuid) }
+
+    override suspend fun vistaPrevia(
+        hostUuid: String,
+        servidor: String,
+        nombre: String,
+    ): ResultadoNucleoVista<List<String>> = consulta { it.vistaPrevia(hostUuid, servidor, nombre) }
+
+    override suspend fun abrirPersistente(
+        destino: DestinoPersistenteVista,
+        modo: ModoAbrirPersistenteVista,
+    ): ResultadoNucleoVista<ResultadoAperturaPersistenteVista> = consulta {
+        it.abrirPersistente(destino.aNucleo(), modo.aNucleo()).aVista()
+    }
+
+    override suspend fun soltarEnSegundoPlano(): ResultadoAccion =
+        accion { it.soltarEnSegundoPlano() }
+
+    override suspend fun volverDeSegundoPlano(): ResultadoAccion =
+        accion { it.volverDeSegundoPlano() }
+
+    override suspend fun historialTmux(
+        pestana: Long,
+        lineas: Int,
+    ): ResultadoNucleoVista<HistorialAbiertoVista> = consulta {
+        it.historialTmux(pestana.toULong(), lineas.coerceAtLeast(1).toUInt()).aVista()
+    }
+
+    override suspend fun historialCerrar(pestana: Long): ResultadoAccion =
+        accion { it.historialCerrar(pestana.toULong()) }
+
+    override suspend fun validarSesionPersistente(
+        borrador: BorradorSesionPersistenteVista,
+    ): List<ErrorCampoF26> = leer(emptyList()) {
+        it.validarSesionPersistente(borrador.aNucleo()).map { error -> error.aVista() }
+    }
+
+    override suspend fun nombrePropuesto(
+        hostUuid: String,
+        carpeta: String?,
+    ): ResultadoNucleoVista<String> = consulta { it.nombrePropuesto(hostUuid, carpeta) }
+
+    override suspend fun anadirFicha(
+        hostUuid: String,
+        nombre: String,
+    ): ResultadoNucleoVista<String> = consulta { it.anadirFicha(hostUuid, nombre) }
+
+    override suspend fun renombrarSesionPersistente(
+        hostUuid: String,
+        nombre: String,
+        nuevo: String,
+    ): ResultadoAccion = accion { it.renombrarSesion(hostUuid, nombre, nuevo) }
+
+    override suspend fun editarFicha(
+        uuid: String,
+        borrador: BorradorSesionPersistenteVista,
+    ): ResultadoAccion = accion { it.editarFicha(uuid, borrador.aNucleo()) }
+
+    override suspend fun terminarSesion(
+        hostUuid: String,
+        nombre: String,
+        servidor: String,
+    ): ResultadoNucleoVista<Boolean> = consulta { it.terminarSesion(hostUuid, nombre, servidor) }
+
+    override suspend fun borrarFicha(uuid: String): ResultadoAccion =
+        accion { it.borrarFicha(uuid) }
+
+    override suspend fun borrarTerminadas(hostUuid: String): ResultadoNucleoVista<Int> =
+        consulta { it.borrarTerminadas(hostUuid).toInt() }
+
+    override suspend fun sesionesRecientes(n: Int): List<SesionRecienteVista> = leer(emptyList()) {
+        it.sesionesRecientes(n.coerceIn(0, 64).toUInt()).map { reciente -> reciente.aVista() }
+    }
+
+    override suspend fun avisoPush(): ResultadoNucleoVista<String?> = consulta { it.avisoPush() }
+
+    override suspend fun fijarAvisoPush(direccion: String?): ResultadoAccion =
+        accion { it.fijarAvisoPush(direccion) }
+
+    override suspend fun distribuidoresPush(): List<String> = distribuidoresPushFn()
+
+    override suspend fun distribuidorPush(): String? = distribuidorPushFn()
+
+    override suspend fun elegirDistribuidorPush(paquete: String) {
+        elegirDistribuidorPushFn(paquete)
+    }
+
+    override suspend fun activarAvisosPush(): String? = activarAvisosPushFn()
+
+    override suspend fun cambiaEnlaceAvisosPush() {
+        cambiarEnlaceAvisosPushFn()
+    }
+
+    override suspend fun apagarAvisosPush() {
+        apagarAvisosPushFn()
+    }
+
+    override suspend fun errorAvisosPush(): String? = estadoPushFn().error
+
+    override suspend fun registrandoAvisosPush(): Boolean = estadoPushFn().registrando
+
+    override suspend fun probarAviso(
+        hostUuid: String,
+        nonce: String,
+    ): ResultadoProbarAvisoVista {
+        val actual = nucleo ?: return ResultadoProbarAvisoVista(false, null, null, SIN_NUCLEO)
+        return withContext(Dispatchers.IO) {
+            try {
+                actual.probarAviso(hostUuid, nonce).aVista()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                ResultadoProbarAvisoVista(false, null, null, e.message ?: "no se pudo probar")
+            }
+        }
+    }
+
+    override suspend fun pruebaRecibida(): String? = estadoPushFn().pruebaNonce
+
+    override suspend fun registrarPruebaLeida() {
+        apagarPruebaFn()
+    }
+
+    override suspend fun avisoPushEstado(): EstadoPushVista = estadoPushFn()
+
+    override fun refrescarAvisosPush() {
+        refrescarPushFn()
+    }
+
+    override suspend fun soltarSegundoPlanoMin(): Int = preferencias.soltarSegundoPlanoMin()
+
+    override suspend fun guardarSoltarSegundoPlanoMin(minutos: Int): ResultadoAccion {
+        return try {
+            preferencias.guardarSoltarSegundoPlanoMin(minutos)
+            ResultadoAccion.Ok
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            ResultadoAccion.Error(mensajeDeError(e))
+        }
+    }
+
+    override suspend fun atajosActivados(): Boolean = preferencias.atajosActivados()
+
+    override suspend fun guardarAtajosActivados(activado: Boolean): ResultadoAccion {
+        return try {
+            preferencias.guardarAtajosActivados(activado)
+            ResultadoAccion.Ok
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            ResultadoAccion.Error(mensajeDeError(e))
+        }
+    }
 
     /**
      * Cierra el núcleo y suelta la referencia (B7 de la revisión): la fachada

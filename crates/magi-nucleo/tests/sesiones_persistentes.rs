@@ -600,6 +600,7 @@ fn ficha(host_id: i64, nombre: &str) -> Ficha {
         creada_por: "portatil".to_string(),
         creada_en: "2026-11-16T10:00:00+01:00".to_string(),
         actualizado_en: "2026-11-16T10:00:00+01:00".to_string(),
+        usada_en: None,
     }
 }
 
@@ -615,6 +616,7 @@ fn sesion(nombre: &str, clientes: u32) -> SesionVista {
         campana: false,
         ventanas: 1,
         titulo: None,
+        ficha: None,
     }
 }
 
@@ -1646,7 +1648,8 @@ fn dejar_como_la_version_diez(almacen: &Almacen) {
              DROP TABLE IF EXISTS CLAVES_MOVIL;
              ALTER TABLE HOSTS DROP COLUMN sesiones_persistentes;
              ALTER TABLE HOSTS DROP COLUMN clave_movil_id;
-             ALTER TABLE EQUIPOS DROP COLUMN ajustes_json;",
+             ALTER TABLE EQUIPOS DROP COLUMN ajustes_json;
+             ALTER TABLE EQUIPOS DROP COLUMN aviso_push_json;",
         )
         .unwrap();
     conexion.pragma_update(None, "user_version", 10).unwrap();
@@ -1706,7 +1709,7 @@ fn la_migracion_pasa_la_marca_de_tmux_por_el_camino_que_sube_la_version() {
 
     std::thread::sleep(std::time::Duration::from_millis(5));
     let almacen = Almacen::abrir(&ruta, &equipo, "1.5.0").unwrap();
-    assert_eq!(user_version(&almacen), 15);
+    assert_eq!(user_version(&almacen), 16);
     // El host marcado: marca nueva, versión nueva y la antigua a 0.
     assert_eq!(marcas(&almacen, marcado), (0, 1));
     assert!(almacen.obtener_host(marcado).unwrap().sesiones_persistentes);
@@ -1752,7 +1755,7 @@ fn la_migracion_pasa_la_marca_de_tmux_por_el_camino_que_sube_la_version() {
 
     // Idempotente: abrir otra vez no cambia nada ni vuelve a avisar.
     let otra_vez = Almacen::abrir(&ruta, &equipo, "1.5.0").unwrap();
-    assert_eq!(user_version(&otra_vez), 15);
+    assert_eq!(user_version(&otra_vez), 16);
     assert_eq!(marcas(&otra_vez, marcado), (0, 1));
     assert_eq!(
         fila_versionada(&otra_vez, Tabla::Hosts, marcado),
@@ -1821,7 +1824,7 @@ fn la_migracion_no_falla_por_un_host_marcado_con_datos_corruptos() {
     }
     let almacen = Almacen::abrir(&ruta, &equipo, "1.5.0")
         .expect("una fila corrupta no impide migrar ni abrir la base");
-    assert_eq!(user_version(&almacen), 15);
+    assert_eq!(user_version(&almacen), 16);
     assert_eq!(almacen.hosts_con_marca_migrada(), 2);
     for id in [roto, sano] {
         assert_eq!(marcas(&almacen, id), (0, 1));
@@ -1858,7 +1861,7 @@ fn sin_hosts_marcados_no_hay_aviso_ni_en_memoria_ni_en_disco() {
         dejar_como_la_version_diez(&almacen);
     }
     let almacen = Almacen::abrir(&ruta, &equipo, "1.5.0").unwrap();
-    assert_eq!(user_version(&almacen), 15);
+    assert_eq!(user_version(&almacen), 16);
     assert_eq!(almacen.hosts_con_marca_migrada(), 0);
     assert_eq!(almacen.aviso_de_migracion(), None);
 }
@@ -1871,7 +1874,7 @@ fn una_base_nueva_se_abre_en_la_version_actual_y_las_fichas_sobreviven_a_reabrir
     let (host, ficha_id, version_ficha);
     {
         let almacen = Almacen::abrir(&ruta, &equipo, "1.5.0").unwrap();
-        assert_eq!(user_version(&almacen), 15);
+        assert_eq!(user_version(&almacen), 16);
         host = crear_host(&almacen, "dev-01");
         ficha_id = almacen
             .crear_ficha(host, &datos_ficha("agente-api"))
@@ -1902,9 +1905,10 @@ fn una_base_nueva_se_abre_en_la_version_actual_y_las_fichas_sobreviven_a_reabrir
 fn el_registro_admite_los_cuatro_tipos_de_sesiones_persistentes() {
     assert_eq!(
         registro::TIPOS.len(),
-        76,
+        78,
         "46 de antes, los cuatro de la F16, los seis de la F17, los nueve de la F18, los \
-         ocho de la F18b, uno de la F18c, uno de la F25 y clave_borrada de la F26"
+         ocho de la F18b, uno de la F18c, uno de la F25, clave_borrada de la F26 y los \
+         dos de avisos de la F27"
     );
     let nuevos = [
         (
@@ -1928,7 +1932,7 @@ fn el_registro_admite_los_cuatro_tipos_de_sesiones_persistentes() {
     let mut todos: Vec<&str> = registro::TIPOS.to_vec();
     todos.sort_unstable();
     todos.dedup();
-    assert_eq!(todos.len(), 76);
+    assert_eq!(todos.len(), 78);
 
     let almacen = almacen();
     let host = crear_host(&almacen, "dev-01");

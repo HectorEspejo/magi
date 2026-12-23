@@ -1,6 +1,7 @@
 package org.cuatrodetres.magi.ui.hosts
 
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
@@ -8,15 +9,22 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import org.cuatrodetres.magi.R
 import org.cuatrodetres.magi.ui.componentes.BarraAviso
 import org.cuatrodetres.magi.ui.componentes.BotonCabina
+import org.cuatrodetres.magi.ui.componentes.BotonGlifo
 import org.cuatrodetres.magi.ui.componentes.CabeceraVolver
 import org.cuatrodetres.magi.ui.componentes.ChipEtiqueta
 import org.cuatrodetres.magi.ui.componentes.FilaDato
@@ -61,6 +69,8 @@ fun PantallaFicha(
     modifier: Modifier = Modifier,
     alEditar: (() -> Unit)? = null,
     alBorrar: (() -> Unit)? = null,
+    alNuevaPersistente: (() -> Unit)? = null,
+    alVerSesionesTmux: (() -> Unit)? = null,
 ) {
     val estadoTexto = textoEstadoHost(estadoHost, sesionesAbiertas)
     val escritorio = ficha.tipo.esEscritorio
@@ -74,6 +84,30 @@ fun PantallaFicha(
             acciones = {
                 alEditar?.let { BotonCabina(stringResource(R.string.tunel_editar), alPulsar = it) }
                 alBorrar?.let { BotonCabina(stringResource(R.string.claves_borrar), alPulsar = it, destructivo = true) }
+                if (!ficha.tipo.esEscritorio && (alNuevaPersistente != null || alVerSesionesTmux != null)) {
+                    var menuHost by remember { mutableStateOf(false) }
+                    Box {
+                        BotonGlifo(
+                            glifo = "⋮",
+                            descripcion = "Acciones de sesiones persistentes",
+                            alPulsar = { menuHost = true },
+                        )
+                        DropdownMenu(expanded = menuHost, onDismissRequest = { menuHost = false }) {
+                            alNuevaPersistente?.let { accion ->
+                                DropdownMenuItem(
+                                    text = { Text(stringResource(R.string.persistentes_nueva)) },
+                                    onClick = { menuHost = false; accion() },
+                                )
+                            }
+                            alVerSesionesTmux?.let { accion ->
+                                DropdownMenuItem(
+                                    text = { Text("Ver sesiones de tmux") },
+                                    onClick = { menuHost = false; accion() },
+                                )
+                            }
+                        }
+                    }
+                }
             },
         )
 

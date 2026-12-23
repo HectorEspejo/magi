@@ -158,6 +158,8 @@ fn documento_vacio(equipo: &str, nombre: &str) -> Documento {
         equipos_quitados: Vec::new(),
         marca_sudo: Vec::new(),
         ajustes_deliberacion: None,
+
+        aviso_push: None,
     }
 }
 

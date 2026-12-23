@@ -228,6 +228,8 @@ fn escribir_lapidas(carpeta: &Path, clave: &ClaveSincronizacion, borrados: &[(&s
         equipos_quitados: Vec::new(),
         marca_sudo: Vec::new(),
         ajustes_deliberacion: None,
+
+        aviso_push: None,
     };
     let json = formato::serializar(&documento).expect("serializando");
     let firma = clave.firmar(json.as_bytes()).expect("firmando");

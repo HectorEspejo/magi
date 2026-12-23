@@ -19,6 +19,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.cuatrodetres.magi.nucleo.FuenteNucleoReal
 import org.cuatrodetres.magi.plataforma.AdaptadorControlBloqueo
+import org.cuatrodetres.magi.plataforma.Atajos
 import org.cuatrodetres.magi.plataforma.Notificaciones
 import org.cuatrodetres.magi.ui.AppMagi
 import org.cuatrodetres.magi.ui.tema.TemaMagi
@@ -53,6 +54,9 @@ class MainActivity : FragmentActivity() {
     /** Pestaña que hay que abrir al tocar una notificación (Fase 25). */
     private var sesionNotificacion by mutableStateOf<Long?>(null)
 
+    /** Ficha persistente que hay que atender al tocar un aviso o un atajo (Fase 27). */
+    private var fichaAviso by mutableStateOf<String?>(null)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
@@ -74,6 +78,8 @@ class MainActivity : FragmentActivity() {
                     alAbrirBateria = plataforma.bateria::abrirAjustes,
                     sesionInicial = sesionNotificacion,
                     alConsumirSesionInicial = { sesionNotificacion = null },
+                    fichaAvisoInicial = fichaAviso,
+                    alConsumirFichaAviso = { fichaAviso = null },
                 )
             }
         }
@@ -112,6 +118,9 @@ class MainActivity : FragmentActivity() {
     private fun leerSesionDeNotificacion(intent: Intent?) {
         val id = intent?.getLongExtra(Notificaciones.EXTRA_SESION_ID, -1L) ?: -1L
         if (id > 0L) sesionNotificacion = id
+        val ficha = intent?.getStringExtra(Notificaciones.EXTRA_AVISO_FICHA)
+            ?: intent?.getStringExtra(Atajos.EXTRA_ATAJO_FICHA)
+        if (!ficha.isNullOrBlank()) fichaAviso = ficha
     }
 
 }

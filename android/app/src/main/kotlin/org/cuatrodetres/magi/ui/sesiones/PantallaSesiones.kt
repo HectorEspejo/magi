@@ -62,6 +62,7 @@ fun PantallaSesiones(
     alIrAHosts: () -> Unit,
     alRenombrar: (Long, String?) -> Unit = { _, _ -> },
     alMover: (Long, Int) -> Unit = { _, _ -> },
+    encabezadoPersistentes: (@Composable () -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     var renombrar by remember { mutableStateOf<SesionVista?>(null) }
@@ -70,6 +71,7 @@ fun PantallaSesiones(
         CabeceraMagi(
             titulo = stringResource(R.string.sesiones_titulo, sesiones.size),
         )
+        encabezadoPersistentes?.invoke()
         if (sesiones.isEmpty()) {
             MensajeVacio(
                 titulo = stringResource(R.string.sesiones_vacio_titulo),
@@ -79,7 +81,7 @@ fun PantallaSesiones(
                 modifier = Modifier.weight(1f),
             )
         } else {
-            LazyColumn(modifier = Modifier.fillMaxSize()) {
+            LazyColumn(modifier = Modifier.weight(1f).fillMaxWidth()) {
                 items(items = sesiones, key = { it.id }) { sesion ->
                     FilaSesion(
                         sesion = sesion,
@@ -182,7 +184,7 @@ private fun FilaSesion(
         )
         Column(modifier = Modifier.weight(1f).padding(vertical = 8.dp)) {
             Text(
-                text = sesion.titulo,
+                text = (if (sesion.persistente != null) "◆ " else "") + sesion.titulo,
                 style = MaterialTheme.typography.titleSmall,
                 color = Paleta.TEXTO,
             )

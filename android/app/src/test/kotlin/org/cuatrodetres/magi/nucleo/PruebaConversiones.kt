@@ -149,6 +149,7 @@ class PruebaConversiones {
             tituloPersonalizado = null,
             orden = 0U,
             intentoReconexion = 0U,
+            persistente = null,
         ).aVista()
         assertEquals(3L, sesion.id)
         assertEquals(EstadoSesionVista.ABRIENDO, sesion.estado)
@@ -386,6 +387,7 @@ class PruebaConversiones {
             tituloPersonalizado = null,
             orden = 0U,
             intentoReconexion = 0U,
+            persistente = null,
         ).aVista()
         assertNull(sesion.detalle)
         assertEquals(EstadoSesionVista.ABIERTA, sesion.estado)

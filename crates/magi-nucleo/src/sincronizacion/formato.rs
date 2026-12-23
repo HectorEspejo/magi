@@ -30,14 +30,17 @@
 //! - **Formato 6** (Fase 26): aparece `ajustes_deliberacion` (los cinco
 //!   ajustes que publica un escritorio si difieren de los valores por defecto).
 //!   MAGI 1.8 lo rechaza como `formato_nuevo` en vez de ignorarlos.
+//! - **Formato 7** (Fase 27): aparece `aviso_push` (la dirección UnifiedPush
+//!   del móvil con su `desde`). MAGI 1.9 lo rechaza como `formato_nuevo` en
+//!   vez de perder los avisos sin saberlo.
 //!
 //! El formato que se escribe lo decide el inventario al exportar (ver
-//! `elementos::formato_a_escribir`): 6 si hay ajustes de deliberación
-//! publicados, si no 5 si hay alguna marca de sudo, si no 4 si hay alguna ficha
-//! de sesión persistente o algún host marcado, si no 3 si hay alguna
-//! comprobación propia, si no 2 si hay algún host que no es SSH y si no 1, para
-//! que las versiones anteriores sigan leyendo los inventarios que no necesitan
-//! lo nuevo (D220). Al leer se aceptan del 1 al 6.
+//! `elementos::formato_a_escribir`): 7 si hay `aviso_push`, si no 6 si hay
+//! ajustes de deliberación publicados, si no 5 si hay alguna marca de sudo, si
+//! no 4 si hay alguna ficha de sesión persistente o algún host marcado, si no
+//! 3 si hay alguna comprobación propia, si no 2 si hay algún host que no es SSH
+//! y si no 1, para que las versiones anteriores sigan leyendo los inventarios
+//! que no necesitan lo nuevo (D220). Al leer se aceptan del 1 al 7.
 //!
 //! La firma es HMAC-SHA256 del JSON (los bytes que empiezan en la llave de
 //! apertura y acaban en la de cierre, sin el salto de línea final) con una
@@ -51,7 +54,7 @@ use serde::{Deserialize, Serialize};
 
 /// Formato más nuevo que entiende este binario. Un fichero con un formato
 /// mayor se rechaza como `formato_nuevo` (T74): nunca se malinterpreta.
-pub const FORMATO_MAXIMO: u32 = 6;
+pub const FORMATO_MAXIMO: u32 = 7;
 
 /// Formato 1: todos los hosts del fichero son SSH. Es el que lee MAGI 1.1.
 pub const FORMATO_1: u32 = 1;
@@ -72,6 +75,9 @@ pub const FORMATO_5: u32 = 5;
 
 /// Formato 6: viajan los ajustes de deliberación publicados (`ajustes_deliberacion`, Fase 26).
 pub const FORMATO_6: u32 = 6;
+
+/// Formato 7: viaja la dirección de avisos del móvil (`aviso_push`, Fase 27).
+pub const FORMATO_7: u32 = 7;
 
 /// Primera línea del contenido en claro, antes del número de formato.
 pub const CABECERA: &str = "MAGI-SINCRONIZACION";
@@ -123,6 +129,31 @@ pub struct Documento {
     /// nunca los escribe.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ajustes_deliberacion: Option<AjustesDeliberacionDocumento>,
+    /// Dirección UnifiedPush de este móvil (Fase 27, formato 7). Solo la
+    /// escribe la app Android y solo con los avisos encendidos.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aviso_push: Option<AvisoPushDocumento>,
+}
+
+/// Dirección de avisos publicada por el móvil en su fichero.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AvisoPushDocumento {
+    pub direccion: String,
+    pub desde: i64,
+}
+
+impl AvisoPushDocumento {
+    /// La dirección debe cumplir la regla de `avisos::direccion_valida` y
+    /// `desde` ser un entero no negativo.
+    pub fn validar(&self) -> Result<()> {
+        if self.desde < 0 {
+            bail!("aviso_push: desde no válido");
+        }
+        if !crate::sesiones_persistentes::avisos::direccion_valida(&self.direccion) {
+            bail!("aviso_push: dirección no válida");
+        }
+        Ok(())
+    }
 }
 
 /// Los cinco ajustes de deliberación que publica un escritorio (Fase 26).
@@ -333,6 +364,9 @@ pub fn parsear(json: &str) -> Result<Documento> {
         ajustes
             .validar()
             .map_err(|motivo| anyhow::anyhow!(motivo))?;
+    }
+    if let Some(aviso) = &documento.aviso_push {
+        aviso.validar()?;
     }
     Ok(documento)
 }

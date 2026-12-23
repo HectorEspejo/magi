@@ -46,6 +46,31 @@ const TOPE_SALIDA: usize = 4 * 1024 * 1024;
 /// a una línea entera.
 const TOPE_SALIDA_HISTORIAL: usize = lectura::MAXIMO_HISTORIAL;
 
+/// Configuración de avisos de un host (Fase 27): texto que viaja por la
+/// entrada estándar de `crear`, `preparar` y `estado`. `None` si no se pudo
+/// leer el almacén (se sigue sin configurar avisos, nunca se dialoga).
+pub(super) async fn config_avisos_para_host(
+    estado: &Arc<tokio::sync::Mutex<EstadoServidor>>,
+    host_id: i64,
+) -> Option<String> {
+    let lectura = {
+        let estado_bloqueado = estado.lock().await;
+        if estado_bloqueado.apagando {
+            return None;
+        }
+        estado_bloqueado.lectura.clone()
+    };
+    tokio::task::spawn_blocking(move || {
+        let almacen = lectura.lock().ok()?;
+        magi_nucleo::sesiones_persistentes::avisos::config_para_host(almacen.conexion(), host_id)
+            .ok()
+            .map(|config| config.payload())
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
 /// Lo que el servidor guarda de la salida de un script y cómo la recorta si se
 /// pasa del tope.
 #[derive(Clone, Copy)]
@@ -63,6 +88,7 @@ enum Recorte {
 /// byte. Sin plazo propio: lo pone quien llama alrededor (la apertura del canal
 /// y el envío cuentan para el de la orden). Lo comparten el vigilante y las
 /// órdenes de este módulo.
+#[allow(dead_code)]
 pub(super) async fn lanzar_exec(
     canal: &mut russh::Channel<russh::client::Msg>,
     argumentos: &[String],
@@ -101,6 +127,7 @@ pub(super) async fn lanzar_exec_con_entrada(
 async fn ejecutar_en_handle(
     handle: &Arc<Handle<Cliente>>,
     argumentos: &[String],
+    entrada: Option<&str>,
     plazo: Duration,
     recorte: Recorte,
 ) -> Result<(Vec<u8>, i32), String> {
@@ -115,7 +142,7 @@ async fn ejecutar_en_handle(
     let mut salida = Vec::new();
     let mut codigo = None;
     let trabajo = async {
-        lanzar_exec(&mut canal, argumentos).await?;
+        lanzar_exec_con_entrada(&mut canal, argumentos, entrada).await?;
         loop {
             match canal.wait().await {
                 Some(russh::ChannelMsg::Data { data })
@@ -178,6 +205,10 @@ pub async fn ejecutar_orden(
     let argumentos = orden
         .argumentos()
         .ok_or_else(|| "orden de tmux no válida".to_string())?;
+    let entrada = orden.entrada_texto();
+    if entrada.is_none() && !matches!(orden, OrdenTmux::Enganchar { .. }) {
+        return Err("los datos de la orden de tmux no son válidos".to_string());
+    }
     let plazo = orden
         .plazo()
         .ok_or_else(|| "esa orden de tmux no se ejecuta por exec".to_string())?;
@@ -185,7 +216,7 @@ pub async fn ejecutar_orden(
         OrdenTmux::Historial { .. } => Recorte::Cola(TOPE_SALIDA_HISTORIAL),
         _ => Recorte::Cabeza(TOPE_SALIDA),
     };
-    ejecutar_en_handle(handle, &argumentos, plazo, recorte).await
+    ejecutar_en_handle(handle, &argumentos, entrada.as_deref(), plazo, recorte).await
 }
 
 // ----------------------------------------------------------- las órdenes
@@ -219,8 +250,25 @@ pub async fn preparar(
     servidor: ServidorTmux,
     nombre: &str,
 ) -> Result<LecturaPreparar, String> {
-    let (salida, codigo) =
-        ejecutar_orden(handle, &OrdenTmux::Preparar { servidor, nombre }).await?;
+    preparar_con(handle, servidor, nombre, None, None).await
+}
+
+/// `preparar` con la configuración de avisos y la ficha de esta sesión por la
+/// entrada estándar (Fase 27).
+pub async fn preparar_con(
+    handle: &Arc<Handle<Cliente>>,
+    servidor: ServidorTmux,
+    nombre: &str,
+    ficha: Option<&str>,
+    config: Option<&str>,
+) -> Result<LecturaPreparar, String> {
+    let orden = OrdenTmux::PrepararConConfig {
+        servidor,
+        nombre,
+        ficha,
+        config,
+    };
+    let (salida, codigo) = ejecutar_orden(handle, &orden).await?;
     let codigo = (codigo >= 0).then_some(codigo);
     Ok(lectura::leer_preparar(
         &String::from_utf8_lossy(&salida),
@@ -237,7 +285,16 @@ pub async fn preparar(
 /// pestaña cuya sesión sigue viva. Sin una salida completa no se sabe cómo
 /// están (como en el vigilante).
 pub async fn estado(handle: &Arc<Handle<Cliente>>) -> Result<LecturaEstado, String> {
-    let (salida, codigo) = ejecutar_orden(handle, &OrdenTmux::Estado).await?;
+    estado_con_config(handle, None).await
+}
+
+/// `estado` con la configuración de avisos que se aplica de paso (Fase 27).
+pub async fn estado_con_config(
+    handle: &Arc<Handle<Cliente>>,
+    config: Option<&str>,
+) -> Result<LecturaEstado, String> {
+    let orden = OrdenTmux::EstadoConConfig { config };
+    let (salida, codigo) = ejecutar_orden(handle, &orden).await?;
     if codigo != 0 {
         return Err(format!(
             "el host no devolvió el estado de tmux completo (código {codigo})"

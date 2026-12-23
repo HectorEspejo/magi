@@ -37,6 +37,7 @@ import org.cuatrodetres.magi.ui.modelos.TipoAviso
 import org.cuatrodetres.magi.ui.modelos.TipoConfirmacion
 import org.cuatrodetres.magi.ui.modelos.TrabajoPerdidoVista
 import org.cuatrodetres.magi.ui.modelos.TunelVista
+import org.cuatrodetres.magi.ui.modelos.TipoHostVista
 import org.cuatrodetres.magi.ui.modelos.VersionVista
 import org.cuatrodetres.magi.ui.modelos.ZOOM_POR_DEFECTO
 import org.cuatrodetres.magi.ui.modelos.acotarAjustes
@@ -58,6 +59,18 @@ import org.cuatrodetres.magi.ui.modelos.MEMORIA_PCT_POR_DEFECTO
 import org.cuatrodetres.magi.ui.modelos.DISCO_PCT_POR_DEFECTO
 import org.cuatrodetres.magi.ui.modelos.BACKUP_HORAS_POR_DEFECTO
 import org.cuatrodetres.magi.ui.modelos.SALUD_MAX_MIN_POR_DEFECTO
+import org.cuatrodetres.magi.ui.modelos.AperturaFallidaVista
+import org.cuatrodetres.magi.ui.modelos.AvisoPendienteVista
+import org.cuatrodetres.magi.ui.modelos.AvisoTerminadoVista
+import org.cuatrodetres.magi.ui.modelos.BorradorSesionPersistenteVista
+import org.cuatrodetres.magi.ui.modelos.DestinoPersistenteVista
+import org.cuatrodetres.magi.ui.modelos.DialogoSesionPersistenteVista
+import org.cuatrodetres.magi.ui.modelos.ListaPersistentesVista
+import org.cuatrodetres.magi.ui.modelos.ModoAbrirPersistenteVista
+import org.cuatrodetres.magi.ui.modelos.PestanaGuardadaVista
+import org.cuatrodetres.magi.ui.modelos.ResultadoAperturaPersistenteVista
+import org.cuatrodetres.magi.ui.modelos.SesionPersistenteVista
+import org.cuatrodetres.magi.ui.modelos.VistaPreviaPersistenteVista
 
 /**
  * ViewModel de la app: inventario, sincronización, sesiones, túneles, ajustes,
@@ -140,6 +153,11 @@ class VistaModeloMagi(
         alcance.launch {
             fuente.avisosSincronizacion.collect { texto ->
                 if (texto.isNotBlank()) avisoNucleo(texto, false)
+            }
+        }
+        alcance.launch {
+            fuente.persistentes.collect { lista ->
+                _estado.update { it.copy(persistentes = lista) }
             }
         }
     }
@@ -444,6 +462,14 @@ class VistaModeloMagi(
                     refrescarClaveMovil()
                     cargarF26()
                     cargarVersion()
+                    try {
+                        val minutos = fuente.soltarSegundoPlanoMin()
+                        _estado.update { it.copy(soltarSegundoPlanoMin = minutos) }
+                        val atajos = fuente.atajosActivados()
+                        _estado.update { it.copy(atajosActivados = atajos) }
+                    } catch (e: Exception) {
+                        if (e is kotlinx.coroutines.CancellationException) throw e
+                    }
                 }
                 is ResultadoAccion.Error -> avisoNucleo(resultado.mensaje, true)
             }
@@ -1769,4 +1795,591 @@ class VistaModeloMagi(
             }
         }
     }
+
+    // -----------------------------------------------------------------------
+    // Fase 27: sesiones persistentes y avisos con la app cerrada
+    // -----------------------------------------------------------------------
+
+    fun consultarPersistentes(hostUuid: String? = null) {
+        alcance.launch {
+            val resultado = try {
+                fuente.consultarSesiones(hostUuid)
+            } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                ResultadoAccion.Error(e.message.orEmpty())
+            }
+            when (resultado) {
+                ResultadoAccion.Ok -> Unit
+                is ResultadoAccion.Error -> avisoNucleo(resultado.mensaje, true)
+            }
+        }
+    }
+
+    fun verSesionesTmuxDeHost(hostUuid: String) {
+        _estado.update {
+            it.copy(destino = Destino.SESIONES, seccionMas = null, detalle = null, ficha = null)
+        }
+        consultarPersistentes(hostUuid)
+    }
+
+    fun abrirNuevaPersistente(hostUuid: String? = null) {
+        val host = hostUuid
+            ?: _estado.value.inventario.hosts.firstOrNull { it.tipo == TipoHostVista.SSH }?.uuid
+            ?: run {
+                avisoNucleo("No hay ningún host SSH donde crear la sesión persistente", true)
+                return
+            }
+        val nombreHost = _estado.value.inventario.hosts.firstOrNull { it.uuid == host }?.nombre
+            ?: ""
+        _estado.update {
+            it.copy(
+                destino = Destino.SESIONES,
+                detalle = null,
+                dialogoPersistente = DialogoSesionPersistenteVista(
+                    tipo = "nueva",
+                    hostUuid = host,
+                    hostNombre = nombreHost,
+                ),
+            )
+        }
+    }
+
+    fun pedirDialogoPersistente(dialogo: DialogoSesionPersistenteVista) {
+        _estado.update { it.copy(dialogoPersistente = dialogo) }
+    }
+
+    fun limpiarAvisoCompartir() {
+        _estado.update { it.copy(avisoCompartir = null) }
+    }
+
+    fun cerrarDialogoPersistente() {
+        _estado.update { it.copy(dialogoPersistente = null) }
+    }
+
+    fun abrirPersistente(
+        destino: DestinoPersistenteVista,
+        modo: ModoAbrirPersistenteVista,
+        alFallar: (AperturaFallidaVista) -> Unit = {},
+    ) {
+        if (modo.modo == "compartir") {
+            _estado.update {
+                it.copy(
+                    avisoCompartir = "Compartiendo: el tamaño lo marca el último que escribe",
+                )
+            }
+        }
+        alcance.launch {
+            val resultado: ResultadoNucleoVista<ResultadoAperturaPersistenteVista> = try {
+                fuente.abrirPersistente(destino, modo)
+            } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                ResultadoNucleoVista.Error(e.message.orEmpty())
+            }
+            when (resultado) {
+                is ResultadoNucleoVista.Listo -> {
+                    val r = resultado.valor
+                    when {
+                        r.pestana != null -> {
+                            _estado.update { it.copy(dialogoPersistente = null) }
+                            abrirTerminal(r.pestana)
+                        }
+                        r.fallida != null -> {
+                            alFallar(r.fallida)
+                            avisoNucleo(r.fallida.mensaje, true)
+                        }
+                        else -> Unit
+                    }
+                }
+                is ResultadoNucleoVista.Error -> {
+                    avisoNucleo(resultado.mensaje, true)
+                    alFallar(AperturaFallidaVista("otra", resultado.mensaje))
+                }
+            }
+        }
+    }
+
+    fun engancharSesionPersistente(sesion: SesionPersistenteVista, compartir: Boolean = false) {
+        if (sesion.esTerminada && sesion.uuid != null) {
+            reabrirFicha(sesion.hostUuid, sesion.nombre, sesion.uuid)
+            return
+        }
+        abrirPersistente(
+            DestinoPersistenteVista(
+                host = sesion.hostUuid,
+                servidor = if (sesion.tipo == "habitual") "habitual" else "magi",
+                nombre = sesion.nombre,
+                uuid = sesion.uuid,
+            ),
+            ModoAbrirPersistenteVista(
+                modo = if (sesion.tipo == "habitual") "compartir"
+                else if (compartir) "compartir" else "engancharse",
+            ),
+        )
+    }
+
+    fun reabrirFicha(hostUuid: String, nombre: String, uuid: String?) {
+        abrirPersistente(
+            DestinoPersistenteVista(host = hostUuid, servidor = "magi", nombre = nombre, uuid = uuid),
+            ModoAbrirPersistenteVista(modo = "reabrir"),
+        )
+    }
+
+    fun abrirVistaPreviaPersistente(sesion: SesionPersistenteVista) {
+        val servidor = if (sesion.tipo == "habitual") "habitual" else "magi"
+        val previa = VistaPreviaPersistenteVista(
+            hostUuid = sesion.hostUuid,
+            hostNombre = sesion.hostNombre,
+            servidor = servidor,
+            nombre = sesion.nombre,
+            uuid = sesion.uuid,
+            estado = sesion.estado,
+            equipo = sesion.equipo,
+        )
+        _estado.update {
+            it.copy(
+                detalle = DetalleVista.VistaPreviaPersistente(
+                    hostUuid = sesion.hostUuid,
+                    servidor = servidor,
+                    nombre = sesion.nombre,
+                    uuid = sesion.uuid,
+                ),
+                vistaPreviaPersistente = previa,
+            )
+        }
+        cargarVistaPreviaPersistente()
+    }
+
+    fun actualizarVistaPreviaPersistente() {
+        val previa = _estado.value.vistaPreviaPersistente ?: return
+        _estado.update {
+            it.copy(vistaPreviaPersistente = previa.copy(cargando = true, error = null))
+        }
+        cargarVistaPreviaPersistente()
+    }
+
+    private fun cargarVistaPreviaPersistente() {
+        val previa = _estado.value.vistaPreviaPersistente ?: return
+        alcance.launch {
+            val resultado: ResultadoNucleoVista<List<String>> = try {
+                fuente.vistaPrevia(previa.hostUuid, previa.servidor, previa.nombre)
+            } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                ResultadoNucleoVista.Error(e.message.orEmpty())
+            }
+            _estado.update { actual ->
+                if (actual.vistaPreviaPersistente?.nombre != previa.nombre ||
+                    actual.vistaPreviaPersistente?.hostUuid != previa.hostUuid
+                ) return@update actual
+                when (resultado) {
+                    is ResultadoNucleoVista.Listo -> actual.copy(
+                        vistaPreviaPersistente = previa.copy(
+                            lineas = resultado.valor,
+                            cargando = false,
+                            error = null,
+                        ),
+                    )
+                    is ResultadoNucleoVista.Error -> actual.copy(
+                        vistaPreviaPersistente = previa.copy(
+                            cargando = false,
+                            error = resultado.mensaje,
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    fun cerrarVistaPreviaPersistente() {
+        _estado.update {
+            if (it.detalle is DetalleVista.VistaPreviaPersistente) {
+                it.copy(detalle = null, vistaPreviaPersistente = null)
+            } else {
+                it.copy(vistaPreviaPersistente = null)
+            }
+        }
+    }
+
+    fun anadirFichaPersistente(hostUuid: String, nombre: String) {
+        alcance.launch {
+            val r: ResultadoNucleoVista<String> = try { fuente.anadirFicha(hostUuid, nombre) }
+            catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                ResultadoNucleoVista.Error(e.message.orEmpty())
+            }
+            when (r) {
+                is ResultadoNucleoVista.Listo -> avisoNucleo("Ficha añadida a «$nombre»", false)
+                is ResultadoNucleoVista.Error -> avisoNucleo(r.mensaje, true)
+            }
+            consultarPersistentes(hostUuid)
+        }
+    }
+
+    fun renombrarSesionPersistente(
+        hostUuid: String,
+        nombre: String,
+        nuevo: String,
+        alError: (String) -> Unit = {},
+    ) {
+        alcance.launch {
+            when (val r = try { fuente.renombrarSesionPersistente(hostUuid, nombre, nuevo) }
+            catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                ResultadoAccion.Error(e.message.orEmpty())
+            }) {
+                ResultadoAccion.Ok -> {
+                    cerrarDialogoPersistente()
+                    consultarPersistentes(hostUuid)
+                }
+                is ResultadoAccion.Error -> {
+                    alError(r.mensaje)
+                    avisoNucleo(r.mensaje, true)
+                }
+            }
+        }
+    }
+
+    fun editarFichaPersistente(
+        uuid: String,
+        borrador: BorradorSesionPersistenteVista,
+        alError: (String) -> Unit = {},
+    ) {
+        alcance.launch {
+            when (val r = try { fuente.editarFicha(uuid, borrador) }
+            catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                ResultadoAccion.Error(e.message.orEmpty())
+            }) {
+                ResultadoAccion.Ok -> {
+                    cerrarDialogoPersistente()
+                    avisoNucleo("Ficha guardada", false)
+                    consultarPersistentes(null)
+                }
+                is ResultadoAccion.Error -> {
+                    alError(r.mensaje)
+                    avisoNucleo(r.mensaje, true)
+                }
+            }
+        }
+    }
+
+    fun terminarSesionPersistente(
+        hostUuid: String,
+        nombre: String,
+        servidor: String = "magi",
+        alTerminar: () -> Unit = {},
+    ) {
+        alcance.launch {
+            val r: ResultadoNucleoVista<Boolean> = try { fuente.terminarSesion(hostUuid, nombre, servidor) }
+            catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                ResultadoNucleoVista.Error(e.message.orEmpty())
+            }
+            when (r) {
+                is ResultadoNucleoVista.Listo -> {
+                    avisoNucleo(
+                        if (r.valor) "«$nombre» terminada" else "«$nombre» ya no existía",
+                        !r.valor,
+                    )
+                    alTerminar()
+                    consultarPersistentes(hostUuid)
+                }
+                is ResultadoNucleoVista.Error -> avisoNucleo(r.mensaje, true)
+            }
+            cerrarDialogoPersistente()
+        }
+    }
+
+    fun borrarFichaPersistente(uuid: String, alBorrar: () -> Unit = {}) {
+        alcance.launch {
+            when (val r = try { fuente.borrarFicha(uuid) }
+            catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                ResultadoAccion.Error(e.message.orEmpty())
+            }) {
+                ResultadoAccion.Ok -> {
+                    alBorrar()
+                    avisoNucleo("Ficha borrada", false)
+                    consultarPersistentes(null)
+                }
+                is ResultadoAccion.Error -> avisoNucleo(r.mensaje, true)
+            }
+            cerrarDialogoPersistente()
+        }
+    }
+
+    fun borrarTerminadasPersistente(hostUuid: String) {
+        alcance.launch {
+            val r: ResultadoNucleoVista<Int> = try { fuente.borrarTerminadas(hostUuid) }
+            catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                ResultadoNucleoVista.Error(e.message.orEmpty())
+            }
+            when (r) {
+                is ResultadoNucleoVista.Listo -> avisoNucleo(
+                    if (r.valor > 0) "Fichas terminadas borradas: ${r.valor}" else "No había fichas terminadas",
+                    false,
+                )
+                is ResultadoNucleoVista.Error -> avisoNucleo(r.mensaje, true)
+            }
+            cerrarDialogoPersistente()
+            consultarPersistentes(hostUuid)
+        }
+    }
+
+    fun guardarSoltarSegundoPlanoMin(minutos: Int) {
+        _estado.update { it.copy(soltarSegundoPlanoMin = minutos) }
+        alcance.launch {
+            try { fuente.guardarSoltarSegundoPlanoMin(minutos) } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+            }
+        }
+    }
+
+    /** Solicitud de volver a una pestaña persistente (tab soltada o en pausa). */
+    fun engancharPestanaPersistente(sesion: SesionVista, compartir: Boolean = false) {
+        val p = sesion.persistente ?: return
+        if (p.estado == "en_pausa") {
+            alcance.launch {
+                try { fuente.volverDeSegundoPlano() } catch (e: Exception) {
+                    if (e is kotlinx.coroutines.CancellationException) throw e
+                }
+            }
+            return
+        }
+        abrirPersistente(
+            DestinoPersistenteVista(
+                host = sesion.hostUuid,
+                servidor = p.servidor,
+                nombre = p.nombre,
+                uuid = p.uuid,
+            ),
+            ModoAbrirPersistenteVista(
+                modo = if (p.servidor == "habitual") "compartir"
+                else if (compartir) "compartir" else "engancharse",
+            ),
+        )
+    }
+
+    fun cerrarPestanaPersistente(sesion: SesionVista, terminar: Boolean) {
+        val p = sesion.persistente ?: return
+        if (terminar) {
+            terminarSesionPersistente(sesion.hostUuid, p.nombre, p.servidor) {
+                cerrarSesion(sesion.id)
+            }
+        } else {
+            cerrarSesion(sesion.id)
+        }
+    }
+
+    /** Tocar un aviso o un atajo: abre SESIONES, comprueba y decide. */
+    fun abrirAvisoPersistente(ficha: String?) {
+        if (ficha.isNullOrBlank()) return
+        _estado.update {
+            it.copy(destino = Destino.SESIONES, seccionMas = null, detalle = null, ficha = null)
+        }
+        alcance.launch {
+            try { fuente.consultarSesiones(null) } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+            }
+            val lista = fuente.persistentes.value
+            val sesion = lista.porUuid(ficha)
+            if (sesion == null) {
+                avisoNucleo("La ficha aún no ha llegado por la sincronización", false)
+                return@launch
+            }
+            try { fuente.consultarSesiones(sesion.hostUuid) } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+            }
+            val actualizada = fuente.persistentes.value.porUuid(ficha) ?: sesion
+            when {
+                actualizada.esTerminada -> _estado.update {
+                    it.copy(
+                        avisoTerminado = AvisoTerminadoVista(
+                            ficha = ficha,
+                            hostUuid = actualizada.hostUuid,
+                            hostNombre = actualizada.hostNombre,
+                            nombre = actualizada.nombre,
+                        ),
+                    )
+                }
+                actualizada.enganchada && actualizada.clientes > 0 &&
+                    actualizada.equipo != null &&
+                    actualizada.equipo != fuente.persistentes.value.equipoEste -> {
+                    _estado.update {
+                        it.copy(
+                            avisoPendiente = AvisoPendienteVista(
+                                ficha = ficha,
+                                hostUuid = actualizada.hostUuid,
+                                hostNombre = actualizada.hostNombre,
+                                nombre = actualizada.nombre,
+                                equipo = actualizada.equipo,
+                                servidor = if (actualizada.tipo == "habitual") "habitual" else "magi",
+                            ),
+                        )
+                    }
+                }
+                actualizada.viva -> {
+                    val pestana = fuente.sesiones.value.firstOrNull { s ->
+                        s.persistente?.let { p ->
+                            p.servidor == "magi" && p.nombre == actualizada.nombre &&
+                                (p.uuid == ficha || actualizada.uuid == null)
+                        } == true
+                    }
+                    if (pestana != null) {
+                        abrirTerminal(pestana.id)
+                    } else {
+                        engancharSesionPersistente(actualizada)
+                    }
+                }
+                else -> {
+                    avisoNucleo(
+                        actualizada.motivo ?: "No se pudo comprobar la sesión",
+                        true,
+                    )
+                }
+            }
+        }
+    }
+
+    fun responderAvisoPendiente(modo: String) {
+        val pendiente = _estado.value.avisoPendiente ?: return
+        _estado.update { it.copy(avisoPendiente = null) }
+        if (modo == "cancelar") return
+        abrirPersistente(
+            DestinoPersistenteVista(
+                host = pendiente.hostUuid,
+                servidor = pendiente.servidor,
+                nombre = pendiente.nombre,
+                uuid = pendiente.ficha,
+            ),
+            ModoAbrirPersistenteVista(modo = modo),
+        )
+    }
+
+    fun responderAvisoTerminado(reabrir: Boolean) {
+        val aviso = _estado.value.avisoTerminado ?: return
+        _estado.update { it.copy(avisoTerminado = null) }
+        if (reabrir) reabrirFicha(aviso.hostUuid, aviso.nombre, aviso.ficha)
+    }
+
+    fun fijarPausadasTrasCierre(pausadas: List<PestanaGuardadaVista>) {
+        _estado.update { it.copy(pausadasTrasCierre = pausadas) }
+    }
+
+    fun descartarPausadasTrasCierre() {
+        _estado.update { it.copy(pausadasTrasCierre = emptyList()) }
+    }
+
+    fun volverAEngancharPausadas() {
+        val pausadas = _estado.value.pausadasTrasCierre
+        _estado.update { it.copy(pausadasTrasCierre = emptyList()) }
+        alcance.launch {
+            for (p in pausadas) {
+                try {
+                    val r = fuente.abrirPersistente(
+                        DestinoPersistenteVista(p.hostUuid, p.servidor, p.nombre, p.uuid),
+                        ModoAbrirPersistenteVista("volver"),
+                    )
+                    if (r is ResultadoNucleoVista.Listo && r.valor.pestana != null) {
+                        // La pestaña nueva queda en la lista de Sesiones.
+                    }
+                } catch (e: Exception) {
+                    if (e is kotlinx.coroutines.CancellationException) throw e
+                }
+            }
+        }
+    }
+
+    fun crearSesionPersistente(
+        hostUuid: String,
+        hostNombre: String,
+        borrador: BorradorSesionPersistenteVista,
+        alError: (String) -> Unit,
+    ) {
+        val nombre = borrador.nombre.trim()
+        val host = hostNombre.ifBlank { hostUuid }
+        if (nombre.isEmpty()) {
+            alError("el nombre no puede estar vacío")
+            return
+        }
+        abrirPersistente(
+            DestinoPersistenteVista(host = hostUuid, servidor = "magi", nombre = nombre),
+            ModoAbrirPersistenteVista(
+                modo = "crear",
+                carpeta = borrador.carpeta.trim().ifEmpty { null },
+                comando = borrador.comando.trim().ifEmpty { null },
+                comandoReanudar = borrador.comandoReanudar.trim().ifEmpty { null },
+                nota = borrador.nota.trim().ifEmpty { null },
+            ),
+            alFallar = { fallida ->
+                val mensaje = fallida.mensaje
+                if (fallida.causa == "existe") {
+                    alError("$mensaje · puedes engancharte o cambiar el nombre")
+                } else {
+                    alError(mensaje)
+                }
+            },
+        )
+    }
+
+    fun descripcionBorradoFicha(uuid: String): String {
+        val ficha = _estado.value.persistentes.porUuid(uuid)
+        return when {
+            ficha == null -> ""
+            ficha.esTerminada -> "La sesión ya no existe en el host: solo se quita la ficha."
+            ficha.viva -> "La sesión seguirá en ${ficha.hostNombre}, sin ficha."
+            else -> "No se pudo comprobar el host: si la sesión sigue viva, seguirá sin ficha."
+        }
+    }
+
+    fun consultarHostPersistente(hostUuid: String) {
+        alcance.launch {
+            try {
+                val r = fuente.consultarHostInteractivo(hostUuid)
+                if (r is ResultadoAccion.Error) avisoNucleo(r.mensaje, true)
+            } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                avisoNucleo(e.message.orEmpty(), true)
+            }
+        }
+    }
+
+    fun verSesionesTmux(hostUuid: String) {
+        _estado.update {
+            it.copy(destino = Destino.SESIONES, seccionMas = null, detalle = null, ficha = null)
+        }
+        alcance.launch {
+            try {
+                val r = fuente.consultarSesiones(hostUuid)
+                if (r is ResultadoAccion.Error) avisoNucleo(r.mensaje, true)
+            } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                avisoNucleo(e.message.orEmpty(), true)
+            }
+        }
+    }
+
+    fun cambiarAtajosActivados(activado: Boolean) {
+        _estado.update { it.copy(atajosActivados = activado) }
+        alcance.launch {
+            try { fuente.guardarAtajosActivados(activado) } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+            }
+        }
+    }
+
+    fun cambiarSoltarSegundoPlano(minutos: Int) {
+        alcance.launch {
+            val acotados = minutos.coerceIn(1, 60)
+            when (val r = try { fuente.guardarSoltarSegundoPlanoMin(acotados) }
+            catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                ResultadoAccion.Error(e.message.orEmpty())
+            }) {
+                ResultadoAccion.Ok -> _estado.update { it.copy(soltarSegundoPlanoMin = acotados) }
+                is ResultadoAccion.Error -> avisoNucleo(r.mensaje, true)
+            }
+        }
+    }
+
 }

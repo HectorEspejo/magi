@@ -156,7 +156,9 @@ fn dejar_como_la_version_once(conexion: &rusqlite::Connection) {
              DROP TABLE IF EXISTS AGENTES;
              DROP TABLE IF EXISTS CLAVES_MOVIL;
              ALTER TABLE HOSTS DROP COLUMN clave_movil_id;
-             ALTER TABLE EQUIPOS DROP COLUMN ajustes_json;",
+             ALTER TABLE EQUIPOS DROP COLUMN ajustes_json;
+             ALTER TABLE EQUIPOS DROP COLUMN aviso_push_json;
+             ALTER TABLE SESIONES_PERSISTENTES DROP COLUMN usada_en;",
         )
         .unwrap();
     conexion.pragma_update(None, "user_version", 11).unwrap();
@@ -269,6 +271,7 @@ fn migracion_once_crea_la_tabla_de_fichas_y_la_columna_del_host() {
         "creada_por",
         "creada_en",
         "actualizado_en",
+        "usada_en",
     ] {
         assert!(columnas.iter().any(|c| c == columna), "falta {columna}");
     }
@@ -2149,11 +2152,11 @@ fn una_base_de_datos_en_la_version_dieciseis_no_se_abre_ni_se_toca() {
             .execute_batch(
                 "CREATE TABLE MARCA (valor TEXT); \
                  INSERT INTO MARCA VALUES ('intacta'); \
-                 PRAGMA user_version = 16;",
+                 PRAGMA user_version = 17;",
             )
             .unwrap();
     }
-    assert_eq!(magi::almacen::migraciones::VERSION_BD + 1, 16);
+    assert_eq!(magi::almacen::migraciones::VERSION_BD, 16);
     let antes = std::fs::read(&ruta).unwrap();
     let error = match magi::almacen::abrir(&ruta) {
         Ok(_) => panic!("la versión 16 no se abre"),
@@ -2174,7 +2177,7 @@ fn una_base_de_datos_en_la_version_dieciseis_no_se_abre_ni_se_toca() {
     let version: i64 = conexion
         .query_row("PRAGMA user_version", [], |fila| fila.get(0))
         .unwrap();
-    assert_eq!(version, 16);
+    assert_eq!(version, 17);
 }
 
 /// Una magi.db de una versión futura con un WAL pendiente de recuperar tampoco
