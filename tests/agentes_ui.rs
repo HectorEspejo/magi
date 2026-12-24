@@ -1899,7 +1899,9 @@ fn con_el_foco_en_modos_se_lee_entero_el_modo_elegido() {
         let contexto = format!("{cols}x{filas}");
         if cols >= 80 {
             // Con el foco en otro bloque no hay línea: solo filas recortadas
-            // («grupo produccion-europa-occid…»).
+            // («grupo produccion-europa-occid…»; si la caducidad cae en otro
+            // día, la hora lleva la fecha y el recorte es más corto:
+            // «produccion-europa…»).
             let texto = prueba.texto();
             assert!(texto.contains("produccion-europa"), "{contexto}:\n{texto}");
             assert!(
